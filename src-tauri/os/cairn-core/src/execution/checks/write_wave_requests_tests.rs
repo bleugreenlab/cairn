@@ -1059,14 +1059,11 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
     assert_eq!(Some(stored), replay);
     drop(ticket);
     // WHY: Capture the context before delivery compacts it so the simulated crash can restore the raw delta.
-    let first_context = db
-        .query_text(
-            "SELECT context_json FROM check_requests WHERE id=?1",
-            (first_request.clone(),),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let first_context =
+        cairn_db::storage::check_request_payloads::read_context(&db, &first_request)
+            .await
+            .unwrap()
+            .unwrap();
     assert_superseded_summary_restart(&orch, &config_dir, &bin).await;
     let recorded = observations(&db).await;
 
@@ -1075,6 +1072,12 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         .unwrap();
     db.execute("UPDATE write_check_waves SET completed=0,delivered=0,summary=NULL WHERE id='write:job:tool-use'",())
         .await.unwrap();
+    db.execute(
+        "DELETE FROM check_request_payloads WHERE request_id=?1",
+        (first_request.clone(),),
+    )
+    .await
+    .unwrap();
     db.execute("UPDATE check_requests SET state='running',outcome_json=NULL,observation_id=NULL,
         context_json=json_set(?2,'$.recorded',json('false'),'$.final_recording',NULL,'$.terminal',NULL,'$.fold',NULL)
         WHERE id=?1",(first_request.clone(),first_context)).await.unwrap();
@@ -1301,8 +1304,8 @@ async fn a_fold_whose_upload_receipt_is_spent_is_refused_once_and_the_wave_finis
         .db
         .local
         .query_text(
-            "SELECT json_extract(context_json,'$.fold') FROM check_requests
-             WHERE consumer='write' AND suite='fmt-a'",
+            "SELECT p.payload_json FROM check_requests r JOIN check_request_payloads p ON p.request_id=r.id
+             WHERE r.consumer='write' AND r.suite='fmt-a' AND p.slot='fold'",
             (),
         )
         .await

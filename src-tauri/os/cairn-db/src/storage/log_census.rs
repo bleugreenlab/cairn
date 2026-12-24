@@ -1619,6 +1619,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn check_request_status_and_small_checkpoints_do_not_relog_the_returned_output() {
+        use crate::storage::check_request_payloads as payloads;
+
+        let db = crate::storage::migrated_test_db("check-request-log.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+                 VALUES('p','w','P','proj','/unused',1,1);
+             INSERT INTO check_requests(id,project_id,suite,consumer,requester_ref,priority,state,
+                     accepted_at_ms,state_since_ms,updated_ms)
+                 VALUES('request','p','s','write','w','write_check','running',1,1,1);",
+        )
+        .await
+        .unwrap();
+
+        let context = serde_json::json!({
+            "write_lane": {"phase": "fixer"},
+            "returned": {"output": "x".repeat(256 * 1024)}
+        });
+        let legacy = context.to_string();
+        db.execute(
+            "UPDATE check_requests SET context_json=?1,outcome_json='{}' WHERE id='request'",
+            (legacy,),
+        )
+        .await
+        .unwrap();
+        db.write(|conn| Box::pin(async move { payloads::normalize(conn, "request").await }))
+            .await
+            .unwrap();
+        let restored = payloads::read_context(&db, "request")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&restored).unwrap(),
+            context
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT count(*) FROM check_requests WHERE id='request'
+                 AND context_json IS NULL AND outcome_json IS NULL",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(1)
+        );
+        let schema = SchemaMap::new([schema_rows(&db).await]);
+        let mut decoder = LogDecoder::new();
+        let read = || std::fs::read(db.logical_log_path()).unwrap();
+        let before = read();
+        assert_eq!(decoder.feed(&before, 0).unwrap(), Pending::None);
+        let before = attribute(decoder.tally(), &schema, 1);
+        let table = |a: &Attribution, name: &str| {
+            let t = a.tables.iter().find(|t| t.table == name).unwrap();
+            (t.upserts, t.total_bytes)
+        };
+
+        db.execute(
+            "UPDATE check_requests SET diagnostic='waiting' WHERE id='request'",
+            (),
+        )
+        .await
+        .unwrap();
+        let bytes = read();
+        let offset = decoder.resume_offset();
+        assert_eq!(
+            decoder.feed(&bytes[offset as usize..], offset).unwrap(),
+            Pending::None
+        );
+        let status = attribute(decoder.tally(), &schema, 1);
+        assert_eq!(
+            table(&status, "check_request_payloads"),
+            table(&before, "check_request_payloads"),
+        );
+        let (old_count, old_bytes) = table(&before, "check_requests");
+        let (count, bytes) = table(&status, "check_requests");
+        assert_eq!(count - old_count, 1);
+        assert!(bytes - old_bytes < 4096);
+
+        db.write(|conn| {
+            Box::pin(async move { payloads::put(conn, "request", "recorded", "true").await })
+        })
+        .await
+        .unwrap();
+        let bytes = read();
+        let offset = decoder.resume_offset();
+        assert_eq!(
+            decoder.feed(&bytes[offset as usize..], offset).unwrap(),
+            Pending::None
+        );
+        let checkpoint = attribute(decoder.tally(), &schema, 1);
+        let (old_count, old_bytes) = table(&status, "check_request_payloads");
+        let (count, bytes) = table(&checkpoint, "check_request_payloads");
+        assert_eq!(count - old_count, 1);
+        assert!(bytes - old_bytes < 4096);
+    }
+
+    #[tokio::test]
     async fn attributes_a_real_sidecar_to_the_tables_that_wrote_it() {
         use crate::storage::DrainBudget;
         use std::time::Duration;

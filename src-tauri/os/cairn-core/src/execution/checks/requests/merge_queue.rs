@@ -1,6 +1,7 @@
 use super::*;
 use crate::execution::checks::CheckConsumer;
 use crate::fleet::MergeQueueReadinessFleetInternal as _;
+use cairn_db::storage::check_request_payloads::context_base;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,15 +225,16 @@ pub(crate) async fn open_lanes_compatible(
         let id = lane_request_id(batch_id, &original.lane_key);
         // WHY: A new resolution of the old SHA can read a newer Workspace configuration.
         // The request's environment key is only recorded for plans eligible for reuse.
+        let context = context_base("check_requests");
         let filed = db
             .query_opt(
                 format!(
-                    "SELECT suite, input_hash, context_json FROM check_requests
+                    "SELECT suite, input_hash, {context} FROM check_requests
                      WHERE project_id=?1 AND id=?2 AND merge_queue_batch_id=?3
                        AND merge_queue_lane=?4 AND commit_sha=?5 AND consumer='merge_queue'
                        AND state IN {OPEN_STATES} AND cancel_requested_by IS NULL
                        AND reuse_environment_hash IS NOT NULL
-                       AND input_hash IS NOT NULL AND context_json IS NOT NULL"
+                       AND input_hash IS NOT NULL AND {context} IS NOT NULL"
                 ),
                 (
                     project_id.to_string(),

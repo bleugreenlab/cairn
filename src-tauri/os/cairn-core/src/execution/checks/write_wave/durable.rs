@@ -647,12 +647,11 @@ mod tests {
     }
 
     async fn request_bytes(db: &LocalDb) -> i64 {
-        bytes(
-            db,
-            "SELECT length(context_json) FROM check_requests WHERE id=?1",
-            "settled",
-        )
-        .await
+        cairn_db::storage::check_request_payloads::read_context(db, "settled")
+            .await
+            .unwrap()
+            .unwrap()
+            .len() as i64
     }
 
     const SMALL_WAVE_BYTES: i64 = 8 * 1024;
@@ -912,13 +911,10 @@ mod tests {
         let retired = request_bytes(&db).await;
         assert!(retired < 1024, "{retired} of {settled} bytes");
         let kept: serde_json::Value = serde_json::from_str(
-            &db.query_text(
-                "SELECT context_json FROM check_requests WHERE id='settled'",
-                (),
-            )
-            .await
-            .unwrap()
-            .unwrap(),
+            &cairn_db::storage::check_request_payloads::read_context(&db, "settled")
+                .await
+                .unwrap()
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(kept["returned"]["identity"][0], "physical");

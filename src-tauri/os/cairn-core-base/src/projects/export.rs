@@ -2318,6 +2318,10 @@ mod tests {
              INSERT INTO write_check_waves(id, project_id, job_id, run_id, tool_use_id, driven_by, snapshot_json, created_at_ms)
                VALUES ('ours', 'project-delete', 'job-delete', 'run-delete', 't', 'r', '{}', 1),
                       ('theirs', 'project-other', 'job-other', 'run-other', 't', 'r', '{}', 1);
+             INSERT INTO check_requests(id, project_id, suite, consumer, requester_ref, priority, state, accepted_at_ms, state_since_ms, updated_ms)
+               VALUES ('other-check', 'project-other', 'check', 'requested', 'operator', 'review_check', 'queued', 1, 1, 1);
+             INSERT INTO check_request_payloads(request_id, slot, payload_json)
+               VALUES ('other-check', 'outcome', 'null');
              INSERT INTO branch_conflict_episodes(id, project_id, branch, source_head, base_head, paths_json, created_at)
                VALUES ('ours', 'project-delete', 'b', 's', 'm', '[]', 1),
                       ('theirs', 'project-other', 'b', 's', 'm', '[]', 1);
@@ -2350,6 +2354,12 @@ mod tests {
         };
         assert_eq!(ids("run_batch_requests", "request_id"), [json!("ours")]);
         assert_eq!(ids("write_check_waves", "id"), [json!("ours")]);
+        assert_eq!(
+            read_jsonl(&destination.join("tables/check_request_payloads.jsonl")),
+            [
+                json!({"request_id": "recorded-handle-delete", "slot": "outcome", "payload_json": "{}"})
+            ]
+        );
         assert_eq!(ids("branch_conflict_episodes", "id"), [json!("ours")]);
         assert_eq!(
             ids("metrics", "alert_coverage_started_at_ms"),

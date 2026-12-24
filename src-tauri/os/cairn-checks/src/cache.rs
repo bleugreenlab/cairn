@@ -3,6 +3,7 @@ use crate::failure::CheckFailureKind;
 use cairn_config::project_settings::CheckCommand;
 use cairn_config::project_source::ConfigRevision;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_db::storage::check_request_payloads;
 use cairn_db::turso::{params, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -3134,18 +3135,21 @@ async fn attach_manual_check_observation_conn(
     let Some(handle) = handle else {
         return Ok(HandleAttachment::NoHandle);
     };
+    let outcome = check_request_payloads::outcome("check_requests");
     let changed = cairn_db::storage::merge_queue::check_request_change_conn(
         conn,
-        "UPDATE check_requests
+        format!(
+            "UPDATE check_requests
          SET observation_id=?3,commit_sha=?4,tree_hash=?5,input_hash=?6,disposition=?7
          WHERE project_id=?1 AND id=?2
-           AND (outcome_json IS NULL OR
+           AND ({outcome} IS NULL OR
                 (observation_id IS NULL AND commit_sha=?4 AND tree_hash=?5 AND input_hash=?6))
            AND (observation_id IS NULL OR observation_id=?3)
            AND (input_hash IS NULL OR input_hash=?6)
            AND EXISTS (SELECT 1 FROM check_result_observations
                         WHERE project_id=?1 AND id=?3 AND input_hash=?6
-                          AND check_name=check_requests.suite)",
+                          AND check_name=check_requests.suite)"
+        ),
         params![
             project_id,
             handle,
@@ -7004,10 +7008,14 @@ pub mod tests {
             observation("other-source", "commit-1", "env-a"),
         )
         .unwrap();
-        db.execute_script(
-            "UPDATE check_requests SET outcome_json='{\"settled\":true}'
-             WHERE id='settled-handle';",
-        )
+        db.write(|conn| {
+            Box::pin(check_request_payloads::put(
+                conn,
+                "settled-handle",
+                check_request_payloads::OUTCOME,
+                r#"{"settled":true}"#,
+            ))
+        })
         .await
         .unwrap();
 
@@ -7085,7 +7093,10 @@ pub mod tests {
         }
         let saved = db
             .query_one(
-                "SELECT observation_id,outcome_json FROM check_requests WHERE id='settled-handle'",
+                format!(
+                    "SELECT observation_id,{} FROM check_requests WHERE id='settled-handle'",
+                    check_request_payloads::outcome("check_requests"),
+                ),
                 (),
                 |row| Ok((row.text(0)?, row.text(1)?)),
             )

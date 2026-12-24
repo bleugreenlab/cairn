@@ -1190,12 +1190,25 @@ async fn oversized_settled_check_requests_go_in_pages_of_a_few_megabytes() {
             3 << 20,
         )
         .await;
+        if id != "a" {
+            db.write(move |conn| {
+                Box::pin(async move {
+                    crate::storage::check_request_payloads::normalize(conn, id).await
+                })
+            })
+            .await
+            .unwrap();
+        }
     }
 
     let report = run(&db, UNBOUNDED, &[Eviction::SettledCheckRequests]).await;
 
     assert_eq!(report.end, PassEnd::Complete, "{report}");
     assert_eq!(count(&db, "SELECT COUNT(*) FROM check_requests").await, 0);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM check_request_payloads").await,
+        0
+    );
     let rule = &report.rules[0];
     assert_eq!((rule.rows, rule.pages), (3, 3), "{report}");
     assert!(rule.bytes >= 9 << 20, "{report}");
@@ -3961,7 +3974,7 @@ async fn an_unchecked_parent_names_every_child_in_the_schema() {
     }
 }
 
-const ONE_PER_PARENT_IN_USE: &[(&str, &str, &str)] = &[
+const BOUNDED_PER_PARENT_IN_USE: &[(&str, &str, &str)] = &[
     (
         "agent_waits",
         "prompts",
@@ -3976,6 +3989,11 @@ const ONE_PER_PARENT_IN_USE: &[(&str, &str, &str)] = &[
         "issue_filing_lookups",
         "issue_filing_candidates",
         "a filing receipt names at most three candidates",
+    ),
+    (
+        "check_requests",
+        "check_request_payloads",
+        "a request owns at most nine schema-enforced, individually unique slots",
     ),
 ];
 
@@ -4000,7 +4018,7 @@ async fn every_cascade_from_a_retention_delete_is_paged_or_one_per_parent() {
                 .iter()
                 .any(|named| named.table == child && named.column == column)
         });
-        let in_use = ONE_PER_PARENT_IN_USE
+        let in_use = BOUNDED_PER_PARENT_IN_USE
             .iter()
             .any(|(p, c, _)| p == parent && c == child);
         if !paged && !in_use && !unique_alone(&db, child, column).await {

@@ -2,6 +2,7 @@ mod blocking;
 pub mod check_in_risk;
 pub mod check_passes;
 pub mod check_promotions;
+pub mod check_request_payloads;
 pub mod check_transports;
 mod commit_watch;
 mod context_tokens;

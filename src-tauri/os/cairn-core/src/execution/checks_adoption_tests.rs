@@ -788,12 +788,34 @@ async fn a_runner_shutting_down_leaves_an_adopted_request_running_for_the_next()
     use crate::execution::checks::requests;
     let home = tempfile::tempdir().unwrap();
     let (orch, id) = requested_lane(home.path()).await;
+    let legacy_context = r#"{"sealed":"legacy context"}"#;
+    orch.db
+        .local
+        .execute(
+            "UPDATE check_requests SET context_json=?1 WHERE id=?2",
+            (legacy_context, id.clone()),
+        )
+        .await
+        .unwrap();
     let _frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
     requests::rearm_at_boot(&orch).await;
     assert!(
         requests::driving_for_test(&id),
         "the request re-bound to its lane"
     );
+    let payload = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT r.context_json,p.payload_json FROM check_requests r
+           JOIN check_request_payloads p ON p.request_id=r.id AND p.slot='context'
+          WHERE r.id=?1",
+            (id.clone(),),
+            |row| Ok((row.get::<Option<String>>(0)?, row.get::<String>(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(payload, Some((None, legacy_context.to_string())));
     orch.fleet.begin_runner_shutdown();
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while requests::driving_for_test(&id) {
@@ -1909,7 +1931,8 @@ async fn shared_manual_grant(
         if cancelled_manual {
             cairn_core_base::storage::run_db_blocking(|| async {
                 assert_eq!(probe_db.query_opt(
-                    "SELECT COUNT(*) FROM check_requests WHERE project_id='p' AND outcome_json=?1",
+                    format!("SELECT COUNT(*) FROM check_requests WHERE project_id='p' AND {}=?1",
+                        cairn_db::storage::check_request_payloads::outcome("check_requests")),
                     (r#"{"cancelled":true}"#.to_string(),), |row| row.i64(0),
                 ).await.map_err(|e| e.to_string())?, Some(1),
                     "adoption must preserve the original manual cancellation response");
@@ -2876,8 +2899,8 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
         .db
         .local
         .execute_script(
-            "CREATE TRIGGER reject_returned_delta BEFORE UPDATE OF context_json ON check_requests
-         WHEN json_type(NEW.context_json,'$.returned')='object'
+            "CREATE TRIGGER reject_returned_delta BEFORE INSERT ON check_request_payloads
+         WHEN NEW.slot='returned'
          BEGIN SELECT RAISE(ABORT,'reject returned delta checkpoint'); END;",
         )
         .await
@@ -2926,7 +2949,7 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
         .db
         .local
         .query_text(
-            "SELECT json_extract(context_json,'$.returned') FROM check_requests WHERE id=?1 AND json_type(context_json,'$.returned')='object'",
+            "SELECT payload_json FROM check_request_payloads WHERE request_id=?1 AND slot='returned'",
             (id.clone(),),
         )
         .await
@@ -2978,7 +3001,7 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
         loop {
             let mut changed=requests::subscribe_settlements();
             if let Some(raw)=local.query_text(
-                "SELECT json_extract(context_json,'$.returned') FROM check_requests WHERE id=?1 AND json_type(context_json,'$.returned')='object'",(id.clone(),)).await.unwrap() {
+                "SELECT payload_json FROM check_request_payloads WHERE request_id=?1 AND slot='returned'",(id.clone(),)).await.unwrap() {
                 break serde_json::from_str::<serde_json::Value>(&raw).unwrap();
             }
             let _=tokio::time::timeout(std::time::Duration::from_millis(200),changed.changed()).await;

@@ -336,6 +336,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("check_transport_payloads", "project_id = ?1"),
     spec("check_transport_pins", "project_id = ?1"),
     spec("check_requests", "project_id = ?1"),
+    spec("check_request_payloads", "request_id IN (SELECT id FROM check_requests WHERE project_id = ?1)"),
     spec("check_transport_owners", "project_id = ?1"),
     spec("check_test_results", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
     spec("check_observation_relabels", "project_id = ?1 OR observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
@@ -728,6 +729,8 @@ pub(super) mod tests {
             INSERT INTO check_requests(id, project_id, observation_id, suite, consumer, requester_ref, priority, state, accepted_at_ms, state_since_ms, updated_ms)
               VALUES ('recorded-handle-delete', 'project-delete', 'observation-delete', 'check', 'requested', 'operator', 'review_check', 'recorded', 1, 1, 1),
                      ('unrecorded-handle-delete', 'project-delete', NULL, 'check', 'requested', 'operator', 'review_check', 'queued', 1, 1, 1);
+            INSERT INTO check_request_payloads(request_id, slot, payload_json)
+              VALUES ('recorded-handle-delete', 'outcome', '{}');
             INSERT INTO check_test_results(observation_id, test_id, status, flaky)
               VALUES ('observation-delete', 'test', 'passed', 0);
             INSERT INTO check_deferred_tests(observation_id, test_id, duration_ms)
@@ -1547,6 +1550,7 @@ pub(super) mod tests {
             .await
             .unwrap();
 
+        assert_eq!(count_rows(&db, "check_request_payloads").await, 0);
         let kept: Vec<&str> = futures_util::future::join_all(
             LEDGERS
                 .iter()

@@ -55,7 +55,10 @@ pub(crate) const OPEN_STATES: &str = "('accepted','queued','granted','running')"
 
 const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,consumer,
     requester_ref,requester_job_id,state,commit_sha,request_id,executor,diagnostic,held_by,held_at_ms,
-    held_count,pinned_executor,waiting_to_learn,observation_id,outcome_json,evidence,cancel_requested_by,
+    held_count,pinned_executor,waiting_to_learn,observation_id,
+    coalesce((SELECT p.payload_json FROM check_request_payloads p
+               WHERE p.request_id=check_requests.id AND p.slot='outcome'),outcome_json),
+    evidence,cancel_requested_by,
     accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason,
     merge_queue_batch_id,merge_queue_lane,merge_queue_recovery,merge_queue_isolation";
 
@@ -1241,7 +1244,6 @@ async fn accept_row(
                 cairn_common::wire_vocabulary::CellPriority::AgentInteractive =>
                     "agent_interactive",
             },
-            context.map(str::to_string),
             spec.cadence,
             spec.selection.stored(),
             filing_sha.clone(),
@@ -1263,10 +1265,12 @@ async fn accept_row(
         let requester = spec.requester_job_id.clone();
         let owner = (spec.project_id.clone(), id.clone(), transport.clone());
         let paced_origin = spec.paced_origin;
+        let context = context.map(str::to_owned);
         let inserted = db
             .write(move |conn| {
                 let (values, requester) = (values.clone(), requester.clone());
                 let (project_id, id, transport) = owner.clone();
+                let context = context.clone();
                 let open_key = open_key.clone();
                 let filing_sha = accepted_filing_sha.clone();
                 Box::pin(async move {
@@ -1274,15 +1278,18 @@ async fn accept_row(
                             conn,
                             "INSERT INTO check_requests(id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,
                                 consumer,requester_ref,requester_job_id,priority,state,commit_sha,pinned_executor,
-                                open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence,selection,filing_sha,
+                                open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,cadence,selection,filing_sha,
                                 filed_at_own_head,paced_origin,merge_queue_batch_id,merge_queue_lane,merge_queue_recovery,
                                 merge_queue_isolation, cache_provenance_json)
-                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20,?21,?22,
-                                ?23,?24,?25,?26,?27)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20,?21,
+                                ?22,?23,?24,?25,?26)
                              ON CONFLICT DO NOTHING",
                             values,
                         )
                         .await?;
+                    if let (true, Some(context)) = (inserted > 0, context.as_deref()) {
+                        cairn_db::storage::check_request_payloads::put_context(conn, &id, context).await?;
+                    }
                     if let (true, Some(job)) = (inserted > 0, requester.as_deref()) {
                         let _ = cairn_db::stored_status::jobs::add_open_check_requests(conn, job, 1)
                             .await?;
@@ -2045,27 +2052,25 @@ async fn settle_row(
                 let (outcome, evidence, observation_id) =
                     (outcome.clone(), evidence.clone(), observation_id.clone());
                 Box::pin(async move {
+                    use cairn_db::storage::check_request_payloads as payloads;
+                    payloads::normalize(conn, &id).await?;
                     let settled = cairn_db::storage::merge_queue::check_request_change_conn(
                         conn,
                         format!(
-                            "UPDATE check_requests SET state=?2,outcome_json=?3,evidence=?4,open_key=NULL,
-                                context_json={},
+                            "UPDATE check_requests SET state=?2,evidence=?3,open_key=NULL,
                                 observation_id=(
                                     SELECT o.id FROM check_result_observations o
-                                     WHERE o.project_id=?6 AND o.id=COALESCE(?5,check_requests.observation_id)
+                                     WHERE o.project_id=?5 AND o.id=COALESCE(?4,check_requests.observation_id)
                                        AND o.check_name=check_requests.suite AND o.input_hash=check_requests.input_hash),
-                                waiting_to_learn=NULL,state_since_ms=?7,updated_ms=?7
+                                waiting_to_learn=NULL,state_since_ms=?6,updated_ms=?6
                               WHERE id=?1 AND state IN {OPEN_STATES}
-                                AND (?5 IS NULL OR EXISTS (
+                                AND (?4 IS NULL OR EXISTS (
                                     SELECT 1 FROM check_result_observations o
-                                     WHERE o.project_id=?6 AND o.id=?5 AND o.check_name=check_requests.suite
-                                       AND o.input_hash=check_requests.input_hash))",
-                            planned::SETTLED_CONTEXT,
+                                     WHERE o.project_id=?5 AND o.id=?4 AND o.check_name=check_requests.suite AND o.input_hash=check_requests.input_hash))"
                         ),
                         cairn_db::turso::params![
                             id.as_str(),
                             state,
-                            outcome.as_str(),
                             evidence,
                             observation_id,
                             project_id.as_str(),
@@ -2073,6 +2078,10 @@ async fn settle_row(
                         ],
                     )
                     .await?;
+                    if settled > 0 {
+                        payloads::put(conn, &id, payloads::OUTCOME, &outcome).await?;
+                        planned::strip_request_transport(conn, &id).await?;
+                    }
                     if let (true, Some(job)) = (settled > 0, requester.as_deref()) {
                         let _ = cairn_db::stored_status::jobs::add_open_check_requests(conn, job, -1)
                             .await?;
@@ -2454,12 +2463,18 @@ pub(crate) async fn rearm_at_boot(orch: &Orchestrator) {
         let rows = match db
             .query_all(
                 format!(
-                    "SELECT {ROW_COLUMNS} FROM check_requests
+                    "SELECT {ROW_COLUMNS}, context_json IS NOT NULL OR outcome_json IS NOT NULL
+                       FROM check_requests
                       WHERE state IN {OPEN_STATES} AND COALESCE(driven_by,?1)=?1
                       ORDER BY accepted_at_ms"
                 ),
                 (this_runner(),),
-                CheckRequestRow::from_row,
+                |row| {
+                    Ok((
+                        CheckRequestRow::from_row(row)?,
+                        row.i64(ROW_COLUMN_COUNT)? != 0,
+                    ))
+                },
             )
             .await
         {
@@ -2469,7 +2484,25 @@ pub(crate) async fn rearm_at_boot(orch: &Orchestrator) {
                 continue;
             }
         };
-        for row in rows {
+        for (row, legacy) in rows {
+            if legacy {
+                let request_id = row.id.clone();
+                if let Err(error) = db
+                    .write(move |conn| {
+                        let request_id = request_id.clone();
+                        Box::pin(async move {
+                            cairn_db::storage::check_request_payloads::normalize(conn, &request_id)
+                                .await
+                        })
+                    })
+                    .await
+                {
+                    log::error!(
+                        "check request {} could not be normalized at boot; rearming from inline data: {error}",
+                        row.id
+                    );
+                }
+            }
             rearm(orch, &db, row).await;
         }
         planned::rearm_deliveries(orch, &db).await;

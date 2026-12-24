@@ -1,6 +1,9 @@
 use super::requests::seat::RequestedSeat;
 use super::*;
 use cairn_config::project_source::ConfigRevision;
+use cairn_db::storage::check_request_payloads::{context_base, normalize, put_context};
+use cairn_db::storage::merge_queue::check_request_change_conn;
+use cairn_db::turso::IntoParams;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -548,7 +551,10 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     let (request_id, recorded_context, provenance, pin_bump) = if let Some(number) = request_number
     {
         let record = db.query_opt(
-            "SELECT id, context_json, cache_provenance_json, cadence FROM check_requests WHERE project_id=?1 AND number=?2",
+            format!(
+                "SELECT id, {}, cache_provenance_json, cadence FROM check_requests WHERE project_id=?1 AND number=?2",
+                context_base("check_requests"),
+            ),
             cairn_db::turso::params![project_id.as_str(), number as i64],
             |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?, row.opt_text(3)?)),
         ).await.map_err(|error| error.to_string())?;
@@ -1603,27 +1609,52 @@ pub(super) async fn record_request_resolution(
     } else {
         String::new()
     };
-    let updated = cairn_db::storage::merge_queue::write_check_request_change(
-            db,
-            format!(
-                "UPDATE check_requests SET context_json=?1,commit_sha=?4,tree_hash=?5,input_hash=?6,disposition='fresh',
-                    reuse_environment_hash=?9,seat=COALESCE(?10,seat),seat_reason=COALESCE(?11,seat_reason),
-                    state=CASE WHEN state='accepted' THEN 'queued' ELSE state END,
-                    queued_at_ms=COALESCE(queued_at_ms,?7),updated_ms=?7
-             WHERE project_id=?2 AND id=?3 AND (commit_sha IS NULL OR commit_sha=?4)
-               AND (context_json IS NULL OR context_json=?1
-                    OR (?8=1 AND json_extract(context_json,'$.governing_revision') IS NULL)){open_only}"
-            ),
-            cairn_db::turso::params![
-                context, contract.context.project_id.as_str(), handle,
-                contract.context.commit_sha.as_str(), contract.context.tree_hash.as_str(),
-                contract.context.input_hash.as_str(), chrono::Utc::now().timestamp_millis(),
-                i64::from(matches!(contract.governing_revision, ConfigRevision::InTreeCommit(_))),
-                reuse_environment,
-                seat.map(|seat| seat.seat_code().to_string()),
-                seat.map(|seat| seat.reason.code().to_string()),
-            ],
-        )
+    let saved_context = context_base("check_requests");
+    let sql = format!(
+        "UPDATE check_requests SET commit_sha=?4,tree_hash=?5,input_hash=?6,disposition='fresh',
+            reuse_environment_hash=?9,seat=COALESCE(?10,seat),seat_reason=COALESCE(?11,seat_reason),
+            state=CASE WHEN state='accepted' THEN 'queued' ELSE state END,
+            queued_at_ms=COALESCE(queued_at_ms,?7),updated_ms=?7
+         WHERE project_id=?2 AND id=?3 AND (commit_sha IS NULL OR commit_sha=?4)
+           AND ({saved_context} IS NULL OR {saved_context}=?1
+                OR (?8=1 AND json_extract({saved_context},'$.governing_revision') IS NULL)){open_only}"
+    );
+    let params = cairn_db::turso::params![
+        context.as_str(),
+        contract.context.project_id.as_str(),
+        handle,
+        contract.context.commit_sha.as_str(),
+        contract.context.tree_hash.as_str(),
+        contract.context.input_hash.as_str(),
+        chrono::Utc::now().timestamp_millis(),
+        i64::from(matches!(
+            contract.governing_revision,
+            ConfigRevision::InTreeCommit(_)
+        )),
+        reuse_environment,
+        seat.map(|seat| seat.seat_code().to_string()),
+        seat.map(|seat| seat.reason.code().to_string()),
+    ]
+    .into_params()
+    .map_err(|error| format!("could not persist check request context: {error}"))?;
+    let handle_id = handle.to_string();
+    let updated = db
+        .write(move |conn| {
+            let (sql, params, handle_id, context) = (
+                sql.clone(),
+                params.clone(),
+                handle_id.clone(),
+                context.clone(),
+            );
+            Box::pin(async move {
+                let updated = check_request_change_conn(conn, sql, params).await?;
+                if updated == 1 {
+                    normalize(conn, &handle_id).await?;
+                    put_context(conn, &handle_id, &context).await?;
+                }
+                Ok(updated)
+            })
+        })
         .await
         .map_err(|error| format!("could not persist check request context: {error}"))?;
     if updated != 1 && seat.is_some() {
@@ -1657,7 +1688,10 @@ pub(crate) async fn recorded_request_capture(
 ) -> Option<CheckCapture> {
     let context = db
         .query_opt_text(
-            "SELECT context_json FROM check_requests WHERE project_id=?1 AND id=?2",
+            format!(
+                "SELECT {} FROM check_requests WHERE project_id=?1 AND id=?2",
+                context_base("check_requests"),
+            ),
             (project_id.to_string(), handle.to_string()),
         )
         .await
@@ -2496,7 +2530,7 @@ pub(crate) async fn recover_manual_check_result(
     let handle = handle.to_string();
     let (mut result, machine, context) = db.read(move |conn| Box::pin(async move {
         let mut rows = conn.query(
-            "SELECT h.commit_sha,h.tree_hash,h.input_hash,h.disposition,h.context_json,
+            format!("SELECT h.commit_sha,h.tree_hash,h.input_hash,h.disposition,{},
                     o.id,o.number,o.check_name,o.environment_fingerprint,o.reusable,o.ran_at,
                     o.exit_code,o.verdict,o.failure_kind,o.verdict_result_json,o.output_tail,o.duration_ms,
                     o.executor_id,o.verdict_platform,o.toolchain_fingerprint
@@ -2508,7 +2542,7 @@ pub(crate) async fn recover_manual_check_result(
                      WHERE p.project_id=h.project_id AND p.publication_id=h.publication_id
                        AND p.publication_id IS NOT NULL
                 ))
-              WHERE h.project_id=?1 AND h.id=?2",
+              WHERE h.project_id=?1 AND h.id=?2", context_base("h")),
             cairn_db::turso::params![project, handle],
         ).await?;
         let row = rows.next().await?.ok_or_else(|| cairn_core_base::storage::DbError::internal(

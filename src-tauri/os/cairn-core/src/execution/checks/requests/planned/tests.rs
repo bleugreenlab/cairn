@@ -170,7 +170,7 @@ async fn context_bytes(orch: &Orchestrator, id: &str) -> i64 {
     orch.db
         .local
         .query_one(
-            "SELECT length(context_json) FROM check_requests WHERE id=?1",
+            "SELECT coalesce(length(context_json),0) + coalesce((SELECT sum(length(payload_json)) FROM check_request_payloads WHERE request_id=?1 AND slot<>'outcome'),0) FROM check_requests WHERE id=?1",
             (id.to_string(),),
             |row| row.i64(0),
         )
@@ -312,7 +312,7 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
         .db
         .local
         .query_text(
-            "SELECT context_json FROM check_requests WHERE id=?1",
+            "SELECT payload_json FROM check_request_payloads WHERE request_id=?1 AND slot='context'",
             (id.clone(),),
         )
         .await
@@ -406,6 +406,63 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
             .unwrap()
             .0,
         "physical"
+    );
+}
+
+#[tokio::test]
+async fn relocated_checkpoints_replay_despite_different_object_key_order() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = accepted(&orch, "wave:fixer", WriteLanePhase::Fixer).await;
+    let db = &orch.db.local;
+    let raw = payloads::read_context(db, &id).await.unwrap().unwrap();
+    let observation = cairn_domain::RecordedCheckObservation {
+        id: "observation".into(),
+        number: 1,
+        ran_at: 1,
+        environment_fingerprint: "environment".into(),
+        executor_id: None,
+        reusable: true,
+    };
+    let terminal = terminal();
+    fn sorted(value: &impl Serialize) -> String {
+        let fields: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap();
+        serde_json::to_string(&fields).unwrap()
+    }
+    let local = sorted(&observation);
+    let answer = sorted(&terminal);
+    assert_ne!(local, serde_json::to_string(&observation).unwrap());
+    assert_ne!(answer, serde_json::to_string(&terminal).unwrap());
+    db.execute(
+        "DELETE FROM check_request_payloads WHERE request_id=?1",
+        (id.clone(),),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE check_requests SET context_json=json_set(?2,'$.local_observation',json(?3),
+             '$.terminal',json(?4),'$.recorded',json('false')) WHERE id=?1",
+        (id.clone(), raw, local, answer),
+    )
+    .await
+    .unwrap();
+    let request = id.clone();
+    db.write(move |conn| {
+        let request = request.clone();
+        Box::pin(async move { payloads::normalize(conn, &request).await })
+    })
+    .await
+    .unwrap();
+    checkpoint(db, &id, "local_observation", &observation)
+        .await
+        .unwrap();
+    checkpoint(db, &id, "terminal", &terminal).await.unwrap();
+    assert!(!context(db, &id).await.unwrap().unwrap().recorded);
+    assert!(
+        checkpoint(db, &id, "terminal", &serde_json::json!({"different":true}))
+            .await
+            .unwrap_err()
+            .contains("different value")
     );
 }
 
@@ -1132,7 +1189,7 @@ async fn a_transient_error_is_retried_until_a_pass_succeeds() {
         .db
         .local
         .query_text(
-            "SELECT context_json FROM check_requests WHERE id=?1",
+            "SELECT payload_json FROM check_request_payloads WHERE request_id=?1 AND slot='context'",
             (id.clone(),),
         )
         .await
@@ -1141,7 +1198,7 @@ async fn a_transient_error_is_retried_until_a_pass_succeeds() {
     orch.db
         .local
         .execute(
-            "UPDATE check_requests SET context_json='{\"write_lane\":0}' WHERE id=?1",
+            "UPDATE check_request_payloads SET payload_json='{\"write_lane\":0}' WHERE request_id=?1 AND slot='context'",
             (id.clone(),),
         )
         .await
@@ -1166,8 +1223,16 @@ async fn a_transient_error_is_retried_until_a_pass_succeeds() {
     orch.db
         .local
         .execute(
-            "UPDATE check_requests SET context_json=?2,cancel_requested_by='operator' WHERE id=?1",
+            "UPDATE check_request_payloads SET payload_json=?2 WHERE request_id=?1 AND slot='context'",
             (id.clone(), readable),
+        )
+        .await
+        .unwrap();
+    orch.db
+        .local
+        .execute(
+            "UPDATE check_requests SET cancel_requested_by='operator' WHERE id=?1",
+            (id.clone(),),
         )
         .await
         .unwrap();
@@ -1227,7 +1292,8 @@ async fn assert_rows_small(orch: &Orchestrator, ids: &[String], step: &str) {
         .db
         .local
         .query_one(
-            "SELECT count(*) FROM check_requests WHERE instr(context_json,'bbbbbbbbbbbbbbbb')>0",
+            "SELECT (SELECT count(*) FROM check_requests WHERE instr(context_json,'bbbbbbbbbbbbbbbb')>0)
+                    + (SELECT count(*) FROM check_request_payloads WHERE instr(payload_json,'bbbbbbbbbbbbbbbb')>0)",
             (),
             |row| row.i64(0),
         )

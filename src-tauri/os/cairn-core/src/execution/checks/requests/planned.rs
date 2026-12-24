@@ -345,37 +345,101 @@ struct Fold {
     unpublished: Option<String>,
 }
 
-pub(crate) const SETTLED_CONTEXT: &str = "CASE WHEN consumer='write' \
-     THEN json_remove(context_json,'$.write_lane.transport','$.write_lane.transport_ref') \
-     ELSE context_json END";
-
-const RETIRED_CONTEXT: &str = "json_remove(context_json,'$.write_lane.transport',\
-     '$.write_lane.transport_ref','$.returned.results','$.returned.delta','$.fold','$.terminal','$.local_observation')";
-
-const RETIRABLE: &str = "(json_type(context_json,'$.write_lane.transport') IS NOT NULL \
-     OR json_type(context_json,'$.write_lane.transport_ref') IS NOT NULL \
-     OR json_type(context_json,'$.returned.results') IS NOT NULL \
-     OR json_type(context_json,'$.returned.delta') IS NOT NULL \
-     OR json_type(context_json,'$.fold') IS NOT NULL \
-     OR json_type(context_json,'$.terminal') IS NOT NULL)";
+use cairn_db::storage::check_request_payloads as payloads;
 
 const SETTLED_STATES: &str = "('recorded','failed','cancelled','lost')";
+
+pub(crate) async fn strip_request_transport(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    id: &str,
+) -> cairn_core_base::storage::DbResult<()> {
+    conn.execute(
+        "UPDATE check_request_payloads SET payload_json=json_remove(payload_json,
+             '$.write_lane.transport','$.write_lane.transport_ref')
+         WHERE request_id=?1 AND slot='context' AND
+             (json_type(payload_json,'$.write_lane.transport') IS NOT NULL
+              OR json_type(payload_json,'$.write_lane.transport_ref') IS NOT NULL)",
+        (id,),
+    )
+    .await?;
+    Ok(())
+}
+
+fn retirable(allow_retirement: &str) -> String {
+    let base = payloads::context_base("check_requests");
+    format!(
+        "(json_type({base},'$.write_lane.transport') IS NOT NULL
+          OR json_type({base},'$.write_lane.transport_ref') IS NOT NULL
+          OR (({allow_retirement}) AND (
+              json_type(context_json,'$.returned.results') IS NOT NULL
+              OR json_type(context_json,'$.returned.delta') IS NOT NULL
+              OR json_type(context_json,'$.fold') IS NOT NULL
+              OR json_type(context_json,'$.terminal') IS NOT NULL
+              OR EXISTS(SELECT 1 FROM check_request_payloads p WHERE p.request_id=check_requests.id AND
+                  (p.slot IN ('fold','terminal') OR (p.slot='returned' AND
+                       (json_type(p.payload_json,'$.results') IS NOT NULL
+                        OR json_type(p.payload_json,'$.delta') IS NOT NULL)))))))"
+    )
+}
+
+const NO_PENDING_WAVE: &str = "NOT EXISTS(SELECT 1 FROM write_check_waves w
+                         WHERE w.job_id=check_requests.subject_job_id AND w.delivered=0)";
+
+async fn retire_context(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    id: &str,
+    retire_checkpoints: bool,
+) -> cairn_core_base::storage::DbResult<()> {
+    payloads::normalize(conn, id).await?;
+    strip_request_transport(conn, id).await?;
+    if retire_checkpoints {
+        // WHY: Checkpoint writers also write the parent, so retirement conflicts with a racing checkpoint even when its slot does not exist yet.
+        conn.execute(
+            "UPDATE check_requests SET updated_ms=updated_ms WHERE id=?1",
+            (id,),
+        )
+        .await?;
+        conn.execute(
+            "DELETE FROM check_request_payloads WHERE request_id=?1
+             AND slot IN ('fold','terminal','local_observation')",
+            (id,),
+        )
+        .await?;
+        conn.execute(
+            "UPDATE check_request_payloads SET payload_json=json_remove(payload_json,'$.results','$.delta')
+             WHERE request_id=?1 AND slot='returned'
+               AND (json_type(payload_json,'$.results') IS NOT NULL
+                 OR json_type(payload_json,'$.delta') IS NOT NULL)",
+            (id,),
+        ).await?;
+    }
+    Ok(())
+}
 
 pub(crate) async fn retire_settled_requests(
     conn: &cairn_core_base::storage::TrackedConnection,
     job: &str,
 ) -> cairn_core_base::storage::DbResult<u64> {
-    Ok(conn
-        .execute(
+    let mut rows = conn
+        .query(
             &format!(
-                "UPDATE check_requests SET context_json={RETIRED_CONTEXT}
-                  WHERE subject_job_id=?1 AND state IN {SETTLED_STATES} AND consumer='write'
-                    AND NOT EXISTS(SELECT 1 FROM write_check_waves WHERE job_id=?1 AND delivered=0)
-                    AND {RETIRABLE}"
+                "SELECT id FROM check_requests
+          WHERE subject_job_id=?1 AND state IN {SETTLED_STATES} AND consumer='write'
+            AND {NO_PENDING_WAVE} AND {}",
+                retirable("1")
             ),
-            (job.to_string(),),
+            (job,),
         )
-        .await?)
+        .await?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await? {
+        ids.push(row.text(0)?);
+    }
+    drop(rows);
+    for id in &ids {
+        retire_context(conn, id, true).await?;
+    }
+    Ok(ids.len() as u64)
 }
 
 const BACKLOG_WRITE_ROWS: usize = 2;
@@ -427,36 +491,35 @@ async fn compact_settled_rows(db: &LocalDb, rowids: &[i64]) -> Result<u64, Strin
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
+    let eligible = retirable(NO_PENDING_WAVE);
     let matched = format!(
-        "rowid IN ({list}) AND consumer='write' AND state IN {SETTLED_STATES} AND {RETIRABLE}"
+        "rowid IN ({list}) AND consumer='write' AND state IN {SETTLED_STATES} AND {eligible}"
     );
     db.write(move |conn| {
         let matched = matched.clone();
         Box::pin(async move {
             let mut rows = conn
-                .query(&format!("SELECT rowid FROM check_requests WHERE {matched}"), ())
+                .query(
+                    &format!(
+                        "SELECT rowid,id,{NO_PENDING_WAVE} FROM check_requests WHERE {matched}"
+                    ),
+                    (),
+                )
                 .await?;
             let mut settled = Vec::new();
             while let Some(row) = rows.next().await? {
-                settled.push(row.i64(0)?);
+                settled.push((row.i64(0)?, row.text(1)?, row.i64(2)? != 0));
             }
             drop(rows);
             if settled.is_empty() {
                 return Ok(0);
             }
-            check_transports::release_owner_rows(conn, "check_requests", &settled).await?;
-            Ok(conn.execute(
-                &format!(
-                    "UPDATE check_requests SET context_json=CASE
-                         WHEN EXISTS(SELECT 1 FROM write_check_waves w
-                                      WHERE w.job_id=check_requests.subject_job_id AND w.delivered=0)
-                         THEN json_remove(context_json,'$.write_lane.transport','$.write_lane.transport_ref')
-                         ELSE {RETIRED_CONTEXT} END
-                      WHERE {matched}"
-                ),
-                (),
-            )
-            .await?)
+            let rowids: Vec<_> = settled.iter().map(|(rowid, _, _)| *rowid).collect();
+            check_transports::release_owner_rows(conn, "check_requests", &rowids).await?;
+            for (_, id, retire) in &settled {
+                retire_context(conn, id, *retire).await?;
+            }
+            Ok(settled.len() as u64)
         })
     })
     .await
@@ -474,13 +537,9 @@ fn filing_id(_project_id: &str, key: &str) -> String {
 }
 
 async fn context(db: &LocalDb, id: &str) -> Result<Option<Context>, String> {
-    let value = db
-        .query_opt_text(
-            "SELECT context_json FROM check_requests WHERE id=?1",
-            (id.to_string(),),
-        )
+    let value = payloads::read_context(db, id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.to_string())?;
     parse_context(id, value.as_deref())
 }
 
@@ -527,15 +586,28 @@ impl Lane {
 async fn lane_state(db: &LocalDb, id: &str) -> Result<Option<Lane>, String> {
     let row = db
         .query_opt(
-            "SELECT context_json,state,evidence FROM check_requests WHERE id=?1",
+            format!(
+                "SELECT {},{},state,evidence FROM check_requests WHERE id=?1",
+                payloads::context_base("check_requests"),
+                payloads::checkpoints("check_requests")
+            ),
             (id.to_string(),),
-            |row| Ok((row.opt_text(0)?, row.text(1)?, row.opt_text(2)?)),
+            |row| {
+                Ok((
+                    row.opt_text(0)?,
+                    row.opt_text(1)?,
+                    row.text(2)?,
+                    row.opt_text(3)?,
+                ))
+            },
         )
         .await
         .map_err(|e| e.to_string())?;
-    let Some((context, state, evidence)) = row else {
+    let Some((base, checkpoints, state, evidence)) = row else {
         return Ok(None);
     };
+    let context = payloads::assemble(base, checkpoints.as_deref().unwrap_or("{}"))
+        .map_err(|error| error.to_string())?;
     Ok(parse_context(id, context.as_deref())?.map(|context| Lane {
         context,
         state,
@@ -550,10 +622,53 @@ async fn checkpoint(
     value: &impl Serialize,
 ) -> Result<(), String> {
     let value = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    let updated = db.execute(
-        "UPDATE check_requests SET context_json=json_set(context_json,?2,json(?3)),updated_ms=?4 WHERE id=?1 AND json_type(context_json,'$.write_lane')='object' AND (json_type(context_json,?2) IS NULL OR json_type(context_json,?2)='null' OR json_extract(context_json,?2)=json_extract(?3,'$') OR ?2='$.recorded')",
-        cairn_db::turso::params![id,format!("$.{field}"),value,now_ms()]
-    ).await.map_err(|e| format!("checkpoint write request {id}: {e}"))?;
+    let request = id.to_owned();
+    let field = field.to_owned();
+    let updated = db
+        .write(move |conn| {
+            let (id, field, value) = (request.clone(), field.clone(), value.clone());
+            Box::pin(async move {
+                payloads::normalize(conn, &id).await?;
+                let mut changed = true;
+                if field != "recorded" {
+                    let mut rows = conn
+                        .query(
+                            "SELECT payload_json FROM check_request_payloads
+                             WHERE request_id=?1 AND slot=?2",
+                            (id.as_str(), field.as_str()),
+                        )
+                        .await?;
+                    if let Some(row) = rows.next().await? {
+                        let saved = row.text(0)?;
+                        let parse = |json: &str| {
+                            serde_json::from_str::<serde_json::Value>(json)
+                                .map_err(|error| cairn_db::storage::DbError::Row(error.to_string()))
+                        };
+                        if saved == value || parse(&saved)? == parse(&value)? {
+                            changed = false;
+                        } else if saved != "null" {
+                            return Err(cairn_db::storage::DbError::Row(format!(
+                                "{field} checkpoint already holds a different value"
+                            )));
+                        }
+                    }
+                }
+                let updated = conn
+                    .execute(
+                        "UPDATE check_requests SET updated_ms=?2 WHERE id=?1
+                         AND EXISTS(SELECT 1 FROM check_request_payloads p WHERE p.request_id=?1
+                            AND p.slot='context' AND json_type(p.payload_json,'$.write_lane')='object')",
+                        (id.as_str(), now_ms()),
+                    )
+                    .await?;
+                if updated == 1 && changed {
+                    payloads::put(conn, &id, &field, &value).await?;
+                }
+                Ok(updated)
+            })
+        })
+        .await
+        .map_err(|e| format!("checkpoint write request {id}: {e}"))?;
     if updated != 1 {
         return Err(format!(
             "write request {id} has no durable execution context"
@@ -1177,8 +1292,11 @@ async fn drive_inner(
     if c.final_recording.is_some() {
         cairn_db::storage::merge_queue::write_check_request_change(
             &db,
-            "UPDATE check_requests SET commit_sha=?2,tree_hash=?3,input_hash=?4
-              WHERE id=?1 AND outcome_json IS NULL AND observation_id IS NULL",
+            format!(
+                "UPDATE check_requests SET commit_sha=?2,tree_hash=?3,input_hash=?4
+              WHERE id=?1 AND {} IS NULL AND observation_id IS NULL",
+                payloads::outcome("check_requests")
+            ),
             cairn_db::turso::params![
                 id,
                 recording.evaluated_commit.as_str(),

@@ -3089,7 +3089,12 @@ fn exact_and_managed_requests_never_share_a_different_input_hash() {
             {
                 let (hash, context) = local
                     .query_one(
-                        "SELECT input_hash, context_json FROM check_requests WHERE id=?1",
+                        format!(
+                            "SELECT input_hash, {} FROM check_requests WHERE id=?1",
+                            cairn_db::storage::check_request_payloads::context_base(
+                                "check_requests"
+                            )
+                        ),
                         (filed.id.clone(),),
                         |row| Ok((row.text(0)?, row.text(1)?)),
                     )

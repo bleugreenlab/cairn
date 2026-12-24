@@ -11892,6 +11892,10 @@ pub struct LearnedResourceEstimate {
 /// The test fleet uses the same runner-local request-card observer as production.
 /// Production still emits the same wire messages and expects the same responses
 /// from older executors.
+///
+/// The runner stores check request answers separately from lifecycle rows and
+/// checks that stored answer before attaching a publication. Request and
+/// publication identities and executor messages are unchanged for older peers.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]

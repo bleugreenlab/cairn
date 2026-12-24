@@ -271,16 +271,21 @@ async fn register_manual_check_publications(
     project_id: String,
     publications: Vec<(String, String)>,
 ) -> Result<(), String> {
+    let outcome = cairn_db::storage::check_request_payloads::outcome("check_requests");
+    let sql = format!(
+        "UPDATE check_requests SET publication_id=?3
+         WHERE project_id=?1 AND id=?2
+           AND observation_id IS NULL AND {outcome} IS NULL"
+    );
     db.write(move |conn| {
         let project_id = project_id.clone();
         let publications = publications.clone();
+        let sql = sql.clone();
         Box::pin(async move {
             for (handle, publication_id) in publications {
                 let changed = cairn_db::storage::merge_queue::check_request_change_conn(
                     conn,
-                    "UPDATE check_requests SET publication_id=?3
-                     WHERE project_id=?1 AND id=?2
-                       AND observation_id IS NULL AND outcome_json IS NULL",
+                    &sql,
                     cairn_db::turso::params![project_id.as_str(), handle.as_str(), publication_id],
                 )
                 .await?;

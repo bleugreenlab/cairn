@@ -2011,6 +2011,7 @@ dependencies = [
  "grep-regex",
  "ignore",
  "log",
+ "rayon",
  "regex",
  "serde",
  "serde_json",

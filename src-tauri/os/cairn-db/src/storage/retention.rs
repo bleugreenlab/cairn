@@ -426,6 +426,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     evict("instinct_shadow_predictions", Eviction::OldInstinctPredictions).budget(64),
     evict("check_result_observations", Eviction::OldCheckObservations).budget(256),
     evict("check_requests", Eviction::SettledCheckRequests).budget(64),
+    owned("check_request_payloads", "check_requests"),
     evict("write_check_waves", Eviction::SettledCheckRequests).budget(32),
     evict("check_transport_owners", Eviction::UnownedCheckTransports).budget(4),
     evict("check_transport_pins", Eviction::UnownedCheckTransports).budget(1),
@@ -1068,6 +1069,8 @@ pub(crate) const QUEUE_ENTRY_ROWS: &str = "SELECT rowid, sequence, \
 pub(crate) const CHECK_REQUEST_WALK: &str = "SELECT rowid, consumer, state, state_since_ms, \
      accepted_at_ms, subject_job_id, coalesce(length(CAST(context_json AS BLOB)), 0) \
      + coalesce(length(CAST(outcome_json AS BLOB)), 0) \
+     + coalesce((SELECT sum(length(CAST(p.payload_json AS BLOB))) FROM check_request_payloads p \
+                  WHERE p.request_id=check_requests.id), 0) \
      FROM check_requests WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
 pub(crate) const WRITE_JOB_PENDING_WAVE: &str =
     "SELECT 1 FROM write_check_waves WHERE job_id = ?1 AND delivered = 0 LIMIT 1";

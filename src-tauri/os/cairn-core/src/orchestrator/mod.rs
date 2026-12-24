@@ -2052,7 +2052,7 @@ impl Orchestrator {
         OrchestratorBuilder::new(db, services, config_dir, surfaces)
     }
 
-    pub fn project_overlays(&self) -> &cairn_core_base::git::overlay::ProjectOverlayRegistry {
+    pub fn project_overlays(&self) -> &Arc<cairn_core_base::git::overlay::ProjectOverlayRegistry> {
         &self.project_overlays
     }
 

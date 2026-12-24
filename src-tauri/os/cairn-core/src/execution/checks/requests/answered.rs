@@ -1,5 +1,6 @@
 use super::*;
 use cairn_core_base::duration::human_duration;
+use cairn_db::storage::check_request_payloads::context_base;
 
 pub(crate) const NOT_PLACED_BOUND_MS: i64 = 20 * 60 * 1000;
 
@@ -111,9 +112,12 @@ struct RequestFacts {
 
 async fn facts(db: &LocalDb, row: &CheckRequestRow) -> Result<Option<RequestFacts>, String> {
     db.query_opt(
-        "SELECT p.key, r.tree_hash, r.input_hash, r.context_json, r.filed_at_own_head
-           FROM check_requests r JOIN projects p ON p.id=r.project_id
-          WHERE r.id=?1",
+        format!(
+            "SELECT p.key, r.tree_hash, r.input_hash, {}, r.filed_at_own_head
+               FROM check_requests r JOIN projects p ON p.id=r.project_id
+              WHERE r.id=?1",
+            context_base("r"),
+        ),
         (row.id.clone(),),
         |sql| {
             Ok(RequestFacts {

@@ -7,6 +7,7 @@ use cairn_core::internal::callback::types::{
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::git::file_targets::validate_read_path;
+use cairn_core_base::git::overlay::ProjectOverlayRegistry;
 use cairn_core_base::storage::render::ReadComposition;
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
@@ -296,10 +297,10 @@ async fn read_ignored_materialization(
 }
 
 fn overlay_entries(
-    orch: &Orchestrator,
+    overlays: &ProjectOverlayRegistry,
     context: &BranchReadContext,
 ) -> Result<Vec<super::object_read::ContentEntry>, String> {
-    orch.project_overlays()
+    overlays
         .entries(
             &context.project_id,
             &context.repository_path,
@@ -312,11 +313,11 @@ fn overlay_entries(
 }
 
 fn load_overlay_entries(
-    orch: &Orchestrator,
+    overlays: &ProjectOverlayRegistry,
     context: &BranchReadContext,
     entries: &[super::object_read::ContentEntry],
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    orch.project_overlays()
+    overlays
         .load_entries(
             &context.project_id,
             &context.repository_path,
@@ -457,17 +458,17 @@ fn run_overlay_glob_projection(
     })
 }
 
-fn overlay_structural_files(
-    orch: &Orchestrator,
+fn overlay_outline_files(
+    overlays: &ProjectOverlayRegistry,
     context: &BranchReadContext,
     glob: Option<&str>,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let entries = cairn_core::symbols::walk::select_entries(
-        overlay_entries(orch, context)?,
+        overlay_entries(overlays, context)?,
         |entry| entry.path.as_str(),
         glob,
     )?;
-    load_overlay_entries(orch, context, &entries)
+    load_overlay_entries(overlays, context, &entries)
 }
 
 fn get_image_mime_type(path: &std::path::Path) -> Option<&'static str> {
@@ -495,13 +496,10 @@ fn run_object_ast(
     service: &super::object_read::ObjectReadService,
     repo_path: &str,
     pattern: &str,
-    glob: Option<&str>,
+    search_tree: impl FnOnce() -> Result<cairn_core::symbols::render::Rendered, String>,
 ) -> Result<(cairn_core::symbols::render::Rendered, bool), String> {
     if service.entries().is_ok() {
-        Ok((
-            cairn_core::symbols::search::search_texts(&object_text_files(service)?, pattern, glob),
-            true,
-        ))
+        Ok((search_tree()?, true))
     } else {
         let source = String::from_utf8(service.bytes().map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;
@@ -1675,13 +1673,13 @@ pub(crate) async fn produce_file_query(
                 elide_over: glob_elision_for(request),
             };
             let projection = if let Some(context) = branch_context.as_ref() {
-                overlay_entries(orch, context).and_then(|files| {
+                overlay_entries(orch.project_overlays(), context).and_then(|files| {
                     run_overlay_glob_projection(
                         files,
                         context.service.prefix(),
                         &pattern,
                         shape,
-                        |entries| load_overlay_entries(orch, context, entries),
+                        |entries| load_overlay_entries(orch.project_overlays(), context, entries),
                     )
                 })
             } else {
@@ -1800,13 +1798,17 @@ pub(crate) async fn produce_file_query(
                         }
                     }
                 } else {
-                    overlay_entries(orch, context).and_then(|entries| {
+                    overlay_entries(orch.project_overlays(), context).and_then(|entries| {
                         crate::handlers::search::render_tree_grep_loading(
                             entries,
                             |entry| entry.path.as_str(),
                             &grep_payload,
                             |entries| {
-                                let mut files = load_overlay_entries(orch, context, entries)?;
+                                let mut files = load_overlay_entries(
+                                    orch.project_overlays(),
+                                    context,
+                                    entries,
+                                )?;
                                 if let Some(label) = label {
                                     for (path, _) in &mut files {
                                         *path = label.join(path);
@@ -1861,43 +1863,50 @@ pub(crate) async fn produce_file_query(
             Produced::Segment(ReadSegment::text(window.body, meta))
         }
         ReadProjection::Ast { pattern, glob } => {
-            let (rendered, is_directory) = if let Some(context) = branch_context.as_ref() {
-                let result = if context.service.entries().is_ok() {
-                    overlay_structural_files(orch, context, glob.as_deref()).map(|files| {
-                        let texts = files
-                            .into_iter()
-                            .filter_map(|(path, bytes)| {
-                                String::from_utf8(bytes).ok().map(|text| (path, text))
-                            })
-                            .collect::<Vec<_>>();
-                        (
-                            cairn_core::symbols::search::search_texts(&texts, &pattern, None),
-                            true,
+            let overlays = orch.project_overlays().clone();
+            let root = worktree.to_path_buf();
+            let target = resolved_target.full_path.clone();
+            let project_search = search.is_some();
+            let result = tokio::task::spawn_blocking(move || {
+                let result = if let Some(context) = branch_context.as_ref() {
+                    run_object_ast(&context.service, &context.repo_path, &pattern, || {
+                        cairn_core::symbols::search::search_loaded_entries(
+                            overlay_entries(&overlays, context)?,
+                            &pattern,
+                            glob.as_deref(),
+                            |entry| entry.path.as_str(),
+                            |entries| load_overlay_entries(&overlays, context, entries),
                         )
                     })
                 } else {
-                    run_object_ast(
-                        &context.service,
-                        &context.repo_path,
-                        &pattern,
-                        glob.as_deref(),
-                    )
+                    let is_directory = target.is_dir();
+                    let root = if project_search && is_directory {
+                        &target
+                    } else {
+                        &root
+                    };
+                    Ok((
+                        cairn_core::symbols::search::search(
+                            root,
+                            &target,
+                            &pattern,
+                            glob.as_deref(),
+                        ),
+                        is_directory,
+                    ))
                 };
-                match result {
-                    Ok(value) => value,
-                    Err(error) => return Produced::Segment(error_segment(uri, error.to_string())),
+                (result, branch_context)
+            })
+            .await;
+            let ((rendered, is_directory), branch_context) = match result {
+                Ok((Ok(value), context)) => (value, context),
+                Ok((Err(error), _)) => return Produced::Segment(error_segment(uri, error)),
+                Err(error) => {
+                    return Produced::Segment(error_segment(
+                        uri,
+                        format!("structural search task failed: {error}"),
+                    ))
                 }
-            } else {
-                let target = &resolved_target.full_path;
-                let root = if search.is_some() && target.is_dir() {
-                    target.as_path()
-                } else {
-                    worktree
-                };
-                (
-                    cairn_core::symbols::search::search(root, target, &pattern, glob.as_deref()),
-                    target.is_dir(),
-                )
             };
             if let Some(search) = &search {
                 if rendered.did_not_run() {
@@ -1944,18 +1953,20 @@ pub(crate) async fn produce_file_query(
         ReadProjection::Outline { glob } => {
             let (rendered, is_directory) = if let Some(context) = branch_context.as_ref() {
                 let result = if context.service.entries().is_ok() {
-                    overlay_structural_files(orch, context, glob.as_deref()).map(|files| {
-                        let texts = files
-                            .into_iter()
-                            .filter_map(|(path, bytes)| {
-                                String::from_utf8(bytes).ok().map(|text| (path, text))
-                            })
-                            .collect::<Vec<_>>();
-                        (
-                            cairn_core::symbols::outline::outline_texts(&texts, None),
-                            true,
-                        )
-                    })
+                    overlay_outline_files(orch.project_overlays(), context, glob.as_deref()).map(
+                        |files| {
+                            let texts = files
+                                .into_iter()
+                                .filter_map(|(path, bytes)| {
+                                    String::from_utf8(bytes).ok().map(|text| (path, text))
+                                })
+                                .collect::<Vec<_>>();
+                            (
+                                cairn_core::symbols::outline::outline_texts(&texts, None),
+                                true,
+                            )
+                        },
+                    )
                 } else {
                     run_object_outline(&context.service, &context.repo_path, glob.as_deref())
                 };
@@ -2775,9 +2786,17 @@ mod tests {
             crate::handlers::search::render_tree_grep(&files, &binary_grep)
         );
 
-        let object_ast = run_object_ast(&service, "fixture", "fn $NAME() { $$$ }", Some("*.rs"))
-            .unwrap()
-            .0;
+        let object_ast = run_object_ast(&service, "fixture", "fn $NAME() { $$$ }", || {
+            cairn_core::symbols::search::search_loaded_entries(
+                overlay_entries.clone(),
+                "fn $NAME() { $$$ }",
+                None,
+                |entry| entry.path.as_str(),
+                load,
+            )
+        })
+        .unwrap()
+        .0;
         let filesystem_ast =
             cairn_core::symbols::search::search(&root, &root, "fn $NAME() { $$$ }", Some("*.rs"));
         assert_eq!(object_ast, filesystem_ast);
