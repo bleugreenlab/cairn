@@ -3,8 +3,8 @@ use crate::execution_lifetime::LeaderPreparation;
 use crate::placement_state::CheckDispatchDecline;
 use crate::queue;
 use crate::testing::{
-    claim_entry, completed_for, enqueue_owned_entry, executing_fixture, fleet_entry,
-    provenance_request, register_coalesced, result_identity,
+    claim_entry, claim_queued_entry, completed_for, enqueue_owned_entry, enqueue_request,
+    executing_fixture, fleet_entry, provenance_request, register_coalesced, result_identity,
 };
 use cairn_common::executor_protocol::{
     DeclineReason, ExecutingCellRequest, ExecutorSubstrateEvidence, ExecutorSubstrateReport,
@@ -509,6 +509,18 @@ fn a_compaction_or_a_message_edit_cancels_the_jobs_claimed_batch_and_not_its_che
     }
 }
 
+#[test]
+fn job_sweeps_spare_claimed_fenced_commands_but_explicit_cancellation_stops_them() {
+    for cause in [
+        CancelCause::IssueMerged,
+        CancelCause::IssueClosed,
+        CancelCause::IssueDone,
+        CancelCause::JobStopped,
+    ] {
+        claimed_work_cancelled_by(cause, 3);
+    }
+}
+
 fn claimed_work_cancelled_by(cause: CancelCause, ended: usize) {
     let pool = Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
     let mut executor_rx = pool.attach_unreported_machine_for_test(COLOCATED_EXECUTOR_ID);
@@ -520,33 +532,8 @@ fn claimed_work_cancelled_by(cause: CancelCause, ended: usize) {
         request.attempt_id.clone_from(&key.1);
         request.requesting_job_id = Some("job".into());
         request.priority = priority;
-        request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
-        let (entry_id, receiver) = pool
-            .queue
-            .enqueue(
-                queue::NewEntry {
-                    request,
-                    admission_kind: CellAdmissionKind::Command,
-                    interactive: false,
-                    execution_residency: None,
-                    hosted_work: None,
-                    seat: crate::seat::Seat::Ordinary,
-                },
-                unix_time_ms(),
-            )
-            .expect("a fresh request identity enqueues");
-        assert!(pool.queue.offer(
-            &entry_id,
-            COLOCATED_EXECUTOR_ID,
-            COLOCATED_EXECUTOR_ID,
-            generation,
-            unix_time_ms()
-        ));
-        assert_eq!(
-            pool.queue
-                .claim(&entry_id, COLOCATED_EXECUTOR_ID, generation, unix_time_ms()),
-            queue::ClaimVerdict::Granted
-        );
+        let (entry_id, receiver) = enqueue_request(&pool, request);
+        claim_queued_entry(&pool, &entry_id, COLOCATED_EXECUTOR_ID, generation);
         receiver
     };
     let batch = ("batch".to_string(), "attempt-b".to_string());
@@ -555,6 +542,11 @@ fn claimed_work_cancelled_by(cause: CancelCause, ended: usize) {
     let _review_rx = claim(&review, CellPriority::ReviewCheck);
     let write = ("write".to_string(), "attempt-w".to_string());
     let _write_rx = claim(&write, CellPriority::WriteCheck);
+    let fenced = (
+        cairn_common::requests::fenced_command_cell_request_id("operator-attempt"),
+        "operator-attempt".to_string(),
+    );
+    let _fenced_rx = claim(&fenced, CellPriority::AgentInteractive);
 
     assert_eq!(
         pool.cancel_job_requests("job", cause.clone()),
@@ -579,6 +571,18 @@ fn claimed_work_cancelled_by(cause: CancelCause, ended: usize) {
     };
     expected.sort();
     assert_eq!(cancelled, expected, "{cause:?}");
+
+    assert_eq!(pool.cancel_request(&fenced.0), CancelOutcome::Stopping);
+    let cancelled: Vec<_> = std::iter::from_fn(|| executor_rx.try_recv().ok())
+        .filter_map(|message| match message {
+            ExecutorMessage::Cancel {
+                request_id,
+                attempt_id,
+            } => Some((request_id, attempt_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cancelled, [fenced]);
 }
 
 #[tokio::test]

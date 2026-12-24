@@ -7,6 +7,7 @@ use crate::{
     runtime::FleetRuntime,
     unix_time_ms,
 };
+use cairn_common::requests::fenced_command_attempt;
 use cairn_common::wire_vocabulary::CellPriority;
 use std::time::Duration;
 use std::{
@@ -1197,6 +1198,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
         CancelOutcome::Stopping
     }
 
+    // WHY: The filing job attributes fenced commands for placement, but operator requests own their lifetime.
     pub fn cancel_job_requests(self: &Arc<Self>, job_id: &str, cause: CancelCause) -> usize {
         let subscribers: Vec<_> = self
             .in_flight
@@ -1205,8 +1207,9 @@ impl<H: Send + 'static> FleetRuntime<H> {
             .by_key
             .values()
             .flat_map(|execution| execution.subscribers.iter())
-            .filter(|(_, subscriber)| {
-                subscriber.requesting_job_id.as_deref() == Some(job_id)
+            .filter(|(identity, subscriber)| {
+                fenced_command_attempt(&identity.0).is_none()
+                    && subscriber.requesting_job_id.as_deref() == Some(job_id)
                     && cause.ends_job_work_at(subscriber.priority)
             })
             .map(|(identity, _)| identity.clone())
@@ -1221,7 +1224,10 @@ impl<H: Send + 'static> FleetRuntime<H> {
             .queue
             .bindings_for_job(job_id, |priority| cause.ends_job_work_at(priority))
             .into_iter()
-            .filter(|(identity, _, _)| !coalesced_leaders.contains(identity))
+            .filter(|(identity, _, _)| {
+                fenced_command_attempt(&identity.0).is_none()
+                    && !coalesced_leaders.contains(identity)
+            })
             .map(|((request_id, attempt_id), executor_id, generation)| {
                 (request_id, attempt_id, executor_id, generation)
             })

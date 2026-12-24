@@ -8675,6 +8675,94 @@ fn a_leased_machine_admits_only_its_holders_non_check_work() {
 }
 
 #[tokio::test]
+async fn merge_revocation_spares_a_granted_fenced_command_attributed_to_the_filing_job() {
+    use super::operator_act::{attribute_operator_act_request, operator_act_submission};
+    use crate::operator_requests::fenced_command::OperatorAct;
+    use crate::orchestrator::lifecycle::{revoke_for_resolution, RevokeRoots};
+    use cairn_common::executor_protocol::ExecutorMessage;
+    use cairn_common::requests::fenced_command_cell_request_id;
+    use cairn_fleet::drain_projection::{admits, LeaseView};
+    use cairn_fleet::leases::family_of;
+    use cairn_fleet::testing::{claim_queued_entry, enqueue_request};
+
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let db = &orch.db.local;
+    db.execute_script(
+        "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES('project','default','P','project','/repo',1,1);
+         INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+             VALUES('issue','project',1,'Request','active',1,1);
+         INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+             VALUES('execution','recipe','issue','project','running',1,1);
+         INSERT INTO jobs(id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment)
+             VALUES('job','execution','issue','project','Builder','running',1,1,'builder');",
+    )
+    .await
+    .unwrap();
+    let frozen = cairn_common::requests::FencedCommandAct {
+        executor_id: "exec-1".into(),
+        device_id: "device-1".into(),
+        project_id: "project".into(),
+        branch: "agent/x".into(),
+        commit: "a".repeat(40),
+        cwd: String::new(),
+        command: "printf test".into(),
+        timeout_ms: 60_000,
+        node: "cairn://p/project/1/1/builder".into(),
+        sandbox: None,
+        declaration: None,
+    };
+    let executor_id = frozen.executor_id.clone();
+    let attempt_id = "operator-attempt";
+    let request_id = fenced_command_cell_request_id(attempt_id);
+    let operator_act = OperatorAct::for_test_cell(frozen, &request_id, attempt_id);
+    let (mut request, _) = operator_act_submission(&operator_act, "runner-context".into());
+    attribute_operator_act_request(db, &operator_act, &mut request).await;
+    let scope = PlacementScope::of(&request);
+    assert_eq!(scope.caller_jobs, [Some("job"), Some("job")]);
+    assert!(admits(
+        &LeaseView {
+            lease: test_lease("lease", &executor_id, "job"),
+            family: family_of(db, "job").await.unwrap(),
+            warned: false,
+            baseline: None,
+        },
+        scope.work_class,
+        scope.caller_jobs,
+    ));
+
+    let mut frames = orch.fleet.attach_unreported_machine_for_test(&executor_id);
+    let generation = orch.fleet.link_generation(&executor_id).unwrap();
+    let (entry, _result) = enqueue_request(&orch.fleet, request);
+    claim_queued_entry(&orch.fleet, &entry, &executor_id, generation);
+
+    let revocation = revoke_for_resolution(
+        &orch,
+        db,
+        &["job".into()],
+        RevokeRoots::Descend,
+        crate::transitions::Resolution::Merged,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(revocation.jobs.iter().any(|job| job == "job"));
+    assert!(!std::iter::from_fn(|| frames.try_recv().ok()).any(
+        |frame| matches!(frame, ExecutorMessage::Cancel { request_id: cancelled, .. } if cancelled == request_id)
+    ));
+
+    orch.fleet.cancel_request(&request_id);
+    assert!(
+        std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| matches!(
+            frame,
+            ExecutorMessage::Cancel { request_id: cancelled, attempt_id: attempt }
+                if cancelled == request_id && attempt == attempt_id
+        ))
+    );
+}
+
+#[tokio::test]
 async fn a_leased_machine_admits_fenced_commands_from_thread_job_families() {
     use super::operator_act::{attribute_operator_act_request, operator_act_submission};
     use crate::operator_requests::fenced_command::OperatorAct;

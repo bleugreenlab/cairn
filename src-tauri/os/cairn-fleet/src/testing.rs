@@ -822,9 +822,19 @@ pub fn claim_entry<H>(
     requesting_job_id: Option<&str>,
 ) -> oneshot::Receiver<CellOutcome> {
     let (entry_id, receiver) = enqueue_entry(pool, key, requesting_job_id);
+    claim_queued_entry(pool, &entry_id, executor_id, generation);
+    receiver
+}
+
+pub fn claim_queued_entry<H>(
+    pool: &FleetRuntime<H>,
+    entry_id: &str,
+    executor_id: &str,
+    generation: u64,
+) {
     assert!(
         pool.queue.offer(
-            &entry_id,
+            entry_id,
             executor_id,
             executor_id,
             generation,
@@ -834,11 +844,10 @@ pub fn claim_entry<H>(
     );
     assert_eq!(
         pool.queue
-            .claim(&entry_id, executor_id, generation, unix_time_ms()),
+            .claim(entry_id, executor_id, generation, unix_time_ms()),
         queue::ClaimVerdict::Granted,
         "the machine the entry was offered to can claim it"
     );
-    receiver
 }
 
 pub fn enqueue_entry<H>(
@@ -850,6 +859,13 @@ pub fn enqueue_entry<H>(
     request.request_id.clone_from(&key.0);
     request.attempt_id.clone_from(&key.1);
     request.requesting_job_id = requesting_job_id.map(str::to_string);
+    enqueue_request(pool, request)
+}
+
+pub fn enqueue_request<H>(
+    pool: &FleetRuntime<H>,
+    mut request: CellRequest,
+) -> (String, oneshot::Receiver<CellOutcome>) {
     request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
     pool.queue
         .enqueue(

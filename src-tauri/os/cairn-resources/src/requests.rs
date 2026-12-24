@@ -1,6 +1,7 @@
 use cairn_common::query::QueryParam;
 use cairn_common::requests::{
-    FencedCommandReport, OperatorRequest, RequestFilter, RequestKind, RequestState,
+    FencedCommandReport, OperatorRequest, RequestAttemptOutcome, RequestFilter, RequestKind,
+    RequestState,
 };
 use cairn_core::internal::fleet::OperatorActFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -235,12 +236,16 @@ fn render_run_output(request: &OperatorRequest, live: Option<&ActLive>) -> Strin
     }
     let latest = request.attempts.iter().rev().find_map(|attempt| {
         let evidence = attempt.report.as_ref()?.get("evidence")?.clone();
-        serde_json::from_value::<FencedCommandReport>(evidence).ok()
+        let report = serde_json::from_value::<FencedCommandReport>(evidence).ok()?;
+        Some((attempt.outcome.as_ref(), report))
     });
     match latest {
-        Some(report) if !report.ran => "The command did not run.".into(),
-        Some(report) if !report.output.is_empty() => report.output,
-        Some(report) if report.end_is_unknown() => {
+        Some((_, report)) if !report.output.is_empty() => report.output,
+        Some((Some(RequestAttemptOutcome::Inconclusive), report)) if !report.ran => {
+            "Whether the command ran is unknown. No output was recovered.".into()
+        }
+        Some((_, report)) if !report.ran => "The command did not run.".into(),
+        Some((_, report)) if report.end_is_unknown() => {
             "None of the command's output was recovered.".into()
         }
         Some(_) => "The command printed no output.".into(),
@@ -1154,6 +1159,38 @@ mod tests {
             render_run_output(&request, None),
             "Logged in to github.com as op\n"
         );
+    }
+
+    #[test]
+    fn stored_output_distinguishes_inconclusive_attempts_from_commands_that_did_not_run() {
+        for (outcome, output, expected) in [
+            (
+                RequestAttemptOutcome::Inconclusive,
+                "",
+                "Whether the command ran is unknown. No output was recovered.",
+            ),
+            (
+                RequestAttemptOutcome::Inconclusive,
+                "partial output\n",
+                "partial output\n",
+            ),
+            (
+                RequestAttemptOutcome::Failed,
+                "",
+                "The command did not run.",
+            ),
+        ] {
+            let request = operator_requests::wait::testing::with_attempt(
+                profile_request(),
+                "latest",
+                outcome,
+                serde_json::json!({"evidence": {
+                    "ran": false, "output": output,
+                    "cellRequestId": "cell", "cellAttemptId": "latest"
+                }}),
+            );
+            assert_eq!(render_run_output(&request, None), expected);
+        }
     }
 
     #[test]
