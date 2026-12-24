@@ -1,0 +1,122 @@
+{
+  "schema": "instinct1-calibrator/v1",
+  "fit_source": "dev_norm_oQ4e.jsonl",
+  "fit_timestamp_utc": "2026-12-19T18:49:21Z",
+  "train_prior_assumed": 0.25,
+  "dev_unit_prior": 0.015124,
+  "dev_pr_prior": 0.232558,
+  "unit_params": {
+    "prior_shift_log_odds": -3.077619,
+    "platt_a": 1.058403,
+    "platt_b": -0.050313
+  },
+  "pr_params": {
+    "agg_mode": "max",
+    "platt_a": 0.983189,
+    "platt_b": 0.520052
+  },
+  "operating_points": {
+    "recall_95": {
+      "target_recall": 0.95,
+      "low": 0.021043,
+      "high": 0.55,
+      "umax": 0.1,
+      "dev_metrics": {
+        "n_total": 86,
+        "n_pos": 20,
+        "compiler_calls_skipped_pct": 17.44,
+        "cleared": 15,
+        "flagged": 10,
+        "referred": 61,
+        "referral_rate": 0.7093,
+        "false_clears": 0,
+        "false_clears_per_1000": 0.0,
+        "failure_recall_not_cleared": 1.0,
+        "alert_precision": 1.0,
+        "alert_recall": 0.5
+      }
+    },
+    "recall_99": {
+      "target_recall": 0.99,
+      "low": 0.017887,
+      "high": 0.55,
+      "umax": 0.1,
+      "dev_metrics": {
+        "n_total": 86,
+        "n_pos": 20,
+        "compiler_calls_skipped_pct": 12.79,
+        "cleared": 11,
+        "flagged": 10,
+        "referred": 65,
+        "referral_rate": 0.7558,
+        "false_clears": 0,
+        "false_clears_per_1000": 0.0,
+        "failure_recall_not_cleared": 1.0,
+        "alert_precision": 1.0,
+        "alert_recall": 0.5
+      }
+    }
+  },
+  "dev_verification": {
+    "unit_raw": {
+      "n_pos": 25,
+      "n_total": 1653,
+      "prevalence": 0.015124,
+      "brier": 0.06016,
+      "const_brier": 0.014895,
+      "brier_skill": -3.038875,
+      "nll": 0.201666,
+      "ece10": 0.126715
+    },
+    "unit_prior_shift_only": {
+      "n_pos": 25,
+      "n_total": 1653,
+      "prevalence": 0.015124,
+      "brier": 0.010041,
+      "const_brier": 0.014895,
+      "brier_skill": 0.325914,
+      "nll": 0.048352,
+      "ece10": 0.009255
+    },
+    "unit_calibrated": {
+      "n_pos": 25,
+      "n_total": 1653,
+      "prevalence": 0.015124,
+      "brier": 0.009836,
+      "const_brier": 0.014895,
+      "brier_skill": 0.339633,
+      "nll": 0.047832,
+      "ece10": 0.006848
+    },
+    "pr_raw_max": {
+      "n_pos": 20,
+      "n_total": 86,
+      "prevalence": 0.232558,
+      "brier": 0.269168,
+      "const_brier": 0.178475,
+      "brier_skill": -0.508159,
+      "nll": 0.764933,
+      "ece10": 0.364266
+    },
+    "pr_agg_pre_platt": {
+      "n_pos": 20,
+      "n_total": 86,
+      "prevalence": 0.232558,
+      "brier": 0.106507,
+      "const_brier": 0.178475,
+      "brier_skill": 0.40324,
+      "nll": 0.363492,
+      "ece10": 0.079676
+    },
+    "pr_calibrated": {
+      "n_pos": 20,
+      "n_total": 86,
+      "prevalence": 0.232558,
+      "brier": 0.098789,
+      "const_brier": 0.178475,
+      "brier_skill": 0.44648,
+      "nll": 0.337605,
+      "ece10": 0.060487
+    }
+  }
+}

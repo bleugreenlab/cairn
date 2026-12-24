@@ -9,7 +9,7 @@ use cairn_domain::decision::{
     DecisionAnswer, DecisionOption, DecisionQuestion, QuestionKind, SegmentSource,
 };
 use cairn_impact::{shadow_context, shadow_unit, BranchChange};
-use instinct_ir_core::{Calibration, Decision, ModelScores, BRIDGE_TOKEN_IDS};
+use cairn_impact::{Calibration, Decision, ModelScores, BRIDGE_TOKEN_IDS};
 use tokio::sync::Semaphore;
 
 use crate::config::project_settings::{parse_project_settings, untrusted_checkout};
@@ -507,7 +507,7 @@ fn unit_distribution(answers: &[DecisionAnswer]) -> Result<ScoredUnit, &'static 
 
 fn calibrate(
     row: &mut Prediction,
-    preset: &instinct_ir_core::Instinct1Calibrator,
+    preset: &cairn_impact::Instinct1Calibrator,
     scores: &[ModelScores],
 ) -> Result<(), MeasureFailure> {
     let calibrated = preset

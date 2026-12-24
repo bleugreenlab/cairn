@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::bloom::{BranchOverlay, Contribution, Layer, QueryConfig, Seed, SeedKind};
+use crate::extract::Snapshot;
 use cairn_codec::objects::ObjectStore;
-use instinct_ir_bloom::{BranchOverlay, Contribution, Layer, QueryConfig, Seed, SeedKind};
-use instinct_ir_extract::Snapshot;
 use serde::Serialize;
 
 use crate::facts::{

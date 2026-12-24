@@ -1,3 +1,6 @@
+mod bloom;
+mod calibration;
+mod extract;
 mod facts;
 mod graph;
 mod history;
@@ -8,7 +11,11 @@ mod shadow;
 
 pub use shadow::{shadow_context, shadow_unit, ShadowContext, ShadowSegment};
 
+pub use calibration::{Calibration, Decision, Instinct1Calibrator, ModelScores};
+pub use extract::{canonical_segments, declarations, Declaration as SourceDeclaration, Segment};
 pub use graph::ImpactGraph;
+
+pub const BRIDGE_TOKEN_IDS: [u32; 4] = [200053, 200054, 200055, 200056];
 pub use preflight::{preflight, Declaration, Finding, Preflight};
 pub use query::{BranchChange, Impact, ImpactRequest, ImpactedFile, Reason, ReasonKind};
 

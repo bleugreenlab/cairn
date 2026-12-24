@@ -3,10 +3,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::bloom::WeightedEdge;
+use crate::extract::language::{structural_edges_for, Language, StructuralKind};
+use crate::extract::{declarations, Snapshot};
 use cairn_codec::objects::{ObjectReadError, ObjectReadLimits, ObjectStore};
-use instinct_ir_bloom::WeightedEdge;
-use instinct_ir_extract::language::{structural_edges_for, Language, StructuralKind};
-use instinct_ir_extract::{declarations, Snapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::manifests::{file_name, is_go, join_name, parent, Layout, Manifests};

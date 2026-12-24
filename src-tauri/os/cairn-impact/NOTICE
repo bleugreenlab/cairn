@@ -1,0 +1,4 @@
+The Bloom ranking, source extraction, and shadow calibration in this crate
+are adapted from bleugreen/instinct-ir, revision
+978ba90616127693f45bcaee94238e86843eb309, under the Apache License 2.0
+(see LICENSE-instinct-ir). The source was modified for integration into Cairn.

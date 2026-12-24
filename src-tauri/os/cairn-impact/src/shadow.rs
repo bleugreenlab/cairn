@@ -2,9 +2,9 @@ use std::collections::{BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::time::Instant;
 
+use crate::extract::canonical_segments;
+use crate::extract::language::Language;
 use cairn_codec::objects::{ObjectReadError, ObjectReadLimits, ObjectStore};
-use instinct_ir_extract::language::Language;
-use instinct_ir_extract::select::canonical_segments;
 
 use crate::{preflight, BranchChange, ImpactGraph, ImpactRequest, Preflight};
 
@@ -166,7 +166,7 @@ fn touched_lines(
         file == path
     })
     .ok()
-    .and_then(|patch| instinct_ir_extract::parse_diff(&patch.patch).ok())
+    .and_then(|patch| crate::extract::parse_diff(&patch.patch).ok())
     .into_iter()
     .flatten()
     .flat_map(|file| file.hunks)
@@ -267,7 +267,7 @@ pub fn shadow_unit(change: BranchChange<'_>, path: &str, deadline: Instant) -> O
     if file.binary || rendered.patch.len() > MAX_TAIL_BYTES {
         return None;
     }
-    let mut files = instinct_ir_extract::parse_diff(&rendered.patch).ok()?;
+    let mut files = crate::extract::parse_diff(&rendered.patch).ok()?;
     let file = files.pop()?;
     let body = if file.before.is_some() && file.after.is_some() && !file.hunks.is_empty() {
         let first = file.hunks.first()?;
@@ -302,7 +302,7 @@ pub fn shadow_unit(change: BranchChange<'_>, path: &str, deadline: Instant) -> O
                 None
             })
             .unwrap_or(start);
-        let focal = instinct_ir_extract::declarations(path, &source)
+        let focal = crate::extract::declarations(path, &source)
             .into_iter()
             .filter(|item| (item.start_line..=item.end_line).contains(&focal_line))
             .min_by_key(|item| item.end_line - item.start_line)

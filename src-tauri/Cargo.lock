@@ -1299,7 +1299,6 @@ dependencies = [
  "hostname",
  "iana-time-zone",
  "ignore",
- "instinct-ir-core",
  "json5",
  "jsonschema",
  "jsonwebtoken",
@@ -1551,12 +1550,17 @@ version = "0.14.11"
 dependencies = [
  "cairn-codec",
  "cairn-common",
- "instinct-ir-bloom",
- "instinct-ir-extract",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "toml",
+ "tree-sitter",
+ "tree-sitter-cpp",
+ "tree-sitter-go",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
  "zstd",
 ]
 
@@ -5377,42 +5381,6 @@ checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "block-padding",
  "generic-array",
-]
-
-[[package]]
-name = "instinct-ir-bloom"
-version = "0.2.0"
-source = "git+https://github.com/bleugreen/instinct-ir?rev=978ba90616127693f45bcaee94238e86843eb309#978ba90616127693f45bcaee94238e86843eb309"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "instinct-ir-core"
-version = "0.2.0"
-source = "git+https://github.com/bleugreen/instinct-ir?rev=978ba90616127693f45bcaee94238e86843eb309#978ba90616127693f45bcaee94238e86843eb309"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "instinct-ir-extract"
-version = "0.2.0"
-source = "git+https://github.com/bleugreen/instinct-ir?rev=978ba90616127693f45bcaee94238e86843eb309#978ba90616127693f45bcaee94238e86843eb309"
-dependencies = [
- "instinct-ir-core",
- "regex",
- "serde",
- "serde_json",
- "tree-sitter",
- "tree-sitter-cpp",
- "tree-sitter-go",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-typescript",
 ]
 
 [[package]]

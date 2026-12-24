@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use instinct_ir_bloom::{replay, HistoryEvent, Observations, Rename, Replay, ReplayConfig};
+use crate::bloom::{replay, HistoryEvent, Observations, Rename, Replay, ReplayConfig};
 
 use crate::HISTORY_DAYS;
 

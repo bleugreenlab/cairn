@@ -3,8 +3,8 @@ use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::bloom::{workspace_edges, BaseGraph, Fusion, Node, Replay, WeightedEdge};
 use cairn_codec::objects::{ObjectStore, TreeEntryKind};
-use instinct_ir_bloom::{workspace_edges, BaseGraph, Fusion, Node, Replay, WeightedEdge};
 use serde::{Deserialize, Serialize};
 
 use crate::facts::{

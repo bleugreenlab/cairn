@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::extract::preflight::preflight_with_importers;
+use crate::extract::{parse_diff, Snapshot};
 use cairn_codec::diff::render_range_patch;
 use cairn_codec::objects::{ObjectStore, TreeEntryKind};
-use instinct_ir_extract::preflight::preflight_with_importers;
-use instinct_ir_extract::{parse_diff, Snapshot};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+
+pub use crate::extract::preflight_types::{
+    PreflightFinding as Finding, SourceLocation as Declaration,
+};
 
 use crate::facts::{altered, is_regular, limits, read_source, Family, Mentions};
 use crate::graph::ImpactGraph;
@@ -24,32 +28,6 @@ pub enum Preflight {
     NotRun {
         reason: String,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Finding {
-    pub check_id: String,
-    pub file: String,
-    pub line: u64,
-    pub symbol: String,
-    pub declaration: Declaration,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Declaration {
-    pub file: String,
-    pub line: u64,
-}
-
-#[derive(Deserialize)]
-struct Coverage {
-    file: String,
-}
-
-#[derive(Deserialize)]
-struct Outcome {
-    findings: Vec<Finding>,
-    coverage: Vec<Coverage>,
 }
 
 pub fn preflight(graph: &ImpactGraph, store: &ObjectStore, base: &str, tip: &str) -> Preflight {
@@ -179,18 +157,15 @@ fn check(
     let files = parse_diff(&patch).map_err(|error| error.to_string())?;
     let result = preflight_with_importers(&files, &before, &after, &importers)
         .map_err(|error| error.to_string())?;
-    let outcome: Outcome = serde_json::to_value(&result)
-        .and_then(serde_json::from_value)
-        .map_err(|error| error.to_string())?;
-    let unjudged: BTreeSet<&str> = outcome
-        .coverage
+    let unjudged: BTreeSet<&str> = result
+        .coverage()
         .iter()
         .map(|note| note.file.as_str())
         .filter(|file| judged.contains(file) || importers.contains(*file))
         .collect();
     Ok(Preflight::Checked {
         unjudged: unjudged.len(),
-        findings: outcome.findings,
+        findings: result.into_findings(),
         truncated,
     })
 }

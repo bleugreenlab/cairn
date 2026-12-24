@@ -10,7 +10,6 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
-instinct-ir-core = { git = "https://github.com/bleugreen/instinct-ir", rev = "978ba90616127693f45bcaee94238e86843eb309" }
 cairn-domain = { path = "../cairn-domain" }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-checks = { path = "../cairn-checks" }
