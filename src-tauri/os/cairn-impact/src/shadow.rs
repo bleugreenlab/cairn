@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::ops::RangeInclusive;
 use std::time::Instant;
 
 use cairn_codec::objects::{ObjectReadError, ObjectReadLimits, ObjectStore};
@@ -8,9 +9,8 @@ use instinct_ir_extract::select::canonical_segments;
 use crate::{preflight, BranchChange, ImpactGraph, ImpactRequest, Preflight};
 
 const MAX_FILES: usize = 16;
-const MAX_SEGMENTS: usize = 12;
 const MAX_BLOB_BYTES: usize = 128 * 1024;
-const MAX_MOUNT_BYTES: usize = 48 * 1024;
+const MAX_MOUNT_BYTES: usize = 64 * 1024;
 
 pub struct ShadowSegment {
     pub path: String,
@@ -19,6 +19,7 @@ pub struct ShadowSegment {
 
 pub struct ShadowContext {
     pub edited: BTreeSet<String>,
+    pub commit_edited: BTreeSet<String>,
     pub candidate_file_count: usize,
     pub edited_file_count: usize,
     pub eligible_file_count: usize,
@@ -57,6 +58,20 @@ pub fn shadow_context(
         .filter(|edit| Language::for_path(&edit.path).is_some() && visible(&edit.path))
         .map(|edit| edit.path)
         .collect();
+    let delta = store
+        .commit_parents(tip)
+        .ok()
+        .and_then(|parents| parents.into_iter().next())
+        .and_then(|parent| {
+            store.name_status(&parent, tip, &limits).ok().map(|edits| {
+                let paths: BTreeSet<_> = edits.into_iter().map(|edit| edit.path).collect();
+                (parent, paths)
+            })
+        });
+    let commit_edited: BTreeSet<_> = delta
+        .as_ref()
+        .map(|(_, paths)| edited.intersection(paths).cloned().collect())
+        .unwrap_or_default();
     let seeds: Vec<_> = edited.iter().cloned().collect();
     let impact = graph.query(&ImpactRequest {
         seeds: &seeds,
@@ -71,22 +86,28 @@ pub fn shadow_context(
     if let Preflight::Checked { findings, .. } = &mut preflight {
         findings.retain(|finding| visible(&finding.file) && visible(&finding.declaration.file));
     }
-    let mut seen = BTreeSet::new();
-    let mut segments = Vec::new();
-    let mut mounted = 0;
-    for path in seeds
+    let mut neighbors = impact
+        .files
         .into_iter()
-        .chain(impact.files.into_iter().map(|file| file.path))
-    {
+        .map(|file| file.path)
+        .filter(|path| !edited.contains(path));
+    let mut targets = commit_edited
+        .iter()
+        .chain(edited.difference(&commit_edited))
+        .cloned();
+    let paths = std::iter::from_fn(|| {
+        let pair = [neighbors.next(), targets.next()];
+        pair.iter().any(Option::is_some).then_some(pair)
+    })
+    .flatten()
+    .flatten();
+    let mut candidates = 0;
+    let mut files = VecDeque::new();
+    for path in paths.take(MAX_FILES) {
         if Instant::now() >= deadline {
             return Err("shadow context deadline exceeded".into());
         }
-        if seen.len() == MAX_FILES || segments.len() == MAX_SEGMENTS {
-            break;
-        }
-        if !seen.insert(path.clone()) {
-            continue;
-        }
+        candidates += 1;
         let Ok(bytes) = store.read_path_at_commit(tip, &path, &limits) else {
             continue;
         };
@@ -96,33 +117,128 @@ pub fn shadow_context(
         if text.contains('\0') {
             continue;
         }
-        for segment in canonical_segments(&path, text) {
-            if segments.len() == MAX_SEGMENTS {
-                break;
-            }
-            if mounted + segment.framed.len() <= MAX_MOUNT_BYTES {
-                mounted += segment.framed.len();
-                let header = format!("\n// === FILE: {} ===\n", segment.path);
-                let content = segment
-                    .framed
-                    .strip_prefix(&header)
-                    .and_then(|text| text.strip_suffix('\n'))
-                    .ok_or("invalid canonical segment frame")?;
-                segments.push(ShadowSegment {
-                    path: segment.path,
-                    content: content.to_owned(),
-                });
-            }
-        }
+        let touched = if edited.contains(&path) {
+            let from = delta
+                .as_ref()
+                .filter(|_| commit_edited.contains(&path))
+                .map_or(base, |(parent, _)| parent.as_str());
+            touched_lines(
+                BranchChange {
+                    fork: from,
+                    ..change
+                },
+                &path,
+                &limits,
+            )
+        } else {
+            Vec::new()
+        };
+        files.push_back(canonical_chunks(&path, text, &touched)?.into_iter());
     }
+    let segments = mount(files, MAX_MOUNT_BYTES, deadline)?;
     Ok(ShadowContext {
         edited,
-        candidate_file_count: seen.len(),
+        commit_edited,
+        candidate_file_count: candidates,
         edited_file_count,
         eligible_file_count,
         preflight,
         segments,
     })
+}
+
+fn touched_lines(
+    change: BranchChange<'_>,
+    path: &str,
+    limits: &ObjectReadLimits,
+) -> Vec<RangeInclusive<usize>> {
+    if change
+        .store
+        .read_path_at_commit(change.fork, path, limits)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if Instant::now() >= limits.deadline {
+        return Vec::new();
+    }
+    cairn_codec::diff::render_range_patch(change.store, change.fork, change.tip, &|file| {
+        file == path
+    })
+    .ok()
+    .and_then(|patch| instinct_ir_extract::parse_diff(&patch.patch).ok())
+    .into_iter()
+    .flatten()
+    .flat_map(|file| file.hunks)
+    .flat_map(|hunk| {
+        let mut line = hunk.after.start.max(1);
+        hunk.lines.into_iter().filter_map(move |(kind, _)| {
+            let at = line;
+            if kind == b' ' || kind == b'+' {
+                line += 1;
+            }
+            match kind {
+                b'+' => Some(at..=at),
+                b'-' => Some(at.saturating_sub(1).max(1)..=at),
+                _ => None,
+            }
+        })
+    })
+    .collect()
+}
+
+fn canonical_chunks(
+    path: &str,
+    text: &str,
+    touched: &[RangeInclusive<usize>],
+) -> Result<Vec<(usize, ShadowSegment)>, String> {
+    let header = format!("\n// === FILE: {path} ===\n");
+    let mut start = 1;
+    let mut chunks = Vec::new();
+    for segment in canonical_segments(path, text) {
+        let content = segment
+            .framed
+            .strip_prefix(&header)
+            .and_then(|text| text.strip_suffix('\n'))
+            .ok_or("invalid canonical segment frame")?;
+        let next = start + content.bytes().filter(|&byte| byte == b'\n').count();
+        let end = next - usize::from(content.ends_with('\n'));
+        let overlaps = touched
+            .iter()
+            .any(|range| *range.start() <= end && start <= *range.end());
+        chunks.push((
+            overlaps,
+            (
+                segment.framed.len(),
+                ShadowSegment {
+                    path: segment.path,
+                    content: content.to_owned(),
+                },
+            ),
+        ));
+        start = next;
+    }
+    chunks.sort_by_key(|(overlaps, _)| !overlaps);
+    Ok(chunks.into_iter().map(|(_, chunk)| chunk).collect())
+}
+
+fn mount(
+    mut files: VecDeque<std::vec::IntoIter<(usize, ShadowSegment)>>,
+    mut remaining: usize,
+    deadline: Instant,
+) -> Result<Vec<ShadowSegment>, String> {
+    let mut segments = Vec::new();
+    while let Some(mut file) = files.pop_front() {
+        if Instant::now() >= deadline {
+            return Err("shadow context deadline exceeded".into());
+        }
+        if let Some((size, segment)) = file.find(|(size, _)| *size <= remaining) {
+            remaining -= size;
+            segments.push(segment);
+            files.push_back(file);
+        }
+    }
+    Ok(segments)
 }
 
 pub fn shadow_unit(change: BranchChange<'_>, path: &str, deadline: Instant) -> Option<String> {
@@ -203,4 +319,42 @@ pub fn shadow_unit(change: BranchChange<'_>, path: &str, deadline: Instant) -> O
         )
     };
     (body.len() <= MAX_TAIL_BYTES).then_some(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_robin_skips_unfitting_chunks_and_charges_frame_bytes() {
+        let edited = "export const payload = 'é';\n".repeat(200);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let frames = canonical_chunks("edited.ts", &edited, &[]).unwrap();
+        let dependency = canonical_chunks("dep.ts", "export const dep = 1;", &[]).unwrap();
+        let budget = dependency[0].0 + frames[0].0;
+        let oversized = canonical_chunks("big.ts", &"b".repeat(budget + 1), &[]).unwrap();
+        let mounted = mount(
+            [oversized, frames, dependency]
+                .into_iter()
+                .map(Vec::into_iter)
+                .collect(),
+            budget,
+            deadline,
+        )
+        .unwrap();
+        assert_eq!(
+            mounted
+                .iter()
+                .map(|segment| segment.path.as_str())
+                .collect::<Vec<_>>(),
+            ["edited.ts", "dep.ts"]
+        );
+        let bytes: usize = mounted
+            .iter()
+            .map(|segment| {
+                format!("\n// === FILE: {} ===\n{}\n", segment.path, segment.content).len()
+            })
+            .sum();
+        assert_eq!(bytes, budget);
+    }
 }

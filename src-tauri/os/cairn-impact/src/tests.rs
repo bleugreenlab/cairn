@@ -619,3 +619,61 @@ fn a_deleted_seed_ranks_its_former_importers_but_resolves_nothing() {
     };
     assert!(importer.reasons.contains(&reason), "{importer:?}");
 }
+
+#[test]
+fn shadow_mount_keeps_bloom_neighbors_and_prioritizes_latest_touched_chunks() {
+    use std::time::{Duration, Instant};
+
+    let repo = Repo::new();
+    let mut large = String::from("import { dep } from './dep';\n");
+    for i in 0..2400 {
+        use std::fmt::Write as _;
+        writeln!(large, "export const value_{i} = dep + {i};").unwrap();
+    }
+    large.push_str("export function focal() {\n    const local = dep;\n    return local;\n}\n");
+    let base = repo
+        .write("large.ts", &large)
+        .write("dep.ts", "export const dep = 1;\n")
+        .write("aaa.ts", "export const old = 1;\n")
+        .commit("base");
+    repo.write("aaa.ts", "export const old = 2;\n")
+        .commit("older edit");
+    let tip = repo
+        .write(
+            "large.ts",
+            &large.replace("return local;", "return local + 1;"),
+        )
+        .commit("latest edit");
+    let graph = ImpactGraph::build(repo.path(), &base).unwrap();
+    let store = store(&repo);
+    let change = BranchChange {
+        store: &store,
+        fork: &base,
+        tip: &tip,
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let context = shadow_context(&graph, change, &base, &|_| true, deadline).unwrap();
+    assert_eq!(context.edited, ["aaa.ts".into(), "large.ts".into()].into());
+    assert_eq!(context.commit_edited, ["large.ts".into()].into());
+    assert!(
+        context
+            .segments
+            .iter()
+            .filter(|segment| segment.path == "large.ts")
+            .count()
+            > 12
+    );
+    let first_edited = context
+        .segments
+        .iter()
+        .find(|segment| segment.path == "large.ts")
+        .unwrap();
+    assert!(first_edited
+        .content
+        .contains("export function focal() {\n    const local = dep;\n    return local + 1;\n}"));
+    assert_eq!(context.segments[0].path, "dep.ts");
+    let prompt = shadow_unit(change, "large.ts", deadline).unwrap();
+    assert!(prompt.starts_with("SUBJECT: focal (compile-fails/1)\nDIFF (large.ts:"));
+    assert!(prompt.contains("-    return local;\n+    return local + 1;"));
+    assert_eq!(prompt.matches("const local = dep;").count(), 1);
+}

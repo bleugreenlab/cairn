@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cairn_codec::objects::{ObjectReadLimits, ObjectStore};
@@ -23,7 +25,9 @@ use super::RunContext;
 const CODEC: &str = "midloop_k322_v2";
 const FRAME: &str = "frame/2.4";
 const POINT: &str = "recall_95";
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(15);
+const UNIT_CONCURRENCY: usize = 4;
+const DEADLINE_NOTE: &str = "scoring deadline exceeded";
 const MAX_UNITS: usize = 12;
 static SLOTS: Semaphore = Semaphore::const_new(2);
 
@@ -165,21 +169,22 @@ fn score_sealed(
                 (&offer.model, &offer.provider),
                 deadline,
                 &mut row,
+                Instant::now,
                 |request| {
                     orch.decide_shadow_blocking(&branch.project_id, &offer, request, deadline)
                 },
             )
         });
-    if Instant::now() >= deadline {
+    if Instant::now() >= deadline && row.units.is_empty() {
         row.status = "timeout";
-        row.note = Some("scoring deadline exceeded");
+        row.add_note(DEADLINE_NOTE);
     } else {
         match measured {
             Ok(()) => {}
             Err(MeasureFailure::Unavailable) => return,
             Err(MeasureFailure::Invalid(note)) => {
                 row.status = "error";
-                row.note = Some(note);
+                row.add_note(note);
             }
         }
     }
@@ -226,7 +231,8 @@ struct Prediction {
     band: Option<&'static str>,
     units: Vec<serde_json::Value>,
     status: &'static str,
-    note: Option<&'static str>,
+    note: Option<String>,
+    min_legal_mass: Option<f64>,
 }
 
 enum MeasureFailure {
@@ -240,15 +246,8 @@ fn measure(
     (model, provider): (&str, &str),
     deadline: Instant,
     row: &mut Prediction,
-    mut decide: impl FnMut(
-        &DecideRequest,
-    ) -> Result<
-        (
-            cairn_domain::decision::Decision,
-            cairn_models::decide::segments::SegmentStats,
-        ),
-        DecisionFailure,
-    >,
+    now: impl Fn() -> Instant + Sync,
+    decide: impl Fn(&DecideRequest) -> UnitDecision + Sync,
 ) -> Result<(), MeasureFailure> {
     use MeasureFailure::Invalid;
 
@@ -286,17 +285,10 @@ fn measure(
             path: segment.path,
         })
         .collect();
-    let mut scores = Vec::new();
-    let mut refused_unit = false;
-    let mounted: std::collections::BTreeSet<_> = segments
-        .iter()
-        .map(|segment| segment.path.as_str())
-        .collect();
-    let mut units: Vec<_> = context.edited.iter().collect();
-    units.sort_by_key(|path| (!mounted.contains(path.as_str()), *path));
-    for path in units.into_iter().take(MAX_UNITS) {
-        if Instant::now() >= deadline {
-            return Err(Invalid("scoring deadline exceeded"));
+    let mut requests = Vec::new();
+    for path in ordered_units(&context.edited, &context.commit_edited, &segments) {
+        if requests.len() == MAX_UNITS || now() >= deadline {
+            break;
         }
         let Some(prompt) = shadow_unit(change, path, deadline) else {
             continue;
@@ -331,45 +323,33 @@ fn measure(
             images: Vec::new(),
             adapter: None,
         };
-        let (decision, stats) = match decide(&request) {
+        requests.push((path, request));
+    }
+    let completed = score_concurrently(&requests, deadline, &now, |(_, request)| decide(request));
+    let mut scores = Vec::new();
+    let mut unavailable = false;
+    let mut deadline_interrupted = completed.len() < requests.len();
+    for (index, result) in completed {
+        let path = requests[index].0;
+        let (decision, stats) = match result {
             Ok(result) => result,
-            Err(DecisionFailure::Unanswerable(_)) if scores.is_empty() => {
-                return Err(MeasureFailure::Unavailable);
+            Err(DecisionFailure::Unanswerable(_)) => {
+                unavailable = true;
+                continue;
             }
-            Err(_) if scores.is_empty() => {
-                return Err(Invalid("resident model did not return a score"));
+            Err(_) => {
+                row.add_note("resident model did not return a score");
+                continue;
             }
-            Err(_) => break,
         };
         row.cache.add(stats);
-        let [DecisionAnswer::Choice { probabilities, .. }] = decision.answers.as_slice() else {
-            refused_unit = true;
-            continue;
+        let ScoredUnit { score, legal_mass } = match unit_distribution(&decision.answers) {
+            Ok(unit) => unit,
+            Err(note) => {
+                row.add_note(note);
+                continue;
+            }
         };
-        let probability = |value: &str| {
-            probabilities
-                .iter()
-                .find(|item| item.value.eq_ignore_ascii_case(value))
-                .map(|item| item.probability)
-        };
-        let (Some(yes), Some(no), Some(unknown)) = (
-            probability("YES"),
-            probability("NO"),
-            probability("UNKNOWN"),
-        ) else {
-            refused_unit = true;
-            continue;
-        };
-        let score = ModelScores {
-            yes,
-            no,
-            unknown,
-            eligible: true,
-        };
-        if score.validate().is_err() {
-            refused_unit = true;
-            continue;
-        }
         let calibrated = preset
             .unit_probability(&score)
             .map_err(|_| Invalid("unit calibration failed"))?;
@@ -380,15 +360,33 @@ fn measure(
             "p_yes": score.yes, "p_no": score.no, "p_unk": score.unknown,
             "calibrated_p_unit": calibrated,
         }));
+        if let Some(mass) = legal_mass {
+            row.min_legal_mass = Some(row.min_legal_mass.map_or(mass, |prior| prior.min(mass)));
+        }
         scores.push(score);
     }
+    deadline_interrupted |= now() >= deadline && scores.len() < row.eligible;
+    if deadline_interrupted {
+        row.add_note(DEADLINE_NOTE);
+    }
     if scores.is_empty() {
-        if refused_unit {
-            return Err(Invalid("model did not return a complete unit distribution"));
+        if deadline_interrupted {
+            row.status = "timeout";
+            return Ok(());
+        }
+        if row.note.is_some() {
+            row.status = "error";
+            return Ok(());
+        }
+        if unavailable {
+            return Err(MeasureFailure::Unavailable);
         }
         row.status = "empty_candidates";
         row.band = Some("refer");
         return Ok(());
+    }
+    if unavailable {
+        row.add_note("resident model unavailable for a unit");
     }
     calibrate(row, &preset, &scores)?;
     if scores.len() < row.eligible {
@@ -396,6 +394,115 @@ fn measure(
         row.band = Some("refer");
     }
     Ok(())
+}
+
+type UnitDecision = Result<
+    (
+        cairn_domain::decision::Decision,
+        cairn_models::decide::segments::SegmentStats,
+    ),
+    DecisionFailure,
+>;
+
+fn ordered_units<'a>(
+    edited: &'a BTreeSet<String>,
+    commit_edited: &BTreeSet<String>,
+    segments: &[SegmentSource],
+) -> Vec<&'a String> {
+    let mounted: BTreeSet<_> = segments
+        .iter()
+        .map(|segment| segment.path.as_str())
+        .collect();
+    let mut units: Vec<_> = edited.iter().collect();
+    units.sort_by_key(|path| {
+        (
+            !commit_edited.contains(*path),
+            !mounted.contains(path.as_str()),
+            *path,
+        )
+    });
+    units
+}
+
+fn score_concurrently<T: Sync, R: Send>(
+    requests: &[T],
+    deadline: Instant,
+    now: impl Fn() -> Instant + Sync,
+    decide: impl Fn(&T) -> R + Sync,
+) -> Vec<(usize, R)> {
+    let next = AtomicUsize::new(0);
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    let mut completed = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..requests.len().min(UNIT_CONCURRENCY))
+            .map(|_| {
+                scope.spawn(|| {
+                    let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                    let mut results = Vec::new();
+                    while now() < deadline {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(request) = requests.get(index) else {
+                            break;
+                        };
+                        let result = decide(request);
+                        if now() < deadline {
+                            results.push((index, result));
+                        }
+                    }
+                    results
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    completed.sort_by_key(|(index, _)| *index);
+    completed
+}
+
+struct ScoredUnit {
+    score: ModelScores,
+    legal_mass: Option<f64>,
+}
+
+fn unit_distribution(answers: &[DecisionAnswer]) -> Result<ScoredUnit, &'static str> {
+    let (probabilities, legal_mass) = match answers {
+        [answer @ DecisionAnswer::Choice { probabilities, .. }] => {
+            (probabilities, answer.legal_mass())
+        }
+        [DecisionAnswer::Refusal { .. }] => return Err("model refused a unit verdict"),
+        _ => return Err("model returned an unexpected unit answer"),
+    };
+    let probability = |value: &str| {
+        probabilities
+            .iter()
+            .find(|item| item.value.eq_ignore_ascii_case(value))
+            .map(|item| item.probability)
+    };
+    let mut yes = probability("YES").ok_or("unit distribution missing YES")?;
+    let mut no = probability("NO").ok_or("unit distribution missing NO")?;
+    let mut unknown = probability("UNKNOWN").ok_or("unit distribution missing UNKNOWN")?;
+    let total = yes + no + unknown;
+    if [yes, no, unknown]
+        .into_iter()
+        .all(|p| (0.0..=1.0).contains(&p))
+        && (total - 1.0).abs() < 1e-3
+    {
+        yes /= total;
+        no /= total;
+        unknown /= total;
+    }
+    let score = ModelScores {
+        yes,
+        no,
+        unknown,
+        eligible: true,
+    };
+    score
+        .validate()
+        .map_err(|_| "unit distribution failed probability validation")?;
+    Ok(ScoredUnit { score, legal_mass })
 }
 
 fn calibrate(
@@ -426,6 +533,16 @@ struct PredictionRevision<'a> {
 }
 
 impl Prediction {
+    fn add_note(&mut self, note: &str) {
+        let notes = self.note.get_or_insert_with(String::new);
+        if !notes.split("; ").any(|existing| existing == note) {
+            if !notes.is_empty() {
+                notes.push_str("; ");
+            }
+            notes.push_str(note);
+        }
+    }
+
     async fn save(
         &self,
         db: &LocalDb,
@@ -448,8 +565,8 @@ impl Prediction {
               static_preflight_count, candidate_file_count, segment_count, segment_cache_hits, segment_cache_misses, raw_p_max, mean_p_unk,
               calibrated_p_pr, decision_band, latency_ms, units_json, status, error_note, created_at,
               edited_file_count, omitted_unit_count, static_preflight_state,
-              static_preflight_unjudged, static_preflight_truncated)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?8,?11,1,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)
+              static_preflight_unjudged, static_preflight_truncated, min_legal_mass)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?8,?11,2,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)
              ON CONFLICT(project_id, commit_sha, model_id) DO NOTHING",
             params![
                 branch.project_id.as_str(), branch.commit_id.as_str(), base,
@@ -461,9 +578,9 @@ impl Prediction {
                 if scored { self.uncertainty } else { None },
                 if scored { self.calibrated } else { None },
                 if scored || self.status == "empty_candidates" { self.band } else { None },
-                started.elapsed().as_millis() as i64, units, self.status, self.note, now,
+                started.elapsed().as_millis() as i64, units, self.status, self.note.as_deref(), now,
                 self.edited as i64, self.eligible.saturating_sub(self.units.len()) as i64,
-                self.preflight_state, self.preflight_unjudged, self.preflight_truncated,
+                self.preflight_state, self.preflight_unjudged, self.preflight_truncated, self.min_legal_mass,
             ],
         )
         .await
@@ -734,6 +851,7 @@ mod tests {
             (model, provider),
             deadline,
             &mut row,
+            Instant::now,
             |request| {
                 use cairn_models::interface::decide::{DecisionCall, DecisionRoute};
                 use cairn_models::types::decision::{DecideCapabilities, MeasuredBy};
@@ -811,6 +929,286 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(permit);
+    }
+
+    #[test]
+    fn commit_delta_precedes_mounted_branch_fallbacks() {
+        let edited = BTreeSet::from(["a.ts".into(), "b.ts".into(), "z.ts".into()]);
+        let mounted = [SegmentSource {
+            path: "a.ts".into(),
+            content: String::new(),
+        }];
+        assert_eq!(
+            ordered_units(&edited, &BTreeSet::from(["z.ts".into()]), &mounted)
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["z.ts", "a.ts", "b.ts"],
+        );
+        assert_eq!(
+            ordered_units(&edited, &BTreeSet::new(), &mounted)
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["a.ts", "b.ts", "z.ts"]
+        );
+    }
+
+    #[test]
+    fn scoring_issues_four_simultaneous_calls_and_keeps_priority_order() {
+        let max = AtomicUsize::new(0);
+        let active = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(4);
+        let started = Instant::now();
+        let requests: Vec<_> = (0..12).collect();
+        let results = score_concurrently(
+            &requests,
+            started + TIMEOUT,
+            || started,
+            |index| {
+                max.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                if *index < 4 {
+                    barrier.wait();
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                *index
+            },
+        );
+        assert_eq!(max.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            results,
+            requests.into_iter().enumerate().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn scoring_keeps_only_results_completed_before_the_shared_deadline() {
+        use std::cell::Cell;
+        thread_local! { static LATE: Cell<bool> = const { Cell::new(false) }; }
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(15);
+        assert_eq!(TIMEOUT, deadline - started);
+        let results = score_concurrently(
+            &[true, false],
+            deadline,
+            || if LATE.get() { deadline } else { started },
+            |late| {
+                LATE.set(*late);
+                *late
+            },
+        );
+        assert_eq!(results, [(1, false)]);
+        let expired = score_concurrently(
+            &[()],
+            deadline,
+            || deadline,
+            |_| panic!("expired request dispatched"),
+        );
+        assert!(expired.is_empty());
+    }
+
+    fn choice(probabilities: &[(&str, f64)]) -> DecisionAnswer {
+        choice_with_mass(probabilities, None)
+    }
+
+    fn choice_with_mass(probabilities: &[(&str, f64)], legal_mass: Option<f64>) -> DecisionAnswer {
+        use cairn_domain::decision::{MeasuredBy, OptionProbability};
+        DecisionAnswer::Choice {
+            name: "verdict".into(),
+            measured_by: MeasuredBy::Logprobs,
+            pick: "YES".into(),
+            confidence: None,
+            legal_mass,
+            probabilities: probabilities
+                .iter()
+                .map(|&(value, probability)| OptionProbability {
+                    value: value.into(),
+                    probability,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn rounded_scores_normalize_but_invalid_units_keep_distinct_notes() {
+        use cairn_domain::decision::MeasuredBy;
+        for yes in [0.4999, 0.5001] {
+            let unit = unit_distribution(&[choice(&[("YES", yes), ("NO", 0.2), ("UNKNOWN", 0.3)])])
+                .unwrap();
+            unit.score.validate().unwrap();
+            assert!((unit.score.yes + unit.score.no + unit.score.unknown - 1.0).abs() < 1e-12);
+        }
+        let invalid = unit_distribution(&[choice(&[("YES", 0.30), ("NO", 0.2), ("UNKNOWN", 0.3)])])
+            .err()
+            .unwrap();
+        let missing = unit_distribution(&[choice(&[("YES", 0.5), ("NO", 0.5)])])
+            .err()
+            .unwrap();
+        let refusal = unit_distribution(&[DecisionAnswer::Refusal {
+            name: "verdict".into(),
+            measured_by: MeasuredBy::Logprobs,
+            reason: None,
+        }])
+        .err()
+        .unwrap();
+        assert!(invalid.contains("validation"));
+        assert!(missing.contains("missing UNKNOWN"));
+        assert!(refusal.contains("refused"));
+        assert!(
+            unit_distribution(&[choice(&[("YES", 1.0001), ("NO", 0.0), ("UNKNOWN", 0.0)])])
+                .is_err()
+        );
+        let mut row = Prediction::default();
+        for note in [invalid, missing, refusal, invalid] {
+            row.add_note(note);
+        }
+        assert_eq!(
+            row.note.unwrap().split("; ").collect::<Vec<_>>(),
+            [invalid, missing, refusal]
+        );
+    }
+
+    #[test]
+    fn measure_records_partial_timeout_and_invalid_rows() {
+        use cairn_domain::decision::{Decision, MeasuredBy};
+        use std::cell::Cell;
+        thread_local! { static LATE: Cell<bool> = const { Cell::new(false) }; }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.name", "Fixture"]);
+        git(repo, &["config", "user.email", "fixture@example.invalid"]);
+        use super::super::super::write_check_stack_headroom::commit;
+        let base = commit(
+            repo,
+            &[
+                ("a.ts", "export const a = 0;\n"),
+                ("b.ts", "export const b = 0;\n"),
+                ("c.ts", "export const c = 0;\n"),
+            ],
+            "base",
+        );
+        let tip = commit(
+            repo,
+            &[
+                ("a.ts", "export const a = 1;\n"),
+                ("b.ts", "export const b = 1;\n"),
+                ("c.ts", "export const c = 1;\n"),
+            ],
+            "edit",
+        );
+        let store = ObjectStore::new(repo, None).unwrap();
+        let change = BranchChange {
+            store: &store,
+            fork: &base,
+            tip: &tip,
+        };
+        let started = Instant::now();
+        let deadline = started + TIMEOUT;
+        let (model, provider) = ("bglab/instinct-c1-oQ4e", "inference");
+
+        let score = |a: &str, b: &str, c: Option<&str>| {
+            let edited: BTreeSet<_> = ["a.ts", "b.ts"]
+                .into_iter()
+                .chain(c.map(|_| "c.ts"))
+                .map(String::from)
+                .collect();
+            let count = edited.len();
+            let mut row = Prediction::default();
+            let context = cairn_impact::ShadowContext {
+                edited,
+                commit_edited: ["b.ts".into()].into(),
+                candidate_file_count: 1,
+                edited_file_count: count,
+                eligible_file_count: count,
+                preflight: cairn_impact::Preflight::NotApplicable,
+                segments: vec![cairn_impact::ShadowSegment {
+                    path: "a.ts".into(),
+                    content: "export const a = 1;".into(),
+                }],
+            };
+            assert!(measure(
+                context,
+                change,
+                (model, provider),
+                deadline,
+                &mut row,
+                || if LATE.get() { deadline } else { started },
+                |request| {
+                    let kind = if request.input.contains("DIFF (a.ts:") {
+                        a
+                    } else if request.input.contains("DIFF (b.ts:") {
+                        b
+                    } else {
+                        assert!(request.input.contains("DIFF (c.ts:"));
+                        c.unwrap()
+                    };
+                    let answer = match kind {
+                        "refusal" => DecisionAnswer::Refusal {
+                            name: "verdict".into(),
+                            measured_by: MeasuredBy::Logprobs,
+                            reason: None,
+                        },
+                        "missing" => choice(&[("YES", 1.0)]),
+                        "valid" | "late" | "higher mass" | "lower mass" => {
+                            LATE.set(kind == "late");
+                            choice_with_mass(
+                                &[("YES", 0.01), ("NO", 0.98), ("UNKNOWN", 0.01)],
+                                match kind {
+                                    "higher mass" => Some(0.94),
+                                    "lower mass" => Some(0.63),
+                                    "late" => Some(0.12),
+                                    _ => None,
+                                },
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
+                    Ok((
+                        Decision {
+                            provider: provider.into(),
+                            model: model.into(),
+                            answers: vec![answer],
+                            prompt_tokens: None,
+                            usage: Default::default(),
+                        },
+                        Default::default(),
+                    ))
+                }
+            )
+            .is_ok());
+            row
+        };
+        for (outcome, note) in [
+            ("late", DEADLINE_NOTE),
+            ("refusal", "model refused a unit verdict"),
+        ] {
+            let row = score("valid", outcome, None);
+            assert_eq!(
+                (row.status, row.band, row.units.len()),
+                ("partial", Some("refer"), 1)
+            );
+            assert_eq!(row.units[0]["path"], "a.ts");
+            assert_eq!(row.note.as_deref(), Some(note));
+            assert_eq!(row.min_legal_mass, None);
+        }
+        let row = score("late", "late", None);
+        assert_eq!(
+            (row.status, row.band, row.units.len()),
+            ("timeout", None, 0)
+        );
+        assert_eq!(row.note.as_deref(), Some(DEADLINE_NOTE));
+        let row = score("refusal", "missing", None);
+        assert_eq!((row.status, row.band, row.units.len()), ("error", None, 0));
+        let note = row.note.unwrap();
+        assert!(note.contains("refused") && note.contains("missing NO"));
+
+        let row = score("lower mass", "higher mass", Some("valid"));
+        assert_eq!(row.status, "scored");
+        assert_eq!(row.units.len(), 3);
+        assert_eq!(row.min_legal_mass, Some(0.63));
     }
 
     #[test]
