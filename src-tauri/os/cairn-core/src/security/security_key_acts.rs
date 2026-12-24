@@ -76,7 +76,8 @@ const RESET_DOMAIN_V1: &[u8] = b"cairn.secret_store.reset.security_key.v1\0";
 const RESTORE_DOMAIN_V1: &[u8] = b"cairn.secret_store.restore.security_key.v1\0";
 const COMMITMENT_DOMAIN_V1: &[u8] = b"cairn.security_key.secret_commitment.v1\0";
 
-pub(crate) const DESKTOP_OPERATOR_CREDENTIAL_REF: &str = "desktop_operator_credential";
+#[doc(hidden)]
+pub const DESKTOP_OPERATOR_CREDENTIAL_REF: &str = "desktop_operator_credential";
 
 pub enum SecretAct<'a> {
     SlotSupply {
@@ -127,7 +128,13 @@ fn commitment(salt: &[u8; 32], fill: impl FnOnce(&mut Vec<u8>)) -> [u8; 32] {
 }
 
 impl SecretAct<'_> {
-    fn encode(&self, ceremony: &CeremonyId, scope: &SecurityKeyScope, salt: &[u8; 32]) -> Vec<u8> {
+    #[doc(hidden)]
+    pub fn encode(
+        &self,
+        ceremony: &CeremonyId,
+        scope: &SecurityKeyScope,
+        salt: &[u8; 32],
+    ) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(match self {
             Self::SlotSupply { .. } => SLOT_SUPPLY_DOMAIN_V1,
@@ -190,7 +197,8 @@ impl SecretAct<'_> {
         out
     }
 
-    fn client_data_hash(
+    #[doc(hidden)]
+    pub fn client_data_hash(
         &self,
         ceremony: &CeremonyId,
         scope: &SecurityKeyScope,
@@ -214,7 +222,8 @@ fn salts<T>(f: impl FnOnce(&mut SecretActSalts) -> T) -> T {
     f(guard.get_or_insert_with(HashMap::new))
 }
 
-fn now_ms() -> i64 {
+#[doc(hidden)]
+pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -967,7 +976,3 @@ pub mod test_authenticator;
 #[cfg(any(test, feature = "test-utils"))]
 #[path = "security_key_acts/test_mac_key.rs"]
 pub mod test_mac_key;
-
-#[cfg(test)]
-#[path = "security_key_acts/tests.rs"]
-mod tests;

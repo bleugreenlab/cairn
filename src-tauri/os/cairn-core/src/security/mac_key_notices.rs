@@ -95,11 +95,8 @@ pub async fn current(db: &LocalDb, scope: &SecurityKeyScope) -> DbResult<Vec<Hol
     current_at(db, scope, mac_keys::now_ms()).await
 }
 
-pub(crate) async fn current_at(
-    db: &LocalDb,
-    scope: &SecurityKeyScope,
-    now: i64,
-) -> DbResult<Vec<Hold>> {
+#[doc(hidden)]
+pub async fn current_at(db: &LocalDb, scope: &SecurityKeyScope, now: i64) -> DbResult<Vec<Hold>> {
     let scope = scope.clone();
     db.write(move |conn| {
         let scope = scope.clone();

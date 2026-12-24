@@ -79,7 +79,7 @@ async fn list(
     credential: &cairn_packs::provider::CredentialDecl,
     prepared: &http::PreparedRequest,
 ) -> Result<(u16, String), String> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if let Ok(stand_in) = test_listing::LISTING.try_with(Clone::clone) {
         return stand_in(prepared.clone()).await;
     }
@@ -97,22 +97,27 @@ async fn list(
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-pub(crate) mod test_listing {
+#[doc(hidden)]
+pub mod test_listing {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
 
     use cairn_packs::provider::http::PreparedRequest;
 
-    pub(crate) type Answer = Pin<Box<dyn Future<Output = Result<(u16, String), String>> + Send>>;
-    pub(crate) type StandIn = Arc<dyn Fn(PreparedRequest) -> Answer + Send + Sync>;
+    #[doc(hidden)]
+    pub type Answer = Pin<Box<dyn Future<Output = Result<(u16, String), String>> + Send>>;
+    #[doc(hidden)]
+    pub type StandIn = Arc<dyn Fn(PreparedRequest) -> Answer + Send + Sync>;
 
     tokio::task_local! {
-        pub(crate) static LISTING: StandIn;
+        #[doc(hidden)]
+        pub static LISTING: StandIn;
     }
 }
 
-pub(crate) fn choices_from_response(
+#[doc(hidden)]
+pub fn choices_from_response(
     label: &str,
     option: &ProviderOption,
     status: u16,
@@ -138,7 +143,8 @@ pub(crate) fn choices_from_response(
         .map_err(|e| format!("{label} returned an unexpected {} list: {e}", option.label))
 }
 
-pub(crate) fn pending(config_dir: &Path, provider: &PackProvider) -> Vec<ProviderOption> {
+#[doc(hidden)]
+pub fn pending(config_dir: &Path, provider: &PackProvider) -> Vec<ProviderOption> {
     let stored = super::load_options(config_dir, provider.provider.slot, &provider.pack);
     provider
         .provider
@@ -156,7 +162,8 @@ fn is_blank(stored: &super::Options, option: &ProviderOption) -> bool {
         .is_none_or(|value| value.trim().is_empty())
 }
 
-pub(crate) fn record(
+#[doc(hidden)]
+pub fn record(
     config_dir: &Path,
     provider: &PackProvider,
     option: &ProviderOption,

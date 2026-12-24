@@ -52,13 +52,15 @@ pub struct EnrolledKey {
     pub event: SecurityKeyEvent,
 }
 
-type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+#[doc(hidden)]
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 fn system_clock() -> Clock {
     Arc::new(|| chrono::Utc::now().timestamp_millis())
 }
 
-fn registration_hash(id: &CeremonyId, user_handle: &[u8; 16]) -> [u8; 32] {
+#[doc(hidden)]
+pub fn registration_hash(id: &CeremonyId, user_handle: &[u8; 16]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(REGISTRATION_DOMAIN);
     hash.update(id.as_str().as_bytes());
@@ -156,7 +158,8 @@ pub async fn prepare_enrollment(
     prepare_at(db, scope, label, principal, appearance, system_clock()).await
 }
 
-async fn prepare_at(
+#[doc(hidden)]
+pub async fn prepare_at(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     label: &str,
@@ -254,7 +257,8 @@ pub async fn stage_registration(
     stage_at(db, scope, id, registration, system_clock()).await
 }
 
-async fn stage_at(
+#[doc(hidden)]
+pub async fn stage_at(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     id: &CeremonyId,
@@ -394,7 +398,8 @@ pub async fn finish_enrollment(
     finish_at(db, scope, id, assertion, system_clock()).await
 }
 
-async fn finish_at(
+#[doc(hidden)]
+pub async fn finish_at(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     id: &CeremonyId,
@@ -569,6 +574,3 @@ pub async fn cancel_enrollment(
     }
     Ok(burned)
 }
-
-#[cfg(test)]
-mod tests;

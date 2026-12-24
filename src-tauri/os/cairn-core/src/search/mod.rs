@@ -4,7 +4,8 @@ pub mod opened;
 pub mod catalog;
 #[cfg(test)]
 mod eval;
-pub(crate) mod grant;
+#[doc(hidden)]
+pub mod grant;
 pub mod inventory;
 mod outbound;
 pub(crate) mod reads;

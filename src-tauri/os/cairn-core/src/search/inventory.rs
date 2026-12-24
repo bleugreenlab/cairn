@@ -381,6 +381,3 @@ pub fn source_coverage(source: Source) -> Coverage {
         ),
     }
 }
-
-#[cfg(test)]
-mod tests;

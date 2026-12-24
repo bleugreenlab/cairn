@@ -474,7 +474,8 @@ pub fn offered_labels(config_dir: &Path, slot: Slot) -> Vec<String> {
     labels
 }
 
-fn may_reach(hosts: &[String], url: &url::Url) -> bool {
+#[doc(hidden)]
+pub fn may_reach(hosts: &[String], url: &url::Url) -> bool {
     url.scheme() == "https"
         && url
             .host_str()
@@ -624,9 +625,6 @@ async fn call_binding(
         .await
         .map(|result| result.text)
 }
-
-#[cfg(test)]
-mod tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {

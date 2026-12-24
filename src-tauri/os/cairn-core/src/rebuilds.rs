@@ -19,9 +19,11 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 // WHY: macOS records a standalone executable's permissions (such as removable-volume access) by
 // path, so the actor's bun keeps one stable path; a fresh path per rebuild re-prompted the
 // operator, and an unanswered prompt held the actor in its first open.
-pub(crate) const ACTOR_RUNTIME: &str = "bun";
+#[doc(hidden)]
+pub const ACTOR_RUNTIME: &str = "bun";
 const ACTOR_RUNTIME_DIR: &str = "runtime";
-pub(crate) const STALL_AFTER_SECONDS: i64 = 5 * 60;
+#[doc(hidden)]
+pub const STALL_AFTER_SECONDS: i64 = 5 * 60;
 const QUICK_PHASES: &[&str] = &["free-space", "tree-lock", "preflight", "dependencies"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +70,8 @@ fn fault(name: &str, detail: impl Into<String>) -> IngestionFault {
     }
 }
 
-fn check_metadata(
+#[doc(hidden)]
+pub fn check_metadata(
     file: &File,
     uid: u32,
     directory: bool,
@@ -111,7 +114,8 @@ fn check_metadata(
     Ok(())
 }
 
-fn open_directory(root: &Path, uid: u32) -> Result<Option<File>, IngestionFault> {
+#[doc(hidden)]
+pub fn open_directory(root: &Path, uid: u32) -> Result<Option<File>, IngestionFault> {
     let name = root.display().to_string();
     let path =
         CString::new(root.as_os_str().as_bytes()).map_err(|_| fault("invalid_directory", &name))?;
@@ -215,7 +219,8 @@ fn journal_names(directory: &File) -> Result<Vec<String>, IngestionFault> {
     Ok(names)
 }
 
-fn read_journal(directory: &File, name: &str, uid: u32) -> Result<Vec<u8>, IngestionFault> {
+#[doc(hidden)]
+pub fn read_journal(directory: &File, name: &str, uid: u32) -> Result<Vec<u8>, IngestionFault> {
     check_metadata(directory, uid, true, "rebuilds directory")?;
     let path = CString::new(name).map_err(|_| fault("invalid_filename", name))?;
     // SAFETY: the directory descriptor is checked; name is one basename, never
@@ -275,7 +280,8 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-const REBUILD_PHASES: &[&str] = &[
+#[doc(hidden)]
+pub const REBUILD_PHASES: &[&str] = &[
     "free-space",
     "tree-lock",
     "fetch",
@@ -303,9 +309,11 @@ const REBUILD_PHASES: &[&str] = &[
 
 // WHY: retired phases still parse so journals from earlier rebuilds ingest and render; the actor
 // never journals them.
-const RETIRED_REBUILD_PHASES: &[&str] = &["preview-seed"];
+#[doc(hidden)]
+pub const RETIRED_REBUILD_PHASES: &[&str] = &["preview-seed"];
 
-fn validate_event(value: &Value, rebuild: &str) -> Result<(), &'static str> {
+#[doc(hidden)]
+pub fn validate_event(value: &Value, rebuild: &str) -> Result<(), &'static str> {
     if !value.is_object()
         || !value["event"].as_str().is_some_and(identifier)
         || value["rebuild"].as_str() != Some(rebuild)
@@ -349,9 +357,11 @@ fn validate_event(value: &Value, rebuild: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-type Entry = (String, String, Value);
+#[doc(hidden)]
+pub type Entry = (String, String, Value);
 
-fn parse_journal(bytes: &[u8], id: &str) -> (Vec<Entry>, Vec<IngestionFault>) {
+#[doc(hidden)]
+pub fn parse_journal(bytes: &[u8], id: &str) -> (Vec<Entry>, Vec<IngestionFault>) {
     let mut entries = Vec::new();
     let mut faults = Vec::new();
     if bytes.is_empty() {
@@ -528,7 +538,8 @@ fn same_bytes(staged: &mut File, bundled: &mut File) -> std::io::Result<bool> {
 
 // WHY: identical bytes leave the file, its inode and mtime untouched so the operator's macOS grants
 // carry over; differing bytes are renamed over it so a running actor keeps the inode it mapped.
-pub(crate) fn stage_actor_runtime(root: &Path, bundled: &Path) -> Result<PathBuf, String> {
+#[doc(hidden)]
+pub fn stage_actor_runtime(root: &Path, bundled: &Path) -> Result<PathBuf, String> {
     let path = actor_runtime_path(root);
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -642,7 +653,8 @@ pub(crate) fn stage_actor_runtime(root: &Path, bundled: &Path) -> Result<PathBuf
 
 // WHY: a stalled actor cannot report itself: a blocked synchronous call (macOS holding an open
 // behind a permission prompt) stops its timers too.
-pub(crate) fn observe_stall(
+#[doc(hidden)]
+pub fn observe_stall(
     row: &RebuildRecord,
     actor: ActorState,
     now: chrono::DateTime<chrono::Utc>,
@@ -714,7 +726,8 @@ impl RebuildIngest {
         self.pass_observing(db, || std::future::ready(actor)).await
     }
 
-    async fn pass_observing<F, Observation>(
+    #[doc(hidden)]
+    pub async fn pass_observing<F, Observation>(
         &self,
         db: &LocalDb,
         observe: F,
@@ -827,7 +840,8 @@ fn log_faults(id: &str, faults: &[IngestionFault]) {
     }
 }
 
-fn job_state(code: Option<i32>, stdout: &str, stderr: &str) -> ActorJob {
+#[doc(hidden)]
+pub fn job_state(code: Option<i32>, stdout: &str, stderr: &str) -> ActorJob {
     if code == Some(0) {
         return parse_print(stdout);
     }
@@ -930,6 +944,3 @@ pub async fn ingest_at_boot(db: &LocalDb, root: PathBuf) {
 
 #[cfg(target_os = "macos")]
 pub(crate) mod consumer;
-
-#[cfg(test)]
-mod tests;

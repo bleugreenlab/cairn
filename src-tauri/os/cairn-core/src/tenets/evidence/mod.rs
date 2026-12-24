@@ -5,11 +5,10 @@ pub mod dismissal;
 pub mod events;
 pub mod judge;
 pub mod vectors;
-pub(crate) mod wake;
-pub(crate) mod worker;
-
-#[cfg(test)]
-mod tests;
+#[doc(hidden)]
+pub mod wake;
+#[doc(hidden)]
+pub mod worker;
 
 use std::time::Duration;
 

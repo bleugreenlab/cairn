@@ -59,7 +59,8 @@ fn wake_id(tenet_id: &str, rows: &[OwedRow]) -> String {
 }
 
 // WHY: Keep this predicate aligned with the tenet_evidence_unconsumed partial index.
-pub(super) async fn unconsumed_conn(
+#[doc(hidden)]
+pub async fn unconsumed_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet_id: &str,
 ) -> DbResult<Vec<OwedRow>> {

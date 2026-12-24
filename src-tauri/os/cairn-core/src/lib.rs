@@ -39,7 +39,7 @@ pub mod publications;
 pub mod storage_settings;
 // WHY: the detached rebuild consumer and its kernel trust checks are macOS-only;
 // Linux keeps the reader only for fixture tests and never dispatches it.
-#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "macos", all(feature = "test-utils", target_os = "linux")))]
 pub mod rebuilds;
 pub mod runs;
 pub mod runtime;

@@ -45,7 +45,8 @@ pub fn split_answer_key(key: &str) -> Option<(&str, &str)> {
         .filter(|(question, rest)| !question.is_empty() && !rest.is_empty())
 }
 
-pub(crate) fn is_message_target(value: &str) -> bool {
+#[doc(hidden)]
+pub fn is_message_target(value: &str) -> bool {
     parse_uri(value).is_some_and(|resource| {
         matches!(
             resource,

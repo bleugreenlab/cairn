@@ -165,7 +165,8 @@ async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String>
     Ok(())
 }
 
-pub(crate) async fn record_generated_summary(
+#[doc(hidden)]
+pub async fn record_generated_summary(
     db: &Arc<cairn_core_base::storage::LocalDb>,
     project_db: &Arc<cairn_core_base::storage::LocalDb>,
     job: &EraSummaryJob,

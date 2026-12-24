@@ -1,6 +1,6 @@
 #![cfg_attr(not(test), allow(unused_imports, dead_code))]
 pub use super::post_relevance_testing::*;
-use super::posts_tests::{agent, human};
+use super::posts_testing::{agent, human};
 use super::*;
 use crate::callback::types::McpCallbackRequest;
 use crate::messages::delivery::{append_thread_message, ThreadSender};

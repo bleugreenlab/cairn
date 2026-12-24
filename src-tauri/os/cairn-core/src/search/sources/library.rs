@@ -151,7 +151,8 @@ fn definitions(roots: &LibraryRoots) -> Vec<Definition> {
     out
 }
 
-pub(crate) fn read_documents(roots: &LibraryRoots, keys: Option<&[String]>) -> Vec<ExternalDoc> {
+#[doc(hidden)]
+pub fn read_documents(roots: &LibraryRoots, keys: Option<&[String]>) -> Vec<ExternalDoc> {
     definitions(roots)
         .into_iter()
         .filter(|definition| keys.is_none_or(|keys| keys.contains(&definition.id)))
@@ -169,7 +170,8 @@ pub(crate) fn read_documents(roots: &LibraryRoots, keys: Option<&[String]>) -> V
         .collect()
 }
 
-pub(crate) fn stamp(roots: &LibraryRoots) -> String {
+#[doc(hidden)]
+pub fn stamp(roots: &LibraryRoots) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     format!("{:?}", roots.project).hash(&mut hasher);
     format!("{:?}", roots.packs).hash(&mut hasher);
@@ -277,6 +279,3 @@ pub(crate) fn spawn_sweep(orch: &Orchestrator) {
         }
     });
 }
-
-#[cfg(test)]
-mod tests;

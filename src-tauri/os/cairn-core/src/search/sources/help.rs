@@ -83,7 +83,8 @@ pub fn stamp() -> String {
     format!("{:016x}", hasher.finish())
 }
 
-pub(super) async fn sweep(db: &LocalDb) -> DbResult<()> {
+#[doc(hidden)]
+pub async fn sweep(db: &LocalDb) -> DbResult<()> {
     let current = stamp();
     if super::cursor(db, SOURCE, SCOPE).await?.as_deref() == Some(current.as_str()) {
         return Ok(());
@@ -130,6 +131,3 @@ impl ExternalSource for HelpPages {
             .collect())
     }
 }
-
-#[cfg(test)]
-mod tests;

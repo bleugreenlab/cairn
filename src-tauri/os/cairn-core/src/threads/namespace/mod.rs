@@ -10,10 +10,9 @@ mod replay;
 mod resolve;
 pub(super) mod restore;
 mod scope;
-#[cfg(all(test, feature = "test-utils"))]
-mod testing;
-#[cfg(all(test, feature = "test-utils"))]
-mod tests;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod testing;
 mod verify;
 
 pub use scope::{query_all, SqlScope, SqlSource};
@@ -140,7 +139,8 @@ async fn rename_object(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Starter {
+#[doc(hidden)]
+pub enum Starter {
     Intent,
     Journal,
     Headlines,
@@ -148,7 +148,8 @@ pub(super) enum Starter {
 }
 
 impl Starter {
-    pub(super) const ALL: [Self; 4] = [
+    #[doc(hidden)]
+    pub const ALL: [Self; 4] = [
         Self::Intent,
         Self::Journal,
         Self::Headlines,
@@ -176,7 +177,8 @@ impl Starter {
         }
     }
 
-    pub(super) const fn physical(self) -> &'static str {
+    #[doc(hidden)]
+    pub const fn physical(self) -> &'static str {
         match self {
             Self::Intent => "thread_intent",
             Self::Journal => "thread_journal",
@@ -185,7 +187,8 @@ impl Starter {
         }
     }
 
-    pub(super) const fn columns(self) -> &'static [&'static str] {
+    #[doc(hidden)]
+    pub const fn columns(self) -> &'static [&'static str] {
         match self {
             Self::Intent => &["id", "current_intent", "working", "updated_at"],
             Self::Journal => &[
@@ -377,7 +380,8 @@ fn pure_function(name: &str) -> bool {
 
 // WHY: a write runs against the physical starter table, not a projection of its logical columns,
 // so both the resolver and the verifier refuse these by name.
-fn hidden_column(name: &str) -> bool {
+#[doc(hidden)]
+pub fn hidden_column(name: &str) -> bool {
     ["thread_id", "text_written_at"]
         .iter()
         .any(|hidden| hidden.eq_ignore_ascii_case(name))
@@ -410,9 +414,12 @@ type DdlWindows = HashMap<(PathBuf, String), VecDeque<(Instant, usize)>>;
 static DDL_ADMISSION: LazyLock<Mutex<DdlWindows>> = LazyLock::new(Mutex::default);
 
 #[derive(Debug, Default)]
-pub(super) struct StatementResult {
-    pub(super) columns: Vec<String>,
-    pub(super) rows: Vec<Vec<Value>>,
+#[doc(hidden)]
+pub struct StatementResult {
+    #[doc(hidden)]
+    pub columns: Vec<String>,
+    #[doc(hidden)]
+    pub rows: Vec<Vec<Value>>,
     pub(super) changed: u64,
 }
 

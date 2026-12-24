@@ -12,10 +12,6 @@ mod write;
 
 #[cfg(test)]
 mod retire_tests;
-#[cfg(test)]
-mod structure_tests;
-#[cfg(test)]
-mod tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
@@ -86,8 +82,8 @@ pub mod testing {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn remote_appearance(principal: PrincipalRef) -> AppearanceSnapshot {
+    #[doc(hidden)]
+    pub fn remote_appearance(principal: PrincipalRef) -> AppearanceSnapshot {
         use cairn_common::identity::{
             Address, AppearanceEvidence, AppearanceTransport, CredentialRef, KeyBacking,
             KeyBackingEvidence, VerificationRecord,
@@ -300,7 +296,8 @@ pub use write::{
     Answered, Proposal, Proposer, Withdrawal,
 };
 pub use write::{allocate_number_conn, insert_conn, NewTenet};
-pub(crate) use write::{release_deleted_thread_conn, ReleasedTenets};
+#[doc(hidden)]
+pub use write::{release_deleted_thread_conn, ReleasedTenets};
 
 pub const TABLE: &str = "tenets";
 

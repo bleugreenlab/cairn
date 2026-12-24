@@ -598,8 +598,9 @@ pub async fn arm_expiries(db: &LocalDb) {
 static NEXT_EXPIRY: std::sync::Mutex<std::collections::BTreeMap<String, (String, i64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-fn next_expiry() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, (String, i64)>>
-{
+#[doc(hidden)]
+pub fn next_expiry(
+) -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, (String, i64)>> {
     NEXT_EXPIRY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -659,6 +660,3 @@ pub(crate) async fn announce_expired(db: &LocalDb, now: i64) {
         rearm_thread(db, thread_id, project_id).await;
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -14,7 +14,8 @@ pub(crate) const NO_FILES: &str =
      own project, and this caller has no run project.";
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct FileScope {
+#[doc(hidden)]
+pub struct FileScope {
     pub project_id: String,
     pub checkout: std::path::PathBuf,
     pub changed: std::collections::BTreeSet<String>,
@@ -68,18 +69,21 @@ pub(crate) fn refused_host_paths(
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SearchGrant {
+#[doc(hidden)]
+pub struct SearchGrant {
     pub excluded_kinds: Vec<&'static str>,
     pub files: Option<FileScope>,
     pub run_project: Option<String>,
 }
 
 impl SearchGrant {
-    pub(crate) fn excludes(&self, kind: &str) -> bool {
+    #[doc(hidden)]
+    pub fn excludes(&self, kind: &str) -> bool {
         self.excluded_kinds.contains(&kind) || (kind == FILE_KIND && self.files.is_none())
     }
 
-    pub(crate) fn excluded_content_types(&self) -> Vec<String> {
+    #[doc(hidden)]
+    pub fn excluded_content_types(&self) -> Vec<String> {
         self.excluded_kinds
             .iter()
             .copied()
@@ -89,7 +93,8 @@ impl SearchGrant {
             .collect()
     }
 
-    pub(crate) fn file_project(&self) -> Option<&str> {
+    #[doc(hidden)]
+    pub fn file_project(&self) -> Option<&str> {
         self.files.as_ref().map(|files| files.project_id.as_str())
     }
 

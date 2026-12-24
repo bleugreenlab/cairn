@@ -111,13 +111,15 @@ pub(super) fn sql_literal(value: &str) -> String {
 }
 
 #[derive(Default)]
-pub(super) struct Names {
+#[doc(hidden)]
+pub struct Names {
     pub projects: HashMap<String, String>,
     pub threads: HashMap<String, cairn_uri::ThreadHome>,
 }
 
 impl Names {
-    pub(super) async fn load(db: &LocalDb) -> Result<Self, String> {
+    #[doc(hidden)]
+    pub async fn load(db: &LocalDb) -> Result<Self, String> {
         let projects = db
             .query_all("SELECT id, key FROM projects", (), |row| {
                 Ok((row.text(0)?, row.text(1)?))
@@ -138,7 +140,8 @@ impl Names {
         })
     }
 
-    pub(super) fn uri(
+    #[doc(hidden)]
+    pub fn uri(
         &self,
         row: &SearchDocumentMeta,
         authored: Option<AuthoredSearch>,
@@ -738,7 +741,8 @@ fn stretches<'m, 'a>(members: &'m [Member<'a>]) -> Vec<Vec<&'m Member<'a>>> {
     out
 }
 
-pub(super) struct Lexical {
+#[doc(hidden)]
+pub struct Lexical {
     places: Vec<Place>,
     terms: QueryTerms,
     matched: usize,
@@ -768,14 +772,18 @@ impl Place {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl Lexical {
+    #[doc(hidden)]
+    pub fn uris(&self) -> impl Iterator<Item = &str> {
+        self.places.iter().map(|place| place.uri.as_str())
+    }
+}
+
 #[cfg(test)]
 impl Lexical {
     pub(super) fn into_parts(self) -> (Vec<Place>, QueryTerms) {
         (self.places, self.terms)
-    }
-
-    pub(super) fn uris(&self) -> impl Iterator<Item = &str> {
-        self.places.iter().map(|place| place.uri.as_str())
     }
 
     pub(super) fn dated(&self) -> impl Iterator<Item = (&str, i64)> {
@@ -814,7 +822,8 @@ fn mixes_tables(filters: &SearchFilters) -> bool {
     })
 }
 
-pub(super) async fn lexical(
+#[doc(hidden)]
+pub async fn lexical(
     index: &SearchIndex,
     names: &Names,
     query: &str,

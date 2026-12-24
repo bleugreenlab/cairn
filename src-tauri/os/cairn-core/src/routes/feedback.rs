@@ -77,7 +77,8 @@ fn strings(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn citation_revision(citation: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn citation_revision(citation: &str) -> Option<String> {
     let start = citation.rfind("rev ")? + 4;
     let rest = &citation[start..];
     let end = rest.find(')').unwrap_or(rest.len());
@@ -194,14 +195,16 @@ fn decision_from_entry(entry: &Value, route: &str, question: &str) -> Option<Thr
     })
 }
 
-fn names_thread(uri: &str) -> bool {
+#[doc(hidden)]
+pub fn names_thread(uri: &str) -> bool {
     parse_uri(uri)
         .as_ref()
         .and_then(cairn_uri::thread_root)
         .is_some()
 }
 
-fn routing_question(question: &Value) -> bool {
+#[doc(hidden)]
+pub fn routing_question(question: &Value) -> bool {
     if question.get("source").and_then(Value::as_str) == Some("chartered_threads") {
         return true;
     }
@@ -256,7 +259,8 @@ fn decisions(firings: &[RouteFiringRecord]) -> Vec<ThreadDecision> {
     found
 }
 
-pub(crate) fn delivered_threads(firings: &[RouteFiringRecord]) -> Vec<String> {
+#[doc(hidden)]
+pub fn delivered_threads(firings: &[RouteFiringRecord]) -> Vec<String> {
     message_threads(firings, |firing| firing.status == "fired")
 }
 
@@ -295,12 +299,14 @@ fn message_threads(
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DeliveredDecision {
+#[doc(hidden)]
+pub struct DeliveredDecision {
     pub route_id: String,
     pub citations: Vec<String>,
 }
 
-pub(crate) fn delivered_decisions(firings: &[RouteFiringRecord]) -> Vec<DeliveredDecision> {
+#[doc(hidden)]
+pub fn delivered_decisions(firings: &[RouteFiringRecord]) -> Vec<DeliveredDecision> {
     let mut delivered: Vec<DeliveredDecision> = Vec::new();
     for decision in decisions(firings) {
         if decision.outcome != "admitted" {
@@ -408,7 +414,8 @@ pub(crate) async fn routings_for_subjects(
     Ok(routed)
 }
 
-fn journaled_payload(
+#[doc(hidden)]
+pub fn journaled_payload(
     firings: &[RouteFiringRecord],
     route_id: &str,
     recipient: &str,
@@ -430,7 +437,8 @@ fn journaled_payload(
         })
 }
 
-fn no_routing_to_label(event: &str, fact: &FactRow) -> String {
+#[doc(hidden)]
+pub fn no_routing_to_label(event: &str, fact: &FactRow) -> String {
     match fact.route_state.as_str() {
         route_state::INTERRUPTED => format!("Cairn restarted while dispatching {event}, and no delivery from that dispatch was journaled, so there is nothing to label."),
         route_state::RUNNING => format!("{event} is still dispatching and has journaled no delivery yet. Label it once its message reaches you."),
@@ -442,7 +450,8 @@ pub(crate) fn event_at(fact: &FactRow) -> i64 {
     fact.minted_at / 1000
 }
 
-pub(crate) fn outcome_rows(
+#[doc(hidden)]
+pub fn outcome_rows(
     project_key: &str,
     fact: &FactRow,
     firings: &[RouteFiringRecord],
@@ -743,7 +752,8 @@ async fn sweep_outcomes(orch: &Orchestrator, now: i64) -> Result<SweepReport, St
     }
 }
 
-pub(crate) fn cites_event(text: &str, id: i64) -> bool {
+#[doc(hidden)]
+pub fn cites_event(text: &str, id: i64) -> bool {
     let lower = text.to_lowercase();
     let id = id.to_string();
     let boundary_after = |end: usize| {
@@ -1443,10 +1453,6 @@ pub async fn apply_label(
         payload.verdict
     ))
 }
-
-#[cfg(test)]
-#[path = "feedback_tests.rs"]
-mod tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {

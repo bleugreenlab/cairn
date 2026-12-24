@@ -11,8 +11,10 @@ use cairn_uri::CairnResource;
 
 pub type ThreadId = String;
 pub type Refusal = String;
-const ONLY_THREAD: &str = "Only a thread endorses; nothing was applied.";
-const SERVICE: &str = "A service does not endorse; endorsing belongs to a thread turn.";
+#[doc(hidden)]
+pub const ONLY_THREAD: &str = "Only a thread endorses; nothing was applied.";
+#[doc(hidden)]
+pub const SERVICE: &str = "A service does not endorse; endorsing belongs to a thread turn.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotAThread {
@@ -197,7 +199,3 @@ pub async fn set(
     if action=="endorse" && orch.db.local.query_opt_text("SELECT execution_id FROM run_queue WHERE execution_id IN (SELECT id FROM executions WHERE issue_id=?1) LIMIT 1",params![id.as_str()]).await?.is_none() { reply.push_str(&format!(" {label} has no queued execution.")); }
     Ok(reply)
 }
-
-#[cfg(test)]
-#[path = "endorsement_tests.rs"]
-mod tests;

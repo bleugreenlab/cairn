@@ -350,6 +350,3 @@ async fn run_shadow_evaluation(
 
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

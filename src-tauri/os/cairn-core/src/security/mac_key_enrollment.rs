@@ -25,7 +25,8 @@ use super::security_keys::{is_timestamp, require_device_owner};
 
 const ENROLLMENT_DOMAIN: &[u8] = b"cairn.mac_key.enrollment.v1\0";
 
-fn now_ms() -> i64 {
+#[doc(hidden)]
+pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -105,7 +106,8 @@ pub async fn prepare_enrollment(
     prepare_at(db, scope, label, principal, appearance, now_ms()).await
 }
 
-pub(crate) async fn prepare_at(
+#[doc(hidden)]
+pub async fn prepare_at(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     label: &str,
@@ -197,7 +199,8 @@ pub async fn finish_enrollment(
     finish_at(db, scope, enrollment, now_ms()).await
 }
 
-pub(crate) async fn finish_at(
+#[doc(hidden)]
+pub async fn finish_at(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     enrollment: &Enrollment,
@@ -368,7 +371,8 @@ pub async fn request_forced_removal(
     request_forced_removal_at(db, scope, id, principal, appearance, now_ms()).await
 }
 
-pub(crate) async fn request_forced_removal_at(
+#[doc(hidden)]
+pub async fn request_forced_removal_at(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     id: &SecurityKeyId,
@@ -463,7 +467,3 @@ pub async fn cancel_forced_removal(
     .map_err(|error| error.to_string())?
     .ok_or_else(|| "No forced removal of this Mac's key is pending".into())
 }
-
-#[cfg(test)]
-#[path = "mac_key_enrollment/tests.rs"]
-mod tests;

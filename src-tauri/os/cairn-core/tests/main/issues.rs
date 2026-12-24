@@ -1,3 +1,5 @@
+mod endorsement;
+
 use crate::common;
 
 use cairn_core::issues::crud;

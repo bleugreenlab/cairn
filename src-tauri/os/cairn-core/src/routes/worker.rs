@@ -1835,10 +1835,6 @@ pub mod fixture {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-#[path = "worker_posts_tests.rs"]
-pub mod posts_tests;
-
-#[cfg(any(test, feature = "test-utils"))]
 pub mod posts_testing {
     pub use super::fixture::*;
     use super::*;

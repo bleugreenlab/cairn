@@ -116,7 +116,8 @@ pub async fn stamp(db: &LocalDb) -> DbResult<String> {
     Ok(format!("{:016x}", hasher.finish()))
 }
 
-pub(super) async fn sweep(db: &LocalDb) -> DbResult<()> {
+#[doc(hidden)]
+pub async fn sweep(db: &LocalDb) -> DbResult<()> {
     let current = stamp(db).await?;
     if super::cursor(db, SOURCE, SCOPE).await?.as_deref() == Some(current.as_str()) {
         return Ok(());
@@ -164,6 +165,3 @@ impl ExternalSource for DbTables {
             .collect())
     }
 }
-
-#[cfg(test)]
-mod tests;

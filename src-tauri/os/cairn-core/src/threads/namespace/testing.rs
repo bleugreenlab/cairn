@@ -1,24 +1,29 @@
 use super::*;
 
-pub(super) struct ThreadSql<'a> {
+#[doc(hidden)]
+pub struct ThreadSql<'a> {
     db: &'a LocalDb,
 }
 
-pub(super) struct ThreadWriter<'a> {
+#[doc(hidden)]
+pub struct ThreadWriter<'a> {
     db: &'a LocalDb,
     owner: &'a str,
 }
 
 impl<'a> ThreadSql<'a> {
-    pub(super) fn new(db: &'a LocalDb) -> Self {
+    #[doc(hidden)]
+    pub fn new(db: &'a LocalDb) -> Self {
         Self { db }
     }
 
-    pub(super) fn writer(&self, owner: &'a str) -> ThreadWriter<'a> {
+    #[doc(hidden)]
+    pub fn writer(&self, owner: &'a str) -> ThreadWriter<'a> {
         ThreadWriter { db: self.db, owner }
     }
 
-    pub(super) async fn read(
+    #[doc(hidden)]
+    pub async fn read(
         &self,
         owner: &str,
         sql: &str,
@@ -46,7 +51,8 @@ impl<'a> ThreadSql<'a> {
 }
 
 impl ThreadWriter<'_> {
-    pub(super) async fn execute(
+    #[doc(hidden)]
+    pub async fn execute(
         &self,
         sql: &str,
         params: Vec<Vec<Value>>,

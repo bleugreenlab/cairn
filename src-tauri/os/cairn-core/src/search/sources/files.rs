@@ -38,7 +38,8 @@ const LOCKFILES: &[&str] = &[
 
 const GENERATED_SUFFIXES: &[&str] = &[".min.js", ".min.css", ".map", ".snap"];
 
-pub(crate) fn default_exclusion(path: &str, size: usize) -> Option<&'static str> {
+#[doc(hidden)]
+pub fn default_exclusion(path: &str, size: usize) -> Option<&'static str> {
     let name = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
@@ -64,7 +65,8 @@ pub(crate) fn default_exclusion(path: &str, size: usize) -> Option<&'static str>
     }
 }
 
-pub(crate) fn searchignore(bytes: &[u8]) -> Option<ignore::gitignore::Gitignore> {
+#[doc(hidden)]
+pub fn searchignore(bytes: &[u8]) -> Option<ignore::gitignore::Gitignore> {
     let mut builder = ignore::gitignore::GitignoreBuilder::new("");
     for line in String::from_utf8_lossy(bytes).lines() {
         builder.add_line(None, line).ok()?;
@@ -88,7 +90,8 @@ impl ProjectFiles {
     }
 }
 
-pub(crate) fn indexed_text(bytes: &[u8]) -> Option<(String, bool)> {
+#[doc(hidden)]
+pub fn indexed_text(bytes: &[u8]) -> Option<(String, bool)> {
     if bytes[..bytes.len().min(BINARY_PROBE_BYTES)].contains(&0) {
         return None;
     }
@@ -255,7 +258,8 @@ fn entry(project_id: &str, path: Option<&str>, op: ExternalOp) -> ExternalEntry 
     }
 }
 
-fn changed_entries(
+#[doc(hidden)]
+pub fn changed_entries(
     project_id: &str,
     repo: &Path,
     old: &str,
@@ -289,7 +293,8 @@ fn changed_entries(
 
 const ADVANCE_ATTEMPTS: usize = 4;
 
-pub(crate) async fn advance_to(
+#[doc(hidden)]
+pub async fn advance_to(
     db: &LocalDb,
     project_id: &str,
     object_repo: &Path,
@@ -399,6 +404,3 @@ pub(crate) async fn refresh_all(orch: &Orchestrator) {
         Err(error) => log::warn!("search: projects to index files for were not read: {error}"),
     }
 }
-
-#[cfg(test)]
-mod tests;

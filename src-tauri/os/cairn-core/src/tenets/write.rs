@@ -948,7 +948,8 @@ pub async fn add_supersedes_waking(
     Ok(outcome)
 }
 
-pub(crate) async fn release_deleted_thread_conn(
+#[doc(hidden)]
+pub async fn release_deleted_thread_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
 ) -> DbResult<ReleasedTenets> {
@@ -1017,7 +1018,8 @@ pub(crate) async fn release_deleted_thread_conn(
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ReleasedTenets {
+#[doc(hidden)]
+pub struct ReleasedTenets {
     pub removed: usize,
     pub pending: usize,
     pub project_id: Option<String>,

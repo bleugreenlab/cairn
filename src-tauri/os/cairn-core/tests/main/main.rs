@@ -49,6 +49,7 @@ mod issue_outcome;
 mod issue_status_resolution;
 mod issues;
 mod job_continue_recovery;
+mod judgment;
 // WHY: only the Linux Secret Service keychain backend has a runtime to nest inside.
 #[cfg(target_os = "linux")]
 mod keychain_runtime;
@@ -67,18 +68,26 @@ mod question_late_answer_resume;
 mod question_late_answer_resume_fixtures;
 mod queued_direct_messages;
 mod queued_direct_messages_fixtures;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod rebuilds;
+mod routes;
 mod runs;
 mod runtime;
+mod search;
 mod secret_crossings;
 mod secret_crossings_fixtures;
+mod security;
 mod stale_run_reaper;
 mod synthetic_continuation_event;
 mod tenet_ruling_import;
 mod tenet_ruling_import_fixtures;
+mod tenets;
 #[cfg(unix)]
 mod test_litter;
 mod thread_dormancy;
+mod threads;
 mod todos;
 mod transitions;
 mod watch_attention;
 mod watch_attention_fixtures;
+mod web_providers;

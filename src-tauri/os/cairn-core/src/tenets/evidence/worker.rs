@@ -490,7 +490,8 @@ struct StoredVerdict {
     detail: Option<String>,
 }
 
-pub(super) enum Failure {
+#[doc(hidden)]
+pub enum Failure {
     Embedding(EmbedFailure),
     Other(String),
 }
@@ -573,7 +574,8 @@ pub(crate) async fn merge_for(
     }
 }
 
-pub(crate) async fn standing_retirements(
+#[doc(hidden)]
+pub async fn standing_retirements(
     db: &LocalDb,
     project_id: &str,
     as_of: Option<(i64, &str)>,
@@ -685,12 +687,14 @@ async fn evaluate(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Store {
+#[doc(hidden)]
+pub enum Store {
     Save,
     Discard,
 }
 
-pub(super) async fn similarity(
+#[doc(hidden)]
+pub async fn similarity(
     deps: &dyn EvidenceDeps,
     db: &LocalDb,
     project_key: &str,

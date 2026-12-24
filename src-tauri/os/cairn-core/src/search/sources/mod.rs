@@ -30,7 +30,8 @@ pub async fn sweep(db: &LocalDb) -> DbResult<()> {
     help
 }
 
-pub(crate) async fn cursor(db: &LocalDb, source: &str, scope: &str) -> DbResult<Option<String>> {
+#[doc(hidden)]
+pub async fn cursor(db: &LocalDb, source: &str, scope: &str) -> DbResult<Option<String>> {
     db.query_opt(
         "SELECT stamp FROM search_source_cursors WHERE source = ?1 AND project_id = ?2",
         (source.to_string(), scope.to_string()),

@@ -9,9 +9,6 @@ pub mod question;
 pub mod store;
 pub mod worker;
 
-#[cfg(test)]
-mod tests;
-
 use std::sync::Arc;
 use std::time::Instant;
 
