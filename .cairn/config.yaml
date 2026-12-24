@@ -275,7 +275,6 @@ checks:
     - macos
     impact:
     - src-tauri/**/*.rs
-    - bench/cairn-sim/helper/**/*.rs
     # Which workspace member owns a file, and the edition rustfmt formats it under.
     - src-tauri/Cargo.toml
     - src-tauri/**/Cargo.toml
@@ -1465,7 +1464,6 @@ checks:
     # src-tauri; its [env] reaches every build.
     - .cargo/**
     - bench/execution-placement/preregistration.json
-    - bench/cairn-sim/helper/**
     - rust-toolchain*
     - .cairn/config.yaml
     - .cairn/services/echo/**
@@ -1899,7 +1897,7 @@ extraInputs:
   - bench/cairn-sim/**/*.ts
   # The rustfmt regression test plans both scopes against the real workspace.
   - src-tauri/**/Cargo.toml
-  - bench/cairn-sim/helper/**/*.rs
+  - src-tauri/cairn-sim-helper/src/**/*.rs
   - src-tauri/os/cairn-inference/engine-pins.json
   # Publication conflict grace and the Rust actor share one heartbeat interval.
   - src-tauri/os/cairn-core/src/publications/heartbeat.json
@@ -2108,8 +2106,6 @@ extraInputs:
   - scripts/install-orch.sh
   rust:cairn-sandbox:
   - scripts/lib/fence-violation-stream.sudoers-command
-  rust:cairn-sim-helper:
-  - bench/cairn-sim/helper/**
   rust:cairn-voice:
   # build.rs runs these to prepare the parakeet source.
   - scripts/lib/pinned-sources.ts
