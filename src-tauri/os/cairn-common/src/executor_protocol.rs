@@ -12011,6 +12011,10 @@ pub struct LearnedResourceEstimate {
 /// including small-blob HTTP batches bounded by both count and bytes.
 /// Older executors: gated by [`PeerFeature::ScratchCasSync`]. Keep the Git pack
 /// scratch routes for peers without this feature.
+///
+/// Legacy scratch translation batches local Git reads and reuses the comparison
+/// baseline within prepare. Migration pins are retired with manifest publication.
+/// Peers send and receive the same manifests, blob digests, and head sequences.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 222;
 
 #[cfg(test)]

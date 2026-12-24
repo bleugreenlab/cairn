@@ -12,6 +12,13 @@ pub mod snapshot;
 
 #[cfg(test)]
 mod sync_tests;
+#[cfg(test)]
+mod test_sync_fixture;
+
+#[cfg(test)]
+use crate as engine;
+#[cfg(test)]
+use crate::surface_testing::surface_ports as resource_port;
 
 pub use owner::{resolve_scratch, NodeScratch, ResolvedScratch};
 

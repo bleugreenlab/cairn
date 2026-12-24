@@ -887,7 +887,7 @@ async fn complete(
     upload_binding(&orch, id, &executor, generation)?;
     ensure_grant(&orch, &binding)?;
     let head = if plan.changed {
-        cas::publish(&orch, &scratch, &plan.result, &executor, added, false)
+        cas::publish(&orch, &scratch, &plan.result, &executor, added)
             .await
             .map_err(unavailable)?
     } else {

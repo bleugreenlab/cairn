@@ -10,13 +10,8 @@ use cairn_common::executor_protocol::{
 use cairn_exec::node_scratch::{self as replica, Replicas, ScratchTransport};
 
 use super::owner;
-use crate as engine;
-use crate::surface_testing::surface_ports as resource_port;
-
-#[path = "test_sync_fixture.rs"]
-mod sync_fixture;
+use super::test_sync_fixture::{applied, read, world, world_with_peers, Machine, World};
 use cairn_common::executor_protocol::PeerProtocol;
-use sync_fixture::{applied, read, world, world_with_peers, Machine, World};
 
 fn parity_peers() -> [PeerProtocol; 2] {
     [

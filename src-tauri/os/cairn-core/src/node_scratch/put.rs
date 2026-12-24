@@ -63,7 +63,6 @@ pub async fn put(
             &plan.result,
             writer,
             plan.added_bytes(&head),
-            false,
         )
         .await?;
         Ok(())
@@ -294,7 +293,6 @@ pub async fn put_checked(
                     &plan.result,
                     writer,
                     plan.added_bytes(&head),
-                    false,
                 )
                 .await?;
             }

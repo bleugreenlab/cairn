@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use cairn_codec::scratch_tree::{valid_oid, ScratchRepo, SYMLINK_MODE};
@@ -6,7 +7,7 @@ use cairn_common::executor_protocol::{
     scratch_manifest_digest, ScratchBlob, ScratchCasEntry, ScratchPath, NODE_SCRATCH_MAX_FILE_BYTES,
 };
 use cairn_core_base::node_scratch::merge::Tree;
-use cairn_core_base::storage::{DbError, RowExt};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::{params, Value};
 use cairn_storage::backend::ByteStream;
 use sha2::{Digest, Sha256};
@@ -97,16 +98,14 @@ pub(super) async fn pin(
     }).await.map_err(|error| error.to_string())
 }
 
+const DELETE_PIN: &str = "DELETE FROM node_scratch_blob_pins WHERE scratch_id=?1 AND pin_id=?2";
+
 pub(super) async fn release(orch: &Orchestrator, scratch_id: &str, pin_id: &str) {
-    if let Err(error) = orch
-        .db
-        .local
-        .execute(
-            "DELETE FROM node_scratch_blob_pins WHERE scratch_id=?1 AND pin_id=?2",
-            params![scratch_id, pin_id],
-        )
-        .await
-    {
+    release_pin(&orch.db.local, scratch_id, pin_id).await;
+}
+
+async fn release_pin(db: &LocalDb, scratch_id: &str, pin_id: &str) {
+    if let Err(error) = db.execute(DELETE_PIN, params![scratch_id, pin_id]).await {
         log::warn!("release scratch blob pin {pin_id}: {error}");
     }
 }
@@ -233,8 +232,19 @@ pub(super) async fn publish(
     tree: &Tree,
     writer: &str,
     added: u64,
-    migrating: bool,
 ) -> Result<String, String> {
+    publish_manifest(orch, scratch, tree, writer, added, None).await
+}
+
+async fn publish_manifest(
+    orch: &Orchestrator,
+    scratch: &NodeScratch,
+    tree: &Tree,
+    writer: &str,
+    added: u64,
+    migration_pin: Option<&str>,
+) -> Result<String, String> {
+    let migration_pin = migration_pin.map(str::to_owned);
     let entries = entries(tree);
     let digest = scratch_manifest_digest(&entries).map_err(|error| error.to_string())?;
     let json = serde_json::to_string(&entries).map_err(|error| error.to_string())?;
@@ -252,6 +262,7 @@ pub(super) async fn publish(
                 json.clone(),
                 hashes.clone(),
             );
+            let migration_pin = migration_pin.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
@@ -281,7 +292,7 @@ pub(super) async fn publish(
                             scratch.manifest_digest.map_or(Value::Null, Value::Text),
                             Value::Text(new_digest),
                             Value::Integer(bytes as i64),
-                            Value::Integer(i64::from(!migrating)),
+                            Value::Integer(i64::from(migration_pin.is_none())),
                             Value::Integer(added as i64),
                             Value::Text(writer),
                             scratch.head_commit.map_or(Value::Null, Value::Text),
@@ -308,9 +319,13 @@ pub(super) async fn publish(
                 conn.execute(
                     "INSERT OR IGNORE INTO node_scratch_blob_refs(scratch_id,sha256)
                  SELECT ?1,key FROM json_each(?2)",
-                    vec![Value::Text(scratch.id), Value::Text(hashes)],
+                    vec![Value::Text(scratch.id.clone()), Value::Text(hashes)],
                 )
                 .await?;
+                if let Some(pin_id) = migration_pin {
+                    conn.execute(DELETE_PIN, params![scratch.id, pin_id])
+                        .await?;
+                }
                 Ok(())
             })
         })
@@ -361,10 +376,49 @@ pub(super) async fn ensure(orch: &Orchestrator, scratch: &mut NodeScratch) -> Re
         }
         return load(orch, scratch).await;
     }
-    let pin_id = uuid::Uuid::new_v4().to_string();
-    let result = migrate(orch, scratch, &pin_id).await;
-    release(orch, &scratch.id, &pin_id).await;
-    result
+    let mut pin = MigrationPin::new(orch.db.local.clone(), scratch.id.clone());
+    let pin_id = pin.id.as_deref().expect("new migration pin");
+    let tree = match migrate(orch, scratch, pin_id).await {
+        Ok(tree) => tree,
+        Err(error) => {
+            release_pin(&pin.db, &pin.scratch_id, pin_id).await;
+            pin.id = None;
+            return Err(error);
+        }
+    };
+    pin.id = None;
+    retire_original(orch, scratch).await?;
+    Ok(tree)
+}
+
+struct MigrationPin {
+    db: Arc<LocalDb>,
+    scratch_id: String,
+    id: Option<String>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl MigrationPin {
+    fn new(db: Arc<LocalDb>, scratch_id: String) -> Self {
+        Self {
+            db,
+            scratch_id,
+            id: Some(uuid::Uuid::new_v4().to_string()),
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+}
+
+impl Drop for MigrationPin {
+    fn drop(&mut self) {
+        if let Some(pin_id) = self.id.take() {
+            let db = self.db.clone();
+            let scratch_id = std::mem::take(&mut self.scratch_id);
+            cairn_common::task::spawn_on(&self.runtime, async move {
+                release_pin(&db, &scratch_id, &pin_id).await;
+            });
+        }
+    }
 }
 
 async fn migrate(
@@ -385,9 +439,8 @@ async fn migrate(
     } else {
         Tree::new()
     };
-    let manifest_digest = publish(orch, scratch, &tree, "", 0, true).await?;
+    let manifest_digest = publish_manifest(orch, scratch, &tree, "", 0, Some(pin_id)).await?;
     scratch.manifest_digest = Some(manifest_digest);
-    retire_original(orch, scratch).await?;
     Ok(tree)
 }
 
@@ -620,8 +673,155 @@ async fn retire_original(orch: &Orchestrator, scratch: &NodeScratch) -> Result<(
 }
 
 #[cfg(test)]
-mod git_blob_tests {
+mod tests {
     use super::*;
+    use crate::node_scratch::test_sync_fixture::{world, World};
+
+    #[tokio::test]
+    async fn migration_pin_swaps_to_durable_refs_and_does_not_touch_other_pins() {
+        let world = world(None).await;
+        let mut scratch = seed_pin_test_legacy_head(&world).await;
+        let sha = digest(b"legacy");
+        let hashes = std::collections::BTreeMap::from([(sha.clone(), 6)]);
+        assert!(pin(&world.orch, &scratch.id, "other", &hashes, i64::MAX)
+            .await
+            .unwrap());
+
+        let imported = migrate(&world.orch, &mut scratch, "migration")
+            .await
+            .unwrap();
+        assert!(cairn_core_base::node_scratch::store::store_path(
+            &world.orch.config_dir,
+            &scratch.project_id,
+            &scratch.id
+        )
+        .exists());
+        let persisted = world.scratch().await;
+        assert_eq!(persisted.manifest_digest, scratch.manifest_digest);
+        assert!(persisted.manifest_digest.is_some());
+        assert_eq!(load(&world.orch, &persisted).await.unwrap(), imported);
+        let refs = world
+            .orch
+            .db
+            .local
+            .query_all(
+                "SELECT sha256 FROM node_scratch_blob_refs WHERE scratch_id=?1",
+                (scratch.id.clone(),),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refs, vec![sha]);
+        assert_eq!(migration_test_pin_ids(&world).await, vec!["other"]);
+    }
+
+    #[tokio::test]
+    async fn migration_pin_is_released_when_manifest_publication_refuses_a_stale_head() {
+        let world = world(None).await;
+        let mut scratch = seed_pin_test_legacy_head(&world).await;
+        scratch.head_seq += 1;
+
+        let error = ensure(&world.orch, &mut scratch).await.unwrap_err();
+        assert!(error.contains("scratch head moved"), "{error}");
+        assert!(present(&world.orch, &digest(b"legacy"), 6).await.unwrap());
+        assert!(migration_test_pin_ids(&world).await.is_empty());
+
+        let persisted = world.scratch().await;
+        assert_eq!(persisted.head_commit, scratch.head_commit);
+        assert!(persisted.manifest_digest.is_none());
+        let original = preview_tree(&world.orch, &persisted).await.unwrap();
+        assert!(original.contains_key(b"legacy".as_slice()));
+    }
+
+    async fn seed_pin_test_legacy_head(world: &World) -> NodeScratch {
+        use cairn_common::executor_protocol::ScratchBlob;
+        use cairn_core_base::node_scratch::{merge::Tree, store};
+
+        let scratch = world.scratch().await;
+        let repo = store::open(&world.orch.config_dir, &scratch.project_id, &scratch.id).unwrap();
+        let tree = Tree::from([(
+            b"legacy".to_vec(),
+            ScratchBlob {
+                oid: store::write_blob(&repo, b"legacy").unwrap(),
+                size: 6,
+                mode: 0o100644,
+                private: false,
+            },
+        )]);
+        let commit = store::commit(&repo, &tree).unwrap();
+        world.orch.db.local.execute(
+            "UPDATE node_scratches SET head_commit=?2, head_seq=1, head_bytes=6, written_bytes=6 WHERE id=?1",
+            (scratch.id.as_str(), commit.as_str()),
+        ).await.unwrap();
+        world.scratch().await
+    }
+
+    async fn migration_test_pin_ids(world: &World) -> Vec<String> {
+        world.orch.db.local.query_all(
+            "SELECT DISTINCT pin_id FROM node_scratch_blob_pins WHERE scratch_id=?1 ORDER BY pin_id",
+            (world.scratch_id.clone(),),
+            |row| row.text(0),
+        ).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn migration_pin_is_released_when_import_is_cancelled() {
+        use crate::node_scratch::owner::{self, ScratchOwner};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            LocalDb::open_migrated_for_test(temp.path().join("scratch.db"))
+                .await
+                .unwrap(),
+        );
+        let scratch = owner::open_for_owner(
+            &db,
+            &ScratchOwner {
+                job_id: "job".into(),
+                uri: "cairn://p/nsc/1/1/builder".into(),
+                project_id: "p".into(),
+                thread_id: None,
+                issue_id: Some("issue".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let pin = MigrationPin::new(db.clone(), scratch.id.clone());
+        db.execute(
+            "INSERT INTO node_scratch_blob_pins(scratch_id,pin_id,sha256,expires_at)
+             VALUES(?1,?2,?3,?4)",
+            params![
+                scratch.id.as_str(),
+                pin.id.as_deref().unwrap(),
+                digest(b"staged"),
+                i64::MAX
+            ],
+        )
+        .await
+        .unwrap();
+        let task = cairn_common::task::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(pin);
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while db
+                .query_opt(
+                    "SELECT pin_id FROM node_scratch_blob_pins WHERE scratch_id=?1",
+                    (scratch.id.clone(),),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled migration pin was not released");
+    }
 
     #[tokio::test]
     async fn one_cat_file_process_reads_many_blobs() {

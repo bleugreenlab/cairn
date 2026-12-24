@@ -621,7 +621,7 @@ async fn complete(
                     }
                     cas::GitImportError::Stage(error) => unavailable(error),
                 })?;
-                let digest = cas::publish(&orch, &scratch, &result, &executor, added, false)
+                let digest = cas::publish(&orch, &scratch, &result, &executor, added)
                     .await
                     .map_err(unavailable)?;
                 scratch.head_seq += 1;
