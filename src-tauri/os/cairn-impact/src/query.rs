@@ -192,7 +192,8 @@ impl ImpactGraph {
         edited: &BTreeSet<&str>,
         symbols: impl Iterator<Item = (Seed, Option<&'a str>, bool)>,
     ) -> Vec<ImpactedFile> {
-        let mut matches: HashMap<&str, (f64, Vec<(f64, Reason)>)> = HashMap::new();
+        type ScoredMatch = (f64, Vec<(f64, Reason)>);
+        let mut matches: HashMap<&str, ScoredMatch> = HashMap::new();
         let mut seen = BTreeSet::new();
         for (
             Seed {
