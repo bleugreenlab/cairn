@@ -722,14 +722,18 @@ fn shadow_mount_keeps_bloom_neighbors_and_prioritizes_latest_touched_chunks() {
     let context = shadow_context(&graph, change, &base, &|_| true, deadline).unwrap();
     assert_eq!(context.edited, ["aaa.ts".into(), "large.ts".into()].into());
     assert_eq!(context.commit_edited, ["large.ts".into()].into());
-    assert!(
+    let mounted = |path: &str| {
         context
             .segments
             .iter()
-            .filter(|segment| segment.path == "large.ts")
+            .filter(|segment| segment.path == path)
             .count()
-            > 12
+    };
+    assert_eq!(
+        (mounted("dep.ts"), mounted("aaa.ts"), mounted("large.ts")),
+        (1, 1, 22)
     );
+    assert_eq!(context.segments.len(), 24);
     let first_edited = context
         .segments
         .iter()

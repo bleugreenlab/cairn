@@ -11,6 +11,7 @@ use crate::{changed_symbols, preflight, BranchChange, ImpactGraph, ImpactRequest
 const MAX_FILES: usize = 16;
 const MAX_BLOB_BYTES: usize = 128 * 1024;
 const MAX_MOUNT_BYTES: usize = 64 * 1024;
+const MAX_SEGMENTS: usize = 24;
 
 pub struct ShadowSegment {
     pub path: String,
@@ -252,7 +253,10 @@ fn mount(
     deadline: Instant,
 ) -> Result<Vec<ShadowSegment>, String> {
     let mut segments = Vec::new();
-    while let Some(mut file) = files.pop_front() {
+    while segments.len() < MAX_SEGMENTS {
+        let Some(mut file) = files.pop_front() else {
+            break;
+        };
         if Instant::now() >= deadline {
             return Err("shadow context deadline exceeded".into());
         }
@@ -380,5 +384,36 @@ mod tests {
             })
             .sum();
         assert_eq!(bytes, budget);
+    }
+
+    #[test]
+    fn segment_cap_mounts_every_file_before_repeating_any() {
+        let names: Vec<_> = (0..MAX_FILES).map(|i| format!("f{i:02}.ts")).collect();
+        let mounted = |chunks: usize| -> Vec<String> {
+            let files = names
+                .iter()
+                .map(|path| {
+                    (0..chunks)
+                        .map(|chunk| {
+                            let segment = ShadowSegment {
+                                path: path.clone(),
+                                content: chunk.to_string(),
+                            };
+                            (1, segment)
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                })
+                .collect();
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            mount(files, MAX_MOUNT_BYTES, deadline)
+                .unwrap()
+                .into_iter()
+                .map(|segment| segment.path)
+                .collect()
+        };
+        let expected: Vec<_> = names.iter().cycle().take(24).cloned().collect();
+        assert_eq!(mounted(5), expected);
+        assert_eq!(mounted(1), names);
     }
 }

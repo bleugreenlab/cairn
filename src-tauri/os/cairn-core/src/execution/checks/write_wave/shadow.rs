@@ -566,7 +566,7 @@ impl Prediction {
               calibrated_p_pr, decision_band, latency_ms, units_json, status, error_note, created_at,
               edited_file_count, omitted_unit_count, static_preflight_state,
               static_preflight_unjudged, static_preflight_truncated, min_legal_mass)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?8,?11,2,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?8,?11,3,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)
              ON CONFLICT(project_id, commit_sha, model_id) DO NOTHING",
             params![
                 branch.project_id.as_str(), branch.commit_id.as_str(), base,
