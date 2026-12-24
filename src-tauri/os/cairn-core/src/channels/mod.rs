@@ -377,9 +377,9 @@ pub mod titles;
 
 pub use cairn_channels::{
     address, conversation_capabilities, telegram, ChannelCapabilities, ChannelHealth,
-    ChannelLiveness, ChannelProvider, ConversationAddress, ConversationAddressError,
-    ConversationCapabilities, ConversationDestination, ConversationProvider, InboundEvent,
-    OperatorPresence, OutboundMessage, SentIds,
+    ChannelLiveness, ChannelProvider, ChannelSendError, ConversationAddress,
+    ConversationAddressError, ConversationCapabilities, ConversationDestination,
+    ConversationProvider, InboundEvent, OperatorPresence, OutboundMessage, SentIds,
 };
 
 #[cfg(test)]

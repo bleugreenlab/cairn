@@ -2,7 +2,7 @@ use super::requests::seat::RequestedSeat;
 use super::*;
 use cairn_config::project_source::ConfigRevision;
 use cairn_db::storage::check_request_payloads::{context_base, normalize, put_context};
-use cairn_db::storage::merge_queue::check_request_change_conn;
+use cairn_db::storage::check_request_writes::check_request_change_conn;
 use cairn_db::turso::IntoParams;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -433,49 +433,6 @@ pub(super) async fn capture_managed_for_check(
     crate::runs::branch::capture_revision(orch, revision, store, purpose)
         .await
         .map_err(ManualCheckError::Capture)
-}
-
-pub(crate) async fn capture_integration_baseline(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    project_id: &str,
-    expected_commit: &str,
-) -> Result<Option<CheckCapture>, String> {
-    use crate::runs::branch::{capture_default_check_revision, project_context_by_id_in_db};
-    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
-        db,
-        &orch.config_dir,
-        project_id,
-    )
-    .await?;
-    if context.is_workspace() {
-        return Ok(None);
-    }
-    let project = project_context_by_id_in_db(db, &orch.config_dir, project_id).await?;
-    let Some(repository) = project.project_path else {
-        return Ok(None);
-    };
-    let reader = crate::config::tree_readers::ObjectRepoTree {
-        repo: repository.clone(),
-    };
-    if cairn_config::project_settings::load_project_caches_at(
-        &repository,
-        expected_commit,
-        &reader,
-    )?
-    .is_empty()
-    {
-        return Ok(None);
-    }
-    let branch = project.default_branch;
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repository);
-    let captured =
-        capture_default_check_revision(orch, project_id, &repository, &store, &branch).await?;
-    if captured.commit_id != expected_commit {
-        log::info!("project caches omitted for {project_id}@{expected_commit}: the checked commit is not the captured default-branch tip");
-        return Ok(None);
-    }
-    Ok(Some(CheckCapture::of(&captured)))
 }
 
 pub(crate) async fn attach_integration_cache_capture(
@@ -2171,15 +2128,9 @@ pub(super) async fn contract_submission(
              inputs {check_name} runs against: {error}"
         )
     })?;
-    let priority = if producer.seat.merge_queue_cell().is_some() {
-        CellPriority::WriteCheck
-    } else {
-        CellPriority::ReviewCheck
-    };
+    let priority = CellPriority::ReviewCheck;
     let context = &contract.context;
-    let explicit_executor_name = if producer.identity.consumer == CheckConsumer::Requested
-        && producer.seat.merge_queue_cell().is_none()
-    {
+    let explicit_executor_name = if producer.identity.consumer == CheckConsumer::Requested {
         contract
             .placement
             .explicit_executor_name()
@@ -2196,10 +2147,7 @@ pub(super) async fn contract_submission(
             commit_sha: &context.commit_sha,
             repository: &contract.repository_path,
             mutation_policy: MutationPolicy::PureVerdict,
-            work_class: crate::execution::wire::batch_placement_work_class(
-                priority,
-                &producer.seat,
-            ),
+            work_class: cairn_fleet::check_declaration::check_placement_work_class(priority),
         },
         &[CheckPlacementQuestion {
             explicit_executor_name: explicit_executor_name.clone(),
@@ -2249,26 +2197,6 @@ pub(super) async fn contract_submission(
         seat: producer.seat.clone(),
         project_caches: contract.project_caches.clone(),
     })
-}
-
-pub(super) async fn contract_verdict_wire(
-    orch: &Orchestrator,
-    contract: &CheckContractSnapshot,
-    producer: &CheckRunProducer,
-) -> Result<crate::execution::wire::CheckBatchWire, String> {
-    let request = contract_submission(orch, contract, producer)
-        .await?
-        .request(
-            contract.plan.command.clone(),
-            format!("{}:readiness", contract.plan.name),
-            None,
-        );
-    super::planning::planned_batch_wire(
-        &request,
-        format!("readiness:{}", uuid::Uuid::new_v4()),
-        "readiness".into(),
-    )
-    .map_err(|refusal| refusal.to_string())
 }
 
 pub(crate) async fn execute_check_contract(

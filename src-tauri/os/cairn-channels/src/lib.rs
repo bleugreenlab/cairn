@@ -84,10 +84,37 @@ pub enum ChannelHealth {
     Unavailable { reason: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelSendError {
+    Retryable(String),
+    OutcomeUnknown(String),
+}
+
+impl std::fmt::Display for ChannelSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(reason) => f.write_str(reason),
+            Self::OutcomeUnknown(reason) => write!(f, "delivery outcome unknown: {reason}"),
+        }
+    }
+}
+
+impl From<String> for ChannelSendError {
+    fn from(reason: String) -> Self {
+        Self::Retryable(reason)
+    }
+}
+
+impl From<&str> for ChannelSendError {
+    fn from(reason: &str) -> Self {
+        reason.to_owned().into()
+    }
+}
+
 #[async_trait]
 pub trait ChannelProvider: Send + Sync {
     fn capabilities(&self) -> ChannelCapabilities;
-    async fn send(&self, message: &OutboundMessage) -> Result<SentIds, String>;
+    async fn send(&self, message: &OutboundMessage) -> Result<SentIds, ChannelSendError>;
     fn subscribe(&self) -> mpsc::Receiver<InboundEvent>;
     fn health(&self) -> ChannelHealth;
     fn liveness(&self) -> ChannelLiveness {

@@ -7,19 +7,8 @@ use super::*;
 
 use cairn_fleet::placement_state::Delivery;
 
-use cairn_fleet::placement_dispatch::{FigureRequest, Figured};
-
 pub(crate) trait AssignmentsFleetInternal {
     fn reseat_leader(&self, leader: &RequestIdentity);
-    fn figure(
-        &self,
-        request: &CellRequest,
-        plan: Option<&ReservationPlan>,
-        interactive: bool,
-        execution_residency: Option<&ResidencyFence>,
-        hosted_work: Option<&HostedWork>,
-        only: Option<&str>,
-    ) -> impl std::future::Future<Output = Figured> + Send;
     #[cfg(test)]
     #[allow(clippy::result_large_err)]
     fn join_dispatcher(
@@ -43,7 +32,6 @@ pub(crate) trait AssignmentsFleetInternal {
     fn dispatcher_attached(&self, executor_id: &str, generation: u64);
     fn machine_facts_posted(&self, executor_id: &str);
     fn machine_facts_posted_all(&self);
-    fn cadence_lane(&self, identity: &RequestIdentity) -> Option<(String, String)>;
     fn after_placement_snapshot(&self) -> Option<futures_util::future::BoxFuture<'static, ()>>;
 }
 
@@ -51,31 +39,6 @@ impl AssignmentsFleetInternal for Fleet {
     fn reseat_leader(&self, leader: &RequestIdentity) {
         self.as_ref()
             .reseat_leader(leader, |rooms| self.note_room_refusal(rooms));
-    }
-
-    async fn figure(
-        &self,
-        request: &CellRequest,
-        plan: Option<&ReservationPlan>,
-        interactive: bool,
-        execution_residency: Option<&ResidencyFence>,
-        hosted_work: Option<&HostedWork>,
-        only: Option<&str>,
-    ) -> Figured {
-        self.as_ref()
-            .figure(
-                FigureRequest {
-                    request,
-                    plan,
-                    interactive,
-                    execution_residency,
-                    hosted_work,
-                    only,
-                },
-                |identity| self.cadence_lane(identity),
-                || self.after_placement_snapshot(),
-            )
-            .await
     }
 
     #[cfg(test)]
@@ -135,10 +98,6 @@ impl AssignmentsFleetInternal for Fleet {
 
     fn machine_facts_posted_all(&self) {
         self.refigure_after_all_facts(Self::after_placement_snapshot);
-    }
-
-    fn cadence_lane(&self, identity: &RequestIdentity) -> Option<(String, String)> {
-        self.purposes.lock().unwrap().cadence_lane(identity)
     }
 
     fn after_placement_snapshot(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {

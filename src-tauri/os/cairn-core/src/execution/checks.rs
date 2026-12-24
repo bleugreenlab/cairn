@@ -757,7 +757,6 @@ pub enum CheckConsumer {
     Write,
     TurnEnd,
     MainCadence,
-    MergeQueue,
 }
 
 impl CheckConsumer {
@@ -767,7 +766,6 @@ impl CheckConsumer {
             Self::Write => "write",
             Self::TurnEnd => "turn_end",
             Self::MainCadence => "main_cadence",
-            Self::MergeQueue => "merge_queue",
         }
     }
 
@@ -777,7 +775,6 @@ impl CheckConsumer {
             Self::Write => "write",
             Self::TurnEnd => "review",
             Self::MainCadence => "main",
-            Self::MergeQueue => "merge_queue",
         }
     }
 }

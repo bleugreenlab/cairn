@@ -67,9 +67,9 @@ pub(crate) const UPSTREAM_SYNC: Reporter = Reporter {
 pub(crate) const MERGE_QUEUE: Reporter = Reporter {
     name: "merge queue",
     uri: "cairn://reporters/merge-queue",
-    reports: "The merge queue's operational notices to its project's `mergeQueue.noticeThread`: a head waiting on a missing platform host (renotified each `platformWait.renotify`), a head the base keeps moving under (every `staleNotify` stale requeues), a lane that cannot be placed at all, an exact-base run that cannot be filed, and recovery escalations, including the breaker's.",
+    reports: "Historical operational notices from the retired merge queue.",
     urgency: DeliveryUrgency::Steer,
-    urgency_reason: "Each notice is a head that cannot land until someone acts.",
+    urgency_reason: "Recorded notices were delivered when a queued landing needed attention.",
 };
 
 pub(crate) const ONBOARDING: Reporter = Reporter {

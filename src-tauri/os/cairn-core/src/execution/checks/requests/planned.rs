@@ -1290,7 +1290,7 @@ async fn drive_inner(
         .or_else(|| request.item.recording_plan.clone())
         .ok_or("missing write recording plan")?;
     if c.final_recording.is_some() {
-        cairn_db::storage::merge_queue::write_check_request_change(
+        cairn_db::storage::check_request_writes::write_check_request_change(
             &db,
             format!(
                 "UPDATE check_requests SET commit_sha=?2,tree_hash=?3,input_hash=?4

@@ -91,7 +91,6 @@ fn only_requested_checks_carry_name_authority_to_dispatch() {
         CheckConsumer::Write,
         CheckConsumer::TurnEnd,
         CheckConsumer::MainCadence,
-        CheckConsumer::MergeQueue,
     ] {
         let mut planned = request();
         planned.producer.consumer = consumer;

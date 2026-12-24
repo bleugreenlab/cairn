@@ -287,13 +287,8 @@ pub async fn next_seq_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult
     Ok((max_seq + 1) as i32)
 }
 
-pub const FIX_REASON_SUPERSEDED: &str = "superseded";
-
 // WHY: the cascade reaches delegated jobs only through `jobs.execution_id`;
 // delegation materializes a child into its parent's execution, so it carries that id.
-// This runs before the successor is inserted, so every merge-queue repair found
-// here repairs an attempt being replaced. Withdrawing the open fix keeps
-// `repair::sweep` from relaunching it or escalating its fenced execution as failed.
 pub async fn supersede_canonical_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -304,12 +299,8 @@ pub async fn supersede_canonical_conn(
     let mut rows = conn
         .query(
             "SELECT id FROM executions
-              WHERE issue_id = ?1
-                AND (lifecycle = 'canonical'
-                     OR (lifecycle = 'parallel'
-                         AND EXISTS (SELECT 1 FROM merge_queue_fixes f
-                                      WHERE f.execution_id = executions.id)))
-              ORDER BY lifecycle = 'parallel', seq",
+              WHERE issue_id = ?1 AND lifecycle = 'canonical'
+              ORDER BY seq",
             params![issue_id],
         )
         .await?;
@@ -332,21 +323,6 @@ pub async fn supersede_canonical_conn(
             )
             .await?,
         );
-    }
-    if let Some(open) =
-        cairn_db::storage::merge_queue_fixes::open_for_issue_conn(conn, issue_id).await?
-    {
-        cairn_db::storage::merge_queue_fixes::settle_conn(
-            conn,
-            &open.entry_id,
-            &cairn_db::storage::merge_queue_fixes::Settlement {
-                state: cairn_db::storage::merge_queue_fixes::FixState::Withdrawn,
-                reason: Some(FIX_REASON_SUPERSEDED),
-                reentry_entry_id: None,
-                now_ms: now.saturating_mul(1000),
-            },
-        )
-        .await?;
     }
     Ok(written)
 }

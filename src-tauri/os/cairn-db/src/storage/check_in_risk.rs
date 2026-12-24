@@ -64,7 +64,25 @@ impl CheckInEvalStatus {
     }
 }
 
-pub use cairn_domain::merge_queue::NonTrainingReason;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonTrainingReason {
+    MergeConflict,
+    Infra,
+    Unattributed,
+    Flaky,
+}
+
+impl NonTrainingReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MergeConflict => "merge_conflict",
+            Self::Infra => "infra",
+            Self::Unattributed => "unattributed",
+            Self::Flaky => "flaky",
+        }
+    }
+}
 
 fn parse_non_training_reason(s: &str) -> DbResult<NonTrainingReason> {
     match s {

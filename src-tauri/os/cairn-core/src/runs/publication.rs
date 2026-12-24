@@ -847,32 +847,6 @@ fn make_delta_available(
     })
 }
 
-pub(crate) fn import_routed_delta(
-    orch: &Orchestrator,
-    request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
-) -> Result<(std::path::PathBuf, AvailableDelta), String> {
-    let repository = request
-        .repository
-        .colocated_path()
-        .ok_or_else(|| "a delta is imported only into a colocated repository".to_string())?;
-    let repository = std::fs::canonicalize(repository)
-        .map_err(|error| format!("canonicalize the delta's repository: {error}"))?;
-    let imported = make_delta_available(orch, &repository, request, delta);
-    let staged = match &imported {
-        Ok(available) => available.consume_receipt,
-        Err(unavailable) => unavailable.upload_staged,
-    };
-    if staged {
-        if let Err(error) = finalize_delta_receipt(orch, delta) {
-            log::warn!("imported delta upload staging cleanup failed: {error}");
-        }
-    }
-    imported
-        .map(|available| (repository, available))
-        .map_err(|unavailable| unavailable.error)
-}
-
 pub struct PublicationCoordinate {
     pub prepared: PreparedBranch,
     pub db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
@@ -1914,9 +1888,6 @@ async fn recover_prior_publication(
             branch::PublicationAuthority::Authorized => {}
             branch::PublicationAuthority::Retired(retired) => {
                 return Err(PublishFailure::Retired(retired))
-            }
-            branch::PublicationAuthority::Frozen(frozen) => {
-                return Err(PublishFailure::Failed(frozen.to_string()))
             }
             branch::PublicationAuthority::Unknown(error) => {
                 return Err(PublishFailure::Failed(format!(

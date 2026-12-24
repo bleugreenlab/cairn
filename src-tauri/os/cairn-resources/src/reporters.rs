@@ -40,6 +40,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_retired_merge_queue_sender_still_has_a_readable_address() {
+        let body = member("merge-queue").expect("historical sender links stay readable");
+        assert!(body.contains("cairn://reporters/merge-queue"));
+        assert!(body.contains("Historical operational notices"));
+    }
+
+    #[test]
     fn known_reporters_are_readable_with_their_exact_mute_scope() {
         for reporter in ALL {
             let resource =

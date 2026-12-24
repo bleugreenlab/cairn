@@ -1,8 +1,8 @@
 use super::{
-    ChannelCapabilities, ChannelHealth, ChannelProvider, InboundEvent, OutboundMessage, SentIds,
+    ChannelCapabilities, ChannelHealth, ChannelProvider, ChannelSendError, InboundEvent,
+    OutboundMessage, SentIds,
 };
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::{
     collections::HashSet,
@@ -13,11 +13,11 @@ use std::{
     time::Duration,
 };
 use teloxide::{
+    errors::AsResponseParameters,
     prelude::*,
     types::{
         ChatFullInfo, Message, MessageId, ParseMode, ReplyParameters, Update, UpdateKind, UserId,
     },
-    update_listeners::AsUpdateStream,
 };
 use tokio::sync::mpsc;
 
@@ -27,6 +27,9 @@ pub struct TelegramLiveness {
     pub started_at: Option<i64>,
     pub last_update_at: Option<i64>,
 }
+
+const POLL_TIMEOUT_SECONDS: u32 = 10;
+const POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn is_supported_telegram_link(destination: &str) -> bool {
     destination.split_once(':').is_some_and(|(scheme, _)| {
@@ -55,6 +58,7 @@ fn take_order(next_order: &mut usize) -> usize {
 
 pub struct TelegramProvider {
     bot: Bot,
+    poll_bot: Bot,
     chat_id: ChatId,
     allowed_users: HashSet<UserId>,
     tx: mpsc::Sender<InboundEvent>,
@@ -93,6 +97,9 @@ fn telegram_failure(bot: &Bot, operation: &str, error: teloxide::RequestError) -
         }
         RequestError::Network(error) if error.is_timeout() => "request timed out".into(),
         RequestError::Network(error) if error.is_connect() => "connection failed".into(),
+        RequestError::Network(error) if error.is_decode() || error.is_body() => {
+            "response body could not be read".into()
+        }
         RequestError::Network(_) => "network request failed".into(),
         RequestError::InvalidJson { .. } => "invalid API response".into(),
         _ => "request failed".into(),
@@ -120,7 +127,14 @@ impl TelegramProvider {
         allowed_user_ids: impl IntoIterator<Item = u64>,
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(128);
+        let token = token.into();
+        let poll_client = teloxide::net::default_reqwest_settings()
+            .use_preconfigured_tls(cairn_tls::http_config())
+            .timeout(POLL_REQUEST_TIMEOUT)
+            .build()
+            .expect("reqwest builds the Telegram polling client on the shared TLS config");
         Arc::new(Self {
+            poll_bot: Bot::with_client(token.clone(), poll_client),
             bot: Bot::with_client(token, telegram_client()),
             chat_id: ChatId(chat_id),
             allowed_users: allowed_user_ids.into_iter().map(UserId).collect(),
@@ -153,9 +167,8 @@ impl TelegramProvider {
     }
 
     async fn poll(self: Arc<Self>) -> Result<(), String> {
-        self.active.store(true, Ordering::Release);
         self.started_at.store(now(), Ordering::Release);
-        // WHY: Telegram embeds the bot token in request URLs, including the errors the polling builder logs.
+        // WHY: Use the redacting error path for webhook calls too; Telegram embeds the token in request URLs.
         match self.bot.get_webhook_info().await {
             Ok(info) if info.url.is_some() => {
                 if let Err(error) = self.bot.delete_webhook().await {
@@ -177,44 +190,68 @@ impl TelegramProvider {
                 log::warn!("{failure}");
             }
         }
-        let mut listener = teloxide::update_listeners::Polling::builder(self.bot.clone())
-            .timeout(Duration::from_secs(10))
-            .backoff_strategy(|failures| {
-                Duration::from_secs(1u64.checked_shl(failures.min(6)).unwrap_or(60).min(60))
-            })
-            .build();
-        let stream = listener.as_stream();
-        tokio::pin!(stream);
-        while let Some(result) = stream.next().await {
-            match result {
-                Ok(update) => {
-                    self.active.store(true, Ordering::Release);
-                    *self
-                        .last_error
-                        .lock()
-                        .expect("Telegram health lock poisoned") = None;
-                    self.last_update_at.store(now(), Ordering::Release);
-                    if let Some(event) = map_update(&update, self.chat_id, &self.allowed_users) {
-                        if self.tx.send(event).await.is_err() {
-                            self.active.store(false, Ordering::Release);
-                            return Err("Telegram inbound subscriber was dropped".into());
+        let mut offset = 0;
+        let mut failures = 0u32;
+        let mut timeout = 0;
+        loop {
+            match self.poll_updates(offset, timeout).await {
+                Ok(updates) => {
+                    timeout = POLL_TIMEOUT_SECONDS;
+                    failures = 0;
+                    for update in updates {
+                        self.last_update_at.store(now(), Ordering::Release);
+                        if let Some(event) = map_update(&update, self.chat_id, &self.allowed_users)
+                        {
+                            if self.tx.send(event).await.is_err() {
+                                self.active.store(false, Ordering::Release);
+                                return Err("Telegram inbound subscriber was dropped".into());
+                            }
                         }
+                        offset = update.id.as_offset();
                     }
                 }
-                Err(error) => {
-                    let failure =
-                        telegram_failure(&self.bot, "Telegram long polling failed", error);
-                    log::warn!("{failure}; retrying with backoff");
-                    *self
-                        .last_error
-                        .lock()
-                        .expect("Telegram health lock poisoned") = Some(failure);
-                    self.active.store(false, Ordering::Release);
+                Err(delay) => {
+                    let backoff = Duration::from_secs((1u64 << failures.min(6)).min(60));
+                    failures = failures.saturating_add(1);
+                    tokio::time::sleep(delay.unwrap_or(backoff)).await;
                 }
             }
         }
-        self.active.store(false, Ordering::Release);
-        Err("Telegram long polling ended".into())
+    }
+
+    async fn poll_updates(
+        &self,
+        offset: i32,
+        timeout: u32,
+    ) -> Result<Vec<Update>, Option<Duration>> {
+        match self
+            .poll_bot
+            .get_updates()
+            .offset(offset)
+            .timeout(timeout)
+            .await
+        {
+            Ok(updates) => {
+                *self
+                    .last_error
+                    .lock()
+                    .expect("Telegram health lock poisoned") = None;
+                self.active.store(true, Ordering::Release);
+                Ok(updates)
+            }
+            Err(error) => {
+                let delay = error.retry_after().map(|seconds| seconds.duration());
+                let failure =
+                    telegram_failure(&self.poll_bot, "Telegram long polling failed", error);
+                log::warn!("{failure}; retrying with backoff");
+                *self
+                    .last_error
+                    .lock()
+                    .expect("Telegram health lock poisoned") = Some(failure);
+                self.active.store(false, Ordering::Release);
+                Err(delay)
+            }
+        }
     }
 
     pub fn liveness(&self) -> TelegramLiveness {
@@ -270,7 +307,7 @@ impl ChannelProvider for TelegramProvider {
             .map_err(|error| telegram_failure(&self.bot, "Could not read the Telegram chat", error))
     }
 
-    async fn send(&self, message: &OutboundMessage) -> Result<SentIds, String> {
+    async fn send(&self, message: &OutboundMessage) -> Result<SentIds, ChannelSendError> {
         let rendered = render_text(&message.context_header, &message.text);
         let chat = self.configured_chat(&message.conversation)?;
         let reply_to = message
@@ -801,6 +838,7 @@ mod tests {
     fn provider_on(bot: Bot, chat: i64) -> TelegramProvider {
         let (tx, rx) = mpsc::channel(1);
         TelegramProvider {
+            poll_bot: bot.clone(),
             bot,
             chat_id: ChatId(chat),
             allowed_users: HashSet::new(),
@@ -811,6 +849,94 @@ mod tests {
             last_update_at: AtomicI64::new(0),
             last_error: Mutex::new(None),
         }
+    }
+
+    #[tokio::test]
+    async fn telegram_poll_health_recovers_on_an_empty_response() {
+        let (bot, requests) = mock_bot_sequence(vec![
+            "invalid JSON",
+            r#"{"ok":true,"result":[]}"#,
+            r#"{"ok":true,"result":[{"update_id":42,"message":{"message_id":8,"date":1,"chat":{"id":42,"type":"private"},"from":{"id":7,"is_bot":false,"first_name":"Operator"},"text":"hello"}}]}"#,
+        ])
+        .await;
+        let (tx, rx) = mpsc::channel(1);
+        let provider = TelegramProvider {
+            poll_bot: bot.clone(),
+            bot,
+            chat_id: ChatId(42),
+            allowed_users: HashSet::from([UserId(7)]),
+            tx,
+            rx: Mutex::new(Some(rx)),
+            active: AtomicBool::new(false),
+            started_at: AtomicI64::new(0),
+            last_update_at: AtomicI64::new(0),
+            last_error: Mutex::new(None),
+        };
+        assert!(provider
+            .poll_updates(42, POLL_TIMEOUT_SECONDS)
+            .await
+            .is_err());
+        assert!(matches!(
+            provider.health(),
+            ChannelHealth::Unavailable { .. }
+        ));
+        assert!(provider
+            .poll_updates(42, POLL_TIMEOUT_SECONDS)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(matches!(provider.health(), ChannelHealth::Ready));
+        assert_eq!(provider.liveness().last_update_at, None);
+        let updates = provider
+            .poll_updates(42, POLL_TIMEOUT_SECONDS)
+            .await
+            .unwrap();
+        assert_eq!(updates[0].id.as_offset(), 43);
+        assert!(map_update(&updates[0], provider.chat_id, &provider.allowed_users).is_some());
+        for request in requests.await.unwrap() {
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(headers
+                .to_ascii_lowercase()
+                .starts_with("post /bot123:test/getupdates "));
+            let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(payload["offset"], 42);
+            assert_eq!(payload["timeout"], POLL_TIMEOUT_SECONDS);
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_poll_retries_without_rewinding_the_offset() {
+        let (bot, requests) = mock_bot_sequence(vec![
+            r#"{"ok":true,"result":{"url":"","has_custom_certificate":false,"pending_update_count":0}}"#,
+            r#"{"ok":true,"result":[{"update_id":41,"message":{"message_id":8,"date":1,"chat":{"id":42,"type":"private"},"from":{"id":7,"is_bot":false,"first_name":"Operator"},"text":"before"}}]}"#,
+            "broken",
+            r#"{"ok":true,"result":[]}"#,
+            r#"{"ok":true,"result":[{"update_id":42,"message":{"message_id":9,"date":1,"chat":{"id":42,"type":"private"},"from":{"id":7,"is_bot":false,"first_name":"Operator"},"text":"after"}}]}"#,
+        ]).await;
+        let mut provider = provider_on(bot, 42);
+        provider.allowed_users.insert(UserId(7));
+        let mut inbound = provider.subscribe();
+        let poll = tokio::spawn(Arc::new(provider).poll());
+        let offsets = tokio::time::timeout(Duration::from_secs(10), async {
+            assert!(inbound.recv().await.is_some());
+            assert!(inbound.recv().await.is_some());
+            requests
+                .await
+                .unwrap()
+                .into_iter()
+                .skip(1)
+                .map(|request| {
+                    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                    serde_json::from_str::<serde_json::Value>(body).unwrap()["offset"]
+                        .as_i64()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap();
+        poll.abort();
+        assert_eq!(offsets, [0, 42, 42, 42]);
     }
 
     #[tokio::test]

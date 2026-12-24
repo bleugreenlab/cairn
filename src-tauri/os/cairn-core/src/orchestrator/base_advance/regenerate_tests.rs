@@ -1109,7 +1109,7 @@ async fn an_install_publishes_once_its_last_rule_settles() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
-async fn a_released_branch_stays_local_without_a_pull_request_and_while_queued() {
+async fn a_released_branch_stays_local_without_a_pull_request() {
     let h = harness_or_skip!("publish-local.db");
     h.commit(&h.branch_ws, BRANCH, "work.txt", "work\n");
     let origin = with_origin(&h);
@@ -1117,25 +1117,6 @@ async fn a_released_branch_stays_local_without_a_pull_request_and_while_queued()
     assert_eq!(origin_tip(&origin), "", "no pull request needs it");
 
     open_pull_request(&h).await;
-    h.db.execute_script(
-        "INSERT INTO merge_queue_entries
-           (id, project_id, issue_id, branch, head_sha, authorization_ref, priority, risk_tier,
-            checked_in_at_ms, first_checked_in_at_ms, state, state_since_ms, updated_ms)
-         VALUES ('entry', 'proj-1', 'issue-1', 'agent/prep', 'h', 'auth', 'normal', 'low',
-                 1, 1, 'queued', 1, 1);"
-            .to_string(),
-    )
-    .await
-    .unwrap();
-    release(&h).await.unwrap();
-    assert_eq!(origin_tip(&origin), "", "the merge queue froze it");
-
-    h.db.execute(
-        "UPDATE merge_queue_entries SET state = 'withdrawn' WHERE id = 'entry'",
-        (),
-    )
-    .await
-    .unwrap();
     release(&h).await.unwrap();
     assert_eq!(origin_tip(&origin), h.tip(BRANCH));
 }
@@ -1173,15 +1154,7 @@ async fn a_regeneration_publishes_for_the_newest_job_on_a_shared_branch() {
     use super::preparation::tests::JOB;
     use super::preparation::{prepare_branch, PreparationRequest};
     let cancelled = format!("UPDATE jobs SET status = 'cancelled' WHERE id = '{JOB}';");
-    let fixed = "INSERT INTO merge_queue_fixes
-           (entry_id, project_id, issue_id, ejection, landed_sha, original_head, diagnostics,
-            fix_round, execution_id, opened_at_ms, deadline_ms, state)
-         VALUES ('entry', 'proj-1', 'issue-1', '{}', 'l', 'o', '{}', 1, 'exec-2', 1, 2, 'open');"
-        .to_string();
-    for (name, older) in [
-        ("shared-cancelled.db", cancelled),
-        ("shared-queue-fix.db", fixed),
-    ] {
+    for (name, older) in [("shared-cancelled.db", cancelled)] {
         let h = harness_or_skip!(name);
         diverge(&h, false);
         let origin = with_origin(&h);

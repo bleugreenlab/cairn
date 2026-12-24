@@ -2514,11 +2514,6 @@ async fn fold_fixer_delta(
                 "Checks: ✗ write-check fold (job retired before the fold's outcome was recorded; not determined. {reason})"
             )));
         }
-        crate::runs::branch::PublicationAuthority::Frozen(reason) => {
-            return Err(FixerFoldFailure::Refused(format!(
-                "Checks: ✗ write-check fold (the branch is in the merge queue; nothing folded. {reason})"
-            )));
-        }
         crate::runs::branch::PublicationAuthority::Unknown(reason) => {
             return Err(FixerFoldFailure::Retryable(reason));
         }

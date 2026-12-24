@@ -703,9 +703,6 @@ async fn replay_attempt(
                     PreparationRefusal::Busy(
                         BusyReason::RunBatch(_) | BusyReason::Regenerating(_),
                     ) => Settle::Held,
-                    PreparationRefusal::InMergeQueue { .. } if ask.recovered.is_some() => {
-                        Settle::Held
-                    }
                     _ => Settle::Closed {
                         kind: "not_attempted",
                     },
@@ -1098,17 +1095,6 @@ async fn serve_one(
             return ServeOutcome::Skipped;
         }
     };
-    match crate::runs::branch::merge_queue_hold(db, &owner).await {
-        Ok(None) => {}
-        Ok(Some(_)) => return ServeOutcome::Skipped,
-        Err(error) => {
-            log::warn!(
-                "explicit replay recovery: queue hold on `{}`: {error}",
-                request.bookmark
-            );
-            return ServeOutcome::Skipped;
-        }
-    }
     let store = Path::new(&request.store_path);
     let head = match cairn_vcs::resolve_coordinate(store, &request.bookmark).await {
         Ok(head) => head,

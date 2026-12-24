@@ -12,13 +12,11 @@ use crate::config::project_settings::{CheckCommand, CheckResourceClass, LandingR
 use crate::execution::cache::InfraScopes;
 use crate::execution::checks::{
     submit_regeneration_lease, CheckExecutionFailure, PlannedCheckBatchItem,
-    PlannedCheckBatchOutcome, PlannedCheckBatchRequest,
+    PlannedCheckBatchRequest,
 };
 use crate::execution::wire::CheckResourceIdentityInput;
-use crate::fleet::purpose::RegenerationLease;
 use crate::fleet::{CellPriority, MutationPolicy};
 use crate::messages::queued::DeliveryUrgency;
-use crate::orchestrator::merge_queue::seal::RegeneratedPaths;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
@@ -1804,23 +1802,6 @@ async fn job_for(db: &LocalDb, row: &Regeneration) -> Result<RegenerationJob, St
     })
 }
 
-pub(crate) async fn candidate_job(
-    orch: &Orchestrator,
-    project_id: &str,
-) -> Result<CandidateRegenerationJob, String> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
-        .await
-        .map_err(|error| format!("the project's database is unavailable: {error}"))?;
-    let (project_key, repository) = project_repository(&db, project_id).await?;
-    Ok(CandidateRegenerationJob {
-        project_id: project_id.to_string(),
-        store: cairn_core_base::jj::project_store_dir(&orch.config_dir, &repository),
-        repository,
-        project_key,
-        owner_job_id: None,
-    })
-}
-
 #[derive(Clone)]
 pub(crate) struct Recovery {
     pub(crate) target: String,
@@ -2036,68 +2017,6 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
     }
 }
 
-pub(crate) async fn prepare_candidate_lease(
-    orch: &Orchestrator,
-    job: &CandidateRegenerationJob,
-    rule: &LandingRegenerateRule,
-    commit: &str,
-) -> Result<PlannedCheckBatchRequest, String> {
-    let requester = candidate_requester(rule);
-    let lease = LeaseAt {
-        requester: &requester,
-        commit,
-        config_commit: commit,
-        rule,
-    };
-    prepare_lease(orch, job, &lease).await
-}
-
-pub(crate) async fn regenerate_at(
-    orch: &Orchestrator,
-    lease: PlannedCheckBatchRequest,
-    rule: &LandingRegenerateRule,
-    stop: Arc<RegenerationLease>,
-) -> Result<RegeneratedPaths, String> {
-    let commit = lease.sealed_commit.clone();
-    let ran = finish_lease(orch, lease, Some(stop)).await?;
-    for (command, ending) in [
-        (&rule.regenerate, &ran.regenerate),
-        (&rule.check, &ran.check),
-    ] {
-        if let Some(failure) = command_failure(command, ending) {
-            let output = if failure.output_tail.is_empty() {
-                String::new()
-            } else {
-                format!(":\n{}", failure.output_tail)
-            };
-            return Err(format!(
-                "`{}` failed ({}){output}",
-                failure.command,
-                failure.how()
-            ));
-        }
-    }
-    let Some(delta) = ran.delta else {
-        return Ok(RegeneratedPaths::new());
-    };
-    if delta.delta.base_commit != commit {
-        return Err(format!(
-            "the regeneration's changes are against {}, not {commit}",
-            delta.delta.base_commit
-        ));
-    }
-    let orch = orch.clone();
-    tokio::task::spawn_blocking(move || delta.changed_paths(&orch))
-        .await
-        .map_err(|error| format!("reading the regeneration's changes failed: {error}"))?
-}
-
-fn candidate_requester(rule: &LandingRegenerateRule) -> String {
-    let rule = serde_json::to_string(rule).unwrap_or_else(|_| rule.paths.join("\n"));
-    let digest = cairn_codec::transfer::content_sha256(rule.as_bytes());
-    format!("merge-queue-regenerate:{}", &digest[..16])
-}
-
 struct LeaseAt<'a> {
     requester: &'a str,
     commit: &'a str,
@@ -2118,7 +2037,7 @@ async fn run_lease(
     lease: &LeaseAt<'_>,
 ) -> Result<LeaseRan, String> {
     let batch = prepare_lease(orch, job, lease).await?;
-    finish_lease(orch, batch, None).await
+    finish_lease(orch, batch).await
 }
 
 async fn prepare_lease(
@@ -2207,9 +2126,8 @@ async fn prepare_lease(
 async fn finish_lease(
     orch: &Orchestrator,
     batch: PlannedCheckBatchRequest,
-    stop: Option<Arc<RegenerationLease>>,
 ) -> Result<LeaseRan, String> {
-    let mut outcome = submit_lease(orch, batch, stop)
+    let mut outcome = submit_regeneration_lease(orch, batch, None)
         .await
         .map_err(|error| format!("the batch could not be submitted: {error}"))?;
     let mut ending = |index: usize| match outcome.results.remove(&index) {
@@ -2249,48 +2167,6 @@ async fn finish_lease(
         check,
         delta,
     })
-}
-
-#[cfg(test)]
-pub(crate) type ScriptedLease = dyn Fn(
-        PlannedCheckBatchRequest,
-        Option<Arc<RegenerationLease>>,
-    ) -> BoxFuture<'static, Result<PlannedCheckBatchOutcome, String>>
-    + Send
-    + Sync;
-
-#[cfg(test)]
-fn test_leases() -> &'static Mutex<HashMap<String, Arc<ScriptedLease>>> {
-    static LEASES: LazyLock<Mutex<HashMap<String, Arc<ScriptedLease>>>> =
-        LazyLock::new(Default::default);
-    &LEASES
-}
-
-#[cfg(test)]
-pub(crate) fn install_test_lease(store: &Path, lease: Arc<ScriptedLease>) {
-    test_leases()
-        .lock()
-        .unwrap()
-        .insert(store_key(store), lease);
-}
-
-async fn submit_lease(
-    orch: &Orchestrator,
-    lease: PlannedCheckBatchRequest,
-    stop: Option<Arc<RegenerationLease>>,
-) -> Result<PlannedCheckBatchOutcome, String> {
-    #[cfg(test)]
-    {
-        let scripted = test_leases()
-            .lock()
-            .unwrap()
-            .get(&store_key(&lease.store_dir))
-            .cloned();
-        if let Some(scripted) = scripted {
-            return scripted(lease, stop).await;
-        }
-    }
-    submit_regeneration_lease(orch, lease, stop.as_deref()).await
 }
 
 #[cfg(test)]
@@ -2473,67 +2349,6 @@ impl RegeneratedDelta for FleetDelta {
             .map(|published| published.map(|published| published.commit))
         })
     }
-}
-
-impl FleetDelta {
-    fn changed_paths(self, orch: &Orchestrator) -> Result<RegeneratedPaths, String> {
-        let (repository, _pin) =
-            crate::runs::publication::import_routed_delta(orch, &self.request, &self.delta)?;
-        delta_paths(
-            &repository,
-            &self.delta.base_commit,
-            &self.delta.delta_commit,
-        )
-    }
-}
-
-fn delta_paths(repository: &Path, base: &str, delta: &str) -> Result<RegeneratedPaths, String> {
-    let git = |args: &[&str], what: &str| -> Result<Vec<u8>, String> {
-        let output = crate::env::git()
-            .args(args)
-            .current_dir(repository)
-            .output()
-            .map_err(|error| format!("{what}: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "{what}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        Ok(output.stdout)
-    };
-    let raw = git(
-        &["diff-tree", "-r", "--no-renames", "-z", base, delta],
-        "read the regeneration's changed paths",
-    )?;
-    let mut fields = raw
-        .split(|byte| *byte == 0)
-        .filter(|field| !field.is_empty());
-    let mut paths = RegeneratedPaths::new();
-    while let Some(meta) = fields.next() {
-        let meta = String::from_utf8_lossy(meta);
-        let path = fields
-            .next()
-            .ok_or_else(|| format!("diff-tree record `{meta}` names no path"))?;
-        let path = String::from_utf8(path.to_vec())
-            .map_err(|_| format!("a regenerated path is not UTF-8: {meta}"))?;
-        let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
-        let &[_, new_mode, _, new_blob, status] = parts.as_slice() else {
-            return Err(format!("unreadable diff-tree record `{meta}` for `{path}`"));
-        };
-        let content = if status.starts_with('D') {
-            None
-        } else if new_mode == "160000" {
-            return Err(format!("the regeneration changed submodule `{path}`"));
-        } else {
-            Some(git(
-                &["cat-file", "blob", new_blob],
-                "read a regenerated blob",
-            )?)
-        };
-        paths.insert(path, content);
-    }
-    Ok(paths)
 }
 
 #[cfg(test)]

@@ -54,49 +54,6 @@ pub async fn sync_publication_pending(db: &LocalDb, attempt_id: &str) -> Result<
         .any(|pending| pending.sync.is_some() && pending.job_id == attempt_id))
 }
 
-pub async fn batch_publication_pending(db: &LocalDb, batch_id: &str) -> Result<bool, String> {
-    let pin = crate::orchestrator::landing::transaction::merge_queue_pin_ref(batch_id);
-    Ok(pending_publications(db, None).await?.iter().any(|pending| {
-        pending
-            .batch
-            .as_ref()
-            .is_some_and(|batch| batch.source == pin)
-    }))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttemptSettlement {
-    NoIntent,
-    Pending,
-    Landed,
-    NotLanded,
-}
-
-pub async fn publication_settlement(
-    db: &LocalDb,
-    attempt_id: &str,
-) -> Result<AttemptSettlement, String> {
-    let latest = db
-        .query_opt(
-            "SELECT e.state FROM merge_attempt_events e
-              WHERE e.attempt_id = ?1
-                AND EXISTS (SELECT 1 FROM merge_attempt_events i
-                             WHERE i.attempt_id = e.attempt_id AND i.state = 'executing'
-                               AND i.detail LIKE '{\"publication\":%')
-              ORDER BY e.sequence DESC LIMIT 1",
-            params![attempt_id],
-            |row| row.text(0),
-        )
-        .await
-        .map_err(|error| format!("publication {attempt_id}'s journal is unreadable: {error}"))?;
-    Ok(match latest.as_deref() {
-        None => AttemptSettlement::NoIntent,
-        Some("executing" | "indeterminate") => AttemptSettlement::Pending,
-        Some("succeeded") => AttemptSettlement::Landed,
-        Some(_) => AttemptSettlement::NotLanded,
-    })
-}
-
 pub async fn pending_publications(
     db: &LocalDb,
     mr_id: Option<&str>,

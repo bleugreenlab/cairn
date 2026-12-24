@@ -160,5 +160,4 @@ pub use github::{EventDeliveryStatus, GitHubAppAuthorizationStatus, GitHubStatus
 
 pub mod contribution_filing;
 pub mod decision;
-pub mod merge_queue;
 pub mod question;

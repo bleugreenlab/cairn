@@ -7549,11 +7549,7 @@ mod absent_contract_tests {
         UNPARSEABLE_CONFIG,
     };
     use super::*;
-    use crate::orchestrator::merge_queue::ingress::{branch_gates_clear, Authority, Authorized};
     use cairn_core_base::jj::tests::git_stdout;
-
-    const UNPROVEN: &str =
-        "the check ledger could not be read, so the submitted head's gate checks are unproven";
 
     const MATRIX: [(HeadConfig, bool); 8] = [
         (HeadConfig::InTree(None), true),
@@ -7616,7 +7612,7 @@ mod absent_contract_tests {
     }
 
     #[tokio::test]
-    async fn gates_clear_a_head_declaring_no_checks_and_refuse_an_unreadable_contract() {
+    async fn check_status_distinguishes_no_checks_from_an_unreadable_contract() {
         for (config, clears) in MATRIX {
             let Some(node) = submitted_node(config).await else {
                 return;
@@ -7626,24 +7622,6 @@ mod absent_contract_tests {
             assert_eq!(
                 node_check_statuses_at_head(&node.orch, "job-a", &node.head).await,
                 expected
-            );
-            let submission = cairn_db::storage::pr_submissions::current_for_job(&node.db, "job-a")
-                .await
-                .unwrap()
-                .unwrap();
-            let authorized = Authorized {
-                submission,
-                authority: Authority::Reviewless {
-                    execution_id: "exec-a".into(),
-                },
-            };
-            assert_eq!(
-                branch_gates_clear(&node.orch, &authorized, &BTreeSet::new()).await,
-                if clears {
-                    Ok(())
-                } else {
-                    Err(UNPROVEN.to_string())
-                }
             );
             if let HeadConfig::InTree(None) = config {
                 assert_eq!(

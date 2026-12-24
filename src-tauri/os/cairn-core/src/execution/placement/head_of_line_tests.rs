@@ -1,9 +1,3 @@
-use cairn_db::storage::merge_queue::{
-    self as mq, BatchAssembly, BatchPurpose, BatchState, BatchTransition, CheckIn,
-    EntryDisposition, EntryPriority, Fenced, NewBatch, NewEntry, NewOutboxItem, Pool, RiskTier,
-    WithdrawReason,
-};
-
 use super::*;
 
 async fn fixture() -> LocalDb {
@@ -54,23 +48,17 @@ async fn stamp(db: &LocalDb, incident: &str, fix: &str, cleared: bool) {
     .unwrap();
 }
 
-async fn facts(db: &LocalDb, ids: &[&str], now_ms: i64) -> Facts {
+async fn heads(db: &LocalDb, ids: &[&str]) -> HashMap<String, HeadOfLine> {
     let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
     db.read(move |conn| {
         let ids = ids.clone();
-        Box::pin(async move { issues_conn(conn, &ids, now_ms).await })
+        Box::pin(async move { main_break_conn(conn, &ids).await })
     })
     .await
     .unwrap()
-}
-
-async fn heads(db: &LocalDb, ids: &[&str]) -> HashMap<String, HeadOfLine> {
-    facts(db, ids, 0)
-        .await
-        .by_issue
-        .into_iter()
-        .filter_map(|(issue, reasons)| HeadOfLine::first(reasons).map(|head| (issue, head)))
-        .collect()
+    .into_iter()
+    .filter_map(|(issue, reasons)| HeadOfLine::first(reasons).map(|head| (issue, head)))
+    .collect()
 }
 
 #[tokio::test]
@@ -89,13 +77,6 @@ async fn every_lookup_seeks_by_issue() {
             &[
                 "idx_main_incidents_issue",
                 "sqlite_autoindex_issues_1 (id=?)",
-            ][..],
-        ),
-        (
-            queue_fix_sql(2),
-            &[
-                "SEARCH n USING INDEX idx_merge_queue_entries_issue (issue_id=?)",
-                "sqlite_autoindex_merge_queue_fixes_1 (entry_id=?)",
             ][..],
         ),
     ] {
@@ -254,191 +235,6 @@ async fn self_promotion_never_qualifies() {
     .unwrap();
     let found = heads(&db, &["self", "dup"]).await;
     assert!(found.is_empty(), "{found:?}");
-}
-
-fn entry(issue: &str, now_ms: i64, fix_round: i64, reentry_of: Option<String>) -> NewEntry {
-    NewEntry {
-        project_id: "p".into(),
-        issue_id: issue.into(),
-        branch: format!("agent/{issue}"),
-        head_sha: format!("h-{issue}-{now_ms}"),
-        authorization_ref: format!("auth-{issue}-{now_ms}"),
-        priority: if fix_round > 0 {
-            EntryPriority::QueueFix
-        } else {
-            EntryPriority::Ordinary
-        },
-        risk_tier: RiskTier::Ordinary,
-        risk_reason: None,
-        scope_json: None,
-        reentry_of,
-        fix_round,
-        publication_id: None,
-        execution_id: None,
-        node_id: None,
-        submission_id: None,
-        precondition: None,
-        now_ms,
-    }
-}
-
-async fn check_in(db: &LocalDb, new: NewEntry) -> String {
-    match mq::check_in(db, &new).await.unwrap() {
-        CheckIn::Inserted(id) => id,
-        other => panic!("expected an insert, got {other:?}"),
-    }
-}
-
-async fn batch(db: &LocalDb, entry_id: &str) -> String {
-    let new = NewBatch {
-        project_id: "p".into(),
-        pool: Pool::H,
-        purpose: BatchPurpose::Ordinary,
-        parent_batch_id: None,
-        incident_ref: None,
-        base_sha: "base".into(),
-        entry_ids: vec![entry_id.to_string()],
-        now_ms: 10,
-    };
-    match mq::create_batch(db, &new).await.unwrap() {
-        BatchAssembly::Created(id) => id,
-        other => panic!("expected a batch, got {other:?}"),
-    }
-}
-
-fn transition(batch: &str, generation: i64, to: BatchState) -> BatchTransition {
-    BatchTransition {
-        batch_id: batch.into(),
-        expected_generation: generation,
-        to,
-        wait: None,
-        reason: None,
-        entries: Vec::new(),
-        outbox: Vec::new(),
-        incident: None,
-        now_ms: 20,
-    }
-}
-
-async fn eject(db: &LocalDb, entry_id: &str) {
-    let batch = batch(db, entry_id).await;
-    let sealed = mq::seal_candidate(db, &batch, 0, "cand", "tree", "{}", 11)
-        .await
-        .unwrap();
-    assert_eq!(sealed, Fenced::Applied { generation: 1 });
-    let running = mq::transition_batch(db, &transition(&batch, 1, BatchState::Running))
-        .await
-        .unwrap();
-    assert_eq!(running, Fenced::Applied { generation: 2 });
-    let mut red = transition(&batch, 2, BatchState::Ejected);
-    red.entries = vec![(entry_id.to_string(), EntryDisposition::Ejected)];
-    red.outbox = vec![NewOutboxItem {
-        dedupe_key: format!("ejected:{entry_id}"),
-        kind: mq::CONFIRMED_EJECTION.into(),
-        subject_id: entry_id.into(),
-        payload_json: "{}".into(),
-    }];
-    assert_eq!(
-        mq::transition_batch(db, &red).await.unwrap(),
-        Fenced::Applied { generation: 3 }
-    );
-}
-
-async fn open_fix(db: &LocalDb, entry_id: &str, issue: &str, deadline_ms: i64) {
-    use cairn_db::storage::merge_queue_fixes as fixes;
-    let opened = fixes::open(
-        db,
-        &fixes::NewFix {
-            entry_id: entry_id.into(),
-            project_id: "p".into(),
-            issue_id: issue.into(),
-            incident_ref: None,
-            ejection: "code_failure".into(),
-            landed_sha: "landed".into(),
-            original_head: "head".into(),
-            diagnostics: String::new(),
-            fix_round: 0,
-            execution_id: format!("x-{issue}"),
-            opened_at_ms: 1,
-            deadline_ms,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(matches!(opened, fixes::Opened::Inserted(_)), "{opened:?}");
-}
-
-#[tokio::test]
-async fn only_the_open_unexpired_repair_of_a_latest_ejected_entry_leads() {
-    let db = fixture().await;
-    let first = check_in(&db, entry("round0", 1, 0, None)).await;
-    eject(&db, &first).await;
-    open_fix(&db, &first, "round0", 100).await;
-    let second = check_in(&db, entry("round1", 2, 1, None)).await;
-    eject(&db, &second).await;
-    open_fix(&db, &second, "round1", 100).await;
-    let late = check_in(&db, entry("late", 2, 0, None)).await;
-    eject(&db, &late).await;
-    open_fix(&db, &late, "late", 40).await;
-    let unfixed = check_in(&db, entry("unfixed", 2, 0, None)).await;
-    eject(&db, &unfixed).await;
-    let spent = check_in(&db, entry("spent", 3, 2, None)).await;
-    eject(&db, &spent).await;
-    open_fix(&db, &spent, "spent", 100).await;
-    let incident = mq::open_incident(&db, "p", "[]", 3).await.unwrap();
-    mq::attach_incident(&db, std::slice::from_ref(&spent), &incident, 3)
-        .await
-        .unwrap();
-    mq::settle_incident(&db, &incident, mq::IncidentState::Escalated, 3)
-        .await
-        .unwrap();
-    let old = check_in(&db, entry("reentered", 4, 0, None)).await;
-    eject(&db, &old).await;
-    open_fix(&db, &old, "reentered", 100).await;
-    check_in(&db, entry("reentered", 5, 1, Some(old))).await;
-    check_in(&db, entry("queued", 6, 0, None)).await;
-    let withdrawn = check_in(&db, entry("withdrawn", 7, 0, None)).await;
-    mq::withdraw(&db, &withdrawn, WithdrawReason::FilerRequested, 8)
-        .await
-        .unwrap();
-    let batched = check_in(&db, entry("batched", 9, 0, None)).await;
-    batch(&db, &batched).await;
-
-    let found = facts(
-        &db,
-        &[
-            "round0",
-            "round1",
-            "late",
-            "unfixed",
-            "spent",
-            "reentered",
-            "queued",
-            "withdrawn",
-            "batched",
-        ],
-        50,
-    )
-    .await;
-    let mut qualified: Vec<&str> = found.by_execution.keys().map(String::as_str).collect();
-    qualified.sort();
-    assert_eq!(qualified, ["x-round0", "x-round1"]);
-    assert_eq!(
-        found.for_entry("round0", "x-round0"),
-        Some(HeadOfLine::QueueFix {
-            entry_id: first,
-            fix_round: 0
-        })
-    );
-    assert_eq!(
-        found.for_entry("round0", "build-round0"),
-        None,
-        "the issue's resting build execution does not lead"
-    );
-    assert_eq!(
-        found.by_execution["x-round1"].phrase(),
-        "queue-fix repair, round 2, of an ejected merge-queue head"
-    );
 }
 
 #[test]

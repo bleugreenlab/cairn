@@ -1146,17 +1146,6 @@ pub enum RevisionCaptureError {
 }
 
 impl RevisionCaptureError {
-    pub(crate) fn merge_queue_deferral(&self) -> Option<&str> {
-        use crate::orchestrator::base_advance::preparation::PreparationRefusal;
-        match self {
-            Self::Preparation { refusal, .. } => match &**refusal {
-                PreparationRefusal::InMergeQueue { refusal } => Some(refusal),
-                _ => None,
-            },
-            Self::Resolution(_) => None,
-        }
-    }
-
     pub(crate) fn base_conflict(
         &self,
     ) -> Option<&crate::orchestrator::base_advance::preparation::BaseConflict> {
@@ -1441,47 +1430,10 @@ impl std::fmt::Display for BranchRetired {
     }
 }
 
-pub(crate) const BRANCH_IN_MERGE_QUEUE: &str = "BRANCH_IN_MERGE_QUEUE";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BranchFrozen {
-    pub branch: String,
-    pub entry_id: String,
-    pub state: String,
-}
-
-impl std::fmt::Display for BranchFrozen {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.state == "repair" {
-            return write!(
-                f,
-                "{BRANCH_IN_MERGE_QUEUE}: branch `{branch}` was ejected from the merge queue \
-                 (entry `{entry}`) and its queue-fix repair is the only work that commits to it \
-                 until the repair checks back in or is escalated. Nothing was committed. \
-                 Reading, running commands without commit_msg, and scratch files are \
-                 unaffected.",
-                branch = self.branch,
-                entry = self.entry_id,
-            );
-        }
-        write!(
-            f,
-            "{BRANCH_IN_MERGE_QUEUE}: branch `{branch}` is checked in to the merge queue as \
-             entry `{entry}` ({state}) and is frozen until it lands or is escalated. Nothing was \
-             committed. Reading, running commands without commit_msg, and scratch files are \
-             unaffected. To change the code, ask the filer to withdraw it.",
-            branch = self.branch,
-            entry = self.entry_id,
-            state = self.state,
-        )
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationAuthority {
     Authorized,
     Retired(BranchRetired),
-    Frozen(BranchFrozen),
     Unknown(String),
 }
 
@@ -1587,57 +1539,7 @@ pub async fn publication_authority_in(
             cause,
         });
     }
-    match merge_queue_hold(db, job_id).await {
-        Ok(None) => PublicationAuthority::Authorized,
-        Ok(Some((entry_id, state))) => PublicationAuthority::Frozen(BranchFrozen {
-            branch,
-            entry_id,
-            state,
-        }),
-        Err(error) => PublicationAuthority::Unknown(error.to_string()),
-    }
-}
-
-pub(crate) async fn merge_queue_gate_for_job(
-    orch: &crate::orchestrator::Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
-    job_id: &str,
-) -> cairn_core_base::storage::DbResult<Option<tokio::sync::OwnedMutexGuard<()>>> {
-    let key = db
-        .query_opt(
-            "SELECT project_id, issue_id FROM jobs WHERE id = ?1 AND issue_id IS NOT NULL",
-            (job_id.to_string(),),
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
-        .await?;
-    match key {
-        Some((project, issue)) => Ok(Some(
-            orch.merge_queue_branch_gate(&project, &issue)
-                .lock_owned()
-                .await,
-        )),
-        None => Ok(None),
-    }
-}
-
-pub(crate) async fn merge_queue_hold(
-    db: &cairn_core_base::storage::LocalDb,
-    job_id: &str,
-) -> cairn_core_base::storage::DbResult<Option<(String, String)>> {
-    db.query_opt(
-        "SELECT q.id, q.state FROM jobs j
-           JOIN merge_queue_entries q ON q.issue_id = j.issue_id
-          WHERE j.id = ?1 AND q.state IN ('queued', 'batched')
-         UNION ALL
-         SELECT f.entry_id, 'repair' FROM jobs j
-           JOIN merge_queue_fixes f ON f.issue_id = j.issue_id
-          WHERE j.id = ?1 AND f.state = 'open'
-            AND f.execution_id <> COALESCE(j.execution_id, '')
-         LIMIT 1",
-        params![job_id.to_string()],
-        |row| Ok((row.text(0)?, row.text(1)?)),
-    )
-    .await
+    PublicationAuthority::Authorized
 }
 
 pub(crate) async fn unattributed_held_authority(

@@ -137,21 +137,6 @@ pub fn stamped_sql(n: usize) -> String {
     )
 }
 
-pub fn queue_fix_sql(n: usize) -> String {
-    format!(
-        "SELECT f.execution_id, q.id, q.fix_round FROM merge_queue_entries q
-           JOIN merge_queue_fixes f ON f.entry_id = q.id AND f.state = 'open'
-          WHERE q.issue_id IN ({}) AND q.state = 'ejected' AND f.deadline_ms > ?
-            AND NOT EXISTS (SELECT 1 FROM merge_queue_incidents i
-                             WHERE i.id = q.incident_ref AND i.state = 'escalated')
-            AND NOT EXISTS (SELECT 1 FROM merge_queue_entries n
-                             WHERE n.issue_id = q.issue_id AND +n.project_id = q.project_id
-                               AND (n.checked_in_at_ms > q.checked_in_at_ms
-                                    OR (n.checked_in_at_ms = q.checked_in_at_ms AND n.id > q.id)))",
-        placeholders(n)
-    )
-}
-
 fn text_values(values: &[String]) -> Vec<Value> {
     values.iter().map(|v| Value::Text(v.clone())).collect()
 }
@@ -197,59 +182,6 @@ pub async fn main_break_conn(
     Ok(out)
 }
 
-pub async fn queue_fix_conn(
-    conn: &TrackedConnection,
-    issue_ids: &[String],
-    now_ms: i64,
-) -> DbResult<HashMap<String, HeadOfLine>> {
-    let mut out = HashMap::new();
-    for chunk in issue_ids.chunks(IN_LIST_CHUNK) {
-        let mut values = text_values(chunk);
-        values.push(Value::Integer(now_ms));
-        let mut rows = conn.query(&queue_fix_sql(chunk.len()), values).await?;
-        while let Some(row) = rows.next().await? {
-            out.insert(
-                row.text(0)?,
-                HeadOfLine::QueueFix {
-                    entry_id: row.text(1)?,
-                    fix_round: row.i64(2)?,
-                },
-            );
-        }
-    }
-    Ok(out)
-}
-
-#[derive(Debug, Default)]
-pub struct Facts {
-    pub by_issue: HashMap<String, Vec<HeadOfLine>>,
-    pub by_execution: HashMap<String, HeadOfLine>,
-}
-
-impl Facts {
-    pub fn for_entry(&self, issue_id: &str, execution_id: &str) -> Option<HeadOfLine> {
-        let reasons = self
-            .by_issue
-            .get(issue_id)
-            .into_iter()
-            .flatten()
-            .cloned()
-            .chain(self.by_execution.get(execution_id).cloned());
-        HeadOfLine::first(reasons)
-    }
-}
-
-pub async fn issues_conn(
-    conn: &TrackedConnection,
-    issue_ids: &[String],
-    now_ms: i64,
-) -> DbResult<Facts> {
-    Ok(Facts {
-        by_issue: main_break_conn(conn, issue_ids).await?,
-        by_execution: queue_fix_conn(conn, issue_ids, now_ms).await?,
-    })
-}
-
 pub async fn read(
     dbs: &[Arc<LocalDb>],
     rows: &[StoredRow],
@@ -276,19 +208,24 @@ pub async fn read(
         if issues.is_empty() {
             continue;
         }
-        let now_ms = chrono::Utc::now().timestamp_millis();
         let found = db
             .read(move |conn| {
                 let issues = issues.clone();
-                Box::pin(async move { issues_conn(conn, &issues, now_ms).await })
+                Box::pin(async move { main_break_conn(conn, &issues).await })
             })
             .await
             .map_err(|error| {
                 format!("failed to read the run queue's head-of-line facts: {error}")
             })?;
+        let heads: HashMap<_, _> = found
+            .into_iter()
+            .filter_map(|(issue_id, reasons)| {
+                HeadOfLine::first(reasons).map(|head| (issue_id, head))
+            })
+            .collect();
         for row in here {
-            if let Some(head) = found.for_entry(&row.issue_id, &row.execution_id) {
-                out.insert(row.execution_id.clone(), head);
+            if let Some(head) = heads.get(&row.issue_id) {
+                out.insert(row.execution_id.clone(), head.clone());
             }
         }
     }

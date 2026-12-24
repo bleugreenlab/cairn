@@ -1041,7 +1041,7 @@ async fn file_conn(
         )
         .await?;
         conn.announce_on_commit(
-            cairn_db::storage::merge_queue::CHANGED_PROJECTION,
+            cairn_db::storage::main_incidents::CHANGED_PROJECTION,
             project_id,
         );
     }
@@ -1189,7 +1189,7 @@ mod tests {
         let captured = projects.clone();
         db.announcements()
             .set(std::sync::Arc::new(move |projection, project_id| {
-                if projection == cairn_db::storage::merge_queue::CHANGED_PROJECTION {
+                if projection == cairn_db::storage::main_incidents::CHANGED_PROJECTION {
                     captured.lock().unwrap().push(project_id.to_owned());
                 }
             }));

@@ -351,10 +351,6 @@ pub(crate) async fn publish_released_branch(
             log::info!("hold release of `{branch}` publishes nothing: {reason}");
             return Ok(());
         }
-        PublicationAuthority::Frozen(reason) => {
-            log::info!("hold release of `{branch}` publishes nothing: {reason}");
-            return Ok(());
-        }
         PublicationAuthority::Unknown(error) => return Err(error),
     }
     let state = local_branch_state(store, branch).await?;
@@ -2799,7 +2795,6 @@ pub(crate) async fn follow_base_advance(
             crate::execution::checks_main::Trigger::Merge,
         );
         crate::publications::note_base_advance(orch, project_id);
-        crate::orchestrator::merge_queue::note_base_advance(orch, project_id);
         crate::project_services::supervisor::note_base_advance(orch, project_id);
         crate::projects::codemap::note_base_advance(orch, db, project_id, repo_path, base_branch)
             .await;
@@ -3123,7 +3118,6 @@ async fn reconcile_default_advance_with_budget(
         // WHY: Publication resolves the default bookmark immediately, so notifying before the
         // import and reconcile races it against the previous commit.
         crate::publications::note_base_advance(orch, project_id);
-        crate::orchestrator::merge_queue::note_base_advance(orch, project_id);
         crate::projects::impact::note_base_advance(orch, project_id, &repo_path, default_branch);
         crate::search::sources::files::note_base_advance(
             orch,
@@ -4042,26 +4036,6 @@ pub(super) async fn retry_pending_materializations(orch: &Orchestrator, db: &Loc
                     continue;
                 }
             };
-        let Ok(Some(owner)) =
-            preparation::live_branch_owner(db, &session.project_id, &bookmark).await
-        else {
-            continue;
-        };
-        let Ok(_queue_gate) = crate::runs::branch::merge_queue_gate_for_job(orch, db, &owner).await
-        else {
-            continue;
-        };
-        if !matches!(
-            crate::runs::branch::merge_queue_hold(db, &owner).await,
-            Ok(None)
-        ) {
-            continue;
-        }
-        let Ok(Some(session)) =
-            crate::orchestrator::conflict_session::load_active_session(db, &bookmark).await
-        else {
-            continue;
-        };
         if session.intent_id != intent_id || session.marker_state != MarkerState::Pending {
             continue;
         }

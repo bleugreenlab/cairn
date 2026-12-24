@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use cairn_core::channels::{
     agent_message, ledger, operator_message, submission, ChannelHealth, ChannelProvider,
-    InboundEvent, OutboundMessage,
+    ChannelSendError, InboundEvent, OutboundMessage,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::routes::RouteFact;
@@ -110,9 +110,10 @@ impl ChannelRouter {
                 ledger::mark_failed(
                     self.ledger(),
                     &record.id,
-                    &error,
+                    &error.to_string(),
                     now,
-                    Some(now + backoff.as_millis() as i64),
+                    matches!(error, ChannelSendError::Retryable(_))
+                        .then_some(now + backoff.as_millis() as i64),
                 )
                 .await?;
                 log::warn!("channel delivery {} failed: {error}", record.id);
@@ -642,6 +643,7 @@ impl ChannelRouter {
             })
             .await
             .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -718,7 +720,7 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         sends: Mutex<Vec<OutboundMessage>>,
-        fail_first: bool,
+        first_error: Option<ChannelSendError>,
     }
 
     #[async_trait::async_trait]
@@ -730,11 +732,11 @@ mod tests {
             }
         }
 
-        async fn send(&self, message: &OutboundMessage) -> Result<SentIds, String> {
+        async fn send(&self, message: &OutboundMessage) -> Result<SentIds, ChannelSendError> {
             let mut sends = self.sends.lock().unwrap();
             sends.push(message.clone());
-            if self.fail_first && sends.len() == 1 {
-                Err("temporarily unavailable".into())
+            if let Some(error) = self.first_error.as_ref().filter(|_| sends.len() == 1) {
+                Err(error.clone())
             } else {
                 Ok(SentIds {
                     primary_guid: format!("sent-{}", sends.len()),
@@ -857,10 +859,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restarted_router_never_retries_uncertain_delivery() {
+        let orch = fixture("direct-channel-uncertain.db").await;
+        let provider = Arc::new(Recorder {
+            first_error: Some(ChannelSendError::OutcomeUnknown(
+                "imsg did not confirm delivery".into(),
+            )),
+            ..Recorder::default()
+        });
+        let router = ChannelRouter {
+            orch,
+            provider: provider.clone(),
+            provider_id: "imessage",
+        };
+        enqueue_operator(
+            &router,
+            "manual",
+            "cairn://p/cairn/42/1/builder",
+            "j-sender",
+        )
+        .await;
+        router.deliver_pending().await.unwrap();
+        let row = ledger::get_by_id(router.ledger(), "manual")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.attempts, 1);
+        assert!(row.next_attempt_at.is_none());
+        let restarted = ChannelRouter {
+            orch: router.orch.clone(),
+            provider: provider.clone(),
+            provider_id: "imessage",
+        };
+        restarted.deliver_pending().await.unwrap();
+        assert_eq!(provider.sends.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_restarted_router_retries_intentional_delivery_and_ignores_legacy_gates() {
         let orch = fixture("direct-channel-retry.db").await;
         let provider = Arc::new(Recorder {
-            fail_first: true,
+            first_error: Some("temporarily unavailable".into()),
             ..Recorder::default()
         });
         let router = ChannelRouter {

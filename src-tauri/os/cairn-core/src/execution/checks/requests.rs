@@ -13,7 +13,6 @@ use cairn_fleet::check_declaration::RequestedSelection;
 
 mod answered;
 mod delivery;
-mod merge_queue;
 mod planned;
 pub(super) mod seat;
 mod supersession;
@@ -22,14 +21,6 @@ pub(crate) use answered::{note_at_resolution, observation_recorded, NOT_PLACED_B
 pub(crate) use delivery::Unplaced;
 pub(crate) use delivery::REQUESTED_CADENCE;
 pub use delivery::{request_at, watch_request, AddressedRequest, RequestWatch};
-pub(crate) use merge_queue::merge_queue_batch_lanes_drained;
-pub(crate) use merge_queue::open_lanes_compatible;
-pub use merge_queue::{
-    abort_merge_queue_batch, cell_key as merge_queue_cell_key, file_merge_queue_exact_base,
-    lane_request_id, merge_queue_pool_ready, reconcile_merge_queue_batch, submit_merge_queue_batch,
-    ExactBaseFiling, MergeQueueBatchSubmission, MergeQueueIsolation, MergeQueueLaneStatus,
-    MergeQueueReadiness, MergeQueueRowLane, SealedLane, EXACT_BASE_ATTEMPTS,
-};
 #[cfg(test)]
 pub(crate) use planned::install_granted_write_for_test;
 pub(crate) use planned::{
@@ -59,12 +50,10 @@ const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,sele
     coalesce((SELECT p.payload_json FROM check_request_payloads p
                WHERE p.request_id=check_requests.id AND p.slot='outcome'),outcome_json),
     evidence,cancel_requested_by,
-    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason,
-    merge_queue_batch_id,merge_queue_lane,merge_queue_recovery,merge_queue_isolation";
+    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason";
 
 const SEAT_REASON_COLUMN: usize = 35;
-const MERGE_QUEUE_ISOLATION_COLUMN: usize = 39;
-const ROW_COLUMN_COUNT: usize = MERGE_QUEUE_ISOLATION_COLUMN + 1;
+const ROW_COLUMN_COUNT: usize = SEAT_REASON_COLUMN + 1;
 
 pub(crate) fn this_runner() -> String {
     std::env::var("CAIRN_RUNNER_ID").unwrap_or_else(|_| "local-runner".into())
@@ -108,7 +97,6 @@ pub struct CheckRequestRow {
     pub selection: RequestedSelection,
     pub seat: Option<String>,
     pub seat_reason: Option<String>,
-    pub merge_queue: Option<MergeQueueRowLane>,
 }
 
 impl CheckRequestRow {
@@ -150,12 +138,6 @@ impl CheckRequestRow {
             queued_replacement_reason: row.opt_text(33)?,
             seat: row.opt_text(34)?,
             seat_reason: row.opt_text(SEAT_REASON_COLUMN)?,
-            merge_queue: MergeQueueRowLane::from_columns(
-                row.opt_text(36)?,
-                row.opt_text(37)?,
-                row.opt_i64(38)?,
-                row.opt_text(MERGE_QUEUE_ISOLATION_COLUMN)?,
-            ),
         })
     }
 
@@ -806,7 +788,6 @@ async fn file_requested(
             None,
             None,
             filed_at_own_head,
-            None,
             provenance.as_ref(),
         )
         .await
@@ -1153,7 +1134,7 @@ pub async fn accept(
     suite: &str,
     coordinate: &Coordinate,
 ) -> Result<Accepted, String> {
-    accept_row(db, spec, suite, coordinate, None, None, false, None, None).await
+    accept_row(db, spec, suite, coordinate, None, None, false, None).await
 }
 
 async fn accept_with_context(
@@ -1164,10 +1145,7 @@ async fn accept_with_context(
     stable_id: Option<&str>,
     context: Option<(&str, &cairn_db::storage::check_transports::TransportPayload)>,
 ) -> Result<Accepted, String> {
-    accept_row(
-        db, spec, suite, coordinate, stable_id, context, false, None, None,
-    )
-    .await
+    accept_row(db, spec, suite, coordinate, stable_id, context, false, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1179,7 +1157,6 @@ async fn accept_row(
     stable_id: Option<&str>,
     context: Option<(&str, &cairn_db::storage::check_transports::TransportPayload)>,
     filed_at_own_head: bool,
-    merge_queue: Option<&MergeQueueRowLane>,
     provenance: Option<&RequestCacheProvenance>,
 ) -> Result<Accepted, String> {
     let (context, transport) = match context {
@@ -1249,10 +1226,6 @@ async fn accept_row(
             filing_sha.clone(),
             i64::from(filed_at_own_head),
             i64::from(spec.paced_origin),
-            merge_queue.map(|lane| lane.batch_id.clone()),
-            merge_queue.map(|lane| lane.lane.clone()),
-            merge_queue.map(|lane| i64::from(lane.recovery)),
-            merge_queue.map(|lane| lane.isolation.as_str()),
             provenance_json.clone(),
         ]
         .into_iter()
@@ -1274,15 +1247,14 @@ async fn accept_row(
                 let open_key = open_key.clone();
                 let filing_sha = accepted_filing_sha.clone();
                 Box::pin(async move {
-                    let inserted = cairn_db::storage::merge_queue::check_request_change_conn(
+                    let inserted = cairn_db::storage::check_request_writes::check_request_change_conn(
                             conn,
                             "INSERT INTO check_requests(id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,
                                 consumer,requester_ref,requester_job_id,priority,state,commit_sha,pinned_executor,
                                 open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,cadence,selection,filing_sha,
-                                filed_at_own_head,paced_origin,merge_queue_batch_id,merge_queue_lane,merge_queue_recovery,
-                                merge_queue_isolation, cache_provenance_json)
+                                filed_at_own_head,paced_origin,cache_provenance_json)
                              VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20,?21,
-                                ?22,?23,?24,?25,?26)
+                                ?22)
                              ON CONFLICT DO NOTHING",
                             values,
                         )
@@ -1298,7 +1270,7 @@ async fn accept_row(
                         attach_transport(conn, &project_id, &id, transport).await?;
                     }
                     if inserted == 0 && !paced_origin {
-                        cairn_db::storage::merge_queue::check_request_change_conn(
+                        cairn_db::storage::check_request_writes::check_request_change_conn(
                             conn,
                             "UPDATE check_requests SET paced_origin = 0
                               WHERE open_key = ?1 AND paced_origin <> 0",
@@ -1398,7 +1370,6 @@ enum Drive {
         Box<cairn_core_base::storage::check_lane_adoptions::Claim>,
         usize,
     ),
-    MergeQueue,
 }
 
 fn spawn_driver(
@@ -1430,7 +1401,6 @@ fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive) {
             Drive::Adopt(claim, item_index) => {
                 off_frame(|| drive_adopted(&task_orch, db, &task_id, *claim, item_index)).await
             }
-            Drive::MergeQueue => off_frame(|| merge_queue::drive(&task_orch, db, &task_id)).await,
         }
         DRIVERS.lock().unwrap().remove(&task_id);
     });
@@ -1504,7 +1474,7 @@ async fn conclude(
 }
 
 pub(super) async fn leave_for_next_boot(orch: &Orchestrator, db: &LocalDb, id: &str) {
-    let written = cairn_db::storage::merge_queue::write_check_request_change(
+    let written = cairn_db::storage::check_request_writes::write_check_request_change(
             db,
             format!(
                 "UPDATE check_requests SET state=CASE WHEN state='accepted' THEN 'accepted' ELSE 'queued' END,
@@ -1543,7 +1513,7 @@ async fn leave_running(
         left.machine,
         clock(left.stopped_at_ms as i64),
     );
-    let written = cairn_db::storage::merge_queue::write_check_request_change(
+    let written = cairn_db::storage::check_request_writes::write_check_request_change(
             db,
             format!(
                 "UPDATE check_requests SET state='running',executor=COALESCE(executor,?2),
@@ -1950,7 +1920,7 @@ pub(crate) async fn record_progress(
     let now = now_ms();
     let state = progress_state(update);
     let since = update.since_unix_ms.map(|ms| ms as i64).unwrap_or(now);
-    cairn_db::storage::merge_queue::write_check_request_change(
+    cairn_db::storage::check_request_writes::write_check_request_change(
         db,
         format!(
             "UPDATE check_requests SET
@@ -2003,9 +1973,6 @@ pub async fn settle(
             settle_row(orch, db, row, CheckRequestAnswer::Lost { evidence }).await;
         }
     }
-    if row.merge_queue.is_some() {
-        orch.fleet.note_merge_queue_room_changed();
-    }
 }
 
 async fn settle_row(
@@ -2054,7 +2021,7 @@ async fn settle_row(
                 Box::pin(async move {
                     use cairn_db::storage::check_request_payloads as payloads;
                     payloads::normalize(conn, &id).await?;
-                    let settled = cairn_db::storage::merge_queue::check_request_change_conn(
+                    let settled = cairn_db::storage::check_request_writes::check_request_change_conn(
                         conn,
                         format!(
                             "UPDATE check_requests SET state=?2,evidence=?3,open_key=NULL,
@@ -2168,18 +2135,12 @@ fn cancelled_reason(row: &CheckRequestRow, by: &str) -> String {
     }
 }
 
-pub const MERGE_QUEUE_CANCEL_REFUSAL: &str =
-    "merge-queue lanes are aborted only by the merge-queue coordinator";
-
 pub async fn cancel_check_request(
     orch: &Orchestrator,
     db: &LocalDb,
     row: &CheckRequestRow,
     by: &str,
 ) -> Result<String, String> {
-    if row.consumer == super::CheckConsumer::MergeQueue.as_str() {
-        return Err(MERGE_QUEUE_CANCEL_REFUSAL.into());
-    }
     cancel_row(orch, db, row, by).await
 }
 
@@ -2196,7 +2157,7 @@ async fn cancel_row(
             row.evidence.as_deref().unwrap_or(&row.state)
         ));
     }
-    cairn_db::storage::merge_queue::write_check_request_change(
+    cairn_db::storage::check_request_writes::write_check_request_change(
         db,
         format!(
             "UPDATE check_requests SET cancel_requested_by=COALESCE(cancel_requested_by,?2),updated_ms=?3
@@ -2213,16 +2174,6 @@ async fn cancel_row(
         return Ok(format!(
             "Check request {} was already withdrawn: {reason}.",
             current.number
-        ));
-    }
-    if current.merge_queue.is_some() {
-        if let Some(request_id) = &current.request_id {
-            withdraw_lane(orch, request_id);
-        }
-        settle(orch, db, &current, cancelled_answer(&current, by)).await;
-        return Ok(format!(
-            "Cancellation recorded for merge-queue lane {}.",
-            current.id
         ));
     }
     if current.request_id.is_none() {
@@ -2711,7 +2662,7 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
                 clock(claim.granted_at_ms),
                 clock(last.max(row.updated_ms)),
             );
-            let _ = cairn_db::storage::merge_queue::write_check_request_change(
+            let _ = cairn_db::storage::check_request_writes::write_check_request_change(
                 db,
                 format!(
                     "UPDATE check_requests SET state='running',executor=COALESCE(executor,?2),
@@ -2749,8 +2700,11 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
                 .unwrap_or_else(|| format!("its lane on {} was cancelled", claim.machine));
             settle(orch, db, &row, CheckRequestAnswer::Cancelled { reason }).await;
         }
-        _ if row.merge_queue.is_some() => {
-            spawn(orch, db.clone(), row.id.clone(), Drive::MergeQueue)
+        _ if row.consumer == "merge_queue" => {
+            log::warn!(
+                "check request {} belongs to a retired merge queue; not redispatching it",
+                row.id
+            );
         }
         _ => spawn_driver(orch, db.clone(), row.id.clone(), None),
     }

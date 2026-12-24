@@ -11908,6 +11908,10 @@ pub struct LearnedResourceEstimate {
 /// The compile-time span check compares the current version directly with
 /// the floor plus the maximum span. The accepted versions and Hello messages
 /// are unchanged, so older peers see the same handshake behavior.
+///
+/// Queue retirement does not move the number. The runner no longer originates
+/// merge-queue work or companion admissions. Supported executors still receive
+/// the same frames for remaining work and interpret their fields identically.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]

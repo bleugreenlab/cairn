@@ -542,9 +542,6 @@ pub enum PreparationRefusal {
     Fenced {
         refusal: String,
     },
-    InMergeQueue {
-        refusal: String,
-    },
     Repository(String),
 }
 
@@ -572,7 +569,6 @@ impl PreparationRefusal {
             Self::AlreadyPublished => "already published",
             Self::AmbiguousOwnership { .. } => "ambiguous ownership",
             Self::Fenced { .. } => "fenced",
-            Self::InMergeQueue { .. } => "in merge queue",
             Self::Repository(_) => "repository error",
         }
     }
@@ -757,7 +753,6 @@ impl std::fmt::Display for PreparationRefusal {
                  built on it cannot be told, so nothing was replayed"
             ),
             Self::Fenced { refusal } => write!(f, "{refusal}"),
-            Self::InMergeQueue { refusal } => write!(f, "{refusal}"),
             Self::Repository(error) => write!(f, "preparation failed: {error}"),
         }
     }
@@ -2452,7 +2447,7 @@ impl Context<'_> {
             })?;
         }
         self.refuse_held_branch(&relationship).await?;
-        self.refuse_merge_queue_hold(&relationship).await?;
+
         let ticket =
             crate::orchestrator::conflict_wake::begin(self.db, &request.project_id, branch)
                 .await
@@ -2619,8 +2614,7 @@ impl Context<'_> {
                     };
                     let (returned, tree) = self.tree_of(returned, &coordinate.head).await?;
                     drop(returned);
-                    let _notification_gate = self.merge_queue_gate(&relationship).await?;
-                    self.refuse_merge_queue_hold(&relationship).await?;
+
                     if let Some(conflict) = retry {
                         if let Err(error) = crate::orchestrator::conflict_wake::observe_ordered(
                             self.orch,
@@ -2682,8 +2676,7 @@ impl Context<'_> {
             if let Some(conflict) = self.session_at(&coordinate).await? {
                 self.refuse_parent_conflict(&relationship).await?;
                 drop(guard);
-                let _notification_gate = self.merge_queue_gate(&relationship).await?;
-                self.refuse_merge_queue_hold(&relationship).await?;
+
                 if let Err(error) = crate::orchestrator::conflict_wake::observe_ordered(
                     self.orch,
                     self.db,
@@ -3003,8 +2996,6 @@ impl Context<'_> {
                         .merge_refused
                         .insert(branch.to_string(), error.clone());
                     if request.purpose.actionable() {
-                        let _notification_gate = self.merge_queue_gate(&relationship).await?;
-                        self.refuse_merge_queue_hold(&relationship).await?;
                         crate::orchestrator::catch_up::announce_reconcile_outcome(
                             self.orch,
                             self.db,
@@ -3093,8 +3084,6 @@ impl Context<'_> {
                         SettleOutcome::Pending { regenerable_only }
                             if coordinate.base_branch == relationship.project_default =>
                         {
-                            let _notification_gate = self.merge_queue_gate(&relationship).await?;
-                            self.refuse_merge_queue_hold(&relationship).await?;
                             let paths = diagnostic.conflicting_paths();
                             let ticket = self
                                 .observation_ticket
@@ -3228,8 +3217,7 @@ impl Context<'_> {
             return Ok(Attempt::Raced(relationship_change(&relationship, &current)));
         }
         self.refuse_held_branch(&current).await?;
-        let _queue_gate = self.merge_queue_gate(&current).await?;
-        self.refuse_merge_queue_hold(&current).await?;
+
         if let Some(clause) = self.held_by_batch() {
             return Ok(Attempt::Raced(format!(
                 "{} took the branch during computation",
@@ -3288,7 +3276,7 @@ impl Context<'_> {
             Err(cairn_core_base::jj::AdvanceInstallError::Expired) => {
                 self.abandon_acceptance(&acceptance).await;
                 super::regenerate::abandon(self.db, &request.project_id, &regenerations).await;
-                drop(_queue_gate);
+
                 drop(guard);
                 return self
                     .timed_out(&relationship, &coordinate, TimeoutPhase::InstallExpiry)
@@ -3383,7 +3371,7 @@ impl Context<'_> {
                 advance_sibling_durable_base(self.db, job, &installed.coordinate.base).await,
             );
         }
-        drop(_queue_gate);
+
         drop(guard);
 
         let (siblings, installed_relationship, advanced) = (&jobs, &relationship, &installed);
@@ -4162,46 +4150,6 @@ impl Context<'_> {
             self.request.target_override.as_deref(),
         )
         .await
-    }
-
-    async fn merge_queue_gate(
-        &self,
-        relationship: &BaseRelationship,
-    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, PreparationRefusal> {
-        let job_id = self
-            .request
-            .owner_job_id
-            .as_deref()
-            .unwrap_or(&relationship.owner_job_id);
-        crate::runs::branch::merge_queue_gate_for_job(self.orch, self.db, job_id)
-            .await
-            .map_err(|error| PreparationRefusal::Repository(error.to_string()))
-    }
-
-    async fn refuse_merge_queue_hold(
-        &self,
-        relationship: &BaseRelationship,
-    ) -> Result<(), PreparationRefusal> {
-        let job_id = self
-            .request
-            .owner_job_id
-            .as_deref()
-            .unwrap_or(&relationship.owner_job_id);
-        match crate::runs::branch::merge_queue_hold(self.db, job_id).await {
-            Ok(None) => Ok(()),
-            Ok(Some((entry_id, state))) => Err(PreparationRefusal::InMergeQueue {
-                refusal: crate::runs::branch::BranchFrozen {
-                    branch: self.request.branch.clone(),
-                    entry_id,
-                    state,
-                }
-                .to_string(),
-            }),
-            Err(error) => Err(PreparationRefusal::Repository(format!(
-                "whether the merge queue holds `{}` could not be read: {error}",
-                self.request.branch
-            ))),
-        }
     }
 
     async fn refuse_held_branch(
@@ -5288,8 +5236,7 @@ impl Context<'_> {
         if !current.same_base(relationship) {
             return Ok(Attempt::Raced(relationship_change(relationship, &current)));
         }
-        let queue_gate = self.merge_queue_gate(&current).await?;
-        self.refuse_merge_queue_hold(&current).await?;
+
         let intent_id = self
             .outcome_intent(&coordinate.base_branch, &coordinate.base)
             .await?;
@@ -5394,7 +5341,7 @@ impl Context<'_> {
                     log::warn!("branch preparation of `{branch}`: {error}");
                 }
             }
-            drop(queue_gate);
+
             drop(guard);
             #[cfg(test)]
             tests::before_conflict_notice(&self.store);
@@ -5402,8 +5349,7 @@ impl Context<'_> {
             if !current.same_base(relationship) {
                 return Ok(Attempt::Raced(relationship_change(relationship, &current)));
             }
-            let _notification_gate = self.merge_queue_gate(&current).await?;
-            self.refuse_merge_queue_hold(&current).await?;
+
             let marker_state = self
                 .prepare_conflict_markers(&intent_id, &diagnostic, already_open)
                 .await?;
@@ -5438,14 +5384,13 @@ impl Context<'_> {
                 diagnostic.heal_refusal.as_ref(),
             )
             .await?;
-            drop(queue_gate);
+
             drop(guard);
             let current = self.relationship().await?;
             if !current.same_base(relationship) {
                 return Ok(Attempt::Raced(relationship_change(relationship, &current)));
             }
-            let _notification_gate = self.merge_queue_gate(&current).await?;
-            self.refuse_merge_queue_hold(&current).await?;
+
             if diagnostic.heal_refusal.is_none() {
                 if let Err(error) = crate::orchestrator::conflict_wake::observe_ordered(
                     self.orch,

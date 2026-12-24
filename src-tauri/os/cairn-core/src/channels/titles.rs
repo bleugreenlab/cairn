@@ -102,7 +102,8 @@ pub async fn conversation_title(
 pub mod testing {
     use super::*;
     use crate::channels::{
-        ChannelCapabilities, ChannelHealth, InboundEvent, OutboundMessage, SentIds,
+        ChannelCapabilities, ChannelHealth, ChannelSendError, InboundEvent, OutboundMessage,
+        SentIds,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
@@ -139,7 +140,7 @@ pub mod testing {
                 ..ChannelCapabilities::default()
             }
         }
-        async fn send(&self, _message: &OutboundMessage) -> Result<SentIds, String> {
+        async fn send(&self, _message: &OutboundMessage) -> Result<SentIds, ChannelSendError> {
             Err("not a sending provider".into())
         }
         fn subscribe(&self) -> mpsc::Receiver<InboundEvent> {

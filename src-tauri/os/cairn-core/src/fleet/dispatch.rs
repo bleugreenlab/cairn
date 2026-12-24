@@ -322,13 +322,7 @@ impl DispatchFleetInternal for Fleet {
         check_status_board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
         seat: super::seat::CheckSeat,
     ) -> CoalescedDelivery {
-        let queue_lane = seat
-            .merge_queue_cell()
-            .and(item.manual_request_id.as_deref());
-        let purpose = queue_lane
-            .map(super::purpose::merge_queue_lane_purpose)
-            .or_else(|| seat.purpose().cloned());
-        let queue_lane = queue_lane.is_some();
+        let purpose = seat.purpose().cloned();
         if request.mutation_policy != MutationPolicy::PureVerdict {
             return Err(CoalescedWaitError::refused(executor_unavailable(
                 "a check verdict requires the pure-verdict mutation policy".into(),
@@ -388,11 +382,7 @@ impl DispatchFleetInternal for Fleet {
         let wait_horizon_unix_ms = request.wait_horizon_unix_ms;
         let mut manual_publications = Vec::new();
         let mut keys = Vec::new();
-        let demand = if queue_lane {
-            PlacementDemand::of_merge_queue_attempt(&request)
-        } else {
-            PlacementDemand::of(&request)
-        };
+        let demand = PlacementDemand::of(&request);
         let subscriber = check_subscriber(&request);
         let check_name = item.result_identity.check_name.clone();
         let (tx, rx) = oneshot::channel();

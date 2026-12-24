@@ -819,10 +819,7 @@ impl CheckPatience {
         Self {
             waiting_since_unix_ms: unix_time_ms_for_checks(),
             mobility: batch_placement_mobility(&batch.mutation_policy),
-            work_class: crate::execution::wire::batch_placement_work_class(
-                batch.priority,
-                &batch.seat,
-            ),
+            work_class: cairn_fleet::check_declaration::check_placement_work_class(batch.priority),
         }
     }
 
@@ -3925,13 +3922,6 @@ impl CheckContractSnapshot {
         &self,
     ) -> crate::execution::check_placement::EffectiveCheckPlacement {
         self.placement.clone()
-    }
-
-    pub(crate) fn reuse_seal(&self) -> (String, Vec<String>) {
-        (
-            effective_verdict_environment_hash(&self.plan, &[]),
-            self.placement.verdict_platforms.clone(),
-        )
     }
 
     pub(crate) fn cadence_deferred(&self, fleet: &crate::fleet::Fleet) -> bool {

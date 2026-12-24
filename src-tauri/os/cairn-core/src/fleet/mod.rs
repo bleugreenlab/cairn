@@ -25,7 +25,6 @@ use cairn_fleet::link_clock;
 use cairn_fleet::load;
 pub mod machine_services;
 pub mod management;
-mod merge_queue_readiness;
 pub mod models;
 mod narrow_compile;
 mod object_mirrors;
@@ -283,7 +282,7 @@ async fn register_manual_check_publications(
         let sql = sql.clone();
         Box::pin(async move {
             for (handle, publication_id) in publications {
-                let changed = cairn_db::storage::merge_queue::check_request_change_conn(
+                let changed = cairn_db::storage::check_request_writes::check_request_change_conn(
                     conn,
                     &sql,
                     cairn_db::turso::params![project_id.as_str(), handle.as_str(), publication_id],
@@ -704,9 +703,6 @@ pub(crate) use leases::LeasesFleetInternal2;
 pub(crate) use leases::LeasesFleetInternal3;
 pub use listener::ListenerFleetExt;
 pub(crate) use management::ManagementFleetInternal;
-pub(crate) use merge_queue_readiness::MergeQueueReadinessFleetInternal;
-#[cfg(test)]
-pub(crate) use merge_queue_readiness::MergeQueueReadinessFleetInternal2;
 pub use models::ModelsFleetExt;
 pub(crate) use models::ModelsFleetInternal;
 pub use operator_act::OperatorActFleetExt;

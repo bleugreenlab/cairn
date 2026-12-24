@@ -319,9 +319,6 @@ pub struct CheckCommand {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrow_memory_class: Option<NarrowMemoryClass>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge_queue: Option<crate::merge_queue::MergeQueueLaneDecl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -640,13 +637,6 @@ impl CheckVocabulary {
         if let Some(executor) = entry.get("executor") {
             if deserialize_executor_selector(executor.clone()).is_err() {
                 return unsupported("executor", render_inline(executor), Vec::new());
-            }
-        }
-        if let Some(declared) = entry.get("mergeQueue") {
-            if serde_yaml::from_value::<crate::merge_queue::MergeQueueLaneDecl>(declared.clone())
-                .is_err()
-            {
-                return unsupported("mergeQueue", render_inline(declared), Vec::new());
             }
         }
         entry.iter().find_map(|(key, value)| {

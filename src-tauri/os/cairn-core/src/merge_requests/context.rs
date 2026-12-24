@@ -40,16 +40,6 @@ pub enum LandingJournal {
     MergeRequest { mr_id: String, job_id: String },
     OperatorRequest { attempt_id: String },
     UpstreamSync(UpstreamSyncLanding),
-    MergeQueueBatch(MergeQueueBatchLanding),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeQueueBatchLanding {
-    pub batch_id: String,
-    pub candidate_sha: String,
-    pub base_sha: String,
-    pub members: Vec<(String, String)>,
-    pub publication_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,9 +67,7 @@ impl LandingSubject {
     pub fn merge_request_id(&self) -> Option<&str> {
         match &self.journal {
             LandingJournal::MergeRequest { mr_id, .. } => Some(mr_id),
-            LandingJournal::OperatorRequest { .. }
-            | LandingJournal::UpstreamSync(_)
-            | LandingJournal::MergeQueueBatch(_) => None,
+            LandingJournal::OperatorRequest { .. } | LandingJournal::UpstreamSync(_) => None,
         }
     }
 
@@ -88,7 +76,6 @@ impl LandingSubject {
             LandingJournal::MergeRequest { job_id, .. } => job_id,
             LandingJournal::OperatorRequest { attempt_id } => attempt_id,
             LandingJournal::UpstreamSync(sync) => &sync.attempt_id,
-            LandingJournal::MergeQueueBatch(batch) => &batch.publication_id,
         }
     }
 
@@ -97,7 +84,6 @@ impl LandingSubject {
             LandingJournal::MergeRequest { mr_id, .. } => mr_id,
             LandingJournal::OperatorRequest { attempt_id } => attempt_id,
             LandingJournal::UpstreamSync(sync) => &sync.attempt_id,
-            LandingJournal::MergeQueueBatch(batch) => &batch.batch_id,
         }
     }
 
@@ -112,16 +98,8 @@ impl LandingSubject {
         }
     }
 
-    pub fn merge_queue_batch(&self) -> Option<&MergeQueueBatchLanding> {
-        match &self.journal {
-            LandingJournal::MergeQueueBatch(batch) => Some(batch),
-            _ => None,
-        }
-    }
-
     pub fn source_bookmark(&self) -> Option<&str> {
         match &self.journal {
-            LandingJournal::MergeQueueBatch(_) => None,
             LandingJournal::MergeRequest { .. }
             | LandingJournal::OperatorRequest { .. }
             | LandingJournal::UpstreamSync(_) => Some(&self.source_branch),

@@ -1263,7 +1263,6 @@ dependencies = [
  "cairn-fleet",
  "cairn-impact",
  "cairn-inference",
- "cairn-merge-queue-core",
  "cairn-models",
  "cairn-object-serve",
  "cairn-packs",
@@ -1662,15 +1661,6 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "cairn-merge-queue-core"
-version = "0.14.11"
-dependencies = [
- "cairn-domain",
- "serde",
- "serde_json",
 ]
 
 [[package]]

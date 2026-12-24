@@ -36,13 +36,6 @@ pub(crate) fn announce(projection: &str, project_id: &str) {
 }
 
 fn emit(emitter: &dyn EventEmitter, projection: &str, project_id: &str) {
-    if projection == cairn_db::storage::merge_queue::CHANGED_PROJECTION {
-        let _ = emitter.emit(
-            "merge-queue-changed",
-            serde_json::json!({ "projectId": project_id }),
-        );
-        return;
-    }
     let _ = emitter.emit(
         "db-change",
         crate::notify::projection_published_db_change(projection, project_id),

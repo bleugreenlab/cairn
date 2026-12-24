@@ -571,24 +571,17 @@ macro_rules! pending_approval_jobs_sql {
     };
 }
 
-macro_rules! unqueued_open_merge_requests_sql {
+macro_rules! open_merge_requests_sql {
     () => {
         "SELECT COUNT(*) FROM merge_requests mr
-          WHERE mr.issue_id = ?1 AND mr.status NOT IN ('merged', 'closed')
-            AND NOT EXISTS (SELECT 1 FROM merge_queue_entries q
-                             WHERE q.project_id = mr.project_id AND q.issue_id = mr.issue_id
-                               AND q.state IN ('queued', 'batched'))"
+          WHERE mr.issue_id = ?1 AND mr.status NOT IN ('merged', 'closed')"
     };
 }
 
 macro_rules! owed_blocked_action_runs_sql {
     () => {
         "SELECT COUNT(*) FROM action_runs ar
-          WHERE ar.issue_id = ?1 AND ar.status = 'blocked'
-            AND NOT (ar.action_config_id = 'builtin:pr'
-                     AND EXISTS (SELECT 1 FROM merge_queue_entries q
-                                  WHERE q.project_id = ar.project_id AND q.issue_id = ar.issue_id
-                                    AND q.state IN ('queued', 'batched')))"
+          WHERE ar.issue_id = ?1 AND ar.status = 'blocked'"
     };
 }
 
@@ -608,7 +601,7 @@ pub(crate) const NEEDS_APPROVAL_SQL: &str = concat!(
     cairn_db::still_blocked_condition_sql!(),
     ")
       + (",
-    unqueued_open_merge_requests_sql!(),
+    open_merge_requests_sql!(),
     ")"
 );
 
@@ -1155,7 +1148,7 @@ mod tests {
         let db = migrated_db().await;
         for (sql, index) in [
             (
-                concat!("EXPLAIN QUERY PLAN ", unqueued_open_merge_requests_sql!()),
+                concat!("EXPLAIN QUERY PLAN ", open_merge_requests_sql!()),
                 "idx_mr_issue",
             ),
             (
@@ -1179,10 +1172,6 @@ mod tests {
             assert!(!plan.contains("AUTOMATIC"), "{plan}");
             assert!(!plan.contains("SCAN"), "{plan}");
             assert!(plan.contains(index), "{plan}");
-            assert!(
-                plan.contains("idx_merge_queue_entries_one_active"),
-                "{plan}"
-            );
         }
     }
 

@@ -71,7 +71,6 @@ mod integrity_sweep;
 pub mod landing;
 pub mod lifecycle;
 mod maintenance;
-pub mod merge_queue;
 pub mod model_defaults;
 pub mod model_selection;
 pub mod models;
@@ -149,7 +148,6 @@ pub use attention::{AttentionEvent, AttentionFact, AttentionFactKey};
 pub use cairn_core_base::account::AnonDeviceManager;
 
 type CallSettlementLocks = HashMap<(String, String), Arc<Mutex<()>>>;
-type MergeQueueBranchGates = HashMap<(String, String), Arc<TokioMutex<()>>>;
 
 fn shared_keyed_lock<K, L>(map: &Mutex<HashMap<K, Arc<L>>>, key: K) -> Arc<L>
 where
@@ -381,7 +379,6 @@ impl OrchestratorBuilder {
         let _ = pending_deliveries_cache_slot.set(Arc::downgrade(&pending_deliveries_cache));
         let context_lists = Arc::new(config_resource::ContextListCache::default());
         stored_status_announcements::install(&db, &services.emitter);
-        merge_queue::install_issue_projection();
         let services = Arc::new(Services {
             process: services.process.clone(),
             git: services.git.clone(),
@@ -866,7 +863,6 @@ impl OrchestratorBuilder {
             browser_command_tx: self.browser_command_tx,
             browser_loading: Arc::new(Mutex::new(HashMap::new())),
             executor: Arc::new(OnceLock::new()),
-            merge_queue: Default::default(),
             mcp_gateway: Arc::new(OnceLock::new()),
             model_catalog: self.model_catalog,
             settings_memo: Arc::default(),
@@ -889,7 +885,6 @@ impl OrchestratorBuilder {
             write_stops: Arc::default(),
             context_token_snapshots: self.context_token_snapshots,
             execution_locks: Arc::new(Mutex::new(HashMap::new())),
-            merge_queue_branch_gates: Arc::default(),
             job_launch_locks: Arc::new(Mutex::new(HashMap::new())),
             call_settlement_locks: Arc::new(Mutex::new(HashMap::new())),
             terminal_completion_claims: Arc::new(Mutex::new(HashMap::new())),
@@ -1552,8 +1547,6 @@ pub struct Orchestrator {
 
     pub(crate) executor: Arc<OnceLock<Arc<dyn EffectExecutor>>>,
 
-    merge_queue: merge_queue::ports::MergeQueuePorts,
-
     mcp_gateway: Arc<OnceLock<Arc<dyn McpGateway>>>,
 
     claude_alias_cache:
@@ -1583,7 +1576,6 @@ pub struct Orchestrator {
     context_token_snapshots: Arc<RwLock<HashMap<String, ContextTokenState>>>,
 
     execution_locks: Arc<Mutex<HashMap<String, Arc<TokioMutex<()>>>>>,
-    merge_queue_branch_gates: Arc<Mutex<MergeQueueBranchGates>>,
 
     // WHY: a `std` mutex because the launch funnels are synchronous and block on
     // `run_db`; it is not reentrant, so acquire it at exactly one level.
@@ -2187,17 +2179,6 @@ impl Orchestrator {
 
     pub fn mcp_gateway(&self) -> Option<&Arc<dyn McpGateway>> {
         self.mcp_gateway.get()
-    }
-
-    pub(crate) fn merge_queue_branch_gate(
-        &self,
-        project_id: &str,
-        issue_id: &str,
-    ) -> Arc<TokioMutex<()>> {
-        shared_keyed_lock(
-            &self.merge_queue_branch_gates,
-            (project_id.to_string(), issue_id.to_string()),
-        )
     }
 
     pub fn execution_lock(&self, execution_id: &str) -> Arc<TokioMutex<()>> {
@@ -3808,8 +3789,6 @@ impl Orchestrator {
             crate::authorization::containment_grants::prune_ended_sessions(&orch),
         )
         .await;
-        tick.time("merge_queue_repair", merge_queue::repair::sweep(&orch))
-            .await;
         tick.time(
             "sweep_undelivered_conflict_wakes",
             conflict_wake::sweep_undelivered(&orch),

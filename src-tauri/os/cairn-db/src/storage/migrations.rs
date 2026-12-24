@@ -3011,6 +3011,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merge_queue_retirement_preserves_incidents_and_retires_requests() {
+        let temp = tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("retire-merge-queue.db"))
+            .await
+            .unwrap();
+        let name = "retire_merge_queue";
+        let before = TURSO_MIGRATIONS
+            .iter()
+            .take_while(|m| m.name() != name)
+            .copied()
+            .collect::<Vec<_>>();
+        let target = TURSO_MIGRATIONS
+            .iter()
+            .find(|m| m.name() == name)
+            .copied()
+            .expect("retirement migration");
+        MigrationRunner::new(before).run(&db).await.unwrap();
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p', 'default', 'P', 'p', '/p', 1, 1);
+             INSERT INTO check_requests (id, project_id, suite, consumer, requester_ref, priority, state, accepted_at_ms, state_since_ms, updated_ms, merge_queue_batch_id, merge_queue_lane)
+             VALUES ('queue', 'p', 'suite', 'merge_queue', 'queue', 'normal', 'queued', 1, 1, 1, 'batch', 'lane'),
+                    ('ordinary', 'p', 'suite', 'requested', 'user', 'normal', 'queued', 1, 1, 1, NULL, NULL);
+             INSERT INTO check_requests (id, project_id, suite, consumer, requester_ref, priority, state, accepted_at_ms, state_since_ms, updated_ms, request_id, attempt_id, executor)
+             VALUES ('live-queue', 'p', 'suite', 'merge_queue', 'queue', 'normal', 'running', 1, 1, 1, 'request', 'attempt', 'executor'),
+                    ('live-ordinary', 'p', 'suite', 'requested', 'user', 'normal', 'running', 1, 1, 1, 'other-request', 'other-attempt', 'other-executor');
+             INSERT INTO merge_queue_entries (id, project_id, issue_id, branch, head_sha, authorization_ref, priority, risk_tier, checked_in_at_ms, first_checked_in_at_ms, state, state_since_ms, updated_ms)
+             VALUES ('entry', 'p', 'issue', 'branch', 'head', 'authorization', 'normal', 'low', 1, 1, 'queued', 1, 1);
+             INSERT INTO merge_queue_batches (id, project_id, pool, purpose, base_sha, state, created_at_ms, state_since_ms, updated_ms)
+             VALUES ('batch', 'p', 'h', 'ordinary', 'base', 'queued', 1, 1, 1);
+             INSERT INTO merge_queue_batch_members (batch_id, entry_id, project_id, position)
+             VALUES ('batch', 'entry', 'p', 0);
+             INSERT INTO merge_queue_batch_lanes (batch_id, lane_key, project_id, check_request_id, created_at_ms)
+             VALUES ('batch', 'lane', 'p', 'queue', 1);
+             INSERT INTO main_incidents (project_id, fingerprint, generation, identity, signature, class, issue_id, created_at)
+             VALUES ('p', 'fingerprint', 1, 'identity', 'signature', 'class', 'incident', 1);
+             INSERT INTO main_incident_fixes (id, project_id, incident_issue_id, fix_issue_id, stamped_by_json, stamped_at)
+             VALUES ('fix', 'p', 'incident', 'fix-issue', '{}', 1);"
+        ).await.unwrap();
+        MigrationRunner::new(vec![target]).run(&db).await.unwrap();
+        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'merge_queue_%'").await.unwrap(), 0);
+        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM pragma_table_info('check_requests') WHERE name IN ('merge_queue_batch_id','merge_queue_lane','merge_queue_recovery','merge_queue_isolation')").await.unwrap(), 0);
+        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM check_requests WHERE id='queue' AND state NOT IN ('accepted','queued','granted','running')").await.unwrap(), 1);
+        assert_eq!(
+            query_i64(
+                &db,
+                "SELECT COUNT(*) FROM check_requests WHERE id='ordinary' AND state='queued'"
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM check_requests WHERE id='live-queue' AND state='running' AND cancel_requested_by IS NOT NULL AND request_id='request' AND attempt_id='attempt' AND executor='executor'").await.unwrap(), 1);
+        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM check_requests WHERE id='live-ordinary' AND state='running' AND cancel_requested_by IS NULL AND request_id='other-request' AND attempt_id='other-attempt' AND executor='other-executor'").await.unwrap(), 1);
+        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM main_incidents WHERE project_id='p' AND fingerprint='fingerprint' AND generation=1 AND issue_id='incident'").await.unwrap(), 1);
+        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM main_incident_fixes WHERE id='fix' AND incident_issue_id='incident' AND fix_issue_id='fix-issue'").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn snapshot_child_wakes_are_retired_without_touching_deliberate_rows() {
         let temp = tempdir().unwrap();
         let db = LocalDb::open_unsynced_for_test(temp.path().join("retire-child-wakes.turso.db"))

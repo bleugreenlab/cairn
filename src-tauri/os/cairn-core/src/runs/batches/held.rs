@@ -623,9 +623,6 @@ async fn unattributed_row_authority(
         crate::runs::branch::PublicationAuthority::Retired(retired) => {
             Err(PublishFailure::Retired(retired))
         }
-        crate::runs::branch::PublicationAuthority::Frozen(frozen) => {
-            Err(PublishFailure::Failed(frozen.to_string()))
-        }
         crate::runs::branch::PublicationAuthority::Unknown(error) => Err(PublishFailure::Failed(
             format!("could not confirm this held commit may still publish: {error}"),
         )),

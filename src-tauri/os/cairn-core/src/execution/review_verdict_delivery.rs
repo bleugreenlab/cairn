@@ -66,7 +66,6 @@ pub(crate) struct Delivery {
     direct: Option<DirectWake>,
     comment: Option<CommentNotice>,
     approved_cut: Option<String>,
-    verdict: Option<(String, bool)>,
 }
 
 struct DirectWake {
@@ -84,19 +83,6 @@ struct CommentNotice {
 
 impl Delivery {
     pub(crate) async fn notify(self, orch: &Orchestrator) {
-        if let Some((execution_id, approved)) = &self.verdict {
-            if let Ok(db) =
-                cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await
-            {
-                crate::orchestrator::merge_queue::repair::on_review_verdict(
-                    orch,
-                    &db,
-                    execution_id,
-                    *approved,
-                )
-                .await;
-            }
-        }
         if let Some(direct) = self.direct {
             orch.notifier.emit_change("messages");
             orch.notifier.emit_change("attention_pushes");
@@ -299,8 +285,7 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
             wakes_idle: wake.wakes_idle(),
         }),
         comment,
-        approved_cut: (approved && cut).then(|| execution_id.clone()).flatten(),
-        verdict: execution_id.map(|execution_id| (execution_id, approved)),
+        approved_cut: (approved && cut).then_some(execution_id).flatten(),
     })
 }
 

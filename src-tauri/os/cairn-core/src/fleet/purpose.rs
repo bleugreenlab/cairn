@@ -2,14 +2,13 @@ use super::Fleet;
 use cairn_core_base::storage::LocalDb;
 use std::sync::Arc;
 
-pub(crate) use cairn_fleet::purpose::{is_regeneration_owner, merge_queue_lane_purpose};
+pub(crate) use cairn_fleet::purpose::merge_queue_lane_purpose;
 pub(crate) use cairn_fleet::purpose::{Admission, RegenerationLease};
 pub use cairn_fleet::purpose::{
     Confirmation, DebtPlacement, DebtRowState, ItemPhase, PurposeDebtRow, RetirementCause,
     UnconfirmedReason,
 };
 
-pub(crate) use cairn_fleet::purpose::RegenerationOwner;
 pub use cairn_fleet::purpose::{default_wait_horizon_unix_ms, BlockedQuestion};
 pub(super) use cairn_fleet::purpose::{PurposeAdmissionGuard, PurposeGate};
 

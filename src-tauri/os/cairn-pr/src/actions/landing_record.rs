@@ -1129,18 +1129,6 @@ async fn reconcile(
             outcomes.push(outcome);
         }
     }
-    // WHY: after settlement, so a publication settled as not landed releases its batch in this
-    // same pass.
-    if mr_id.is_none() {
-        match super::default_landing::reconcile_publishing_batches(db).await {
-            Ok(reconciled) => {
-                for (batch_id, outcome) in reconciled {
-                    log::info!("landing recovery: merge-queue batch {batch_id}: {outcome:?}");
-                }
-            }
-            Err(error) => log::warn!("landing recovery: {error}"),
-        }
-    }
     for (job_id, exact_mr, generation, commit) in proven_unrecorded_landings(db, mr_id).await? {
         if let Err(error) = repoint_landed_children(orch, db, &job_id).await {
             log::warn!("landing recovery: proven landing of {job_id} left unrecorded: {error}");

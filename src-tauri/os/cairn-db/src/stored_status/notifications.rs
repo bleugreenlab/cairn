@@ -1715,7 +1715,7 @@ pub async fn issue_resolution(
     issue_id: &str,
     at: Option<i64>,
 ) -> DbResult<StatusWritten> {
-    crate::storage::merge_queue::announce_main_incident_issue(conn, issue_id).await?;
+    crate::storage::main_incidents::announce_main_incident_issue(conn, issue_id).await?;
     let mut rows = conn
         .query(
             "UPDATE operator_notifications SET issue_resolved_at = ?2

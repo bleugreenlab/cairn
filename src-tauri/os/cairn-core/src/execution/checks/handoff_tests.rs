@@ -72,7 +72,6 @@ fn open_row(id: &str, suite: &str, commit: Option<&str>, state: &str) -> CheckRe
         cadence: Some(HANDOFF.into()),
         number: 1,
         selection: cairn_fleet::check_declaration::RequestedSelection::Related,
-        merge_queue: None,
     }
 }
 

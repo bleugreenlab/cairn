@@ -1026,30 +1026,11 @@ macro_rules! live_executions_sql {
             cairn_db::live_execution_sql!(),
             " AND NOT (",
             cairn_db::gated_unreleased_sql!(),
-            ") AND NOT (",
-            merge_queue_held_sql!(),
             ") AND ",
             $source
         )
     };
 }
-
-macro_rules! merge_queue_held_sql {
-    () => {
-        "EXISTS (SELECT 1 FROM merge_queue_entries held_entry
-                  WHERE held_entry.issue_id = e.issue_id
-                    AND held_entry.state IN ('queued', 'batched'))
-         OR EXISTS (SELECT 1 FROM merge_queue_fixes held_fix
-                     WHERE held_fix.issue_id = e.issue_id AND held_fix.state = 'open'
-                       AND held_fix.execution_id <> e.id)"
-    };
-}
-
-const MERGE_QUEUE_HELD_SQL: &str = concat!(
-    "SELECT 1 FROM executions e WHERE e.id = ?2 AND e.issue_id = ?1 AND (",
-    merge_queue_held_sql!(),
-    ")"
-);
 
 pub const RUNNABLE_EXECUTIONS_SQL: &str = live_executions_sql!(
     "INDEXED BY idx_executions_live",
@@ -1301,20 +1282,7 @@ async fn record_queue_decision_conn(
                 .item(&row.execution_id)
                 .and_then(QueueItem::in_line)
                 .map(|n| n as i64);
-            let held = if facts.contains_key(&row.execution_id) {
-                false
-            } else {
-                let mut found = conn
-                    .query(
-                        MERGE_QUEUE_HELD_SQL,
-                        params![row.issue_id.as_str(), row.execution_id.as_str()],
-                    )
-                    .await?;
-                found.next().await?.is_some()
-            };
-            let loss_cause = if held {
-                "merge_queue_checked_in"
-            } else if stamp.moved.as_deref() == Some(row.execution_id.as_str()) {
+            let loss_cause = if stamp.moved.as_deref() == Some(row.execution_id.as_str()) {
                 "self_demotion"
             } else if stamp.cause == SLICE_MOVE_TAKE_SEAT {
                 "own_seat_taken"

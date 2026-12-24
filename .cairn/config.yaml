@@ -45,26 +45,15 @@ mcpServers:
     url: https://api.cairn.computer/bugs/mcp
     headers:
       Authorization: Bearer ${BUGS_TOKEN}
-mergeQueue:
-  enabled: false
-  noticeThread: devops
-  sizing: { initial: 2, floor: 1, ceiling: 4 }
-  breaker: { rounds: 2, window: 30m }
-  platformWait: { renotify: 30m }
-  coalesceWindow: 2m
-  heartbeat: 1m
-  staleNotify: 3
-  barriers: [src-tauri/Cargo.toml, src-tauri/Cargo.lock, package.json, bun.lock, api/bun.lock, .cairn/config.yaml]
 checks:
-  # Write runs compile-free checks. Review and the queue's fast pool cover
-  # feedback checks; the queue's heavy pool and main carry the full Rust runs.
+  # Write runs compile-free checks. Review covers feedback checks; main carries
+  # the full Rust runs.
   # docs/checks.md ("This repository's checks") describes the cadence budgets.
   #
   # At review because `npm ci` is a dependency install. `synth:check` runs the
   # pinned CDK CLI over the app (offline, placeholder ARNs, no credentials) so a
   # CLI too old for aws-cdk-lib's cloud-assembly schema fails here, not at deploy.
   infra-stacks:
-    mergeQueue: { lane: fast }
     command: cd infra/aws && npm ci --ignore-scripts && node --test --import tsx test/stacks.test.ts && npm run build && npm run synth:check
     when: review
     executor:
@@ -406,7 +395,6 @@ checks:
   # version enters the lockfile only through a PR whose own review lane audits
   # that lockfile, so merging two audited graphs adds no crate neither audited.
   licenses:
-    mergeQueue: { lane: fast }
     command: bun run check:licenses
     when: review
     policy: advisory
@@ -438,7 +426,6 @@ checks:
   # At review: the fit's numpy/pandas self-test takes about 2 s warm, and fewer
   # draws would weaken the test rather than speed it up.
   benchmark-ladder:
-    mergeQueue: { lane: fast }
     command: bun run check:benchmark-ladder
     executor:
       requiredToolchains:
@@ -454,7 +441,6 @@ checks:
     - scripts/lib/pinned-tools.ts
     - package.json
   cairn-sim:
-    mergeQueue: { lane: fast }
     command: bun run bench:test:cairn-sim
     executor:
       requiredToolchains: [bun]
@@ -693,7 +679,6 @@ checks:
   # on 11-24). The registry's source scan rides rust-tests' main full run.
   # At review, still the one gate: 932 isolated bun tests take about 3 s warm.
   api:
-    mergeQueue: { lane: fast }
     command: bun run test:api
     executor:
       requiredToolchains:
@@ -715,7 +700,6 @@ checks:
     - scripts/lib/vitest-failures.ts
     - package.json
   typecheck:
-    mergeQueue: { lane: fast }
     command: bun ./node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
@@ -730,7 +714,6 @@ checks:
       - linux
       notify: testing
   typecheck-ui:
-    mergeQueue: { lane: fast }
     command: cd packages/ui && bun ../../node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
@@ -750,7 +733,6 @@ checks:
   # cadence because otherwise its red on main is first seen from a stranger's
   # branch (cairn/5846).
   typecheck-page-kit:
-    mergeQueue: { lane: fast }
     command: cd packages/page-kit && bun ../../node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
@@ -766,7 +748,6 @@ checks:
       - linux
       notify: testing
   typecheck-chat-stream:
-    mergeQueue: { lane: fast }
     command: bun run check:chat-stream
     executor:
       requiredToolchains:
@@ -782,7 +763,6 @@ checks:
       - linux
       notify: testing
   typecheck-sdk:
-    mergeQueue: { lane: fast }
     command: cd packages/sdk && bun ../../node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
@@ -797,7 +777,6 @@ checks:
       - linux
       notify: testing
   typecheck-scripts:
-    mergeQueue: { lane: fast }
     command: bun ./node_modules/.bin/tsc --noEmit -p scripts/tsconfig.json
     executor:
       requiredToolchains:
@@ -813,7 +792,6 @@ checks:
       - linux
       notify: testing
   typecheck-harness:
-    mergeQueue: { lane: fast }
     command: cd packages/harness && bun ../../node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
@@ -828,7 +806,6 @@ checks:
       - linux
       notify: testing
   typecheck-web:
-    mergeQueue: { lane: fast }
     command: cd web && bun ../node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
@@ -851,7 +828,6 @@ checks:
   # main it is the whole tree. The harness scripts are inputs because they
   # decide the verdict.
   lint:
-    mergeQueue: { lane: fast }
     command: bun run check:lint
     executor:
       requiredToolchains:
@@ -920,13 +896,12 @@ checks:
   # request for `main`) no base is shipped and the verdict is the whole tree,
   # full-strict, rustfmt included; a branch's formatting is `rust-fmt`'s. Not
   # base-relative: the base enters the result key only as the finding set it
-  # subtracts. The queue and main run fullCommand instead. The impact names
+  # subtracts. Main runs fullCommand instead. The impact names
   # Rust sources and what they embed, and check-rust.ts's own import closure.
-  # Tenet 1535: branch and queue verdicts target Linux, natively or from a
+  # Tenet 1535: branch verdicts target Linux, natively or from a
   # macOS host with a matching cross target and sysroot. Main cadence
   # dispatches on native Linux; rust-lint-macos checks native macOS separately.
   rust-lint:
-    mergeQueue: { lane: heavy, selection: full }
     command: bun run check:rust
     fullCommand: CAIRN_CHECK_RAW=1 bun run check:rust
     executor:
@@ -1000,8 +975,7 @@ checks:
     - package.json
     - bun.lock
   # Strict clippy on macOS (tenet 1535) covers code only macOS compiles.
-  # The queue runs it for macOS cfg triggers before landing; main provides
-  # the post-merge backstop. A check of its own, not a macOS
+  # Main runs it on macOS. A check of its own, not a macOS
   # lane of rust-lint: each mainCadence platform must be a verdict platform,
   # and rust-lint's branch verdict is Linux-only. Its rows sit under this name,
   # so they are never rust-lint's baseline. It subtracts no base
@@ -1010,7 +984,6 @@ checks:
   # rust-lint's, held whole by input-reads.test.ts.
   # `cairn check run rust-lint-macos --branch <ref>` answers a branch.
   rust-lint-macos:
-    mergeQueue: { lane: heavy, platform: { os: macos, cfg: true } }
     command: CAIRN_CHECK_RAW=1 bun run check:rust
     executor:
       os: macos
@@ -1198,7 +1171,6 @@ checks:
   # unchanged inputs. Use `cairn check run executor-windows-check --branch <ref>`
   # for a branch-specific verdict.
   executor-windows-check:
-    mergeQueue: { lane: heavy, platform: { os: windows, cfg: true, paths: [src-tauri/cairn-exec/**, src-tauri/cairn-exec-bin/**, src-tauri/os/cairn-common/**] } }
     command: cargo check --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common
     executor:
       os: windows
@@ -1231,7 +1203,6 @@ checks:
   # three crates' closures, dev-dependencies included (cairn/5268).
   # `cairn check run macos-compile --branch <ref>` answers a branch.
   macos-compile:
-    mergeQueue: { lane: heavy, platform: { os: macos, cfg: true } }
     command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-core-base -p cairn-checks -p cairn-fleet -p cairn-mcp -p cairn-pr --features cairn-core/test-utils,cairn-core-base/test-utils,cairn-fleet/test-utils,cairn-fleet/internal-api,cairn-mcp/test-utils,cairn-pr/test-utils
     executor:
       os: macos
@@ -1260,7 +1231,6 @@ checks:
   # dev-dependency features, and selecting cairn-core alongside it can unify
   # tokio/macros into the app and hide a dependency the rebuild cannot compile.
   macos-app-compile:
-    mergeQueue: { lane: heavy, platform: { os: macos, cfg: true } }
     command: bun run scripts/ensure-sidecar.ts --without-workspace-sidecars && CAIRN_CHECK_WITHOUT_WORKSPACE_SIDECARS=1 cargo check --manifest-path src-tauri/Cargo.toml --locked -p cairn --lib --bins
     executor:
       os: macos
@@ -1306,7 +1276,6 @@ checks:
   # 54 s for the three crates alone; about 11 minutes of either is compiling
   # cairn-core's lib test binary, which no other main lane builds on macOS.
   macos-tests:
-    mergeQueue: { lane: heavy, platform: { os: macos, cfg: true } }
     command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast --os-gated macos:cairn-core
     executor:
       os: macos
@@ -1344,7 +1313,6 @@ checks:
   # tests assume POSIX paths or LF checkouts, and cairn-sandbox has no Windows
   # implementation, so they were never Windows-clean (cairn/7578).
   windows-tests:
-    mergeQueue: { lane: heavy, platform: { os: windows, cfg: true, paths: [src-tauri/os/cairn-common/**, src-tauri/os/cairn-procmem/**] } }
     command: "bun run test:rust suite -p cairn-procmem -p cairn-common -p cairn-platform --lib --no-fail-fast -- platform::windows:: service::windows_task:: process_identity:: spawn:: env::windows_tests::"
     executor:
       os: windows
@@ -1387,8 +1355,8 @@ checks:
   #  - pack skills: bun run test:rust -p cairn-core --lib -- config::skills::tests::bundled_skills_load_and_include_workflows
   #  - plan audit: bun run test:rust -p cairn-db --lib -- storage::plan_audit::
   #
-  # An explicit related run selects tests for its changed files. The queue
-  # and main use fullCommand on Linux.
+  # An explicit related run selects tests for its changed files. Main uses
+  # fullCommand on Linux.
   #
   # The related run compiles only the plan's crates, beside the generated
   # cairn-workspace-hack that holds them in the workspace's feature universe
@@ -1409,7 +1377,6 @@ checks:
   # lane without jj fails: lane_capabilities goes red and every jj-gated test
   # is an undeclared jj-unavailable skip.
   rust-tests:
-    mergeQueue: { lane: heavy }
     command: bun run test:rust {changedFiles}
     fullCommand: CAIRN_PROPTEST_CASES=4096 bun run test:rust:full
     executor:
@@ -1584,7 +1551,6 @@ checks:
       - cairn-sandbox
       - cairn-vcs
   frontend-tests:
-    mergeQueue: { lane: fast }
     command: bun run test:frontend:scoped
     # The scoped form selects workspaces from the changed files it is shipped,
     # so two evaluations of one tree against different bases can run different
@@ -1691,7 +1657,6 @@ checks:
   # (scripts/lib/sdk-public-docs.ts); its row joins the same result, and the
   # TypeScript version in bun.lock decides what it can resolve.
   source-audits:
-    mergeQueue: { lane: fast }
     command: bun run check:source-audits
     executor:
       requiredToolchains:
@@ -1800,7 +1765,6 @@ checks:
   # architecture that built it, byte for byte. A hand edit to the copy or a
   # grammar change without `bun run build:uri-wasm` turns it red.
   uri-wasm:
-    mergeQueue: { lane: fast }
     command: bun run test:uri-wasm
     executor:
       requiredToolchains:
@@ -1890,7 +1854,6 @@ checks:
     - scripts/lib/screenshot.ts
     - package.json
   frontend-build:
-    mergeQueue: { lane: fast }
     command: bun ./node_modules/.bin/vite build
     executor:
       requiredToolchains:
@@ -1914,7 +1877,6 @@ checks:
 extraInputs:
   rust:verification-specs:
   - src-tauri/verification-specs/tests/**
-  - src-tauri/os/cairn-merge-queue-core/**
   - src-tauri/os/cairn-workflow-core/**
   - src-tauri/os/cairn-common/**
   - src-tauri/os/cairn-uri/**

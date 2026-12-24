@@ -3136,7 +3136,7 @@ async fn attach_manual_check_observation_conn(
         return Ok(HandleAttachment::NoHandle);
     };
     let outcome = check_request_payloads::outcome("check_requests");
-    let changed = cairn_db::storage::merge_queue::check_request_change_conn(
+    let changed = cairn_db::storage::check_request_writes::check_request_change_conn(
         conn,
         format!(
             "UPDATE check_requests

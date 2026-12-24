@@ -708,23 +708,10 @@ pub(crate) mod tests {
                VALUES ('pr1', 'j-plan', 'create-pr', '{}', 1, 'create-pr', 1, 500, 500);";
         const PUBLISHED: &str =
             "an Idle delivery builder whose auto-confirmed create-pr opened its PR";
-        const OPEN_PR: &str = "INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
-               VALUES ('mr', 'j-plan', 'p', 'i4', 'T', 'b', 'main', 'open', 1, 1);
-             INSERT INTO action_runs(id, execution_id, recipe_node_id, action_config_id, issue_id, project_id, status, created_at, parent_job_id)
-               VALUES ('ar-pr', 'e4', 'pr', 'builtin:pr', 'i4', 'p', 'blocked', 2, 'j-plan');";
-        let queue_entry = |state: &str, owner: &str| {
-            format!(
-                "INSERT INTO merge_queue_entries(id, project_id, issue_id, branch, head_sha, authorization_ref,
-                   priority, risk_tier, checked_in_at_ms, first_checked_in_at_ms, state, state_since_ms,
-                   updated_ms, owner_batch_id)
-                 VALUES ('q', 'p', 'i4', 'b', 'h', 'auth', 'normal', 'ordinary', 1, 1, '{state}', 1, 1, {owner});"
-            )
-        };
         const DEFERRAL: &str = "INSERT INTO ask_conditions(id, ask_kind, ask_id, job_id, issue_id, effect, until_json, created_at)
                VALUES ('c', 'artifact', 'a1', 'j-plan', 'i4', 'resurface', '[]', 600);";
         const DEFERRED: &str = "an unconfirmed plan its approver deferred";
-        const EJECTED: &str = "an open PR the merge queue ejected";
-        let cases: [(&str, String, &str); 18] = [
+        let cases: [(&str, String, &str); 15] = [
             (DEFERRED, format!("{PLAN} {DEFERRAL}"), "none"),
             (
                 "an unconfirmed plan whose deferral fired",
@@ -737,21 +724,6 @@ pub(crate) mod tests {
                     "{PLAN} {DEFERRAL} INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
                        VALUES ('a2', 'j-plan', 'plan', '{{}}', 2, 'plan', 0, 700, 700);"
                 ),
-                "needs_approval",
-            ),
-            (
-                "an open PR queued in the merge queue",
-                format!("{CREATE_PR} {OPEN_PR} {}", queue_entry("queued", "NULL")),
-                "idle",
-            ),
-            (
-                "an open PR batched in the merge queue",
-                format!("{CREATE_PR} {OPEN_PR} {}", queue_entry("batched", "'batch'")),
-                "idle",
-            ),
-            (
-                EJECTED,
-                format!("{CREATE_PR} {OPEN_PR} {}", queue_entry("ejected", "NULL")),
                 "needs_approval",
             ),
             (
@@ -870,7 +842,7 @@ pub(crate) mod tests {
             }
             let listed = !approvals.is_empty();
             assert_eq!(attention, expected, "{case}");
-            if case == OPEN_MR || case == PUBLISHED || case == EJECTED {
+            if case == OPEN_MR || case == PUBLISHED {
                 assert!(!listed, "a PR's lifecycle is its own approval: {case}");
             } else if case == DEFERRED {
                 assert!(listed, "the census still lists a deferred approval");
@@ -879,122 +851,6 @@ pub(crate) mod tests {
                 assert_eq!(listed, attention == "needs_approval", "{case}");
             }
         }
-    }
-    #[tokio::test]
-    async fn queue_entry_activity_recomputes_the_issue_attention() {
-        use cairn_db::storage::merge_queue::{
-            self as mq, BatchAssembly, BatchPurpose, BatchState, BatchTransition, CheckIn,
-            EntryDisposition, EntryPriority, Fenced, NewBatch, NewEntry, Pool, RiskTier,
-            WithdrawReason,
-        };
-        crate::orchestrator::merge_queue::install_issue_projection();
-        let db = approvals_fixture("approvals-queue-activity.db").await;
-        db.execute_script(
-            "UPDATE jobs SET status = 'idle';
-             INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
-               VALUES ('mr', 'j-plan', 'p', 'i4', 'T', 'b', 'main', 'open', 1, 1);
-             INSERT INTO action_runs(id, execution_id, recipe_node_id, action_config_id, issue_id, project_id, status, created_at, parent_job_id)
-               VALUES ('ar-pr', 'e4', 'pr', 'builtin:pr', 'i4', 'p', 'blocked', 2, 'j-plan');",
-        )
-        .await
-        .unwrap();
-        db.write(|conn| {
-            Box::pin(async move {
-                crate::transitions::outcome::recompute_issue_status_conn(conn, "i4").await
-            })
-        })
-        .await
-        .unwrap();
-        let attention = || async {
-            db.query_opt_text("SELECT attention FROM issues WHERE id = 'i4'", ())
-                .await
-                .unwrap()
-                .unwrap()
-        };
-        assert_eq!(attention().await, "needs_approval");
-        let new = NewEntry {
-            project_id: "p".into(),
-            issue_id: "i4".into(),
-            branch: "b".into(),
-            head_sha: "h".into(),
-            authorization_ref: "auth".into(),
-            priority: EntryPriority::Ordinary,
-            risk_tier: RiskTier::Ordinary,
-            risk_reason: None,
-            scope_json: None,
-            reentry_of: None,
-            fix_round: 0,
-            publication_id: None,
-            execution_id: None,
-            node_id: None,
-            submission_id: None,
-            precondition: None,
-            now_ms: 1,
-        };
-        let CheckIn::Inserted(landing) = mq::check_in(&db, &new).await.unwrap() else {
-            panic!("check in")
-        };
-        assert_eq!(attention().await, "idle", "a queued PR needs no approval");
-        let BatchAssembly::Created(batch) = mq::create_batch(
-            &db,
-            &NewBatch {
-                project_id: "p".into(),
-                pool: Pool::H,
-                purpose: BatchPurpose::Ordinary,
-                parent_batch_id: None,
-                incident_ref: None,
-                base_sha: "base".into(),
-                entry_ids: vec![landing.clone()],
-                now_ms: 2,
-            },
-        )
-        .await
-        .unwrap() else {
-            panic!("batch")
-        };
-        mq::seal_candidate(&db, &batch, 0, "cand", "tree", "{}", 3)
-            .await
-            .unwrap();
-        let step = |generation, to, entries| BatchTransition {
-            batch_id: batch.clone(),
-            expected_generation: generation,
-            to,
-            wait: None,
-            reason: None,
-            entries,
-            outbox: Vec::new(),
-            incident: None,
-            now_ms: 4,
-        };
-        mq::transition_batch(&db, &step(1, BatchState::Running, Vec::new()))
-            .await
-            .unwrap();
-        let landed = step(
-            2,
-            BatchState::Landed,
-            vec![(landing, EntryDisposition::Landed)],
-        );
-        assert_eq!(
-            mq::transition_batch(&db, &landed).await.unwrap(),
-            Fenced::Applied { generation: 3 }
-        );
-        assert_eq!(
-            attention().await,
-            "idle",
-            "landing leaves the PR to its own resolution"
-        );
-        let CheckIn::Inserted(entry) = mq::check_in(&db, &new).await.unwrap() else {
-            panic!("check in again")
-        };
-        assert_eq!(attention().await, "idle");
-        mq::withdraw(&db, &entry, WithdrawReason::FilerRequested, 5)
-            .await
-            .unwrap();
-        assert_eq!(
-            attention().await,
-            "needs_approval",
-            "out of the queue again"
-        );
     }
     #[tokio::test]
     async fn the_pending_approval_reads_never_touch_an_artifact_row() {
