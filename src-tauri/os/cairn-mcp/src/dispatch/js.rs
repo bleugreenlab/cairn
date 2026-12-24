@@ -588,6 +588,9 @@ mod tests {
             (r#"{"fns": ["a"]}"#, usage(Some(7)), None),
             ("fast", usage(None), None),
             ("slow", usage(None), None),
+            ("inline", usage(None), None),
+            ("mounted", usage(Some(40_000)), None),
+            ("branch", usage(None), None),
         ])
         .await;
         let scripted = test_completion::executor_for(&orch.config_dir).unwrap();
@@ -655,6 +658,7 @@ mod tests {
             let request = cairn_core::internal::callback::types::McpCallbackRequest {
                 tool: tool.into(),
                 run_id: Some("r".into()),
+                cwd: orch.config_dir.display().to_string(),
                 payload: json!({ "js": source }),
                 ..Default::default()
             };
@@ -737,6 +741,168 @@ mod tests {
                 && journal.contains("the JavaScript cell ended"),
             "{journal}"
         );
+        let source = "mountable first line\r\nsecond line\r\n";
+        let path = orch.config_dir.join("source.txt");
+        std::fs::write(&path, source).unwrap();
+        let uri = json!(format!("file:{}", path.display()));
+        let inline = cell(
+            &orch,
+            "read_batch",
+            crate::js_cell::Profile::ReadOnly,
+            &format!(r#"return (await cairn.ask("inline", {{views: [{{uri: {uri}}}]}})).ok;"#),
+        )
+        .await;
+        assert!(!inline.js_failed, "{}", inline.text);
+        assert_eq!(inline.text, "true");
+        {
+            let sent = sent.lock().unwrap();
+            let last = sent.last().unwrap();
+            assert!(last.segments.is_empty());
+            assert!(last
+                .system
+                .as_ref()
+                .unwrap()
+                .contains("mountable first line"));
+        }
+
+        use cairn_models::types::catalog::{SegmentCapabilities, ServedVerb, Verb, Wire};
+        let mut catalog = orch.cached_model_catalog_for_test(&key);
+        catalog.models[0].serves = Some(vec![ServedVerb {
+            verb: Verb::Complete(SegmentCapabilities {
+                supports_segments: true,
+                segment_codecs: vec!["rht_lm_k3v2".into()],
+                segment_frames: vec!["inkling-file-v1".into()],
+            }),
+            wire: Wire::OpenAiChatCompletions,
+        }]);
+        orch.seed_model_catalog_for_test(catalog);
+
+        let denied_dir = tempfile::tempdir().unwrap();
+        let denied_path = denied_dir.path().join("denied.txt");
+        std::fs::write(&denied_path, "never send me").unwrap();
+        let settings_path = orch.config_dir.join("settings.yaml");
+        let settings = std::fs::read_to_string(&settings_path).unwrap_or_default();
+        std::fs::write(
+            &settings_path,
+            format!(
+                "{settings}\nsandboxDenyRead:\n  - {}\n",
+                denied_dir.path().display()
+            ),
+        )
+        .unwrap();
+        let denied = json!(format!("file:{}", denied_path.display()));
+        orch.db.local.execute(
+            "INSERT INTO job_terminals
+                 (id, job_id, project_id, run_id, session_id, command, status, created_at, slug, output_tail)
+             VALUES ('term', NULL, 'p', NULL, 'session', 'echo', 'exited', 1, 'fixture', 'terminal view')",
+            (),
+        ).await.unwrap();
+        let before = sent.lock().unwrap().len();
+        let mounted = cell(
+            &orch,
+            "read_batch",
+            crate::js_cell::Profile::ReadOnly,
+            &format!(
+                r#"
+                const ref = {uri};
+                const catchRead = async bad => {{
+                    try {{
+                        await cairn.ask("not sent", {{views: [{{uri: ref}}, {{uri: bad}}]}});
+                        return "";
+                    }} catch (e) {{ return String(e); }}
+                }};
+                const unreadable = await catchRead(ref + ".missing");
+                const fence = await catchRead({denied});
+                const result = await cairn.ask("mounted", {{
+                    views: [{{uri: ref}}, {{uri: ref + "?limit=1"}}, {{label: "note", content: "compare"}}, {{uri: "cairn://p/prj/terminal/fixture"}}],
+                }});
+                return {{unreadable, fence, ok: result.ok, charged: result.usage?.charged, error: result.error}};
+                "#,
+            ),
+        )
+        .await;
+        assert!(!mounted.js_failed, "{}", mounted.text);
+        let result: serde_json::Value = serde_json::from_str(&mounted.text).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["charged"], 15, "{result}");
+        assert!(
+            result["unreadable"]
+                .as_str()
+                .unwrap()
+                .contains("could not read view"),
+            "{result}"
+        );
+        assert!(
+            result["fence"].as_str().unwrap().contains("fence"),
+            "{result}"
+        );
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), before + 1, "no completion for refused reads");
+            let request = sent.last().unwrap();
+            assert_eq!(request.segment_codec.as_deref(), Some("rht_lm_k3v2"));
+            assert_eq!(request.segment_frame.as_deref(), Some("inkling-file-v1"));
+            assert_eq!(request.segments.len(), 1);
+            assert_eq!(request.segments[0].path, "source.txt");
+            assert_eq!(request.segments[0].content, source);
+            let system = request.system.as_deref().unwrap();
+            assert!(system.contains("?limit=1"));
+            assert!(system.contains("<view label=\"note\">\ncompare\n</view>"));
+            assert!(!system.contains("second line"));
+            assert!(system.contains("<view label=\"cairn://p/prj/terminal/fixture\">"));
+            assert!(system.contains("terminal view"));
+        }
+
+        use cairn_core_base::jj;
+        if let Some(bin) = jj::tests::jj_bin() {
+            let repo = tempfile::tempdir().unwrap();
+            jj::tests::init_project(repo.path());
+            let jj = jj::environment(&bin, &orch.config_dir);
+            let store = jj::project_store_dir(&orch.config_dir, repo.path());
+            jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
+            let workspace = orch.config_dir.join("branch-fixture");
+            jj::add_workspace(&jj, &store, &workspace, "agent/mount", "main", None).unwrap();
+            let branch_source = "branch version\r\nsecond line\r\n";
+            std::fs::write(workspace.join("source.txt"), branch_source).unwrap();
+            jj::seal(&jj, &workspace, "source view", None).unwrap();
+            let commit = jj::head_commit(&jj, &workspace).unwrap();
+            orch.db
+                .local
+                .execute(
+                    "UPDATE projects SET repo_path = ?1, default_branch = 'main' WHERE id = 'p'",
+                    (repo.path().to_str().unwrap(),),
+                )
+                .await
+                .unwrap();
+
+            let target = json!(format!("file:source.txt?branch={commit}"));
+            let branch = cell(
+                &orch,
+                "read_batch",
+                crate::js_cell::Profile::ReadOnly,
+                &format!(
+                    r#"
+                    const result = await cairn.ask("branch", {{views: [{{uri: {target}}}, {{uri: {uri}}}]}});
+                    return result.ok ? "mounted" : result.error;
+                "#
+                ),
+            )
+            .await;
+            assert!(!branch.js_failed, "{}", branch.text);
+            assert_eq!(branch.text, "mounted");
+            let sent = sent.lock().unwrap();
+            let request = sent.last().unwrap();
+            assert_eq!(request.segments.len(), 2);
+            assert_eq!(request.segments[0].path, "source.txt");
+            assert_eq!(request.segments[0].content, branch_source);
+            assert_eq!(request.segments[1].path, "source.txt");
+            assert_eq!(request.segments[1].content, source);
+            let system = request.system.as_deref().unwrap();
+            let branch_label =
+                format!("<mounted-view label=\"file:source.txt?branch={commit}\" />");
+            let worktree_label = format!("<mounted-view label=\"file:{}\" />", path.display());
+            assert!(system.find(&branch_label).unwrap() < system.find(&worktree_label).unwrap());
+        }
     }
 
     #[test]

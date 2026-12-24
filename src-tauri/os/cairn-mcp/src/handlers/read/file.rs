@@ -1374,16 +1374,12 @@ pub(crate) async fn produce_file_segment(
     request: &McpCallbackRequest,
     payload: &ReadFilePayload,
 ) -> Produced {
-    produce_file_segment_with(orch, request, payload, super::FenceAsk::Ask).await
+    produce_file_segment_unless_tree(orch, request, payload, super::FenceAsk::Ask, None).await
 }
 
-pub(crate) async fn produce_file_segment_with(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    payload: &ReadFilePayload,
-    fence_ask: super::FenceAsk,
-) -> Produced {
-    produce_file_segment_unless_tree(orch, request, payload, fence_ask, None).await
+pub(super) struct RawFileCapture {
+    pub max_bytes: usize,
+    pub file: Option<(String, String)>,
 }
 
 pub(crate) async fn produce_file_segment_unless_tree(
@@ -1392,6 +1388,17 @@ pub(crate) async fn produce_file_segment_unless_tree(
     payload: &ReadFilePayload,
     fence_ask: super::FenceAsk,
     tree: Option<&mut bool>,
+) -> Produced {
+    produce_file_segment_capturing(orch, request, payload, fence_ask, tree, None).await
+}
+
+pub(super) async fn produce_file_segment_capturing(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    payload: &ReadFilePayload,
+    fence_ask: super::FenceAsk,
+    tree: Option<&mut bool>,
+    raw: Option<&mut RawFileCapture>,
 ) -> Produced {
     let uri = payload.path.clone();
     use crate::benchmark_containment as policy;
@@ -1433,6 +1440,7 @@ pub(crate) async fn produce_file_segment_unless_tree(
         Err(error) => return Produced::Segment(error_segment(uri, error.to_string())),
     };
 
+    let raw = raw.filter(|_| split.params.iter().all(|param| param.key == "branch"));
     let query = FileQuery {
         uri,
         identity: split.identity,
@@ -1447,7 +1455,7 @@ pub(crate) async fn produce_file_segment_unless_tree(
     };
     let mut found = None;
     let produced = cairn_platform::stack::off_frame(|| {
-        produce_file_query(orch, request, query, fence_ask, &mut found)
+        produce_file_query_capturing(orch, request, query, fence_ask, &mut found, raw)
     })
     .await;
     if let Some(tree) = tree {
@@ -1462,6 +1470,17 @@ pub(crate) async fn produce_file_query(
     query: FileQuery,
     fence_ask: super::FenceAsk,
     found: &mut Option<TreeFound>,
+) -> Produced {
+    produce_file_query_capturing(orch, request, query, fence_ask, found, None).await
+}
+
+async fn produce_file_query_capturing(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    query: FileQuery,
+    fence_ask: super::FenceAsk,
+    found: &mut Option<TreeFound>,
+    raw: Option<&mut RawFileCapture>,
 ) -> Produced {
     let FileQuery {
         uri,
@@ -2101,11 +2120,11 @@ pub(crate) async fn produce_file_query(
                     }
                 }
             };
-            let bytes = match crate::handlers::pdf::file_text_bytes(full_path, &bytes) {
-                Ok(text) => text.into_owned(),
+            let text_bytes = match crate::handlers::pdf::file_text_bytes(full_path, &bytes) {
+                Ok(text) => text,
                 Err(error) => return Produced::Segment(error_segment(uri, error)),
             };
-            if let Some(summary) = render_mat_file_summary(full_path, &bytes) {
+            if let Some(summary) = render_mat_file_summary(full_path, &text_bytes) {
                 return match summary {
                     Ok(body) => Produced::Segment(ReadSegment::text(
                         body,
@@ -2122,7 +2141,7 @@ pub(crate) async fn produce_file_query(
                     )),
                 };
             }
-            let response = match render_text_from_bytes(&bytes, offset, limit, char_offset) {
+            let response = match render_text_from_bytes(&text_bytes, offset, limit, char_offset) {
                 Ok(response) => response,
                 Err(error) => {
                     return Produced::Segment(error_segment(
@@ -2131,6 +2150,27 @@ pub(crate) async fn produce_file_query(
                     ))
                 }
             };
+
+            if let Some(raw) = raw.filter(|raw| {
+                matches!(text_bytes, std::borrow::Cow::Borrowed(_))
+                    && !bytes.is_empty()
+                    && bytes.len() <= raw.max_bytes
+            }) {
+                let path = if branch_context.is_some() {
+                    resolved_target.relative_path.clone()
+                } else {
+                    let root = worktree.canonicalize().ok();
+                    let path = root
+                        .as_deref()
+                        .and_then(|root| full_path.strip_prefix(root).ok())
+                        .unwrap_or(full_path);
+                    path.to_string_lossy().into_owned()
+                };
+                raw.file = Some((
+                    path.replace(std::path::MAIN_SEPARATOR, "/"),
+                    String::from_utf8(bytes).expect("the text renderer validated UTF-8"),
+                ));
+            }
 
             let history = if let Some(ref mode) = issue_history {
                 let history =

@@ -100,6 +100,34 @@ pub async fn compose_program_read(
     paths: &[String],
     limits: ProgramReadLimits,
 ) -> Result<Vec<ProgramReadResult>, ProgramReadRefusal> {
+    compose_program_read_capturing(orch, request, paths, limits, None).await
+}
+
+pub(crate) async fn compose_program_read_view(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    path: String,
+    limits: ProgramReadLimits,
+    capture: bool,
+) -> Result<(Option<ProgramReadResult>, Option<(String, String)>), ProgramReadRefusal> {
+    let mut raw = super::file::RawFileCapture {
+        max_bytes: limits.target_bytes.min(limits.total_bytes),
+        file: None,
+    };
+    let record =
+        compose_program_read_capturing(orch, request, &[path], limits, capture.then_some(&mut raw))
+            .await?
+            .pop();
+    Ok((record, raw.file))
+}
+
+async fn compose_program_read_capturing(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    paths: &[String],
+    limits: ProgramReadLimits,
+    raw: Option<&mut super::file::RawFileCapture>,
+) -> Result<Vec<ProgramReadResult>, ProgramReadRefusal> {
     if paths.is_empty() {
         return Err(ProgramReadRefusal::NoTargets);
     }
@@ -115,6 +143,7 @@ pub async fn compose_program_read(
         request,
         paths,
         FenceAsk::DeclineEffects,
+        raw,
         |index, produced| accountant.take(index, produced),
     )
     .await;

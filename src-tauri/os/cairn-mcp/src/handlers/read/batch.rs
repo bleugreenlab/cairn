@@ -91,6 +91,7 @@ pub async fn compose_read(
         request,
         paths,
         options.fence_ask,
+        None,
         |index, produced| match produced {
             Produced::Segment(segment) => {
                 segments.push(segment);
@@ -213,7 +214,7 @@ pub async fn compose_read(
         }
         for (index, target) in rereads {
             let Produced::Segment(mut smaller) = cairn_platform::stack::off_frame(|| {
-                produce_segment(orch, request, &target, options.fence_ask)
+                produce_segment(orch, request, &target, options.fence_ask, None)
             })
             .await
             else {
@@ -263,6 +264,7 @@ pub(super) async fn produce_targets(
     request: &McpCallbackRequest,
     paths: &[String],
     fence_ask: FenceAsk,
+    mut raw: Option<&mut super::file::RawFileCapture>,
     mut sink: impl FnMut(usize, Produced) -> Next,
 ) {
     let mut projections = Vec::with_capacity(paths.len());
@@ -316,8 +318,10 @@ pub(super) async fn produce_targets(
             )),
             Err(error) => Produced::Segment(error_segment(path, error)),
             Ok(None) => {
-                cairn_platform::stack::off_frame(|| produce_segment(orch, request, path, fence_ask))
-                    .await
+                cairn_platform::stack::off_frame(|| {
+                    produce_segment(orch, request, path, fence_ask, raw.as_deref_mut())
+                })
+                .await
             }
         };
         cairn_core::internal::callback::answer_timeline::record_phase(
@@ -363,6 +367,7 @@ async fn produce_segment(
     request: &McpCallbackRequest,
     target: &str,
     fence_ask: FenceAsk,
+    raw: Option<&mut super::file::RawFileCapture>,
 ) -> Produced {
     if let Some(redirect) = cairn_uri::legacy::translate(target) {
         let mut reply = cairn_core::search::with_redirect(
@@ -370,7 +375,7 @@ async fn produce_segment(
             request,
             redirect.from,
             cairn_platform::stack::off_frame(|| {
-                produce_translated_segment(orch, request, &redirect.uri, fence_ask)
+                produce_translated_segment(orch, request, &redirect.uri, fence_ask, None)
             }),
         )
         .await;
@@ -385,7 +390,7 @@ async fn produce_segment(
         return reply;
     }
     cairn_platform::stack::off_frame(|| {
-        produce_translated_segment(orch, request, target, fence_ask)
+        produce_translated_segment(orch, request, target, fence_ask, raw)
     })
     .await
 }
@@ -429,6 +434,7 @@ async fn produce_translated_segment(
     request: &McpCallbackRequest,
     target: &str,
     fence_ask: FenceAsk,
+    mut raw: Option<&mut super::file::RawFileCapture>,
 ) -> Produced {
     if let Some(refusal) = read_admission_refusal(orch, request, target).await {
         return Produced::Segment(error_segment(target, refusal));
@@ -522,7 +528,7 @@ async fn produce_translated_segment(
             // WHY: looked up with only the revision, because a projection can
             // succeed over a missing path and a typo must not read as empty.
             let lookup = branch_only(&target);
-            let found = produce_file_target(orch, request, &lookup, fence_ask).await;
+            let found = produce_file_target(orch, request, &lookup, fence_ask, None).await;
             let Produced::Segment(segment) = &found else {
                 return found;
             };
@@ -543,11 +549,12 @@ async fn produce_translated_segment(
                 return with_adjustments(found, &adjustments);
             }
         }
-        let produced = produce_file_target(orch, request, &target, fence_ask).await;
+        let produced =
+            produce_file_target(orch, request, &target, fence_ask, raw.as_deref_mut()).await;
         let produced = match unique_suffix_resolution(&produced, &target) {
             Some((resolved, adjustment)) => {
                 adjustments.push(adjustment);
-                produce_file_target(orch, request, &resolved, fence_ask).await
+                produce_file_target(orch, request, &resolved, fence_ask, raw).await
             }
             None => produced,
         };
@@ -564,6 +571,7 @@ async fn produce_file_target(
     request: &McpCallbackRequest,
     target: &str,
     fence_ask: FenceAsk,
+    raw: Option<&mut super::file::RawFileCapture>,
 ) -> Produced {
     let file_payload = cairn_core::internal::callback::types::ReadFilePayload {
         path: target.to_string(),
@@ -576,7 +584,14 @@ async fn produce_file_target(
         .flatten();
     let Some((item, from)) = search else {
         return cairn_platform::stack::off_frame(|| {
-            super::produce_file_segment_with(orch, request, &file_payload, fence_ask)
+            super::file::produce_file_segment_capturing(
+                orch,
+                request,
+                &file_payload,
+                fence_ask,
+                None,
+                raw,
+            )
         })
         .await;
     };

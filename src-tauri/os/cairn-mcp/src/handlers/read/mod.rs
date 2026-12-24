@@ -9,7 +9,6 @@ pub use batch::{
     compose_read, handle_read_batch, read_batch, read_budget_for, Composed, ReadOptions,
 };
 pub use file::handle_read_file;
-pub(crate) use file::produce_file_segment_with;
 pub use program::{
     compose_program_read, ProgramReadError, ProgramReadErrorCode, ProgramReadLimits,
     ProgramReadRefusal, ProgramReadResult,
