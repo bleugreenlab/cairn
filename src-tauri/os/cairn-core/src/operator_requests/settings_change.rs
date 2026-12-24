@@ -494,6 +494,13 @@ pub(super) fn bind_account_slots(
         .collect()
 }
 
+pub(super) fn accounts_sign_in_requested(facts: &SettingsChangeFacts) -> Result<bool, String> {
+    Ok(AccountsDraft::parse(facts.value.clone())?
+        .add
+        .iter()
+        .any(|add| matches!(add.auth, AccountAddAuth::SignIn)))
+}
+
 impl AccountsDraft {
     fn parse(value: Value) -> Result<Self, String> {
         refuse_accounts_auth_value(&value)?;
@@ -839,11 +846,26 @@ async fn sign_in_account(
     use crate::orchestrator::account_events::{request_sign_in_settlement, SignInInitiator};
     use cairn_models::subscription::{SignInStart, SignInTarget};
 
-    let provider = match add.api_provider {
-        ApiProvider::Anthropic => RoutedProvider::Claude,
-        ApiProvider::OpenAI => RoutedProvider::Codex,
+    let (provider, backend) = match add.api_provider {
+        ApiProvider::Anthropic => (RoutedProvider::Claude, "claude"),
+        ApiProvider::OpenAI => (RoutedProvider::Codex, "codex"),
         _ => return Err("This provider does not support account sign-in".into()),
     };
+    let settings = orch.get_settings();
+    let mut enabled = settings.enabled_providers;
+    if !enabled.iter().any(|key| key == backend) {
+        enabled.push(backend.into());
+        orch.update_settings(crate::models::UpdateSettings {
+            expected_revision: Some(settings.revision),
+            enabled_providers: Some(enabled),
+            ..Default::default()
+        })?;
+    }
+    orch.ensure_managed_cli_installed(backend).await?;
+    context.recheck_claim(orch).await?;
+    if !orch.provider_enabled(backend) {
+        return Err("The provider was disabled during Accounts confirmation".into());
+    }
     let acceptance = context.acceptance();
     let initiator = SignInInitiator::attributed(
         acceptance.operator.clone(),
@@ -1590,12 +1612,9 @@ pub(crate) struct PendingGitHubConnect {
     callback: Option<tokio::sync::oneshot::Sender<GitHubBrowserReturn>>,
 }
 
-enum GitHubBrowserReturn {
-    Code {
-        code: String,
-        result: tokio::sync::oneshot::Sender<Result<(), String>>,
-    },
-    Cancel,
+struct GitHubBrowserReturn {
+    code: Option<String>,
+    result: tokio::sync::oneshot::Sender<Result<(), String>>,
 }
 
 struct PublishedGitHubConnect {
@@ -1636,14 +1655,17 @@ pub async fn return_github_connect(
         .ok_or("This GitHub connection is no longer active")?;
     let (result, returned) = tokio::sync::oneshot::channel();
     callback
-        .send(GitHubBrowserReturn::Code { code, result })
+        .send(GitHubBrowserReturn {
+            code: Some(code),
+            result,
+        })
         .map_err(|_| "This GitHub connection is no longer active")?;
     returned
         .await
         .map_err(|_| "GitHub connection was interrupted")?
 }
 
-pub fn cancel_github_connect(orch: &Orchestrator, request_id: &str) -> Result<(), String> {
+pub async fn cancel_github_connect(orch: &Orchestrator, request_id: &str) -> Result<(), String> {
     let callback = orch
         .pending_github_connect
         .lock()
@@ -1652,9 +1674,13 @@ pub fn cancel_github_connect(orch: &Orchestrator, request_id: &str) -> Result<()
         .find(|pending| pending.request_ids.iter().any(|id| id == request_id))
         .and_then(|pending| pending.callback.take())
         .ok_or("This GitHub connection is no longer waiting for authorization")?;
+    let (result, returned) = tokio::sync::oneshot::channel();
     callback
-        .send(GitHubBrowserReturn::Cancel)
-        .map_err(|_| "This GitHub connection is no longer active".to_string())
+        .send(GitHubBrowserReturn { code: None, result })
+        .map_err(|_| "This GitHub connection is no longer active".to_string())?;
+    returned
+        .await
+        .map_err(|_| "GitHub connection was interrupted")?
 }
 
 async fn connect_github(
@@ -1686,54 +1712,52 @@ where
     E: FnOnce(String) -> F,
     F: std::future::Future<Output = Result<crate::github::manifest::ManifestResponse, String>>,
 {
-    use crate::github::manifest;
-
-    context.recheck_claim(orch).await?;
-    validate_facts(orch, facts).await?;
-    let state = uuid::Uuid::new_v4().to_string();
-    let mut url = url::Url::parse(&setup.await?).map_err(|error| error.to_string())?;
-    url.query_pairs_mut().append_pair("state", &state);
-    let (callback, mut browser_return) = tokio::sync::oneshot::channel();
-    let publication = PublishedGitHubConnect {
-        pending: orch.pending_github_connect.clone(),
-        state: state.clone(),
-    };
-    {
-        let mut pending = publication
-            .pending
-            .lock()
-            .map_err(|_| "Could not publish the active GitHub connection")?;
-        if !pending.is_empty() {
-            return Err("A GitHub connection is already in progress".into());
-        }
-        pending.insert(
-            state,
-            PendingGitHubConnect {
-                request_ids: context.acceptance().request_ids.clone(),
-                url: url.into(),
-                callback: Some(callback),
-            },
-        );
-    }
-
-    let deadline = tokio::time::Instant::now() + timeout;
-    let returned = loop {
-        context.recheck_claim(orch).await?;
-        tokio::select! {
-            biased;
-            _ = tokio::time::sleep_until(deadline) => return Err("GitHub connection timed out".into()),
-            returned = &mut browser_return => break returned.map_err(|_| "GitHub connection was interrupted")?,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
-        }
-    };
-    let GitHubBrowserReturn::Code {
-        code,
-        result: response,
-    } = returned
-    else {
-        return Err("GitHub connection was cancelled".into());
-    };
+    let mut response = None;
     let result = async {
+        use crate::github::manifest;
+
+        context.recheck_claim(orch).await?;
+        validate_facts(orch, facts).await?;
+        let state = uuid::Uuid::new_v4().to_string();
+        let mut url = url::Url::parse(&setup.await?).map_err(|error| error.to_string())?;
+        url.query_pairs_mut().append_pair("state", &state);
+        let (callback, mut browser_return) = tokio::sync::oneshot::channel();
+        let publication = PublishedGitHubConnect {
+            pending: orch.pending_github_connect.clone(),
+            state: state.clone(),
+        };
+        {
+            let mut pending = publication
+                .pending
+                .lock()
+                .map_err(|_| "Could not publish the active GitHub connection")?;
+            if !pending.is_empty() {
+                return Err("A GitHub connection is already in progress".into());
+            }
+            pending.insert(
+                state,
+                PendingGitHubConnect {
+                    request_ids: context.acceptance().request_ids.clone(),
+                    url: url.into(),
+                    callback: Some(callback),
+                },
+            );
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let returned = loop {
+            context.recheck_claim(orch).await?;
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => return Err("GitHub connection timed out".into()),
+                returned = &mut browser_return => break returned.map_err(|_| "GitHub connection was interrupted")?,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            }
+        };
+        response = Some((returned.result, returned.code.is_none()));
+        let Some(code) = returned.code else {
+            return Err("GitHub connection was cancelled".into());
+        };
         let credentials = tokio::time::timeout_at(deadline, exchange(code))
             .await
             .map_err(|_| "GitHub connection timed out")??;
@@ -1746,8 +1770,15 @@ where
         Ok(())
     }
     .await;
-    let _ = response.send(result.clone());
-    result
+    let settlement = report_settings_result(orch, context, result.clone(), None).await;
+    if let Some((response, cancelled)) = response {
+        let acknowledged = settlement.as_ref().map(|_| ()).map_err(|_| {
+            "GitHub result could not be recorded. Check GitHub settings before trying again."
+                .to_string()
+        });
+        let _ = response.send(acknowledged.and(if cancelled { Ok(()) } else { result }));
+    }
+    settlement
 }
 
 struct SettingsChangeConsumer;
@@ -1872,8 +1903,7 @@ impl RequestConsumer for SettingsChangeConsumer {
             let context = context.clone();
             // WHY: Request delivery is serial; a browser wait must not hold the outbox.
             cairn_common::task::spawn(async move {
-                let result = connect_github(&orch, &context, &frozen).await;
-                if let Err(error) = report_settings_result(&orch, &context, result, None).await {
+                if let Err(error) = connect_github(&orch, &context, &frozen).await {
                     tracing::warn!(attempt = %context.acceptance().attempt_id, %error, "GitHub request report failed");
                 }
                 super::delivery::kick();

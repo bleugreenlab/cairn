@@ -226,7 +226,7 @@ impl Orchestrator {
         }
     }
 
-    pub fn install_managed_cli(&self, backend: &str) -> Result<(), String> {
+    fn admit_managed_install(&self, backend: &str) -> Result<ManagedCli, String> {
         let cli = managed_cli_backend(backend)
             .ok_or_else(|| format!("{backend} has no CLI for Cairn to install"))?;
         if !self.provider_enabled(backend) {
@@ -237,8 +237,37 @@ impl Orchestrator {
                     .unwrap_or_else(|| backend.to_string())
             ));
         }
+        cli.tool(&self.models_runtime().managed)
+            .check_supported()
+            .map_err(|error| error.to_string())?;
+        Ok(cli)
+    }
+
+    pub(crate) async fn ensure_managed_cli_installed(&self, backend: &str) -> Result<(), String> {
+        let cli = self.admit_managed_install(backend)?;
         let tool = cli.tool(&self.models_runtime().managed).clone();
-        tool.check_supported().map_err(|error| error.to_string())?;
+        let name = tool.spec().name;
+        let outcome = tokio::task::spawn_blocking(move || {
+            if tool.installed().is_none() {
+                tool.forget_refusal();
+            }
+            tool.ensure_installation()
+        })
+        .await;
+        let result = match &outcome {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(error) => Err(format!("The {name} install was interrupted: {error}")),
+        };
+        if !matches!(&outcome, Ok(Ok(UpdateOutcome::Current(_)))) {
+            self.settle_managed_outcome(cli, name, outcome.map(Some));
+        }
+        result
+    }
+
+    pub fn install_managed_cli(&self, backend: &str) -> Result<(), String> {
+        let cli = self.admit_managed_install(backend)?;
+        let tool = cli.tool(&self.models_runtime().managed).clone();
         tool.forget_refusal();
         let orch = self.clone();
         cairn_common::task::spawn(async move {

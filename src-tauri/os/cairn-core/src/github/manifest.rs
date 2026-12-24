@@ -154,7 +154,11 @@ pub(crate) async fn store_manifest_credentials(
     })
     .await?;
     orch.relay.notify_github_app_changed();
-    crate::operator_requests::settings_change::close_stale_github_drafts(orch).await?;
+    if let Err(error) =
+        crate::operator_requests::settings_change::close_stale_github_drafts(orch).await
+    {
+        tracing::warn!(%error, "Could not close stale GitHub drafts after authorization");
+    }
     Ok(())
 }
 

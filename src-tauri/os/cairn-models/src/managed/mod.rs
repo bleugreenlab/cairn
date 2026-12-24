@@ -675,9 +675,17 @@ impl ManagedTool {
     }
 
     pub fn ensure(&self) -> Result<Resolved, ToolInstallError> {
+        self.ensure_installation().map(|outcome| match outcome {
+            UpdateOutcome::Installed { resolved, .. } | UpdateOutcome::Current(resolved) => {
+                resolved
+            }
+        })
+    }
+
+    pub fn ensure_installation(&self) -> Result<UpdateOutcome, ToolInstallError> {
         let target = self.require_target()?;
         if let Some(resolved) = self.installed() {
-            return Ok(resolved);
+            return Ok(UpdateOutcome::Current(resolved));
         }
         if let Some(refusal) = self.standing_refusal(None) {
             return Err(refusal);
@@ -686,14 +694,18 @@ impl ManagedTool {
             self.check_not_shutting_down()?;
             let _install = self.begin_install();
             if let Some(resolved) = self.installed() {
-                return Ok(resolved);
+                return Ok(UpdateOutcome::Current(resolved));
             }
             if let Some(refusal) = self.standing_refusal(None) {
                 return Err(refusal);
             }
             let (pin, origin) = self.effective_pin();
             self.record_installing(&pin, target);
-            self.install(&pin, origin, target, Some(EXPLICIT_INSTALL_RETRIES))
+            let resolved = self.install(&pin, origin, target, Some(EXPLICIT_INSTALL_RETRIES))?;
+            Ok(UpdateOutcome::Installed {
+                resolved,
+                previous: None,
+            })
         })
     }
 

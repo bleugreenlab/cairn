@@ -214,11 +214,13 @@ async fn capturing_fixture() -> (
     Orchestrator,
     Arc<cairn_core_base::services::testing::CapturingEmitter>,
 ) {
-    capturing_fixture_with_subscriptions(Arc::new(cairn_models::subscription::Unsubscribed)).await
+    capturing_fixture_with_model_tools(Arc::new(cairn_models::subscription::Unsubscribed), None)
+        .await
 }
 
-async fn capturing_fixture_with_subscriptions(
+async fn capturing_fixture_with_model_tools(
     subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
+    managed: Option<cairn_models::managed::ManagedTools>,
 ) -> (
     Orchestrator,
     Arc<cairn_core_base::services::testing::CapturingEmitter>,
@@ -229,7 +231,7 @@ async fn capturing_fixture_with_subscriptions(
         .await
         .unwrap();
     let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
-    let orch = OrchestratorBuilder::new(
+    let mut builder = OrchestratorBuilder::new(
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(
             TestServicesBuilder::new()
@@ -239,8 +241,11 @@ async fn capturing_fixture_with_subscriptions(
         root,
         crate::surface_testing::surface_ports(),
     )
-    .subscriptions(subscriptions)
-    .build();
+    .subscriptions(subscriptions);
+    if let Some(managed) = managed {
+        builder = builder.managed_tools(managed);
+    }
+    let orch = builder.build();
     for statement in [
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('workspace','W',1,1)",
         "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('project','workspace','P','project','/tmp/requests',1,1)",
@@ -1835,6 +1840,291 @@ async fn github_draft_requires_a_current_snapshot_and_bound_browser_return() {
     assert!(settings_change::pending_github_connect(&orch, &filed.id).is_none());
 }
 
+async fn github_connect_draft(orch: &Orchestrator, run: &str) -> OperatorRequest {
+    settings_change::propose(
+        orch,
+        &callback(run),
+        cairn_uri::SettingsSection::Github,
+        &json!({"wait": false, "value": {"connect": true}}),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .request
+}
+
+async fn github_claim(orch: &Orchestrator, draft: &OperatorRequest) -> AcceptedRequestContext {
+    let accepted = accept_card(orch, draft).await.unwrap();
+    let attempt = &accepted.attempts[0];
+    store::claim_request(
+        &orch.db.local,
+        &attempt.authorization_event_id,
+        &attempt.acceptance,
+        "github-test-claim",
+        now(),
+    )
+    .await
+    .unwrap();
+    recover_claimed_request(
+        orch,
+        &attempt.authorization_event_id,
+        &attempt.acceptance,
+        orch.operator_requests.consumer("settings_change").unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+fn github_test_credentials() -> crate::github::manifest::ManifestResponse {
+    crate::github::manifest::ManifestResponse {
+        id: 42,
+        slug: "test-app".into(),
+        name: "Test App".into(),
+        webhook_secret: "test-webhook-secret".into(),
+        pem: "test-private-key".into(),
+    }
+}
+
+async fn github_run<F>(
+    orch: Orchestrator,
+    context: AcceptedRequestContext,
+    timeout: std::time::Duration,
+    exchange: impl FnOnce(String) -> F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<crate::github::manifest::ManifestResponse, String>>,
+{
+    let facts = settings_change::draft(context.acceptance().target.as_deref()).unwrap();
+    settings_change::connect_github_with(
+        &orch,
+        &context,
+        &facts,
+        async { Ok("http://127.0.0.1/github/setup".into()) },
+        exchange,
+        timeout,
+    )
+    .await
+}
+
+async fn github_browser_state(orch: &Orchestrator, request: &OperatorRequest) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(url) = settings_change::pending_github_connect(orch, &request.id) {
+                break url::Url::parse(&url)
+                    .unwrap()
+                    .query_pairs()
+                    .find(|(key, _)| key == "state")
+                    .unwrap()
+                    .1
+                    .into_owned();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("GitHub runner should publish a browser URL")
+}
+
+async fn github_reports(orch: &Orchestrator, context: &AcceptedRequestContext) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT id FROM request_report_receipts WHERE attempt_id=?1",
+            (context.acceptance().attempt_id.clone(),),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn github_connect_stays_acting_until_credentials_then_reports_done_once() {
+    let orch = fixture().await;
+    let draft = github_connect_draft(&orch, "run").await;
+    let context = github_claim(&orch, &draft).await;
+    let other = github_connect_draft(&orch, "thread-run").await;
+    assert_ne!(draft.id, other.id);
+    assert_eq!(other.state, RequestState::Open);
+
+    let (started, exchange_started) = tokio::sync::oneshot::channel();
+    let (finish, exchanged) = tokio::sync::oneshot::channel();
+    let runner = cairn_common::task::spawn(github_run(
+        orch.clone(),
+        context.clone(),
+        std::time::Duration::from_secs(10),
+        |code| async move {
+            assert_eq!(code, "accepted-code");
+            started.send(()).unwrap();
+            exchanged.await.unwrap();
+            Ok(github_test_credentials())
+        },
+    ));
+
+    let state = github_browser_state(&orch, &draft).await;
+    assert!(
+        settings_change::return_github_connect(&orch, "wrong", "rejected".into())
+            .await
+            .unwrap_err()
+            .contains("no longer active")
+    );
+    assert_eq!(github_browser_state(&orch, &draft).await, state);
+    assert_eq!(
+        require_request(&orch, &draft.id).await.unwrap().state,
+        RequestState::Acting
+    );
+    assert!(github_reports(&orch, &context).await.is_empty());
+
+    let browser = cairn_common::task::spawn({
+        let orch = orch.clone();
+        let state = state.clone();
+        async move {
+            settings_change::return_github_connect(&orch, &state, "accepted-code".into()).await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), exchange_started)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        settings_change::return_github_connect(&orch, &state, "duplicate".into())
+            .await
+            .unwrap_err()
+            .contains("no longer active")
+    );
+    assert_eq!(
+        require_request(&orch, &draft.id).await.unwrap().state,
+        RequestState::Acting
+    );
+    assert_eq!(
+        settings_change::github_snapshot(&orch).await.unwrap().0["authorized"],
+        false
+    );
+    assert!(github_reports(&orch, &context).await.is_empty());
+
+    finish.send(()).unwrap();
+    browser.await.unwrap().unwrap();
+    assert_eq!(
+        settings_change::github_snapshot(&orch).await.unwrap().0["authorized"],
+        true
+    );
+    assert_eq!(
+        require_request(&orch, &draft.id).await.unwrap().state,
+        RequestState::Done
+    );
+    runner.await.unwrap().unwrap();
+    assert_eq!(github_reports(&orch, &context).await.len(), 1);
+    let stale = require_request(&orch, &other.id).await.unwrap();
+    assert_eq!(stale.state, RequestState::Withdrawn);
+    assert_eq!(stale.report.unwrap()["decision"], "stale");
+    assert!(settings_change::pending_github_connect(&orch, &draft.id).is_none());
+}
+
+#[tokio::test]
+async fn github_connect_reports_exchange_failure_timeout_and_cancel() {
+    for (mode, error) in [
+        ("exchange", "GitHub exchange refused"),
+        ("timeout", "GitHub connection timed out"),
+        ("cancel", "GitHub connection was cancelled"),
+    ] {
+        let orch = fixture().await;
+        let draft = github_connect_draft(&orch, "run").await;
+        let context = github_claim(&orch, &draft).await;
+        let timeout = if mode == "timeout" {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_secs(10)
+        };
+        let runner = cairn_common::task::spawn(github_run(
+            orch.clone(),
+            context.clone(),
+            timeout,
+            move |_| async move {
+                assert_eq!(mode, "exchange");
+                Err(error.to_owned())
+            },
+        ));
+        if mode != "timeout" {
+            let state = github_browser_state(&orch, &draft).await;
+            if mode == "cancel" {
+                assert!(
+                    settings_change::cancel_github_connect(&orch, "other-request")
+                        .await
+                        .is_err()
+                );
+                settings_change::cancel_github_connect(&orch, &draft.id)
+                    .await
+                    .unwrap();
+                assert_eq!(github_reports(&orch, &context).await.len(), 1);
+                assert!(settings_change::cancel_github_connect(&orch, &draft.id)
+                    .await
+                    .is_err());
+            } else {
+                assert_eq!(
+                    settings_change::return_github_connect(&orch, &state, "accepted-code".into())
+                        .await
+                        .unwrap_err(),
+                    error,
+                );
+            }
+        }
+        runner.await.unwrap().unwrap();
+        assert!(settings_change::pending_github_connect(&orch, &draft.id).is_none());
+        assert_eq!(
+            settings_change::github_snapshot(&orch).await.unwrap().0["authorized"],
+            false
+        );
+        let attempt = store::get_attempt_by_event(&orch.db.local, context.authorization_event_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt.outcome, Some(RequestAttemptOutcome::Failed));
+        assert_eq!(attempt.report.unwrap()["evidence"]["error"], error);
+        assert_eq!(github_reports(&orch, &context).await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn github_connect_recovers_an_interrupted_browser_wait() {
+    let orch = fixture().await;
+    let draft = github_connect_draft(&orch, "run").await;
+    let context = github_claim(&orch, &draft).await;
+    let runner = cairn_common::task::spawn(github_run(
+        orch.clone(),
+        context.clone(),
+        std::time::Duration::from_secs(10),
+        |_| async { panic!("the browser never returned") },
+    ));
+    let state = github_browser_state(&orch, &draft).await;
+    runner.abort();
+    assert!(runner.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        require_request(&orch, &draft.id).await.unwrap().state,
+        RequestState::Acting
+    );
+
+    for _ in 0..2 {
+        settings_change::recover_inline_settings_attempts(&orch)
+            .await
+            .unwrap();
+    }
+    let attempt = store::get_attempt_by_event(&orch.db.local, context.authorization_event_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.outcome, Some(RequestAttemptOutcome::Inconclusive));
+    assert_eq!(
+        attempt.report.unwrap()["evidence"]["error"],
+        "GitHub connection was interrupted. Check GitHub settings before trying again."
+    );
+    assert_eq!(github_reports(&orch, &context).await.len(), 1);
+    assert!(
+        settings_change::return_github_connect(&orch, &state, "late".into())
+            .await
+            .is_err()
+    );
+}
+
 #[derive(Clone, Default)]
 struct AccountsTrace {
     text: Arc<Mutex<String>>,
@@ -2200,13 +2490,219 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
     }
 }
 
+async fn accounts_after_sign_in(orch: &Orchestrator, id: &str) -> OperatorRequest {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let request = require_request(orch, id).await.unwrap();
+            if request.state != RequestState::Acting {
+                return request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn accounts_confirmation_enables_codex_and_waits_for_its_cli_before_sign_in() {
+    use crate::orchestrator::identity::tests::fixture_codex_credentials;
+    use cairn_models::managed::{
+        codex::CODEX,
+        testing::{installed_tools, package_for, pin_for},
+        Fetch, FetchError, ManagedTool, RefusingSource,
+    };
+    use cairn_models::subscription::testing::TempHomes;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct Download {
+        package: Vec<u8>,
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        proceed: Mutex<std::sync::mpsc::Receiver<bool>>,
+    }
+
+    impl Fetch for Download {
+        fn download(
+            &self,
+            _: &str,
+            dest: &std::path::Path,
+            _: u64,
+            _: &Arc<AtomicBool>,
+        ) -> Result<(), FetchError> {
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            if !self
+                .proceed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or(false)
+            {
+                return Err(FetchError::refused("fixture download refused"));
+            }
+            std::fs::write(dest, &self.package)
+                .map_err(|error| FetchError::refused(error.to_string()))
+        }
+    }
+
+    for mode in ["installed", "missing", "failed", "cancelled"] {
+        let folder = tempfile::tempdir().unwrap();
+        let homes = Arc::new(TempHomes::new(folder.path()));
+        let mut tools = installed_tools();
+        let (started, installing) = oneshot::channel();
+        let (proceed, download) = std::sync::mpsc::channel();
+        if mode != "installed" {
+            let version = CODEX.embedded().version;
+            let package = package_for(&CODEX, &version, &format!("echo 'codex-cli {version}'"));
+            let pin = pin_for(&CODEX, &version, &package);
+            tools.codex = Arc::new(
+                ManagedTool::new(
+                    &CODEX,
+                    folder.path().join("codex"),
+                    folder.path().join("bin"),
+                    Arc::new(RefusingSource),
+                    Arc::new(Download {
+                        package,
+                        started: Mutex::new(Some(started)),
+                        proceed: Mutex::new(download),
+                    }),
+                )
+                .with_embedded_pin(pin)
+                .prefer_embedded(true),
+            );
+        }
+        let codex = tools.codex.clone();
+        let (orch, _) = capturing_fixture_with_model_tools(homes.clone(), Some(tools)).await;
+        orch.update_settings(crate::models::UpdateSettings {
+            enabled_providers: Some(vec!["claude".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        let filed = settings_change::propose(
+            &orch,
+            &callback("run"),
+            cairn_uri::SettingsSection::Accounts,
+            &json!({
+                "wait": false,
+                "value": {"add": [{"apiProvider": "openai", "label": "Codex work", "auth": "sign_in"}]}
+            }),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .request;
+        assert_eq!(orch.enabled_providers(), ["claude"]);
+        assert_eq!(codex.installed().is_some(), mode == "installed");
+        assert!(orch.install_managed_cli("codex").is_err());
+
+        let id = filed.id.clone();
+        let (principal, appearance) = operator();
+        let claimed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            confirm_accounts_settings_change(
+                &orch,
+                &filed.id,
+                filed.revision,
+                filed.facts.as_ref().unwrap().version,
+                &principal,
+                &appearance,
+                vec![],
+            ),
+        )
+        .await
+        .expect("confirmation must return before the install or browser sign-in finishes");
+        assert_eq!(accepted(claimed).unwrap().state, RequestState::Acting);
+        if mode != "installed" {
+            tokio::time::timeout(Duration::from_secs(5), installing)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(orch.enabled_providers(), ["claude", "codex"]);
+            assert_eq!(
+                require_request(&orch, &id).await.unwrap().state,
+                RequestState::Acting
+            );
+            assert!(settings_change::pending_accounts_sign_in(&orch, &id)
+                .unwrap()
+                .is_none());
+            if mode == "cancelled" {
+                assert!(orch.cancel_managed_install("codex").unwrap());
+            }
+            proceed.send(mode != "failed").unwrap();
+        }
+        if mode == "failed" || mode == "cancelled" {
+            let reopened = accounts_after_sign_in(&orch, &id).await;
+            assert_eq!(reopened.state, RequestState::Open);
+            let report = reopened.report.unwrap();
+            let error = report["evidence"]["error"].as_str().unwrap();
+            assert!(
+                error.contains(if mode == "failed" {
+                    "fixture download refused"
+                } else {
+                    "cancelled"
+                }),
+                "{error}"
+            );
+            assert!(codex.installed().is_none());
+            assert!(settings_change::account_draft_rows(&orch).is_empty());
+            assert!(settings_change::pending_accounts_sign_in(&orch, &id)
+                .unwrap()
+                .is_none());
+            continue;
+        }
+
+        let pending = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(pending) =
+                    settings_change::pending_accounts_sign_in(&orch, &id).unwrap()
+                {
+                    break serde_json::to_value(pending).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pending["apiProvider"], "openai");
+        assert_eq!(orch.enabled_providers(), ["claude", "codex"]);
+        assert!(codex.installed().is_some());
+        assert_eq!(
+            require_request(&orch, &id).await.unwrap().state,
+            RequestState::Acting
+        );
+        let account = homes
+            .complete_codex(
+                &orch,
+                pending["loginId"].as_str().unwrap(),
+                fixture_codex_credentials(),
+            )
+            .unwrap();
+        assert_eq!(
+            accounts_after_sign_in(&orch, &id).await.state,
+            RequestState::Done
+        );
+        let rows = settings_change::account_draft_rows(&orch);
+        assert_eq!(rows[0].id, account.id);
+        assert_eq!(rows[0].label, "Codex work");
+    }
+}
+
 #[tokio::test]
 async fn accounts_sign_in_waits_for_the_bound_provider_session() {
     use cairn_models::subscription::{testing::TempHomes, SubmitCodeResult};
 
     let folder = tempfile::tempdir().unwrap();
     let homes = Arc::new(TempHomes::new(folder.path()));
-    let (orch, _) = capturing_fixture_with_subscriptions(homes).await;
+    let (orch, _) = capturing_fixture_with_model_tools(homes, None).await;
     for cancel in [true, false] {
         let filed = settings_change::propose(
             &orch,
@@ -2223,20 +2719,22 @@ async fn accounts_sign_in_waits_for_the_bound_provider_session() {
         .unwrap()
         .request;
         let id = filed.id.clone();
-        let runner = orch.clone();
         let (principal, appearance) = operator();
-        let confirm = cairn_common::task::spawn(async move {
+        let claimed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
             confirm_accounts_settings_change(
-                &runner,
+                &orch,
                 &filed.id,
                 filed.revision,
                 filed.facts.as_ref().unwrap().version,
                 &principal,
                 &appearance,
                 vec![],
-            )
-            .await
-        });
+            ),
+        )
+        .await
+        .expect("confirmation must return before the install or browser sign-in finishes");
+        assert_eq!(accepted(claimed).unwrap().state, RequestState::Acting);
         let pending = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(pending) =
@@ -2263,7 +2761,10 @@ async fn accounts_sign_in_waits_for_the_bound_provider_session() {
         let login_id = pending["loginId"].as_str().unwrap();
         if cancel {
             assert!(orch.subscriptions().cancel_sign_in(&orch, login_id));
-            let error = confirm.await.unwrap().unwrap_err();
+            let reopened = accounts_after_sign_in(&orch, &id).await;
+            assert_eq!(reopened.state, RequestState::Open);
+            let report = reopened.report.unwrap();
+            let error = report["evidence"]["error"].as_str().unwrap();
             assert!(error.contains("cancelled"), "{error}");
             assert!(settings_change::account_draft_rows(&orch).is_empty());
         } else {
@@ -2279,7 +2780,7 @@ async fn accounts_sign_in_waits_for_the_bound_provider_session() {
             let SubmitCodeResult::Connected { account } = submitted else {
                 panic!("the fixture must finish the exact pending sign-in");
             };
-            let finished = accepted(confirm.await.unwrap()).unwrap();
+            let finished = accounts_after_sign_in(&orch, &id).await;
             assert_eq!(finished.state, RequestState::Done);
             let rows = settings_change::account_draft_rows(&orch);
             assert_eq!(rows[0].id, account.id);
@@ -4935,7 +5436,7 @@ mod fenced_command_acceptance {
         assert_eq!(
             text,
             format!(
-                "Filed {uri} (fenced_command, open): waiting for the operator to accept it on studio. Its outcome wakes {} when it settles; read {uri} for its state, or withdraw it with patch {{withdraw:true}}.",
+                "Filed {uri} (fenced_command, open): waiting for the operator to accept it on studio. Its outcome wakes {} when it settles; read {uri} for its state, or withdraw it with patch {{withdraw:true}}.\nTimeout: 1 min.",
                 filer.home
             )
         );

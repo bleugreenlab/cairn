@@ -1161,7 +1161,7 @@ impl cairn_models::subscription::ModelHost for Orchestrator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::credentials::store;
     use crate::credentials::ProviderAccount;
@@ -1818,6 +1818,10 @@ fi"#,
             .get_credential_store()
             .expect("store is held in memory");
         assert_eq!(stored.config_dir, orch.config_dir);
+    }
+
+    pub(crate) fn fixture_codex_credentials() -> String {
+        codex_auth_json("fixture", "codex@example.invalid", "test-renewal")
     }
 
     fn codex_auth_json(chatgpt_account_id: &str, email: &str, refresh_token: &str) -> String {

@@ -1905,10 +1905,13 @@ async fn accept_inner(
                 }
                 _ => return Err("This settings draft does not take confirmation secrets".into()),
             };
+            let background = matches!(&bound, Bound::Accounts(_))
+                && settings_change::accounts_sign_in_requested(&frozen)?;
+            let (claimed, claim_recorded) = tokio::sync::oneshot::channel();
             let runner = orch.clone();
             // WHY: The database may commit the claim after the desktop disconnects.
             // The one-shot effect and its report must share that claim's lifetime.
-            cairn_common::task::spawn(async move {
+            let work = cairn_common::task::spawn(async move {
                 let claim_id = uuid::Uuid::new_v4().to_string();
                 let attempt =
                     store::accept_inline_settings_request(&runner.db.local, &envelope, &claim_id)
@@ -1920,6 +1923,10 @@ async fn accept_inner(
                     acceptance: envelope,
                     adapter,
                 };
+                if background {
+                    delivery::kick();
+                    let _ = claimed.send(());
+                }
                 match bound {
                     Bound::Accounts(keys) => {
                         settings_change::dispatch_account_edits(&runner, &context, &frozen, keys)
@@ -1932,11 +1939,12 @@ async fn accept_inner(
                         .await
                     }
                 }
-            })
-            .await
-            .map_err(|_| {
-                "Settings confirmation was interrupted. Check the saved settings before retrying."
-            })??;
+            });
+            if !background || claim_recorded.await.is_err() {
+                work.await.map_err(|_| {
+                    "Settings confirmation was interrupted. Check the saved settings before retrying."
+                })??;
+            }
             return Ok(AcceptOutcome::Accepted {
                 request: require_request(orch, id).await?,
             });
