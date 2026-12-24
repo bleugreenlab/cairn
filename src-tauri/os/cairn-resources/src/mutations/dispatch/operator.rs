@@ -266,7 +266,12 @@ mod tests {
         let general = "cairn://p/prj/general";
         let typed_body = "addressed directly to general";
         for (id, home, text, addressed_by) in [
-            ("incoming-general", general, "reply to general", "recent:outbound"),
+            (
+                "incoming-general",
+                general,
+                "reply to general",
+                "recent:outbound",
+            ),
             ("incoming-other", other, "reply to other", "recent:outbound"),
             ("incoming-typed", general, typed_body, "@prj/general"),
         ] {
