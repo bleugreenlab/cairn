@@ -236,13 +236,16 @@ fn a_self_reference_names_the_same_resource() {
 #[test]
 fn desktop_only_channel_settings_are_not_offered_to_an_agent() {
     let (short, full) = short_and_full(ResourceKind::Channels, &agent(None), None);
+    let action = "set the default project whose oldest open thread takes unaddressed phone text";
     assert!(
-        short.contains("not open to you (in the full contract): set a provider's purpose, set the default project"),
+        short.contains(&format!(
+            "not open to you (in the full contract): {action} (operator)"
+        )),
         "{short}"
     );
-    assert!(!short.contains("- set a provider's purpose"), "{short}");
+    assert!(!short.contains(&format!("- {action}")), "{short}");
     assert!(
-        full.contains("[set a provider's purpose (operator only, in the desktop app)]"),
+        full.contains(&format!("[{action} (operator only, in the desktop app)]")),
         "{full}"
     );
 }

@@ -90,12 +90,7 @@ fn parses_and_roundtrips_the_channels_tree() {
         "Telegram channels"
     );
 
-    assert_eq!(
-        parse_uri("cairn://channels/app"),
-        Some(CairnResource::ChannelsProvider {
-            provider: "app".into()
-        })
-    );
+    assert_eq!(parse_uri("cairn://channels/app"), None);
 
     let imessage = CairnResource::ChannelsConversation {
         provider: "imessage".into(),

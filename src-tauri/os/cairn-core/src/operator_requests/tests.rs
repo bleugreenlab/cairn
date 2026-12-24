@@ -1602,8 +1602,8 @@ async fn owned_settings_apply_the_revised_intent_at_its_reviewed_floor() {
         (
             SettingsSection::Channels,
             LocalUserVerification,
-            json!({"app":{"purpose":"Initial attention"}}),
-            json!({"app":{"purpose":"Operations alerts"}}),
+            json!({"imessage":{"to":"+15551234567"}}),
+            json!({"imessage":{"to":"+15551234568"}}),
         ),
         (
             SettingsSection::ServedApi,

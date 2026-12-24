@@ -759,7 +759,7 @@ async fn the_open_view_skips_the_resolved_statements() {
     );
 }
 
-const OPEN_VIEW_STATEMENTS: usize = 6;
+const OPEN_VIEW_STATEMENTS: usize = 5;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_random_sequence_of_writers_keeps_stored_equal_to_derived() {

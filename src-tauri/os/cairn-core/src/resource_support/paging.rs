@@ -125,6 +125,7 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::ChannelsProvider
         | K::ChannelsConversation
         | K::Operator
+        | K::OperatorTransport
         | K::ModelsClientMessages
         | K::NodeProgress
         | K::ProjectMetrics
