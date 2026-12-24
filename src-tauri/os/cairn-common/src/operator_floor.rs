@@ -1065,7 +1065,6 @@ pub const REMOTE_CLIENT_COMMANDS: &[(&str, RemoteClientScope, RemoteClientEffect
         ("send_thread_message", ThreadId("threadId"), WriteRecord),
         ("restart_node", ExecutionId, WriteRecord),
         ("merge_pr", ActionRunId, WriteRecord),
-        ("check_in_pr", ActionRunId, WriteRecord),
     ]
 };
 

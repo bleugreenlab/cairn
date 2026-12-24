@@ -256,9 +256,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::Settings
         | ResourceKind::SettingsSection
         | ResourceKind::ProjectSettings => NotIndexed(LIVE_STATE),
-        ResourceKind::MergeQueue => {
-            NotIndexed("A live projection of one project queue, not an authored record.")
-        }
         ResourceKind::ProjectMetric => NotIndexed(
             "Readings are numbers read live; what a metric measures is written in its issue and thread, which are indexed.",
         ),

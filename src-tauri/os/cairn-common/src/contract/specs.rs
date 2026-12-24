@@ -416,12 +416,12 @@ pub(crate) const NODE_DEFER_UNTIL: KeySpec = KeySpec::new(
 pub(crate) const PR_ARTIFACT_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
-    "PR artifact only: merge|close|refresh|publish|withdraw. Withdraw releases a matching queue entry without closing its PR or issue; only the operator, issue parent, or PR-owning job may withdraw, and only before publication is admitted.",
+    "PR artifact only: merge|close|refresh|publish.",
 );
 pub(crate) const NODE_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
-    "stop|defer|retry|merge|close|refresh|publish|withdraw — withdraw releases a matching merge-queue entry without closing the PR, before publication is admitted; defer (with until) holds the reminders a child node idle without handoff raises to its parent and, later, the operator; only a job off the node's own issue, or the operator, may defer it; retry starts a fresh publication attempt cycle on a failed `pr` action node only (published nodes use refresh); stop interrupts the node's active turn and parks the session warm (resumable, not a kill; cascades to child runs); merge|close|refresh|publish operate on the PR a `pr` action node produced; close abandons the attempt on the first call: it closes the PR, resolves its issue as closed (stopping the issue's live work) and retires the issue's branch, and the reply names the branch and head it retired; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing the work takes a successor issue; no route sets a PR aside while keeping its issue, because every close resolves it (mutually exclusive with confirmed)",
+    "stop|defer|retry|merge|close|refresh|publish — defer (with until) holds the reminders a child node idle without handoff raises to its parent and, later, the operator; only a job off the node's own issue, or the operator, may defer it; retry starts a fresh publication attempt cycle on a failed `pr` action node only (published nodes use refresh); stop interrupts the node's active turn and parks the session warm (resumable, not a kill; cascades to child runs); merge|close|refresh|publish operate on the PR a `pr` action node produced; close abandons the attempt on the first call: it closes the PR, resolves its issue as closed (stopping the issue's live work) and retires the issue's branch, and the reply names the branch and head it retired; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing the work takes a successor issue; no route sets a PR aside while keeping its issue, because every close resolves it (mutually exclusive with confirmed)",
 );
 pub(crate) const ATTACHMENT_ACTION: KeySpec = KeySpec::new(
     "action",

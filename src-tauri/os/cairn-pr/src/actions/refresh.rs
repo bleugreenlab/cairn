@@ -615,46 +615,6 @@ pub async fn observe_external_resolutions(orch: &Orchestrator, project_id: &str,
     }
 }
 
-async fn withdrawal_action(db: &LocalDb, mr: &MrContext, uri: &str) -> Option<String> {
-    use cairn_core::internal::orchestrator::merge_queue::ingress::{
-        matching_active_entry, EntryMatch,
-    };
-    use cairn_db::storage::merge_queue::{assess_withdrawal, Withdrawal};
-
-    let issue_id = mr.issue_id.as_deref()?;
-    let (source, _) = load_mr_branches(db, &mr.mr_id).await.ok()??;
-    let entry = matching_active_entry(db, &mr.project_id, issue_id, EntryMatch::Branch(&source))
-        .await
-        .ok()??;
-    match assess_withdrawal(db, &entry.id).await.ok()? {
-        Withdrawal::Withdrawn { .. } => Some(format!(
-            "\n- [withdraw]({uri}): patch with action:\"withdraw\" to release the branch freeze without closing the PR."
-        )),
-        Withdrawal::Publishing { batch_id } => Some(format!(
-            "\n- Withdrawal unavailable: publication was already admitted for batch {batch_id}."
-        )),
-        Withdrawal::AlreadyInactive(_) | Withdrawal::Unknown => None,
-    }
-}
-
-async fn queued_entry_for_mr(
-    db: &cairn_db::storage::LocalDb,
-    mr_id: &str,
-) -> Option<cairn_db::storage::merge_queue::QueueEntry> {
-    let issue_id = db
-        .query_opt_text(
-            "SELECT issue_id FROM merge_requests WHERE id = ?1",
-            (mr_id.to_string(),),
-        )
-        .await
-        .ok()
-        .flatten()?;
-    cairn_db::storage::merge_queue::active_entry_for_issue(db, &issue_id)
-        .await
-        .ok()
-        .flatten()
-}
-
 pub async fn pr_snapshot_for_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -794,9 +754,6 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     let (owner, repo) = get_owner_repo_for_pr(&pr_url, &repo_path)?;
     let auth = installation_authority(&orch.db.local, &owner).await?;
 
-    // WHY: read before the fetch, so a head-moved judgement never applies to an entry
-    // checked in while the fetch was in flight.
-    let queued = queued_entry_for_mr(&db, &mr_id).await;
     let http = &*orch.services.http;
     let mut pr_details = fetch_pr_via_api(http, &auth, &owner, &repo, pr_number).await?;
     let branches = load_mr_branches(&db, &mr_id).await.ok().flatten();
@@ -811,33 +768,6 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     } else {
         None
     };
-    if let (Some((source_branch, _)), PrState::Open, Some(entry)) =
-        (branches.as_ref(), &pr_details.state, queued.as_ref())
-    {
-        if entry.branch == *source_branch && entry.head_sha != pr_details.head_sha {
-            use cairn_core::internal::orchestrator::merge_queue::check_in;
-            match check_in::withdraw(
-                orch,
-                &mr_context.project_id,
-                &entry.id,
-                cairn_db::storage::merge_queue::WithdrawReason::HeadMoved,
-            )
-            .await
-            {
-                Ok(withdrawal) => log::info!(
-                    "merge queue: PR #{pr_number}'s head moved to {} off entry {} ({}): \
-                     {withdrawal:?}",
-                    pr_details.head_sha,
-                    entry.id,
-                    entry.head_sha
-                ),
-                Err(error) => log::info!(
-                    "merge queue: withdrawing entry {} after its head moved failed: {error}",
-                    entry.id
-                ),
-            }
-        }
-    }
     let view = StoreView::capture(&orch.jj_binary_path, &orch.config_dir, &repo_path);
     let mut conflict_observation = None;
     let (heads, conflict) = match branches.as_ref() {
@@ -1532,10 +1462,6 @@ pub async fn render_live_pr_section(
         Err(error) => {
             let mut out = format!("## Pull Request\n\n(failed to refresh: {error})\n");
             render_store_files(&mut out, &diff, diff_uri.as_deref(), diff_full);
-            if let Some(action) = withdrawal_action(&db, &mr_context, artifact_uri).await {
-                out.push_str("\n## actions\n");
-                out.push_str(&action);
-            }
             return Some(out);
         }
     };
@@ -1552,10 +1478,6 @@ pub async fn render_live_pr_section(
             artifact_uri,
             artifact_body,
         );
-        if let Some(action) = withdrawal_action(&db, &mr_context, artifact_uri).await {
-            out.push_str(&action);
-            out.push('\n');
-        }
         if let Some(note) = snapshot
             .conflict_observation
             .as_ref()
@@ -1752,9 +1674,6 @@ pub async fn render_live_pr_section(
 
     if matches!(cache.state, PrState::Open) {
         out.push_str(&open_pr_actions(artifact_uri, divergence.is_some()));
-        if let Some(action) = withdrawal_action(&db, &mr_context, artifact_uri).await {
-            out.push_str(&action);
-        }
     }
 
     Some(out)

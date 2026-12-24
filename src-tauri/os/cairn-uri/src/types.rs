@@ -1641,9 +1641,6 @@ pub enum CairnResource {
     ProjectSettings {
         project: String,
     },
-    MergeQueue {
-        project: String,
-    },
     /// Live local database read projection.
     Db,
     /// The rows of one table in the application database (read-only).
@@ -1904,7 +1901,6 @@ impl CairnResource {
             Self::SettingsSection { .. } => ResourceKind::SettingsSection,
             Self::Projects => ResourceKind::Projects,
             Self::ProjectSettings { .. } => ResourceKind::ProjectSettings,
-            Self::MergeQueue { .. } => ResourceKind::MergeQueue,
             Self::Project { .. } => ResourceKind::Project,
             Self::ProjectIssues { .. } => ResourceKind::ProjectIssues,
             Self::Posts => ResourceKind::Posts,

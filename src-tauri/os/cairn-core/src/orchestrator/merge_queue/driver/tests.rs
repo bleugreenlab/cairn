@@ -769,7 +769,7 @@ async fn platform_waits_recover_beyond_the_cap_and_rate_limit_notices_by_platfor
         .unwrap();
     assert_eq!(
         serde_json::from_str::<NoticePayload>(&windows.payload_json).unwrap().text,
-        "Merge queue: 2 queued entries have been waiting 5m+ for a host for windows (executor-windows-check@windows, windows-tests@windows). Read cairn:@/merge-queue for details."
+        "Merge queue: 2 queued entries have been waiting 5m+ for a host for windows (executor-windows-check@windows, windows-tests@windows)."
     );
     assert!(notices.iter().any(|item| item.subject_id == "macos"));
     for notice in notices {

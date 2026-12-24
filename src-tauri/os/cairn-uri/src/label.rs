@@ -301,7 +301,6 @@ impl CairnResource {
                 in_project(project, format!("message {}", handle_label(id)))
             }
             Self::ProjectSettings { project } => in_project(project, "settings"),
-            Self::MergeQueue { project } => in_project(project, "merge queue"),
             Self::ProjectIssues { project } => in_project(project, "issues"),
             Self::ProjectThreads { project } => in_project(project, "threads"),
             Self::ProjectPosts { project } => in_project(project, "posts"),

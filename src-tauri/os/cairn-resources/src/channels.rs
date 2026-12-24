@@ -837,9 +837,7 @@ pub async fn operator_write(
     mode: cairn_core::internal::callback::types::ChangeMode,
     payload: Option<serde_json::Value>,
 ) -> Result<String, String> {
-    if !matches!(parse_uri(target), Some(CairnResource::MergeQueue { .. })) {
-        channels_target(target)?;
-    }
+    channels_target(target)?;
     let item = cairn_core::internal::callback::types::ChangeItem {
         target: target.to_string(),
         mode,

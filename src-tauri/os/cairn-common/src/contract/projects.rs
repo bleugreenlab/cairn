@@ -777,24 +777,3 @@ pub(crate) const PROJECT_NOTICES_CONTRACT: ResourceContract = ResourceContract {
         example: "write({changes:[{target:\"cairn:@/notices\",mode:\"patch\",payload:{resource:\"cairn://executors/bgsrv-ub\",text:\"Draining for maintenance\"}}]})",
     }],
 };
-
-pub(crate) const MERGE_QUEUE_CONTRACT: ResourceContract = ResourceContract {
-    kind: ResourceKind::MergeQueue,
-    uri_template: "cairn://p/{project}/merge-queue",
-    name: "Merge queue",
-    description: "One project's live merge queue: active batches and check lanes, waiting entries, main incidents, and recent outcomes. The operator, the issue's current parent, or the owning builder may withdraw an active entry by its issue address",
-    read_projections: &[ProjectionSpec {
-        key: "format",
-        values: "json: the queue snapshot as one JSON object",
-    }],
-    related: NO_RELATED,
-    cross_actions: NO_CROSS_ACTIONS,
-    mutations: &[MutationSpec {
-        mode: ChangeMode::Patch,
-        required: &[KeySpec::new("withdraw", KeyType::Object, "{issue: canonical same-project issue URI}")],
-        optional: &[],
-        authority: Authority::Anyone,
-        label: "withdraw a queued issue",
-        example: "write({changes:[{target:\"cairn://p/PROJECT/merge-queue\",mode:\"patch\",payload:{withdraw:{issue:\"cairn://p/PROJECT/42\"}}}]})",
-    }],
-};

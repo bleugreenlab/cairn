@@ -291,8 +291,7 @@ impl Notice<'_> {
 
     fn next_steps(&self) -> &'static str {
         if self.branch_frozen {
-            "\nThe branch is still queued and frozen. To release it, use `action: \"withdraw\"` on \
-             `create-pr` or `cairn:@/merge-queue`."
+            "\nThe branch is still queued and frozen."
         } else if self.reason == reason::PIN_BUMP_RETURNED {
             "\nThe branch is no longer frozen. Bring it onto the base, re-request the pin and \
              contract verdicts at the new head, and merge again with precondition pinBump; or \
@@ -706,8 +705,6 @@ mod tests {
         };
         let queued = notice.next_steps();
         assert!(queued.contains("still queued and frozen"));
-        assert!(queued.contains(r#"action: "withdraw""#));
-        assert!(queued.contains("`create-pr` or `cairn:@/merge-queue`"));
         assert!(!queued.contains("no longer frozen"));
 
         notice.branch_frozen = false;

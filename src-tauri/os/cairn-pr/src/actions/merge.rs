@@ -297,18 +297,6 @@ pub async fn merge_pr_for_operator(
         .await
 }
 
-pub async fn check_in_pr_for_remote_operator(
-    orch: &Orchestrator,
-    job_id: &str,
-    appearance: &cairn_common::identity::AppearanceSnapshot,
-) -> Result<MergeReply, String> {
-    let mut attribution = super::PrResolutionAttribution::remote_client(appearance)?;
-    attribution.surface = "remote-client-check-in";
-    merge_pr_for_operator(orch, job_id, None, Some(attribution))
-        .await
-        .map_err(|error| format!("Remote check-in refused: {error}"))
-}
-
 pub async fn merge_pr_for_job_preserving_run(
     orch: &Orchestrator,
     job_id: &str,
@@ -357,24 +345,6 @@ async fn merge_pr_for_job_measured(
         .await
         .map_err(|e| e.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
-    let resolved_default = resolve_project_default_branch(
-        orch,
-        &merge_context.project_id,
-        &merge_context.default_branch,
-    )
-    .await?;
-    if let super::merge_queue_ingress::Route::Answered(answer) = super::merge_queue_ingress::route(
-        orch,
-        &db,
-        &merge_context,
-        &resolved_default,
-        attribution.as_ref(),
-        precondition,
-    )
-    .await
-    {
-        return answer;
-    }
     super::merge_metrics::identify(
         &merge_context.mr.mr_id,
         merge_context.mr.github_pr_number,
@@ -482,11 +452,6 @@ async fn merge_pr_for_job_past_barrier(
     let policy = HumanBaseMergePolicyReadState::from_stored(&stored_policy);
     let crosses_base = merge_context.target_branch == resolved_default;
     let gate = enforce_human_base_merge_policy(&policy, crosses_base);
-    if attribution.as_ref().is_some_and(|a| a.is_remote_check_in())
-        && matches!(gate, BaseMergeGate::Disabled | BaseMergeGate::NotApplicable)
-    {
-        return Err("The approval handoff changed while checking in. Retry the check-in.".into());
-    }
     let (journal_state, detail) = gate.journal();
     let attempt_id = journal_policy_gate_event(
         &db,

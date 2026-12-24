@@ -133,9 +133,6 @@ pub enum Surface {
     Builds {
         rebuild: Option<String>,
     },
-    MergeQueue {
-        project: String,
-    },
     /// Library › Browse, focused on `pack` when one is named.
     Packs {
         pack: Option<String>,
@@ -187,9 +184,6 @@ impl CairnResource {
             Self::Requests => Surface::Requests { request: None },
             Self::Request { id } => Surface::Requests {
                 request: Some(id.clone()),
-            },
-            Self::MergeQueue { project } => Surface::MergeQueue {
-                project: project.clone(),
             },
             Self::Rebuilds => Surface::Builds { rebuild: None },
             Self::Rebuild { id } => Surface::Builds {

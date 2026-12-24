@@ -159,21 +159,6 @@ fn note_replaced(summary: String, replaced: bool, index: usize, version: Option<
     }
 }
 
-pub(super) async fn withdraw_pr(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    job_id: &str,
-    dry_run: bool,
-) -> Result<String, String> {
-    use cairn_pr::actions::WithdrawalActor;
-    let writer = writer(orch, request).await?;
-    let actor = match &writer {
-        Writer::Operator => WithdrawalActor::Operator,
-        Writer::Run { job_id, .. } => WithdrawalActor::Job(job_id),
-    };
-    cairn_pr::actions::withdraw_pr_for_job(orch, job_id, actor, dry_run).await
-}
-
 async fn missing_payload(
     orch: &Orchestrator,
     index: usize,
@@ -274,18 +259,15 @@ pub(super) async fn dispatch(
                     build_failure(
                         index,
                         item,
-                        "payload.action must be a string (merge|close|refresh|publish|withdraw)",
+                        "payload.action must be a string (merge|close|refresh|publish)",
                     )
                 })?;
-                if !matches!(
-                    action,
-                    "merge" | "close" | "refresh" | "publish" | "withdraw"
-                ) {
+                if !matches!(action, "merge" | "close" | "refresh" | "publish") {
                     return Err(build_failure(
                         index,
                         item,
                         format!(
-                            "unknown PR action '{action}'; expected merge|close|refresh|publish|withdraw"
+                            "unknown PR action '{action}'; expected merge|close|refresh|publish"
                         ),
                     ));
                 }
@@ -305,49 +287,37 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                if action == "withdraw" {
-                    if !matches!(name.as_deref(), None | Some("create-pr")) {
-                        return Err(build_failure(
-                            index,
-                            item,
-                            "Withdraw is a PR artifact action.",
-                        ));
-                    }
-                    withdraw_pr(orch, request, &job_id, dry_run)
+                let db = orch.db.for_project(project).await;
+                let (mr_context, waited) =
+                    cairn_pr::resolve_artifact_pr_context(&db, &job_id, !dry_run)
                         .await
-                        .map_err(|error| build_failure(index, item, error))?
-                } else {
-                    let db = orch.db.for_project(project).await;
-                    let (mr_context, waited) =
-                        cairn_pr::resolve_artifact_pr_context(&db, &job_id, !dry_run)
-                            .await
-                            .map_err(|error| build_failure(index, item, error))?;
-                    let job_id = mr_context.job_id;
-                    let forge_refusal = |error: String| {
-                        let job_id = job_id.clone();
-                        async move {
-                            let caller = match writer(orch, request).await {
-                                Ok(Writer::Run { job_id, .. }) => Some(job_id),
-                                Ok(Writer::Operator) | Err(_) => None,
-                            };
-                            cairn_pr::actions::forge_wait::refused_for_unreachable_forge(
-                                orch,
-                                &job_id,
-                                caller.as_deref(),
-                                action,
-                                error,
-                            )
-                            .await
-                        }
-                    };
-                    let action_failure = |error: String| {
-                        let error = match waited.as_deref() {
-                            Some(note) => format!("{note}\n{error}"),
-                            None => error,
+                        .map_err(|error| build_failure(index, item, error))?;
+                let job_id = mr_context.job_id;
+                let forge_refusal = |error: String| {
+                    let job_id = job_id.clone();
+                    async move {
+                        let caller = match writer(orch, request).await {
+                            Ok(Writer::Run { job_id, .. }) => Some(job_id),
+                            Ok(Writer::Operator) | Err(_) => None,
                         };
-                        build_failure(index, item, error)
+                        cairn_pr::actions::forge_wait::refused_for_unreachable_forge(
+                            orch,
+                            &job_id,
+                            caller.as_deref(),
+                            action,
+                            error,
+                        )
+                        .await
+                    }
+                };
+                let action_failure = |error: String| {
+                    let error = match waited.as_deref() {
+                        Some(note) => format!("{note}\n{error}"),
+                        None => error,
                     };
-                    let action_summary = match action {
+                    build_failure(index, item, error)
+                };
+                let action_summary = match action {
                     "merge" => {
                         let method =
                             payload_str(payload, "method", &[]).map(|value| value.to_string());
@@ -436,15 +406,14 @@ pub(super) async fn dispatch(
                             index,
                             item,
                             format!(
-                                "unknown PR action '{other}'; expected merge|close|refresh|publish|withdraw"
+                                "unknown PR action '{other}'; expected merge|close|refresh|publish"
                             ),
                         ))
                     }
                 };
-                    match waited {
-                        Some(note) => format!("{note}\n{action_summary}"),
-                        None => action_summary,
-                    }
+                match waited {
+                    Some(note) => format!("{note}\n{action_summary}"),
+                    None => action_summary,
                 }
             } else if matches!(mode, ChangeMode::Patch) && payload.get("confirmed").is_some() {
                 let confirmed = payload.get("confirmed").and_then(|value| value.as_bool())

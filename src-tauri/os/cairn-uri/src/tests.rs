@@ -2815,12 +2815,13 @@ fn scoped_tools_round_trip_at_their_owner() {
 }
 
 #[test]
-fn merge_queue_is_a_single_project_address() {
-    let uri = build_merge_queue_uri("cairn");
-    assert_eq!(uri, "cairn://p/cairn/merge-queue");
-    assert_eq!(parse_uri(&uri).unwrap().kind(), ResourceKind::MergeQueue);
-    assert!(parse_uri(&format!("{uri}/entry")).is_none());
-    assert!(parse_uri(&format!("{uri}/batches/1")).is_none());
+fn retired_merge_queue_address_does_not_parse_as_a_thread() {
+    let uri = "cairn://p/cairn/merge-queue";
+    assert!(parse_uri(uri).is_none());
+    assert!(parse_uri(&format!("{uri}?format=json")).is_none());
+    assert!(parse_uri(&format!("{uri}/chat")).is_none());
+    assert!(parse_uri("cairn://p/cairn/threads/merge-queue").is_none());
+    assert!(crate::thread_name::validate_thread_name("merge-queue").is_err());
 }
 
 #[test]

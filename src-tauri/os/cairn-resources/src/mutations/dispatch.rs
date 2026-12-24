@@ -24,7 +24,6 @@ mod dev_launch_ticket;
 mod issues;
 mod labels;
 mod mcp;
-mod merge_queue;
 mod messages;
 mod metrics;
 mod models;
@@ -651,10 +650,6 @@ pub async fn dispatch_resource_change_under_store(
         })
     }
     .await?
-    {
-        summary
-    } else if let Some(summary) =
-        off_frame(|| merge_queue::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
     } else if let Some(summary) =

@@ -8,9 +8,6 @@ mod human_approval;
 mod landing_record;
 mod merge;
 mod merge_lanes;
-mod merge_queue_ingress;
-pub use merge_queue_ingress::{withdraw_pr_for_job, withdraw_queue_issue, WithdrawalActor};
-pub mod merge_queue_outcomes;
 pub(crate) use cairn_core::merge_requests::merge_metrics;
 mod pin_bump;
 mod readiness;
@@ -45,9 +42,8 @@ pub use landing_record::{
     reconcile_pending_landings, settle_github_after_landing, GitHubSettlement, LandingRecovery,
 };
 pub use merge::{
-    check_in_pr_for_remote_operator, merge_pr_for_job, merge_pr_for_job_preserving_run,
-    merge_pr_for_operator, parse_merge_precondition, reconcile_after_merge, MergePrecondition,
-    MergeReply,
+    merge_pr_for_job, merge_pr_for_job_preserving_run, merge_pr_for_operator,
+    parse_merge_precondition, reconcile_after_merge, MergePrecondition, MergeReply,
 };
 pub use readiness::{landing_readiness, LandingReadiness};
 pub use refresh::{refresh_pr_for_job, refresh_pr_for_job_live, render_live_pr_section};

@@ -39,6 +39,7 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "search",
     "services",
     "settings",
+    // WHY: stored links to the retired project resource must never parse as threads.
     "merge-queue",
     "skills",
     "symbols",

@@ -548,20 +548,6 @@ pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBum
     })
 }
 
-pub(crate) fn pin_bump_gate(
-    inputs: &PinBumpInputs,
-    submitted_head: &str,
-) -> Result<PinBumpEvidence, String> {
-    let evidence = evaluate(inputs).map_err(|refusal| format!("pinBump: {refusal}"))?;
-    if evidence.head_commit != submitted_head {
-        return Err(format!(
-            "pinBump: the branch head {} is not the submitted head {submitted_head}",
-            evidence.head_commit
-        ));
-    }
-    Ok(evidence)
-}
-
 struct Pin {
     object: serde_json::Map<String, serde_json::Value>,
     version: String,
@@ -1120,37 +1106,6 @@ pinBumps:
         assert!(
             detail.contains("codex-contract@macos=obs-codex-contract-macos (fresh)"),
             "{detail}"
-        );
-    }
-
-    #[test]
-    fn the_queue_gate_admits_only_a_verified_bump_at_the_submitted_head() {
-        let evidence = pin_bump_gate(&inputs(), HEAD).unwrap();
-        assert_eq!(
-            (evidence.head_commit.as_str(), evidence.base_commit.as_str()),
-            (HEAD, TIP)
-        );
-
-        let moved = pin_bump_gate(&inputs(), PARENT).unwrap_err();
-        assert!(
-            moved.starts_with("pinBump: the branch head") && moved.contains(PARENT),
-            "{moved}"
-        );
-
-        let mut unverified = inputs();
-        unverified.verdicts = Ok(Vec::new());
-        let missing = pin_bump_gate(&unverified, HEAD).unwrap_err();
-        assert!(missing.starts_with("pinBump: verdict missing"), "{missing}");
-
-        let mut foreign = inputs();
-        foreign.changed_files = Ok(vec![
-            change(PIN, "modified"),
-            change("src/lib.rs", "modified"),
-        ]);
-        let refused = pin_bump_gate(&foreign, HEAD).unwrap_err();
-        assert!(
-            refused.starts_with("pinBump: not a pin-only change"),
-            "{refused}"
         );
     }
 

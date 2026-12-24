@@ -87,10 +87,6 @@ impl PrResolutionAttribution {
         })
     }
 
-    pub fn is_remote_check_in(&self) -> bool {
-        self.actor_kind == "operator-remote" && self.surface == "remote-client-check-in"
-    }
-
     pub fn operator_ui() -> Self {
         Self {
             actor_kind: "operator-ui",

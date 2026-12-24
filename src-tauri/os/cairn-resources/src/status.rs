@@ -317,7 +317,6 @@ fn status_source(kind: K) -> StatusSource {
         | K::StoredSearch
         | K::Settings
         | K::SettingsSection
-        | K::MergeQueue
         | K::ProjectSettings => StatusSource::Unavailable(UnavailableReason::NotImplemented),
     }
 }

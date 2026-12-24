@@ -954,19 +954,6 @@ async fn resolve_pr_node_in_context(
             return Ok((false, SettlementReport::new(issue_resolution)));
         }
     }
-    if let (PrNodeResolution::Close, Some(issue_id)) =
-        (resolution, merge_context.issue_id.as_deref())
-    {
-        use cairn_core::internal::orchestrator::merge_queue::ingress;
-        ingress::withdraw_issue_logged(
-            orch,
-            &merge_context.project_id,
-            issue_id,
-            ingress::EntryMatch::Branch(&merge_context.source_branch),
-            cairn_db::storage::merge_queue::WithdrawReason::PullRequestClosed,
-        )
-        .await;
-    }
     let now = chrono::Utc::now().timestamp();
     if let Some(reservation) = reservation.as_deref() {
         reservation.step("claiming its merge request");

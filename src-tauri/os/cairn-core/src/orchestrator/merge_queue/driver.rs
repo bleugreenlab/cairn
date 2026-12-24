@@ -306,7 +306,7 @@ impl PlatformWaitGroup {
             ("entries", "have")
         };
         let lanes = self.lanes.iter().cloned().collect::<Vec<_>>().join(", ");
-        format!("Merge queue: {count} queued {entries} {verb} been waiting {grace}+ for a host for {platform} ({lanes}). Read cairn:@/merge-queue for details.")
+        format!("Merge queue: {count} queued {entries} {verb} been waiting {grace}+ for a host for {platform} ({lanes}).")
     }
 }
 

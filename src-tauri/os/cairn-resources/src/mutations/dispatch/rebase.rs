@@ -2021,11 +2021,6 @@ mod tests {
         assert!(behind.contains(&s.main_ahead), "{behind}");
         assert!(!behind.contains("already carries"), "{behind}");
 
-        let queue = crate::merge_queue::read(&s.orch, "proj", true)
-            .await
-            .unwrap();
-        assert!(queue.contains(&s.main_ahead), "{queue}");
-
         s.db.execute_script("UPDATE jobs SET base_branch='agent/parent' WHERE id='job-1';")
             .await
             .unwrap();
