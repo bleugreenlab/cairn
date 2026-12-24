@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use cairn_codec::objects::{ObjectReadLimits, ObjectStore};
@@ -10,8 +10,12 @@ use cairn_core::projects::impact::{self, ImpactView};
 use cairn_core_base::run_context::project_id_by_key;
 use cairn_core_base::storage::LocalDb;
 use cairn_impact::{
-    changed_symbols, preflight, BranchChange, Finding, Impact, ImpactRequest, ImpactedFile,
-    Preflight, ReasonKind, MAX_SEED_SYMBOLS,
+    changed_symbols, preflight, BranchChange, Finding, Impact, ImpactProfile, ImpactRequest,
+    ImpactedFile, Preflight, Reason, ReasonKind, MAX_CONTEXT_FILES, MAX_SEED_SYMBOLS,
+};
+use cairn_uri::{
+    build_issue_uri, build_node_artifact_uri_named, build_project_skill_uri,
+    build_project_tenet_uri, CairnResource,
 };
 use serde::Serialize;
 
@@ -22,9 +26,12 @@ const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
 const SEEDS_SHOWN: usize = 10;
 const HISTORY_LIMIT: Duration = Duration::from_secs(30);
+const MAX_INSTITUTIONAL: usize = 30;
+const ISSUE_LOOKBACK: i64 = 365 * 86_400;
 
 #[derive(Debug, PartialEq, Eq)]
 struct ImpactQuery {
+    profile: ImpactProfile,
     files: Option<Vec<String>>,
     symbols: Vec<String>,
     to: Option<String>,
@@ -35,6 +42,7 @@ struct ImpactQuery {
 
 fn parse_query(params: &[QueryParam], accepts_to: bool) -> Result<ImpactQuery, String> {
     let mut query = ImpactQuery {
+        profile: ImpactProfile::Check,
         files: None,
         symbols: Vec::new(),
         to: None,
@@ -114,6 +122,13 @@ fn parse_query(params: &[QueryParam], accepts_to: bool) -> Result<ImpactQuery, S
                         .to_string(),
                 )
             }
+            "profile" => {
+                query.profile = match value {
+                    "check" => ImpactProfile::Check,
+                    "explore" => ImpactProfile::Explore,
+                    _ => return Err(format!("Invalid profile '{value}'. Expected check or explore.")),
+                };
+            }
             "limit" => {
                 query.limit = value
                     .parse()
@@ -125,9 +140,9 @@ fn parse_query(params: &[QueryParam], accepts_to: bool) -> Result<ImpactQuery, S
             "format" => return Err(format!("Invalid format '{value}'. Expected json.")),
             other => {
                 let accepted = if accepts_to {
-                    "files, symbols, to, limit, format"
+                    "files, symbols, to, profile, limit, format"
                 } else {
-                    "files, symbols, limit, format"
+                    "files, symbols, profile, limit, format"
                 };
                 return Err(format!(
                     "Unsupported query parameter '{other}' for impact; accepted: {accepted}"
@@ -152,6 +167,16 @@ struct Change {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Answer {
+    profile: ImpactProfile,
+    #[serde(skip)]
+    deleted: BTreeSet<String>,
+    #[serde(skip)]
+    context_symbols: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    symbols: Vec<RankedSymbol>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    institutional: Vec<InstitutionalHit>,
+    tenet_partial: bool,
     graph_commit: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     newer_commit: Option<String>,
@@ -161,12 +186,40 @@ struct Answer {
     not_found: Vec<String>,
     not_in_change: Vec<String>,
     unreadable: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excluded: Vec<String>,
     truncated: bool,
     files: Vec<ImpactedFile>,
     preflight: Option<Preflight>,
 }
 
 #[derive(Debug, Serialize)]
+struct RankedSymbol {
+    name: String,
+    uri: String,
+    score: f64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstitutionalHit {
+    uri: String,
+    score: f64,
+    reason: Reason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pull_request: Option<PullRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PullRequest {
+    number: i64,
+    url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ChangeRange {
     label: String,
     base: String,
@@ -187,7 +240,7 @@ pub(super) async fn read_project_impact(
     } else {
         Some(project_change(orch, request, project, &project_id, query.to.as_deref()).await?)
     };
-    answer(orch, db, &project_id, query, change).await
+    answer(orch, request, db, (project, &project_id), query, change).await
 }
 
 async fn project_change(
@@ -248,6 +301,7 @@ async fn fork(repository: &std::path::Path, from: &str, to: &str) -> Result<Stri
 
 pub(super) async fn read_node_impact(
     orch: &Orchestrator,
+    request: &McpCallbackRequest,
     db: &LocalDb,
     node: NodeCoordinate<'_>,
     params: &[QueryParam],
@@ -284,18 +338,28 @@ pub(super) async fn read_node_impact(
         tip: range.tip_sha,
     };
     let project_id = project_id_by_key(db, project).await?;
-    answer(orch, db, &project_id, query, Some(change)).await
+    answer(
+        orch,
+        request,
+        db,
+        (project, &project_id),
+        query,
+        Some(change),
+    )
+    .await
 }
 
 async fn answer(
     orch: &Orchestrator,
+    request: &McpCallbackRequest,
     db: &LocalDb,
-    project_id: &str,
+    (project, project_id): (&str, &str),
     query: ImpactQuery,
     change: Option<Change>,
 ) -> Result<String, String> {
     let adjustments = query.adjustments.clone();
     let json = query.json;
+    let limit = query.limit;
     let (state, body) = match impact::current(orch, db, project_id).await? {
         ImpactView::Unavailable { reason } => {
             let body = format!("# Impact\n\nNo impact graph is available: {reason}.");
@@ -329,11 +393,35 @@ async fn answer(
                 None => None,
             };
             let visible = impact::readable(orch, &repo);
-            let answer = tokio::task::spawn_blocking(move || {
-                rank(&graph, newer, query, change.zip(left), &visible)
-            })
-            .await
-            .map_err(|error| format!("The impact task failed: {error}"))??;
+            let mut answer = {
+                let graph = graph.clone();
+                let visible = impact::readable(orch, &repo);
+                tokio::task::spawn_blocking(move || {
+                    rank(&graph, newer, query, change.zip(left), &visible)
+                })
+                .await
+                .map_err(|error| format!("The impact task failed: {error}"))??
+            };
+            if answer.profile == ImpactProfile::Explore {
+                enrich(
+                    db,
+                    (project, project_id),
+                    &graph,
+                    &visible,
+                    limit,
+                    &mut answer,
+                )
+                .await?;
+                let seeds = exploration_seeds(&answer);
+                impact::remember_exploration(
+                    orch,
+                    request,
+                    project_id,
+                    &seeds,
+                    answer.files.iter().map(|file| file.path.as_str()),
+                )
+                .await;
+            }
             let mut value = serde_json::to_value(&answer)
                 .map_err(|error| format!("Impact could not be serialized: {error}"))?;
             value["state"] = "ready".into();
@@ -375,10 +463,17 @@ fn rank(
                 .map_err(|error| error.to_string())
         })
         .transpose()?;
+    let deleted = changes
+        .iter()
+        .flatten()
+        .filter(|change| change.new_oid.is_none())
+        .map(|change| change.path.clone())
+        .collect();
     let changed: Option<BTreeSet<&str>> = changes
         .as_ref()
         .map(|changes| changes.iter().map(|file| file.path.as_str()).collect());
     let mut unreadable = Vec::new();
+    let mut excluded = Vec::new();
     let mut not_in_change = Vec::new();
     let seeds: Vec<String> = match query.files {
         Some(named) => named
@@ -393,6 +488,8 @@ fn rank(
                     .is_some_and(|files| !files.contains(path.as_str()))
                 {
                     not_in_change.push(path);
+                } else if !cairn_impact::is_code(&path) {
+                    excluded.push(path);
                 } else {
                     return Some(path);
                 }
@@ -402,7 +499,7 @@ fn rank(
         None => changed
             .into_iter()
             .flatten()
-            .filter(|path| visible(path))
+            .filter(|path| cairn_impact::is_code(path) && visible(path))
             .map(str::to_owned)
             .collect(),
     };
@@ -419,10 +516,12 @@ fn rank(
         Vec::new()
     };
     let Impact {
+        profile,
         files,
         missing,
         truncated,
     } = graph.query(&ImpactRequest {
+        profile: query.profile,
         changed_symbols: &automatic_symbols,
         symbols: &query.symbols,
         seeds: &seeds,
@@ -441,7 +540,11 @@ fn rank(
                 unjudged,
                 truncated,
             } => {
-                findings.retain(|found| visible(&found.file) && visible(&found.declaration.file));
+                findings.retain(|found| {
+                    [&found.file, &found.declaration.file]
+                        .into_iter()
+                        .all(|path| cairn_impact::is_code(path) && visible(path))
+                });
                 Preflight::Checked {
                     findings,
                     unjudged,
@@ -451,7 +554,18 @@ fn rank(
             other => other,
         }
     });
+    let context_symbols = query
+        .symbols
+        .into_iter()
+        .chain(automatic_symbols.into_iter().map(|symbol| symbol.name))
+        .collect();
     Ok(Answer {
+        profile,
+        deleted,
+        context_symbols,
+        symbols: Vec::new(),
+        institutional: Vec::new(),
+        tenet_partial: false,
         graph_commit: graph.commit().to_string(),
         newer_commit: newer,
         change: change.map(|(change, _)| ChangeRange {
@@ -466,10 +580,248 @@ fn rank(
         not_found: missing,
         not_in_change,
         unreadable,
+        excluded,
         truncated,
         files,
         preflight,
     })
+}
+
+fn exploration_seeds(answer: &Answer) -> Vec<String> {
+    if answer.seeds.is_empty() {
+        answer
+            .files
+            .iter()
+            .filter(|file| {
+                file.reasons
+                    .iter()
+                    .any(|reason| reason.kind == ReasonKind::SymbolRef)
+            })
+            .take(4)
+            .map(|file| file.path.clone())
+            .collect()
+    } else {
+        answer
+            .seeds
+            .iter()
+            .take(MAX_CONTEXT_FILES)
+            .cloned()
+            .collect()
+    }
+}
+
+async fn enrich(
+    db: &LocalDb,
+    (project, project_id): (&str, &str),
+    graph: &cairn_impact::ImpactGraph,
+    visible: &(dyn Fn(&str) -> bool + Sync),
+    limit: usize,
+    answer: &mut Answer,
+) -> Result<(), String> {
+    let now = chrono::Utc::now().timestamp();
+    let seeds = exploration_seeds(answer);
+    let edges = cairn_db::living_impact::ranked_adjacent(db, project_id, &seeds, now)
+        .await
+        .map_err(|error| error.to_string())?;
+    let baseline = answer
+        .files
+        .first()
+        .map_or(1.0, |file| file.score.max(0.01));
+    let mut support = BTreeMap::<String, (String, f64)>::new();
+    for edge in edges {
+        let (from, target) = match (seeds.contains(&edge.left), seeds.contains(&edge.right)) {
+            (true, false) => (edge.left, edge.right),
+            (false, true) => (edge.right, edge.left),
+            _ => continue,
+        };
+        if !visible(&target) || !graph.contains_code(&target) || answer.deleted.contains(&target) {
+            continue;
+        }
+        if support
+            .get(&target)
+            .is_none_or(|(_, weight)| *weight < edge.weight)
+        {
+            support.insert(target, (from, edge.weight));
+        }
+    }
+    for (path, (from, weight)) in support {
+        let gain = 0.15 * baseline * weight / (1.0 + weight);
+        let reason = Reason {
+            kind: ReasonKind::GapFill,
+            from: Some(from),
+            via: None,
+        };
+        if let Some(file) = answer.files.iter_mut().find(|file| file.path == path) {
+            file.score += gain;
+            file.reasons.truncate(2);
+            file.reasons.push(reason);
+        } else {
+            answer.files.push(ImpactedFile {
+                path,
+                score: gain,
+                reasons: vec![reason],
+            });
+        }
+    }
+    answer.files.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    answer.files.truncate(limit);
+
+    let mut symbols = BTreeMap::<String, f64>::new();
+    for file in &answer.files {
+        for reason in &file.reasons {
+            if let (ReasonKind::SymbolRef, Some(name)) = (reason.kind, &reason.via) {
+                let score = symbols.entry(name.clone()).or_default();
+                *score = score.max(file.score);
+            }
+        }
+    }
+    answer.symbols = symbols
+        .into_iter()
+        .map(|(name, score)| RankedSymbol {
+            uri: CairnResource::ProjectSymbols {
+                project: project.to_owned(),
+                symbol: Some(name.clone()),
+            }
+            .to_uri(),
+            name,
+            score,
+        })
+        .collect();
+    answer.symbols.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    answer.symbols.truncate(MAX_SEED_SYMBOLS);
+
+    let mut seen = BTreeSet::new();
+    let paths: Vec<_> = seeds
+        .iter()
+        .chain(answer.files.iter().map(|f| &f.path))
+        .filter(|path| seen.insert(path.as_str()))
+        .take(MAX_CONTEXT_FILES)
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let context = graph.context_terms(&paths, &answer.context_symbols);
+    let mut hits = BTreeMap::<String, InstitutionalHit>::new();
+    let mut insert = |hit: InstitutionalHit| {
+        if hits.get(&hit.uri).is_none_or(|old| hit.score > old.score) {
+            hits.insert(hit.uri.clone(), hit);
+        }
+    };
+    for (i, path) in paths.iter().enumerate() {
+        for row in cairn_db::file_history::recent_for_project(
+            db,
+            project_id,
+            path,
+            now - ISSUE_LOOKBACK,
+            6,
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        {
+            let age = now.saturating_sub(row.created_at).max(0) as f64;
+            let score = 3.0 / (1.0 + i as f64 / 8.0 + age / (90.0 * 86_400.0));
+            insert(InstitutionalHit {
+                uri: build_issue_uri(&row.project_key, row.issue_number),
+                score,
+                reason: Reason {
+                    kind: ReasonKind::Issue,
+                    from: Some(path.clone()),
+                    via: None,
+                },
+                pull_request: row.pr_number.map(|number| PullRequest {
+                    number,
+                    url: row.pr_url,
+                }),
+                plan: row.plan_node.map(|(seq, node)| {
+                    build_node_artifact_uri_named(
+                        &row.project_key,
+                        row.issue_number,
+                        seq,
+                        &node,
+                        Some("plan"),
+                    )
+                }),
+            });
+        }
+    }
+    const MAX_GENERAL_TENET_POSTINGS: usize = 12;
+    let tenet_context = context.clone();
+    let (postings, partial) = cairn_core::tenets::fold_approved_passages(
+        db,
+        project_id,
+        BTreeMap::new(),
+        move |postings, number, statement, rationale| {
+            for hit in tenet_context.matches(&format!("{statement}\n{rationale}")) {
+                let (_, numbers) = postings
+                    .entry(hit.via.clone())
+                    .or_insert_with(|| (hit.clone(), BTreeSet::new()));
+                if hit.via == hit.from {
+                    numbers.insert(number.to_string());
+                    if numbers.len() > MAX_INSTITUTIONAL {
+                        numbers.pop_last();
+                    }
+                } else if numbers.len() <= MAX_GENERAL_TENET_POSTINGS {
+                    numbers.insert(number.to_string());
+                }
+            }
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    answer.tenet_partial = partial;
+    for (hit, numbers) in postings.into_values() {
+        if hit.via != hit.from && numbers.len() > MAX_GENERAL_TENET_POSTINGS {
+            continue;
+        }
+        for number in numbers {
+            insert(InstitutionalHit {
+                uri: build_project_tenet_uri(project, &number),
+                score: hit.weight,
+                reason: Reason {
+                    kind: ReasonKind::Tenet,
+                    from: Some(hit.from.clone()),
+                    via: Some(hit.via.clone()),
+                },
+                pull_request: None,
+                plan: None,
+            });
+        }
+    }
+    for (path, hit) in graph.linked_documents(&context, visible) {
+        let uri = match path
+            .strip_prefix(cairn_impact::skill_path_prefix())
+            .and_then(|path| path.split_once('/'))
+        {
+            Some((id, "SKILL.md")) => build_project_skill_uri(project, id, &[]),
+            _ => format!("file:{path}"),
+        };
+        insert(InstitutionalHit {
+            uri,
+            score: hit.weight,
+            reason: Reason {
+                kind: ReasonKind::Doc,
+                from: Some(hit.from),
+                via: Some(hit.via),
+            },
+            pull_request: None,
+            plan: None,
+        });
+    }
+    answer.institutional = hits.into_values().collect();
+    answer
+        .institutional
+        .sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.uri.cmp(&b.uri)));
+    answer.institutional.truncate(limit.min(MAX_INSTITUTIONAL));
+    Ok(())
 }
 
 fn named(paths: &[String]) -> String {
@@ -532,6 +884,7 @@ fn render(answer: &Answer) -> String {
             "Not changed by this revision, so not ranked",
         ),
         (&answer.unreadable, "Not readable here, so not ranked"),
+        (&answer.excluded, "Not a code seed, so not ranked"),
     ] {
         if !paths.is_empty() {
             out.push_str(&format!("- {what}: {}\n", named(paths)));
@@ -577,6 +930,49 @@ fn render(answer: &Answer) -> String {
             file.path,
             file.score
         ));
+    }
+    if !answer.symbols.is_empty() {
+        out.push_str("\n## Symbols\n\n");
+        for symbol in &answer.symbols {
+            out.push_str(&format!("- `{}` {:.4}\n", symbol.uri, symbol.score));
+        }
+    }
+    if answer.profile == ImpactProfile::Explore {
+        out.push_str("\n## Institutional context\n\n");
+        if answer.tenet_partial {
+            out.push_str("The approved tenet scan reached its work limit. Some matching tenets may be missing.\n\n");
+        }
+        if answer.institutional.is_empty() {
+            out.push_str("No linked issues, tenets, or documents matched this neighborhood.\n");
+        }
+        for hit in &answer.institutional {
+            let from = hit.reason.from.as_deref().unwrap_or_default();
+            let via = hit
+                .reason
+                .via
+                .as_ref()
+                .map(|via| format!(" via `{via}`"))
+                .unwrap_or_default();
+            let pr = hit
+                .pull_request
+                .as_ref()
+                .map(|pr| match &pr.url {
+                    Some(url) => format!(" (PR [#{}]({url}))", pr.number),
+                    None => format!(" (PR #{})", pr.number),
+                })
+                .unwrap_or_default();
+            let plan = hit
+                .plan
+                .as_ref()
+                .map(|uri| format!(" (plan: `{uri}`)"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{}` {:.4}: {} for `{from}`{via}{pr}{plan}\n",
+                hit.uri,
+                hit.score,
+                hit.reason.kind.label()
+            ));
+        }
     }
     match &answer.preflight {
         None | Some(Preflight::NotApplicable) => {}

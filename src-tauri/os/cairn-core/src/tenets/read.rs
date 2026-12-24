@@ -629,6 +629,64 @@ pub async fn proposing_thread_id(
     .map_err(|error| format!("Failed to read tenet {key}: {error}"))
 }
 
+pub async fn fold_approved_passages<T: Send + 'static>(
+    db: &LocalDb,
+    project_id: &str,
+    mut state: T,
+    mut visit: impl FnMut(&mut T, i64, &str, &str) + Send + 'static,
+) -> DbResult<(T, bool)> {
+    const MAX_PASSAGES: usize = 4096;
+    const MAX_PASSAGE_BYTES: i64 = 256 * 1024;
+    const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+    let project_id = project_id.to_owned();
+    db.read(move |conn| {
+        Box::pin(async move {
+            let sql = format!(
+                "SELECT number,
+                        CASE WHEN length(CAST(statement AS BLOB)) <= ?3 THEN statement END,
+                        CASE WHEN length(CAST(COALESCE(rationale, '') AS BLOB)) <= ?3
+                             THEN COALESCE(rationale, '') END
+                 FROM {TABLE} INDEXED BY tenets_status WHERE project_id = ?1 AND status = ?2
+                 ORDER BY answered_at, rowid LIMIT ?4"
+            );
+            let mut rows = conn
+                .query(
+                    &sql,
+                    cairn_db::turso::params![
+                        project_id,
+                        TenetStatus::Approved.as_str(),
+                        MAX_PASSAGE_BYTES,
+                        (MAX_PASSAGES + 1) as i64
+                    ],
+                )
+                .await?;
+            let mut bytes = 0;
+            let mut partial = false;
+            for i in 0..=MAX_PASSAGES {
+                let Some(row) = rows.next().await? else {
+                    break;
+                };
+                if i == MAX_PASSAGES {
+                    return Ok((state, true));
+                }
+                let (Some(statement), Some(rationale)) = (row.opt_text(1)?, row.opt_text(2)?)
+                else {
+                    partial = true;
+                    continue;
+                };
+                bytes += statement.len() + rationale.len();
+                if bytes > MAX_TOTAL_BYTES {
+                    return Ok((state, true));
+                }
+                visit(&mut state, row.i64(0)?, &statement, &rationale);
+            }
+            Ok((state, partial))
+        })
+    })
+    .await
+}
+
 pub async fn get(db: &LocalDb, project_id: &str, number: i64) -> Result<Option<TenetView>, String> {
     let rows = db
         .query_all(
@@ -752,4 +810,42 @@ pub async fn pending_count(db: &LocalDb, project_id: &str) -> Result<i64, String
     )
     .await
     .map_err(|error| format!("Failed to count tenets: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tenets::testing::{fixture, PROJECT};
+
+    #[tokio::test]
+    async fn approved_passage_matches_survive_more_than_384_newer_approvals() {
+        let db = fixture("approved-passage-matches").await;
+        db.execute_script(
+            "WITH RECURSIVE numbers(n) AS (
+                VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 387
+             )
+             INSERT INTO tenets (
+                id, project_id, number, proposing_thread_id, statement, rationale,
+                status, verdict, answered_at, origin, proposer_principal_json, created_at, updated_at
+             )
+             SELECT 'tenet-' || n, 'p', n, 't-design', 'A standing decision',
+                    CASE WHEN n IN (1, 387) THEN 'See src/old.rs' END,
+                    CASE WHEN n = 387 THEN 'retired' ELSE 'approved' END,
+                    'yes', n, 'standing', '{}', n, n
+             FROM numbers;",
+        )
+        .await
+        .unwrap();
+
+        let (matches, partial) =
+            fold_approved_passages(&db, PROJECT, Vec::new(), |numbers, number, _, rationale| {
+                if rationale.contains("src/old.rs") {
+                    numbers.push(number);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(matches, vec![1]);
+        assert!(!partial);
+    }
 }

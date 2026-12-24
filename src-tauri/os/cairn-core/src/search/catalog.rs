@@ -228,6 +228,8 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
     ),
     never("Check observations and failures", Reason::Noise, &[t("instinct_shadow_predictions", "One row per sealed commit and model scored by the detached Instinct shadow worker, with its calibration and outcome.").ms(), t("check_result_observations", "One row per recorded check result, a check run at a commit with its verdict, phase timings and executor facts; written when a check run settles and its verdict is recorded.").ms().rows("cairn://p/PROJECT/check-observations/N"), t("check_test_results", "One row per test within a recorded check observation, with its status, duration and failure excerpt; written with its observation when a check run settles.")],
     ),
+    never("Living impact edges", Reason::Derived, &[t("living_impact_edges", "Bounded and decaying file-pair observations used by impact exploration.").secs()],
+    ),
     never("Main-incident evidence", Reason::Derived, &[t("main_incident_evidence", "One row per piece of evidence from a failed main-branch check, with its fingerprint, draft and the issue it was filed to; written by execution/main_incidents_store.rs when main check failures are ingested and filed.").secs()],
     ),
     never("Route decision feedback", Reason::Bookkeeping, &[t("route_decision_feedback", "One row per routing decision that sent or refused a message or wake to a thread, with its outcome and any later operator label or engagement; written by cairn-db route_feedback as decisions are swept and labelled.").secs()],

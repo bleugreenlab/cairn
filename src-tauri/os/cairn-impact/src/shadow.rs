@@ -51,11 +51,15 @@ pub fn shadow_context(
     let edited_file_count = changes.len();
     let eligible_file_count = changes
         .iter()
-        .filter(|edit| Language::for_path(&edit.path).is_some())
+        .filter(|edit| crate::is_code(&edit.path) && Language::for_path(&edit.path).is_some())
         .count();
     let edited: BTreeSet<_> = changes
         .iter()
-        .filter(|edit| Language::for_path(&edit.path).is_some() && visible(&edit.path))
+        .filter(|edit| {
+            crate::is_code(&edit.path)
+                && Language::for_path(&edit.path).is_some()
+                && visible(&edit.path)
+        })
         .map(|edit| edit.path.clone())
         .collect();
     let delta = store
@@ -87,6 +91,7 @@ pub fn shadow_context(
         .filter(|edit| edited.contains(&edit.path) && !commit_edited.contains(&edit.path));
     let symbols = changed_symbols(store, recent.chain(earlier), &limits);
     let impact = graph.query(&ImpactRequest {
+        profile: crate::ImpactProfile::Check,
         changed_symbols: &symbols,
         symbols: &[],
         seeds: &seeds,
@@ -99,7 +104,11 @@ pub fn shadow_context(
     })?;
     let mut preflight = preflight(graph, store, base, tip);
     if let Preflight::Checked { findings, .. } = &mut preflight {
-        findings.retain(|finding| visible(&finding.file) && visible(&finding.declaration.file));
+        findings.retain(|finding| {
+            [&finding.file, &finding.declaration.file]
+                .into_iter()
+                .all(|path| crate::is_code(path) && visible(path))
+        });
     }
     let mut neighbors = impact
         .files

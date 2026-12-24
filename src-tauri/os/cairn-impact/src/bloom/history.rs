@@ -35,14 +35,21 @@ pub struct ReplayConfig {
     pub half_life_days: f64,
     pub alpha: f64,
     pub cochange_max_files: usize,
+    #[cfg(test)]
     pub learned_max_files: usize,
     pub max_degree: usize,
     pub min_probability: f64,
+    #[cfg(test)]
     pub min_learned_weight: f64,
+    #[cfg(test)]
     pub decay: f64,
+    #[cfg(test)]
     pub co_touch: f64,
+    #[cfg(test)]
     pub omission: f64,
+    #[cfg(test)]
     pub surprise: f64,
+    #[cfg(test)]
     pub pruning: f64,
 }
 
@@ -52,21 +59,29 @@ impl ReplayConfig {
             self.half_life_days,
             self.alpha,
             self.min_probability,
+            #[cfg(test)]
             self.min_learned_weight,
+            #[cfg(test)]
             self.decay,
+            #[cfg(test)]
             self.co_touch,
+            #[cfg(test)]
             self.omission,
+            #[cfg(test)]
             self.surprise,
+            #[cfg(test)]
             self.pruning,
         ]
         .into_iter()
         .all(nonnegative)
             || self.half_life_days <= 0.0
             || self.alpha <= 0.0
-            || self.decay >= 1.0
-            || self.pruning > 1.0
             || self.min_probability > 1.0
         {
+            return Err(BloomError("invalid replay parameters".into()));
+        }
+        #[cfg(test)]
+        if self.decay >= 1.0 || self.pruning > 1.0 {
             return Err(BloomError("invalid replay parameters".into()));
         }
         Ok(())
@@ -79,14 +94,21 @@ impl Default for ReplayConfig {
             half_life_days: 90.0,
             alpha: 1.5,
             cochange_max_files: 50,
+            #[cfg(test)]
             learned_max_files: 50,
             max_degree: 60,
             min_probability: 0.01,
+            #[cfg(test)]
             min_learned_weight: 0.005,
+            #[cfg(test)]
             decay: 0.0015,
+            #[cfg(test)]
             co_touch: 0.35,
+            #[cfg(test)]
             omission: 1.6,
+            #[cfg(test)]
             surprise: 0.7,
+            #[cfg(test)]
             pruning: 0.05,
         }
     }
@@ -188,21 +210,27 @@ impl TryFrom<PersistedReplay> for Replay {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(test), derive(Default))]
 struct Weights {
     anchor: Option<i64>,
     counts: BTreeMap<String, f64>,
     pairs: Rows,
+    #[cfg(test)]
     learned: Rows,
+    #[cfg(test)]
     inverse_scale: f64,
 }
 
+#[cfg(test)]
 impl Default for Weights {
     fn default() -> Self {
         Self {
             anchor: None,
             counts: BTreeMap::new(),
             pairs: Rows::new(),
+            #[cfg(test)]
             learned: Rows::new(),
+            #[cfg(test)]
             inverse_scale: 1.0,
         }
     }
@@ -257,6 +285,7 @@ fn rename(rows: &mut Rows, r: &Rename) {
     }
 }
 
+#[cfg(test)]
 fn reinforce(rows: &mut Rows, touched: &BTreeSet<&str>, seeds: Option<&[String]>, rate: f64) {
     let Some(seeds) = seeds else { return };
     let seeds: BTreeSet<_> = seeds.iter().map(String::as_str).collect();
@@ -314,6 +343,7 @@ impl Weights {
                 *self.counts.entry(r.to.clone()).or_default() += w;
             }
             rename(&mut self.pairs, r);
+            #[cfg(test)]
             rename(&mut self.learned, r);
         }
     }
@@ -337,7 +367,18 @@ impl Weights {
                 }
             }
         }
-        let obs = &event.observations;
+        #[cfg(test)]
+        self.observe_learned(&event.observations, &touched, cfg);
+    }
+
+    #[cfg(test)]
+    fn observe_learned(
+        &mut self,
+        obs: &Observations,
+        touched: &BTreeSet<&str>,
+        cfg: &ReplayConfig,
+    ) {
+        let k = touched.len();
         self.inverse_scale /= 1.0 - cfg.decay;
         if self.inverse_scale > 1e6 {
             self.learned.retain(|_, row| {
@@ -355,20 +396,20 @@ impl Weights {
         let learned = &mut self.learned;
         let scale = self.inverse_scale;
         let co = scale * cfg.co_touch / ((k - 1) as f64).sqrt();
-        for &u in &touched {
-            for &v in &touched {
+        for &u in touched {
+            for &v in touched {
                 add(learned, u, v, co);
             }
         }
         reinforce(
             learned,
-            &touched,
+            touched,
             obs.plan_seeds.as_deref(),
             scale * cfg.omission,
         );
         reinforce(
             learned,
-            &touched,
+            touched,
             obs.issue_seeds.as_deref(),
             scale * cfg.surprise,
         );
@@ -508,7 +549,8 @@ impl Replay {
         })
     }
 
-    pub(crate) fn learned_rows(&self) -> impl Iterator<Item = (&str, Vec<(&str, f64)>)> {
+    #[cfg(test)]
+    fn learned_rows(&self) -> impl Iterator<Item = (&str, Vec<(&str, f64)>)> {
         let cfg = &self.config;
         self.weights.learned.iter().map(move |(u, row)| {
             let mut row: Vec<_> = row

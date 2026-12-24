@@ -4040,7 +4040,7 @@ async fn render_resource_body(
                 exec_seq,
                 node_id: &node_id,
             };
-            super::impact::read_node_impact(orch, db, node, &params).await
+            super::impact::read_node_impact(orch, request, db, node, &params).await
         })
         .await?,
         CairnResource::NodePreview { .. } | CairnResource::IssuePreview { .. } => {

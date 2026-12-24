@@ -50,13 +50,10 @@ fn rename(from: &str, to: &str) -> Rename {
     }
 }
 
-fn node(path: &str, exported: &[&str]) -> Node {
-    let names: Vec<String> = exported.iter().map(|s| (*s).into()).collect();
+fn node(path: &str) -> Node {
     Node {
         path: path.into(),
         crate_name: Some("one".into()),
-        symbols: names.clone(),
-        exported_symbols: names,
     }
 }
 
@@ -280,10 +277,6 @@ impl Tree {
             .collect()
     }
 
-    fn graph(&self, replay: &Replay) -> Graph {
-        Graph::build(self.nodes(), self.edges(), replay, Fusion::default()).unwrap()
-    }
-
     fn base(&self, replay: &Replay) -> BaseGraph {
         BaseGraph::build(self.nodes(), self.edges(), replay, Fusion::default()).unwrap()
     }
@@ -312,23 +305,9 @@ fn path_pool() -> Vec<String> {
 }
 
 fn random_node(rng: &mut Rng, path: &str) -> Node {
-    let symbols: Vec<String> = [
-        "parseTree",
-        "parse_tree",
-        "load_index",
-        "tiny",
-        "RenderAll",
-        "fold_rows",
-    ]
-    .into_iter()
-    .filter(|_| rng.chance(25))
-    .map(Into::into)
-    .collect();
     Node {
         path: path.into(),
         crate_name: [None, Some("one".into()), Some("two".into())][rng.below(3)].clone(),
-        exported_symbols: symbols.iter().filter(|_| rng.chance(80)).cloned().collect(),
-        symbols,
     }
 }
 
@@ -405,18 +384,14 @@ fn random_change(rng: &mut Rng, tree: &Tree, pool: &[String]) -> (Tree, BranchOv
 fn random_seeds(rng: &mut Rng, pool: &[String], overlay: &BranchOverlay) -> Vec<Seed> {
     (0..1 + rng.below(3))
         .map(|_| {
-            let (kind, value) = match rng.below(5) {
-                0 => (SeedKind::Crate, ["one", "two"][rng.below(2)]),
-                1 => (SeedKind::Symbol, ["parseTree", "fold_rows"][rng.below(2)]),
-                2 | 3 if !overlay.files.is_empty() => {
-                    let file = &overlay.files[rng.below(overlay.files.len())];
-                    (SeedKind::File, file.path.as_str())
-                }
-                _ => (SeedKind::File, pool[rng.below(pool.len())].as_str()),
+            let value = if !overlay.files.is_empty() && rng.chance(40) {
+                overlay.files[rng.below(overlay.files.len())].path.as_str()
+            } else {
+                pool[rng.below(pool.len())].as_str()
             };
             Seed {
                 weight: [0.0, 0.7, 1.0][rng.below(3)],
-                ..seed(kind, value)
+                ..seed(SeedKind::File, value)
             }
         })
         .collect()
@@ -448,18 +423,17 @@ fn overlay_queries_equal_full_builds() {
             ..QueryConfig::default()
         };
 
-        let plain = tree.graph(&state);
         let (changed, overlay) = random_change(&mut rng, &tree, &pool);
-        let fresh = changed.graph(&state);
+        let fresh = changed.base(&state);
         for _ in 0..4 {
             let seeds = random_seeds(&mut rng, &pool, &overlay);
-            let expected = outcome(plain.query(&seeds, query));
-            let unchanged = base.query_with_overlay(&BranchOverlay::default(), &seeds, query);
-            assert_eq!(outcome(base.query(&seeds, query)), expected, "case {case}");
+            let expected = outcome(base.query(&seeds, query));
+            let unchanged =
+                base.query_with_overlay(&BranchOverlay::default(), &seeds, query, |_| true);
             assert_eq!(outcome(unchanged), expected, "case {case}");
 
             let expected = outcome(fresh.query(&seeds, query));
-            let actual = base.query_with_overlay(&overlay, &seeds, query);
+            let actual = base.query_with_overlay(&overlay, &seeds, query, |_| true);
             ranked += usize::from(actual.as_ref().is_ok_and(|r| r.files.len() > 2));
             assert_eq!(outcome(actual), expected, "case {case} {overlay:?}");
         }
@@ -476,7 +450,7 @@ fn overlay_queries_equal_full_builds() {
         advanced += usize::from(actual.is_ok());
         assert_eq!(
             actual,
-            outcome(changed.graph(&state).query(&seeds, query)),
+            outcome(changed.base(&state).query(&seeds, query)),
             "case {case}"
         );
     }
@@ -488,74 +462,39 @@ fn empty_replay() -> Replay {
 }
 
 #[test]
-fn group_limits_apply_to_the_changed_tree() {
-    let state = empty_replay();
-    let shared = |i: usize| node(&format!("d{i}/file{i}.md"), &["shared_name"]);
-    let base = |n: usize| {
-        BaseGraph::build(
-            (0..n).map(shared).collect(),
-            vec![],
-            &state,
-            Fusion::default(),
-        )
-        .unwrap()
-    };
-    let hits = |base: &BaseGraph, overlay: &BranchOverlay| {
-        base.query_with_overlay(
-            overlay,
-            &[seed(SeedKind::File, "d0/file0.md")],
-            QueryConfig::default(),
-        )
-        .unwrap()
-        .files
-        .len()
-    };
-    let add = |i| BranchOverlay {
-        files: vec![shared(i)],
-        ..BranchOverlay::default()
-    };
-    let delete = BranchOverlay {
-        deleted: vec!["d1/file1.md".into()],
-        ..BranchOverlay::default()
-    };
-    assert_eq!(hits(&base(7), &add(7)), 7);
-    assert_eq!(hits(&base(8), &add(8)), 0);
-    assert_eq!(hits(&base(9), &delete), 7);
-    assert_eq!(hits(&base(2), &delete), 0);
-}
-
-#[test]
 fn deleted_files_disappear_and_added_files_recover_history() {
     let events = [event("a", DAY, &["kept.md", "gone.md", "new.md"])];
     let state = replay(&events, 2 * DAY, 30, &ReplayConfig::default()).unwrap();
     let base = BaseGraph::build(
-        vec![node("gone.md", &[]), node("kept.md", &[])],
+        vec![node("gone.md"), node("kept.md")],
         vec![WeightedEdge::new("kept.md", "gone.md", 1.0)],
         &state,
         Fusion::default(),
     )
     .unwrap();
     let overlay = BranchOverlay {
-        files: vec![node("new.md", &["fresh_symbol"])],
+        files: vec![node("new.md")],
         deleted: vec!["gone.md".into(), "never_existed.md".into()],
         structural: vec![],
     };
     let cfg = QueryConfig::default();
     let ranking = base
-        .query_with_overlay(&overlay, &[seed(SeedKind::Symbol, "fresh_symbol")], cfg)
+        .query_with_overlay(&overlay, &[seed(SeedKind::File, "new.md")], cfg, |_| true)
         .unwrap();
     assert_eq!(ranking.files.len(), 1);
     assert_eq!(ranking.files[0].path, "kept.md");
     let gone = [seed(SeedKind::File, "gone.md")];
     assert!(base.query(&gone, cfg).is_ok());
-    assert!(base.query_with_overlay(&overlay, &gone, cfg).is_err());
+    assert!(base
+        .query_with_overlay(&overlay, &gone, cfg, |_| true)
+        .is_err());
 }
 
 #[test]
 fn invalid_overlays_are_rejected() {
     let state = empty_replay();
     let mut base = BaseGraph::build(
-        vec![node("a", &[]), node("b", &[]), node("c", &[])],
+        vec![node("a"), node("b"), node("c")],
         vec![
             WeightedEdge::new("a", "b", 1.0),
             WeightedEdge::new("a", "b", 2.0),
@@ -578,7 +517,7 @@ fn invalid_overlays_are_rejected() {
     assert!(base.structural_edges("missing").is_empty());
 
     let overlay = |files: &[&str], deleted: &[&str], edges: &[(&str, &str, f64)]| BranchOverlay {
-        files: files.iter().map(|p| node(p, &[])).collect(),
+        files: files.iter().map(|p| node(p)).collect(),
         deleted: deleted.iter().map(|p| (*p).into()).collect(),
         structural: edges
             .iter()
@@ -599,7 +538,7 @@ fn invalid_overlays_are_rejected() {
         overlay(&["a"], &[], &[("a", "b", 1e308), ("a", "c", 1e308)]),
     ] {
         let seeds = [seed(SeedKind::File, "c")];
-        let result = base.query_with_overlay(&bad, &seeds, QueryConfig::default());
+        let result = base.query_with_overlay(&bad, &seeds, QueryConfig::default(), |_| true);
         assert!(result.is_err(), "{bad:?}");
         assert!(base.advance(&bad, &state).is_err(), "{bad:?}");
         assert_eq!(serde_json::to_string(&base).unwrap(), before);
@@ -611,7 +550,7 @@ fn corrupted_base_graphs_are_rejected() {
     let events = [event("a", DAY, &["a", "b", "x", "y"])];
     let state = replay(&events, 2 * DAY, 30, &ReplayConfig::default()).unwrap();
     let base = BaseGraph::build(
-        vec![node("a", &[]), node("b", &[])],
+        vec![node("a"), node("b")],
         vec![WeightedEdge::new("a", "b", 1.0)],
         &state,
         Fusion::default(),
@@ -629,11 +568,9 @@ fn corrupted_base_graphs_are_rejected() {
             ("/history_paths/0", json!("a")),
             ("/history_paths/0", json!("z")),
             ("/history_paths", json!(["x"])),
-            ("/history/0/0/0/0", json!(4)),
-            ("/history/0/0/0/0", json!(0)),
-            ("/history/0/0/0/1", json!(0.0)),
-            ("/history/1/0/0/1", json!(0.0001)),
-            ("/history/1/0/1/0", json!(3)),
+            ("/history/0/0/0", json!(4)),
+            ("/history/0/0/0", json!(0)),
+            ("/history/0/0/1", json!(0.0)),
             ("/max_degree", json!(1)),
             ("/fusion/cochange", json!(-1.0)),
         ],

@@ -415,6 +415,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     .budget(1_024),
     evict("check_result_cache", Eviction::OldCheckCache).budget(1_400),
     evict("instinct_shadow_predictions", Eviction::OldInstinctPredictions).budget(64),
+    owned_by(
+        "living_impact_edges",
+        "living_impact::observe",
+        "at most 1024 rows per project; observations prune rows inactive for 30 days",
+    ),
     evict("check_result_observations", Eviction::OldCheckObservations).budget(256),
     evict("check_requests", Eviction::SettledCheckRequests).budget(64),
     owned("check_request_payloads", "check_requests"),

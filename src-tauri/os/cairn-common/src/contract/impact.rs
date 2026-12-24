@@ -12,6 +12,11 @@ const SYMBOLS: ProjectionSpec = ProjectionSpec {
     values: "up to 32 comma-separated identifiers to rank from; a revision also supplies identifiers from its edited lines",
 };
 
+const PROFILE: ProjectionSpec = ProjectionSpec {
+    key: "profile",
+    values: "check (default) for code impact or explore for code and institutional context",
+};
+
 const FORMAT_JSON: ProjectionSpec = ProjectionSpec {
     key: "format",
     values: "json for the structured answer, whose state is ready, warming or unavailable (absent = Markdown)",
@@ -32,6 +37,7 @@ pub(crate) const PROJECT_IMPACT_CONTRACT: ResourceContract = ResourceContract {
             values: "revision whose change is ranked: branch, commit or change id, or node URI (default: the calling node's branch when neither files nor symbols is supplied)",
         },
         SYMBOLS,
+        PROFILE,
         LIMIT,
         FORMAT_JSON,
     ],
@@ -51,6 +57,7 @@ pub(crate) const NODE_IMPACT_CONTRACT: ResourceContract = ResourceContract {
             values: "comma-separated repository paths: rank only from these files of the branch's change",
         },
         SYMBOLS,
+        PROFILE,
         LIMIT,
         FORMAT_JSON,
     ],

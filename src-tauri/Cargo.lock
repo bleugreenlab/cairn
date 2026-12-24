@@ -1550,6 +1550,7 @@ version = "0.14.11"
 dependencies = [
  "cairn-codec",
  "cairn-common",
+ "cairn-config",
  "serde",
  "serde_json",
  "sha2 0.10.9",

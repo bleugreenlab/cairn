@@ -162,6 +162,7 @@ inference_verifications id:0o profile_id:0o profile_digest:0o pool_id:0o deploym
 ingress_endpoints id:0o channel_id:0o project_id:0o name:0o provider:0o topic:0o status:0o granted_at:0o created_at:0o revoked_at:0o url:0o rejected_count:0o orphaned_at:0o
 ingress_events id:0o endpoint_id:0o endpoint_name:0o project_id:0o relay_event_id:0o delivery_id:0o delivery_key:0o type:0o verification:0o sender_json:0o body:0o received_at:0o recorded_at:0o status:0o note:0o fact_id:0o
 integrity_sweep_state id:0o last_swept_at:0o
+living_impact_edges project_id:0o file_left:0o file_right:0o weight:0o observed_at:0o
 issue_criteria id:0o project_id:0o issue_id:0o metric_name:0o metric_id:0o recipient_thread_id:0o created_by:0o filed_recipe:0o filed_model:0o filed_effort:0o created_at_ms:0o updated_at_ms:0o edit_count:0o comparison:0o threshold:0o within_seconds:0o starts:0o min_n:0o confidence:0o first_comparison:0o first_threshold:0o first_within_seconds:0o state:0o reason:0o baseline_from_ms:0o baseline_to_ms:0o baseline_value:0o baseline_readings:0o baseline_failed:0o baseline_at_ms:0o frozen_at_ms:0o merge_commit:0o base_commit:0o live_at_raw:0o start_kind:0o recipe:0o model:0o start_at_ms:0o deadline_at_ms:0o metric_generation:0o judged_value:0o judged_readings:0o judged_failed:0o verdict_at_ms:0o
 issue_duplicate_resolutions issue_id:0o resolution_generation:0o owner_issue_id:0o recorded_at:0o
 issue_edit_provenance id:0v issue_id:0v actor_label:0v appearance_snapshot_json:0a created_at:0v

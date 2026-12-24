@@ -3,7 +3,6 @@ mod base;
 mod export;
 mod graph;
 mod history;
-mod lexical;
 
 pub use base::*;
 pub use graph::*;

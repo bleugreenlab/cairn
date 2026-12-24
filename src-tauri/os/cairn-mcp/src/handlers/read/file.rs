@@ -9,8 +9,6 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::git::file_targets::validate_read_path;
 use cairn_core_base::git::overlay::ProjectOverlayRegistry;
 use cairn_core_base::storage::render::ReadComposition;
-use cairn_core_base::storage::RowExt;
-use cairn_db::turso::params;
 use cairn_uri::{build_issue_uri, classify_uri, CairnResource};
 use serde::Serialize;
 
@@ -2373,6 +2371,19 @@ async fn produce_file_query_capturing(
                 ));
             }
 
+            if let Some(context) = branch_context
+                .as_ref()
+                .filter(|_| branch.is_none() && search.is_none() && response.shown_lines > 0)
+            {
+                cairn_core::projects::impact::observe_gap_read(
+                    orch,
+                    request,
+                    &context.project_id,
+                    &context.repo_path,
+                )
+                .await;
+            }
+
             let history = if let Some(ref mode) = issue_history {
                 let history =
                     get_file_issue_history(orch, &resolved_target.relative_path, mode).await;
@@ -2402,66 +2413,12 @@ async fn produce_file_query_capturing(
     }
 }
 
-struct FileIssueHistoryRow {
-    status: String,
-    additions: Option<i64>,
-    deletions: Option<i64>,
-    created_at: i64,
-    issue_number: i32,
-    issue_title: String,
-    project_key: String,
-    pr_number: Option<i64>,
-    pr_url: Option<String>,
-}
-
 async fn get_file_issue_history(
     orch: &Orchestrator,
     file_path: &str,
     mode: &IssueHistoryMode,
 ) -> String {
-    let normalized_path = file_path.trim_start_matches("./").trim_start_matches('/');
-    let rows = orch
-        .db
-        .local
-        .read(|conn| {
-            let normalized_path = normalized_path.to_string();
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "
-                        SELECT fc.status, fc.additions, fc.deletions, fc.created_at,
-                               i.number, i.title, p.key,
-                               mr.github_pr_number, mr.github_pr_url
-                        FROM file_changes fc
-                        JOIN jobs j ON fc.job_id = j.id
-                        JOIN issues i ON j.issue_id = i.id
-                        JOIN projects p ON i.project_id = p.id
-                        LEFT JOIN merge_requests mr ON mr.job_id = j.id
-                        WHERE fc.file_path = ?1
-                        ORDER BY fc.created_at DESC
-                        LIMIT 20
-                        ",
-                        params![normalized_path.as_str()],
-                    )
-                    .await?;
-
-                let mut history = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    history.push(FileIssueHistoryRow {
-                        status: row.text(0)?,
-                        additions: row.opt_i64(1)?,
-                        deletions: row.opt_i64(2)?,
-                        created_at: row.i64(3)?,
-                        issue_number: row.i64(4)? as i32,
-                        issue_title: row.text(5)?,
-                        project_key: row.text(6)?,
-                        pr_number: row.opt_i64(7)?,
-                        pr_url: row.opt_text(8)?,
-                    });
-                }
-                Ok(history)
-            })
-        })
+    let rows = cairn_db::file_history::for_file(&orch.db.local, file_path)
         .await
         .unwrap_or_default();
 
@@ -3292,6 +3249,80 @@ mod tests {
                 panic!("unexpected fence suspension")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn successful_project_file_read_records_only_new_exploration_gaps() {
+        let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
+            return;
+        };
+        let (orch, home) = grep_test_orch().await;
+        let repo = tempfile::tempdir().unwrap();
+        init_repo(repo.path());
+        write_file(repo.path(), "src/seed.rs", b"pub fn seed_function() {}\n");
+        write_file(repo.path(), "src/gap.rs", b"pub fn gap_function() {}\n");
+        commit_all(repo.path(), "fixture");
+        git(repo.path(), &["branch", "topic"]);
+        let jj = cairn_core_base::jj::environment(&bin, home.path());
+        let store = cairn_core_base::jj::project_store_dir(home.path(), repo.path());
+        cairn_core_base::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
+        let db = &orch.db.local;
+        let repo_path = repo.path().to_string_lossy().replace('\'', "''");
+        db.execute_script(format!(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+               VALUES ('p', 'default', 'P', 'prj', '{repo_path}', 'main', 1, 1);
+             INSERT INTO issues(id, project_id, number, title, created_at, updated_at)
+               VALUES ('i', 'p', 1, 'I', 1, 1);
+             INSERT INTO jobs(id, issue_id, project_id, branch, status, created_at, updated_at)
+               VALUES ('j', 'i', 'p', 'topic', 'running', 1, 1);
+             INSERT INTO runs(id, job_id, issue_id, project_id, status, created_at, updated_at)
+               VALUES ('r', 'j', 'i', 'p', 'running', 1, 1);"
+        )).await.unwrap();
+        let mut request = grep_request(home.path());
+        request.run_id = Some("r".to_owned());
+        request.callback_id = Some("explore".to_owned());
+        let seeds = ["src/seed.rs".to_string()];
+        cairn_core::projects::impact::remember_exploration(
+            &orch,
+            &request,
+            "p",
+            &seeds,
+            std::iter::empty(),
+        )
+        .await;
+        request.callback_id = Some("follow-up".to_owned());
+        for (path, expected) in [
+            ("src/missing.rs", None),
+            ("src/gap.rs", Some("gap_function")),
+            ("src/gap.rs", Some("gap_function")),
+        ] {
+            let payload = ReadFilePayload {
+                path: format!("file:{path}"),
+                issue_history: None,
+                offset: None,
+                limit: None,
+            };
+            let Produced::Segment(segment) = produce_file_segment(&orch, &request, &payload).await
+            else {
+                panic!("expected a file segment");
+            };
+            if let Some(expected) = expected {
+                assert!(segment.body.contains(expected), "{}", segment.body);
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let edges = cairn_db::living_impact::ranked_adjacent(db, "p", &seeds, now)
+            .await
+            .unwrap();
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        assert_eq!(edges[0].left, "src/gap.rs");
+        assert!(
+            edges[0].weight <= 1.0 && edges[0].weight > 0.99,
+            "{edges:?}"
+        );
     }
 
     #[tokio::test]

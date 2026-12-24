@@ -7,8 +7,7 @@ use cairn_codec::objects::ObjectStore;
 use serde::Serialize;
 
 use crate::facts::{
-    is_regular, limits, links, mentions_of, read_source, skeleton, Family, FileFacts, Link,
-    MAX_WORKERS,
+    is_regular, limits, links, mentions_of, read_source, skeleton, Family, FileFacts, MAX_WORKERS,
 };
 use crate::graph::{crate_edges, has_children, node, ImpactGraph};
 use crate::identifiers::{
@@ -16,6 +15,23 @@ use crate::identifiers::{
     MAX_SEED_SYMBOLS,
 };
 use crate::manifests::{is_manifest, join_name, parent, Layout};
+
+pub fn is_code(path: &str) -> bool {
+    !path.starts_with("docs/")
+        && !path.starts_with(crate::context::skill_path_prefix())
+        && !path.rsplit_once('.').is_some_and(|(_, extension)| {
+            [
+                "md", "markdown", "mdx", "rst", "adoc", "txt", "pdf", "png", "jpg", "jpeg", "gif",
+                "webp", "ico", "svg", "zip", "gz", "zst", "mp3", "mp4", "wav",
+            ]
+            .iter()
+            .any(|excluded| extension.eq_ignore_ascii_case(excluded))
+        })
+        && !matches!(
+            path.rsplit('/').next(),
+            Some("README" | "CHANGELOG" | "LICENSE" | "COPYING" | "NOTICE" | "AUTHORS")
+        )
+}
 
 const MAX_OVERLAY_FILES: usize = 400;
 const MAX_REASONS: usize = 3;
@@ -28,7 +44,16 @@ pub struct BranchChange<'a> {
     pub tip: &'a str,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImpactProfile {
+    #[default]
+    Check,
+    Explore,
+}
+
 pub struct ImpactRequest<'a> {
+    pub profile: ImpactProfile,
     pub seeds: &'a [String],
     pub symbols: &'a [String],
     pub changed_symbols: &'a [ChangedSymbol],
@@ -40,6 +65,7 @@ pub struct ImpactRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Impact {
+    pub profile: ImpactProfile,
     pub files: Vec<ImpactedFile>,
     pub missing: Vec<String>,
     pub truncated: bool,
@@ -66,8 +92,11 @@ pub struct Reason {
 pub enum ReasonKind {
     CoChange,
     Import,
-    NameOrTest,
     SymbolRef,
+    Issue,
+    Tenet,
+    Doc,
+    GapFill,
 }
 
 impl ReasonKind {
@@ -76,7 +105,10 @@ impl ReasonKind {
             Self::CoChange => "co-change",
             Self::Import => "import",
             Self::SymbolRef => "symbol reference",
-            Self::NameOrTest => "name or test link",
+            Self::Issue => "issue history",
+            Self::Tenet => "approved tenet",
+            Self::Doc => "document reference",
+            Self::GapFill => "follow-up read",
         }
     }
 }
@@ -84,17 +116,22 @@ impl ReasonKind {
 #[derive(Default)]
 pub(crate) struct Overlay {
     pub(crate) changes: BranchOverlay,
-    pub(crate) links: HashMap<String, Vec<Link>>,
+    #[cfg(test)]
+    pub(crate) links: HashMap<String, Vec<crate::facts::Link>>,
     identifiers: IdentifierIndex,
     replaced: BTreeSet<String>,
-    former: BTreeSet<String>,
     added: BTreeSet<String>,
     truncated: bool,
 }
 
 impl ImpactGraph {
     pub fn query(&self, request: &ImpactRequest<'_>) -> Result<Impact, String> {
-        let seeds: BTreeSet<&str> = request.seeds.iter().map(String::as_str).collect();
+        let seeds: BTreeSet<&str> = request
+            .seeds
+            .iter()
+            .map(String::as_str)
+            .filter(|path| is_code(path) && (request.visible)(path))
+            .collect();
         let overlay = match request.branch {
             Some(branch) => self.overlay(branch, &seeds)?,
             None => Overlay::default(),
@@ -118,7 +155,7 @@ impl ImpactGraph {
                 request
                     .changed_symbols
                     .iter()
-                    .filter(|symbol| (request.visible)(&symbol.path))
+                    .filter(|symbol| is_code(&symbol.path) && (request.visible)(&symbol.path))
                     .map(|symbol| (&symbol.name, Some(symbol.path.as_str()), symbol.declaration)),
             )
             .filter(|(name, _, _)| useful(name))
@@ -140,38 +177,30 @@ impl ImpactGraph {
         }
         let mut files = Vec::new();
         let remaining = request.limit.saturating_sub(symbol_files.len());
-        let mut top_k = request.limit;
-        while remaining > 0 && !known.is_empty() {
+        if remaining > 0 && !known.is_empty() {
             let ranking = self
                 .base
                 .query_with_overlay(
                     &overlay.changes,
                     &known,
                     QueryConfig {
-                        top_k,
+                        top_k: request.limit,
                         ..QueryConfig::default()
                     },
+                    |path| is_code(path) && (request.visible)(path),
                 )
                 .map_err(|error| error.to_string())?;
-            let exhausted = ranking.files.len() < top_k;
             files = ranking
                 .files
                 .into_iter()
-                .filter(|file| {
-                    !symbol_files.iter().any(|hit| hit.path == file.path)
-                        && (request.visible)(&file.path)
-                })
+                .filter(|file| !symbol_files.iter().any(|hit| hit.path == file.path))
                 .take(remaining)
                 .map(|file| ImpactedFile {
-                    reasons: self.reasons(&overlay, &file.path, file.contributions, request),
+                    reasons: self.reasons(file.contributions, request),
                     path: file.path,
                     score: file.score,
                 })
                 .collect();
-            if exhausted || files.len() == remaining {
-                break;
-            }
-            top_k = top_k.saturating_mul(4);
         }
         let offset = files.first().map_or(0.0, |file| file.score);
         for file in &mut symbol_files {
@@ -179,6 +208,7 @@ impl ImpactGraph {
         }
         symbol_files.append(&mut files);
         Ok(Impact {
+            profile: request.profile,
             files: symbol_files,
             missing: missing.into_iter().map(str::to_string).collect(),
             truncated: overlay.truncated,
@@ -221,9 +251,9 @@ impl ImpactGraph {
                 .collect();
             if paths.len() > MAX_POSTINGS
                 || (!grounded
-                    && !paths
-                        .iter()
-                        .any(|(path, definition)| *definition && (request.visible)(path)))
+                    && !paths.iter().any(|(path, definition)| {
+                        *definition && is_code(path) && (request.visible)(path)
+                    }))
                 || !seen.insert(name.clone())
             {
                 continue;
@@ -233,7 +263,7 @@ impl ImpactGraph {
             }
             let weight = weight / paths.len().max(1) as f64;
             for (path, definition) in paths {
-                if edited.contains(path) || !(request.visible)(path) {
+                if edited.contains(path) || !is_code(path) || !(request.visible)(path) {
                     continue;
                 }
                 let (score, reasons) = matches.entry(path).or_default();
@@ -276,8 +306,6 @@ impl ImpactGraph {
 
     fn reasons(
         &self,
-        overlay: &Overlay,
-        path: &str,
         mut contributions: Vec<Contribution>,
         request: &ImpactRequest<'_>,
     ) -> Vec<Reason> {
@@ -288,14 +316,12 @@ impl ImpactGraph {
             if hidden(&contribution.seed) || contribution.via.as_deref().is_some_and(hidden) {
                 continue;
             }
-            let (from, layer) = match (&contribution.via, contribution.second_layer) {
-                (Some(via), Some(layer)) => (via.as_str(), layer),
-                _ => (contribution.seed.as_str(), contribution.first_layer),
-            };
-            let kind = match layer {
-                Layer::Cochange | Layer::Learned => ReasonKind::CoChange,
-                Layer::Structural if self.imports(overlay, from, path) => ReasonKind::Import,
-                Layer::Structural => ReasonKind::NameOrTest,
+            let kind = match contribution
+                .second_layer
+                .unwrap_or(contribution.first_layer)
+            {
+                Layer::Cochange => ReasonKind::CoChange,
+                Layer::Structural => ReasonKind::Import,
             };
             let reason = Reason {
                 kind,
@@ -310,18 +336,6 @@ impl ImpactGraph {
             }
         }
         out
-    }
-
-    fn imports(&self, overlay: &Overlay, a: &str, b: &str) -> bool {
-        let links = |from: &str, to: &str| {
-            overlay
-                .links
-                .get(from)
-                .filter(|_| !overlay.former.contains(to))
-                .or_else(|| self.stored.files.get(from).map(|facts| &facts.links))
-                .is_some_and(|links| links.iter().any(|link| link.to == to))
-        };
-        links(a, b) || links(b, a)
     }
 
     pub(crate) fn importers_of(&self, path: &str) -> &[String] {
@@ -463,7 +477,7 @@ impl ImpactGraph {
                 identifiers.insert(path, &facts);
                 replaced.insert(path.clone());
             }
-            nodes.push(node(path, &facts, &layout));
+            nodes.push(node(path, &layout));
             links.insert(path.clone(), facts.links);
         }
         let mut structural: Vec<_> = links
@@ -507,10 +521,10 @@ impl ImpactGraph {
                 deleted: deleted.into_iter().collect(),
                 structural,
             },
+            #[cfg(test)]
             links,
             identifiers,
             replaced,
-            former,
             added,
             truncated,
         })

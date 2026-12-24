@@ -2,7 +2,6 @@ use crate::bloom::graph::{
     damp, fuse, index_paths, merge_strongest, rank, resolve_edges, sort_nodes, Edge, IdMap, Order,
     PreparedGraph, RawEdge, RawEntry, Shares, Topology,
 };
-use crate::bloom::lexical::{names, pair_weight, tested_paths, Kind, Lexicon};
 use crate::bloom::{
     nonnegative, BloomError, Fusion, Graph, Node, ObservationCoverage, QueryConfig, Ranking,
     Replay, Seed, SeedKind, WeightedEdge,
@@ -22,9 +21,6 @@ pub struct BranchOverlay {
 
 type Rows = Vec<Vec<(usize, f64)>>;
 
-const COCHANGE: usize = 0;
-const LEARNED: usize = 1;
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BaseInputs<'a> {
@@ -32,7 +28,7 @@ struct BaseInputs<'a> {
     structural: Cow<'a, [RawEdge]>,
 
     history_paths: Cow<'a, [String]>,
-    history: Cow<'a, [Rows; 2]>,
+    history: Cow<'a, Rows>,
     max_degree: usize,
     fusion: Fusion,
     cutoff: i64,
@@ -50,7 +46,6 @@ pub struct BaseGraph {
     fusion: Fusion,
 
     structural: Vec<RawEdge>,
-    lexicon: Lexicon,
 
     links: Rows,
     links_in: Rows,
@@ -58,11 +53,11 @@ pub struct BaseGraph {
     history_paths: Vec<String>,
     history_ids: HashMap<String, usize>,
 
-    history: [Rows; 2],
-    history_in: [Vec<Vec<usize>>; 2],
+    history: Rows,
+    history_in: Vec<Vec<usize>>,
     max_degree: usize,
-    indegree: Vec<[usize; 3]>,
-    damping: Vec<[f64; 3]>,
+    indegree: Vec<[usize; 2]>,
+    damping: Vec<[f64; 2]>,
 }
 
 impl Serialize for BaseGraph {
@@ -109,44 +104,26 @@ impl BaseInputs<'_> {
             return invalid("history paths");
         }
         let universe = nodes.len() + self.history_paths.len();
-        let path = |id: usize| match nodes.get(id) {
-            Some(node) => &node.path,
-            None => &self.history_paths[id - nodes.len()],
-        };
-        for (layer, rows) in self.history.iter().enumerate() {
-            if rows.len() != universe {
-                return invalid("history rows");
+        if self.history.len() != universe {
+            return invalid("history rows");
+        }
+        let mut last_row = vec![usize::MAX; universe];
+        for (u, row) in self.history.iter().enumerate() {
+            if row.len() > self.max_degree {
+                return invalid("history degree");
             }
-            let mut last_row = vec![usize::MAX; universe];
-            for (u, row) in rows.iter().enumerate() {
-                if layer == COCHANGE && row.len() > self.max_degree {
-                    return invalid("history degree");
-                }
-                for &(v, w) in row {
-                    if v >= universe
-                        || v == u
-                        || !nonnegative(w)
-                        || w == 0.0
-                        || std::mem::replace(&mut last_row[v], u) == u
-                    {
-                        return invalid("history edge");
-                    }
-                }
-
-                if layer == LEARNED
-                    && row.windows(2).any(|w| {
-                        w[0].1 < w[1].1 || (w[0].1 == w[1].1 && path(w[0].0) < path(w[1].0))
-                    })
+            for &(v, w) in row {
+                if v >= universe
+                    || v == u
+                    || !nonnegative(w)
+                    || w == 0.0
+                    || std::mem::replace(&mut last_row[v], u) == u
                 {
-                    return invalid("history order");
+                    return invalid("history edge");
                 }
             }
         }
-        let mix = [
-            self.fusion.structural,
-            self.fusion.cochange,
-            self.fusion.learned,
-        ];
+        let mix = [self.fusion.structural, self.fusion.cochange];
         if !mix.into_iter().all(nonnegative) {
             return Err(BloomError("invalid fusion weight".into()));
         }
@@ -165,33 +142,22 @@ impl TryFrom<BaseInputs<'_>> for BaseGraph {
         let history = input.history.into_owned();
         let history_paths = input.history_paths.into_owned();
 
-        let lexicon = Lexicon::new(&nodes);
-        let mut merged = lexicon.edges(&nodes, &index_paths(&nodes));
-        merged.extend_from_slice(&structural);
-        merge_strongest(&mut merged);
         let mut links = vec![Vec::new(); n];
         let mut links_in = vec![Vec::new(); n];
         let mut link_sums = vec![0.0; n];
-        let mut indegree = vec![[0; 3]; n];
-        for (u, v, w) in merged {
+        let mut indegree = vec![[0; 2]; n];
+        for &(u, v, w) in &structural {
             links[u].push((v, w));
             links_in[v].push((u, w));
             link_sums[u] += w;
             indegree[v][0] += 1;
         }
-        let mut history_in = [
-            vec![Vec::new(); history[0].len()],
-            vec![Vec::new(); history[1].len()],
-        ];
-        for (layer, rows) in history.iter().enumerate() {
-            for (u, row) in rows.iter().enumerate() {
-                for &(v, _) in row {
-                    history_in[layer][v].push(u);
-                }
-                if u < n {
-                    for (v, _) in selected(layer, row, input.max_degree, |v| v < n) {
-                        indegree[v][layer + 1] += 1;
-                    }
+        let mut history_in = vec![Vec::new(); history.len()];
+        for (u, row) in history.iter().enumerate() {
+            for &(v, _) in row {
+                history_in[v].push(u);
+                if u < n && v < n {
+                    indegree[v][1] += 1;
                 }
             }
         }
@@ -203,12 +169,13 @@ impl TryFrom<BaseInputs<'_>> for BaseGraph {
                 .iter()
                 .map(|&(v, w)| RawEntry::new(base_order(v), v, 0, w))
                 .collect();
-            for (layer, rows) in history.iter().enumerate() {
-                entries.extend(
-                    selected(layer, &rows[u], input.max_degree, |v| v < n)
-                        .map(|(v, w)| RawEntry::new(base_order(v), v, layer + 1, w)),
-                );
-            }
+            entries.extend(
+                history[u]
+                    .iter()
+                    .copied()
+                    .filter(|&(v, _)| v < n)
+                    .map(|(v, w)| RawEntry::new(base_order(v), v, 1, w)),
+            );
             let (row, row_shares) = fuse(entries, input.fusion, |v| damping[v])?;
             outgoing.push(row);
             shares.push(row_shares);
@@ -231,7 +198,6 @@ impl TryFrom<BaseInputs<'_>> for BaseGraph {
             shares,
             fusion: input.fusion,
             structural,
-            lexicon,
             links,
             links_in,
             link_sums,
@@ -244,26 +210,6 @@ impl TryFrom<BaseInputs<'_>> for BaseGraph {
             damping,
         })
     }
-}
-
-fn degree_cap(layer: usize, max_degree: usize) -> usize {
-    if layer == LEARNED {
-        max_degree
-    } else {
-        usize::MAX
-    }
-}
-
-fn selected<'a>(
-    layer: usize,
-    row: &'a [(usize, f64)],
-    max_degree: usize,
-    present: impl Fn(usize) -> bool + 'a,
-) -> impl Iterator<Item = (usize, f64)> + 'a {
-    row.iter()
-        .copied()
-        .filter(move |&(v, _)| present(v))
-        .take(degree_cap(layer, max_degree))
 }
 
 fn base_order(id: usize) -> Order {
@@ -290,13 +236,10 @@ impl BaseGraph {
         replay: &Replay,
         fusion: Fusion,
     ) -> Result<Self, BloomError> {
-        let candidates: [Vec<_>; 2] = [
-            replay.cochange_rows().collect(),
-            replay.learned_rows().collect(),
-        ];
+        let candidates: Vec<_> = replay.cochange_rows().collect();
         let mut ids = index_paths(&nodes);
         let mut history_paths = BTreeSet::new();
-        for (u, row) in candidates.iter().flatten() {
+        for (u, row) in &candidates {
             for path in std::iter::once(u).chain(row.iter().map(|(v, _)| v)) {
                 if !ids.contains_key(*path) {
                     history_paths.insert(*path);
@@ -307,17 +250,14 @@ impl BaseGraph {
         for (i, path) in history_paths.iter().enumerate() {
             ids.insert(path.clone(), nodes.len() + i);
         }
-        let history = candidates.map(|candidates| {
-            let mut rows = vec![Vec::new(); ids.len()];
-            for (u, row) in candidates {
-                rows[ids[u]] = row
-                    .into_iter()
-                    .filter(|&(_, w)| w != 0.0)
-                    .map(|(v, w)| (ids[v], w))
-                    .collect();
-            }
-            rows
-        });
+        let mut history = vec![Vec::new(); ids.len()];
+        for (u, row) in candidates {
+            history[ids[u]] = row
+                .into_iter()
+                .filter(|&(_, w)| w != 0.0)
+                .map(|(v, w)| (ids[v], w))
+                .collect();
+        }
         BaseInputs {
             nodes: Cow::Owned(nodes),
             structural: Cow::Owned(structural),
@@ -365,15 +305,17 @@ impl BaseGraph {
             return Vec::new();
         };
         let nodes = &self.graph.nodes;
-        let outgoing = self.links[id].iter().map(|&(v, _)| (id, v));
-        let incoming = self.links_in[id].iter().map(|&(u, _)| (u, id));
-        outgoing
-            .chain(incoming)
-            .filter_map(|(u, v)| {
-                let w = self.supplied_weight(u, v);
-                (w > 0.0).then(|| WeightedEdge::new(&nodes[u].path, &nodes[v].path, w))
-            })
+        self.links[id]
+            .iter()
+            .map(|&(v, w)| (id, v, w))
+            .chain(self.links_in[id].iter().map(|&(u, w)| (u, id, w)))
+            .map(|(u, v, w)| WeightedEdge::new(&nodes[u].path, &nodes[v].path, w))
             .collect()
+    }
+
+    #[cfg(test)]
+    pub fn edge_weights(&self, from: usize, to: usize) -> Option<[f64; 2]> {
+        self.graph.edge_weights(from, to)
     }
 
     #[cfg(test)]
@@ -386,22 +328,11 @@ impl BaseGraph {
         overlay: &BranchOverlay,
         seeds: &[Seed],
         cfg: QueryConfig,
+        eligible: impl Fn(&str) -> bool,
     ) -> Result<Ranking, BloomError> {
         let view = OverlayView::new(self, overlay)?;
-        let (files, crates) = rank(&view, seeds, cfg)?;
+        let (files, crates) = rank(&view, seeds, cfg, eligible)?;
         Ok(self.graph.ranking(files, crates))
-    }
-
-    fn supplied_weight(&self, u: usize, v: usize) -> f64 {
-        self.structural
-            .binary_search_by_key(&(u, v), |&(u, v, _)| (u, v))
-            .map_or(0.0, |i| self.structural[i].2)
-    }
-
-    fn link_weight(&self, u: usize, v: usize) -> f64 {
-        self.links[u]
-            .binary_search_by_key(&v, |&(v, _)| v)
-            .map_or(0.0, |i| self.links[u][i].1)
     }
 }
 
@@ -423,25 +354,6 @@ struct Change {
     new: f64,
 }
 
-struct Regrouped {
-    ids: HashMap<(Kind, String), usize>,
-    kinds: Vec<Kind>,
-
-    listed: IdMap<(usize, Vec<usize>)>,
-}
-
-impl Regrouped {
-    fn size(&self, lexicon: &Lexicon, group: usize) -> (Kind, usize) {
-        let base = lexicon.groups.get(group);
-        let kind = base.map_or_else(|| self.kinds[group - lexicon.groups.len()], |g| g.kind);
-        let size = base.map_or(0, |g| g.members.len());
-        match self.listed.get(&group) {
-            Some((before, after)) => (kind, size - before + after.len()),
-            None => (kind, size),
-        }
-    }
-}
-
 struct OverlayView<'a> {
     base: &'a BaseGraph,
     flags: Vec<u8>,
@@ -450,7 +362,7 @@ struct OverlayView<'a> {
     order: IdMap<Order>,
 
     changes: Vec<Change>,
-    damping: IdMap<[f64; 3]>,
+    damping: IdMap<[f64; 2]>,
 }
 
 impl<'a> OverlayView<'a> {
@@ -516,15 +428,13 @@ impl<'a> OverlayView<'a> {
                 nodes[u].path, nodes[v].path
             )));
         }
-        let mut shifts: IdMap<[isize; 3]> = IdMap::default();
+        let mut shifts: IdMap<[isize; 2]> = IdMap::default();
         view.relink(supplied, &toggled, &mut shifts);
-        for layer in [COCHANGE, LEARNED] {
-            view.reselect(layer, &toggled, &mut shifts);
-        }
+        view.update_history(&toggled, &mut shifts);
         for (id, shift) in shifts {
-            if shift != [0; 3] && view.has(id, PRESENT) {
-                let mut damping = base.damping.get(id).copied().unwrap_or([damp(0); 3]);
-                for layer in 0..3 {
+            if shift != [0; 2] && view.has(id, PRESENT) {
+                let mut damping = base.damping.get(id).copied().unwrap_or([damp(0); 2]);
+                for layer in 0..2 {
                     if shift[layer] != 0 {
                         let degree = base.indegree.get(id).map_or(0, |d| d[layer]);
                         damping[layer] = damp(degree.saturating_add_signed(shift[layer]));
@@ -562,23 +472,21 @@ impl<'a> OverlayView<'a> {
         &mut self,
         supplied: Vec<RawEdge>,
         toggled: &[usize],
-        shifts: &mut IdMap<[isize; 3]>,
+        shifts: &mut IdMap<[isize; 2]>,
     ) {
         let base = self.base;
-        let lexicon = &base.lexicon;
         let base_len = base.graph.nodes.len();
         let mut changes = Vec::new();
 
         let deleted = toggled.iter().copied().filter(|&id| id < base_len);
         let modified = self.files.keys().copied().filter(|&id| id < base_len);
-        let superseded: Vec<_> = deleted.chain(modified).collect();
         let remove = |from, to, old| Change {
             from,
             to,
             old,
             new: 0.0,
         };
-        for &id in &superseded {
+        for id in deleted.chain(modified) {
             changes.extend(base.links[id].iter().map(|&(v, w)| remove(id, v, w)));
             changes.extend(base.links_in[id].iter().map(|&(u, w)| remove(u, id, w)));
         }
@@ -589,113 +497,6 @@ impl<'a> OverlayView<'a> {
             new,
         };
         changes.extend(supplied.into_iter().map(|(u, v, w)| add(u, v, w)));
-
-        let mut regrouped = Regrouped {
-            ids: HashMap::new(),
-            kinds: Vec::new(),
-            listed: IdMap::default(),
-        };
-        for &id in &superseded {
-            for &group in &lexicon.memberships[id] {
-                regrouped.listed.entry(group).or_default().0 += 1;
-            }
-        }
-        let mut memberships: IdMap<Vec<usize>> = IdMap::default();
-        for (&id, node) in &self.files {
-            let mut membership = Vec::new();
-            for name in names(node) {
-                let group = lexicon.id(&name).unwrap_or_else(|| {
-                    let kind = name.0;
-                    let next = lexicon.groups.len() + regrouped.kinds.len();
-                    let group = *regrouped.ids.entry(name).or_insert(next);
-                    if group == next {
-                        regrouped.kinds.push(kind);
-                    }
-                    group
-                });
-                regrouped.listed.entry(group).or_default().1.push(id);
-                membership.push(group);
-            }
-            membership.sort_unstable();
-            memberships.insert(id, membership);
-        }
-        let lexical = |a: usize, b: usize| {
-            let groups = |id: usize| match memberships.get(&id) {
-                Some(groups) => groups.as_slice(),
-                None => &lexicon.memberships[id],
-            };
-            pair_weight((self.node(a), groups(a)), (self.node(b), groups(b)), |g| {
-                regrouped.size(lexicon, g)
-            })
-        };
-
-        let mut members: IdMap<Vec<usize>> = IdMap::default();
-        let mut reweighted = Vec::new();
-        for (&group, (_, after)) in &regrouped.listed {
-            let (kind, size) = regrouped.size(lexicon, group);
-            let before = lexicon.groups.get(group).map_or(&[][..], |g| &g.members);
-            let resized = size != before.len() && kind.links(before.len());
-            if !resized && !kind.links(size) {
-                continue;
-            }
-            let mut current: Vec<_> = before
-                .iter()
-                .copied()
-                .filter(|&id| !self.has(id, LISTED))
-                .collect();
-            if size != before.len() {
-                for (i, &a) in current.iter().enumerate() {
-                    reweighted.extend(current[i + 1..].iter().map(|&b| (a, b)));
-                }
-            }
-            if kind.links(size) {
-                current.extend(after);
-                members.insert(group, current);
-            }
-        }
-        reweighted.sort_unstable();
-        reweighted.dedup();
-        for (a, b) in reweighted {
-            let lexical = lexical(a, b);
-            for (from, to) in [(a, b), (b, a)] {
-                changes.push(Change {
-                    from,
-                    to,
-                    old: base.link_weight(from, to),
-                    new: lexical.max(base.supplied_weight(from, to)),
-                });
-            }
-        }
-        for (&id, node) in &self.files {
-            let mut partners: Vec<_> = memberships[&id]
-                .iter()
-                .filter_map(|group| members.get(group))
-                .flatten()
-                .copied()
-                .collect();
-            partners.extend(
-                tested_paths(&node.path)
-                    .0
-                    .iter()
-                    .filter_map(|p| self.id(p))
-                    .filter(|&id| self.has(id, PRESENT)),
-            );
-            partners.extend(
-                lexicon
-                    .tests
-                    .get(&node.path)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&id| self.has(id, PRESENT)),
-            );
-            partners.sort_unstable();
-            partners.dedup();
-            for other in partners.into_iter().filter(|&other| other != id) {
-                let weight = lexical(id, other);
-                changes.extend([add(id, other, weight), add(other, id, weight)]);
-            }
-        }
 
         changes.sort_by_key(|c| (c.from, c.to));
         changes.dedup_by(|next, kept| {
@@ -718,43 +519,23 @@ impl<'a> OverlayView<'a> {
         self.changes = changes;
     }
 
-    fn reselect(&mut self, layer: usize, toggled: &[usize], shifts: &mut IdMap<[isize; 3]>) {
+    fn update_history(&mut self, toggled: &[usize], shifts: &mut IdMap<[isize; 2]>) {
         let base = self.base;
         let base_len = base.graph.nodes.len();
-        let rows = &base.history[layer];
-        let cap = degree_cap(layer, base.max_degree);
-        let mut rescan = Vec::new();
-        for &id in toggled.iter().filter(|&&id| id < rows.len()) {
-            rescan.push(id);
-            for &u in &base.history_in[layer][id] {
-                if u >= base_len || self.has(u, TOGGLED) {
-                    continue;
-                }
-                self.flags[u] |= ROW;
-                if rows[u].len() > cap {
-                    rescan.push(u);
-                } else {
-                    let shift = if self.has(id, PRESENT) { 1 } else { -1 };
-                    shifts.entry(id).or_default()[layer + 1] += shift;
+        for &id in toggled.iter().filter(|&&id| id < base.history.len()) {
+            self.flags[id] |= ROW;
+            let shift = if self.has(id, PRESENT) { 1 } else { -1 };
+            for &u in &base.history_in[id] {
+                if u < base_len && !self.has(u, TOGGLED) {
+                    self.flags[u] |= ROW;
+                    shifts.entry(id).or_default()[1] += shift;
                 }
             }
-        }
-        rescan.sort_unstable();
-        rescan.dedup();
-        for u in rescan {
-            self.flags[u] |= ROW;
-            let (was, is) = (u < base_len, self.has(u, PRESENT));
-            let (mut old, mut new) = (0, 0);
-            for &(v, _) in &rows[u] {
-                let before = was && v < base_len && old < cap;
-                let after = is && self.has(v, PRESENT) && new < cap;
-                old += usize::from(before);
-                new += usize::from(after);
+            for &(v, _) in &base.history[id] {
+                let before = id < base_len && v < base_len;
+                let after = self.has(id, PRESENT) && self.has(v, PRESENT);
                 if before != after {
-                    shifts.entry(v).or_default()[layer + 1] += if after { 1 } else { -1 };
-                }
-                if (!was || old >= cap) && (!is || new >= cap) {
-                    break;
+                    shifts.entry(v).or_default()[1] += if after { 1 } else { -1 };
                 }
             }
         }
@@ -789,21 +570,7 @@ impl Topology for OverlayView<'_> {
                 .filter(|&id| self.has(id, PRESENT))
                 .into_iter()
                 .collect(),
-            #[cfg(not(test))]
             SeedKind::Symbol => return None,
-            #[cfg(test)]
-            SeedKind::Crate | SeedKind::Symbol => {
-                let listed = self.files.iter().filter(|(_, n)| match kind {
-                    SeedKind::Crate => n.crate_name.as_deref() == Some(value),
-                    _ => n.symbols.iter().any(|s| s == value),
-                });
-                let kept = self.base.graph.resolve(kind, value).unwrap_or_default();
-                kept.iter()
-                    .copied()
-                    .filter(|&id| !self.has(id, LISTED))
-                    .chain(listed.map(|(&id, _)| id))
-                    .collect()
-            }
         };
         (!ids.is_empty()).then_some(Cow::Owned(ids))
     }
@@ -839,13 +606,13 @@ impl Topology for OverlayView<'_> {
             .chain(changed)
             .map(|(v, w)| RawEntry::new(self.order(v), v, 0, w))
             .collect();
-        for (layer, rows) in base.history.iter().enumerate() {
-            if let Some(row) = rows.get(u) {
-                entries.extend(
-                    selected(layer, row, base.max_degree, |v| self.has(v, PRESENT))
-                        .map(|(v, w)| RawEntry::new(self.order(v), v, layer + 1, w)),
-                );
-            }
+        if let Some(row) = base.history.get(u) {
+            entries.extend(
+                row.iter()
+                    .copied()
+                    .filter(|&(v, _)| self.has(v, PRESENT))
+                    .map(|(v, w)| RawEntry::new(self.order(v), v, 1, w)),
+            );
         }
         fuse(entries, base.fusion, |v| {
             if self.has(v, COLUMN) {

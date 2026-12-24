@@ -276,6 +276,7 @@ address given.
 | Permission asks and decisions | `.../NODE/permissions/SEG` | Never: The transcript records what was done with the tool-input JSON. |
 | Check observations and failures | `cairn://p/P/check-observations/N` | Never: Per-run rows repeat failures; cairn/10227 tracks search by deduplicated signature. |
 | Main-incident evidence | the incident's issue | Never: Filed bodies are indexed as comments, and unfiled rows are pending work. |
+| Living impact edges | `cairn:@/impact?profile=explore` | Never: File pairs inform impact rankings and have no address of their own. |
 | Route decision feedback | the route's history | Never: Verdicts and sparse notes have no rendering address. |
 | Wake reasons | `.../NODE/wakes` | Never: Wake records hold scheduling metadata and SQL conditions. |
 | REPL exchanges | `.../NODE/repl/SLUG` | Never: Exchanges hold code and output, while the transcript holds the prose. |

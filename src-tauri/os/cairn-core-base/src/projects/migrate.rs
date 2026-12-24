@@ -319,6 +319,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("search_outbox", "source_id = ?1 OR source_id IN (SELECT id FROM issues WHERE project_id = ?1) OR source_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR source_id IN (SELECT id FROM runs WHERE project_id = ?1) OR source_id IN (SELECT id FROM events WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
     spec("check_result_observations", "project_id = ?1"),
     spec("instinct_shadow_predictions", "project_id = ?1"),
+    spec("living_impact_edges", "project_id = ?1"),
     // WHY: main_incident_source_retention_guard silently keeps an observation a pending source names,
     // so the reverse walk deletes sources first.
     spec("main_incident_sources", "project_id = ?1"),

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use cairn_common::home_retention::IMPACT_GRAPHS_DIR;
+use cairn_common::protocol::CallbackRequest;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_impact::ImpactGraph;
@@ -14,6 +15,20 @@ use crate::orchestrator::Orchestrator;
 use crate::projects::codemap::head_commit;
 
 const MAX_LOADED: usize = 4;
+const MAX_LEARNING_RUNS: usize = 128;
+const MAX_GAPS_PER_QUERY: usize = 12;
+const LEARNING_WINDOW: Duration = Duration::from_secs(300);
+
+struct Neighborhood {
+    at: Instant,
+    project: String,
+    db: Arc<LocalDb>,
+    seeds: Vec<String>,
+    covered: HashSet<String>,
+    cwd: String,
+    callback: Option<String>,
+    remaining: usize,
+}
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
 const FIRST_GRAPH_WAIT: Duration = Duration::from_secs(3);
@@ -40,6 +55,7 @@ impl Default for Slot {
 
 pub(crate) struct ImpactGraphs {
     slots: Mutex<HashMap<String, Slot>>,
+    neighborhoods: Mutex<HashMap<String, Neighborhood>>,
     building: Semaphore,
     settled: Notify,
     sweeping: AtomicBool,
@@ -49,6 +65,7 @@ impl Default for ImpactGraphs {
     fn default() -> Self {
         Self {
             slots: Mutex::default(),
+            neighborhoods: Mutex::default(),
             building: Semaphore::new(1),
             settled: Notify::new(),
             sweeping: AtomicBool::new(false),
@@ -199,11 +216,121 @@ pub async fn current(
     }
 }
 
-pub fn readable(orch: &Orchestrator, repo: &Path) -> impl Fn(&str) -> bool + Send + 'static {
+pub fn readable(orch: &Orchestrator, repo: &Path) -> impl Fn(&str) -> bool + Send + Sync + 'static {
     let config_dir = orch.config_dir.clone();
     let deny = crate::orchestrator::settings::sandbox_deny_read_paths(&config_dir);
     let repo = repo.to_path_buf();
     move |path| !crate::search::sources::files::refused(&config_dir, &deny, &repo, path)
+}
+
+pub async fn remember_exploration<'a>(
+    orch: &Orchestrator,
+    request: &CallbackRequest,
+    project_id: &str,
+    seeds: &[String],
+    offered: impl Iterator<Item = &'a str>,
+) {
+    let Ok((run, db)) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await
+    else {
+        return;
+    };
+    if run.project_id != project_id || request.cwd.is_empty() || request.cwd.len() > 4096 {
+        return;
+    }
+    let mut neighborhoods = orch
+        .impact_graphs
+        .neighborhoods
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    neighborhoods.retain(|_, n| n.at.elapsed() < LEARNING_WINDOW);
+    let seeds: Vec<_> = seeds
+        .iter()
+        .filter(|path| path.len() <= 1024)
+        .take(cairn_impact::MAX_CONTEXT_FILES)
+        .cloned()
+        .collect();
+    if seeds.is_empty() {
+        neighborhoods.remove(&run.run_id);
+        return;
+    }
+    if neighborhoods.len() == MAX_LEARNING_RUNS && !neighborhoods.contains_key(&run.run_id) {
+        if let Some(oldest) = neighborhoods
+            .iter()
+            .min_by_key(|(_, n)| n.at)
+            .map(|(key, _)| key.clone())
+        {
+            neighborhoods.remove(&oldest);
+        }
+    }
+    let covered = offered
+        .take(100)
+        .filter(|path| path.len() <= 1024)
+        .map(str::to_owned)
+        .chain(seeds.iter().cloned())
+        .collect();
+    neighborhoods.insert(
+        run.run_id,
+        Neighborhood {
+            at: Instant::now(),
+            project: run.project_id,
+            db,
+            seeds,
+            covered,
+            cwd: request.cwd.clone(),
+            callback: request.callback_id.clone(),
+            remaining: MAX_GAPS_PER_QUERY,
+        },
+    );
+}
+
+pub async fn observe_gap_read(
+    orch: &Orchestrator,
+    request: &CallbackRequest,
+    project_id: &str,
+    repo_path: &str,
+) {
+    let Some(run_id) = request.run_id.as_deref() else {
+        return;
+    };
+    if !cairn_impact::is_code(repo_path) || repo_path.len() > 1024 {
+        return;
+    }
+    let observation = {
+        let mut neighborhoods = orch
+            .impact_graphs
+            .neighborhoods
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(n) = neighborhoods.get_mut(run_id) else {
+            return;
+        };
+        if n.at.elapsed() >= LEARNING_WINDOW || n.remaining == 0 {
+            neighborhoods.remove(run_id);
+            return;
+        }
+        if n.cwd != request.cwd
+            || n.project != project_id
+            || n.covered.contains(repo_path)
+            || (n.callback.is_some() && n.callback == request.callback_id)
+        {
+            return;
+        }
+        n.covered.insert(repo_path.to_owned());
+        n.remaining -= 1;
+        (n.db.clone(), n.project.clone(), n.seeds.clone())
+    };
+    let (db, project, seeds) = observation;
+    if let Err(error) = cairn_db::living_impact::observe(
+        &db,
+        &project,
+        &seeds,
+        repo_path,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    {
+        tracing::debug!(%error, "could not record impact follow-up read");
+    }
 }
 
 fn graph_file(config_dir: &Path, project_id: &str) -> PathBuf {

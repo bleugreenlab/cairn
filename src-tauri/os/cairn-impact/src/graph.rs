@@ -7,6 +7,7 @@ use crate::bloom::{workspace_edges, BaseGraph, Fusion, Node, Replay, WeightedEdg
 use cairn_codec::objects::{ObjectStore, TreeEntryKind};
 use serde::{Deserialize, Serialize};
 
+use crate::context::{self, DocumentIndex, Documents};
 use crate::facts::{
     extract, is_regular, limits, mentions_of, read_source, Extract, Family, FileFacts, Mentions,
     MAX_NAMES,
@@ -16,7 +17,7 @@ use crate::identifiers::IdentifierIndex;
 use crate::manifests::{is_cargo, is_go, is_manifest, Layout, Manifests};
 use crate::HISTORY_DAYS;
 
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 5;
 const COMPRESSION: i32 = 3;
 
 #[derive(Serialize, Deserialize)]
@@ -24,6 +25,7 @@ pub(crate) struct Stored {
     pub commit: String,
     pub files: BTreeMap<String, FileFacts>,
     pub manifests: Manifests,
+    pub documents: Documents,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +58,8 @@ pub struct ImpactGraph {
     pub(crate) base: BaseGraph,
     pub(crate) history: History,
     pub(crate) identifiers: IdentifierIndex,
+    pub(crate) documents: DocumentIndex,
+    pub(crate) layout: Layout,
     pub(crate) importers: HashMap<String, Vec<String>>,
 }
 
@@ -73,12 +77,10 @@ pub(crate) fn has_children(files: &BTreeMap<String, FileFacts>, dir: &str) -> bo
         .is_some_and(|(path, _)| path.starts_with(&prefix))
 }
 
-pub(crate) fn node(path: &str, facts: &FileFacts, layout: &Layout) -> Node {
+pub(crate) fn node(path: &str, layout: &Layout) -> Node {
     Node {
         path: path.to_string(),
         crate_name: layout.crate_name(path),
-        symbols: facts.symbols.clone(),
-        exported_symbols: facts.exported.clone(),
     }
 }
 
@@ -94,8 +96,6 @@ pub(crate) fn crate_edges<'a>(
         .map(|path| Node {
             path: path.clone(),
             crate_name: None,
-            symbols: Vec::new(),
-            exported_symbols: Vec::new(),
         })
         .collect();
     workspace_edges(&nodes, &layout.dependencies)
@@ -124,6 +124,7 @@ impl ImpactGraph {
                 },
             );
         }
+        let documents = context::refresh_documents(&store, &files, None)?;
         let targets: Vec<_> = files
             .keys()
             .filter(|path| Family::of(path).is_some())
@@ -133,7 +134,7 @@ impl ImpactGraph {
             repo,
             commit,
             files,
-            manifests,
+            (manifests, documents),
             &targets,
             history::replayed(repo, commit)?,
             None,
@@ -205,6 +206,7 @@ impl ImpactGraph {
             }
         }
         let targets: Vec<_> = targets.into_iter().collect();
+        let documents = context::refresh_documents(&store, &files, Some(&self.stored))?;
         let replay = history::advanced(
             repo,
             self.history.replay()?.as_ref(),
@@ -215,7 +217,7 @@ impl ImpactGraph {
             repo,
             commit,
             files,
-            manifests,
+            (manifests, documents),
             &targets,
             replay,
             Some(identifiers),
@@ -226,7 +228,7 @@ impl ImpactGraph {
         repo: &Path,
         commit: &str,
         mut files: BTreeMap<String, FileFacts>,
-        manifests: Manifests,
+        (manifests, documents): (Manifests, Documents),
         targets: &[(String, Extract)],
         replay: Replay,
         mut identifiers: Option<IdentifierIndex>,
@@ -250,6 +252,7 @@ impl ImpactGraph {
             commit: commit.to_string(),
             files,
             manifests,
+            documents,
         };
         Self::assemble_with_index(stored, Arc::new(replay), identifiers)
     }
@@ -267,8 +270,8 @@ impl ImpactGraph {
         let layout = Layout::new(&stored.manifests);
         let nodes = stored
             .files
-            .iter()
-            .map(|(path, facts)| node(path, facts, &layout))
+            .keys()
+            .map(|path| node(path, &layout))
             .collect();
         let mut edges = crate_edges(stored.files.keys(), &layout);
         for (path, facts) in &stored.files {
@@ -299,8 +302,12 @@ impl ImpactGraph {
                 }
             }
         }
+        let documents = context::index(&stored.documents);
+        let layout = Layout::new(&stored.manifests);
         Self {
+            layout,
             stored,
+            documents,
             base,
             history,
             importers,
@@ -310,6 +317,10 @@ impl ImpactGraph {
 
     pub fn commit(&self) -> &str {
         &self.stored.commit
+    }
+
+    pub fn contains_code(&self, path: &str) -> bool {
+        crate::is_code(path) && self.stored.files.contains_key(path)
     }
 
     pub fn file_count(&self) -> usize {

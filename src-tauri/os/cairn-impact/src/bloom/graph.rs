@@ -1,6 +1,3 @@
-use crate::bloom::lexical::join;
-#[cfg(test)]
-use crate::bloom::{lexical::Lexicon, Replay};
 use crate::bloom::{nonnegative, BloomError, ObservationCoverage};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -11,10 +8,6 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub struct Node {
     pub path: String,
     pub crate_name: Option<String>,
-
-    pub symbols: Vec<String>,
-
-    pub exported_symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,7 +31,6 @@ impl WeightedEdge {
 pub struct Fusion {
     pub structural: f64,
     pub cochange: f64,
-    pub learned: f64,
 }
 
 impl Default for Fusion {
@@ -46,7 +38,6 @@ impl Default for Fusion {
         Self {
             structural: 0.08,
             cochange: 1.0,
-            learned: 0.35,
         }
     }
 }
@@ -56,16 +47,13 @@ impl Default for Fusion {
 pub enum Layer {
     Structural,
     Cochange,
-    Learned,
 }
 
-const LAYERS: [Layer; 3] = [Layer::Structural, Layer::Cochange, Layer::Learned];
+const LAYERS: [Layer; 2] = [Layer::Structural, Layer::Cochange];
 
 #[derive(Debug, Clone, Copy)]
 pub enum SeedKind {
     File,
-    #[cfg(test)]
-    Crate,
     Symbol,
 }
 
@@ -131,7 +119,7 @@ pub struct Ranking {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct Edge {
     pub(crate) to: usize,
-    weights: [f64; 3],
+    weights: [f64; 2],
     total: f64,
 }
 
@@ -238,16 +226,16 @@ pub(crate) fn damp(indegree: usize) -> f64 {
     (indegree as f64 + 1.0).powf(-0.35)
 }
 
-pub(crate) type Shares = [f64; 3];
+pub(crate) type Shares = [f64; 2];
 
 impl Edge {
     pub(crate) fn new(
         to: usize,
         shares: Shares,
-        damping: [f64; 3],
+        damping: [f64; 2],
         fusion: Fusion,
     ) -> Result<Self, BloomError> {
-        let mix = [fusion.structural, fusion.cochange, fusion.learned];
+        let mix = [fusion.structural, fusion.cochange];
         let weights = std::array::from_fn(|layer| shares[layer] * damping[layer] * mix[layer]);
         let total: f64 = weights.iter().sum();
         if !total.is_finite() {
@@ -260,10 +248,10 @@ impl Edge {
 pub(crate) fn fuse(
     mut entries: Vec<RawEntry>,
     fusion: Fusion,
-    damping: impl Fn(usize) -> [f64; 3],
+    damping: impl Fn(usize) -> [f64; 2],
 ) -> Result<(Vec<Edge>, Vec<Shares>), BloomError> {
     entries.sort_unstable_by_key(|e| (e.order, e.layer));
-    let mut row_sum = [0.0; 3];
+    let mut row_sum = [0.0; 2];
     for e in &entries {
         row_sum[e.layer] += e.weight;
     }
@@ -274,13 +262,9 @@ pub(crate) fn fuse(
     let mut row_shares = Vec::with_capacity(entries.len());
     for group in entries.chunk_by(|a, b| a.to == b.to) {
         let to = group[0].to;
-        let mut shares = [0.0; 3];
+        let mut shares = [0.0; 2];
         for e in group {
-            shares[e.layer] = if e.layer == 2 {
-                e.weight / (e.weight + 1.5)
-            } else {
-                e.weight / row_sum[e.layer]
-            };
+            shares[e.layer] = e.weight / row_sum[e.layer];
         }
         let edge = Edge::new(to, shares, damping(to), fusion)?;
         if edge.total > 0.0 {
@@ -305,10 +289,6 @@ pub struct PreparedGraph {
 pub struct Graph {
     pub(crate) nodes: Vec<Node>,
     ids: HashMap<String, usize>,
-    #[cfg(test)]
-    crates: BTreeMap<String, Vec<usize>>,
-    #[cfg(test)]
-    symbols: BTreeMap<String, Vec<usize>>,
     pub(crate) outgoing: Vec<Vec<Edge>>,
     pub(crate) cutoff: i64,
     pub(crate) since_days: u32,
@@ -317,63 +297,6 @@ pub struct Graph {
 }
 
 impl Graph {
-    #[cfg(test)]
-    pub fn build(
-        nodes: Vec<Node>,
-        structural: Vec<WeightedEdge>,
-        replay: &Replay,
-        fusion: Fusion,
-    ) -> Result<Self, BloomError> {
-        Self::from_prepared(Self::prepare(nodes, structural, replay, fusion)?)
-    }
-
-    #[cfg(test)]
-    pub fn prepare(
-        nodes: Vec<Node>,
-        structural: Vec<WeightedEdge>,
-        replay: &Replay,
-        fusion: Fusion,
-    ) -> Result<PreparedGraph, BloomError> {
-        let nodes = sort_nodes(nodes)?;
-        if ![fusion.structural, fusion.cochange, fusion.learned]
-            .into_iter()
-            .all(nonnegative)
-        {
-            return Err(BloomError("invalid fusion weight".into()));
-        }
-        let ids = index_paths(&nodes);
-        let resolve = |edges: &[WeightedEdge]| resolve_edges(edges, |p| ids.get(p).copied());
-        let mut structural = resolve(&structural)?;
-        structural.extend(Lexicon::new(&nodes).edges(&nodes, &ids));
-        let paths = nodes.iter().map(|n| n.path.as_str()).collect();
-        let (co, learned) = replay.raw_layers(&paths);
-        let mut rows: Vec<Vec<RawEntry>> = nodes.iter().map(|_| Vec::new()).collect();
-        let mut indegree = vec![[0; 3]; nodes.len()];
-        for (layer, mut edges) in [structural, resolve(&co)?, resolve(&learned)?]
-            .into_iter()
-            .enumerate()
-        {
-            merge_strongest(&mut edges);
-            for (u, v, w) in edges {
-                rows[u].push(RawEntry::new((v, 0), v, layer, w));
-                indegree[v][layer] += 1;
-            }
-        }
-        let damping: Vec<_> = indegree.into_iter().map(|d| d.map(damp)).collect();
-        let outgoing = rows
-            .into_iter()
-            .map(|row| fuse(row, fusion, |v| damping[v]).map(|(row, _)| row))
-            .collect::<Result<_, _>>()?;
-        Ok(PreparedGraph {
-            nodes,
-            outgoing,
-            cutoff: replay.cutoff,
-            since_days: replay.since_days,
-            causal_tip: replay.causal_tip.clone(),
-            observations: replay.coverage.clone(),
-        })
-    }
-
     pub fn from_prepared(input: PreparedGraph) -> Result<Self, BloomError> {
         let PreparedGraph {
             nodes,
@@ -401,27 +324,9 @@ impl Graph {
             return Err(BloomError("invalid prepared graph inputs".into()));
         }
         let ids = index_paths(&nodes);
-        #[cfg(test)]
-        let (crates, symbols) = {
-            let mut crates: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-            let mut symbols: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-            for (i, n) in nodes.iter().enumerate() {
-                if let Some(c) = &n.crate_name {
-                    crates.entry(c.clone()).or_default().push(i);
-                }
-                for s in n.symbols.iter().collect::<BTreeSet<_>>() {
-                    symbols.entry(s.clone()).or_default().push(i);
-                }
-            }
-            (crates, symbols)
-        };
         Ok(Self {
             nodes,
             ids,
-            #[cfg(test)]
-            crates,
-            #[cfg(test)]
-            symbols,
             outgoing,
             cutoff,
             since_days,
@@ -435,7 +340,7 @@ impl Graph {
     }
 
     #[cfg(test)]
-    pub fn edge_weights(&self, from: usize, to: usize) -> Option<[f64; 3]> {
+    pub fn edge_weights(&self, from: usize, to: usize) -> Option<[f64; 2]> {
         let row = self.outgoing.get(from)?;
         row.binary_search_by_key(&to, |e| e.to)
             .ok()
@@ -443,17 +348,8 @@ impl Graph {
     }
 
     #[cfg(test)]
-    pub fn resolve(&self, kind: SeedKind, value: &str) -> Option<&[usize]> {
-        match kind {
-            SeedKind::File => self.ids.get(value).map(std::slice::from_ref),
-            SeedKind::Crate => self.crates.get(value).map(Vec::as_slice),
-            SeedKind::Symbol => self.symbols.get(value).map(Vec::as_slice),
-        }
-    }
-
-    #[cfg(test)]
     pub fn query(&self, seeds: &[Seed], cfg: QueryConfig) -> Result<Ranking, BloomError> {
-        let (files, crates) = rank(self, seeds, cfg)?;
+        let (files, crates) = rank(self, seeds, cfg, |_| true)?;
         Ok(self.ranking(files, crates))
     }
 
@@ -494,7 +390,14 @@ impl Topology for Graph {
     }
 
     fn resolve(&self, kind: SeedKind, value: &str) -> Option<Cow<'_, [usize]>> {
-        Graph::resolve(self, kind, value).map(Cow::Borrowed)
+        match kind {
+            SeedKind::File => self
+                .ids
+                .get(value)
+                .map(std::slice::from_ref)
+                .map(Cow::Borrowed),
+            SeedKind::Symbol => None,
+        }
     }
 
     fn row(&self, id: usize) -> Result<Cow<'_, [Edge]>, BloomError> {
@@ -506,6 +409,7 @@ pub(crate) fn rank(
     graph: &impl Topology,
     seeds: &[Seed],
     cfg: QueryConfig,
+    eligible: impl Fn(&str) -> bool,
 ) -> Result<(Vec<FileRank>, Vec<CrateRank>), BloomError> {
     if ![cfg.first_gain, cfg.second_gain]
         .into_iter()
@@ -537,10 +441,13 @@ pub(crate) fn rank(
         reached.sort();
         reached
     };
+    let mut eligibility = vec![None; graph.size()];
+    let mut permitted =
+        |id: usize| *eligibility[id].get_or_insert_with(|| eligible(&graph.node(id).path));
     let mut rows = IdMap::default();
     for &(u, s) in resolved.values() {
         let row = graph.row(u)?;
-        for e in row.iter() {
+        for e in row.iter().filter(|e| permitted(e.to)) {
             seen[e.to] = true;
             hops[e.to][0] += s * e.total;
         }
@@ -552,7 +459,7 @@ pub(crate) fn rank(
             std::collections::hash_map::Entry::Occupied(row) => row.into_mut(),
             std::collections::hash_map::Entry::Vacant(slot) => slot.insert(graph.row(u)?),
         };
-        for e in row.iter() {
+        for e in row.iter().filter(|e| permitted(e.to)) {
             seen[e.to] = true;
             hops[e.to][1] += w * e.total;
         }
@@ -605,7 +512,7 @@ pub(crate) fn rank(
         .collect();
 
     for &(u, s) in resolved.values() {
-        for a in rows[&u].iter() {
+        for a in rows[&u].iter().filter(|a| eligibility[a.to] == Some(true)) {
             if let Some(file) = files.get_mut(ranked[a.to]) {
                 for (first_layer, w) in LAYERS.into_iter().zip(a.weights) {
                     let score = s * w * cfg.first_gain;
@@ -683,7 +590,11 @@ pub fn workspace_edges(nodes: &[Node], dependencies: &[(String, String)]) -> Vec
             continue;
         };
         for root in ["src/lib.rs", "src/main.rs"] {
-            let root = join(dir, root);
+            let root = if dir.is_empty() {
+                root.to_string()
+            } else {
+                format!("{dir}/{root}")
+            };
             if active.contains(root.as_str()) {
                 both(&mut edges, p, &root, 0.9, 0.6);
                 break;

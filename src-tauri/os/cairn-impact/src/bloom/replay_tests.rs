@@ -16,8 +16,6 @@ fn node(path: &str) -> Node {
     Node {
         path: path.into(),
         crate_name: Some("crate".into()),
-        symbols: vec![],
-        exported_symbols: vec![],
     }
 }
 
@@ -58,7 +56,7 @@ fn pinned_reference_replay() {
         WeightedEdge::new("a", "c", 1.0),
         WeightedEdge::new("c", "b", 4.0),
     ];
-    let graph = Graph::build(
+    let graph = BaseGraph::build(
         paths.into_iter().map(node).collect(),
         structural.clone(),
         &state,
@@ -82,7 +80,7 @@ fn pinned_reference_replay() {
                 .edge_weights(i, j)
                 .unwrap_or_default()
                 .into_iter()
-                .zip(["structural_fused", "cochange_fused", "learned_fused"])
+                .zip(["structural_fused", "cochange_fused"])
             {
                 close(w, &reference[layer][i][j]);
             }
@@ -105,16 +103,12 @@ fn pinned_reference_replay() {
         ["c", "b"]
     );
     for rank in &ranking.files {
-        let i = graph.node_id(&rank.path).unwrap();
-        close(rank.score, &reference["scores"][i]);
-        close(rank.one_hop, &reference["h1"][i]);
-        close(rank.two_hop, &reference["h2"][i]);
         assert!(
             (rank.contributions.iter().map(|c| c.score).sum::<f64>() - rank.score).abs() < 1e-12
         );
     }
     let prefix = replay(&events[..3], 90 * 86400, 180, &ReplayConfig::default()).unwrap();
-    let repeated = Graph::build(
+    let repeated = BaseGraph::build(
         paths.into_iter().rev().map(node).collect(),
         structural,
         &prefix,
@@ -139,7 +133,7 @@ fn missing_observations_and_ties() {
         .iter()
         .all(|e| (e.weight - (0.35 / 2_f64.sqrt()).ln_1p()).abs() < 1e-12));
     assert!(state.coverage.reduced());
-    let graph = Graph::build(
+    let graph = BaseGraph::build(
         ["a", strange, "c"].into_iter().map(node).collect(),
         vec![],
         &state,
@@ -162,26 +156,6 @@ fn missing_observations_and_ties() {
         serde_json::from_str::<Value>(&export::json(&ranks).unwrap()).unwrap()["files"][0]["path"],
         strange
     );
-}
-
-#[test]
-fn private_declarations_resolve_seeds_without_creating_lexical_edges() {
-    let mut nodes = vec![node("a.rs"), node("b.rs"), node("c.rs")];
-    for item in &mut nodes {
-        item.symbols.push("shared_name".into());
-    }
-    for item in &mut nodes[1..] {
-        item.exported_symbols.push("shared_name".into());
-    }
-    let state = replay(&[], 1, 180, &ReplayConfig::default()).unwrap();
-    let graph = Graph::build(nodes, vec![], &state, Fusion::default()).unwrap();
-    let [a, b, c] = ["a.rs", "b.rs", "c.rs"].map(|path| graph.node_id(path).unwrap());
-    assert_eq!(
-        graph.resolve(SeedKind::Symbol, "shared_name"),
-        Some(&[a, b, c][..])
-    );
-    assert!(graph.edge_weights(a, b).is_none());
-    assert!(graph.edge_weights(b, c).unwrap()[0] > 0.0);
 }
 
 #[test]

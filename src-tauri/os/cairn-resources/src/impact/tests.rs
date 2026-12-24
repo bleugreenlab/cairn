@@ -129,13 +129,20 @@ async fn world(bin: &str) -> World {
     );
     write(repo, "docs/math.md", "adding\n");
     commit(repo, "one");
-    write(repo, "docs/math.md", "adding numbers\n");
+    write(
+        repo,
+        "docs/math.md",
+        "See `web/math.ts` for adding numbers.\n",
+    );
+    write(repo, ".cairn/skills/math/SKILL.md", "Use `web/math.ts`.\n");
     write(
         repo,
         "web/math.ts",
         "export function add(a: number, b: number) { return b + a; }\n",
     );
     commit(repo, "two");
+    write(repo, "web/gap.ts", "export const unrelatedGap = 1;\n");
+    commit(repo, "gap only");
     git(repo, &["checkout", "-q", "-b", "agent/parent"]);
     write(
         repo,
@@ -234,10 +241,10 @@ async fn named_files_rank_with_reasons_and_unusable_ones_are_named() {
     assert_eq!(listed(&answer["notFound"]), ["no/such.ts"]);
     assert_eq!(answer["preflight"], Value::Null);
     let files = listed(&answer["files"]);
-    assert!(
-        files.contains(&"docs/math.md") && files.contains(&"web/app.ts"),
-        "{files:?}"
-    );
+    assert!(files.contains(&"web/app.ts"), "{files:?}");
+    assert!(!files.contains(&"docs/math.md"), "{files:?}");
+    assert_eq!(answer["profile"], "check");
+    assert!(answer.get("institutional").is_none());
     let reason = |path: &str| {
         let file = answer["files"]
             .as_array()
@@ -247,8 +254,6 @@ async fn named_files_rank_with_reasons_and_unusable_ones_are_named() {
             .unwrap();
         file["reasons"].to_string()
     };
-    assert!(!reason("docs/math.md").contains("import"));
-    assert!(reason("docs/math.md").contains("co-change"));
     assert!(reason("web/app.ts").contains("import"));
 
     let text = world.text(uri).await;
@@ -259,8 +264,131 @@ async fn named_files_rank_with_reasons_and_unusable_ones_are_named() {
     );
     let one = world.json(&format!("{uri}&limit=1")).await;
     assert_eq!(one["files"].as_array().unwrap().len(), 1);
+    let prose = world.json("cairn://p/prj/impact?files=docs/math.md").await;
+    assert_eq!(listed(&prose["excluded"]), ["docs/math.md"]);
+    assert!(listed(&prose["files"]).is_empty());
     let none = world.text("cairn://p/prj/impact?files=no/such.ts").await;
     assert!(none.contains("Nothing was ranked"), "{none}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn explore_ranks_institutional_context_and_learns_only_new_follow_up_paths() {
+    let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
+        return;
+    };
+    let world = world(&bin).await;
+    let db = &world.orch.db.local;
+    let now = chrono::Utc::now().timestamp();
+    db.execute_script(format!(
+        "INSERT INTO threads(id, project_id, name, created_at, updated_at)
+           VALUES ('t', 'p', 'math', 1, 1);
+         INSERT INTO tenets(id, project_id, number, proposing_thread_id, statement, rationale,
+                            status, verdict, origin, proposer_principal_json, created_at, updated_at)
+           VALUES ('t3', 'p', 3, 't', 'Keep web/math.ts simple', 'math decisions',
+                   'approved', 'yes', 'standing', '{{}}', 1, 1),
+                  ('t4', 'p', 4, 't', 'Use web/math.ts', NULL,
+                   'proposed', NULL, 'standing', '{{}}', 1, 1);
+         INSERT INTO artifacts(id, job_id, artifact_type, data, output_name, created_at, updated_at)
+           VALUES ('a1', 'j1', 'plan', '{{}}', 'plan', 1, 1);
+         INSERT INTO file_changes(id, job_id, file_path, status, created_at)
+           VALUES ('recent', 'j1', 'web/math.ts', 'modified', {now}),
+                  ('stale', 'j2', 'web/math.ts', 'modified', 1);
+         INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch,
+                                    opened_at, updated_at, github_pr_number, github_pr_url)
+           VALUES ('mr', 'j1', 'p', 'i1', 'Math', 'topic', 'main', 1, 1, 42, 'https://example.com/pull/42');"
+    )).await.unwrap();
+
+    let uri = "cairn://p/prj/impact?files=web/math.ts&symbols=add";
+    let node = "cairn://p/prj/1/1/builder/impact";
+    for address in [uri, node] {
+        let join = if address.contains('?') { '&' } else { '?' };
+        let check = world.json(&format!("{address}{join}profile=check")).await;
+        assert!(check.get("institutional").is_none(), "{check}");
+        assert!(!check.to_string().contains("docs/math.md"), "{check}");
+
+        let explore = world.json(&format!("{address}{join}profile=explore")).await;
+        assert_eq!(explore["profile"], "explore", "{explore}");
+        assert!(
+            listed(&explore["files"]).contains(&"web/app.ts"),
+            "{explore}"
+        );
+        let hits = explore["institutional"].as_array().unwrap();
+        for (uri, kind) in [
+            ("cairn://p/prj/1", "issue"),
+            ("cairn://p/prj/tenets/3", "tenet"),
+            ("file:docs/math.md", "doc"),
+            ("cairn://p/prj/skills/math", "doc"),
+        ] {
+            assert!(
+                hits.iter()
+                    .any(|hit| hit["uri"] == uri && hit["reason"]["kind"] == kind),
+                "{hits:?}"
+            );
+        }
+        assert!(
+            hits.iter().any(|hit| hit["pullRequest"]["number"] == 42
+                && hit["plan"] == "cairn://p/prj/1/1/builder/plan"),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().all(
+                |hit| hit["uri"] != "cairn://p/prj/tenets/4" && hit["uri"] != "cairn://p/prj/2"
+            ),
+            "{hits:?}"
+        );
+    }
+    let explore = world.json(&format!("{uri}&profile=explore")).await;
+    assert_eq!(explore["symbols"][0]["uri"], "cairn://p/prj/symbols/add");
+
+    let mut request = McpCallbackRequest {
+        cwd: world.repo.path().to_string_lossy().into_owned(),
+        run_id: Some("run-2".into()),
+        callback_id: Some("impact-read".into()),
+        tool: "read".into(),
+        ..Default::default()
+    };
+    let explore_uri = format!("{uri}&profile=explore");
+    let node_text =
+        crate::read_cairn_resource(&world.orch, &request, "cairn:~/impact?profile=explore").await;
+    assert!(node_text.contains("Institutional context"), "{node_text}");
+    let text = crate::read_cairn_resource(
+        &world.orch,
+        &request,
+        "cairn:@/impact?files=web/math.ts&symbols=add&profile=explore",
+    )
+    .await;
+    assert!(
+        text.contains("Institutional context") && !text.contains("web/gap.ts"),
+        "{text}"
+    );
+    request.callback_id = Some("follow-up".into());
+    for path in ["web/app.ts", "web/gap.ts", "web/gap.ts"] {
+        impact::observe_gap_read(&world.orch, &request, "p", path).await;
+    }
+
+    let boosted = world.json(&explore_uri).await;
+    assert!(
+        boosted["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "web/gap.ts" && file["reasons"][0]["kind"] == "gap-fill"),
+        "{boosted}"
+    );
+    let check = world.json(uri).await;
+    assert!(!check.to_string().contains("web/gap.ts"), "{check}");
+    assert!(parse("profile=wide", true).is_err());
+    assert!(parse("profile=wide", false).is_err());
+
+    db.execute_script("UPDATE tenets SET status = 'superseded' WHERE id = 't3'")
+        .await
+        .unwrap();
+    let refreshed = world.json(&explore_uri).await;
+    assert!(
+        !refreshed.to_string().contains("cairn://p/prj/tenets/3"),
+        "{refreshed}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

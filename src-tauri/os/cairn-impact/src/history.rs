@@ -130,6 +130,13 @@ fn touched<'a>(
             _ => touched.push(first),
         }
     }
+    for rename in &renames {
+        if !crate::is_code(&rename.from) && crate::is_code(&rename.to) {
+            touched.push(rename.to.clone());
+        }
+    }
+    touched.retain(|path| crate::is_code(path));
+    renames.retain(|rename| crate::is_code(&rename.from) && crate::is_code(&rename.to));
     Ok((touched, renames))
 }
 

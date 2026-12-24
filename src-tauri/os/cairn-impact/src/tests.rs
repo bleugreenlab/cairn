@@ -110,6 +110,7 @@ fn rank(graph: &ImpactGraph, seeds: &[&str], branch: Option<BranchChange<'_>>) -
     let seeds: Vec<String> = seeds.iter().map(ToString::to_string).collect();
     graph
         .query(&ImpactRequest {
+            profile: crate::ImpactProfile::Check,
             changed_symbols: &[],
             symbols: &[],
             seeds: &seeds,
@@ -124,6 +125,60 @@ fn paths(impact: &Impact) -> Vec<&str> {
     impact.files.iter().map(|file| file.path.as_str()).collect()
 }
 
+#[test]
+fn check_keeps_history_for_unparsed_source_and_configuration() {
+    let repo = Repo::new();
+    repo.write("schema.sql", "CREATE TABLE sample (id INTEGER);\n")
+        .write("client.swift", "let sample = 1\n")
+        .write("package.json", "{}\n")
+        .write("docs/guide.md", "Example\n")
+        .commit("source, configuration, and prose");
+    let graph = ImpactGraph::build(repo.path(), &head(&repo)).unwrap();
+    let answer = rank(&graph, &["schema.sql"], None);
+    let files = paths(&answer);
+    assert!(
+        files.contains(&"client.swift") && files.contains(&"package.json"),
+        "{files:?}"
+    );
+    assert!(!files.contains(&"docs/guide.md"));
+}
+
+#[test]
+fn check_cannot_walk_prose_and_document_evidence_follows_the_snapshot() {
+    let repo = Repo::new();
+    repo.write("src/start.rs", "pub fn start_process() {}\n")
+        .write("docs/guide.md", "First draft.\n")
+        .commit("initial");
+    repo.write("src/unlinked.rs", "pub fn unrelated_item() {}\n")
+        .commit("unlinked source");
+    repo.write("src/start.rs", "pub fn start_process() { let _ = 1; }\n")
+        .write("docs/guide.md", "Use `src/start.rs`.\n")
+        .commit("start and guide");
+    repo.write(
+        "src/unlinked.rs",
+        "pub fn unrelated_item() { let _ = 2; }\n",
+    )
+    .write(
+        "docs/guide.md",
+        "Use `src/start.rs` and see unrelated_item.\n",
+    )
+    .commit("guide and unrelated");
+    let graph = ImpactGraph::build(repo.path(), &head(&repo)).unwrap();
+    assert!(rank(&graph, &["src/start.rs"], None).files.is_empty());
+    let context = graph.context_terms(&["src/start.rs".into()], &[]);
+    assert_eq!(
+        graph.linked_documents(&context, &everything)[0].0,
+        "docs/guide.md"
+    );
+    assert!(graph.linked_documents(&context, &|_| false).is_empty());
+
+    repo.write("docs/guide.md", "Use unrelated_item.\n")
+        .commit("unlink from start");
+    let updated = graph.update(repo.path(), &head(&repo)).unwrap();
+    assert!(updated.linked_documents(&context, &everything).is_empty());
+    assert_equivalent(&updated, &repo, "document edited");
+}
+
 fn assert_same_ranking(left: &Impact, right: &Impact, what: &str) {
     assert_eq!(paths(left), paths(right), "{what}");
     for (a, b) in left.files.iter().zip(&right.files) {
@@ -136,6 +191,7 @@ fn assert_equivalent(updated: &ImpactGraph, repo: &Repo, what: &str) {
     let fresh = ImpactGraph::build(repo.path(), updated.commit()).unwrap();
     assert_eq!(updated.stored.files, fresh.stored.files, "{what}");
     assert_eq!(updated.stored.manifests, fresh.stored.manifests, "{what}");
+    assert_eq!(updated.stored.documents, fresh.stored.documents, "{what}");
     for seed in fresh.stored.files.keys() {
         assert_same_ranking(
             &rank(updated, &[seed], None),
@@ -408,6 +464,7 @@ fn unknown_seeds_are_named_and_hidden_paths_never_appear() {
     let seeds = ["no/such.rs".to_string(), "a/src/util.rs".to_string()];
     let visible = |path: &str| path != "a/src/engine.rs";
     let request = |limit| ImpactRequest {
+        profile: crate::ImpactProfile::Check,
         changed_symbols: &[],
         symbols: &[],
         seeds: &seeds,
@@ -475,22 +532,22 @@ fn preflight_does_not_apply_to_other_languages() {
 fn history_reads_splits_and_renames() {
     let repo = Repo::new();
     let body = (0..40).map(|n| format!("line {n}\n")).collect::<String>();
-    repo.write("one.txt", &body)
-        .write("peer.txt", "p\n")
+    repo.write("one.rs", &body)
+        .write("peer.rs", "p\n")
         .commit("start");
-    repo.write("one.txt", &format!("{body}more\n"))
-        .write("peer.txt", "q\n")
+    repo.write("one.rs", &format!("{body}more\n"))
+        .write("peer.rs", "q\n")
         .commit("together");
-    repo.remove("one.txt")
-        .write("two.txt", &format!("{body}more\n"))
-        .write("three.txt", &format!("{body}more\n"));
+    repo.remove("one.rs")
+        .write("two.rs", &format!("{body}more\n"))
+        .write("three.rs", &format!("{body}more\n"));
     let tip = repo.commit("split");
     let graph = ImpactGraph::build(repo.path(), &tip).unwrap();
-    let impact = rank(&graph, &["peer.txt"], None);
+    let impact = rank(&graph, &["peer.rs"], None);
     assert!(
         paths(&impact)
             .iter()
-            .any(|path| ["two.txt", "three.txt"].contains(path)),
+            .any(|path| ["two.rs", "three.rs"].contains(path)),
         "history follows the rename: {impact:?}"
     );
 }
@@ -507,6 +564,7 @@ fn a_hidden_file_is_absent_from_every_answer_that_passed_through_it() {
             let ask = |visible: &dyn Fn(&str) -> bool| {
                 graph
                     .query(&ImpactRequest {
+                        profile: crate::ImpactProfile::Check,
                         changed_symbols: &[],
                         symbols: &[],
                         seeds: &seeds,
@@ -526,6 +584,7 @@ fn a_hidden_file_is_absent_from_every_answer_that_passed_through_it() {
             let ask = |visible: &dyn Fn(&str) -> bool| {
                 graph
                     .query(&ImpactRequest {
+                        profile: crate::ImpactProfile::Check,
                         changed_symbols: &[],
                         symbols: &[],
                         seeds: &seeds,
@@ -695,6 +754,7 @@ fn changed_symbol_rank(
 ) -> Impact {
     graph
         .query(&ImpactRequest {
+            profile: crate::ImpactProfile::Check,
             seeds,
             symbols: &[],
             changed_symbols: symbols,
@@ -714,6 +774,7 @@ fn symbol_rank(
 ) -> Impact {
     graph
         .query(&ImpactRequest {
+            profile: crate::ImpactProfile::Check,
             changed_symbols: &[],
             seeds: paths,
             symbols,
@@ -847,13 +908,13 @@ fn symbol_postings_follow_overlay_main_and_cache() {
     );
     std::fs::write(
         &cache,
-        zstd::encode_all(&b"{\"format\":1,\"history_days\":365}\n"[..], 1).unwrap(),
+        zstd::encode_all(&b"{\"format\":2,\"history_days\":365}\n"[..], 1).unwrap(),
     )
     .unwrap();
     assert!(ImpactGraph::load(&cache)
         .err()
         .unwrap()
-        .contains("not format 2"));
+        .contains("has format 2"));
 }
 
 #[test]
@@ -989,6 +1050,7 @@ fn inferred_locals_cannot_displace_file_neighbors() {
     assert_eq!(symbols[0].name, "pickWidget");
     let impact = graph
         .query(&ImpactRequest {
+            profile: crate::ImpactProfile::Check,
             seeds: &["hub.ts".into()],
             symbols: &[],
             changed_symbols: &symbols,
