@@ -1977,6 +1977,8 @@ extraInputs:
   # models.test.ts imports the golden file cairn-core's catalog test writes.
   - src-tauri/os/cairn-core/src/orchestrator/fixtures/catalog_listing.json
   rust:cairn-checks:
+  - .cairn/config.yaml
+  - scripts/executor-wire-paths.json
   # cairn-checks/src/inputs.rs derives the real project graph from these manifests,
   # listed in code rather than read through a path the audit can follow.
   - tsconfig.json
@@ -2000,6 +2002,8 @@ extraInputs:
   - src-tauri/cairn-transport/src/**
   rust:cairn-core:
   - src-tauri/os/cairn-checks/src/fixtures/**
+  - src-tauri/os/cairn-checks/src/failure/git_credential_fetch_specimens.rs
+  - src-tauri/os/cairn-checks/src/failure/host_ended_compile_specimens.rs
   # Handoff audits compare the stored projections with the engine's transition sites.
   - src-tauri/os/cairn-core-base/src/jobs/queries.rs
   - src-tauri/os/cairn-fleet/src/project_services/rows.rs

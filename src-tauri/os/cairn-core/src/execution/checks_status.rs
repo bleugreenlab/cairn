@@ -25,7 +25,6 @@ use crate::execution::inputs::{
 use crate::execution::selection::plan_checks;
 use crate::orchestrator::generation_cache::GenerationCache;
 use crate::orchestrator::Orchestrator;
-use crate::runs::batches::types::CheckStatusEntry;
 pub use cairn_checks::verdict::*;
 use cairn_config::project_source::ConfigRevision;
 use cairn_core_base::jj::{logical_changed_files, logical_tree_hash};
@@ -641,202 +640,11 @@ pub(crate) fn row_evidence(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase", tag = "phase")]
-pub(crate) enum LaneProgress {
-    #[serde(rename_all = "camelCase")]
-    Running { since_unix_ms: Option<u64> },
-    #[serde(rename_all = "camelCase")]
-    Finished {
-        since_unix_ms: Option<u64>,
-        annotation: Option<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Queued { behind: Option<String> },
-    #[serde(rename_all = "camelCase")]
-    Shared { request_id: Option<String> },
-    #[serde(rename_all = "camelCase")]
-    Dispatching {
-        dispatch_phase: String,
-        label: Option<String>,
-        diagnostic: Option<String>,
-        since_unix_ms: Option<u64>,
-    },
-}
-
-impl LaneProgress {
-    fn is_started(&self) -> bool {
-        match self {
-            Self::Queued { .. } => false,
-            Self::Dispatching { dispatch_phase, .. } => dispatch_phase == "running",
-            _ => true,
-        }
-    }
-
-    pub(crate) fn describe(&self, now_unix_ms: u64) -> String {
-        match self {
-            Self::Running {
-                since_unix_ms: Some(since),
-            } => format!(
-                "running for {}",
-                human_duration(now_unix_ms.saturating_sub(*since))
-            ),
-            Self::Running {
-                since_unix_ms: None,
-            } => "running".to_string(),
-            Self::Finished {
-                annotation: Some(annotation),
-                ..
-            } => annotation.clone(),
-            Self::Finished { .. } => "finished; awaiting recording".to_string(),
-            Self::Queued { behind: Some(name) } => format!("queued behind {name}"),
-            Self::Queued { behind: None } => "queued".to_string(),
-            Self::Shared {
-                request_id: Some(id),
-            } => format!("answered by a shared execution (request {id})"),
-            Self::Shared { request_id: None } => "answered by a shared execution".to_string(),
-            Self::Dispatching {
-                dispatch_phase,
-                label,
-                diagnostic,
-                ..
-            } => {
-                let label = label.as_deref().unwrap_or(dispatch_phase);
-                match diagnostic {
-                    Some(diagnostic) => format!("{label}: {diagnostic}"),
-                    None => label.to_string(),
-                }
-            }
-        }
-    }
-
-    pub(crate) fn summary(&self, now_unix_ms: u64) -> String {
-        let Self::Dispatching {
-            dispatch_phase,
-            label,
-            diagnostic,
-            since_unix_ms,
-        } = self
-        else {
-            return self.describe(now_unix_ms);
-        };
-        let label = label.as_deref().unwrap_or(dispatch_phase);
-        let head = match since_unix_ms {
-            Some(since) => format!(
-                "{label} for {}",
-                human_duration(now_unix_ms.saturating_sub(*since))
-            ),
-            None => label.to_string(),
-        };
-        let reasons = placement_reason_clauses(diagnostic.as_deref().unwrap_or_default());
-        if reasons.is_empty() {
-            return clip_summary(&head, LANE_SUMMARY_CHARS);
-        }
-        let budget = LANE_SUMMARY_CHARS.saturating_sub(head.chars().count() + 2);
-        let mut reason = String::new();
-        for clause in &reasons {
-            let joined = if reason.is_empty() {
-                clause.to_string()
-            } else {
-                format!("{reason}; {clause}")
-            };
-            if joined.chars().count() > budget.saturating_sub(3) {
-                reason = if reason.is_empty() {
-                    clip_summary(clause, budget)
-                } else {
-                    format!("{reason}; \u{2026}")
-                };
-                break;
-            }
-            reason = joined;
-        }
-        clip_summary(&format!("{head}: {reason}"), LANE_SUMMARY_CHARS)
-    }
-}
-
-pub(crate) fn placement_reason_clauses(account: &str) -> Vec<&str> {
-    account
-        .split("; ")
-        .map(|clause| match clause.split_once("): ") {
-            Some((account, rest)) if account.starts_with("placement of request ") => rest,
-            _ => clause,
-        })
-        .map(str::trim)
-        .filter(|clause| {
-            !clause.is_empty()
-                && !clause.starts_with("placement of request ")
-                && !clause.starts_with("parked since ")
-                && !clause.starts_with("superseded refusals: ")
-                && !clause.starts_with("earlier declined by ")
-        })
-        .collect()
-}
-
-pub(crate) const LANE_SUMMARY_CHARS: usize = 300;
-
-fn clip_summary(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{}\u{2026}", kept.trim_end())
-}
-
-pub(crate) fn wave_lane_progress(
-    board: &[CheckStatusEntry],
-    name: &str,
-    request_id: Option<&String>,
-) -> Option<LaneProgress> {
-    let entry = board.iter().find(|entry| entry.name == name)?;
-    Some(match entry.state.as_str() {
-        "running" => LaneProgress::Running {
-            since_unix_ms: entry.since_unix_ms,
-        },
-        "finished" | "passed" | "failed" | "unverified" => LaneProgress::Finished {
-            since_unix_ms: entry.since_unix_ms,
-            annotation: (entry.state == "finished")
-                .then(|| entry.annotation.clone())
-                .flatten(),
-        },
-        "shared" => LaneProgress::Shared {
-            request_id: request_id.cloned(),
-        },
-        _ => LaneProgress::Queued {
-            behind: board
-                .iter()
-                .find(|other| other.state == "running")
-                .map(|other| other.name.clone()),
-        },
-    })
-}
-
-pub(crate) fn grouped_lane_progress(
-    board: &crate::execution::checks::CheckStatusBoard,
-    name: &str,
-    request_id: Option<&String>,
-) -> Option<LaneProgress> {
-    let progress = wave_lane_progress(&board.lane_snapshot(name), name, request_id)?;
-    if matches!(
-        progress,
-        LaneProgress::Queued { behind: None } | LaneProgress::Running { .. }
-    ) {
-        let phase = board.lane_phase(name);
-        if let Some(dispatch_phase) = phase.phase.filter(|dispatch_phase| {
-            !matches!(progress, LaneProgress::Running { .. })
-                || (dispatch_phase == "running" && phase.diagnostic.is_some())
-        }) {
-            return Some(LaneProgress::Dispatching {
-                dispatch_phase,
-                label: phase.label,
-                diagnostic: phase.diagnostic,
-                since_unix_ms: phase.since_unix_ms,
-            });
-        }
-    }
-    Some(progress)
-}
-
-use cairn_core_base::duration::human_duration;
+pub(crate) use cairn_checks::board::{
+    grouped_lane_progress, placement_reason_clauses, LaneProgress,
+};
+#[cfg(test)]
+pub(crate) use cairn_checks::board::{wave_lane_progress, LANE_SUMMARY_CHARS};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -5320,22 +5128,29 @@ pub(crate) mod complete_input_projection_tests {
                 )
             })
             .collect();
-        let board = CheckStatusBoard::for_review_wave(&plans, |_| {});
+        let board = CheckStatusBoard::for_review_wave(
+            plans.iter().map(|(plan, _)| plan.name.clone()),
+            |_| {},
+        );
         let published = f.orch.write_wave_boards.publish("job-a", &board);
         let fmt = board.for_lane(0);
         let lint = board.for_lane(1);
-        let mut queued = CheckPhaseStatus::default();
-        queued.phase = Some("queued".into());
-        queued.diagnostic = Some("local declined: cpu 97%".into());
-        queued.since_unix_ms = Some(7);
+        let queued = CheckPhaseStatus {
+            phase: Some("queued".into()),
+            diagnostic: Some("local declined: cpu 97%".into()),
+            since_unix_ms: Some(7),
+            ..Default::default()
+        };
         fmt.show_phase(queued);
-        let mut running = CheckPhaseStatus::default();
-        running.phase = Some("running".into());
-        running.executor = Some("fedora".into());
-        running.diagnostic = Some(
-            "running on [fedora](cairn://executors/fedora), slot cell-2 since 09:48:09Z".into(),
-        );
-        running.since_unix_ms = Some(9);
+        let running = CheckPhaseStatus {
+            phase: Some("running".into()),
+            executor: Some("fedora".into()),
+            diagnostic: Some(
+                "running on [fedora](cairn://executors/fedora), slot cell-2 since 09:48:09Z".into(),
+            ),
+            since_unix_ms: Some(9),
+            ..Default::default()
+        };
         lint.show_phase(running);
         lint.transition(1, "running", None);
 

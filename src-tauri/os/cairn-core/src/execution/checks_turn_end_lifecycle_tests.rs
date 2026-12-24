@@ -808,7 +808,10 @@ impl Harness {
         .expect("current attempt");
         orch.register_review_log_generation(JOB, &attempt);
         let plans: Vec<_> = MEMBERS.iter().map(|member| plan(member, &head)).collect();
-        let board = CheckStatusBoard::for_review_wave(&plans, |_| {});
+        let board = CheckStatusBoard::for_review_wave(
+            plans.iter().map(|(plan, _)| plan.name.clone()),
+            |_| {},
+        );
         let recorder = ReviewGroupRecorder {
             gates: GateLanes::of(&plans, &HashMap::new()),
             orch: orch.clone(),

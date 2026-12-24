@@ -351,15 +351,19 @@ mod tests {
             done_rx,
         ));
         tx.send(BatchProgress::Request("req-1".into())).unwrap();
-        let mut queued = CheckPhaseStatus::default();
-        queued.phase = Some("queued".into());
-        queued.label = Some("queued".into());
-        queued.diagnostic = Some("behind cairn/12's rust-tests".into());
+        let queued = CheckPhaseStatus {
+            phase: Some("queued".into()),
+            label: Some("queued".into()),
+            diagnostic: Some("behind cairn/12's rust-tests".into()),
+            ..Default::default()
+        };
         tx.send(BatchProgress::Phase(queued)).unwrap();
-        let mut running = CheckPhaseStatus::default();
-        running.phase = Some("running".into());
-        running.label = Some("running checks".into());
-        running.executor = Some("exec-7".into());
+        let running = CheckPhaseStatus {
+            phase: Some("running".into()),
+            label: Some("running checks".into()),
+            executor: Some("exec-7".into()),
+            ..Default::default()
+        };
         tx.send(BatchProgress::Phase(running)).unwrap();
         tx.send(BatchProgress::Output(
             "   Compiling cairn-core v0.13.7\n".into(),
@@ -457,9 +461,11 @@ mod tests {
             done_rx,
         ));
         tx.send(BatchProgress::Request("req-9".into())).unwrap();
-        let mut running = CheckPhaseStatus::default();
-        running.phase = Some("running".into());
-        running.executor = Some("cairn-publish".into());
+        let running = CheckPhaseStatus {
+            phase: Some("running".into()),
+            executor: Some("cairn-publish".into()),
+            ..Default::default()
+        };
         tx.send(BatchProgress::Phase(running)).unwrap();
         let build = format!(
             "{LEG_RESULT_MARKER}{}\n",

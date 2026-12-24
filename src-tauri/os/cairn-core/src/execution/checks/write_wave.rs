@@ -1587,7 +1587,10 @@ pub(super) async fn drive_write_wave(
         },
         progress,
     );
-    let status_board = CheckStatusBoard::for_write_wave(&keyed, status_notify);
+    let status_board = CheckStatusBoard::for_write_wave(
+        keyed.iter().map(|(plan, _)| plan.name.clone()),
+        status_notify,
+    );
     let _published_board = orch
         .write_wave_boards
         .publish(&run_context.job_id, &status_board);

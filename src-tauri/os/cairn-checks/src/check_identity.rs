@@ -1,4 +1,5 @@
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 use crate::inputs::InputSelector;
 use cairn_config::project_settings::CheckCommand;
@@ -974,5 +975,181 @@ pub fn check_input_hash(
         &check_platform_identity(),
         check_toolchain_identity(),
         change,
+    )
+}
+
+#[cfg(test)]
+mod base_relative_key_tests;
+
+pub const EXECUTOR_PROTOCOL_SOURCE: &str = "src-tauri/os/cairn-common/src/executor_protocol.rs";
+pub const EXECUTOR_WIRE_POLICY_FILE: &str = "scripts/executor-wire-paths.json";
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutorWirePolicy {
+    protocol_source: String,
+    wire_behavior_paths: Vec<String>,
+    non_wire_runtime_paths: Vec<String>,
+    process_path_renames: Vec<(String, String)>,
+}
+
+pub fn executor_wire_policy(
+    objects: &cairn_vcs::jj::ObjectReader,
+    head: &str,
+    base: &str,
+) -> Result<ExecutorWirePolicy, String> {
+    let load = || -> Result<ExecutorWirePolicy, String> {
+        for commit in [head, base] {
+            let Some(bytes) = objects.read_commit_file(commit, EXECUTOR_WIRE_POLICY_FILE)? else {
+                continue;
+            };
+            return serde_json::from_slice(&bytes).map_err(|error| error.to_string());
+        }
+        Err(format!("absent from head {head} and base {base}"))
+    };
+    load().map_err(|error| format!("{EXECUTOR_WIRE_POLICY_FILE}: {error}"))
+}
+
+#[cfg(test)]
+const TEST_WIRE_POLICY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../scripts/executor-wire-paths.json"
+));
+
+#[cfg(test)]
+fn test_wire_policy() -> ExecutorWirePolicy {
+    serde_json::from_str(TEST_WIRE_POLICY).unwrap()
+}
+
+pub fn executor_base_content_paths(
+    policy: &ExecutorWirePolicy,
+    changed: &[GraphFileChange],
+) -> BTreeSet<String> {
+    let mut paths = BTreeSet::from([policy.protocol_source.clone()]);
+    for path in transport_paths(changed)
+        .into_iter()
+        .filter(|path| {
+            path.ends_with(".rs")
+                && !policy
+                    .non_wire_runtime_paths
+                    .iter()
+                    .any(|excluded| excluded == path)
+                && policy
+                    .wire_behavior_paths
+                    .iter()
+                    .any(|wire| path == wire || path.starts_with(wire))
+        })
+        .map(|path| path.to_string())
+    {
+        if let Some((current, legacy)) = policy
+            .process_path_renames
+            .iter()
+            .find(|(current, _)| path.starts_with(current))
+        {
+            paths.insert(path.replacen(current, legacy, 1));
+        }
+        paths.insert(path);
+    }
+    paths
+}
+
+#[cfg(test)]
+mod executor_base_content_tests;
+
+use crate::inputs::ResolvedInputs;
+use crate::selection::whole_suite_command;
+
+pub fn check_input_hashes(
+    checks: &HashMap<String, CheckCommand>,
+    inputs: &ResolvedInputs,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    basis: ChangeBasis<'_>,
+) -> HashMap<String, String> {
+    check_input_hashes_under_semantics(
+        checks,
+        inputs,
+        entries,
+        tree_hash,
+        basis,
+        cairn_checkenv::check_semantics_identity(),
+    )
+}
+
+pub fn check_input_hashes_under_semantics(
+    checks: &HashMap<String, CheckCommand>,
+    inputs: &ResolvedInputs,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    basis: ChangeBasis<'_>,
+    check_semantics: &str,
+) -> HashMap<String, String> {
+    let platform = check_platform_identity();
+    checks
+        .iter()
+        .map(|(name, check)| {
+            (
+                name.clone(),
+                check_command_identity(
+                    check,
+                    inputs.for_check(name),
+                    entries,
+                    tree_hash,
+                    &platform,
+                    check_toolchain_identity(),
+                    CheckChange { name, basis },
+                    check_semantics,
+                ),
+            )
+        })
+        .collect()
+}
+
+pub fn whole_suite_input_hashes(
+    checks: &HashMap<String, CheckCommand>,
+    inputs: &ResolvedInputs,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    basis: ChangeBasis<'_>,
+) -> HashMap<String, String> {
+    let platform = check_platform_identity();
+    checks
+        .iter()
+        .filter_map(|(name, check)| {
+            let command = whole_suite_command(check)
+                .ok()
+                .filter(|command| *command != check.command)?;
+            Some((
+                name.clone(),
+                check_result_key_for_executed_command(
+                    check,
+                    &command,
+                    inputs.for_check(name),
+                    entries,
+                    tree_hash,
+                    &platform,
+                    check_toolchain_identity(),
+                    CheckChange { name, basis },
+                ),
+            ))
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_result_key_for_executed_command(
+    check: &CheckCommand,
+    command: &str,
+    selector: &InputSelector,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    platform: &str,
+    toolchain: &str,
+    change: CheckChange<'_>,
+) -> String {
+    let mut executed = check.clone();
+    executed.command = command.to_string();
+    check_result_key(
+        &executed, selector, entries, tree_hash, platform, toolchain, change,
     )
 }

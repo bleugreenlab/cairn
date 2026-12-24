@@ -796,14 +796,6 @@ pub(super) fn attributed_failures(
     Some(out)
 }
 
-pub(super) fn tail(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        return s.to_string();
-    }
-    s.chars().skip(count - max_chars).collect()
-}
-
 pub(super) async fn live_node_base(orch: &Orchestrator, job_id: &str) -> Option<String> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await

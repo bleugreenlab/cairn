@@ -1349,26 +1349,34 @@ pub(crate) fn review_wave_board(
     let job_id = job_id.to_string();
     let gates = gates.clone();
     let announced = std::sync::Mutex::new(None);
-    CheckStatusBoard::for_review_wave(plans, move |entries| {
-        orch.invalidate_node_check_status(&job_id, "turn-end-wave-progress");
-        let standing: Vec<_> = entries
-            .iter()
-            .filter(|entry| gates.0.contains(&entry.index))
-            .map(|entry| (entry.index, entry.state.clone(), entry.annotation.clone()))
-            .collect();
-        let gates_moved = {
-            let mut announced = announced
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let moved = announced.as_ref() != Some(&standing);
-            *announced = Some(standing);
-            moved
-        };
-        let _ = orch.services.emitter.emit(
-            "db-change",
-            crate::notify::check_result_cache_db_change("update", Some(&job_id), None, gates_moved),
-        );
-    })
+    CheckStatusBoard::for_review_wave(
+        plans.iter().map(|(plan, _)| plan.name.clone()),
+        move |entries| {
+            orch.invalidate_node_check_status(&job_id, "turn-end-wave-progress");
+            let standing: Vec<_> = entries
+                .iter()
+                .filter(|entry| gates.0.contains(&entry.index))
+                .map(|entry| (entry.index, entry.state.clone(), entry.annotation.clone()))
+                .collect();
+            let gates_moved = {
+                let mut announced = announced
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let moved = announced.as_ref() != Some(&standing);
+                *announced = Some(standing);
+                moved
+            };
+            let _ = orch.services.emitter.emit(
+                "db-change",
+                crate::notify::check_result_cache_db_change(
+                    "update",
+                    Some(&job_id),
+                    None,
+                    gates_moved,
+                ),
+            );
+        },
+    )
 }
 
 pub(crate) async fn settle_released_turn_end_slot(
@@ -4211,12 +4219,7 @@ fn turn_end_log_dir(orch: &Orchestrator, job_id: &str) -> PathBuf {
     orch.config_dir.join("turn-checks").join(job_id)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ReviewDurabilityError {
-    pub(crate) member: String,
-    pub(crate) step: String,
-    pub(crate) error: String,
-}
+pub(crate) use cairn_checks::board::ReviewDurabilityError;
 
 pub(crate) async fn turn_end_durability_errors(
     db: &LocalDb,
@@ -6613,7 +6616,10 @@ pinBumps:
                 (plan, input)
             })
             .collect();
-        let board = CheckStatusBoard::for_review_wave(&plans, |_| {});
+        let board = CheckStatusBoard::for_review_wave(
+            plans.iter().map(|(plan, _)| plan.name.clone()),
+            |_| {},
+        );
         let log_dir = tempfile::tempdir().unwrap();
         let recorder = ReviewGroupRecorder {
             gates: GateLanes::of(&plans, &std::collections::HashMap::new()),

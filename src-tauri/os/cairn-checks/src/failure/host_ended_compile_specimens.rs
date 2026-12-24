@@ -17,13 +17,6 @@ pub(crate) const DISK_FULL_TAIL: &str = "warning: field `computed_at` is never r
         error: command `/Users/dev/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo test --no-run --message-format json-render-diagnostics --workspace --features test-utils` exited with code 101\n\
         error: script \"test:rust:full\" exited with code 101";
 
-pub(crate) const KILLED_CORE_TEST_TAIL: &str = "   Compiling cairn-core v0.13.1 (/home/dev/.cairn-exec/build-slots/cairn/slot-212/src-tauri/os/cairn-core)\n\
-        error: could not compile `cairn-core` (lib test)\n\
-        \n\
-        Caused by:\n\
-        \x20 process didn't exit successfully: `/home/dev/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu/bin/rustc --crate-name cairn_core --edition=2021 os/cairn-core/src/lib.rs --test --cfg 'feature=\"test-utils\"'` (signal: 9, SIGKILL: kill)\n\
-        error: script \"test:rust\" exited with code 101";
-
 pub(crate) const MIRROR_WRITE_DENIED_TAIL: &str = r#"check:external-host: assemble the public mirror in /Volumes/Builds/cairn-executor/tmp/cbf981ee2f28/cairn-external-host-5a853c8ef436/mirror
 check:external-host: the mirror drops an unpublished dev-dependency from cairn-core: cairn-exec = { path = "../../cairn-exec" }
 check:external-host: build the mirror's libraries and binaries

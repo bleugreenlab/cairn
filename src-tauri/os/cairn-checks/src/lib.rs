@@ -1,8 +1,10 @@
+pub mod board;
 pub mod cache;
 pub mod cached_result_slimming;
 pub mod check_evidence;
 pub mod check_identity;
 pub mod check_parsers;
+pub mod check_placement;
 pub mod failure;
 pub mod incident_sources;
 pub mod inputs;

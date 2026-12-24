@@ -755,10 +755,8 @@ async fn a_queued_lane_records_its_own_progress_not_a_running_siblings() {
         name: "git-init-branch".into(),
         ..plan.clone()
     };
-    let board = CheckStatusBoard::for_write_wave(
-        &[(sibling_plan, "input".into()), (plan, "input".into())],
-        Arc::new(|_, _| {}),
-    );
+    let board =
+        CheckStatusBoard::for_write_wave([sibling_plan.name, plan.name], Arc::new(|_, _| {}));
     let sibling = board.for_lane(0);
     let mut own = board.for_lane(1);
     let (progress, writer) = progress_writer(&orch, orch.db.local.clone(), id.clone(), None);

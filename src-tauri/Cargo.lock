@@ -1102,6 +1102,7 @@ dependencies = [
  "cairn-config",
  "cairn-core-base",
  "cairn-db",
+ "cairn-domain",
  "cairn-fleet",
  "cairn-platform",
  "cairn-vcs",

@@ -1344,12 +1344,7 @@ pub struct ManualConfiguredCheckResult {
     pub capture: Option<CheckCapture>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CheckMachine {
-    pub name: String,
-    pub os: String,
-}
+pub use cairn_checks::check_placement::CheckMachine;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2324,7 +2319,7 @@ pub(crate) async fn execute_check_contract(
     let request_cell: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
     let noted_request = request_cell.clone();
     let mut status_board = CheckStatusBoard::new(
-        &keyed,
+        keyed.iter().map(|(plan, _)| plan.name.clone()),
         Arc::new(move |checks, phase| {
             let request_id = noted_request.lock().unwrap().clone();
             progress_notify(manual_progress_update(&checks, phase, request_id))

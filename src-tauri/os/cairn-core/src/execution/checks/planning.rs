@@ -262,98 +262,12 @@ where
     .await
 }
 
-pub(super) fn unmet_placement(
-    placement: &crate::execution::check_placement::EffectiveCheckPlacement,
-    executor: Option<&CheckMachine>,
-    verdict_platform: Option<&str>,
-) -> Option<String> {
-    let machine = executor
-        .map(|machine| format!(" on {}", machine.name))
-        .unwrap_or_default();
-    if let Some(platform) = verdict_platform {
-        if !placement.verdict_platforms.is_empty()
-            && !placement
-                .verdict_platforms
-                .iter()
-                .any(|counted| counted.eq_ignore_ascii_case(platform))
-        {
-            return Some(format!(
-                "this verdict was produced{machine} for {platform}, but this request counts only \
-                 verdicts for {}",
-                placement.verdict_platforms.join(", ")
-            ));
-        }
-    }
-    if let (Some(wanted), Some(machine)) = (placement.executor_name.as_deref(), executor) {
-        if !cairn_common::executor_protocol::executor_names_match(&machine.name, wanted) {
-            return Some(format!(
-                "this verdict was produced on executor {}, but this request named executor \
-                 {wanted}",
-                machine.name
-            ));
-        }
-    }
-    None
-}
-
 pub(super) fn merge_batch_executor(
     items: &[PlannedCheckBatchItem],
 ) -> Result<Option<ExecutorSelector>, String> {
-    fn merge_scalar(
-        current: &mut Option<String>,
-        incoming: &Option<String>,
-        field: &str,
-    ) -> Result<(), String> {
-        let Some(incoming) = incoming else {
-            return Ok(());
-        };
-        match current {
-            Some(current) if current != incoming => Err(format!(
-                "conflicting review check executor selector {field}: {current:?} vs {incoming:?}"
-            )),
-            Some(_) => Ok(()),
-            None => {
-                *current = Some(incoming.clone());
-                Ok(())
-            }
-        }
-    }
-
-    let mut merged = ExecutorSelector::default();
-    let mut toolchains = BTreeSet::new();
-    for selector in items.iter().filter_map(|item| item.executor.as_ref()) {
-        merge_scalar(&mut merged.name, &selector.name, "name")?;
-        merge_scalar(&mut merged.os, &selector.os, "os")?;
-        merged.requires_macos_nested_sandbox_write |= selector.requires_macos_nested_sandbox_write;
-        if let Some(incoming) = &selector.containment {
-            match &mut merged.containment {
-                None => merged.containment = Some(incoming.clone()),
-                Some(current) => {
-                    if current.process_class != incoming.process_class {
-                        return Err(format!(
-                            "checks batched together require containment evidence for different process classes: {:?} vs {:?}",
-                            current.process_class, incoming.process_class
-                        ));
-                    }
-                    for requirement in &incoming.edges {
-                        if !current.edges.contains(requirement) {
-                            current.edges.push(requirement.clone());
-                        }
-                    }
-                }
-            }
-        }
-        toolchains.extend(selector.required_toolchains.iter().cloned());
-    }
-    merged.required_toolchains = toolchains.into_iter().collect();
-    if merged.name.is_some() && merged.os.is_some() {
-        return Err(
-            "checks batched together declare conflicting executor selectors: one names a machine and another names a platform"
-                .into(),
-        );
-    }
-
-    Ok((!merged.is_empty()).then_some(merged))
+    cairn_checks::check_placement::merge_executor_selectors(
+        &mut items.iter().filter_map(|item| item.executor.as_ref()),
+    )
 }
 
 pub(super) fn merge_batch_verdict_platforms(
@@ -1215,36 +1129,12 @@ pub(super) fn describe_capacity_waits(outcome: &PlannedCheckBatchOutcome) -> Str
     waits.join("; also ")
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum CapacityRetry {
-    Again { backoff: std::time::Duration },
-    Surface,
-}
+pub(super) use cairn_checks::failure::CapacityRetry;
 
 pub(super) fn capacity_retry_decision(outcome: &PlannedCheckBatchOutcome) -> CapacityRetry {
-    let wholly_capacity =
-        !outcome.results.is_empty() && outcome.results.values().all(awaits_capacity_retry);
-    if wholly_capacity {
-        CapacityRetry::Again {
-            backoff: std::time::Duration::from_millis(CAPACITY_RETRY_BACKOFF_MS),
-        }
-    } else {
-        CapacityRetry::Surface
-    }
-}
-
-pub(super) fn awaits_capacity_retry(
-    result: &Result<CheckExecResult, CheckExecutionFailure>,
-) -> bool {
-    matches!(
-        result,
-        Err(CheckExecutionFailure::Substrate(failure))
-            if !failure.placement_refused && matches!(
-                failure.shape(),
-                SubstrateFailureShape::Capacity
-                    | SubstrateFailureShape::EnvironmentRetired
-                    | SubstrateFailureShape::CommandPreempted
-            )
+    cairn_checks::failure::capacity_retry_decision(
+        outcome.results.values(),
+        std::time::Duration::from_millis(CAPACITY_RETRY_BACKOFF_MS),
     )
 }
 
@@ -1336,43 +1226,17 @@ pub(super) fn merge_batch_selector(
 }
 
 pub(super) fn merge_batch_avoid(items: &[PlannedCheckBatchItem]) -> Result<Vec<String>, String> {
-    let mut eligible: Vec<String> = Vec::new();
-    for item in items {
-        for (executor_id, _) in &item.infra_scopes.environments {
-            if !eligible.contains(executor_id) {
-                eligible.push(executor_id.clone());
-            }
-        }
-    }
-    if eligible.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut avoid: Vec<String> = eligible
+    let items: Vec<_> = items
         .iter()
-        .filter(|id| {
-            items
-                .iter()
-                .any(|item| item.avoid_executor_ids.contains(id))
+        .map(|item| {
+            (
+                item.name.as_str(),
+                item.infra_scopes.environments.as_slice(),
+                item.avoid_executor_ids.as_slice(),
+            )
         })
-        .cloned()
         .collect();
-    if avoid.len() == eligible.len() {
-        return Err(format!(
-            "no single machine is clear for every check in this batch, and this batch cannot be split: {}",
-            items
-                .iter()
-                .filter(|item| !item.avoid_executor_ids.is_empty())
-                .map(|item| format!(
-                    "{} is infrastructure-suppressed on {}",
-                    item.name,
-                    item.avoid_executor_ids.join(", ")
-                ))
-                .collect::<Vec<_>>()
-                .join("; ")
-        ));
-    }
-    avoid.sort();
-    Ok(avoid)
+    cairn_checks::check_placement::merge_batch_avoid(&items)
 }
 
 pub(super) enum BatchWireRefusal {
@@ -2061,8 +1925,12 @@ where
             "tree hash must match its sealed witness"
         );
     }
-    let board = status_board
-        .unwrap_or_else(|| CheckStatusBoard::new(plans, Arc::new(move |checks, _| notify(checks))));
+    let board = status_board.unwrap_or_else(|| {
+        CheckStatusBoard::new(
+            plans.iter().map(|(plan, _)| plan.name.clone()),
+            Arc::new(move |checks, _| notify(checks)),
+        )
+    });
     board.emit_initial();
 
     let mut outcomes: Vec<Option<CheckOutcome>> = (0..plans.len()).map(|_| None).collect();
@@ -2269,9 +2137,15 @@ where
                 };
 
                 let mut exec_outcome = exec_outcome;
-                let unapplied_fix = exec_outcome
-                    .as_mut()
-                    .is_ok_and(|result| fail_unapplied_fix(plan, result));
+                let unapplied_fix = exec_outcome.as_mut().is_ok_and(|result| {
+                    fail_unapplied_fix(
+                        plan,
+                        &mut result.exit_code,
+                        result.timed_out,
+                        &result.unapplied_changes,
+                        &mut result.output,
+                    )
+                });
 
                 let transient_within_grace = false;
 
@@ -3147,21 +3021,7 @@ where
         .collect()
 }
 
-pub(super) fn effective_verdict_environment_hash(
-    plan: &CheckPlan,
-    effective_env: &[(String, String)],
-) -> String {
-    let declared =
-        cairn_checkenv::verdict_environment_hash(plan.verdict_environment_names.clone(), |name| {
-            effective_env
-                .iter()
-                .rev()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.clone())
-                .or_else(|| std::env::var(name).ok())
-        });
-    cairn_checkenv::verdict_environment_with_runtime(&declared, &plan.verdict_runtime)
-}
+pub(super) use cairn_checks::selection::effective_verdict_environment_hash;
 
 pub(super) fn needs_execution(
     db: Arc<LocalDb>,
@@ -3582,40 +3442,7 @@ pub enum ReviewTreeGateResult {
     Cancelled(String),
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn key_review_tree_plans(
-    plans: Vec<CheckPlan>,
-    checks: &HashMap<String, CheckCommand>,
-    inputs: &ResolvedInputs,
-    tree_entries: &[(String, String)],
-    tree_hash: &str,
-    platform: &str,
-    toolchain: &str,
-    basis: ChangeBasis<'_>,
-) -> Vec<(CheckPlan, String)> {
-    plans
-        .into_iter()
-        .map(|plan| {
-            let configured = checks
-                .get(&plan.name)
-                .expect("planned check must retain its configured definition");
-            let key = check_result_key_for_executed_command(
-                configured,
-                &plan.command,
-                inputs.for_check(&plan.name),
-                Some(tree_entries),
-                tree_hash,
-                platform,
-                toolchain,
-                CheckChange {
-                    name: &plan.name,
-                    basis,
-                },
-            );
-            (plan, key)
-        })
-        .collect()
-}
+pub(super) use cairn_checks::selection::key_review_tree_plans;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_review_tree(

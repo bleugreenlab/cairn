@@ -1,14 +1,21 @@
-pub(crate) use cairn_checks::cache::{head_verdicts, head_verdicts_conn, ReusedCheckVerdict};
-use cairn_checks::cache::{reusable_verdict, CheckReuseScope};
+use cairn_checks::cache::CheckReuseScope;
+pub(crate) use cairn_checks::cache::{head_verdicts, head_verdicts_conn};
 #[cfg(test)]
 use cairn_checks::cache::{reusable_verdict_for_check_conn, ReusableCheckLookup};
-pub use cairn_checks::check_identity::check_toolchain_identity;
 #[cfg(test)]
-use cairn_checks::check_identity::EXECUTOR_PROTOCOL_CHECK;
+pub(crate) use cairn_checks::check_identity::check_command_identity;
+pub use cairn_checks::check_identity::check_toolchain_identity;
 pub(crate) use cairn_checks::check_identity::{
-    check_command_identity, check_input_hash, check_platform_identity, check_result_key,
-    is_base_relative, needs_executor_base_content, transport_paths, ChangeBasis, CheckChange,
+    check_input_hash, check_platform_identity, check_result_key, is_base_relative,
+    needs_executor_base_content, transport_paths, ChangeBasis, CheckChange,
 };
+#[cfg(test)]
+use cairn_checks::check_identity::{EXECUTOR_PROTOCOL_CHECK, EXECUTOR_PROTOCOL_SOURCE};
+#[cfg(test)]
+const TEST_WIRE_POLICY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../scripts/executor-wire-paths.json"
+));
 use cairn_fleet::check_declaration::{BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -16,7 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::project_settings::{
-    CheckCommand, CheckPolicy, CheckResourceClass, CheckWhen, ChecksContract,
+    CheckCommand, CheckResourceClass, CheckWhen, ChecksContract,
 };
 use crate::execution::cache::{
     claim_check_execution, claim_infra_escalation, get_check_result, get_reusable_check_result,
@@ -39,9 +46,9 @@ use crate::fleet::{CellOutcome, CellPriority, CellRequest, MutationPolicy};
 use crate::runs::branch::{CapturedRevision, TypedRevision};
 #[cfg(test)]
 use cairn_common::executor_protocol::CellCommandClass;
-use cairn_common::executor_protocol::{
-    ExecutorSelector, PlacementMobility, ProjectCapability, RepositoryLocator,
-};
+#[cfg(test)]
+use cairn_common::executor_protocol::ProjectCapability;
+use cairn_common::executor_protocol::{ExecutorSelector, PlacementMobility, RepositoryLocator};
 use cairn_platform::stack::off_frame;
 use cairn_vcs::PublicationIdentity;
 
@@ -56,13 +63,16 @@ mod write_wave;
 
 #[cfg(test)]
 use board::wave_progress;
+#[cfg(test)]
+use board::WavePhases;
 use board::{check_phase_status, wave_status_notify, WaveProgress, WaveStage};
 pub(crate) use board::{BatchProgress, CheckPhaseStatus, CheckStatusBoard, WriteWaveBoards};
-#[cfg(test)]
-use board::{LaneTiming, WavePhases};
+use cairn_checks::check_placement::unmet_placement;
 #[cfg(test)]
 pub(crate) use failure::main_compile_evidence;
 pub use failure::CheckFailureKind;
+#[cfg(test)]
+use failure::ImpliedRequirement;
 use failure::{
     active_build_service_failure, append_sandbox_denial_evidence,
     append_tracked_modification_evidence, check_result_from_delivery, classified_output_excerpt,
@@ -76,11 +86,6 @@ pub(crate) use failure::{
     CompileErrorRecord, CompileFailure, CompileFingerprint, CompileSite, CompileTarget,
     CompileTargets, HostEnding, RustcSpan, StopEnding, StoredCompileEvidence, SubstrateFailure,
     SubstrateFailureShape, MAIN_COMPILE_LANES, OUTPUT_TAIL_CHARS,
-};
-#[cfg(test)]
-use failure::{
-    no_start, ImpliedRequirement, NoStart, INLINE_DIAGNOSTIC_HEAD_CHARS,
-    SUBSTRATE_AGENT_MESSAGE_CHARS, SUBSTRATE_FAILURE_CONSEQUENCE,
 };
 #[cfg(test)]
 #[cfg(not(test))]
@@ -109,6 +114,8 @@ use manual::{uncached_retry_command, UNCACHED_RETRY_PREFIX};
 pub(crate) use manual::{AdoptedAttempt, BaseRelativeChange, NO_VERDICT_LEFT_RUNNING};
 pub use planning::cancel_stale_review_on_branch_advance;
 pub(crate) use planning::cancel_stale_review_on_branch_advance_except;
+#[cfg(test)]
+use planning::effective_verdict_environment_hash;
 pub(crate) use planning::execute_job_verdict;
 pub(crate) use planning::head_infra_scopes;
 pub(crate) use planning::jobs_sharing_branch;
@@ -127,22 +134,18 @@ pub(crate) use planning::CheckRunCommit;
 pub(crate) use planning::InfraScopeInputs;
 #[cfg(test)]
 use planning::{
-    attribute_capacity_wait, capacity_retry_decision, key_review_tree_plans, merge_batch_avoid,
-    merge_batch_executor, record_cancelled_check, review_tree_gate_result,
-    run_planned_checks_at_commit, run_planned_checks_at_commit_with_env, CapacityRetry,
+    attribute_capacity_wait, key_review_tree_plans, merge_batch_executor, record_cancelled_check,
+    review_tree_gate_result, run_planned_checks_at_commit, run_planned_checks_at_commit_with_env,
 };
 #[cfg(test)]
 pub(crate) use planning::{
     complete_each_member_once, job_verdict_request, refuse_unplaceable_items, reserve_batch_items,
     run_planned_checks, run_planned_checks_at_commit_with_coordinates, JobVerdictTarget,
 };
-use planning::{
-    effective_verdict_environment_hash, holds_no_verdict, needs_execution, sealed_coordinates,
-    slot_check_env, unmet_placement, GroupWait,
-};
+use planning::{holds_no_verdict, needs_execution, sealed_coordinates, slot_check_env, GroupWait};
 pub use planning::{verify_review_tree, ReviewTreeGateResult};
 use render::{
-    check_dispatch, describe_ms, live_node_base, narrate_dispatch, summary_annotation, tail,
+    check_dispatch, describe_ms, live_node_base, narrate_dispatch, summary_annotation,
     write_check_attributions,
 };
 pub use render::{
@@ -167,159 +170,11 @@ pub(crate) enum CheckExecMode {
     Shared,
 }
 
-fn resolve_full_tree_plans(
-    plans: Vec<CheckPlan>,
-    checks: &HashMap<String, CheckCommand>,
-) -> Vec<CheckPlan> {
-    plans
-        .into_iter()
-        .map(|mut plan| {
-            let configured = checks
-                .get(&plan.name)
-                .expect("planned check must retain its configured definition");
-            match whole_suite_command(configured) {
-                Ok(command) => {
-                    plan.command = command;
-                    plan.scope = CheckScope::Full;
-                    plan.memory_class = cairn_fleet::check_declaration::MemoryClass::Heavy;
-                }
-                Err(error) => {
-                    plan.config_error = Some(format!(
-                        "check {:?} cannot resolve a whole-suite command: {error}",
-                        plan.name
-                    ));
-                }
-            }
-            plan
-        })
-        .collect()
-}
+use cairn_checks::selection::manual_check_plan;
+#[cfg(test)]
+pub(crate) use cairn_checks::selection::not_applicable_to_change;
 
-#[allow(clippy::too_many_arguments)]
-fn manual_check_plan(
-    checks: &HashMap<String, CheckCommand>,
-    inputs: &ResolvedInputs,
-    entries: Option<&[(String, String)]>,
-    tree_hash: &str,
-    check_name: &str,
-    repo_root: &Path,
-    basis: ChangeBasis<'_>,
-    related: Option<&[GraphFileChange]>,
-) -> Result<(CheckPlan, String), String> {
-    let check = checks
-        .get(check_name)
-        .ok_or_else(|| format!("configured check {check_name:?} was not found"))?;
-    let one = HashMap::from([(check_name.to_string(), check.clone())]);
-    let expected_toolchain =
-        crate::execution::check_identity::expected_planning_toolchain(&one, repo_root);
-    let related = related
-        .filter(|changed| !changed.is_empty())
-        .and_then(|changed| plan_checks(&one, inputs, changed, &expected_toolchain).pop());
-    if related.as_ref().is_some_and(|plan| !plan.applies) {
-        return Err(not_applicable_to_change(check_name));
-    }
-    let related = related.filter(|plan| {
-        plan.applies && plan.scope == CheckScope::Partial && plan.config_error.is_none()
-    });
-    let plan = match related {
-        Some(plan) => plan,
-        None => resolve_full_tree_plans(plan_checks(&one, inputs, &[], &expected_toolchain), &one)
-            .pop()
-            .ok_or_else(|| format!("configured check {check_name:?} could not be planned"))?,
-    };
-    if let Some(error) = plan.config_error.as_deref() {
-        return Err(format!(
-            "configured check {check_name:?} is unrunnable: {error}"
-        ));
-    }
-    let key = check_result_key_for_executed_command(
-        check,
-        &plan.command,
-        inputs.for_check(check_name),
-        entries,
-        tree_hash,
-        &check_platform_identity(),
-        check_toolchain_identity(),
-        CheckChange {
-            name: check_name,
-            basis,
-        },
-    );
-    Ok((plan, key))
-}
-
-pub(crate) fn not_applicable_to_change(check_name: &str) -> String {
-    format!(
-        "no tests selected: this change touches none of {check_name}'s inputs, so the check \
-         does not apply to it (its review lane skips it too). Nothing ran and nothing was \
-         recorded. To run the whole suite anyway, file the request with selection:\"full\" \
-         (`cairn check run {check_name} --full`)."
-    )
-}
-
-// WHY: the marker line shape is written by `nonDiagnosticFailureMessage` and
-// `prerequisiteFailureReport` in scripts/lib/rust-process-outcome.ts.
-fn producer_failure_marker(
-    lines: &[&str],
-    exit_code: Option<i32>,
-) -> Option<(usize, CheckFailureKind)> {
-    lines.windows(2).enumerate().find_map(|(index, pair)| {
-        if pair[1] != "Cause (verbatim):" {
-            return None;
-        }
-        let (prefix, kind) = [
-            ("CAIRN_ENVIRONMENT_EXIT: ", CheckFailureKind::Environment),
-            ("CAIRN_UNCLASSIFIED_EXIT: ", CheckFailureKind::Unclassified),
-            ("CAIRN_SELECTION_EXIT: ", CheckFailureKind::Selection),
-            ("CAIRN_PREREQUISITE_EXIT: ", CheckFailureKind::Prerequisite),
-        ]
-        .into_iter()
-        .find(|(prefix, _)| pair[0].starts_with(prefix))?;
-        let (_, after_exited) = pair[0][prefix.len()..].split_once(" exited ")?;
-        let (stated, _host) = after_exited.split_once(" on ")?;
-        if kind == CheckFailureKind::Prerequisite && stated.parse::<i32>().ok() != exit_code {
-            return None;
-        }
-        Some((index, kind))
-    })
-}
-
-fn attach_executor_provenance(
-    classification: &mut Option<FailureClassification>,
-    executor_id: Option<&str>,
-) {
-    let Some(classification) = classification.as_mut() else {
-        return;
-    };
-    if matches!(
-        classification.kind,
-        CheckFailureKind::Infrastructure
-            | CheckFailureKind::Environment
-            | CheckFailureKind::Unclassified
-            | CheckFailureKind::Selection
-            | CheckFailureKind::Prerequisite
-    ) {
-        if let Some(executor_id) = executor_id.filter(|id| !id.is_empty()) {
-            classification
-                .reason
-                .push_str(&format!("{EXECUTOR_PROVENANCE} `{executor_id}`"));
-        }
-    }
-}
-
-const EXECUTOR_PROVENANCE: &str = " on executor";
-
-fn without_executor_provenance(reason: &str) -> &str {
-    reason
-        .rsplit_once(EXECUTOR_PROVENANCE)
-        .filter(|(_, machine)| {
-            machine
-                .strip_prefix(" `")
-                .and_then(|rest| rest.strip_suffix('`'))
-                .is_some_and(|name| !name.contains('`'))
-        })
-        .map_or(reason, |(reason, _)| reason)
-}
+use cairn_checks::failure::attach_executor_provenance;
 
 pub(crate) fn check_transport_env(
     changed: &[GraphFileChange],
@@ -416,9 +271,6 @@ fn write_transport_carries_changed_paths_and_base_content_together() {
 
 #[cfg(test)]
 mod capture_boundary_tests;
-
-#[cfg(test)]
-mod unmet_placement_tests;
 
 pub(crate) async fn resolve_check_repository(
     orch: &Orchestrator,
@@ -1190,11 +1042,10 @@ impl PlannedCheckBatchOutcome {
 
 use crate::execution::check_parsers::{
     extract_running_tests, format_failure_excerpt, format_failure_names, is_lint_parser,
-    parse_check_output, reported_test, stream_tail, ParsedCheckResult, ReportedTest,
-    MAX_FAILURE_NAMES, RUST_LINT_PARSER,
+    parse_check_output, ParsedCheckResult, MAX_FAILURE_NAMES,
 };
 use crate::execution::lane_claims::{ClaimedElsewhere, LaneKey, WaveClaims};
-use crate::execution::selection::{plan_checks, whole_suite_command, CheckPlan, CheckScope};
+use crate::execution::selection::{plan_checks, CheckPlan, CheckScope};
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::checks::CheckExecResult;
 use crate::runs::batches::types::{CheckStatusEntry, CheckStatusPayload};
@@ -1204,84 +1055,17 @@ use cairn_core_base::jj::{
 use cairn_core_base::run_context::RunContext;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_fleet::check_declaration::RequestedSelection;
+#[cfg(test)]
 use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
 
 const DEFAULT_WRITE_CHECK_TIMEOUT_MS: u32 = 600_000;
-pub(crate) const DEFAULT_REVIEW_CHECK_TIMEOUT_MS: u32 = 1_800_000;
-const MAX_CHECK_TIMEOUT_MS: u32 = 3_600_000;
+pub(crate) use cairn_checks::selection::{
+    resolve_check_timeout_ms, DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
+};
 
-#[cfg(test)]
-const EXECUTOR_PROTOCOL_SOURCE: &str = "src-tauri/os/cairn-common/src/executor_protocol.rs";
-const EXECUTOR_WIRE_POLICY_FILE: &str = "scripts/executor-wire-paths.json";
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ExecutorWirePolicy {
-    protocol_source: String,
-    wire_behavior_paths: Vec<String>,
-    non_wire_runtime_paths: Vec<String>,
-    process_path_renames: Vec<(String, String)>,
-}
-
-fn executor_wire_policy(
-    objects: &cairn_vcs::jj::ObjectReader,
-    head: &str,
-    base: &str,
-) -> Result<ExecutorWirePolicy, String> {
-    let load = || -> Result<ExecutorWirePolicy, String> {
-        for commit in [head, base] {
-            let Some(bytes) = objects.read_commit_file(commit, EXECUTOR_WIRE_POLICY_FILE)? else {
-                continue;
-            };
-            return serde_json::from_slice(&bytes).map_err(|error| error.to_string());
-        }
-        Err(format!("absent from head {head} and base {base}"))
-    };
-    load().map_err(|error| format!("{EXECUTOR_WIRE_POLICY_FILE}: {error}"))
-}
-
-#[cfg(test)]
-const TEST_WIRE_POLICY: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../scripts/executor-wire-paths.json"
-));
-
-#[cfg(test)]
-fn test_wire_policy() -> ExecutorWirePolicy {
-    serde_json::from_str(TEST_WIRE_POLICY).unwrap()
-}
-
-fn executor_base_content_paths(
-    policy: &ExecutorWirePolicy,
-    changed: &[GraphFileChange],
-) -> BTreeSet<String> {
-    let mut paths = BTreeSet::from([policy.protocol_source.clone()]);
-    for path in transport_paths(changed)
-        .into_iter()
-        .filter(|path| {
-            path.ends_with(".rs")
-                && !policy
-                    .non_wire_runtime_paths
-                    .iter()
-                    .any(|excluded| excluded == path)
-                && policy
-                    .wire_behavior_paths
-                    .iter()
-                    .any(|wire| path == wire || path.starts_with(wire))
-        })
-        .map(|path| path.to_string())
-    {
-        if let Some((current, legacy)) = policy
-            .process_path_renames
-            .iter()
-            .find(|(current, _)| path.starts_with(current))
-        {
-            paths.insert(path.replacen(current, legacy, 1));
-        }
-        paths.insert(path);
-    }
-    paths
-}
+use cairn_checks::check_identity::{
+    executor_base_content_paths, executor_wire_policy, EXECUTOR_WIRE_POLICY_FILE,
+};
 
 fn executor_base_content_entries(
     _jj: &JjEnv,
@@ -1334,17 +1118,12 @@ fn executor_base_content_bundle(
     serde_json::to_string(&content).map_err(|error| format!("serialize base content: {error}"))
 }
 
-pub(crate) fn resolve_check_timeout_ms(check: Option<&CheckCommand>, default_ms: u32) -> u32 {
-    match check.and_then(|c| c.timeout) {
-        Some(secs) => secs.saturating_mul(1000).min(MAX_CHECK_TIMEOUT_MS),
-        None => default_ms,
-    }
-}
-
 #[cfg(test)]
+#[path = "../../../cairn-checks/src/failure/host_ended_compile_specimens.rs"]
 pub(crate) mod host_ended_compile_specimens;
 
 #[cfg(test)]
+#[path = "../../../cairn-checks/src/failure/git_credential_fetch_specimens.rs"]
 pub(crate) mod git_credential_fetch_specimens;
 
 use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
@@ -1654,100 +1433,12 @@ pub(crate) async fn load_checks_contract_at_commit(
         .ok()
 }
 
-pub(crate) fn applicable_turn_end_checks(
-    checks: &HashMap<String, CheckCommand>,
-    inputs: &ResolvedInputs,
-    changed: &[GraphFileChange],
-    expected_toolchain: &str,
-) -> Vec<CheckPlan> {
-    turn_end_plans(
-        plan_checks(checks, inputs, changed, expected_toolchain),
-        checks,
-    )
-}
-
-pub(crate) fn turn_end_plans(
-    plans: Vec<CheckPlan>,
-    checks: &HashMap<String, CheckCommand>,
-) -> Vec<CheckPlan> {
-    plans
-        .into_iter()
-        .filter(|plan| plan.applies)
-        .filter(|plan| {
-            checks
-                .get(&plan.name)
-                .is_some_and(|check| match check.when {
-                    CheckWhen::Review => true,
-                    CheckWhen::Write | CheckWhen::Handoff | CheckWhen::Main => false,
-                })
-        })
-        .collect()
-}
-
-fn check_applies_to_gating_platform(check: &CheckCommand, platform: &str) -> bool {
-    let platforms = crate::execution::check_identity::verdict_platforms(check);
-    platforms.is_empty() || platforms.iter().any(|candidate| candidate == platform)
-}
-
-fn retain_gating_platform_plans(
-    plans: &mut Vec<CheckPlan>,
-    checks: &HashMap<String, CheckCommand>,
-    platform: &str,
-) {
-    plans.retain(|plan| {
-        checks
-            .get(&plan.name)
-            .is_some_and(|check| check_applies_to_gating_platform(check, platform))
-    });
-}
-
-fn applicable_combined_tree_gate_checks(
-    checks: &HashMap<String, CheckCommand>,
-    inputs: &ResolvedInputs,
-    changed: &[GraphFileChange],
-    expected_toolchain: &str,
-) -> Vec<CheckPlan> {
-    applicable_turn_end_checks(checks, inputs, changed, expected_toolchain)
-        .into_iter()
-        .filter(|plan| {
-            checks
-                .get(&plan.name)
-                .is_some_and(|check| check.policy == CheckPolicy::Gate)
-        })
-        .collect()
-}
-
-fn applicable_write_checks(
-    checks: &HashMap<String, CheckCommand>,
-    inputs: &ResolvedInputs,
-    changed: &[GraphFileChange],
-    expected_toolchain: &str,
-) -> Vec<CheckPlan> {
-    plan_checks(checks, inputs, changed, expected_toolchain)
-        .into_iter()
-        .filter(|plan| plan.applies)
-        .filter(|plan| {
-            checks
-                .get(&plan.name)
-                .is_some_and(|check| check.when == CheckWhen::Write)
-        })
-        .collect()
-}
-
-fn replan_one_check(
-    name: &str,
-    check: &CheckCommand,
-    inputs: &ResolvedInputs,
-    changed: &[GraphFileChange],
-    expected_toolchain: &str,
-) -> Option<CheckPlan> {
-    let mut one = HashMap::new();
-    one.insert(name.to_string(), check.clone());
-    plan_checks(&one, inputs, changed, expected_toolchain)
-        .into_iter()
-        .next()
-        .filter(|plan| plan.applies)
-}
+#[cfg(test)]
+pub(crate) use cairn_checks::selection::applicable_turn_end_checks;
+pub(crate) use cairn_checks::selection::{
+    applicable_combined_tree_gate_checks, applicable_write_checks, baseline_delta_changed_files,
+    replan_one_check, retain_gating_platform_plans, turn_end_plans,
+};
 
 fn selected_changed_files_for_miss(
     latest: Option<&CheckResultCacheEntry>,
@@ -1790,99 +1481,6 @@ fn selected_changed_files_for_miss(
         check_toolchain_identity(),
         cumulative,
     )
-}
-
-fn baseline_matches_current_contract(
-    baseline: &CheckResultCacheEntry,
-    baseline_entries: &[(String, String)],
-    check: &CheckCommand,
-    baseline_selector: &InputSelector,
-    platform: &str,
-    toolchain: &str,
-) -> bool {
-    check_result_key(
-        check,
-        baseline_selector,
-        Some(baseline_entries),
-        &baseline.tree_hash,
-        platform,
-        toolchain,
-        CheckChange::unknown(&baseline.check_name),
-    ) == baseline.input_hash
-}
-
-#[allow(clippy::too_many_arguments)]
-fn baseline_delta_changed_files(
-    latest: Option<&CheckResultCacheEntry>,
-    baseline_entries: Option<&[(String, String)]>,
-    current_entries: Option<&[(String, String)]>,
-    check: &CheckCommand,
-    baseline_selector: &InputSelector,
-    current_selector: &InputSelector,
-    platform: &str,
-    toolchain: &str,
-    cumulative: &[GraphFileChange],
-) -> Vec<GraphFileChange> {
-    let Some(latest) = latest.filter(|row| row.passed) else {
-        return cumulative.to_vec();
-    };
-    let (Some(baseline), Some(current)) = (baseline_entries, current_entries) else {
-        return cumulative.to_vec();
-    };
-    if !baseline_matches_current_contract(
-        latest,
-        baseline,
-        check,
-        baseline_selector,
-        platform,
-        toolchain,
-    ) {
-        return cumulative.to_vec();
-    }
-    match diff_tree_entries_for_selector(baseline, current, current_selector) {
-        delta if !delta.is_empty() => delta,
-        _ => cumulative.to_vec(),
-    }
-}
-
-fn diff_tree_entries_for_selector(
-    baseline: &[(String, String)],
-    current: &[(String, String)],
-    selector: &InputSelector,
-) -> Vec<GraphFileChange> {
-    let baseline: BTreeMap<&str, &str> = baseline
-        .iter()
-        .filter(|(path, _)| selector.matches(path))
-        .map(|(path, blob)| (path.as_str(), blob.as_str()))
-        .collect();
-    let current: BTreeMap<&str, &str> = current
-        .iter()
-        .filter(|(path, _)| selector.matches(path))
-        .map(|(path, blob)| (path.as_str(), blob.as_str()))
-        .collect();
-    let paths: BTreeSet<&str> = baseline.keys().chain(current.keys()).copied().collect();
-    let mut changes = Vec::new();
-    for path in paths {
-        let before = baseline.get(path);
-        let after = current.get(path);
-        if before == after {
-            continue;
-        }
-        changes.push(GraphFileChange {
-            path: path.to_string(),
-            previous_path: None,
-            status: match (before, after) {
-                (None, Some(_)) => "added",
-                (Some(_), None) => "deleted",
-                (Some(_), Some(_)) => "modified",
-                (None, None) => unreachable!(),
-            }
-            .to_string(),
-            additions: 0,
-            deletions: 0,
-        });
-    }
-    changes
 }
 
 #[derive(Clone)]
@@ -1950,184 +1548,9 @@ fn current_check_environment_fingerprint() -> String {
     check_environment_fingerprint(Vec::new())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CheckReuseDecision {
-    reusable: bool,
-    reason: Option<String>,
-}
+use cairn_checks::cache::{check_reuse_decision, CheckReuseDecision};
 
-fn check_reuse_decision(
-    command: &str,
-    failure_kind: Option<CheckFailureKind>,
-    parsed: Option<&ParsedCheckResult>,
-) -> CheckReuseDecision {
-    let reject = |reason: &str| CheckReuseDecision {
-        reusable: false,
-        reason: Some(reason.to_string()),
-    };
-    if failure_kind == Some(CheckFailureKind::Prerequisite) {
-        return reject("a prerequisite step failed before the suite ran");
-    }
-    if failure_kind.is_some() {
-        return reject("check ended with an infrastructure or process failure");
-    }
-    if parsed.is_some_and(|parsed| parsed.unverified.is_some()) {
-        return reject("the run declared its own result unverified");
-    }
-    let Some(parsed) = parsed else {
-        return if crate::execution::check_parsers::is_test_runner_command(command) {
-            reject("test runner did not produce a structured result")
-        } else {
-            CheckReuseDecision {
-                reusable: true,
-                reason: None,
-            }
-        };
-    };
-    if parsed.is_incomplete_lint() {
-        return reject("lint did not run to completion");
-    }
-    if is_lint_parser(&parsed.parser)
-        && !parsed
-            .lint_tree_findings()
-            .is_some_and(|tree| tree.is_empty())
-    {
-        return reject(
-            "the linted tree has findings, so its verdict depends on the base it was read against",
-        );
-    }
-    if !parsed.is_test_runner() {
-        return CheckReuseDecision {
-            reusable: true,
-            reason: None,
-        };
-    }
-    if !parsed.complete {
-        return reject("test result is incomplete or degraded");
-    }
-    if parsed.selection == "empty" || parsed.tests_run() == 0 {
-        return reject("test selection was empty");
-    }
-    if parsed.undeclared_skips > 0 {
-        return reject("test result contains undeclared skips");
-    }
-    if parsed
-        .plan_audit
-        .as_ref()
-        .is_some_and(|audit| !audit.evaluated() && audit.selection == "full")
-    {
-        return reject("the plan audit did not evaluate this whole-suite run");
-    }
-    if parsed
-        .tests
-        .iter()
-        .any(|test| test.retried || test.attempts > 1)
-    {
-        return reject("one or more tests required a retry");
-    }
-    if parsed.tests.iter().any(|test| test.flaky) {
-        return reject("one or more tests were marked flaky");
-    }
-    CheckReuseDecision {
-        reusable: true,
-        reason: None,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ObservedOn<'a> {
-    Executor(&'a cairn_common::executor_protocol::CellExecutionMeta),
-    Claim(&'a cairn_fleet::execution_lifetime::CellPlacement),
-    Coordinator,
-    Unplaced,
-}
-
-impl<'a> ObservedOn<'a> {
-    fn resolve(
-        provenance: Option<&'a cairn_common::executor_protocol::CellExecutionMeta>,
-        claim: Option<&'a cairn_fleet::execution_lifetime::CellPlacement>,
-        substrate_failed: bool,
-    ) -> Self {
-        match (provenance, claim) {
-            (Some(meta), _) => Self::Executor(meta),
-            (None, Some(placement)) => Self::Claim(placement),
-            (None, None) if substrate_failed => Self::Unplaced,
-            (None, None) => Self::Coordinator,
-        }
-    }
-
-    fn attestation(self) -> Option<&'a cairn_common::executor_protocol::CellExecutionMeta> {
-        match self {
-            Self::Executor(meta) => Some(meta),
-            _ => None,
-        }
-    }
-
-    fn is_coordinator(self) -> bool {
-        match self {
-            Self::Executor(meta) => meta.executor_id == crate::fleet::COLOCATED_EXECUTOR_ID,
-            Self::Claim(placement) => placement.executor_id == crate::fleet::COLOCATED_EXECUTOR_ID,
-            Self::Coordinator => true,
-            Self::Unplaced => false,
-        }
-    }
-
-    fn executor_id(self) -> Option<String> {
-        match self {
-            Self::Executor(meta) => Some(meta.executor_id.clone()),
-            Self::Claim(placement) => Some(placement.executor_id.clone()),
-            Self::Coordinator | Self::Unplaced => None,
-        }
-    }
-
-    fn connection_generation(self) -> Option<i64> {
-        match self {
-            Self::Executor(meta) => Some(meta.executor_connection_generation as i64),
-            Self::Claim(placement) => Some(placement.generation as i64),
-            Self::Coordinator | Self::Unplaced => None,
-        }
-    }
-
-    fn verdict_platform(self, trusted_platforms: &[String]) -> (Option<String>, Option<String>) {
-        if let Self::Claim(placement) = self {
-            if let Some(target) = &placement.verdict_target {
-                return (Some("linux".into()), target.linux_arch().map(str::to_owned));
-            }
-            if !trusted_platforms.is_empty()
-                && !placement.platform.as_ref().is_some_and(|host| {
-                    trusted_platforms
-                        .iter()
-                        .any(|os| os.eq_ignore_ascii_case(&host.os))
-                })
-            {
-                return (None, None);
-            }
-        }
-        let (os, arch) = match self {
-            Self::Executor(meta) => (meta.verdict_platform.clone(), meta.verdict_arch.clone()),
-            Self::Claim(placement) => placement.platform.clone().map_or((None, None), |platform| {
-                (Some(platform.os), Some(platform.arch))
-            }),
-            Self::Coordinator | Self::Unplaced => (None, None),
-        };
-        let here = self
-            .is_coordinator()
-            .then(cairn_fleet::execution_lifetime::ExecutorPlatform::this_process);
-        (
-            os.or_else(|| here.as_ref().map(|platform| platform.os.clone())),
-            arch.or_else(|| here.map(|platform| platform.arch)),
-        )
-    }
-
-    fn toolchain_fingerprint(self) -> Option<String> {
-        self.attestation()
-            .and_then(|meta| meta.toolchain_fingerprint.clone())
-            .or_else(|| {
-                self.is_coordinator()
-                    .then(|| cairn_checkenv::toolchain_identity().to_string())
-            })
-    }
-}
+use cairn_checks::check_placement::ObservedOn;
 
 #[allow(clippy::too_many_arguments)]
 fn fresh_observation_write(
@@ -2303,31 +1726,7 @@ fn fresh_observation_write(
     }
 }
 
-fn nested_sandbox_lane(
-    provenance: Option<&cairn_common::executor_protocol::CellExecutionMeta>,
-) -> Option<String> {
-    let meta = provenance?;
-    meta.verdict_platform
-        .as_deref()
-        .filter(|platform| platform.eq_ignore_ascii_case("macos"))?;
-    meta.sandbox.as_ref()?.check_lane_provenance()
-}
-
-pub(super) fn observed_verdict_environment_hash(
-    plan: &CheckPlan,
-    declared: Option<String>,
-    toolchain_fingerprint: Option<&str>,
-) -> Option<String> {
-    declared.map(|declared| {
-        let measured = cairn_checkenv::runtime_versions(
-            plan.verdict_runtime
-                .iter()
-                .map(|(instrument, _)| instrument.as_str()),
-            toolchain_fingerprint,
-        );
-        cairn_checkenv::verdict_environment_with_runtime(&declared, &measured)
-    })
-}
+pub(crate) use cairn_checks::selection::observed_verdict_environment_hash;
 
 pub(crate) const MAIN_CADENCE_STREAM_PREFIX: &str = "main-cadence:";
 
@@ -2346,125 +1745,13 @@ pub(crate) fn key_base_entries(
         .flatten()
 }
 
-pub(crate) fn check_input_hashes(
-    checks: &HashMap<String, CheckCommand>,
-    inputs: &ResolvedInputs,
-    entries: Option<&[(String, String)]>,
-    tree_hash: &str,
-    basis: ChangeBasis<'_>,
-) -> HashMap<String, String> {
-    check_input_hashes_under_semantics(
-        checks,
-        inputs,
-        entries,
-        tree_hash,
-        basis,
-        cairn_checkenv::check_semantics_identity(),
-    )
-}
+#[cfg(test)]
+use cairn_checks::check_identity::check_result_key_for_executed_command;
+pub(crate) use cairn_checks::check_identity::{
+    check_input_hashes, check_input_hashes_under_semantics, whole_suite_input_hashes,
+};
 
-pub(crate) fn check_input_hashes_under_semantics(
-    checks: &HashMap<String, CheckCommand>,
-    inputs: &ResolvedInputs,
-    entries: Option<&[(String, String)]>,
-    tree_hash: &str,
-    basis: ChangeBasis<'_>,
-    check_semantics: &str,
-) -> HashMap<String, String> {
-    let platform = check_platform_identity();
-    checks
-        .iter()
-        .map(|(name, check)| {
-            (
-                name.clone(),
-                check_command_identity(
-                    check,
-                    inputs.for_check(name),
-                    entries,
-                    tree_hash,
-                    &platform,
-                    check_toolchain_identity(),
-                    CheckChange { name, basis },
-                    check_semantics,
-                ),
-            )
-        })
-        .collect()
-}
-
-pub(crate) fn whole_suite_input_hashes(
-    checks: &HashMap<String, CheckCommand>,
-    inputs: &ResolvedInputs,
-    entries: Option<&[(String, String)]>,
-    tree_hash: &str,
-    basis: ChangeBasis<'_>,
-) -> HashMap<String, String> {
-    let platform = check_platform_identity();
-    checks
-        .iter()
-        .filter_map(|(name, check)| {
-            let command = whole_suite_command(check)
-                .ok()
-                .filter(|command| *command != check.command)?;
-            Some((
-                name.clone(),
-                check_result_key_for_executed_command(
-                    check,
-                    &command,
-                    inputs.for_check(name),
-                    entries,
-                    tree_hash,
-                    &platform,
-                    check_toolchain_identity(),
-                    CheckChange { name, basis },
-                ),
-            ))
-        })
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_result_key_for_executed_command(
-    check: &CheckCommand,
-    command: &str,
-    selector: &InputSelector,
-    entries: Option<&[(String, String)]>,
-    tree_hash: &str,
-    platform: &str,
-    toolchain: &str,
-    change: CheckChange<'_>,
-) -> String {
-    let mut executed = check.clone();
-    executed.command = command.to_string();
-    check_result_key(
-        &executed, selector, entries, tree_hash, platform, toolchain, change,
-    )
-}
-
-pub(crate) fn reusable_verdict_for_plan(
-    db: Arc<LocalDb>,
-    project_id: &str,
-    governing_revision: &cairn_config::project_source::ConfigRevision,
-    plan: &CheckPlan,
-    input_hash: &str,
-    effective_env: &[(String, String)],
-) -> Option<ReusedCheckVerdict> {
-    if !plan.allows_key_reuse() {
-        return None;
-    }
-    reusable_verdict(
-        db,
-        CheckReuseScope {
-            project_id,
-            governing_revision,
-        },
-        &plan.name,
-        input_hash,
-        &plan.verdict_platforms,
-        plan.verdict_executor_ids.as_deref(),
-        &effective_verdict_environment_hash(plan, effective_env),
-    )
-}
+pub(crate) use cairn_checks::cache::reusable_verdict_for_plan;
 
 fn unix_time_ms_for_checks() -> u64 {
     std::time::SystemTime::now()
@@ -2494,9 +1781,6 @@ mod write_wave_requests_tests;
 mod late_delivery_tests;
 
 #[cfg(test)]
-mod base_relative_key_tests;
-
-#[cfg(test)]
 #[path = "checks/write_check_stack_headroom_tests.rs"]
 pub(crate) mod write_check_stack_headroom;
 
@@ -2515,3 +1799,7 @@ mod cross_commit_tests;
 
 #[cfg(test)]
 mod queued_capture_tests;
+
+use cairn_checks::failure::tail;
+
+use cairn_checks::failure::nested_sandbox_lane;

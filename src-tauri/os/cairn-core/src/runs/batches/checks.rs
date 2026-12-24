@@ -12,6 +12,7 @@ pub struct CheckExecResult {
     #[serde(skip)]
     pub(crate) publication: Option<crate::fleet::PublicationCoordination>,
 }
+
 pub fn check_stream_id(tool_use_id: &str, index: usize) -> String {
     format!("{tool_use_id}:check-{index}")
 }

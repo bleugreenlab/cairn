@@ -365,18 +365,7 @@ pub struct CheckStatusPayload {
     pub(crate) phase_diagnostic: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CheckStatusEntry {
-    pub(crate) index: usize,
-    pub(crate) name: String,
-    pub(crate) state: String,
-    pub(crate) annotation: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) cached: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) since_unix_ms: Option<u64>,
-}
+pub use cairn_checks::board::CheckStatusEntry;
 
 #[cfg(test)]
 mod tests {

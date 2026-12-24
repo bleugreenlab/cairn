@@ -1652,10 +1652,7 @@ async fn submit_with_progress(
         .as_ref()
         .ok_or("write request lacks recording plan")?;
     let mut board = request.status_board.clone().unwrap_or_else(|| {
-        super::super::CheckStatusBoard::new(
-            &[(recording.plan.clone(), recording.input_hash.clone())],
-            Arc::new(|_, _| {}),
-        )
+        super::super::CheckStatusBoard::new([recording.plan.name.clone()], Arc::new(|_, _| {}))
     });
     report_progress(&mut board, progress);
     request.status_board = Some(board);

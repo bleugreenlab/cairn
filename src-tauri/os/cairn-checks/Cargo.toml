@@ -12,6 +12,7 @@ cairn-common = { path = "../cairn-common" }
 cairn-config = { path = "../cairn-config" }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-db = { path = "../cairn-db" }
+cairn-domain = { path = "../cairn-domain" }
 cairn-fleet = { path = "../cairn-fleet" }
 cairn-platform = { path = "../cairn-platform" }
 cairn-vcs = { path = "../cairn-vcs" }
@@ -23,7 +24,7 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
 

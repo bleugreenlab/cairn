@@ -9073,3 +9073,291 @@ pub async fn retire_answered_conn(
     .await?;
     Ok(())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckReuseDecision {
+    pub reusable: bool,
+    pub reason: Option<String>,
+}
+
+pub fn check_reuse_decision(
+    command: &str,
+    failure_kind: Option<CheckFailureKind>,
+    parsed: Option<&ParsedCheckResult>,
+) -> CheckReuseDecision {
+    let reject = |reason: &str| CheckReuseDecision {
+        reusable: false,
+        reason: Some(reason.to_string()),
+    };
+    if failure_kind == Some(CheckFailureKind::Prerequisite) {
+        return reject("a prerequisite step failed before the suite ran");
+    }
+    if failure_kind.is_some() {
+        return reject("check ended with an infrastructure or process failure");
+    }
+    if parsed.is_some_and(|parsed| parsed.unverified.is_some()) {
+        return reject("the run declared its own result unverified");
+    }
+    let Some(parsed) = parsed else {
+        return if crate::check_parsers::is_test_runner_command(command) {
+            reject("test runner did not produce a structured result")
+        } else {
+            CheckReuseDecision {
+                reusable: true,
+                reason: None,
+            }
+        };
+    };
+    if parsed.is_incomplete_lint() {
+        return reject("lint did not run to completion");
+    }
+    if crate::check_parsers::is_lint_parser(&parsed.parser)
+        && !parsed
+            .lint_tree_findings()
+            .is_some_and(|tree| tree.is_empty())
+    {
+        return reject(
+            "the linted tree has findings, so its verdict depends on the base it was read against",
+        );
+    }
+    if !parsed.is_test_runner() {
+        return CheckReuseDecision {
+            reusable: true,
+            reason: None,
+        };
+    }
+    if !parsed.complete {
+        return reject("test result is incomplete or degraded");
+    }
+    if parsed.selection == "empty" || parsed.tests_run() == 0 {
+        return reject("test selection was empty");
+    }
+    if parsed.undeclared_skips > 0 {
+        return reject("test result contains undeclared skips");
+    }
+    if parsed
+        .plan_audit
+        .as_ref()
+        .is_some_and(|audit| !audit.evaluated() && audit.selection == "full")
+    {
+        return reject("the plan audit did not evaluate this whole-suite run");
+    }
+    if parsed
+        .tests
+        .iter()
+        .any(|test| test.retried || test.attempts > 1)
+    {
+        return reject("one or more tests required a retry");
+    }
+    if parsed.tests.iter().any(|test| test.flaky) {
+        return reject("one or more tests were marked flaky");
+    }
+    CheckReuseDecision {
+        reusable: true,
+        reason: None,
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+
+    fn reusable_test_result() -> ParsedCheckResult {
+        ParsedCheckResult {
+            schema_version: 1,
+            complete: true,
+            selection: "full".to_string(),
+            tests: vec![crate::check_parsers::CheckTestResult {
+                id: "suite::passes".to_string(),
+                status: "passed".to_string(),
+                duration_ms: Some(1),
+                attempts: 1,
+                retried: false,
+                flaky: false,
+                failure_message: None,
+                skip_reason: None,
+                skip_declaration: None,
+                skip_declaration_source: None,
+                started_offset_ms: None,
+            }],
+            undeclared_skips: 0,
+            parser: "nextest".to_string(),
+            passed: 1,
+            failed: 0,
+            suite_failures: 0,
+            phases: None,
+            deferred: 0,
+            report: None,
+            skipped: 0,
+            failures: Vec::new(),
+            unverified: None,
+            lint_findings: None,
+            target_triple: None,
+            compile_diagnostics: Vec::new(),
+            plan_audit: None,
+            accounting: None,
+            ingestion: None,
+        }
+    }
+
+    #[test]
+    fn strict_reuse_policy_accepts_only_complete_stable_test_green() {
+        let result = reusable_test_result();
+        assert!(check_reuse_decision("bun run test:rust", None, Some(&result)).reusable);
+
+        let mut incomplete = result.clone();
+        incomplete.complete = false;
+        assert!(!check_reuse_decision("bun run test:rust", None, Some(&incomplete)).reusable);
+
+        let mut empty = result.clone();
+        empty.selection = "empty".to_string();
+        empty.passed = 0;
+        assert!(!check_reuse_decision("bun run test:rust", None, Some(&empty)).reusable);
+
+        let mut retried = result.clone();
+        retried.tests[0].attempts = 2;
+        retried.tests[0].retried = true;
+        assert!(!check_reuse_decision("bun run test:rust", None, Some(&retried)).reusable);
+
+        let mut flaky = result.clone();
+        flaky.tests[0].flaky = true;
+        assert!(!check_reuse_decision("bun run test:rust", None, Some(&flaky)).reusable);
+
+        let mut undeclared = result;
+        undeclared.undeclared_skips = 1;
+        assert!(!check_reuse_decision("bun run test:rust", None, Some(&undeclared)).reusable);
+    }
+
+    #[test]
+    fn complete_genuine_verdicts_reuse_but_infrastructure_never_does() {
+        assert!(check_reuse_decision("bunx tsc --noEmit", None, None).reusable);
+        assert!(
+            !check_reuse_decision(
+                "bunx tsc --noEmit",
+                Some(CheckFailureKind::Infrastructure),
+                None,
+            )
+            .reusable
+        );
+    }
+
+    use crate::check_parsers::RUST_LINT_PARSER;
+    use crate::failure::classify_check_failure;
+
+    #[test]
+    fn a_failed_prerequisite_step_is_a_red_that_is_never_reused() {
+        let command = "bun run codex:pin:check";
+        let output = "$ bun run scripts/ensure-sidecar.ts\n\
+             Source sidecars missing for x86_64-unknown-linux-gnu — building them first\n\
+             error[E0603]: function `unix_time_ms` is private\n\
+             \x20   --> cairn-orch/src/executor_supervisor.rs:1483:31\n\
+             error: could not compile `cairn-orch` due to 1 previous error\n\
+             CAIRN_PREREQUISITE_EXIT: sidecar build exited 101 on fedora\n\
+             Cause (verbatim):\n\
+             error[E0603]: function `unix_time_ms` is private\n\
+             error: script \"codex:pin:check\" exited with code 101";
+        let classification =
+            classify_check_failure(command, Some(101), false, false, None, output).unwrap();
+        assert_eq!(classification.kind, CheckFailureKind::Prerequisite);
+        let reuse = check_reuse_decision(command, Some(classification.kind), None);
+        assert!(!reuse.reusable);
+        let unmarked = output
+            .lines()
+            .take_while(|line| !line.starts_with("CAIRN_PREREQUISITE_EXIT"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            classify_check_failure(command, Some(101), false, false, None, &unmarked),
+            None
+        );
+        assert!(check_reuse_decision(command, None, None).reusable);
+        assert_eq!(
+            CheckFailureKind::from_stored(CheckFailureKind::Prerequisite.as_str()),
+            Some(CheckFailureKind::Prerequisite)
+        );
+    }
+
+    #[test]
+    fn only_a_clean_trees_lint_verdict_is_reusable() {
+        for (parser, command) in [
+            (crate::check_parsers::ESLINT_PARSER, "bun run check:lint"),
+            (RUST_LINT_PARSER, "bun run check:rust"),
+        ] {
+            assert_only_a_clean_tree_is_reusable(parser, command);
+        }
+    }
+
+    fn assert_only_a_clean_tree_is_reusable(parser: &str, command: &str) {
+        let lint = |tree: Option<Vec<String>>| ParsedCheckResult {
+            schema_version: 1,
+            complete: true,
+            selection: "unknown".to_string(),
+            tests: Vec::new(),
+            undeclared_skips: 0,
+            parser: parser.to_string(),
+            passed: 0,
+            failed: 0,
+            suite_failures: 0,
+            skipped: 0,
+            deferred: 0,
+            failures: Vec::new(),
+            report: None,
+            phases: None,
+            unverified: None,
+            lint_findings: Some(crate::check_parsers::LintFindings {
+                tree,
+                baseline: None,
+            }),
+            plan_audit: None,
+            accounting: None,
+            ingestion: None,
+            target_triple: None,
+            compile_diagnostics: Vec::new(),
+        };
+        assert!(
+            check_reuse_decision(command, None, Some(&lint(Some(Vec::new())))).reusable,
+            "{parser}"
+        );
+        let red_base = check_reuse_decision(
+            command,
+            None,
+            Some(&lint(Some(vec![format!("{parser}|r|f|m")]))),
+        );
+        assert!(
+            !red_base.reusable,
+            "{parser}: a green over a red base is relative to it"
+        );
+        assert!(
+            !check_reuse_decision(command, None, Some(&lint(None))).reusable,
+            "{parser}: an unrecorded set cannot vouch for a clean tree"
+        );
+    }
+}
+
+#[cfg(test)]
+mod head_verdict_tests;
+
+pub fn reusable_verdict_for_plan(
+    db: Arc<LocalDb>,
+    project_id: &str,
+    governing_revision: &cairn_config::project_source::ConfigRevision,
+    plan: &crate::selection::CheckPlan,
+    input_hash: &str,
+    effective_env: &[(String, String)],
+) -> Option<ReusedCheckVerdict> {
+    if !plan.allows_key_reuse() {
+        return None;
+    }
+    reusable_verdict(
+        db,
+        CheckReuseScope {
+            project_id,
+            governing_revision,
+        },
+        &plan.name,
+        input_hash,
+        &plan.verdict_platforms,
+        plan.verdict_executor_ids.as_deref(),
+        &crate::selection::effective_verdict_environment_hash(plan, effective_env),
+    )
+}
