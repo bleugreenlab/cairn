@@ -609,7 +609,10 @@ fn is_managed_readonly_projection(root: &Path, projection: &Path) -> bool {
         return false;
     }
     match root.file_name().and_then(|name| name.to_str()) {
-        Some("bucket-projections") => parts.next().is_none(),
+        Some("bucket-projections") => match parts.next() {
+            None => true,
+            Some(part) => part == std::ffi::OsStr::new("files") && parts.next().is_none(),
+        },
         Some("project-cache-ro") => {
             parts.next() == Some(std::ffi::OsStr::new("payload")) && parts.next().is_none()
         }
@@ -1214,6 +1217,33 @@ mod tests {
     }
 
     #[test]
+    fn bucket_payload_exception_does_not_open_the_projection_parent_or_cache() {
+        let root = PathBuf::from("/fixture/bucket-projections");
+        let cache = PathBuf::from("/fixture/blob-cache");
+        let batch = root.join("bcdc7e07-9be2-41ce-99c5-ae42ec178048");
+        let payload = batch.join("files");
+        let floor = OperatorCredentialFloor::discovered(None, std::iter::empty::<PathBuf>())
+            .with_private_root(&root)
+            .with_private_root(&cache);
+        let rules = floor.sbpl_rules_for_projections(&[
+            payload.clone(),
+            root,
+            batch.join(".owner"),
+            cache.join("bcdc7e07-9be2-41ce-99c5-ae42ec178048/files"),
+        ]);
+        assert_eq!(rules.matches("(require-not ").count(), 1, "{rules}");
+        assert!(rules.contains(&format!(
+            "(require-not (subpath \"{}\"))",
+            payload.display()
+        )));
+        assert!(rules
+            .lines()
+            .any(|line| line.starts_with("(deny file-write* ")
+                && line.contains("/fixture/bucket-projections")
+                && line.contains("/fixture/blob-cache")));
+    }
+
+    #[test]
     fn rebuild_state_is_protected_before_creation_and_through_aliases() {
         let dir = tempfile::tempdir().unwrap();
         let os_home = dir.path().join("home");
@@ -1624,7 +1654,15 @@ mod tests {
         std::fs::create_dir_all(&checkout).unwrap();
         std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&projection).unwrap();
-        let granted = projection.join("granted");
+        let payload = projection.join("files");
+        std::fs::create_dir(&payload).unwrap();
+        let granted = payload.join("granted");
+        let owner = projection.join(".owner");
+        std::fs::write(&owner, "metadata").unwrap();
+        let sibling = projections.join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir(&sibling).unwrap();
+        let sibling_file = sibling.join("other");
+        std::fs::write(&sibling_file, "sibling bytes").unwrap();
         std::fs::write(&blob, "hello").unwrap();
         std::fs::write(&granted, "authorized").unwrap();
 
@@ -1633,16 +1671,21 @@ mod tests {
             .with_private_root(&projections);
         let mut policy = crate::SandboxPolicy::for_run(&checkout, &[], Vec::new());
         policy.writable_extra.clear();
-        policy.grant_readonly_projection(&projection).unwrap();
+        policy.grant_readonly_projection(&payload).unwrap();
         let (program, args) = crate::wrap_argv_on(
             &floor,
             "/bin/sh",
             &[
                 "-c".into(),
-                r#"test "$(/bin/cat "$1")" = authorized && ! /bin/cat "$2""#.into(),
+                r#"test "$(/bin/cat "$1")" = authorized &&
+                    ! /bin/cat "$2" && ! /bin/cat "$3" && ! /bin/cat "$4" &&
+                    ! (echo changed > "$1") && ! /bin/chmod 777 "$1""#
+                    .into(),
                 "bucket-probe".into(),
                 granted.to_string_lossy().into_owned(),
                 blob.to_string_lossy().into_owned(),
+                owner.to_string_lossy().into_owned(),
+                sibling_file.to_string_lossy().into_owned(),
             ],
             &policy,
         );

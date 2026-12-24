@@ -373,6 +373,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("node_scratch_manifests", "node_scratches"),
     owned("node_scratch_blob_refs", "node_scratches"),
     owned_by(
+        "bucket_projection_pins",
+        "cairn-core buckets::gc",
+        "batch settlement drops projection pins; bucket GC sweeps expired pins",
+    ),
+    owned_by(
         "node_scratch_blob_pins",
         "cairn-core buckets::gc",
         "expired pins are swept by bucket GC; node closure drops its pins",

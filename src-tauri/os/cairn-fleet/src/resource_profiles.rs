@@ -6273,6 +6273,7 @@ mod tests {
             service_recovery: false,
             service_bounds: None,
             fence_unavailable: None,
+            isolated_bucket_projections: false,
         }
     }
 

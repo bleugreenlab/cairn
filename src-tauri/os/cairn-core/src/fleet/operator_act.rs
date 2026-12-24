@@ -72,6 +72,7 @@ fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBa
     let frozen = act.act();
     let sandbox_mode = act.sandbox();
     ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),

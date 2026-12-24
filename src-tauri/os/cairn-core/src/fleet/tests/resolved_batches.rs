@@ -106,6 +106,7 @@ async fn a_queued_commitless_batch_leaves_the_queue_when_its_issue_resolves() {
             Some(PlacementRejectionReason::UpdatePending { .. })
         ));
         let batch = ProcessBatch {
+            bucket_projection: None,
             grant_widening: None,
             preview: None,
             files: Vec::new(),

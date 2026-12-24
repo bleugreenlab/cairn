@@ -826,6 +826,7 @@ async fn a_stated_floor_no_machine_admits_is_refused_at_once_naming_each_machine
     let (pool, db, request) = process_fit_fleet("stated-floor-nowhere.db", 32 * GIB, false).await;
     announce_posted_rooms(&pool);
     let batch = ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),

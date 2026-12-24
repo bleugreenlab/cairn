@@ -198,6 +198,7 @@ mod tests {
             config,
             request: targeted_request("macos"),
             batch: Some(ProcessBatch {
+                bucket_projection: None,
                 grant_widening: None,
                 preview: None,
                 files: Vec::new(),

@@ -776,6 +776,7 @@ async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
     );
 
     let batch = ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),

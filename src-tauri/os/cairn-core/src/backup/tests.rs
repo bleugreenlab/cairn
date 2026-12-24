@@ -206,6 +206,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
          INSERT INTO node_scratch_manifests VALUES('backup-fixture-scratch','[]');
          INSERT INTO node_scratch_blob_refs VALUES('backup-fixture-scratch','scratch-only'),('backup-fixture-scratch','shared');
          INSERT INTO node_scratch_blob_pins VALUES('backup-fixture-scratch','pin','pin-only',1000);
+         INSERT INTO bucket_projection_pins VALUES('projection','request','shared',1000);
          INSERT INTO node_scratch_replicas(scratch_id,executor_id,synced_commit,updated_at)
             VALUES('backup-fixture-scratch','executor','legacy-head',1);",
     )
@@ -319,6 +320,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
         "node_scratch_manifests",
         "node_scratch_blob_refs",
         "node_scratch_blob_pins",
+        "bucket_projection_pins",
         "node_scratch_replicas",
     ] {
         let sql = format!("SELECT count(*) FROM {table}");

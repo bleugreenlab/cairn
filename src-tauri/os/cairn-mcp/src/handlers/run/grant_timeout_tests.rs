@@ -129,6 +129,7 @@ fn no_grant_sent(machine: &mut UnboundedReceiver<ExecutorMessage>) {
 
 fn batch() -> ProcessBatch {
     ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),
@@ -204,6 +205,7 @@ async fn claim_to_commit(
         placement.residence = BatchResidence::Detached;
         placement.hermetic_pin = Some(MACHINE.into());
         let resolved = ResolvedRunBatch {
+            bucket_projection: None,
             scoped_tools: Vec::new(),
             output_owners: Vec::new(),
             grant_widening: None,

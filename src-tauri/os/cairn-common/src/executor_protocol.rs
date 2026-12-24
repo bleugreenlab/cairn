@@ -12015,7 +12015,10 @@ pub struct LearnedResourceEstimate {
 /// Legacy scratch translation batches local Git reads and reuses the comparison
 /// baseline within prepare. Migration pins are retired with manifest publication.
 /// Peers send and receive the same manifests, blob digests, and head sequences.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 222;
+///
+/// Version 223 adds authorized read-only bucket projection manifests to process batches.
+/// Older executors: gated by [`PeerFeature::BucketProjections`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]
 #[test]
@@ -12123,10 +12126,15 @@ impl std::fmt::Display for PeerProtocol {
 pub enum PeerFeature {
     BucketTransfers,
     ScratchCasSync,
+    BucketProjections,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 2] = [Self::BucketTransfers, Self::ScratchCasSync];
+    pub const ALL: [Self; 3] = [
+        Self::BucketTransfers,
+        Self::ScratchCasSync,
+        Self::BucketProjections,
+    ];
 
     pub const fn since(self) -> u32 {
         derived::peer_feature_since(self)
@@ -12136,6 +12144,7 @@ impl PeerFeature {
         match self {
             Self::BucketTransfers => "BucketTransfers",
             Self::ScratchCasSync => "ScratchCasSync",
+            Self::BucketProjections => "BucketProjections",
         }
     }
 
@@ -12143,6 +12152,9 @@ impl PeerFeature {
         match self {
             Self::BucketTransfers => "executor-mediated bucket transfers",
             Self::ScratchCasSync => "SHA-256 scratch synchronization",
+            Self::BucketProjections => {
+                "read-only bucket projections (requires executor v223 or newer)"
+            }
         }
     }
 }
@@ -13337,6 +13349,8 @@ pub struct ExecutorCapabilities {
     pub service_bounds: Option<ServiceBounds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_bucket_projections: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -25654,6 +25668,7 @@ pub enum PlacementRejectionReason {
     FenceUnavailable {
         reason: String,
     },
+    BucketProjectionIsolationUnavailable,
     Leased {
         lease_id: String,
         holder_node_uri: String,
@@ -25991,6 +26006,8 @@ impl PlacementRejectionReason {
             Self::FenceUnavailable { reason } => format!(
                 "can't run fenced batches: {reason}; it takes only work its fence dial leaves unfenced"
             ),
+            Self::BucketProjectionIsolationUnavailable =>
+                "this executor cannot isolate bucket projections from sibling cells; use a fenced macOS executor or cairn bucket get".into(),
         }
     }
 }
@@ -26498,6 +26515,8 @@ pub struct ProcessBatchFile {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessBatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_projection: Option<ProcessBucketProjection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ProcessBatchFile>,
     pub sequential: bool,
@@ -26538,6 +26557,35 @@ pub struct PreviewSandbox {
     pub ports: Vec<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temp: Option<String>,
+}
+
+pub const BUCKET_PROJECTION_MAX_ENTRIES: usize = 1024;
+pub const BUCKET_PROJECTION_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessBucketProjection {
+    pub aliases: Vec<String>,
+    pub files: Vec<ProcessBucketProjectionFile>,
+    pub token: String,
+}
+
+impl std::fmt::Debug for ProcessBucketProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessBucketProjection")
+            .field("aliases", &self.aliases)
+            .field("file_count", &self.files.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessBucketProjectionFile {
+    pub alias: String,
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
 }
 
 impl ProcessBatch {
@@ -31318,6 +31366,7 @@ mod tests {
                 service_recovery: false,
                 service_bounds: None,
                 fence_unavailable: None,
+                isolated_bucket_projections: false,
             },
             current_load: 1,
             observed_at_unix_ms: 4,
@@ -36815,6 +36864,7 @@ mod stated_admission_tests {
             CellCommandClass::ReleaseBuild
         );
         let batch = |items: Vec<ProcessBatchItem>| ProcessBatch {
+            bucket_projection: None,
             grant_widening: None,
             preview: None,
             files: Vec::new(),

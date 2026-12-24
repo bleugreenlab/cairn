@@ -147,6 +147,7 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
         .await;
     }
     let batch = ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),
@@ -360,6 +361,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
         ]);
         announce_posted_rooms(&pool);
         let batch = ProcessBatch {
+            bucket_projection: None,
             grant_widening: None,
             preview: None,
             files: Vec::new(),
@@ -2252,6 +2254,7 @@ async fn operator_act_batches_reach_the_colocated_machine_without_the_build_serv
     };
     let target = temp.path().join("target").display().to_string();
     let batch = |sandbox_mode| ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),
@@ -5301,6 +5304,7 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
     let serialize = |declared| {
         serialize_process_batch(
             ResolvedRunBatch {
+                bucket_projection: None,
                 scoped_tools: Vec::new(),
                 output_owners: Vec::new(),
                 grant_widening: None,
@@ -5374,6 +5378,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     let serialize = |mode| {
         serialize_process_batch(
             ResolvedRunBatch {
+                bucket_projection: None,
                 scoped_tools: Vec::new(),
                 output_owners: Vec::new(),
                 grant_widening: None,

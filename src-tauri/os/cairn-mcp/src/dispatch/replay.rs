@@ -112,7 +112,7 @@ pub(crate) async fn expand(
     } else {
         request.payload.clone()
     };
-    let source = load(orch, request, &from).await?;
+    let mut source = load(orch, request, &from).await?;
     if source.verb != verb {
         return Err(format!(
             "`{from}` is a `{0}` call, so send it again with `{0}`. Nothing ran.",
@@ -122,6 +122,14 @@ pub(crate) async fn expand(
     let options = call.as_object_mut().expect("checked above");
     let origin = options.remove(CALLBACK_ORIGIN_KEY);
     options.remove("from");
+    if verb == Verb::Run && !options.contains_key("buckets") {
+        let source_home = source
+            .canonical
+            .rsplit_once("/calls/")
+            .or_else(|| source.canonical.rsplit_once("/batches/"))
+            .map(|(home, _)| home);
+        resolve_inherited_buckets(&mut source.payload, source_home)?;
+    }
     let patches = parse_patches(options.remove("patch"))?;
     let drop = options.remove("drop");
     let only = options.remove("only");
@@ -334,6 +342,26 @@ async fn batch_payload(
         items.iter_mut().for_each(strip_nulls);
     }
     Ok(payload)
+}
+
+fn resolve_inherited_buckets(payload: &mut Value, source_home: Option<&str>) -> Result<(), String> {
+    if let Some(buckets) = payload.get_mut("buckets").and_then(Value::as_array_mut) {
+        for projection in buckets {
+            let Some(uri) = projection.get("uri").and_then(Value::as_str) else {
+                continue;
+            };
+            if !home::is_home_relative_target(uri) {
+                continue;
+            }
+            let canonical = source_home
+                .and_then(|source| home::resolve_home_relative_against(source, uri))
+                .ok_or_else(|| {
+                    format!("Cannot resolve inherited bucket URI {uri:?} at the original call's home; pass buckets with a full URI.")
+                })?;
+            projection["uri"] = Value::String(canonical);
+        }
+    }
+    Ok(())
 }
 
 fn strip_nulls(value: &mut Value) {

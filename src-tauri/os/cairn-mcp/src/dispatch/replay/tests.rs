@@ -144,6 +144,46 @@ fn span_edits_chain_in_order_and_reach_a_javascript_body() {
 }
 
 #[test]
+fn inherited_bucket_references_resolve_against_the_source_home() {
+    let mut payload = json!({"buckets": [
+        {"uri": "cairn:~/buckets/fixtures/audio"},
+        {"uri": "cairn:@/data/buckets/fixtures/images"}
+    ]});
+    resolve_inherited_buckets(&mut payload, Some("cairn://p/demo/original")).unwrap();
+    assert_eq!(
+        payload["buckets"],
+        json!([
+            {"uri": "cairn://p/demo/original/buckets/fixtures/audio"},
+            {"uri": "cairn://p/demo/data/buckets/fixtures/images"}
+        ])
+    );
+}
+
+#[test]
+fn run_replay_inherits_replaces_and_clears_bucket_requests() {
+    let original = || {
+        source(
+            Verb::Run,
+            json!({
+                "commands": [{"command": "true"}],
+                "buckets": [{"uri": "cairn://p/demo/data/buckets/fixtures/images"}]
+            }),
+            &[ItemOutcome::Succeeded],
+        )
+    };
+    let (inherited, _) = replay(original(), json!({})).unwrap();
+    assert_eq!(
+        inherited["buckets"],
+        json!([{"uri": "cairn://p/demo/data/buckets/fixtures/images"}])
+    );
+    let replacement = json!([{"uri": "cairn:~/buckets/fixtures/audio", "as": "audio"}]);
+    let (overridden, _) = replay(original(), json!({"buckets": replacement})).unwrap();
+    assert_eq!(overridden["buckets"], replacement);
+    let (cleared, _) = replay(original(), json!({"buckets": []})).unwrap();
+    assert_eq!(cleared["buckets"], json!([]));
+}
+
+#[test]
 fn run_options_are_inherited_except_the_commit_and_a_shell_batchs_machine() {
     let (run, adjusted) = replay(batch(), json!({})).unwrap();
     assert_eq!(run["sequential"], true);

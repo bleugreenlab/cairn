@@ -897,6 +897,7 @@ fn advertisement(scratch_id: &str) -> ExecutorAdvertisement {
             service_recovery: false,
             service_bounds: None,
             fence_unavailable: None,
+            isolated_bucket_projections: false,
         },
         current_load: 0,
         observed_at_unix_ms: 0,

@@ -216,6 +216,7 @@ model_pins deployment_id:0o model:0o holder:0o at:0o
 model_pool_preferences pool_key:0o warm_model:0o idle_override_secs:0o updated_at:0o
 model_requests id:0o ts:0o door:0o client_id:0o principal_json:0o appearance_json:0o model_asked:0o model:0o provider:0o account_id:0o sent_model:0o status:0o stream:0o input_tokens:0o output_tokens:0o cached_tokens:0o cost:0o latency_ms:0o wait_ms:0o upstream_request_id:0o grant_id:0o outcome:0o detail:0o
 node_scratch_blob_pins scratch_id:0o pin_id:0o sha256:0o expires_at:0o
+bucket_projection_pins projection_id:0o request_id:0o sha256:0o expires_at:0o
 node_scratch_blob_refs scratch_id:0o sha256:0o
 node_scratch_manifests scratch_id:0o entries_json:0o
 node_scratch_replicas scratch_id:0o executor_id:0o synced_commit:0o synced_written_bytes:0o dirty:0o refused_bytes:0o updated_at:0o

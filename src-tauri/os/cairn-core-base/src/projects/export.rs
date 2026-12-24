@@ -165,6 +165,10 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
         "content references belong to a temporary node scratch, not a durable bucket",
     ),
     (
+        "bucket_projection_pins",
+        "pins protect queued or running batch inputs only on the source runner",
+    ),
+    (
         "node_scratch_blob_pins",
         "transfer pins protect in-flight scratch bytes only on the source runner",
     ),

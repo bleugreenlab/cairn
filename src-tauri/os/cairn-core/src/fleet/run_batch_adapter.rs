@@ -93,6 +93,7 @@ pub fn serialize_process_batch(
                 .extend(crate::tools::params::scalar_env(&snapshot.arguments));
         }
     }
+    process.bucket_projection = batch.bucket_projection;
     Ok(process)
 }
 

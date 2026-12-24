@@ -363,7 +363,7 @@ impl BucketService<'_> {
             .await?)
     }
 
-    async fn authorize_read(
+    pub(super) async fn authorize_read(
         &self,
         actor: &BucketActor,
         bucket_id: &str,

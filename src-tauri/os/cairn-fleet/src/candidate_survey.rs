@@ -244,6 +244,9 @@ fn immobile_home_refusal(request: &CellRequest, home: &PlacementRejection) -> Op
         PlacementRejectionReason::FenceUnavailable { .. } => Some(format!(
             "this request cannot leave {name}, and {name} {reason}. Nothing was run. Read cairn://executors/{name} for its fence."
         )),
+        PlacementRejectionReason::BucketProjectionIsolationUnavailable => Some(format!(
+            "this request cannot leave {name}. Nothing was run: {reason}."
+        )),
         PlacementRejectionReason::Drained
         | PlacementRejectionReason::ConnectionClosed
         | PlacementRejectionReason::AbsenceExpired { .. } => Some(format!(

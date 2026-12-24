@@ -172,6 +172,9 @@ pub fn placement_rejection_signature(reason: &PlacementRejectionReason) -> Strin
         PlacementRejectionReason::GithubCredentialMissing { .. } => "githubCredentialMissing",
         PlacementRejectionReason::NotPublishEligible { .. } => "notPublishEligible",
         PlacementRejectionReason::FenceUnavailable { .. } => "fenceUnavailable",
+        PlacementRejectionReason::BucketProjectionIsolationUnavailable => {
+            "bucketProjectionIsolationUnavailable"
+        }
     };
     kind.to_string()
 }

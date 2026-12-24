@@ -22,9 +22,19 @@ pub struct RunPayload {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<Vec<RunBucketProjection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<RunAdmission>,
     #[serde(default)]
     pub conflict_markers_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunBucketProjection {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#as: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -503,6 +513,7 @@ mod tests {
 
 #[derive(Clone)]
 pub struct ResolvedRunBatch {
+    pub bucket_projection: Option<cairn_common::executor_protocol::ProcessBucketProjection>,
     pub scoped_tools: Vec<Option<ScopedToolSnapshot>>,
     pub output_owners: Vec<Option<cairn_uri::OutputOwner>>,
     pub request: crate::callback::types::McpCallbackRequest,

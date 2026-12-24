@@ -121,7 +121,8 @@ async fn compact_and_verify(clone: PathBuf, out: PathBuf) -> Result<Compacted, S
     let staged = open_store(&clone).await?;
     staged
         .execute_script(
-            "DELETE FROM node_scratch_blob_pins;
+            "DELETE FROM bucket_projection_pins;
+             DELETE FROM node_scratch_blob_pins;
              DELETE FROM node_scratch_blob_refs;
              DELETE FROM node_scratch_manifests;
              DELETE FROM node_scratch_replicas;

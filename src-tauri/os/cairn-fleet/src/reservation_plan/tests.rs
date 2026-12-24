@@ -26,6 +26,7 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
         ..cache_batch_item(Vec::new())
     };
     let batch = |sequential: bool, items: Vec<ProcessBatchItem>| ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),
@@ -218,6 +219,7 @@ async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
     let mut request = provenance_request();
     request.command_class = CellCommandClass::Other;
     let batch = |sequential: bool, items: usize| ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),
@@ -361,6 +363,7 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
         let (db, request, capabilities) = (db.clone(), request.clone(), capabilities.clone());
         async move {
             let batch = ProcessBatch {
+                bucket_projection: None,
                 grant_widening: None,
                 preview: None,
                 files: Vec::new(),
@@ -512,6 +515,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
         let (db, request) = (db.clone(), request.clone());
         async move {
             let batch = ProcessBatch {
+                bucket_projection: None,
                 grant_widening: None,
                 preview: None,
                 files: Vec::new(),
@@ -654,6 +658,7 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
     )
     .await;
     let batch = ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),

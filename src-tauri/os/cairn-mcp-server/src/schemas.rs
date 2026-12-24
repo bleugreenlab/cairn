@@ -298,6 +298,10 @@ pub struct RunInput {
     /// or an `executor` naming another machine is refused, naming why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<String>,
+    /// Read-only bucket prefixes exposed at `$CAIRN_BUCKETS_DIR/<alias>` for tree-bound items.
+    /// Omit to inherit on replay; pass `[]` to clear inherited projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<Vec<RunBucketProjectionInput>>,
     /// What Cairn cannot see inside inline code or a script, stated once for the whole
     /// batch. Applies only when it has a `command`, inline `code` or skill-script item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +319,16 @@ pub struct RunInput {
     #[serde(flatten)]
     #[schemars(skip)]
     pub(crate) unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunBucketProjectionInput {
+    /// Thread bucket or directory-prefix URI.
+    pub uri: String,
+    /// One path component. Defaults to the last prefix component or the bucket name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#as: Option<String>,
 }
 
 /// Which machine a batch is asking for: `os` for any machine on a platform,

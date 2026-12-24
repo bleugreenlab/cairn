@@ -11,6 +11,7 @@ pub const RUN_CALL_KEYS: &[&str] = &[
     "branch",
     "executor",
     "grants",
+    "buckets",
     "conflict_markers_reason",
     "from",
     "patch",

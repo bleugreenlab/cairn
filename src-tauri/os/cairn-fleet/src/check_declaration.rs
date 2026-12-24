@@ -245,6 +245,7 @@ pub fn check_process_batch(
         }
     }
     ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files,

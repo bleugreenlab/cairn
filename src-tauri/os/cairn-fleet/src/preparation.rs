@@ -1302,6 +1302,7 @@ pub fn native_process_batch(
         Vec::new()
     };
     Ok(ProcessBatch {
+        bucket_projection: None,
         grant_widening,
         preview: None,
         files: Vec::new(),
@@ -1422,6 +1423,7 @@ mod batch_preparation_tests {
         let injected = vec![("SCCACHE_SERVER_PORT".to_string(), "4227".to_string())];
         let batch = with_cell_client_env(
             ProcessBatch {
+                bucket_projection: None,
                 grant_widening: None,
                 preview: None,
                 files: Vec::new(),

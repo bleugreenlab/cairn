@@ -1565,6 +1565,7 @@ pub fn transient_placement_refusal(
         | Reason::PreparationRefused { .. }
         | Reason::BuildPrerequisitesMissing { .. }
         | Reason::FenceUnavailable { .. }
+        | Reason::BucketProjectionIsolationUnavailable
         | Reason::AbsenceExpired { .. } => false,
     }
 }

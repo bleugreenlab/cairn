@@ -76,6 +76,7 @@ pub mod testing {
                         service_recovery: false,
                         service_bounds: None,
                         fence_unavailable: None,
+                        isolated_bucket_projections: false,
                     },
                     current_load: 0,
                     observed_at_unix_ms: CAPTURED_AT - 4_000,

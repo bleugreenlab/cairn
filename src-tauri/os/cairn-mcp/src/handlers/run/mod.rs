@@ -49,6 +49,8 @@ use cairn_core::internal::runs::batches::PersistedSettlement;
 use cairn_core::internal::runs::batches::{call_batches, detached, BatchControl, PlacedOn};
 use cairn_core::internal::runs::inline_child::{InlineChild, InlineChildMark};
 use cairn_core::operator_requests::fenced_command::direct_run::NestedRun;
+#[cfg(test)]
+mod bucket_projection_tests;
 mod capture;
 mod embed;
 #[cfg(any(test, feature = "test-utils"))]
@@ -686,6 +688,7 @@ pub mod slot_publication_testing {
             })).unwrap();
         assert!(fence.is_active_among("project", [&cell]));
         let batch = ProcessBatch {
+            bucket_projection: None,
             grant_widening: None,
             preview: None,
             files: Vec::new(),
@@ -2073,6 +2076,24 @@ pub enum InlineChildRun {
     Expired(String),
 }
 
+fn wants_bucket_projection(payload: &RunPayload) -> bool {
+    payload
+        .buckets
+        .as_ref()
+        .is_some_and(|buckets| !buckets.is_empty())
+}
+
+fn suspending_bucket_refusal(payload: &RunPayload) -> Option<&'static str> {
+    if !wants_bucket_projection(payload) {
+        return None;
+    }
+    if payload.commands.iter().any(|item| item.wait_for.is_some()) {
+        return Some("Bucket projections require a tree-bound batch, not waitFor.");
+    }
+    crate::handlers::workflows::detect_workflow_target(&payload.commands)
+        .map(|_| "Bucket projections require a tree-bound batch, not a workflow target.")
+}
+
 fn inline_child_refusal(payload: &RunPayload) -> Option<&'static str> {
     if crate::handlers::workflows::detect_workflow_target(&payload.commands).is_some() {
         return Some(
@@ -2105,7 +2126,9 @@ pub async fn handle_inline_child_run(
         Ok(parsed) => parsed,
         Err(error) => return InlineChildRun::Refused(error),
     };
-    if let Some(refusal) = inline_child_refusal(&parsed) {
+    if let Some(refusal) =
+        inline_child_refusal(&parsed).or_else(|| suspending_bucket_refusal(&parsed))
+    {
         return InlineChildRun::Refused(refusal.into());
     }
     if let Some(wait) = wait_item(&parsed) {
@@ -2415,6 +2438,9 @@ async fn handle_normalized_run(
         tools::expand(orch, request, &mut payload, rerun.is_some(), adjustments).await
     {
         return run_input_refusal(error);
+    }
+    if let Some(refusal) = suspending_bucket_refusal(&payload) {
+        return run_input_refusal(refusal.into());
     }
     // WHY: the transcript holds the call as the agent sent it, so everything that finds the
     // call there, or tells it from its source, compares that form.
@@ -2934,6 +2960,20 @@ async fn prepare_and_run_batch(
             Vec::new(),
         );
     }
+    let wants_projection = wants_bucket_projection(&payload);
+    if wants_projection {
+        if let Some((header, error)) = resolved
+            .iter()
+            .find_map(|(header, spec)| spec.as_ref().err().map(|error| (header, error)))
+        {
+            return run_input_refusal(format!("{header}: {error}"));
+        }
+    }
+    if wants_projection && (page_call || !has_process || has_host_rpc || has_response || has_repl) {
+        return run_input_refusal(
+            "Bucket projections require a tree-bound batch of shell commands, inline code or skill scripts.".into(),
+        );
+    }
     let coordinate = if page_call {
         if payload.branch.is_some() || payload.executor.is_some() {
             return RunFailure::NotExecuted(
@@ -3409,6 +3449,27 @@ async fn prepare_and_run_batch(
                 Ok(caches) => caches,
                 Err(error) => return run_envelope(error, Vec::new()),
             };
+            let projection = if wants_projection {
+                if !fenced_spawn {
+                    return run_input_refusal(
+                        "Bucket projections require a fenced run on a compatible executor; use cairn bucket get for selective transfers.".into(),
+                    );
+                }
+                match prepare_bucket_projection(
+                    orch,
+                    request,
+                    &control.request_id,
+                    payload.buckets.take().unwrap_or_default(),
+                    ceiling_horizon_unix_ms.saturating_add(60_000),
+                )
+                .await
+                {
+                    Ok(projection) => Some(projection),
+                    Err(error) => return run_input_refusal(error),
+                }
+            } else {
+                None
+            };
             let mut template = CellRequest {
                 cross_verdict_targets: Vec::new(),
                 request_id: control.request_id.clone(),
@@ -3493,7 +3554,10 @@ async fn prepare_and_run_batch(
                 home_affinity: None,
                 publication: None,
                 project_caches,
-                required_peer_features: Vec::new(),
+                required_peer_features: wants_projection
+                    .then_some(cairn_common::executor_protocol::PeerFeature::BucketProjections)
+                    .into_iter()
+                    .collect(),
                 fenced_spawn,
             };
             if let Some((_, resolved)) = node_scratch.as_ref() {
@@ -3555,6 +3619,7 @@ async fn prepare_and_run_batch(
             };
             let item_count = resolved.len();
             let batch = ResolvedRunBatch {
+                bucket_projection: projection,
                 scoped_tools: payload
                     .commands
                     .iter()
@@ -4391,6 +4456,56 @@ struct BatchAttempts {
     grant_without_result: Option<cairn_fleet::execution_lifetime::GrantWithoutResult>,
 }
 
+async fn prepare_bucket_projection(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    request_id: &str,
+    mut buckets: Vec<types::RunBucketProjection>,
+    expires_at: u64,
+) -> Result<cairn_common::executor_protocol::ProcessBucketProjection, String> {
+    use cairn_common::executor_protocol::{ProcessBucketProjection, ProcessBucketProjectionFile};
+    for bucket in &mut buckets {
+        bucket.uri =
+            cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
+                &orch.db,
+                request,
+                &bucket.uri,
+            )
+            .await?;
+    }
+    let actor = cairn_core::buckets::BucketActor::from_request(orch, request)
+        .await
+        .map_err(|error| error.to_string())?;
+    let snapshot = orch
+        .buckets()
+        .map_err(|error| error.to_string())?
+        .snapshot_projection(&actor, request_id, &buckets, expires_at as i64)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(ProcessBucketProjection {
+        token: snapshot.id,
+        aliases: snapshot.aliases,
+        files: snapshot
+            .files
+            .into_iter()
+            .map(|file| ProcessBucketProjectionFile {
+                alias: file.alias,
+                path: file.path,
+                sha256: file.sha256,
+                size: file.size,
+            })
+            .collect(),
+    })
+}
+
+async fn release_bucket_projection(orch: &Orchestrator, projection: Option<&str>) {
+    if let (Some(projection), Ok(service)) = (projection, orch.buckets()) {
+        if let Err(error) = service.release_projection(projection).await {
+            tracing::warn!(%error, "could not release bucket projection pins");
+        }
+    }
+}
+
 async fn run_routed_batch(
     orch: &Orchestrator,
     mut settlement: RunBatchSettlement,
@@ -4399,6 +4514,10 @@ async fn run_routed_batch(
     control: &std::sync::Arc<BatchControl>,
     deadlines: CallDeadlines,
 ) -> String {
+    let projection = batch
+        .bucket_projection
+        .as_ref()
+        .map(|projection| projection.token.clone());
     let output_owners = batch.output_owners.clone();
     control.set_facts(BatchFacts {
         store_lock: settlement.store_lock.clone(),
@@ -4409,6 +4528,7 @@ async fn run_routed_batch(
     });
     control.set_persisted(settlement.persist(placement.residence));
     if let Err(error) = control.persist_recorded_settlement(&orch.fleet).await {
+        release_bucket_projection(orch, projection.as_deref()).await;
         capture::finish_pending(orch, &output_owners).await;
         return run_envelope(error, Vec::new());
     }
@@ -4421,7 +4541,9 @@ async fn run_routed_batch(
     let task_orch = orch.clone();
     let task_control = control.clone();
     let mut handle = cairn_common::task::spawn(async move {
-        place_and_run_batch(&task_orch, placement, batch, task_control).await
+        let result = place_and_run_batch(&task_orch, placement, batch, task_control).await;
+        release_bucket_projection(&task_orch, projection.as_deref()).await;
+        result
     });
     let ceiling = deadlines.arrival + RUN_BATCH_CEILING;
     let (joined, ceiling_detail) = match tokio::time::timeout_at(ceiling, &mut handle).await {
@@ -10564,6 +10686,7 @@ pub(crate) mod host_batch_tests {
             batch_of(orch, ("true".into(), shell(None).1.unwrap()), true).await;
         settlement.commit_msg = Some("verify".into());
         let batch = ResolvedRunBatch {
+            bucket_projection: None,
             scoped_tools: Vec::new(),
             output_owners: Vec::new(),
             request: settlement.request.clone(),

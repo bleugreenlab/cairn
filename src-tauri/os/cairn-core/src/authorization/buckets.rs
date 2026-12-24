@@ -215,7 +215,7 @@ pub fn render_attached_buckets(attachments: &[Attachment]) -> Option<String> {
         ));
     }
     out.push_str(
-        "Read and write them with `read`/`write` on these URIs, or `cairn bucket ls|get|put` in a shell; bytes are fetched on demand, never copied into $TMPDIR.",
+        "Read and write them with `read`/`write` on these URIs, or `cairn bucket ls|get|put` in a shell; bytes are fetched on demand, never copied into $TMPDIR. To opt a tree-bound batch into read-only inputs, pass a readable directory URI in `run({buckets: [{uri}]})`; the batch reads it under `$CAIRN_BUCKETS_DIR`.",
     );
     Some(out)
 }

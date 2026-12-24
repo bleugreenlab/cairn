@@ -28,6 +28,7 @@ pub struct GcReport {
     pub leases_expired: u64,
     pub leases_removed: u64,
     pub scratch_pins_expired: u64,
+    pub projection_pins_expired: u64,
     pub blobs_collected: u64,
     pub strays_deleted: u64,
     pub errors: Vec<String>,
@@ -52,6 +53,8 @@ fn references_sql(sha: &str, now: &str) -> String {
           OR EXISTS (SELECT 1 FROM node_scratch_blob_refs r JOIN node_scratches s ON s.id = r.scratch_id
                       WHERE r.sha256 = {sha} AND s.closed_at IS NULL)
           OR EXISTS (SELECT 1 FROM node_scratch_blob_pins p
+                      WHERE p.sha256 = {sha} AND p.expires_at >= {now})
+          OR EXISTS (SELECT 1 FROM bucket_projection_pins p
                       WHERE p.sha256 = {sha} AND p.expires_at >= {now}))"
     )
 }
@@ -71,6 +74,64 @@ pub(crate) async fn bucket_blob_references_conn(
         Some(row) => row.i64(0)? != 0,
         None => false,
     })
+}
+
+#[cfg(test)]
+pub(crate) async fn pin_projection(
+    db: &LocalDb,
+    projection_id: &str,
+    hashes: &std::collections::BTreeMap<String, u64>,
+    expires_at: i64,
+) -> Result<bool, super::BucketError> {
+    let projection_id = projection_id.to_owned();
+    let hashes = hashes.clone();
+    Ok(db
+        .exclusive(move |conn| {
+            let projection_id = projection_id.clone();
+            let hashes = hashes.clone();
+            Box::pin(async move {
+                pin_projection_conn(conn, &projection_id, "test", &hashes, expires_at).await
+            })
+        })
+        .await?)
+}
+
+pub(super) async fn pin_projection_conn(
+    conn: &TrackedConnection,
+    projection_id: &str,
+    request_id: &str,
+    hashes: &std::collections::BTreeMap<String, u64>,
+    expires_at: i64,
+) -> Result<bool, DbError> {
+    let manifest =
+        serde_json::to_string(hashes).map_err(|error| DbError::Row(error.to_string()))?;
+    let pinned = conn
+        .execute(
+            "INSERT INTO bucket_projection_pins(projection_id, request_id, sha256, expires_at)
+             SELECT ?1, ?2, h.key, ?3 FROM json_each(?4) h
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM json_each(?4) expected
+                 LEFT JOIN bucket_blobs b ON b.sha256 = expected.key
+                 WHERE b.sha256 IS NULL OR b.state <> 'present' OR b.size_bytes <> expected.value
+             )",
+            vec![
+                text(projection_id),
+                text(request_id),
+                int(expires_at),
+                text(&manifest),
+            ],
+        )
+        .await?;
+    Ok(pinned == hashes.len() as u64)
+}
+
+pub(crate) async fn release_projection(db: &LocalDb, projection_id: &str) -> Result<(), DbError> {
+    db.execute(
+        "DELETE FROM bucket_projection_pins WHERE projection_id = ?1",
+        vec![text(projection_id)],
+    )
+    .await?;
+    Ok(())
 }
 
 fn enabled(setting: Option<&str>) -> bool {
@@ -136,6 +197,18 @@ pub async fn pass(
         Err(error) => report
             .errors
             .push(format!("expiring scratch pins: {error}")),
+    }
+    match db
+        .execute(
+            "DELETE FROM bucket_projection_pins WHERE expires_at < ?1",
+            vec![int(now)],
+        )
+        .await
+    {
+        Ok(expired) => report.projection_pins_expired = expired,
+        Err(error) => report
+            .errors
+            .push(format!("expiring bucket projection pins: {error}")),
     }
     abort_ended_multipart(db, store, now, &mut report).await;
     let orphans = remove_dead_leases(db, store, now, &mut report).await;

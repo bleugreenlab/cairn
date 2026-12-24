@@ -5,6 +5,7 @@ mod delete;
 mod events;
 pub mod gc;
 mod list;
+mod projection;
 mod store;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
@@ -28,6 +29,7 @@ pub use actor::{scope_executor_relay, BucketActor, ExecutorRelayBinding};
 pub use commit::Committed;
 pub use events::GrantHolder;
 pub use list::{BucketEntry, BucketListing, BucketSummary, HistoryEntry};
+pub use projection::{BucketProjectionSnapshot, BucketProjectionSnapshotFile};
 pub use store::BucketBlobStore;
 pub use tickets::{MintedTicket, Ticket, TicketTarget};
 pub use transfer::{DownloadGrant, Transfer, UploadGrant};

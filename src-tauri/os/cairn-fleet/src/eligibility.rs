@@ -271,7 +271,8 @@ pub fn placement_rejection_log_level(rejection: &PlacementRejection) -> log::Lev
         | PlacementRejectionReason::BuildPrerequisitesMissing { .. }
         | PlacementRejectionReason::GithubCredentialMissing { .. }
         | PlacementRejectionReason::NotPublishEligible { .. }
-        | PlacementRejectionReason::FenceUnavailable { .. } => log::Level::Info,
+        | PlacementRejectionReason::FenceUnavailable { .. }
+        | PlacementRejectionReason::BucketProjectionIsolationUnavailable => log::Level::Info,
         _ => log::Level::Warn,
     }
 }
@@ -800,6 +801,13 @@ pub fn fence_rejection(
     capabilities: &ExecutorCapabilities,
     scope: PlacementScope<'_>,
 ) -> Option<PlacementRejectionReason> {
+    if scope
+        .required_peer_features
+        .contains(&cairn_common::executor_protocol::PeerFeature::BucketProjections)
+        && !capabilities.isolated_bucket_projections
+    {
+        return Some(PlacementRejectionReason::BucketProjectionIsolationUnavailable);
+    }
     if !scope.fenced_spawn {
         return None;
     }
@@ -1204,6 +1212,7 @@ pub fn capabilities_with_cores(logical_cores: usize) -> ExecutorCapabilities {
         service_recovery: false,
         service_bounds: None,
         fence_unavailable: None,
+        isolated_bucket_projections: false,
     }
 }
 
@@ -1490,7 +1499,31 @@ mod peer_contract_tests {
             service_recovery: false,
             service_bounds: None,
             fence_unavailable: None,
+            isolated_bucket_projections: false,
         }
+    }
+
+    #[test]
+    fn bucket_projection_needs_both_wire_support_and_host_isolation() {
+        let mut request = crate::testing::targeted_request("macos");
+        request.fenced_spawn = true;
+        request.required_peer_features = vec![PeerFeature::BucketProjections];
+        let scope = PlacementScope::of(&request);
+        let mut capabilities = containment_capabilities(None);
+
+        assert!(peer_protocol_rejection(PeerProtocol::accept(222).unwrap(), scope).is_some());
+        assert!(peer_protocol_rejection(PeerProtocol::accept(223).unwrap(), scope).is_none());
+        let refusal = fence_rejection(&capabilities, scope).unwrap();
+        assert_eq!(
+            refusal.describe(),
+            "this executor cannot isolate bucket projections from sibling cells; use a fenced macOS executor or cairn bucket get"
+        );
+        capabilities.isolated_bucket_projections = true;
+        assert!(fence_rejection(&capabilities, scope).is_none());
+
+        capabilities.isolated_bucket_projections = false;
+        request.required_peer_features.clear();
+        assert!(fence_rejection(&capabilities, PlacementScope::of(&request)).is_none());
     }
 
     #[test]

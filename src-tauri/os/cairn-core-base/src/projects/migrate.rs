@@ -434,6 +434,7 @@ const SWEEP_EXCLUDED: &[(&str, &str)] = &[
     ("node_scratches", "closed with the project's nodes by execution teardown (node_scratch::lifecycle::close_for_project) before the sweep runs"),
     ("node_scratch_manifests", "scratch closure retires the manifest before the project sweep"),
     ("node_scratch_blob_refs", "scratch closure releases head references before the project sweep"),
+    ("bucket_projection_pins", "active batch pins end on settlement or expiry"),
     ("node_scratch_blob_pins", "scratch closure releases session pins; active streams keep their pins until release or expiry"),
     ("execution_outputs", "execution teardown marks captures for removal; execution_outputs keeps the locator until the file can be unlinked, including while its volume is detached"),
     ("ci_logs_cache", "its run_id is a GitHub Actions run, not a Cairn run"),

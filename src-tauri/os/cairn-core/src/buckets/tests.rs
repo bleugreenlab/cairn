@@ -903,6 +903,43 @@ async fn a_short_download_grant_and_a_use_are_journaled_with_their_scope() {
 }
 
 #[tokio::test]
+async fn queued_projection_keeps_superseded_bytes_until_release() {
+    let (orch, backend) = fixture().await;
+    let store = orch.buckets().unwrap().store().clone();
+    let db = &orch.db.local;
+    let bytes = b"snapshot bytes";
+    let digest = sha(bytes);
+    upload(&orch, "thread-run", "b2", "a", Create, bytes)
+        .await
+        .unwrap();
+    let then = now_ms() + 3 * DAY_MS;
+    let hashes = [(digest.clone(), bytes.len() as u64)].into();
+    let mismatched = [(digest.clone(), bytes.len() as u64 + 1)].into();
+    assert!(!gc::pin_projection(db, "invalid", &mismatched, then + 1)
+        .await
+        .unwrap());
+    assert!(gc::pin_projection(db, "batch", &hashes, then + 1)
+        .await
+        .unwrap());
+    upload(&orch, "thread-run", "b2", "a", Update, b"replacement")
+        .await
+        .unwrap();
+
+    let key = store.blob_key(&digest).unwrap();
+    let mut state = GcState::default();
+    let report = gc::pass(db, &store, &mut state, then).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(backend.object(&key).is_some());
+    gc::release_projection(db, "batch").await.unwrap();
+    let report = gc::pass(db, &store, &mut state, then).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(backend.object(&key).is_none());
+    assert!(!gc::pin_projection(db, "missing", &hashes, then + 1)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
 async fn gc_reaps_only_what_nothing_references() {
     let (orch, backend) = fixture().await;
     let store = orch.buckets().unwrap().store().clone();
@@ -1419,6 +1456,99 @@ fn needs_approval<T: std::fmt::Debug>(result: Result<T, BucketError>) {
         matches!(&result, Err(BucketError::ApprovalRequired(_))),
         "{result:?}"
     );
+}
+
+#[tokio::test]
+async fn projection_snapshot_requires_read_on_the_requested_prefix() {
+    use crate::runs::batches::types::RunBucketProjection;
+    use cairn_common::bucket_place::BucketMode;
+
+    let (orch, _) = fixture().await;
+    upload(
+        &orch,
+        "thread-run",
+        "b1",
+        "train/rows.jsonl",
+        Create,
+        b"rows",
+    )
+    .await
+    .unwrap();
+    upload(
+        &orch,
+        "thread-run",
+        "b1",
+        "training/private",
+        Create,
+        b"secret",
+    )
+    .await
+    .unwrap();
+    let child = actor(&orch, "issue-run").await;
+    let service = orch.buckets().unwrap();
+    let expires = now_ms() + DAY_MS;
+    let request = |suffix: &str| RunBucketProjection {
+        uri: format!("cairn://p/project/devops/buckets/data{suffix}"),
+        r#as: None,
+    };
+    attach(&orch, "b1", &["train"], BucketMode::ReadOnly).await;
+
+    for outside in ["", "/training"] {
+        assert!(matches!(
+            service
+                .snapshot_projection(&child, "batch", &[request(outside)], expires)
+                .await,
+            Err(BucketError::ApprovalRequired(_))
+        ));
+    }
+    assert_eq!(
+        count(&orch, "SELECT COUNT(*) FROM bucket_projection_pins").await,
+        0
+    );
+    assert!(matches!(
+        service
+            .snapshot_projection(&child, "batch", &[request("/train/rows.jsonl")], expires)
+            .await,
+        Err(BucketError::Invalid(_))
+    ));
+    let snapshot = service
+        .snapshot_projection(&child, "batch", &[request("/train")], expires)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.aliases, ["train"]);
+    assert_eq!(snapshot.files.len(), 1);
+    let file = &snapshot.files[0];
+    assert_eq!(file.alias, "train");
+    assert_eq!(file.path, "rows.jsonl");
+    assert_eq!(file.sha256, sha(b"rows"));
+    assert_eq!(file.size, 4);
+    let mut stream = Box::pin(
+        service
+            .stream_projection_blob("batch", &snapshot.id, &file.sha256)
+            .await
+            .unwrap()
+            .1,
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        bytes.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(bytes, b"rows");
+    for (batch, digest) in [("sibling", file.sha256.clone()), ("batch", sha(b"secret"))] {
+        assert!(matches!(
+            service
+                .stream_projection_blob(batch, &snapshot.id, &digest)
+                .await,
+            Err(BucketError::Refused(_))
+        ));
+    }
+    service.release_projection(&snapshot.id).await.unwrap();
+    assert!(matches!(
+        service
+            .stream_projection_blob("batch", &snapshot.id, &file.sha256)
+            .await,
+        Err(BucketError::Refused(_))
+    ));
 }
 
 #[tokio::test]

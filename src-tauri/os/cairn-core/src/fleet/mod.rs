@@ -528,6 +528,7 @@ impl CoreFleetExt for Fleet {
                 toolchains: Vec::new(),
                 projects_served: vec![project.into()],
                 fence_unavailable: None,
+                isolated_bucket_projections: false,
                 disk_budget_bytes: None,
                 memory_budget_bytes: None,
                 sandbox: None,

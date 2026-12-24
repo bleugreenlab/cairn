@@ -119,6 +119,7 @@ fn a_carried_call_admission_is_the_emitted_batch_statement() {
                 .collect();
             serialize_process_batch(
                 ResolvedRunBatch {
+                    bucket_projection: None,
                     scoped_tools: Vec::new(),
                     output_owners: Vec::new(),
                     grant_widening: None,
@@ -164,6 +165,7 @@ fn a_carried_call_admission_is_the_emitted_batch_statement() {
 fn a_placed_shell_batch_preserves_procedure_arguments() {
     let batch = serialize_process_batch(
         ResolvedRunBatch {
+            bucket_projection: None,
             scoped_tools: Vec::new(),
             output_owners: Vec::new(),
             grant_widening: None,
@@ -368,6 +370,7 @@ fn resolved_process_batch(
     stop_on_error: bool,
 ) -> ResolvedRunBatch {
     ResolvedRunBatch {
+        bucket_projection: None,
         scoped_tools: Vec::new(),
         output_owners: Vec::new(),
         grant_widening: None,
@@ -4655,6 +4658,7 @@ async fn scratch_submission_with_stop(
         ));
     }
     let batch = ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),
@@ -4718,6 +4722,7 @@ async fn claimed_operator_cell(
         );
     }
     let batch = ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),
@@ -5416,6 +5421,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
     request.command_resource_identity = None;
     let project_id = request.project_id.clone();
     let batch = ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),
@@ -5641,6 +5647,7 @@ async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
     };
     request.command_resource_identity = None;
     let batch = ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),
@@ -6007,6 +6014,7 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
     };
     request.pinned_executor_id = Some("remote".into());
     let batch = ProcessBatch {
+        bucket_projection: None,
         grant_widening: None,
         preview: None,
         files: Vec::new(),
@@ -6282,6 +6290,7 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
             connection_generation: generation,
         };
         let batch = ProcessBatch {
+            bucket_projection: None,
             grant_widening: None,
             preview: None,
             files: Vec::new(),

@@ -296,6 +296,7 @@ fn test_executor_advertisement(
             service_recovery: false,
             service_bounds: None,
             fence_unavailable: None,
+            isolated_bucket_projections: false,
         },
         current_load: 0,
         node_scratches: pool.map(ExecutorPool::node_scratches).unwrap_or_default(),
