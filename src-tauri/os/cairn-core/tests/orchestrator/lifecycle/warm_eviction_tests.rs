@@ -1,12 +1,12 @@
-use super::warm_completion_tests::test_orchestrator;
-use crate::agent_process::gc::{test_hooks, SpawnRoom, WarmProcessGC};
-use crate::agent_process::memory::{StubMemoryProbe, SystemMemory};
-use crate::agent_process::process::{ProcessAdmissionClaim, RunHandle};
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::agent_process::gc::{test_hooks, SpawnRoom, WarmProcessGC};
+use cairn_core::internal::orchestrator::lifecycle::warm_completion_tests::test_orchestrator;
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{migrated_test_db, TEST_PROJECT_SQL};
 use cairn_session::agent_process::gc::{
     memory_reserve, DEFAULT_SPAWN_RSS, DEFAULT_UNMEASURED_RSS, GIB, MIB,
 };
+use cairn_session::agent_process::memory::{StubMemoryProbe, SystemMemory};
+use cairn_session::agent_process::process::{ProcessAdmissionClaim, RunHandle};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

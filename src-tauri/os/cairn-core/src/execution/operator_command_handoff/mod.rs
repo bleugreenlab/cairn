@@ -13,12 +13,14 @@ use cairn_db::turso::params;
 const STEER: &str = r#"Your last message asked the operator to run a shell command themselves. File it as a run request instead: `write({changes:[{target:"cairn://requests", mode:"append", payload:{kind:"fenced_command", command:"...", rationale:"..."}}]})`. If your own fence already allows the command, Cairn runs it directly and the operator is never asked; otherwise they approve it with one press. If the block was only an example or documentation, say so in a sentence and end your turn."#;
 const EVENT: &str = "operator_command_handoff_nudged";
 
-pub(crate) enum CommandHandoff {
+#[doc(hidden)]
+pub enum CommandHandoff {
     NotApplicable,
     Nudged,
 }
 
-pub(crate) fn settle_operator_command_handoff(
+#[doc(hidden)]
+pub fn settle_operator_command_handoff(
     orch: &Orchestrator,
     job_id: &str,
     run_id: &str,

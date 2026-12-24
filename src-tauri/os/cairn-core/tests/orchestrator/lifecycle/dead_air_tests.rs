@@ -1,11 +1,11 @@
-use super::dead_air::sweep_dead_air_at;
-use super::handoff_followup_tests::{
+use cairn_core::execution::dead_air::{ESCALATE_BASE_SECS, OPERATOR_AFTER_SECS};
+use cairn_core::execution::handoff_followup::MissingHandoff;
+use cairn_core::internal::orchestrator::lifecycle::dead_air::sweep_dead_air_at;
+use cairn_core::internal::orchestrator::lifecycle::handoff_followup_tests::{
     complete_turn_without_ending, fixture, job_status, on_blocking, parent_pushes, settle_directly,
     steers, text, BUILDER, OPEN_RUN_REQUEST,
 };
-use crate::execution::dead_air::{ESCALATE_BASE_SECS, OPERATOR_AFTER_SECS};
-use crate::execution::handoff_followup::MissingHandoff;
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 
@@ -135,7 +135,7 @@ async fn deferred_dead_air_is_steered_after_the_window_then_reported() {
         ),
     )
     .await;
-    super::handoff_followup_tests::recompute(&orch).await;
+    cairn_core::internal::orchestrator::lifecycle::handoff_followup_tests::recompute(&orch).await;
     exec(
         &orch,
         "UPDATE jobs SET head_turn = 'idle' WHERE id = 'j-builder'",
@@ -144,9 +144,13 @@ async fn deferred_dead_air_is_steered_after_the_window_then_reported() {
     assert_eq!(sweep(&orch, 25 + 61).await, 1);
     assert_eq!(parent_pushes(&orch).await.len(), 1);
     assert_eq!(steers(&orch).await.len(), 1, "no second steer");
-    let body = super::render_unhanded_push_body(&orch, "parent-job", "cairn://p/prj/2/1/builder")
-        .await
-        .unwrap();
+    let body = cairn_core::internal::orchestrator::lifecycle::render_unhanded_push_body(
+        &orch,
+        "parent-job",
+        "cairn://p/prj/2/1/builder",
+    )
+    .await
+    .unwrap();
     for part in [
         "is idle without handoff",
         "It has been idle for",
@@ -285,7 +289,7 @@ async fn a_defer_holds_the_clock_until_it_lapses() {
         .local
         .write(move |conn| {
             Box::pin(async move {
-                crate::execution::dead_air::defer_conn(conn, BUILDER, until, "parent").await
+                cairn_core::execution::dead_air::defer_conn(conn, BUILDER, until, "parent").await
             })
         })
         .await
@@ -306,7 +310,7 @@ async fn a_defer_holds_the_clock_until_it_lapses() {
 
 #[test]
 fn a_defer_reads_durations_and_times_and_is_capped() {
-    use crate::execution::dead_air::{parse_defer_until, DEFER_MAX_SECS};
+    use cairn_core::execution::dead_air::{parse_defer_until, DEFER_MAX_SECS};
     assert_eq!(parse_defer_until("4h", 1000), Ok(1000 + 4 * HOUR));
     assert_eq!(parse_defer_until("30m", 1000), Ok(1000 + 1800));
     assert_eq!(
@@ -395,7 +399,13 @@ async fn a_submitted_head_is_never_clocked() {
                   ('t2', 'j-builder', 't2', 'step', 'in_progress', 1, 50, 50);",
     )
     .await;
-    super::handoff_followup_tests::submit_head(&orch, "pr-1", 1, "h1h1h1h1h1h1h1").await;
+    cairn_core::internal::orchestrator::lifecycle::handoff_followup_tests::submit_head(
+        &orch,
+        "pr-1",
+        1,
+        "h1h1h1h1h1h1h1",
+    )
+    .await;
     exec(
         &orch,
         &format!(
@@ -492,7 +502,8 @@ async fn open_work_after_the_handoff_is_owed() {
         .local
         .write(|conn| {
             Box::pin(async move {
-                crate::execution::handoff_followup::artifact_written_conn(conn, BUILDER, 60).await
+                cairn_core::execution::handoff_followup::artifact_written_conn(conn, BUILDER, 60)
+                    .await
             })
         })
         .await
@@ -553,7 +564,7 @@ async fn the_operator_entry_names_the_idle_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_pushed_but_never_claimed_is_claimed_next_tick() {
     let orch = marked_child("dead-air-unclaimed.db").await;
-    super::child_unhanded::tell_watchers_again(
+    cairn_core::internal::orchestrator::lifecycle::child_unhanded::tell_watchers_again(
         &orch.db.local,
         "i",
         "cairn://p/prj/2",
@@ -651,7 +662,7 @@ async fn an_earlier_report_never_suppresses_a_later_silence() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wake_lost_after_the_claim_is_recovered_by_the_reconcile() {
     let orch = marked_child("dead-air-lost-wake.db").await;
-    super::child_unhanded::tell_watchers_again(
+    cairn_core::internal::orchestrator::lifecycle::child_unhanded::tell_watchers_again(
         &orch.db.local,
         "i",
         "cairn://p/prj/2",
@@ -672,7 +683,10 @@ async fn a_wake_lost_after_the_claim_is_recovered_by_the_reconcile() {
     )
     .await;
     let woken = on_blocking(&orch, |orch| {
-        super::dead_air::reconcile_reminder_wakes(orch, &orch.db.local)
+        cairn_core::internal::orchestrator::lifecycle::dead_air::reconcile_reminder_wakes(
+            orch,
+            &orch.db.local,
+        )
     })
     .await;
     assert_eq!(woken, ["parent-job".to_string()]);
@@ -687,7 +701,10 @@ async fn a_wake_lost_after_the_claim_is_recovered_by_the_reconcile() {
     )
     .await;
     let woken = on_blocking(&orch, |orch| {
-        super::dead_air::reconcile_reminder_wakes(orch, &orch.db.local)
+        cairn_core::internal::orchestrator::lifecycle::dead_air::reconcile_reminder_wakes(
+            orch,
+            &orch.db.local,
+        )
     })
     .await;
     assert!(woken.is_empty(), "{woken:?}");

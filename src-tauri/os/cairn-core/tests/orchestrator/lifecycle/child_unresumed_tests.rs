@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
-use super::child_stall::stalled_children;
-use super::child_unresumed::*;
+use cairn_core::internal::orchestrator::lifecycle::child_stall::{stalled_children, tell_watchers};
+use cairn_core::internal::orchestrator::lifecycle::child_unresumed::{
+    sweep_unresumed_in, unresumed_children, UnresumedChild,
+};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 const BOOT_AT: i64 = 2_000_000;
@@ -914,9 +916,7 @@ async fn this_fact_and_the_stalled_child_fact_do_not_cross() {
     db.execute_script(&recovery_death).await.unwrap();
     let stalled = stalled_children(&db, NOW).await.unwrap();
     assert_eq!(stalled.len(), 1);
-    super::child_stall::tell_watchers(&db, &stalled[0])
-        .await
-        .unwrap();
+    tell_watchers(&db, &stalled[0]).await.unwrap();
     assert_eq!(sweep(&db).await.len(), 1);
     let rows = pushes(&db).await;
     assert_eq!(rows.len(), 2, "{rows:?}");

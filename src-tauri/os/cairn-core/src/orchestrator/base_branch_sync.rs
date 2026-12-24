@@ -42,7 +42,8 @@ pub struct SyncError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Observation {
+#[doc(hidden)]
+pub struct Observation {
     order: u64,
     at: DateTime<Utc>,
 }
@@ -159,11 +160,13 @@ impl BaseBranchSyncRegistry {
             .map(|entry| entry.state.clone())
     }
 
-    pub(crate) fn observe(&self) -> Observation {
+    #[doc(hidden)]
+    pub fn observe(&self) -> Observation {
         self.observe_at(Utc::now())
     }
 
-    pub(crate) fn observe_at(&self, at: DateTime<Utc>) -> Observation {
+    #[doc(hidden)]
+    pub fn observe_at(&self, at: DateTime<Utc>) -> Observation {
         Observation {
             order: self.observations.fetch_add(1, Ordering::SeqCst),
             at,
@@ -189,7 +192,8 @@ impl BaseBranchSyncRegistry {
         self.with_entry(project_id, branch, |entry| f(&mut entry.state))
     }
 
-    pub(crate) fn record_tip(
+    #[doc(hidden)]
+    pub fn record_tip(
         &self,
         project_id: &str,
         branch: &str,
@@ -202,7 +206,8 @@ impl BaseBranchSyncRegistry {
         })
     }
 
-    pub(crate) fn record_check(
+    #[doc(hidden)]
+    pub fn record_check(
         &self,
         project_id: &str,
         branch: &str,
@@ -216,19 +221,16 @@ impl BaseBranchSyncRegistry {
         })
     }
 
-    pub(crate) fn record_absent(&self, project_id: &str, branch: &str, observation: Observation) {
+    #[doc(hidden)]
+    pub fn record_absent(&self, project_id: &str, branch: &str, observation: Observation) {
         self.with_entry(project_id, branch, |entry| {
             entry.take_check_success(project_id, branch, observation);
             entry.take_tip(None, observation);
         });
     }
 
-    pub(crate) fn record_no_origin(
-        &self,
-        project_id: &str,
-        branch: &str,
-        observation: Observation,
-    ) {
+    #[doc(hidden)]
+    pub fn record_no_origin(&self, project_id: &str, branch: &str, observation: Observation) {
         self.with_entry(project_id, branch, |entry| {
             if older(entry.tip_observed, observation) || older(entry.check_observed, observation) {
                 return;
@@ -242,7 +244,8 @@ impl BaseBranchSyncRegistry {
         });
     }
 
-    pub(crate) fn record_check_error(
+    #[doc(hidden)]
+    pub fn record_check_error(
         &self,
         project_id: &str,
         branch: &str,
@@ -263,7 +266,14 @@ impl BaseBranchSyncRegistry {
         });
     }
 
-    fn record_sync_error(&self, project_id: &str, branch: &str, message: &str, at: DateTime<Utc>) {
+    #[doc(hidden)]
+    pub fn record_sync_error(
+        &self,
+        project_id: &str,
+        branch: &str,
+        message: &str,
+        at: DateTime<Utc>,
+    ) {
         self.with_state(project_id, branch, |state| {
             set_error(state, project_id, branch, Phase::Sync, message, at)
         });
@@ -287,7 +297,8 @@ impl BaseBranchSyncRegistry {
         true
     }
 
-    fn in_flight(&self, project_id: &str, branch: &str) -> bool {
+    #[doc(hidden)]
+    pub fn in_flight(&self, project_id: &str, branch: &str) -> bool {
         self.branches
             .lock()
             .unwrap()
@@ -355,7 +366,8 @@ impl Drop for InFlight<'_> {
     }
 }
 
-async fn drive<P, PF, B, BF>(
+#[doc(hidden)]
+pub async fn drive<P, PF, B, BF>(
     registry: &BaseBranchSyncRegistry,
     project_id: &str,
     branch: &str,
@@ -798,7 +810,8 @@ pub async fn fast_forward_now(
     })
 }
 
-fn fast_forward_sync_failure(branch: &str, error: &SyncError) -> Result<String, String> {
+#[doc(hidden)]
+pub fn fast_forward_sync_failure(branch: &str, error: &SyncError) -> Result<String, String> {
     let message = &error.message;
     if is_origin_take_refusal(error) {
         Ok(format!("Fast-forward refused: {message}"))
@@ -836,14 +849,16 @@ async fn projects_for_store(orch: &Orchestrator, store: &Path) -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct FetchRecord<'a> {
+#[doc(hidden)]
+pub struct FetchRecord<'a> {
     pub project_id: &'a str,
     pub source: Source,
 }
 
 // WHY: Never acquire the jj store lock while holding this one: the merge fold takes them in the
 // opposite order.
-pub(crate) async fn with_fetch_lock<T, F>(
+#[doc(hidden)]
+pub async fn with_fetch_lock<T, F>(
     orch: &Orchestrator,
     store: &Path,
     fetch: impl FnOnce() -> F,
@@ -869,7 +884,8 @@ pub(crate) fn repository_lock(orch: &Orchestrator, repo_path: &Path) -> Arc<Toki
 
 // WHY: Scoped to one branch: a whole-remote fetch rewrote agent branches' tracking refs from a
 // lagging advertisement and walked them backwards.
-pub(crate) async fn fetch_origin_serialized(
+#[doc(hidden)]
+pub async fn fetch_origin_serialized(
     orch: &Orchestrator,
     repo_path: &Path,
     branch: &str,
@@ -980,7 +996,8 @@ pub(crate) fn parse_ref_lock_races(stderr: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn lost_ref_race_is_settled(repo: &Path, stderr: &str) -> bool {
+#[doc(hidden)]
+pub fn lost_ref_race_is_settled(repo: &Path, stderr: &str) -> bool {
     let races = parse_ref_lock_races(stderr);
     !races.is_empty()
         && races
@@ -988,7 +1005,8 @@ fn lost_ref_race_is_settled(repo: &Path, stderr: &str) -> bool {
             .all(|(refname, at)| read_ref(repo, refname).as_deref() == Some(at.as_str()))
 }
 
-fn read_ref(repo: &Path, refname: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn read_ref(repo: &Path, refname: &str) -> Option<String> {
     let output = crate::env::git()
         .args(["rev-parse", "--verify", "--quiet", refname])
         .current_dir(repo)
@@ -1087,7 +1105,8 @@ impl Drop for Polling {
     }
 }
 
-pub(crate) async fn poll_project(
+#[doc(hidden)]
+pub async fn poll_project(
     orch: &Orchestrator,
     project_id: &str,
     repo_path: &Path,
@@ -1096,7 +1115,8 @@ pub(crate) async fn poll_project(
     poll_project_within(orch, project_id, repo_path, branches, POLL_CHECK_TIMEOUT).await
 }
 
-async fn poll_project_within(
+#[doc(hidden)]
+pub async fn poll_project_within(
     orch: &Orchestrator,
     project_id: &str,
     repo_path: &Path,
@@ -1264,7 +1284,8 @@ pub(crate) fn format_revision_label(
     format!("{coordinate}{committed}{checked}{failing}")
 }
 
-fn stale_reason(state: &BranchSync, now: DateTime<Utc>) -> String {
+#[doc(hidden)]
+pub fn stale_reason(state: &BranchSync, now: DateTime<Utc>) -> String {
     let since = |at: DateTime<Utc>| (now - at).num_seconds();
     if let Some(started) = state.sync_started_at {
         format!("sync in progress {}", elapsed(since(started)))
@@ -1286,7 +1307,8 @@ fn stale_reason(state: &BranchSync, now: DateTime<Utc>) -> String {
     }
 }
 
-fn short(commit_id: &str) -> &str {
+#[doc(hidden)]
+pub fn short(commit_id: &str) -> &str {
     commit_id.get(..8).unwrap_or(commit_id)
 }
 
@@ -1322,7 +1344,3 @@ fn excerpt(message: &str) -> String {
         line.to_string()
     }
 }
-
-#[cfg(test)]
-#[path = "base_branch_sync_tests.rs"]
-pub(crate) mod tests;

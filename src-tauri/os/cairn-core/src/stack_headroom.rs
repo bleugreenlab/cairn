@@ -26,3 +26,12 @@ pub fn within_budget<F: Future<Output = ()> + 'static>(
         std::panic::resume_unwind(panic);
     }
 }
+
+#[doc(hidden)]
+pub fn assert_state(name: &str, limit: usize, future: &impl Future) {
+    let bytes = std::mem::size_of_val(future);
+    assert!(
+        bytes <= limit,
+        "{name} holds {bytes} bytes of future state (limit {limit})"
+    );
+}

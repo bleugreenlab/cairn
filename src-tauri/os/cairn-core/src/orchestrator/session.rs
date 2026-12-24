@@ -1405,7 +1405,8 @@ async fn managed_launch_base(
         .then_some(relationship.base_branch)
 }
 
-pub(crate) async fn capture_launch_branch(
+#[doc(hidden)]
+pub async fn capture_launch_branch(
     orch: &Orchestrator,
     db: &LocalDb,
     project: &str,

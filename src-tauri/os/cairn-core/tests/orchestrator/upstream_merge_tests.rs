@@ -1,4 +1,7 @@
-use super::*;
+use cairn_core::internal::orchestrator::upstream_merge::*;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::storage::LocalDb;
+use std::sync::Arc;
 
 #[test]
 fn a_pair_is_settled_only_by_what_would_block_it_again() {
@@ -54,7 +57,7 @@ async fn upstream_sync_futures_stay_small() {
         Arc::new(DbState::new(db.clone(), search)),
         Arc::new(TestServicesBuilder::new().build()),
         dir.path().to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .build();
@@ -131,7 +134,7 @@ async fn upstream_sync_futures_stay_small() {
     check(
         "create_issue_in_project",
         ISSUE_CREATION_STATE,
-        crate::issues::mutations::create_issue_in_project(
+        cairn_core::issues::mutations::create_issue_in_project(
             &orch,
             "p",
             String::new(),

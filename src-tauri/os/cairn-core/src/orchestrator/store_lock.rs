@@ -1828,7 +1828,8 @@ impl JjStoreGuard {
 }
 
 impl JjStoreGuard {
-    pub(crate) async fn branch_create_permit<'g>(
+    #[doc(hidden)]
+    pub async fn branch_create_permit<'g>(
         &'g self,
         db: &LocalDb,
         project_id: &str,

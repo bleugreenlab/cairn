@@ -138,7 +138,7 @@ impl<'a> TailClock<'a> {
             super::watchdog_recovery::test_hooks::Seam::TurnEndTailStep(name),
         );
         let started = Instant::now();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         let out = if orch.turn_end_tails.take_injected_failure(name) {
             return {
                 self.fail(name);
@@ -147,7 +147,7 @@ impl<'a> TailClock<'a> {
         } else {
             body()
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-utils")))]
         let out = {
             let _ = orch;
             body()
@@ -291,12 +291,13 @@ pub(crate) struct TailWait {
     pub(crate) settled: bool,
 }
 
-pub(crate) struct TurnEndTails {
+#[doc(hidden)]
+pub struct TurnEndTails {
     state: Mutex<LaneState>,
     lane_ended: Condvar,
     inline: AtomicBool,
     slow_threshold_ms: AtomicU64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     injected_failures: Mutex<HashMap<&'static str, usize>>,
     #[cfg(test)]
     reader_releases: Mutex<Vec<Duration>>,
@@ -310,7 +311,7 @@ impl Default for TurnEndTails {
             // WHY: Unit tests inspect turn-end effects immediately after warm transition returns; lane tests opt into asynchronous tails.
             inline: AtomicBool::new(cfg!(test)),
             slow_threshold_ms: AtomicU64::new(SLOW_TAIL_MS),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             injected_failures: Mutex::default(),
             #[cfg(test)]
             reader_releases: Mutex::default(),
@@ -328,9 +329,10 @@ impl TurnEndTails {
         self.slow_threshold_ms.store(ms, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
-    pub(crate) fn run_on_lanes(&self) {
-        self.inline.store(false, Ordering::Relaxed);
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn set_inline(&self, inline: bool) {
+        self.inline.store(inline, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -343,12 +345,13 @@ impl TurnEndTails {
         self.reader_releases.lock().unwrap().clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn inject_failure(&self, step: &'static str, times: usize) {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn inject_failure(&self, step: &'static str, times: usize) {
         self.injected_failures.lock().unwrap().insert(step, times);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn take_injected_failure(&self, step: &'static str) -> bool {
         let mut injected = self.injected_failures.lock().unwrap();
         match injected.get_mut(step) {

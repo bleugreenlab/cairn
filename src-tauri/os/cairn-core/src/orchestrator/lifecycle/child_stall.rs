@@ -11,14 +11,16 @@ pub(crate) use cairn_attention::push::CHILD_STALL_PUSH_PREFIX;
 const RECOVERY_GRACE_SECS: i64 = 5 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RecoveryDeath {
+#[doc(hidden)]
+pub struct RecoveryDeath {
     pub(crate) sequence: i64,
     pub(crate) reason: String,
     pub(crate) closed_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CurrentSession {
+#[doc(hidden)]
+pub struct CurrentSession {
     pub(crate) id: String,
     pub(crate) status: String,
     pub(crate) replaced_by_id: Option<String>,
@@ -26,7 +28,8 @@ pub(crate) struct CurrentSession {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StallCause {
+#[doc(hidden)]
+pub enum StallCause {
     NoSurvivingSession,
     SupersededSessionRetained { session_id: String },
 }
@@ -40,7 +43,8 @@ impl StallCause {
     }
 }
 
-pub(crate) fn classify(current: Option<&CurrentSession>) -> Option<StallCause> {
+#[doc(hidden)]
+pub fn classify(current: Option<&CurrentSession>) -> Option<StallCause> {
     let Some(current) = current else {
         return Some(StallCause::NoSurvivingSession);
     };
@@ -56,13 +60,18 @@ pub(crate) fn classify(current: Option<&CurrentSession>) -> Option<StallCause> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StalledChild {
-    pub(crate) job_id: String,
+#[doc(hidden)]
+pub struct StalledChild {
+    #[doc(hidden)]
+    pub job_id: String,
     pub(crate) issue_id: String,
     pub(crate) issue_uri: String,
-    pub(crate) node_uri: String,
-    pub(crate) cause: StallCause,
-    pub(crate) deaths: Vec<RecoveryDeath>,
+    #[doc(hidden)]
+    pub node_uri: String,
+    #[doc(hidden)]
+    pub cause: StallCause,
+    #[doc(hidden)]
+    pub deaths: Vec<RecoveryDeath>,
 }
 
 impl StalledChild {
@@ -151,7 +160,8 @@ struct Candidate {
     node_uri: String,
 }
 
-pub(crate) async fn stalled_children(db: &LocalDb, now: i64) -> Result<Vec<StalledChild>, String> {
+#[doc(hidden)]
+pub async fn stalled_children(db: &LocalDb, now: i64) -> Result<Vec<StalledChild>, String> {
     let candidates = db
         .query_all(
             CANDIDATE_SQL,
@@ -290,10 +300,8 @@ async fn newest_terminal_reason(db: &LocalDb, job_id: &str) -> Result<Option<Str
     .map_err(|error| format!("stalled-child sweep failed to load the newest transition: {error}"))
 }
 
-pub(crate) async fn tell_watchers(
-    db: &LocalDb,
-    child: &StalledChild,
-) -> Result<Vec<String>, String> {
+#[doc(hidden)]
+pub async fn tell_watchers(db: &LocalDb, child: &StalledChild) -> Result<Vec<String>, String> {
     tell_child_watchers(
         db,
         &ChildFact {

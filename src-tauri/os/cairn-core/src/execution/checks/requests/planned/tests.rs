@@ -1614,7 +1614,7 @@ fn cross_verdict_declaration_is_wired_for_branch_but_not_main_cadence() {
 
 #[tokio::test]
 async fn write_check_submission_futures_stay_small() {
-    use crate::execution::checks::write_check_stack_headroom::assert_state;
+    use crate::stack_headroom::assert_state;
 
     const FILE_STATE: usize = 14 * 1024;
     const DRIVE_STATE: usize = 23 * 1024;

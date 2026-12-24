@@ -1281,14 +1281,18 @@ fn parse_replay_resolution(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingReplayRequest {
-    pub(crate) id: String,
-    pub(crate) intent_id: String,
+#[doc(hidden)]
+pub struct PendingReplayRequest {
+    #[doc(hidden)]
+    pub id: String,
+    #[doc(hidden)]
+    pub intent_id: String,
     pub(crate) project_id: String,
     pub(crate) store_path: String,
     pub(crate) target_branch: String,
     pub(crate) destination_commit: String,
-    pub(crate) bookmark: String,
+    #[doc(hidden)]
+    pub bookmark: String,
     pub(crate) requested_tip: Option<String>,
     pub(crate) take_committed_tip: bool,
     pub(crate) drop_incoming_reason: Option<String>,
@@ -1297,9 +1301,10 @@ pub(crate) struct PendingReplayRequest {
     pub(crate) parent_request_id: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn queue_replay_request(
+#[doc(hidden)]
+pub async fn queue_replay_request(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -1588,7 +1593,8 @@ fn judged_request(stored: StoredReplayRequest) -> Result<PendingReplayRequest, S
     Ok(request)
 }
 
-pub(crate) async fn load_pending_replay_request(
+#[doc(hidden)]
+pub async fn load_pending_replay_request(
     db: &LocalDb,
     store: &Path,
     bookmark: &str,
@@ -1625,14 +1631,17 @@ pub(crate) async fn load_pending_replay_request(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ListedReplayRequest {
+#[doc(hidden)]
+pub struct ListedReplayRequest {
     pub(crate) id: String,
     pub(crate) store_path: String,
-    pub(crate) bookmark: String,
+    #[doc(hidden)]
+    pub bookmark: String,
     pub(crate) request: Result<PendingReplayRequest, String>,
 }
 
-pub(crate) async fn list_pending_replay_requests(
+#[doc(hidden)]
+pub async fn list_pending_replay_requests(
     db: &LocalDb,
 ) -> Result<Vec<ListedReplayRequest>, String> {
     let rows = db
@@ -1677,7 +1686,8 @@ pub(crate) async fn list_pending_replay_requests(
     Ok(newest)
 }
 
-pub(crate) async fn replay_request_destination(
+#[doc(hidden)]
+pub async fn replay_request_destination(
     db: &LocalDb,
     request_id: &str,
 ) -> Result<Option<String>, String> {
@@ -2024,7 +2034,8 @@ pub async fn load_active_session(
     load_session(db, bookmark, true).await
 }
 
-pub(crate) async fn pending_conflict_paths(
+#[doc(hidden)]
+pub async fn pending_conflict_paths(
     db: &LocalDb,
     bookmark: &str,
 ) -> Result<BTreeSet<String>, String> {

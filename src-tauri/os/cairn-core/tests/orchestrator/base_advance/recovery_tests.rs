@@ -1,9 +1,15 @@
-use super::preparation::tests::{git, harness_or_skip, Harness, BRANCH, MAIN_LINE};
-use super::preparation::{persist_preparation_recoveries, PreparationPurpose, PreparationRefusal};
-use crate::orchestrator::branch_recovery;
+use cairn_core::internal::orchestrator::base_advance::preparation::testing::{
+    git, Harness, BRANCH, MAIN_LINE,
+};
+use cairn_core::internal::orchestrator::base_advance::preparation::{
+    persist_preparation_recoveries, PreparationPurpose, PreparationRefusal,
+};
+use cairn_core::internal::orchestrator::base_advance::retirement;
+use cairn_core::internal::orchestrator::branch_recovery;
+use cairn_core::preparation_harness_or_skip as harness_or_skip;
 
 async fn upkeep(h: &Harness) {
-    super::retirement::upkeep_pass(&h.orch, &super::retirement::LegacyQueue::default()).await;
+    retirement::upkeep_pass(&h.orch, &retirement::LegacyQueue::default()).await;
 }
 
 async fn make_due(h: &Harness) {
@@ -116,7 +122,7 @@ async fn a_recovery_that_cannot_be_persisted_keeps_the_store_refused() {
 const RETIRED: &str = "agent/retired";
 
 fn git_ref(h: &Harness, bookmark: &str) -> Option<String> {
-    let out = crate::env::git()
+    let out = cairn_core::internal::env::git()
         .args([
             "rev-parse",
             "--verify",

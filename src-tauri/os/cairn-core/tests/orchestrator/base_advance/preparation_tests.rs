@@ -1,58 +1,10 @@
-pub use super::testing::*;
-use super::*;
-use cairn_core_base::storage::DbError;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-pub(in crate::orchestrator::base_advance) fn before_install(store: &Path, attempt: u32) {
-    let mut barrier = barriers().lock().unwrap().remove(store);
-    if let Some(barrier) = barrier.as_mut() {
-        barrier(attempt);
-    }
-    if let Some(barrier) = barrier {
-        barriers()
-            .lock()
-            .unwrap()
-            .insert(store.to_path_buf(), barrier);
-    }
-}
-fn basis_barriers() -> &'static Mutex<HashMap<PathBuf, Barrier>> {
-    static BARRIERS: OnceLock<Mutex<HashMap<PathBuf, Barrier>>> = OnceLock::new();
-    BARRIERS.get_or_init(Default::default)
-}
-pub(super) fn after_basis_assessment(store: &Path) {
-    let mut barrier = basis_barriers().lock().unwrap().remove(store);
-    if let Some(barrier) = barrier.as_mut() {
-        barrier(0);
-    }
-    if let Some(barrier) = barrier {
-        basis_barriers()
-            .lock()
-            .unwrap()
-            .insert(store.to_path_buf(), barrier);
-    }
-}
-fn notice_barriers() -> &'static Mutex<HashMap<PathBuf, Barrier>> {
-    static BARRIERS: OnceLock<Mutex<HashMap<PathBuf, Barrier>>> = OnceLock::new();
-    BARRIERS.get_or_init(Default::default)
-}
-
-pub(super) fn before_conflict_notice(store: &Path) {
-    let barrier = notice_barriers().lock().unwrap().remove(store);
-    if let Some(mut barrier) = barrier {
-        barrier(0);
-    }
-}
-
-macro_rules! harness_or_skip {
-    ($name:expr) => {{
-        let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
-            return;
-        };
-        $crate::orchestrator::base_advance::preparation::tests::harness(&bin, $name).await
-    }};
-}
-#[allow(unused_imports)]
-pub(crate) use harness_or_skip;
+use cairn_core::internal::orchestrator::base_advance::preparation::testing::*;
+use cairn_core::internal::orchestrator::base_advance::preparation::*;
+use cairn_core::internal::orchestrator::conflict_session::load_active_session;
+use cairn_core::internal::orchestrator::{self, Orchestrator};
+use cairn_core::preparation_harness_or_skip as harness_or_skip;
+use cairn_core_base::storage::{DbError, RowExt};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 #[tokio::test]
 async fn the_claims_read_seeks_the_branchs_accepted_rows() {
     let db = cairn_core_base::storage::migrated_test_db("prep-claims-plan.db").await;
@@ -79,138 +31,6 @@ async fn the_claims_read_seeks_the_branchs_accepted_rows() {
         plan.contains("idx_branch_advance_acceptances_branch"),
         "the claims read seeks the branch's accepted rows:\n{plan}"
     );
-}
-static FENCE_WRITES_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(super) fn fence_writes_fail() -> bool {
-    FENCE_WRITES_FAIL.load(std::sync::atomic::Ordering::SeqCst)
-}
-fn failing_acceptances() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
-    static FAILING: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
-    FAILING.get_or_init(Default::default)
-}
-pub(super) fn acceptance_write_fails(store: &Path) -> bool {
-    failing_acceptances().lock().unwrap().contains(store)
-}
-fn failing_exports() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
-    static FAILING: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
-    FAILING.get_or_init(Default::default)
-}
-pub(super) fn export_fails(store: &Path) -> bool {
-    failing_exports().lock().unwrap().contains(store)
-}
-pub(in crate::orchestrator::base_advance) fn during_compute(store: &Path) {
-    let hook = compute_hooks().lock().unwrap().remove(store);
-    if let Some(mut hook) = hook {
-        hook(0);
-        compute_hooks()
-            .lock()
-            .unwrap()
-            .insert(store.to_path_buf(), hook);
-    }
-}
-pub(in crate::orchestrator::base_advance) fn on_compute(store: &Path, hook: Barrier) {
-    compute_hooks()
-        .lock()
-        .unwrap()
-        .insert(store.to_path_buf(), hook);
-}
-pub(super) fn compute_unbounded(store: &Path) -> bool {
-    unbounded_computes().lock().unwrap().contains(store)
-}
-pub(in crate::orchestrator::base_advance) fn unbound_compute(store: &Path) {
-    unbounded_computes()
-        .lock()
-        .unwrap()
-        .insert(store.to_path_buf());
-}
-fn starved_computes() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
-    static STARVED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
-    STARVED.get_or_init(Default::default)
-}
-pub(super) fn compute_starved(store: &Path) -> bool {
-    starved_computes().lock().unwrap().contains(store)
-}
-pub(in crate::orchestrator::base_advance) fn starve_compute(store: &Path, starved: bool) {
-    let mut stores = starved_computes().lock().unwrap();
-    if starved {
-        stores.insert(store.to_path_buf());
-    } else {
-        stores.remove(store);
-    }
-}
-fn expired_installs() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
-    static EXPIRED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
-    EXPIRED.get_or_init(Default::default)
-}
-pub(super) fn install_expired(store: &Path) -> bool {
-    expired_installs().lock().unwrap().contains(store)
-}
-pub(in crate::orchestrator::base_advance) fn expire_install(store: &Path, expired: bool) {
-    let mut stores = expired_installs().lock().unwrap();
-    if expired {
-        stores.insert(store.to_path_buf());
-    } else {
-        stores.remove(store);
-    }
-}
-fn refused_heals() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
-    static REFUSED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
-    REFUSED.get_or_init(Default::default)
-}
-pub(in crate::orchestrator::base_advance) fn refuse_heal(store: &Path, refused: bool) {
-    let mut stores = refused_heals().lock().unwrap();
-    if refused {
-        stores.insert(store.to_path_buf());
-    } else {
-        stores.remove(store);
-    }
-}
-pub(in crate::orchestrator::base_advance) const REFUSED_HEALED_TIP: &str =
-    "920cd1ed19ae0000000000000000000000000000";
-pub(in crate::orchestrator::base_advance) const REFUSED_HEALED_TREE: &str =
-    "b93db1c10000000000000000000000000000000f";
-pub(super) fn substituted_heal_refusal(
-    store: &Path,
-    coordinate: &cairn_core_base::jj::AdvanceCoordinate,
-    computed: Result<
-        cairn_core_base::jj::BranchAdvanceCandidate,
-        cairn_core_base::jj::AdvanceComputeError,
-    >,
-) -> Result<cairn_core_base::jj::BranchAdvanceCandidate, cairn_core_base::jj::AdvanceComputeError> {
-    let candidate = match computed {
-        Ok(candidate)
-            if candidate.head() != coordinate.head
-                && refused_heals().lock().unwrap().contains(store) =>
-        {
-            candidate
-        }
-        other => return other,
-    };
-    let refusal = cairn_core_base::jj::HealRefusal {
-        guard: cairn_core_base::jj::HealGuard::TipTreeChanged,
-        pre_heal_tip: candidate.head(),
-        pre_heal_tree: candidate.tree().unwrap(),
-        healed_tip: Some(REFUSED_HEALED_TIP.to_string()),
-        healed_tree: Some(REFUSED_HEALED_TREE.to_string()),
-        paths: vec!["shared.rs".to_string()],
-    };
-    let bin =
-        cairn_core_base::jj::tests::jj_bin().expect("a heal refusal is substituted only under jj");
-    let fork = cairn_core_base::jj::merge_bases(
-        &cairn_core_base::jj::environment(&bin, store),
-        store,
-        &coordinate.head,
-        &coordinate.base,
-    )
-    .ok()
-    .and_then(|bases| bases.into_iter().next());
-    let mut diagnostic = cairn_core_base::jj::ConflictDiagnostic::heal_refused(refusal);
-    diagnostic.base = fork;
-    diagnostic.ours = Some(coordinate.head.clone());
-    diagnostic.theirs = Some(coordinate.base.clone());
-    Err(cairn_core_base::jj::AdvanceComputeError::HealRefused(
-        Box::new(diagnostic),
-    ))
 }
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
@@ -301,8 +121,8 @@ async fn an_unmanaged_or_ambiguous_branch_is_refused_before_touching_the_store()
 }
 #[test]
 fn the_preparer_reads_resolution_bases_only_through_the_bounded_offload() {
-    const SOURCE: &str = include_str!("preparation.rs");
-    let production = SOURCE.split("#[cfg(test)]\n#[path").next().unwrap();
+    const SOURCE: &str = include_str!("../../../src/orchestrator/base_advance/preparation.rs");
+    let production = SOURCE.split("pub mod testing {").next().unwrap();
     for closure in production.split("under_guard(").skip(1) {
         let closure = closure.split(".await").next().unwrap();
         for read in [
@@ -429,13 +249,6 @@ async fn a_clean_carry_notes_only_the_branch_owner() {
     assert!(to(&all, TASK_RUN).is_empty(), "{all:?}");
     assert!(to(&all, IDLE_TASK_RUN).is_empty(), "{all:?}");
 }
-fn patch_compare_budgets() -> &'static Mutex<HashMap<PathBuf, Duration>> {
-    static BUDGETS: OnceLock<Mutex<HashMap<PathBuf, Duration>>> = OnceLock::new();
-    BUDGETS.get_or_init(Default::default)
-}
-pub(super) fn patch_compare_budget(store: &Path) -> Option<Duration> {
-    patch_compare_budgets().lock().unwrap().remove(store)
-}
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn unreadable_replay_comparison_keeps_a_real_wave_and_records_the_row() {
@@ -443,8 +256,8 @@ async fn unreadable_replay_comparison_keeps_a_real_wave_and_records_the_row() {
     h.commit(&h.branch_ws, BRANCH, "own.txt", "mine\n");
     h.advance_main("incoming.txt", "theirs\n");
     let attempt =
-        crate::execution::checks_turn_end::request_turn_end_attempt(&h.orch, JOB).unwrap();
-    crate::execution::checks_turn_end::transition_turn_end_attempt(
+        cairn_core::execution::checks_turn_end::request_turn_end_attempt(&h.orch, JOB).unwrap();
+    cairn_core::execution::checks_turn_end::transition_turn_end_attempt(
         &h.orch, JOB, &attempt, "claimed", None,
     )
     .unwrap();
@@ -459,7 +272,7 @@ async fn unreadable_replay_comparison_keeps_a_real_wave_and_records_the_row() {
         !wave.is_cancelled(),
         "an exhausted comparison budget proves no change"
     );
-    let row = crate::execution::checks_turn_end::current_turn_end_attempt(&h.db, JOB)
+    let row = cairn_core::execution::checks_turn_end::current_turn_end_attempt(&h.db, JOB)
         .await
         .unwrap()
         .unwrap();
@@ -471,66 +284,10 @@ async fn unreadable_replay_comparison_keeps_a_real_wave_and_records_the_row() {
     h.advance_main("another.txt", "next\n");
     assert!(h.prepare(PreparationPurpose::Check).await.unwrap().advanced);
     assert!(!wave.is_cancelled());
-    crate::execution::checks_turn_end::current_turn_end_attempt(&h.db, JOB)
+    cairn_core::execution::checks_turn_end::current_turn_end_attempt(&h.db, JOB)
         .await
         .unwrap()
         .unwrap();
-}
-pub(in crate::orchestrator::base_advance) fn observe_replay(
-    store: &Path,
-    observation: ReplayAdmissionObservation,
-) {
-    if let Some(observations) = replay_observations().lock().unwrap().get_mut(store) {
-        observations.push(observation);
-    }
-}
-pub(in crate::orchestrator::base_advance) fn trace_replay(store: &Path) {
-    replay_observations()
-        .lock()
-        .unwrap()
-        .insert(store.to_path_buf(), Vec::new());
-}
-pub(in crate::orchestrator::base_advance) fn replay_trace(
-    store: &Path,
-) -> Vec<ReplayAdmissionObservation> {
-    replay_observations()
-        .lock()
-        .unwrap()
-        .get(store)
-        .cloned()
-        .unwrap_or_default()
-}
-fn replay_allowances() -> &'static Mutex<HashMap<PathBuf, (Duration, Duration)>> {
-    static ALLOWANCES: OnceLock<Mutex<HashMap<PathBuf, (Duration, Duration)>>> = OnceLock::new();
-    ALLOWANCES.get_or_init(Default::default)
-}
-pub(in crate::orchestrator::base_advance) struct ReplayAllowances(PathBuf);
-impl ReplayAllowances {
-    pub(in crate::orchestrator::base_advance) fn new(
-        store: &Path,
-        guard: Duration,
-        compute: Duration,
-    ) -> Self {
-        assert!(replay_allowances()
-            .lock()
-            .unwrap()
-            .insert(store.to_path_buf(), (guard, compute))
-            .is_none());
-        Self(store.to_path_buf())
-    }
-}
-impl Drop for ReplayAllowances {
-    fn drop(&mut self) {
-        replay_allowances().lock().unwrap().remove(&self.0);
-    }
-}
-pub(super) fn replay_allowance(store: &Path, actual: Duration, compute: bool) -> Duration {
-    replay_allowances()
-        .lock()
-        .unwrap()
-        .get(store)
-        .map(|&(guard, capture)| if compute { capture } else { guard })
-        .unwrap_or(actual)
 }
 async fn episode_state(h: &Harness) -> String {
     h.db.query_opt_text(
@@ -664,7 +421,7 @@ async fn conflict_episode_failed_enqueue_retries_on_cached_session_return() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
-    use crate::orchestrator::conflict_wake as wake;
+    use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_lifecycle");
     let paths = vec!["shared.txt".to_string()];
     wake::observe(
@@ -698,15 +455,15 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
     assert_eq!(episode_count(&h).await, 1);
     assert_eq!(to(&directs(&h).await, RUN).len(), 1);
     assert_eq!(episode_state(&h).await, "queued");
-    let pushes = crate::orchestrator::attention_push::pending_deliverable_live(
+    let pushes = orchestrator::attention_push::pending_deliverable_live(
         &h.db,
         JOB,
-        crate::orchestrator::attention_push::Boundary::Event,
+        orchestrator::attention_push::Boundary::Event,
     )
     .await
     .unwrap();
     assert_eq!(pushes.len(), 1);
-    crate::messages::transcript::insert_attention_push_events(
+    cairn_core::messages::transcript::insert_attention_push_events(
         &h.orch,
         RUN,
         None,
@@ -724,17 +481,15 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
             .unwrap(),
         Some(1)
     );
-    assert!(
-        crate::orchestrator::attention_push::pending_deliverable_live(
-            &h.db,
-            JOB,
-            crate::orchestrator::attention_push::Boundary::Event,
-        )
-        .await
-        .unwrap()
-        .is_empty()
-    );
-    crate::orchestrator::attention_push::revert_delivery(&h.db, &event)
+    assert!(orchestrator::attention_push::pending_deliverable_live(
+        &h.db,
+        JOB,
+        orchestrator::attention_push::Boundary::Event,
+    )
+    .await
+    .unwrap()
+    .is_empty());
+    orchestrator::attention_push::revert_delivery(&h.db, &event)
         .await
         .unwrap();
     assert_eq!(
@@ -742,14 +497,14 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
         "queued",
         "failed launch returns the episode too"
     );
-    let pushes = crate::orchestrator::attention_push::pending_deliverable_live(
+    let pushes = orchestrator::attention_push::pending_deliverable_live(
         &h.db,
         JOB,
-        crate::orchestrator::attention_push::Boundary::Event,
+        orchestrator::attention_push::Boundary::Event,
     )
     .await
     .unwrap();
-    crate::messages::transcript::insert_attention_push_events(
+    cairn_core::messages::transcript::insert_attention_push_events(
         &h.orch,
         RUN,
         None,
@@ -825,7 +580,7 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_order_rejects_stale_clean_and_stale_conflict() {
-    use crate::orchestrator::conflict_wake as wake;
+    use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_order");
     let paths = vec!["shared.txt".to_string()];
     let old = wake::begin(&h.db, "proj-1", BRANCH).await.unwrap();
@@ -897,7 +652,7 @@ async fn conflict_episode_order_rejects_stale_clean_and_stale_conflict() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_finished_producer_and_closed_session_refusal() {
-    use crate::orchestrator::conflict_wake as wake;
+    use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_finished_producer");
     h.db.execute_script(format!(
         "INSERT INTO sessions(id,job_id,status,created_at,updated_at)
@@ -939,14 +694,14 @@ async fn conflict_episode_finished_producer_and_closed_session_refusal() {
         Some("owner-session")
     );
     assert_ne!(episode_state(&h).await, "delivered");
-    let pushes = crate::orchestrator::attention_push::pending_deliverable_live(
+    let pushes = orchestrator::attention_push::pending_deliverable_live(
         &h.db,
         JOB,
-        crate::orchestrator::attention_push::Boundary::Event,
+        orchestrator::attention_push::Boundary::Event,
     )
     .await
     .unwrap();
-    crate::messages::transcript::insert_attention_push_events(
+    cairn_core::messages::transcript::insert_attention_push_events(
         &h.orch,
         RUN,
         Some("owner-session"),
@@ -1003,10 +758,10 @@ async fn conflict_episode_without_a_pr_keeps_the_branch_stand_in() {
     h.db.execute("UPDATE jobs SET status='complete' WHERE id=?1", (JOB,))
         .await
         .unwrap();
-    crate::orchestrator::conflict_wake::observe(
+    orchestrator::conflict_wake::observe(
         &h.orch,
         &h.db,
-        crate::orchestrator::conflict_wake::Observation {
+        orchestrator::conflict_wake::Observation {
             project_id: "proj-1",
             branch: BRANCH,
             source_head: "source",
@@ -1033,8 +788,8 @@ async fn conflict_episode_without_a_pr_keeps_the_branch_stand_in() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
-    use crate::orchestrator::conflict_wake as wake;
     use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
+    use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_status_invalidation");
     let emitter = Arc::new(CapturingEmitter::new());
     let orch = Orchestrator::builder(
@@ -1045,7 +800,7 @@ async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
                 .build(),
         ),
         h.orch.config_dir.clone(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(&h.orch.jj_binary_path)
@@ -1091,14 +846,14 @@ async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
         1,
         "an unchanged queued episode cannot create a refresh loop"
     );
-    let pushes = crate::orchestrator::attention_push::pending_deliverable_live(
+    let pushes = orchestrator::attention_push::pending_deliverable_live(
         &h.db,
         JOB,
-        crate::orchestrator::attention_push::Boundary::Event,
+        orchestrator::attention_push::Boundary::Event,
     )
     .await
     .unwrap();
-    crate::messages::transcript::insert_attention_push_events(
+    cairn_core::messages::transcript::insert_attention_push_events(
         &orch,
         RUN,
         None,
@@ -1134,8 +889,8 @@ async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn overlapping_reads_of_an_undelivered_conflict_announce_nothing() {
-    use crate::orchestrator::conflict_wake as wake;
     use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
+    use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_overlapping_reads");
     let emitter = Arc::new(CapturingEmitter::new());
     let orch = Orchestrator::builder(
@@ -1146,7 +901,7 @@ async fn overlapping_reads_of_an_undelivered_conflict_announce_nothing() {
                 .build(),
         ),
         h.orch.config_dir.clone(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(&h.orch.jj_binary_path)
@@ -1219,8 +974,8 @@ async fn overlapping_reads_of_an_undelivered_conflict_announce_nothing() {
         Some(settled)
     );
 }
-fn conflict_at(branch: &'static str) -> crate::orchestrator::conflict_wake::Observation<'static> {
-    crate::orchestrator::conflict_wake::Observation {
+fn conflict_at(branch: &'static str) -> orchestrator::conflict_wake::Observation<'static> {
+    orchestrator::conflict_wake::Observation {
         project_id: "proj-1",
         branch,
         source_head: "source",
@@ -1230,7 +985,7 @@ fn conflict_at(branch: &'static str) -> crate::orchestrator::conflict_wake::Obse
     }
 }
 async fn nudges_during(future: impl std::future::Future<Output = ()>) -> i64 {
-    use crate::merge_requests::merge_metrics::{measured, MergeAttempt};
+    use cairn_core::merge_requests::merge_metrics::{measured, MergeAttempt};
     let attempt = MergeAttempt::begin(JOB);
     measured(attempt.clone(), future).await;
     attempt.record(Ok(()))["wake_requests"].as_i64().unwrap()
@@ -1251,7 +1006,7 @@ async fn episode_writes(h: &Harness) -> i64 {
         .unwrap()
 }
 async fn sweep_conflicts(h: &Harness) {
-    crate::orchestrator::conflict_wake::sweep_undelivered_in(&h.orch, &h.db).await;
+    orchestrator::conflict_wake::sweep_undelivered_in(&h.orch, &h.db).await;
 }
 async fn seed_owner_session(h: &Harness, status: &str) {
     h.db.execute_script(format!(
@@ -1266,8 +1021,8 @@ async fn seed_owner_session(h: &Harness, status: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn repeated_reads_of_a_settled_conflict_neither_nudge_nor_write() {
-    use crate::merge_requests::{conflict_probe::CachedProbe, snapshot::ConflictObservation};
-    use crate::orchestrator::conflict_wake as wake;
+    use cairn_core::merge_requests::{conflict_probe::CachedProbe, snapshot::ConflictObservation};
+    use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_reads_are_inert");
     seed_owner_session(&h, "open").await;
     let read = || async {
@@ -1321,7 +1076,7 @@ async fn repeated_reads_of_a_settled_conflict_neither_nudge_nor_write() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn overlapping_first_reads_of_a_conflict_nudge_once() {
-    use crate::orchestrator::conflict_wake as wake;
+    use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_first_reads_overlap");
     seed_owner_session(&h, "open").await;
     let nudged = nudges_during(async {
@@ -1337,7 +1092,7 @@ async fn overlapping_first_reads_of_a_conflict_nudge_once() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn the_sweep_announces_an_undeliverable_conflict_once_its_owner_can_run_again() {
-    use crate::orchestrator::conflict_wake as wake;
+    use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_reopened_owner");
     seed_owner_session(&h, "closed").await;
     wake::observe(&h.orch, &h.db, conflict_at(BRANCH))
@@ -1388,7 +1143,7 @@ async fn the_sweep_announces_an_undeliverable_conflict_once_its_owner_can_run_ag
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn the_sweep_settles_a_conflict_whose_push_was_already_delivered() {
-    use crate::orchestrator::conflict_wake as wake;
+    use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_missed_receipt");
     seed_owner_session(&h, "open").await;
     wake::observe(&h.orch, &h.db, conflict_at(BRANCH))
@@ -1407,8 +1162,8 @@ async fn the_sweep_settles_a_conflict_whose_push_was_already_delivered() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_close_retires_queued_notice_and_rejects_late_enqueue() {
-    use crate::orchestrator::attention_push::{pending_deliverable_live, Boundary};
-    use crate::orchestrator::conflict_wake as wake;
+    use orchestrator::attention_push::{pending_deliverable_live, Boundary};
+    use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_retire_queued");
     wake::observe(
         &h.orch,
@@ -1587,7 +1342,7 @@ async fn a_check_request_meets_a_future_cooldown_and_tries_again_once_it_ends() 
     h.commit(&h.branch_ws, BRANCH, "own.txt", "own\n");
     let base = h.advance_main("base.txt", "base\n");
     let head = h.tip(BRANCH);
-    crate::orchestrator::base_advance::record_reconcile_timeout(
+    orchestrator::base_advance::record_reconcile_timeout(
         &h.db,
         "proj-1",
         &h.store,
@@ -1671,7 +1426,7 @@ async fn concurrent_check_requests_share_one_preparation() {
         let request = check_request(&h, suite, REQUESTER);
         cairn_common::task::spawn(async move { prepare_for_check_request(&orch, request).await })
     });
-    let expected = CHECK_REQUEST_COMPUTE_BUDGET.max(h.orch.automatic_compute_budget);
+    let expected = CHECK_REQUEST_COMPUTE_BUDGET.max(h.orch.automatic_compute_budget());
     for request in requests {
         let refusal = request.await.unwrap().unwrap_err();
         let PreparationRefusal::OwnerTold { refusal: held, .. } = &refusal else {
@@ -1700,53 +1455,11 @@ async fn concurrent_check_requests_share_one_preparation() {
     );
 }
 
-fn shared_key() -> SharedPreparationKey {
-    ("proj-1".into(), BRANCH.into(), Some(JOB.into()))
-}
-
-fn refused(why: &str) -> Result<PreparedBranch, PreparationRefusal> {
-    Err(PreparationRefusal::Repository(why.to_string()))
-}
-
-#[tokio::test]
-async fn a_cancelled_sole_waiter_leaves_no_shared_preparation() {
-    let shared = Arc::new(SharedPreparations::default());
-    let waiter = {
-        let shared = shared.clone();
-        cairn_common::task::spawn(async move {
-            shared_preparation(&shared, shared_key(), std::future::pending).await
-        })
-    };
-    while shared.lock().unwrap().is_empty() {
-        tokio::task::yield_now().await;
-    }
-    waiter.abort();
-    assert!(waiter.await.unwrap_err().is_cancelled());
-    assert!(
-        shared.lock().unwrap().is_empty(),
-        "the abandoned entry leaked"
-    );
-}
-
-#[tokio::test]
-async fn an_arrival_after_settlement_prepares_again() {
-    let shared = SharedPreparations::default();
-    let first = shared_preparation(&shared, shared_key(), || async { refused("first") }).await;
-    assert!(shared.lock().unwrap().is_empty(), "a settled entry stayed");
-    let second = shared_preparation(&shared, shared_key(), || async { refused("second") }).await;
-    assert!(matches!(first, Err(PreparationRefusal::Repository(why)) if why == "first"));
-    assert!(
-        matches!(second, Err(PreparationRefusal::Repository(why)) if why == "second"),
-        "the later arrival prepared again"
-    );
-}
-
 fn review_capture(carry: CarryPolicy) -> PreparationRequest {
-    PreparationRequest {
-        capturing_review_of: Some(JOB.to_string()),
-        carry_policy: carry,
-        ..PreparationRequest::for_check("proj-1", BRANCH, Some(JOB.to_string()))
-    }
+    let mut request = PreparationRequest::for_check("proj-1", BRANCH, Some(JOB.to_string()));
+    request.capturing_review_of = Some(JOB.to_string());
+    request.carry_policy = carry;
+    request
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1761,7 +1474,7 @@ async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
     assert!(!judged.advanced && judged.declined_carry.is_none());
     let onto = h.advance_main("incoming.txt", "theirs\n");
 
-    let launch = crate::orchestrator::session::capture_launch_branch(
+    let launch = orchestrator::session::capture_launch_branch(
         &h.orch, &h.db, "proj-1", &h.repo, JOB, BRANCH, None,
     )
     .await
@@ -1801,7 +1514,7 @@ async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
     assert_eq!(carried.base_commit, onto);
     assert_ne!(h.tip(BRANCH), head);
     assert_eq!(
-        crate::orchestrator::session::capture_launch_branch(
+        orchestrator::session::capture_launch_branch(
             &h.orch,
             &h.db,
             "proj-1",
@@ -1822,7 +1535,7 @@ async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
     .await
     .unwrap();
     assert!(
-        crate::orchestrator::session::capture_launch_branch(
+        orchestrator::session::capture_launch_branch(
             &h.orch, &h.db, "proj-1", &h.repo, JOB, BRANCH, None,
         )
         .await
@@ -1834,11 +1547,11 @@ async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
         .await
         .unwrap();
     h.set_bookmark("main", &judged.base_commit);
-    super::testing::git(&h.repo, &["remote", "add", "origin", "/fixture/origin"]);
-    super::testing::git(&h.repo, &["update-ref", "refs/remotes/origin/main", &onto]);
+    git(&h.repo, &["remote", "add", "origin", "/fixture/origin"]);
+    git(&h.repo, &["update-ref", "refs/remotes/origin/main", &onto]);
     cairn_core_base::jj::import_git_with_remote_authority(&h.jj, &h.store, "main").unwrap();
     assert_eq!(h.tip("main"), judged.base_commit, "the local default lags");
-    let behind = crate::orchestrator::session::capture_launch_branch(
+    let behind = orchestrator::session::capture_launch_branch(
         &h.orch, &h.db, "proj-1", &h.repo, JOB, BRANCH, None,
     )
     .await
@@ -1963,10 +1676,51 @@ async fn a_base_that_moves_during_a_decline_is_prepared_again() {
     assert_eq!(h.tip(BRANCH), head);
 }
 
+fn shared_key() -> SharedPreparationKey {
+    ("proj-1".into(), BRANCH.into(), Some(JOB.into()))
+}
+
+fn refused(why: &str) -> Result<PreparedBranch, PreparationRefusal> {
+    Err(PreparationRefusal::Repository(why.to_string()))
+}
+
+#[tokio::test]
+async fn a_cancelled_sole_waiter_leaves_no_shared_preparation() {
+    let shared = Arc::new(SharedPreparations::default());
+    let waiter = {
+        let shared = shared.clone();
+        cairn_common::task::spawn(async move {
+            shared_preparation(&shared, shared_key(), std::future::pending).await
+        })
+    };
+    while shared.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    assert!(
+        shared.lock().unwrap().is_empty(),
+        "the abandoned entry leaked"
+    );
+}
+
+#[tokio::test]
+async fn an_arrival_after_settlement_prepares_again() {
+    let shared = SharedPreparations::default();
+    let first = shared_preparation(&shared, shared_key(), || async { refused("first") }).await;
+    assert!(shared.lock().unwrap().is_empty(), "a settled entry stayed");
+    let second = shared_preparation(&shared, shared_key(), || async { refused("second") }).await;
+    assert!(matches!(first, Err(PreparationRefusal::Repository(why)) if why == "first"));
+    assert!(
+        matches!(second, Err(PreparationRefusal::Repository(why)) if why == "second"),
+        "the later arrival prepared again"
+    );
+}
+
 #[tokio::test]
 async fn preparation_futures_stay_small() {
-    use crate::execution::checks::write_check_stack_headroom::assert_state;
-    use crate::runs::branch::{CapturePurpose, RevisionAuthority, TypedRevision};
+    use cairn_core::runs::branch::{CapturePurpose, RevisionAuthority, TypedRevision};
+    use cairn_core::stack_headroom::assert_state;
 
     // WHY: Debug future layouts differ by platform; these ceilings guard stack usage, not exact sizes.
     const CAPTURE_STATE: usize = 528;
@@ -1975,7 +1729,7 @@ async fn preparation_futures_stay_small() {
     const UNOBSERVED_STATE: usize = 2944;
     const PREPARE_IN_STATE: usize = 1216;
     const ATTEMPT_STATE: usize = 5760;
-    let (_root, orch) = crate::execution::checks::requests::testing::row_fixture().await;
+    let (_root, orch) = cairn_core::execution::checks::requests::testing::row_fixture().await;
     let branch = "agent/proj-7-builder-0";
     let request = PreparationRequest::for_check_request(
         &orch,
@@ -1998,7 +1752,7 @@ async fn preparation_futures_stay_small() {
     assert_state(
         "capture_revision",
         CAPTURE_STATE,
-        &crate::runs::branch::capture_revision(
+        &cairn_core::runs::branch::capture_revision(
             &orch,
             revision,
             PathBuf::from("/unused"),

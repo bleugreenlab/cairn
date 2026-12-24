@@ -1088,7 +1088,8 @@ pub(crate) async fn owed_now(
     owed_handoff(conn, job_id, &node, head, gated).await
 }
 
-pub(crate) async fn artifact_written_conn(
+#[doc(hidden)]
+pub async fn artifact_written_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     at: i64,

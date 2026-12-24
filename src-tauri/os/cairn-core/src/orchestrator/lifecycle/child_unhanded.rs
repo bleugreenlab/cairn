@@ -24,7 +24,8 @@ fn escalation_of(fingerprint: &str) -> Option<i64> {
     rest.split('@').next()?.parse().ok()
 }
 
-pub(crate) async fn tell_watchers_again(
+#[doc(hidden)]
+pub async fn tell_watchers_again(
     db: &LocalDb,
     issue_id: &str,
     issue_uri: &str,

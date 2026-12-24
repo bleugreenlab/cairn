@@ -43,7 +43,8 @@ impl WarmProcessGC {
         )
     }
 
-    pub(crate) fn with_probe(max_warm: usize, probe: Arc<dyn MemoryProbe>) -> Self {
+    #[doc(hidden)]
+    pub fn with_probe(max_warm: usize, probe: Arc<dyn MemoryProbe>) -> Self {
         Self {
             max_warm,
             last_viewed: Mutex::new(HashMap::new()),
@@ -563,19 +564,22 @@ struct RelevanceBonuses {
 }
 
 // WHY: Tests share a process, so each hook is fenced to its own database.
-#[cfg(test)]
-pub(crate) mod test_hooks {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod test_hooks {
     use cairn_core_base::storage::LocalDb;
     use std::sync::{Arc, Mutex};
 
-    pub(crate) type Hook = Arc<dyn Fn(&str) + Send + Sync>;
+    #[doc(hidden)]
+    pub type Hook = Arc<dyn Fn(&str) + Send + Sync>;
     static HOOKS: Mutex<Vec<(usize, Hook)>> = Mutex::new(Vec::new());
 
     fn key(db: &Arc<LocalDb>) -> usize {
         Arc::as_ptr(db) as usize
     }
 
-    pub(crate) struct HookGuard(usize);
+    #[doc(hidden)]
+    pub struct HookGuard(usize);
 
     impl Drop for HookGuard {
         fn drop(&mut self) {
@@ -586,7 +590,8 @@ pub(crate) mod test_hooks {
         }
     }
 
-    pub(crate) fn set(db: &Arc<LocalDb>, hook: Hook) -> HookGuard {
+    #[doc(hidden)]
+    pub fn set(db: &Arc<LocalDb>, hook: Hook) -> HookGuard {
         let key = key(db);
         HOOKS
             .lock()

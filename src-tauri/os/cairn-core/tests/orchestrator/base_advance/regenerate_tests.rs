@@ -1,3 +1,5 @@
+use cairn_core::internal::orchestrator;
+use cairn_core::preparation_harness_or_skip as harness_or_skip;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6,12 +8,12 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
-use super::preparation::tests::{git, harness_or_skip, Harness, BRANCH};
-use super::preparation::{BusyReason, PreparationPurpose, PreparationRefusal};
-use super::regenerate::{
+use orchestrator::base_advance::preparation::testing::{git, Harness, BRANCH};
+use orchestrator::base_advance::preparation::{BusyReason, PreparationPurpose, PreparationRefusal};
+use orchestrator::base_advance::regenerate::{
     self, BatchOutcome, CommandEnding, RegeneratedDelta, RegenerationJob, RegenerationRunner,
 };
-use crate::orchestrator::Orchestrator;
+use orchestrator::Orchestrator;
 
 const PROJECT: &str = "proj-1";
 const SETTLE: Duration = Duration::from_secs(60);
@@ -49,7 +51,7 @@ impl Fake {
             ws: h.branch_ws.clone(),
             store: h.store.clone(),
         });
-        super::preparation::tests::unbound_compute(&h.store);
+        orchestrator::base_advance::preparation::testing::unbound_compute(&h.store);
         regenerate::install_test_runner(&h.store, fake.clone());
         fake
     }
@@ -255,8 +257,8 @@ async fn settled(h: &Harness) -> regenerate::Regeneration {
         .expect("a regeneration was recorded")
 }
 
-async fn pr_conflict(h: &Harness) -> crate::merge_requests::snapshot::ConflictObservation {
-    use crate::merge_requests::{
+async fn pr_conflict(h: &Harness) -> cairn_core::merge_requests::snapshot::ConflictObservation {
+    use cairn_core::merge_requests::{
         conflict::StoreView,
         conflict_probe::{cached_probe, ProbeOutcome},
         snapshot::ConflictObservation,
@@ -278,7 +280,7 @@ async fn pr_conflict(h: &Harness) -> crate::merge_requests::snapshot::ConflictOb
         base,
         probe,
         provider_conflicting: false,
-        ticket: crate::orchestrator::conflict_wake::begin(&h.db, PROJECT, BRANCH)
+        ticket: orchestrator::conflict_wake::begin(&h.db, PROJECT, BRANCH)
             .await
             .unwrap(),
         verified: Default::default(),
@@ -310,7 +312,7 @@ async fn wait_until_recorded(h: &Harness) {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn pr_probe_recovers_generated_conflicts_without_a_conflict_wake() {
-    use super::preparation::tests::JOB;
+    use orchestrator::base_advance::preparation::testing::JOB;
     let h = harness_or_skip!("pr-probe-generated.db");
     diverge(&h, false);
     let origin = with_origin(&h);
@@ -343,7 +345,7 @@ async fn pr_probe_recovers_generated_conflicts_without_a_conflict_wake() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn pr_probe_keeps_only_the_latest_base_while_regeneration_holds_the_branch() {
-    use super::preparation::tests::JOB;
+    use orchestrator::base_advance::preparation::testing::JOB;
     let h = harness_or_skip!("pr-probe-advancing-base.db");
     diverge(&h, false);
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -396,11 +398,11 @@ async fn pr_probe_keeps_only_the_latest_base_while_regeneration_holds_the_branch
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn pr_probe_does_not_retry_preparation_during_cooldown() {
-    use super::preparation::tests::JOB;
+    use orchestrator::base_advance::preparation::testing::JOB;
     let h = harness_or_skip!("pr-probe-cooldown.db");
     diverge(&h, false);
     let observation = pr_conflict(&h).await;
-    super::record_reconcile_timeout(
+    orchestrator::base_advance::record_reconcile_timeout(
         &h.db,
         PROJECT,
         &h.store,
@@ -445,7 +447,7 @@ async fn pr_probe_does_not_retry_preparation_during_cooldown() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn pr_probe_keeps_the_conflict_wake_for_mixed_paths() {
-    use super::preparation::tests::JOB;
+    use orchestrator::base_advance::preparation::testing::JOB;
     let h = harness_or_skip!("pr-probe-mixed.db");
     diverge(&h, true);
     let observation = pr_conflict(&h).await;
@@ -466,7 +468,7 @@ async fn pr_probe_keeps_the_conflict_wake_for_mixed_paths() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn pr_probe_background_regeneration_failure_notifies_the_owner() {
-    use super::preparation::tests::JOB;
+    use orchestrator::base_advance::preparation::testing::JOB;
     let h = harness_or_skip!("pr-probe-regenerate-failure.db");
     diverge(&h, false);
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -503,7 +505,7 @@ async fn pr_probe_background_regeneration_failure_notifies_the_owner() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn pr_probe_never_takes_regeneration_rules_from_the_source() {
-    use super::preparation::tests::JOB;
+    use orchestrator::base_advance::preparation::testing::JOB;
     let h = harness_or_skip!("pr-probe-source-rules.db");
     h.advance_main("out.gen", "main's output\n");
     h.commit(&h.branch_ws, BRANCH, "out.gen", "branch's output\n");
@@ -722,7 +724,7 @@ async fn a_failed_regeneration_releases_the_hold_and_leaves_the_named_fact() {
         .await
         .is_empty());
 
-    use crate::orchestrator::base_advance::preparation::tests::{JOB, RUN};
+    use orchestrator::base_advance::preparation::testing::{JOB, RUN};
     h.db.execute_script(format!(
         "INSERT INTO sessions (id, job_id, status, backend_id, created_at, updated_at)
            VALUES ('session-batch', '{JOB}', 'open', 'backend', 1, 1);
@@ -895,7 +897,7 @@ async fn a_registry_list_and_a_regenerable_pair_settle_in_one_recompute() {
     let fake = Fake::install(&h, None, vec![Plan::Pass("derived from both\n")]);
     let computes = Arc::new(AtomicUsize::new(0));
     let observed = computes.clone();
-    super::preparation::tests::on_compute(
+    orchestrator::base_advance::preparation::testing::on_compute(
         &h.store,
         Box::new(move |_| {
             observed.fetch_add(1, Ordering::SeqCst);
@@ -998,7 +1000,7 @@ fn origin_tip(origin: &tempfile::TempDir) -> String {
 }
 
 async fn open_pull_request(h: &Harness) {
-    use super::preparation::tests::JOB;
+    use orchestrator::base_advance::preparation::testing::JOB;
     h.db.execute_script(format!(
         "INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch,
                                      target_branch, status, is_local, opened_at, updated_at)
@@ -1022,8 +1024,11 @@ async fn reaches_origin(h: &Harness, origin: &tempfile::TempDir) {
 }
 
 async fn release(h: &Harness) -> Result<(), String> {
-    use super::preparation::tests::JOB;
-    super::publish_released_branch(&h.orch, &h.db, PROJECT, JOB, &h.store, BRANCH).await
+    use orchestrator::base_advance::preparation::testing::JOB;
+    orchestrator::base_advance::publish_released_branch(
+        &h.orch, &h.db, PROJECT, JOB, &h.store, BRANCH,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1151,8 +1156,8 @@ async fn submitted_head(h: &Harness, job: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_regeneration_publishes_for_the_newest_job_on_a_shared_branch() {
-    use super::preparation::tests::JOB;
-    use super::preparation::{prepare_branch, PreparationRequest};
+    use orchestrator::base_advance::preparation::testing::JOB;
+    use orchestrator::base_advance::preparation::{prepare_branch, PreparationRequest};
     let cancelled = format!("UPDATE jobs SET status = 'cancelled' WHERE id = '{JOB}';");
     for (name, older) in [("shared-cancelled.db", cancelled)] {
         let h = harness_or_skip!(name);
@@ -1195,7 +1200,7 @@ async fn a_regeneration_publishes_for_the_newest_job_on_a_shared_branch() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_push_an_owners_batch_refused_is_sent_when_the_batch_ends() {
-    use super::preparation::tests::{JOB, RUN};
+    use orchestrator::base_advance::preparation::testing::{JOB, RUN};
     let h = harness_or_skip!("publish-after-batch.db");
     h.commit(&h.branch_ws, BRANCH, "work.txt", "work\n");
     let origin = with_origin(&h);
@@ -1223,14 +1228,14 @@ async fn a_push_an_owners_batch_refused_is_sent_when_the_batch_ends() {
     )
     .await
     .unwrap();
-    super::on_branch_hold_released(&h.orch, JOB);
+    orchestrator::base_advance::on_branch_hold_released(&h.orch, JOB);
     reaches_origin(&h, &origin).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_submission_follows_a_regenerated_carry_but_not_an_agents_commit() {
-    use super::preparation::tests::JOB;
+    use orchestrator::base_advance::preparation::testing::JOB;
     for unsubmitted in [false, true] {
         let h = harness_or_skip!(if unsubmitted {
             "submission-stays.db"
@@ -1264,8 +1269,8 @@ async fn a_submission_follows_a_regenerated_carry_but_not_an_agents_commit() {
     }
 }
 
-fn orphan_rule() -> crate::config::project_settings::LandingRegenerateRule {
-    crate::config::project_settings::LandingRegenerateRule {
+fn orphan_rule() -> cairn_core::config::project_settings::LandingRegenerateRule {
+    cairn_core::config::project_settings::LandingRegenerateRule {
         paths: vec!["*.gen".into()],
         regenerate: "derive".into(),
         check: "derive --check".into(),
@@ -1360,7 +1365,7 @@ async fn a_restart_resumes_a_regeneration_whose_batch_died_with_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn failed_lane_lines_reads_impact_at_base_commit() {
-    use super::preparation::tests::JOB;
+    use orchestrator::base_advance::preparation::testing::JOB;
     let h = harness_or_skip!("regenerate-impact-base.db");
     std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
     h.advance_main(

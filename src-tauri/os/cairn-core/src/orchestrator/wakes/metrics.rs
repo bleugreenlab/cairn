@@ -44,7 +44,8 @@ pub enum Actor {
 }
 
 impl Actor {
-    fn may_change(&self, metric: &Metric) -> bool {
+    #[doc(hidden)]
+    pub fn may_change(&self, metric: &Metric) -> bool {
         match self {
             Actor::Operator => true,
             Actor::Thread { id, .. } => metric.owner_thread_id.as_deref() == Some(id),
@@ -484,7 +485,8 @@ async fn validate_sql(
     Ok((Validation::Validated, issue, None))
 }
 
-fn schedule_phrase(source: SourceKind, cadence: Option<i64>, validation: Validation) -> String {
+#[doc(hidden)]
+pub fn schedule_phrase(source: SourceKind, cadence: Option<i64>, validation: Validation) -> String {
     match (source, cadence) {
         (SourceKind::Sql, Some(cadence)) if validation == Validation::Pending => {
             format!("read every {} once validated", describe_cadence(cadence))
@@ -496,7 +498,8 @@ fn schedule_phrase(source: SourceKind, cadence: Option<i64>, validation: Validat
     }
 }
 
-const PENDING_READS: &str = "It is not read, and records no reading, until that boot validates it; it is read at once then.";
+#[doc(hidden)]
+pub const PENDING_READS: &str = "It is not read, and records no reading, until that boot validates it; it is read at once then.";
 
 pub fn validation_state(metric: &Metric) -> Option<String> {
     let issue = metric
@@ -835,7 +838,8 @@ async fn reload_conn(conn: &TrackedConnection, id: i64) -> DbResult<Metric> {
         .ok_or_else(|| DbError::Internal(format!("metric {id} vanished")))
 }
 
-pub(crate) async fn commit_retire(
+#[doc(hidden)]
+pub async fn commit_retire(
     db: &LocalDb,
     id: i64,
     actor: &Actor,
@@ -856,7 +860,8 @@ pub(crate) async fn commit_retire(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn commit_patch(
+#[doc(hidden)]
+pub async fn commit_patch(
     db: &LocalDb,
     id: i64,
     validated_generation: i64,
@@ -890,7 +895,8 @@ pub(crate) async fn commit_patch(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn commit_push(
+#[doc(hidden)]
+pub async fn commit_push(
     db: &LocalDb,
     id: i64,
     actor: &Actor,
@@ -1564,6 +1570,3 @@ pub async fn metric_detail(
     .await
     .map_err(|error| error.to_string())
 }
-
-#[cfg(test)]
-mod tests;

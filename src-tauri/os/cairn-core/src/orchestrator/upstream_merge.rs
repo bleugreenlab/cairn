@@ -17,7 +17,8 @@ const HOLD_SOURCE: &str = "upstream-sync";
 pub const SYNC_ISSUE_LABEL: &str = "upstream-sync";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Blocked {
+#[doc(hidden)]
+pub enum Blocked {
     Conflicted,
     Unrelated,
     Policy,
@@ -25,7 +26,8 @@ enum Blocked {
 }
 
 impl Blocked {
-    fn as_str(self) -> &'static str {
+    #[doc(hidden)]
+    pub fn as_str(self) -> &'static str {
         match self {
             Blocked::Conflicted => "conflicted",
             Blocked::Unrelated => "unrelated",
@@ -34,7 +36,8 @@ impl Blocked {
         }
     }
 
-    fn settles_its_pair(state: &str, can_land: bool) -> bool {
+    #[doc(hidden)]
+    pub fn settles_its_pair(state: &str, can_land: bool) -> bool {
         match state {
             "conflicted" | "unrelated" => true,
             "policy" => !can_land,
@@ -193,12 +196,18 @@ impl UpstreamSyncRegistry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Consent {
-    key: String,
-    repo: PathBuf,
-    full_name: String,
-    branch: String,
-    can_land: bool,
+#[doc(hidden)]
+pub struct Consent {
+    #[doc(hidden)]
+    pub key: String,
+    #[doc(hidden)]
+    pub repo: PathBuf,
+    #[doc(hidden)]
+    pub full_name: String,
+    #[doc(hidden)]
+    pub branch: String,
+    #[doc(hidden)]
+    pub can_land: bool,
 }
 
 async fn load_consent(db: &LocalDb, project_id: &str) -> Option<Consent> {
@@ -218,7 +227,8 @@ async fn load_consent(db: &LocalDb, project_id: &str) -> Option<Consent> {
     })
 }
 
-pub(crate) fn policy_lets_sync_land(stored: &str) -> bool {
+#[doc(hidden)]
+pub fn policy_lets_sync_land(stored: &str) -> bool {
     use cairn_db::models::{HumanBaseMergePolicyReadState, HumanBaseMergePolicyState};
     matches!(
         HumanBaseMergePolicyReadState::from_stored(stored),
@@ -699,9 +709,12 @@ async fn attempt_once(
 }
 
 #[derive(Clone, Copy)]
-struct Pair<'a> {
-    fork: &'a str,
-    upstream: &'a str,
+#[doc(hidden)]
+pub struct Pair<'a> {
+    #[doc(hidden)]
+    pub fork: &'a str,
+    #[doc(hidden)]
+    pub upstream: &'a str,
 }
 
 async fn discard(
@@ -891,17 +904,28 @@ async fn sweep_orphans(
 }
 
 #[derive(Debug, Clone)]
-struct EpisodeRow {
-    id: String,
-    state: String,
-    reason: String,
-    opened_at: i64,
-    issue_id: Option<String>,
-    posted_at: Option<i64>,
-    last_fork: String,
-    last_upstream: String,
-    paths: Vec<String>,
-    issue_requested_at: Option<i64>,
+#[doc(hidden)]
+pub struct EpisodeRow {
+    #[doc(hidden)]
+    pub id: String,
+    #[doc(hidden)]
+    pub state: String,
+    #[doc(hidden)]
+    pub reason: String,
+    #[doc(hidden)]
+    pub opened_at: i64,
+    #[doc(hidden)]
+    pub issue_id: Option<String>,
+    #[doc(hidden)]
+    pub posted_at: Option<i64>,
+    #[doc(hidden)]
+    pub last_fork: String,
+    #[doc(hidden)]
+    pub last_upstream: String,
+    #[doc(hidden)]
+    pub paths: Vec<String>,
+    #[doc(hidden)]
+    pub issue_requested_at: Option<i64>,
 }
 
 async fn open_episode(db: &LocalDb, project_id: &str) -> Result<Option<EpisodeRow>, String> {
@@ -1068,7 +1092,8 @@ pub(crate) fn consent_given(orch: &Orchestrator, db: &Arc<LocalDb>, project_id: 
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn block(
+#[doc(hidden)]
+pub async fn block(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -1170,7 +1195,8 @@ async fn block(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn settle_effects(
+#[doc(hidden)]
+pub async fn settle_effects(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -1227,7 +1253,8 @@ async fn settle_effects(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn sync_issue(
+#[doc(hidden)]
+pub async fn sync_issue(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -1547,6 +1574,3 @@ impl HoldSource for Notices {
             .collect()
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -1,9 +1,14 @@
-use super::*;
+use cairn_core::internal::orchestrator::base_advance::{preparation, publish_managed_branch};
+use cairn_core::internal::orchestrator::{BatchAdmission, Orchestrator};
 use cairn_core_base::db::DbState;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::LocalDb;
 use cairn_core_base::storage::SearchIndex;
+use cairn_db::turso::params;
+use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const BRANCH: &str = "agent/proj-1-builder-1";
 
@@ -78,7 +83,7 @@ impl Fixture {
             )),
             Arc::new(TestServicesBuilder::new().build()),
             root.to_path_buf(),
-            crate::surface_testing::surface_ports(),
+            cairn_core::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(bin)
@@ -86,13 +91,7 @@ impl Fixture {
     }
 
     async fn publish(&self) -> Result<(), String> {
-        publish_managed_branch(
-            &self.orch,
-            &self.store,
-            BRANCH,
-            crate::orchestrator::BatchAdmission::None,
-        )
-        .await
+        publish_managed_branch(&self.orch, &self.store, BRANCH, BatchAdmission::None).await
     }
 
     fn tip(&self) -> String {

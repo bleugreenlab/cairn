@@ -3279,7 +3279,7 @@ async fn ordinary_demand_joining_a_paced_request_makes_it_ordinary() {
 
 #[tokio::test]
 async fn check_request_drive_futures_stay_small() {
-    use crate::execution::checks::write_check_stack_headroom::assert_state;
+    use crate::stack_headroom::assert_state;
 
     // WHY: Linux debug state, measured: 3,920 drive_fresh, 736 filing,
     // 1,760 file_requested, 7,784 manual run (24,288 / 9,952 / 9,240 / 21,592 uncut).

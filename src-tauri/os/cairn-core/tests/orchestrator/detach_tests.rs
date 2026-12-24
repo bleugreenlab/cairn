@@ -1,4 +1,4 @@
-use super::spawn_onto;
+use cairn_common::task::spawn_onto;
 use std::sync::mpsc;
 use std::time::Duration;
 

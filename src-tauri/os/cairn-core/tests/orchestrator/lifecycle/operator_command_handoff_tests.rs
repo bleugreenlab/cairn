@@ -1,15 +1,18 @@
-use super::handoff_followup_tests::{
+use cairn_core::execution::operator_command_handoff::{
+    settle_operator_command_handoff, CommandHandoff,
+};
+use cairn_core::internal::orchestrator::lifecycle::handoff_followup_tests::{
     complete_turn_without_ending, end_turn, fixture, on_blocking, steered_turn_ends, text, BUILDER,
     OPEN_RUN_REQUEST,
 };
-use crate::execution::operator_command_handoff::{settle_operator_command_handoff, CommandHandoff};
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_db::turso::params;
 use serde_json::{json, Value};
 
 const HANDOFF: &str = "Run this in your terminal:\n```bash\necho hi\n```";
 
 async fn end_turn_before_resource_delivery(orch: &Orchestrator) {
+    orch.turn_end_tails.set_inline(true);
     orch.turn_end_tails.inject_failure("idle_flush", usize::MAX);
     end_turn(orch).await;
 }

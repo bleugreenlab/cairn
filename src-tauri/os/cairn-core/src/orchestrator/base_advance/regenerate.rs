@@ -22,9 +22,12 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub(crate) const PENDING: &str = "pending";
 pub(crate) const RUNNING: &str = "running";
-pub(crate) const SUCCEEDED: &str = "succeeded";
-pub(crate) const FAILED: &str = "failed";
-pub(crate) const SUPERSEDED: &str = "superseded";
+#[doc(hidden)]
+pub const SUCCEEDED: &str = "succeeded";
+#[doc(hidden)]
+pub const FAILED: &str = "failed";
+#[doc(hidden)]
+pub const SUPERSEDED: &str = "superseded";
 pub(crate) const CLEARED: &str = "cleared";
 
 const DEFAULT_TIMEOUT_SECONDS: u32 = 600;
@@ -36,20 +39,29 @@ const OWNER_BATCH_POLL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct StalePath {
-    pub(crate) path: String,
-    pub(crate) blob: Option<String>,
+#[doc(hidden)]
+pub struct StalePath {
+    #[doc(hidden)]
+    pub path: String,
+    #[doc(hidden)]
+    pub blob: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RegenerationFailure {
-    pub(crate) command: String,
-    pub(crate) exit: Option<i32>,
-    pub(crate) output_tail: String,
-    pub(crate) reason: Option<String>,
+#[doc(hidden)]
+pub struct RegenerationFailure {
+    #[doc(hidden)]
+    pub command: String,
+    #[doc(hidden)]
+    pub exit: Option<i32>,
+    #[doc(hidden)]
+    pub output_tail: String,
+    #[doc(hidden)]
+    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) executor: Option<String>,
+    #[doc(hidden)]
+    pub executor: Option<String>,
 }
 
 impl RegenerationFailure {
@@ -68,26 +80,35 @@ impl RegenerationFailure {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Regeneration {
-    pub(crate) id: i64,
+    #[doc(hidden)]
+    pub id: i64,
     pub(crate) project_id: String,
     pub(crate) store_path: String,
     pub(crate) bookmark: String,
     pub(crate) install_group: String,
-    pub(crate) rule: LandingRegenerateRule,
-    pub(crate) stale: Vec<StalePath>,
-    pub(crate) installed_head: String,
-    pub(crate) base_commit: String,
-    pub(crate) state: String,
+    #[doc(hidden)]
+    pub rule: LandingRegenerateRule,
+    #[doc(hidden)]
+    pub stale: Vec<StalePath>,
+    #[doc(hidden)]
+    pub installed_head: String,
+    #[doc(hidden)]
+    pub base_commit: String,
+    #[doc(hidden)]
+    pub state: String,
     pub(crate) request_id: Option<String>,
-    pub(crate) failure: Option<RegenerationFailure>,
-    pub(crate) commit: Option<String>,
+    #[doc(hidden)]
+    pub failure: Option<RegenerationFailure>,
+    #[doc(hidden)]
+    pub commit: Option<String>,
     pub(crate) dispatches: i64,
     pub(crate) created_ms: i64,
     pub(crate) updated_ms: i64,
 }
 
 impl Regeneration {
-    pub(crate) fn holds(&self) -> bool {
+    #[doc(hidden)]
+    pub fn holds(&self) -> bool {
         self.state == PENDING || self.state == RUNNING
     }
 
@@ -218,13 +239,15 @@ fn live(project_id: &str, ids: &[i64], held: bool) {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn forget_live_rows() {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn forget_live_rows() {
     live_rows().lock().unwrap().clear();
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_install(
+#[doc(hidden)]
+pub async fn record_install(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -417,7 +440,8 @@ pub(crate) async fn holding_except(
         .find(|row| exempt_group.as_deref() != Some(row.install_group.as_str())))
 }
 
-pub(crate) async fn holding(
+#[doc(hidden)]
+pub async fn holding(
     db: &LocalDb,
     project_id: &str,
     branch: &str,
@@ -527,7 +551,8 @@ fn settled_signal(project_id: &str, branch: &str) -> Arc<tokio::sync::Notify> {
         .clone()
 }
 
-pub(crate) async fn wait_for_settle(
+#[doc(hidden)]
+pub async fn wait_for_settle(
     db: &LocalDb,
     project_id: &str,
     branch: &str,
@@ -827,7 +852,8 @@ async fn standing_failures(
     Ok(standing)
 }
 
-pub(crate) async fn stale_lines(
+#[doc(hidden)]
+pub async fn stale_lines(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -976,7 +1002,8 @@ pub async fn pull_request_note(
     })
 }
 
-pub(crate) async fn failed_lane_lines(
+#[doc(hidden)]
+pub async fn failed_lane_lines(
     orch: &Orchestrator,
     job_id: &str,
     failed_lanes: &[String],
@@ -1177,17 +1204,24 @@ pub(crate) struct CandidateRegenerationJob {
     pub(crate) owner_job_id: Option<String>,
 }
 
-pub(crate) struct RegenerationJob {
-    pub(crate) row: Regeneration,
+#[doc(hidden)]
+pub struct RegenerationJob {
+    #[doc(hidden)]
+    pub row: Regeneration,
     pub(crate) lease: CandidateRegenerationJob,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CommandEnding {
-    pub(crate) exit: Option<i32>,
-    pub(crate) timed_out: bool,
-    pub(crate) output: String,
-    pub(crate) executor: Option<String>,
+#[doc(hidden)]
+pub struct CommandEnding {
+    #[doc(hidden)]
+    pub exit: Option<i32>,
+    #[doc(hidden)]
+    pub timed_out: bool,
+    #[doc(hidden)]
+    pub output: String,
+    #[doc(hidden)]
+    pub executor: Option<String>,
 }
 
 impl CommandEnding {
@@ -1196,7 +1230,8 @@ impl CommandEnding {
     }
 }
 
-pub(crate) enum BatchOutcome {
+#[doc(hidden)]
+pub enum BatchOutcome {
     Ran {
         request_id: Option<String>,
         regenerate: Result<CommandEnding, String>,
@@ -1208,7 +1243,8 @@ pub(crate) enum BatchOutcome {
     },
 }
 
-pub(crate) trait RegeneratedDelta: Send + Sync {
+#[doc(hidden)]
+pub trait RegeneratedDelta: Send + Sync {
     fn seal<'a>(
         self: Box<Self>,
         orch: &'a Orchestrator,
@@ -1218,7 +1254,8 @@ pub(crate) trait RegeneratedDelta: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<String>, String>>;
 }
 
-pub(crate) trait RegenerationRunner: Send + Sync {
+#[doc(hidden)]
+pub trait RegenerationRunner: Send + Sync {
     fn run<'a>(
         &'a self,
         orch: &'a Orchestrator,
@@ -1226,15 +1263,16 @@ pub(crate) trait RegenerationRunner: Send + Sync {
     ) -> BoxFuture<'a, BatchOutcome>;
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 fn test_runners() -> &'static Mutex<HashMap<String, Arc<dyn RegenerationRunner>>> {
     static RUNNERS: LazyLock<Mutex<HashMap<String, Arc<dyn RegenerationRunner>>>> =
         LazyLock::new(Default::default);
     &RUNNERS
 }
 
-#[cfg(test)]
-pub(crate) fn install_test_runner(store: &Path, runner: Arc<dyn RegenerationRunner>) {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn install_test_runner(store: &Path, runner: Arc<dyn RegenerationRunner>) {
     test_runners()
         .lock()
         .unwrap()
@@ -1242,7 +1280,7 @@ pub(crate) fn install_test_runner(store: &Path, runner: Arc<dyn RegenerationRunn
 }
 
 fn runner_for(store: &str) -> Arc<dyn RegenerationRunner> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if let Some(runner) = test_runners().lock().unwrap().get(store) {
         return runner.clone();
     }
@@ -1286,7 +1324,8 @@ fn orphan_installs(rows: Vec<Regeneration>, owned: &HashSet<(String, i64)>) -> V
     groups
 }
 
-pub(crate) async fn recover_after_restart(orch: &Orchestrator) {
+#[doc(hidden)]
+pub async fn recover_after_restart(orch: &Orchestrator) {
     for db in orch.db.all_dbs().await {
         let rows = match db
             .query_all(

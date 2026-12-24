@@ -38,7 +38,8 @@ pub(super) fn apply_turn_outcome(
 pub(crate) use cairn_db::stored_status::notifications::FailureOwner;
 
 // WHY: Publish only after releasing launch authority so notification callbacks cannot reenter the launch lock.
-pub(super) fn settle_turn_outcome(
+#[doc(hidden)]
+pub fn settle_turn_outcome(
     orch: &Orchestrator,
     turn_id: &str,
     outcome: TurnState,

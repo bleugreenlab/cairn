@@ -11,7 +11,8 @@ use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
 
 use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
 
-pub(crate) const UNOWNED_GRACE_SECS: i64 = 30;
+#[doc(hidden)]
+pub const UNOWNED_GRACE_SECS: i64 = 30;
 
 pub(crate) const CONTINUATION_BUDGET: u32 = 3;
 
@@ -20,17 +21,25 @@ const OWED_MARGIN_SECS: i64 = 30;
 pub(crate) const UNOWNED_OWED_SECS: i64 =
     UNOWNED_GRACE_SECS + crate::orchestrator::PROCESS_SWEEP_INTERVAL_SECS as i64 + OWED_MARGIN_SECS;
 
-pub(crate) use crate::execution::jobs::liveness::Liveness;
+#[doc(hidden)]
+pub use crate::execution::jobs::liveness::Liveness;
 use cairn_db::stored_status::notifications::{FailureOwner, OwedRecovery, RecoveryOwner};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Episode {
-    pub(crate) turn_id: String,
-    pub(crate) state: String,
-    pub(crate) end_reason: String,
-    pub(crate) ended_at: i64,
-    pub(crate) retries: u32,
-    pub(crate) dispatch_failed: bool,
+#[doc(hidden)]
+pub struct Episode {
+    #[doc(hidden)]
+    pub turn_id: String,
+    #[doc(hidden)]
+    pub state: String,
+    #[doc(hidden)]
+    pub end_reason: String,
+    #[doc(hidden)]
+    pub ended_at: i64,
+    #[doc(hidden)]
+    pub retries: u32,
+    #[doc(hidden)]
+    pub dispatch_failed: bool,
 }
 
 impl Episode {
@@ -52,7 +61,8 @@ impl Episode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Cause {
+#[doc(hidden)]
+pub enum Cause {
     BudgetSpent,
     DispatchFailed,
     LivenessUnknown { since: i64 },
@@ -69,17 +79,14 @@ impl Cause {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Decision {
+#[doc(hidden)]
+pub enum Decision {
     Leave,
     Report(Cause),
 }
 
-pub(crate) fn decide(
-    episode: &Episode,
-    liveness: &Liveness,
-    launch_claimed: bool,
-    now: i64,
-) -> Decision {
+#[doc(hidden)]
+pub fn decide(episode: &Episode, liveness: &Liveness, launch_claimed: bool, now: i64) -> Decision {
     if launch_claimed
         || !episode.is_unfinished_failure()
         || episode.ended_at > now - UNOWNED_GRACE_SECS
@@ -121,14 +128,16 @@ pub(crate) async fn failure_owner_at_write(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UnownedJob {
+#[doc(hidden)]
+pub struct UnownedJob {
     pub(crate) job_id: String,
     pub(crate) session_id: String,
     pub(crate) issue_id: String,
     pub(crate) issue_uri: String,
     pub(crate) child_node_uri: Option<String>,
     pub(crate) episode: Episode,
-    pub(crate) decision: Decision,
+    #[doc(hidden)]
+    pub decision: Decision,
 }
 
 impl UnownedJob {
@@ -252,7 +261,8 @@ async fn episode(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, String> 
     .map_err(|error| format!("unowned-running sweep failed to load a turn: {error}"))
 }
 
-pub(crate) async fn unowned_jobs(
+#[doc(hidden)]
+pub async fn unowned_jobs(
     processes: &ProcessState,
     db: &LocalDb,
     claimed: &HashSet<String>,
@@ -369,13 +379,16 @@ async fn withdraw_settled(db: &LocalDb, reported: &HashSet<String>) -> Result<us
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct UnownedSweep {
+#[doc(hidden)]
+pub struct UnownedSweep {
     pub(crate) rederived: Vec<String>,
-    pub(crate) reported: Vec<(String, Vec<String>)>,
+    #[doc(hidden)]
+    pub reported: Vec<(String, Vec<String>)>,
     pub(crate) withdrawn: usize,
 }
 
-pub(crate) fn sweep_unowned_running_in(
+#[doc(hidden)]
+pub fn sweep_unowned_running_in(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     now: i64,

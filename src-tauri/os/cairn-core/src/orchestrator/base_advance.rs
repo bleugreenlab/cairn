@@ -23,20 +23,14 @@ use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::db_records::LIVE_JOB_PREDICATE;
 use cairn_db::turso::params;
 
-#[cfg(test)]
-mod admission_tests;
 pub mod preparation;
-#[cfg(test)]
-mod publication_tests;
-#[cfg(test)]
-mod recovery_tests;
 pub mod regenerate;
-#[cfg(test)]
-mod regenerate_tests;
 pub mod replay_comparisons;
 pub mod replay_cost;
-mod replay_requests;
-pub(crate) mod retirement;
+#[doc(hidden)]
+pub mod replay_requests;
+#[doc(hidden)]
+pub mod retirement;
 
 pub use replay_requests::{
     integration_refusal_text, latest_integration_refusal, on_branch_hold_released,
@@ -328,7 +322,8 @@ pub(crate) async fn publish_carried_branch(
 
 // WHY: A hold refuses origin pushes as well as branch moves, so a head installed under one is
 // owed to its open pull request when the last hold ends, whatever ended it.
-pub(crate) async fn publish_released_branch(
+#[doc(hidden)]
+pub async fn publish_released_branch(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -1725,9 +1720,12 @@ struct MergedJob {
 }
 
 #[derive(Debug, Clone)]
-struct ReconcileQuarantine {
-    failure_kind: String,
-    fingerprint: String,
+#[doc(hidden)]
+pub struct ReconcileQuarantine {
+    #[doc(hidden)]
+    pub failure_kind: String,
+    #[doc(hidden)]
+    pub fingerprint: String,
     strike_count: i64,
     updated_at: i64,
 }
@@ -1764,7 +1762,8 @@ fn timeout_backoff_seconds(strikes: i64) -> i64 {
     (300_i64 * (1_i64 << strikes.saturating_sub(1).clamp(0, 4))).min(3600)
 }
 
-async fn load_reconcile_quarantine(
+#[doc(hidden)]
+pub async fn load_reconcile_quarantine(
     db: &LocalDb,
     project_id: &str,
     store_path: &Path,
@@ -1798,7 +1797,8 @@ async fn load_reconcile_quarantine(
     .map_err(|error| format!("load reconcile quarantine: {error}"))
 }
 
-async fn record_reconcile_timeout(
+#[doc(hidden)]
+pub async fn record_reconcile_timeout(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -3856,7 +3856,8 @@ fn conflicted_round(branch: &str, versions: &[String]) -> String {
     )
 }
 
-async fn notify_on_branch_jobs(
+#[doc(hidden)]
+pub async fn notify_on_branch_jobs(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -4662,7 +4663,8 @@ pub async fn repoint_children_of_merged_branch(
     Ok(())
 }
 
-pub(crate) async fn load_tracked_base_branches(
+#[doc(hidden)]
+pub async fn load_tracked_base_branches(
     db: &LocalDb,
     project_id: &str,
     default_branch: &str,
@@ -6260,7 +6262,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn tenancy_release_resolves_the_current_head_not_the_deferred_head() {
-        use super::preparation::tests::{harness_or_skip, BRANCH, JOB};
+        use super::preparation::testing::{BRANCH, JOB};
+        use crate::preparation_harness_or_skip as harness_or_skip;
         use crate::runs::batches::occupancy::{claim, HomeClaim};
         let h = harness_or_skip!("vacated-job-current-head.db");
         let job = "job-vacancy-head";
@@ -6436,7 +6439,7 @@ mod tests {
     }
 
     async fn held_terminal_fixture(
-        h: &super::preparation::tests::Harness,
+        h: &super::preparation::testing::Harness,
         job: &str,
     ) -> (
         tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>,
@@ -6444,7 +6447,7 @@ mod tests {
         cairn_common::executor_protocol::PersistentCellState,
         std::sync::Arc<std::sync::Mutex<cairn_core_base::services::OutputRing>>,
     ) {
-        use super::preparation::tests::JOB;
+        use super::preparation::testing::JOB;
         h.db.execute(
             "INSERT INTO jobs (id, project_id, issue_id, status, branch, created_at, updated_at)
              SELECT ?1, project_id, issue_id, status, branch, created_at, updated_at FROM jobs WHERE id = ?2",
@@ -6551,7 +6554,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_held_terminal_refresh_is_rechecked_until_the_checkout_moves() {
-        use super::preparation::tests::{harness_or_skip, BRANCH};
+        use super::preparation::testing::BRANCH;
+        use crate::preparation_harness_or_skip as harness_or_skip;
         use cairn_common::executor_protocol::{ExecutorMessage, TerminalCommandHold};
         let h = harness_or_skip!("terminal-command-hold.db");
         let job = "job-terminal-command-hold";
@@ -6725,7 +6729,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn an_executor_that_cannot_hold_is_sent_no_refresh_and_a_run_batch_ends_the_hold() {
-        use super::preparation::tests::{harness_or_skip, BRANCH};
+        use super::preparation::testing::BRANCH;
+        use crate::preparation_harness_or_skip as harness_or_skip;
         use cairn_common::executor_protocol::ExecutorMessage;
         let h = harness_or_skip!("terminal-command-hold-older.db");
         let job = "job-terminal-command-hold-older";
@@ -7810,7 +7815,3 @@ mod real_store_collision_tests {
         .contains(&theirs));
     }
 }
-
-#[cfg(test)]
-#[path = "base_advance/notice_tests.rs"]
-mod notice_tests;

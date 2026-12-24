@@ -92,7 +92,7 @@ async fn the_reader_returns_while_its_tail_is_held_and_the_tail_runs_once() {
     let db = test_db().await;
     seed_top_level_run(&db, "run-lane", "job-lane", "turn-lane", "none").await;
     let orch = test_orchestrator(db);
-    orch.turn_end_tails.run_on_lanes();
+    orch.turn_end_tails.set_inline(false);
     register_warm_process(&orch, "run-lane", Some("job-lane"));
     orch.process_state
         .set_current_turn_id("run-lane", Some("turn-lane"));
@@ -131,7 +131,7 @@ async fn a_refused_repeat_callback_keeps_the_owed_marker_of_the_first() {
     let db = test_db().await;
     seed_top_level_run(&db, "run-twice", "job-twice", "turn-twice", "none").await;
     let orch = test_orchestrator(db);
-    orch.turn_end_tails.run_on_lanes();
+    orch.turn_end_tails.set_inline(false);
     register_warm_process(&orch, "run-twice", Some("job-twice"));
     orch.process_state
         .set_current_turn_id("run-twice", Some("turn-twice"));
@@ -335,7 +335,7 @@ async fn a_retried_tail_keeps_its_place_ahead_of_the_jobs_next_tail() {
     let db = test_db().await;
     seed_top_level_run(&db, "run-a", "job-fifo", "turn-a", "none").await;
     let orch = test_orchestrator(db);
-    orch.turn_end_tails.run_on_lanes();
+    orch.turn_end_tails.set_inline(false);
     orch.turn_end_tails.inject_failure("recompute", 1);
     let (arrived_tx, arrived) = mpsc::channel();
     let arrived_tx = Mutex::new(arrived_tx);
@@ -371,7 +371,7 @@ async fn the_sweeps_defer_to_a_live_tail_not_to_its_markers_age() {
     let db = test_db().await;
     seed_top_level_run(&db, "run-live", "job-live", "turn-live", "none").await;
     let orch = test_orchestrator(db);
-    orch.turn_end_tails.run_on_lanes();
+    orch.turn_end_tails.set_inline(false);
     let old_marker = "INSERT INTO turn_end_tails_owed (turn_id, job_id, run_id, owed_at_ms)
                         VALUES ('turn-live','job-live','run-live',1)";
     exec(&orch, old_marker);
@@ -411,7 +411,7 @@ async fn a_waiter_is_released_unsettled_by_a_failed_or_panicked_tail() {
         let db = test_db().await;
         seed_top_level_run(&db, "run-wait", "job-wait", "turn-wait", "none").await;
         let orch = test_orchestrator(db);
-        orch.turn_end_tails.run_on_lanes();
+        orch.turn_end_tails.set_inline(false);
         let (arrived_tx, arrived) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         let _hold = test_hooks::set(
@@ -468,7 +468,7 @@ async fn one_job_runs_its_tails_in_order_and_never_holds_another_job() {
          INSERT INTO runs (id, job_id, status, created_at, updated_at) VALUES
            ('run-a2','job-a','live',1,1), ('run-b','job-b','live',1,1);",
     );
-    orch.turn_end_tails.run_on_lanes();
+    orch.turn_end_tails.set_inline(false);
     let (arrived_tx, arrived) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
     let _hook = test_hooks::set(

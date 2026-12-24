@@ -1,35 +1,33 @@
 mod backend_turn;
 pub(crate) use backend_turn::is_codex_retry_terminal_reason;
 pub(crate) mod child_attention;
-mod child_stall;
-mod child_unhanded;
-mod child_unresumed;
+#[doc(hidden)]
+pub mod child_stall;
+#[doc(hidden)]
+pub mod child_unhanded;
+#[doc(hidden)]
+pub mod child_unresumed;
 pub mod common;
-mod dead_air;
+#[doc(hidden)]
+pub mod dead_air;
 mod finalize;
 mod pooled_loss;
-mod process_lifetime;
-#[cfg(test)]
-mod process_lifetime_tests;
+#[doc(hidden)]
+pub mod process_lifetime;
 pub mod review_push;
 mod stop;
 mod turn_end_tail;
 #[cfg(test)]
 pub(crate) use turn_end_tail::TailOrder;
-pub(crate) use turn_end_tail::{
-    emit_step as emit_turn_end_step, replay_owed_turn_end_tails, TurnEndTails,
-};
+#[doc(hidden)]
+pub use turn_end_tail::TurnEndTails;
+pub(crate) use turn_end_tail::{emit_step as emit_turn_end_step, replay_owed_turn_end_tails};
 #[cfg(test)]
 pub(crate) use watchdog_recovery::test_hooks;
 #[doc(hidden)]
 pub mod unanswered_calls;
-#[cfg(test)]
-mod unanswered_calls_tests;
-mod unowned_running;
-#[cfg(test)]
-mod unowned_running_tests;
-#[cfg(test)]
-mod warm_eviction_tests;
+#[doc(hidden)]
+pub mod unowned_running;
 mod watchdog_notice;
 mod watchdog_recovery;
 
@@ -138,21 +136,11 @@ pub(crate) use watchdog_recovery::{sweep_give_up_notices, sweep_missing_callback
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use finalize::{handle_session_crash, run_digest_reseed_fallback};
-#[cfg(test)]
-pub(crate) use review_push::record_bounded_rearm_lookup_failure;
 #[cfg(any(test, feature = "test-utils"))]
 pub use stop::{stop_session_internal, StopReason};
 
-#[cfg(test)]
-mod child_stall_tests;
-#[cfg(test)]
-mod child_unresumed_tests;
-#[cfg(test)]
-mod dead_air_tests;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod handoff_followup_tests;
-#[cfg(test)]
-mod operator_command_handoff_tests;
 #[cfg(test)]
 mod watchdog_recovery_tests;
 
@@ -160,14 +148,10 @@ mod watchdog_recovery_tests;
 pub mod reseed_fallback_tests;
 
 #[cfg(test)]
-mod thread_task_completion_tests;
-#[cfg(test)]
 mod turn_end_tail_tests;
 #[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
 pub mod warm_completion_tests;
-
-#[cfg(test)]
-mod review_push_tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod review_push_testing {
@@ -182,6 +166,83 @@ pub mod review_push_testing {
     use cairn_core_base::storage::LocalDb;
     use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
+
+    const BUILD_YAML: &str =
+        include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
+
+    #[doc(hidden)]
+    pub enum NodeRole {
+        Builder,
+        Planner,
+        Review,
+    }
+
+    #[doc(hidden)]
+    pub async fn attach_build_topology(db: &LocalDb, job_id: &str, role: NodeRole) {
+        let recipe = crate::models::RecipeFile::from_yaml(BUILD_YAML)
+            .expect("bundled build recipe parses")
+            .into_recipe(Some("default".to_string()), None);
+        let node_id = |agent: &str| {
+            recipe
+                .nodes
+                .iter()
+                .find(|node| {
+                    node.agent_config
+                        .as_ref()
+                        .and_then(|c| c.agent_config_id.as_deref())
+                        == Some(agent)
+                })
+                .unwrap_or_else(|| panic!("build has an agent node for '{agent}'"))
+                .id
+                .clone()
+        };
+        let node_id = match role {
+            NodeRole::Builder => node_id("build"),
+            NodeRole::Planner => node_id("planner"),
+            NodeRole::Review => node_id("pr-review"),
+        };
+        let snapshot = crate::models::ExecutionSnapshot::new(
+            crate::models::RecipeSnapshot {
+                id: recipe.id.clone(),
+                name: recipe.name.clone(),
+                description: recipe.description.clone(),
+                trigger: recipe.trigger.clone(),
+                nodes: recipe.nodes.clone(),
+                edges: recipe.edges.clone(),
+            },
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            crate::models::TriggerContext {
+                issue_id: Some("i-rev".to_string()),
+                project_id: "p-rev".to_string(),
+                trigger_type: crate::models::TriggerType::Manual,
+                event_payload: None,
+                initiated_via: None,
+            },
+        );
+        let snapshot_json = snapshot.to_json().expect("snapshot serializes");
+        let job_id = job_id.to_string();
+        db.write(move |conn| {
+            let snapshot_json = snapshot_json.clone();
+            let node_id = node_id.clone();
+            let job_id = job_id.clone();
+            Box::pin(async move {
+                conn.execute(
+                    "UPDATE executions SET snapshot = ?1 WHERE id = (SELECT execution_id FROM jobs WHERE id = ?2)",
+                    (snapshot_json.as_str(), job_id.as_str()),
+                )
+                .await?;
+                conn.execute(
+                    "UPDATE jobs SET recipe_node_id = ?1 WHERE id = ?2",
+                    (node_id.as_str(), job_id.as_str()),
+                )
+                .await?;
+                Ok::<_, cairn_core_base::storage::DbError>(())
+            })
+        })
+        .await
+        .unwrap();
+    }
 
     pub const ISSUE_URI: &str = "cairn://p/prj/7";
 

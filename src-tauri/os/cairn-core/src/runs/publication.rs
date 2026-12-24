@@ -738,20 +738,16 @@ impl SealedPublication {
         &self.request_id
     }
 
-    pub(crate) fn is_for(&self, project_id: &str, store: &Path, branch: &str) -> bool {
+    #[doc(hidden)]
+    pub fn is_for(&self, project_id: &str, store: &Path, branch: &str) -> bool {
         self.project_id == project_id
             && self.branch == branch
             && strict_store_key(store).is_some_and(|key| key == self.store_key)
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        job: &str,
-        request: &str,
-        project: &str,
-        store: &Path,
-        branch: &str,
-    ) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn for_test(job: &str, request: &str, project: &str, store: &Path, branch: &str) -> Self {
         Self {
             job_id: job.into(),
             request_id: request.into(),

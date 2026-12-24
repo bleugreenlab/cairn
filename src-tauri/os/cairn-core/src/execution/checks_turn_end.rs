@@ -565,7 +565,8 @@ pub(crate) struct WaveConflict {
 }
 
 impl WaveConflict {
-    fn of(conflict: &crate::orchestrator::base_advance::preparation::BaseConflict) -> Self {
+    #[doc(hidden)]
+    pub fn of(conflict: &crate::orchestrator::base_advance::preparation::BaseConflict) -> Self {
         let mut paths = conflict.paths.clone();
         paths.sort();
         Self {
@@ -731,7 +732,7 @@ pub fn transition_turn_end_attempt(
     let id = attempt_id.to_string();
     let state = state.to_string();
     let reason = reason.map(str::to_string);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if transition_faults::take(&job, &state) {
         return Err(format!("injected {state} write failure for attempt {id}"));
     }
@@ -845,13 +846,15 @@ pub fn abandon_turn_end_attempt(
     })
 }
 
-#[cfg(test)]
-pub(crate) mod transition_faults {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod transition_faults {
     use std::sync::Mutex;
 
     static FAULTS: Mutex<Vec<(String, String, usize)>> = Mutex::new(Vec::new());
 
-    pub(crate) fn fail(job_id: &str, state: &str, times: usize) {
+    #[doc(hidden)]
+    pub fn fail(job_id: &str, state: &str, times: usize) {
         FAULTS
             .lock()
             .unwrap()
@@ -886,7 +889,8 @@ pub async fn current_turn_end_attempt(
 pub const RESTART_INTERRUPTED_REASON: &str =
     "host restarted before the turn-end check attempt reached a durable terminal state";
 
-pub(crate) const RUNNER_STOP_CANCELLED_REASON: &str = "the runner stopped while the check wave ran";
+#[doc(hidden)]
+pub const RUNNER_STOP_CANCELLED_REASON: &str = "the runner stopped while the check wave ran";
 
 pub(crate) fn attempt_interrupted_by_restart(state: &str, reason: Option<&str>) -> bool {
     state == "failed"
@@ -1338,12 +1342,14 @@ impl GateLanes {
         )
     }
 
-    pub(crate) fn any_of(&self, indices: &[usize]) -> bool {
+    #[doc(hidden)]
+    pub fn any_of(&self, indices: &[usize]) -> bool {
         indices.iter().any(|index| self.0.contains(index))
     }
 }
 
-pub(crate) fn review_wave_board(
+#[doc(hidden)]
+pub fn review_wave_board(
     orch: &Orchestrator,
     job_id: &str,
     plans: &[(CheckPlan, String)],
@@ -1693,7 +1699,8 @@ fn turn_check_delivery(
     }
 }
 
-pub(crate) async fn cancel_turn_end_checks_for_issue(
+#[doc(hidden)]
+pub async fn cancel_turn_end_checks_for_issue(
     orch: &Orchestrator,
     db: &LocalDb,
     issue_id: &str,

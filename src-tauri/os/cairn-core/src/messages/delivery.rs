@@ -344,7 +344,8 @@ pub(crate) enum DirectQueueDisposition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HeadTurn {
+#[doc(hidden)]
+pub enum HeadTurn {
     Idle,
     Live,
     SelfSuspended,

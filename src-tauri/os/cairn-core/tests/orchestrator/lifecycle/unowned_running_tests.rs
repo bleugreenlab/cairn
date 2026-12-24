@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 
-use super::unowned_running::*;
-use crate::agent_process::process::{AgentProcessState, RunHandle};
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::lifecycle::unowned_running::*;
+use cairn_core::internal::orchestrator::lifecycle::warm_completion_tests::test_orchestrator;
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_session::agent_process::process::{AgentProcessState, RunHandle};
 
 const NOW: i64 = 10_000;
 const ENDED: i64 = 1_000;
@@ -300,7 +301,7 @@ async fn liveness_is_read_from_the_process_not_from_the_run_row() {
 }
 
 fn orchestrator(db: LocalDb) -> Orchestrator {
-    super::warm_completion_tests::test_orchestrator(db)
+    test_orchestrator(db)
 }
 
 async fn run_sweep(orch: &Orchestrator) -> UnownedSweep {

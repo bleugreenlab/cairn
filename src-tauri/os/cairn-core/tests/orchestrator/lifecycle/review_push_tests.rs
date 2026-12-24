@@ -1,24 +1,21 @@
-use super::create_review_push_for_pr_open;
-use super::record_bounded_rearm_lookup_failure;
-use super::review_push::{
-    bounded_rearm_candidates, parked_gate_ref_sql, rearm_candidate_jobs_sql,
-    rearm_one_bounded_failed_review, resolve_producing_job_sql, review_artifact_ref_sql,
-    spawn_turn_end_checks, BOUNDED_REARM_CANDIDATES_SQL, DORMANT_INFRA_RETRY_COOLDOWN_SECONDS,
-    REPLAY_PREDECESSOR_SQL,
-};
-use super::review_push_testing::*;
-use crate::orchestrator::attention_push::{
+use cairn_core::execution::review_verdicts::REPLAY_PREDECESSOR_SQL;
+use cairn_core::internal::orchestrator::attention_push::{
     latest_push_fingerprint, list_pending, stamp_delivered, Push, Wake,
 };
-use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
+use cairn_core::internal::orchestrator::lifecycle::create_review_push_for_pr_open;
+use cairn_core::internal::orchestrator::lifecycle::review_push::{
+    bounded_rearm_candidates, parked_gate_ref_sql, rearm_candidate_jobs_sql,
+    rearm_one_bounded_failed_review, record_bounded_rearm_lookup_failure,
+    resolve_producing_job_sql, review_artifact_ref_sql, spawn_turn_end_checks,
+    BOUNDED_REARM_CANDIDATES_SQL, DORMANT_INFRA_RETRY_COOLDOWN_SECONDS,
+};
+use cairn_core::internal::orchestrator::lifecycle::review_push_testing::*;
+use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::Value;
 use std::sync::Arc;
-
-const BUILD_YAML: &str =
-    include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
 
 #[tokio::test]
 async fn later_requester_that_wins_single_flight_becomes_the_durable_current_owner() {
@@ -26,16 +23,16 @@ async fn later_requester_that_wins_single_flight_becomes_the_durable_current_own
     seed(&db, "initial").await;
     let orch = test_orchestrator(db);
 
-    let first = crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
+    let first = cairn_core::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
         .expect("persist first requester");
-    let winner = crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
+    let winner = cairn_core::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
         .expect("persist concurrent requester");
 
-    crate::execution::checks_turn_end::transition_turn_end_attempt(
+    cairn_core::execution::checks_turn_end::transition_turn_end_attempt(
         &orch, "j-prod", &winner, "claimed", None,
     )
     .expect("the later requester wins single-flight");
-    crate::execution::checks_turn_end::transition_turn_end_attempt(
+    cairn_core::execution::checks_turn_end::transition_turn_end_attempt(
         &orch,
         "j-prod",
         &first,
@@ -45,7 +42,7 @@ async fn later_requester_that_wins_single_flight_becomes_the_durable_current_own
     .expect("terminalize the losing requester");
 
     let current =
-        crate::execution::checks_turn_end::current_turn_end_attempt(&orch.db.local, "j-prod")
+        cairn_core::execution::checks_turn_end::current_turn_end_attempt(&orch.db.local, "j-prod")
             .await
             .unwrap()
             .unwrap();
@@ -54,54 +51,27 @@ async fn later_requester_that_wins_single_flight_becomes_the_durable_current_own
 }
 
 fn waited_on_lanes(
-    lanes: &[(&str, crate::execution::checks_status::NodeCheckState, &str)],
-) -> crate::execution::checks_settlement::ChecksSnapshot {
+    lanes: &[(
+        &str,
+        cairn_core::execution::checks_status::NodeCheckState,
+        &str,
+    )],
+) -> cairn_core::execution::checks_settlement::ChecksSnapshot {
     let statuses: Vec<_> = lanes
         .iter()
-        .map(
-            |(name, state, when)| crate::execution::checks_status::NodeCheckStatus {
-                observation_id: None,
-                citation: None,
-                job_id: "j-prod".to_string(),
-                request_id: None,
-                pin_bump_suite: None,
-                name: name.to_string(),
-                state: *state,
-                policy: "advisory".to_string(),
-                when: when.to_string(),
-                cached: None,
-                duration_ms: None,
-                ran_at: None,
-                passed: None,
-                failed: None,
-                skipped: None,
-                deferred: None,
-                parser: None,
-                complete: None,
-                selection: None,
-                suite_failures: None,
-                failure_names: Vec::new(),
-                output_tail: None,
-                failure_kind: None,
-                suppressed_after: None,
-                executor: None,
-                verified_on: None,
-                notice: None,
-                lint_findings: None,
-                declared_unverified: None,
-                progress: None,
-                base_attribution: None,
-                evidence: None,
-                plan_audit_note: None,
-            },
-        )
+        .map(|(name, state, when)| {
+            let mut status =
+                cairn_core::execution::checks_status::test_status(name, "advisory", when, *state);
+            status.job_id = "j-prod".to_string();
+            status
+        })
         .collect();
-    let settlement = crate::execution::checks_settlement::classify(
+    let settlement = cairn_core::execution::checks_settlement::classify(
         &statuses,
-        crate::messages::delivery::HeadTurn::Idle,
+        cairn_core::messages::delivery::HeadTurn::Idle,
         false,
     );
-    crate::execution::checks_settlement::ChecksSnapshot {
+    cairn_core::execution::checks_settlement::ChecksSnapshot {
         statuses,
         settlement,
         terminal_reason: None,
@@ -113,7 +83,7 @@ fn waited_on_lanes(
 
 #[tokio::test]
 async fn waiting_on_a_dormant_pr_owners_verdictless_review_lanes_arms_its_wave() {
-    use crate::execution::checks_status::NodeCheckState;
+    use cairn_core::execution::checks_status::NodeCheckState;
     let db = test_db().await;
     seed(&db, "initial").await;
     attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
@@ -123,9 +93,9 @@ async fn waiting_on_a_dormant_pr_owners_verdictless_review_lanes_arms_its_wave()
         ("rust-tests", NodeCheckState::Passed, "review"),
         ("rust-lint", NodeCheckState::Pending, "review"),
     ]);
-    assert!(crate::execution::checks_settlement::arm_wave_for_waiter(
-        &orch, "j-prod", &snapshot
-    ));
+    assert!(
+        cairn_core::execution::checks_settlement::arm_wave_for_waiter(&orch, "j-prod", &snapshot)
+    );
     assert!(
         wave_scheduled(&orch, "j-prod"),
         "the waiter's arrival arms the dormant owner's wave"
@@ -134,7 +104,7 @@ async fn waiting_on_a_dormant_pr_owners_verdictless_review_lanes_arms_its_wave()
 
 #[tokio::test]
 async fn waiting_on_a_verdictless_write_lane_arms_nothing() {
-    use crate::execution::checks_status::NodeCheckState;
+    use cairn_core::execution::checks_status::NodeCheckState;
     let db = test_db().await;
     seed(&db, "initial").await;
     attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
@@ -144,9 +114,9 @@ async fn waiting_on_a_verdictless_write_lane_arms_nothing() {
         ("rust-tests", NodeCheckState::Passed, "review"),
         ("rust-fmt", NodeCheckState::Pending, "write"),
     ]);
-    assert!(!crate::execution::checks_settlement::arm_wave_for_waiter(
-        &orch, "j-prod", &snapshot
-    ));
+    assert!(
+        !cairn_core::execution::checks_settlement::arm_wave_for_waiter(&orch, "j-prod", &snapshot)
+    );
     assert!(!wave_scheduled(&orch, "j-prod"));
 }
 
@@ -271,7 +241,7 @@ async fn bounded_rearm_selects_retryable_review_work() {
         .local
         .execute(
             "UPDATE check_result_cache SET infra_failure_streak=?1, ran_at=(unixepoch()-600)*1000",
-            (crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,),
+            (cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,),
         )
         .await
         .unwrap();
@@ -317,7 +287,7 @@ async fn bounded_rearm_selects_retryable_review_work() {
         .unwrap();
     assert_eq!(
         streak,
-        crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,
+        cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,
         "cooling is not a fact: no counter is released without one (cairn/5357)"
     );
 
@@ -325,7 +295,7 @@ async fn bounded_rearm_selects_retryable_review_work() {
         .local
         .execute(
             "UPDATE check_result_cache SET infra_failure_streak=?1, ran_at=unixepoch()*1000",
-            (crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,),
+            (cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,),
         )
         .await
         .unwrap();
@@ -571,7 +541,7 @@ async fn stale_bounded_input_is_not_a_rearm_candidate_after_a_newer_result() {
 
 #[test]
 fn a_capacity_refused_lane_is_due_only_once_room_appears() {
-    use super::review_push::capacity_relief_is_due;
+    use cairn_core::internal::orchestrator::lifecycle::review_push::capacity_relief_is_due;
     use cairn_fleet::occupancy::{MachineOccupancy, OccupancyForecast};
     let forecast = |relief_ms| {
         MachineOccupancy::Predicted(OccupancyForecast {
@@ -635,24 +605,24 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
         insert_failed_check(
             &db,
             "infrastructure",
-            crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,
+            cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,
         )
         .await;
         let orch = test_orchestrator(db);
         if prepared {
-            super::common::settle_turn_outcome(
+            cairn_core::internal::orchestrator::lifecycle::common::settle_turn_outcome(
                 &orch,
                 "t-prod",
-                crate::models::TurnState::Complete,
+                cairn_core::models::TurnState::Complete,
                 None,
-                super::common::FailureOwner::Operator,
+                cairn_db::stored_status::notifications::FailureOwner::Operator,
             )
             .unwrap();
         } else {
             let attempt =
-                crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
+                cairn_core::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
                     .unwrap();
-            crate::execution::checks_turn_end::transition_turn_end_attempt(
+            cairn_core::execution::checks_turn_end::transition_turn_end_attempt(
                 &orch,
                 "j-prod",
                 &attempt,
@@ -664,8 +634,10 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
         match cut {
             Cut::Moving => {}
             Cut::Reconciled => {
-                crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(&orch)
-                    .await;
+                cairn_core::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(
+                    &orch,
+                )
+                .await;
             }
             Cut::SettledDuringStop => {
                 orch.db
@@ -675,7 +647,7 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
                           WHERE id=(SELECT turn_end_check_attempt_id FROM jobs WHERE id='j-prod')",
                         (format!(
                             "{}: rust-lint and rust-tests were cancelled",
-                            crate::execution::checks_turn_end::RUNNER_STOP_CANCELLED_REASON
+                            cairn_core::execution::checks_turn_end::RUNNER_STOP_CANCELLED_REASON
                         ),),
                     )
                     .await
@@ -684,14 +656,15 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
         }
 
         assert_eq!(
-            super::rearm_review_checks_on_startup(&orch).await,
+            cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch)
+                .await,
             expected,
             "{cut:?}, prepared={prepared}: a wave is owed only to an attempt the restart cut off"
         );
         assert_eq!(wave_scheduled(&orch, "j-prod"), interrupted);
         assert_eq!(
             streak(&orch).await,
-            crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,
+            cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,
             "a restart is not a fact about the lane, so its counter stands"
         );
     }
@@ -704,78 +677,6 @@ async fn insert_failed_check(db: &LocalDb, kind: &str, streak: i64) {
             output_tail, duration_ms, ran_at, job_id, failure_kind, infra_failure_streak)
          VALUES('p-rev','tree','input','review',-1,0,'failed',0,1,'j-prod','{kind}',{streak});"
     ))
-    .await
-    .unwrap();
-}
-
-pub(super) enum NodeRole {
-    Builder,
-    Planner,
-    Review,
-}
-
-pub(super) async fn attach_build_topology(db: &LocalDb, job_id: &str, role: NodeRole) {
-    let recipe = crate::models::RecipeFile::from_yaml(BUILD_YAML)
-        .expect("bundled build recipe parses")
-        .into_recipe(Some("default".to_string()), None);
-    let node_id = |agent: &str| {
-        recipe
-            .nodes
-            .iter()
-            .find(|node| {
-                node.agent_config
-                    .as_ref()
-                    .and_then(|c| c.agent_config_id.as_deref())
-                    == Some(agent)
-            })
-            .unwrap_or_else(|| panic!("build has an agent node for '{agent}'"))
-            .id
-            .clone()
-    };
-    let node_id = match role {
-        NodeRole::Builder => node_id("build"),
-        NodeRole::Planner => node_id("planner"),
-        NodeRole::Review => node_id("pr-review"),
-    };
-    let snapshot = crate::models::ExecutionSnapshot::new(
-        crate::models::RecipeSnapshot {
-            id: recipe.id.clone(),
-            name: recipe.name.clone(),
-            description: recipe.description.clone(),
-            trigger: recipe.trigger.clone(),
-            nodes: recipe.nodes.clone(),
-            edges: recipe.edges.clone(),
-        },
-        std::collections::HashMap::new(),
-        std::collections::HashMap::new(),
-        crate::models::TriggerContext {
-            issue_id: Some("i-rev".to_string()),
-            project_id: "p-rev".to_string(),
-            trigger_type: crate::models::TriggerType::Manual,
-            event_payload: None,
-            initiated_via: None,
-        },
-    );
-    let snapshot_json = snapshot.to_json().expect("snapshot serializes");
-    let job_id = job_id.to_string();
-    db.write(move |conn| {
-        let snapshot_json = snapshot_json.clone();
-        let node_id = node_id.clone();
-        let job_id = job_id.clone();
-        Box::pin(async move {
-            conn.execute(
-                "UPDATE executions SET snapshot = ?1 WHERE id = (SELECT execution_id FROM jobs WHERE id = ?2)",
-                (snapshot_json.as_str(), job_id.as_str()),
-            )
-            .await?;
-            conn.execute(
-                "UPDATE jobs SET recipe_node_id = ?1 WHERE id = ?2",
-                (node_id.as_str(), job_id.as_str()),
-            )
-            .await?;
-            Ok::<_, cairn_core_base::storage::DbError>(())
-        })
-    })
     .await
     .unwrap();
 }
@@ -821,8 +722,8 @@ async fn run_pr_open(orch: &Orchestrator) {
 #[tokio::test]
 async fn resolved_issue_artifact_rewrite_cannot_mint_a_review() {
     for resolution in [
-        crate::transitions::Resolution::Merged,
-        crate::transitions::Resolution::Closed,
+        cairn_core::transitions::Resolution::Merged,
+        cairn_core::transitions::Resolution::Closed,
     ] {
         let db = test_db().await;
         seed(&db, "initial").await;
@@ -832,7 +733,7 @@ async fn resolved_issue_artifact_rewrite_cannot_mint_a_review() {
         run_review_push(&orch).await;
         assert_eq!(pending(&orch, "j-watch").await.len(), 1);
 
-        crate::issues::crud::resolve(
+        cairn_core::issues::crud::resolve(
             db,
             orch.services.clock.as_ref(),
             "i-rev",
@@ -859,7 +760,7 @@ async fn resolved_issue_artifact_rewrite_cannot_mint_a_review() {
         );
         assert!(pending(&orch, "j-watch").await.is_empty());
 
-        crate::issues::crud::unresolve(db, orch.services.clock.as_ref(), "i-rev")
+        cairn_core::issues::crud::unresolve(db, orch.services.clock.as_ref(), "i-rev")
             .await
             .unwrap();
         for (status, stamp) in [("active", 502), ("backlog", 503)] {
@@ -899,7 +800,10 @@ async fn work_idle_with_unconfirmed_create_pr_artifact_pushes_review() {
     insert_artifact(&db, "create-pr", 0).await;
     let orch = test_orchestrator(db);
 
-    super::review_push::evaluate_resume_gate(&orch, "i-rev", "j-prod").await;
+    cairn_core::internal::orchestrator::lifecycle::review_push::evaluate_resume_gate(
+        &orch, "i-rev", "j-prod",
+    )
+    .await;
     assert!(pending(&orch, "j-watch").await.is_empty());
 
     run_review_push(&orch).await;
@@ -931,9 +835,14 @@ async fn a_confirmed_plans_superseded_versions_are_not_reviewable() {
     let orch = test_orchestrator(db);
 
     assert_eq!(
-        super::review_push::review_artifact_ref(&orch.db.local, "prj", 7, "j-prod")
-            .await
-            .unwrap(),
+        cairn_core::internal::orchestrator::lifecycle::review_push::review_artifact_ref(
+            &orch.db.local,
+            "prj",
+            7,
+            "j-prod"
+        )
+        .await
+        .unwrap(),
         None,
         "a superseded unconfirmed version must not stand in for the confirmed latest"
     );
@@ -944,7 +853,7 @@ async fn a_confirmed_plans_superseded_versions_are_not_reviewable() {
         "a later trigger edge mints no review push for a confirmed plan"
     );
 
-    super::rearm_review_checks_on_startup(&orch).await;
+    cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
     assert!(
         pending(&orch, "j-watch").await.is_empty(),
         "the startup re-arm does not treat a confirmed plan as reviewable output"
@@ -958,14 +867,19 @@ async fn an_unconfirmed_latest_plan_version_is_the_reviewable_ref() {
     insert_plan_chain(&db, 5, &[]).await;
     let orch = test_orchestrator(db);
 
-    let super::review_push::ReviewableRef {
+    let cairn_core::internal::orchestrator::lifecycle::review_push::ReviewableRef {
         content_ref,
         fingerprint,
         ..
-    } = super::review_push::review_artifact_ref(&orch.db.local, "prj", 7, "j-prod")
-        .await
-        .unwrap()
-        .expect("an unconfirmed latest plan is reviewable");
+    } = cairn_core::internal::orchestrator::lifecycle::review_push::review_artifact_ref(
+        &orch.db.local,
+        "prj",
+        7,
+        "j-prod",
+    )
+    .await
+    .unwrap()
+    .expect("an unconfirmed latest plan is reviewable");
     assert_eq!(content_ref, "cairn://p/prj/7/1/builder/plan");
     assert_eq!(fingerprint, "artifact:5:50");
 
@@ -1428,12 +1342,12 @@ async fn transient_action_run_defers_then_blocked_fires() {
     assert_eq!(pending(&orch, "j-watch").await.len(), 1);
 }
 
-fn pr_node() -> crate::models::RecipeNode {
-    crate::models::RecipeNode {
+fn pr_node() -> cairn_core::models::RecipeNode {
+    cairn_core::models::RecipeNode {
         id: "pr".into(),
         name: "pr".into(),
-        node_type: crate::models::RecipeNodeType::Pr,
-        position: crate::models::NodePosition { x: 0.0, y: 0.0 },
+        node_type: cairn_core::models::RecipeNodeType::Pr,
+        position: cairn_core::models::NodePosition { x: 0.0, y: 0.0 },
         parent_id: None,
         trigger_config: None,
         agent_config: None,
@@ -1467,7 +1381,7 @@ async fn a_pr_action_reaching_its_gate_after_the_turn_end_wave_wakes_the_reviewe
     run_pr_open(&orch).await;
     assert!(pending(&orch, "j-watch").await.is_empty());
 
-    crate::execution::actions::complete_action_run(
+    cairn_core::execution::actions::complete_action_run(
         &orch,
         "ar-pr",
         &pr_node(),
@@ -1492,7 +1406,7 @@ async fn a_failed_action_run_with_reviewable_output_wakes_the_reviewer() {
     run_review_push(&orch).await;
     assert!(pending(&orch, "j-watch").await.is_empty());
 
-    let runtime = crate::workflow_host::runtime(&orch);
+    let runtime = cairn_core::internal::workflow_host::runtime(&orch);
     tokio::task::spawn_blocking(move || {
         cairn_workflow::advancement::mark_action_run_failed(&runtime, "ar-pr", "forge refused")
     })
@@ -1514,37 +1428,37 @@ async fn a_failed_action_run_with_reviewable_output_wakes_the_reviewer() {
 
 #[tokio::test]
 async fn turn_end_cancel_resolves_immediately_when_already_cancelled() {
-    use crate::orchestrator::TurnEndCancel;
+    use cairn_core::internal::orchestrator::TurnEndCancel;
     let cancel = TurnEndCancel::default();
     assert!(!cancel.is_cancelled());
-    cancel.cancel(crate::orchestrator::TurnEndCancelReason::IssueResolved);
+    cancel.cancel(cairn_core::internal::orchestrator::TurnEndCancelReason::IssueResolved);
     assert!(cancel.is_cancelled());
     let reason = tokio::time::timeout(std::time::Duration::from_secs(1), cancel.cancelled())
         .await
         .expect("an already-cancelled token resolves without blocking");
     assert_eq!(
         reason,
-        crate::orchestrator::TurnEndCancelReason::IssueResolved
+        cairn_core::internal::orchestrator::TurnEndCancelReason::IssueResolved
     );
 }
 
 #[tokio::test]
 async fn turn_end_cancel_wakes_a_parked_waiter() {
-    use crate::orchestrator::TurnEndCancel;
+    use cairn_core::internal::orchestrator::TurnEndCancel;
     let cancel = TurnEndCancel::default();
     let waiter = {
         let cancel = cancel.clone();
         cairn_common::task::spawn(async move { cancel.cancelled().await })
     };
     tokio::task::yield_now().await;
-    cancel.cancel(crate::orchestrator::TurnEndCancelReason::BranchAdvanced);
+    cancel.cancel(cairn_core::internal::orchestrator::TurnEndCancelReason::BranchAdvanced);
     let reason = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
         .await
         .expect("cancel wakes the parked waiter")
         .expect("the waiter task joins cleanly");
     assert_eq!(
         reason,
-        crate::orchestrator::TurnEndCancelReason::BranchAdvanced
+        cairn_core::internal::orchestrator::TurnEndCancelReason::BranchAdvanced
     );
 }
 
@@ -1565,7 +1479,7 @@ async fn cancel_turn_end_checks_signals_the_in_flight_token() {
 
     orch.cancel_turn_end_checks(
         "j-prod",
-        crate::orchestrator::TurnEndCancelReason::IssueResolved,
+        cairn_core::internal::orchestrator::TurnEndCancelReason::IssueResolved,
     );
     assert!(
         slot.is_cancelled(),
@@ -1573,23 +1487,23 @@ async fn cancel_turn_end_checks_signals_the_in_flight_token() {
     );
     assert_eq!(
         slot.cancel().cancelled().await,
-        crate::orchestrator::TurnEndCancelReason::IssueResolved,
+        cairn_core::internal::orchestrator::TurnEndCancelReason::IssueResolved,
         "the cause travels with the cancellation signal"
     );
     orch.cancel_turn_end_checks(
         "j-prod",
-        crate::orchestrator::TurnEndCancelReason::BranchAdvanced,
+        cairn_core::internal::orchestrator::TurnEndCancelReason::BranchAdvanced,
     );
     assert_eq!(
         slot.cancel().cancelled().await,
-        crate::orchestrator::TurnEndCancelReason::IssueResolved,
+        cairn_core::internal::orchestrator::TurnEndCancelReason::IssueResolved,
         "a later producer cannot overwrite the cause that cancelled the wave"
     );
 
     drop(slot);
     orch.cancel_turn_end_checks(
         "j-prod",
-        crate::orchestrator::TurnEndCancelReason::BranchAdvanced,
+        cairn_core::internal::orchestrator::TurnEndCancelReason::BranchAdvanced,
     );
     assert!(orch.try_begin_turn_end_checks("j-prod", "a-third").is_ok());
 }
@@ -1604,10 +1518,10 @@ async fn branch_advance_cancels_the_in_flight_review_suite() {
         .expect("claim the job's single-flight slot");
     assert!(!slot.is_cancelled());
 
-    crate::execution::checks::cancel_stale_review_on_branch_advance(
+    cairn_core::execution::checks::cancel_stale_review_on_branch_advance(
         &orch,
         "j-prod",
-        crate::execution::checks::BranchAdvance::Commit,
+        cairn_core::execution::checks::BranchAdvance::Commit,
     )
     .await;
     assert!(
@@ -1616,10 +1530,10 @@ async fn branch_advance_cancels_the_in_flight_review_suite() {
     );
 
     drop(slot);
-    crate::execution::checks::cancel_stale_review_on_branch_advance(
+    cairn_core::execution::checks::cancel_stale_review_on_branch_advance(
         &orch,
         "j-prod",
-        crate::execution::checks::BranchAdvance::Commit,
+        cairn_core::execution::checks::BranchAdvance::Commit,
     )
     .await;
     assert!(orch.try_begin_turn_end_checks("j-prod", "a-after").is_ok());
@@ -1631,15 +1545,15 @@ async fn a_base_replay_that_keeps_the_patch_keeps_the_wave_and_a_commit_withdraw
     seed(&db, "initial").await;
     attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
     let orch = test_orchestrator(db);
-    let kept = crate::execution::checks::BranchAdvance::BaseReplay {
-        comparison: crate::orchestrator::base_advance::ReplayComparison::Unchanged,
+    let kept = cairn_core::execution::checks::BranchAdvance::BaseReplay {
+        comparison: cairn_core::internal::orchestrator::base_advance::ReplayComparison::Unchanged,
     };
 
     let wave = orch
         .try_begin_turn_end_checks("j-prod", "a-kept")
         .expect("claim the wave's single-flight slot");
     for _ in 0..4 {
-        crate::execution::checks::cancel_stale_review_on_branch_advance(
+        cairn_core::execution::checks::cancel_stale_review_on_branch_advance(
             &orch,
             "j-prod",
             kept.clone(),
@@ -1658,9 +1572,9 @@ async fn a_base_replay_that_keeps_the_patch_keeps_the_wave_and_a_commit_withdraw
     );
 
     for advance in [
-        crate::execution::checks::BranchAdvance::Commit,
-        crate::execution::checks::BranchAdvance::BaseReplay {
-            comparison: crate::orchestrator::base_advance::ReplayComparison::Changed,
+        cairn_core::execution::checks::BranchAdvance::Commit,
+        cairn_core::execution::checks::BranchAdvance::BaseReplay {
+            comparison: cairn_core::internal::orchestrator::base_advance::ReplayComparison::Changed,
         },
     ] {
         let db = test_db().await;
@@ -1670,7 +1584,7 @@ async fn a_base_replay_that_keeps_the_patch_keeps_the_wave_and_a_commit_withdraw
         let wave = orch
             .try_begin_turn_end_checks("j-prod", "a-withdrawn")
             .expect("the slot is free");
-        crate::execution::checks::cancel_stale_review_on_branch_advance(
+        cairn_core::execution::checks::cancel_stale_review_on_branch_advance(
             &orch,
             "j-prod",
             advance.clone(),
@@ -1690,8 +1604,8 @@ async fn a_base_replay_that_keeps_the_patch_keeps_the_wave_and_a_commit_withdraw
 
 #[tokio::test]
 async fn unreadable_replay_keeps_the_wave_until_a_later_changed_comparison() {
-    use crate::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
-    use crate::orchestrator::base_advance::ReplayComparison;
+    use cairn_core::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
+    use cairn_core::internal::orchestrator::base_advance::ReplayComparison;
     let db = test_db().await;
     seed(&db, "initial").await;
     attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
@@ -1770,10 +1684,10 @@ async fn a_commit_supersedes_every_review_suite_on_the_same_branch() {
         .try_begin_turn_end_checks("j-other", "a-other")
         .unwrap();
 
-    crate::execution::checks::cancel_stale_review_on_branch_advance(
+    cairn_core::execution::checks::cancel_stale_review_on_branch_advance(
         &orch,
         "j-task",
-        crate::execution::checks::BranchAdvance::Commit,
+        cairn_core::execution::checks::BranchAdvance::Commit,
     )
     .await;
 
@@ -1796,10 +1710,10 @@ async fn a_commit_spares_a_same_named_branch_in_another_project() {
     let near = orch.try_begin_turn_end_checks("j-node", "a-near").unwrap();
     let far = orch.try_begin_turn_end_checks("j-far", "a-far").unwrap();
 
-    crate::execution::checks::cancel_stale_review_on_branch_advance(
+    cairn_core::execution::checks::cancel_stale_review_on_branch_advance(
         &orch,
         "j-task",
-        crate::execution::checks::BranchAdvance::Commit,
+        cairn_core::execution::checks::BranchAdvance::Commit,
     )
     .await;
 
@@ -1821,10 +1735,10 @@ async fn a_branchless_job_still_cancels_its_own_suite() {
     let own = orch
         .try_begin_turn_end_checks("j-unknown", "a-own")
         .unwrap();
-    crate::execution::checks::cancel_stale_review_on_branch_advance(
+    cairn_core::execution::checks::cancel_stale_review_on_branch_advance(
         &orch,
         "j-unknown",
-        crate::execution::checks::BranchAdvance::Commit,
+        cairn_core::execution::checks::BranchAdvance::Commit,
     )
     .await;
     assert!(own.is_cancelled());
@@ -1913,7 +1827,7 @@ async fn startup_rearm_recovers_the_wake_for_a_gated_job_that_ships_no_pr() {
     .unwrap();
     let orch = test_orchestrator(db);
 
-    super::rearm_review_checks_on_startup(&orch).await;
+    cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
 
     assert!(
         !wave_scheduled(&orch, "j-prod"),
@@ -1950,7 +1864,7 @@ async fn every_settled_status_is_a_rearm_candidate() {
         .unwrap();
         let orch = test_orchestrator(db);
 
-        super::rearm_review_checks_on_startup(&orch).await;
+        cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
 
         let pending = list_pending(&orch.db.local, "j-watch").await.unwrap();
         assert_eq!(
@@ -1988,7 +1902,10 @@ async fn a_detached_rearm_converges_and_stays_convergent_across_boots() {
 
     let first_waves = {
         let orch = orch.clone();
-        cairn_common::task::spawn(async move { super::rearm_review_checks_on_startup(&orch).await })
+        cairn_common::task::spawn(async move {
+            cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch)
+                .await
+        })
     }
     .await
     .expect("the background re-arm task runs to completion");
@@ -2003,7 +1920,8 @@ async fn a_detached_rearm_converges_and_stays_convergent_across_boots() {
         "a detached re-arm must reach the watcher exactly as a blocking one did"
     );
 
-    let second_waves = super::rearm_review_checks_on_startup(&orch).await;
+    let second_waves =
+        cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
     assert_eq!(
         second_waves, first_waves,
         "the candidate set is a function of stored state, not of how many boots ran"
@@ -2053,7 +1971,7 @@ async fn resolving_an_issue_cancels_its_jobs_turn_end_checks() {
         .expect("claim the builder job's slot");
     assert!(!slot.is_cancelled());
 
-    crate::execution::checks_turn_end::cancel_turn_end_checks_for_issue(
+    cairn_core::execution::checks_turn_end::cancel_turn_end_checks_for_issue(
         &orch,
         &orch.db.local,
         "i-rev",
@@ -2078,15 +1996,16 @@ async fn repeated_turn_ends_preserve_attempt_history_and_current_ordering() {
     seed(&db, "initial").await;
     let orch = test_orchestrator(db);
 
-    let owner = crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
+    let owner = cairn_core::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
         .expect("persist owner attempt");
-    crate::execution::checks_turn_end::transition_turn_end_attempt(
+    cairn_core::execution::checks_turn_end::transition_turn_end_attempt(
         &orch, "j-prod", &owner, "claimed", None,
     )
     .expect("claim owner");
-    let successor = crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
-        .expect("persist successor attempt");
-    crate::execution::checks_turn_end::transition_turn_end_attempt(
+    let successor =
+        cairn_core::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
+            .expect("persist successor attempt");
+    cairn_core::execution::checks_turn_end::transition_turn_end_attempt(
         &orch,
         "j-prod",
         &successor,
@@ -2108,7 +2027,7 @@ async fn repeated_turn_ends_preserve_attempt_history_and_current_ordering() {
     assert!(rows.contains(&(owner.clone(), "claimed".to_string())));
     assert!(rows.contains(&(successor.clone(), "superseded".to_string())));
     let current =
-        crate::execution::checks_turn_end::current_turn_end_attempt(&orch.db.local, "j-prod")
+        cairn_core::execution::checks_turn_end::current_turn_end_attempt(&orch.db.local, "j-prod")
             .await
             .unwrap()
             .unwrap();
@@ -2122,15 +2041,15 @@ async fn startup_reconciliation_terminalizes_every_moving_attempt_with_named_rea
     seed(&db, "initial").await;
     let orch = test_orchestrator(db);
     for state in ["requested", "claimed", "runtime_started", "submitted"] {
-        let id =
-            crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod").unwrap();
-        crate::execution::checks_turn_end::transition_turn_end_attempt(
+        let id = cairn_core::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
+            .unwrap();
+        cairn_core::execution::checks_turn_end::transition_turn_end_attempt(
             &orch, "j-prod", &id, state, None,
         )
         .unwrap();
     }
 
-    crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(&orch).await;
+    cairn_core::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(&orch).await;
 
     let rows = orch
         .db
@@ -2193,9 +2112,13 @@ async fn insert_shipping_builder(db: &LocalDb, job_id: &str) {
     attach_build_topology(db, job_id, NodeRole::Builder).await;
 }
 
-fn claimed_slot(orch: &Orchestrator, job_id: &str) -> (String, crate::orchestrator::TurnEndSlot) {
-    let id = crate::execution::checks_turn_end::request_turn_end_attempt(orch, job_id).unwrap();
-    crate::execution::checks_turn_end::transition_turn_end_attempt(
+fn claimed_slot(
+    orch: &Orchestrator,
+    job_id: &str,
+) -> (String, cairn_core::internal::orchestrator::TurnEndSlot) {
+    let id =
+        cairn_core::execution::checks_turn_end::request_turn_end_attempt(orch, job_id).unwrap();
+    cairn_core::execution::checks_turn_end::transition_turn_end_attempt(
         orch, job_id, &id, "claimed", None,
     )
     .unwrap();
@@ -2205,8 +2128,8 @@ fn claimed_slot(orch: &Orchestrator, job_id: &str) -> (String, crate::orchestrat
     (id, slot)
 }
 
-fn plan_at(head: &str) -> Arc<crate::execution::checks_turn_end::WavePlan> {
-    Arc::new(crate::execution::checks_turn_end::WavePlan {
+fn plan_at(head: &str) -> Arc<cairn_core::execution::checks_turn_end::WavePlan> {
+    Arc::new(cairn_core::execution::checks_turn_end::WavePlan {
         changed_paths: None,
         base_lint: None,
         capture: None,
@@ -2230,7 +2153,7 @@ async fn a_claim_write_failure_leaves_the_slot_free_and_the_attempt_failed() {
     insert_shipping_builder(&db, "j-claim-fault").await;
     let orch = test_orchestrator(db);
 
-    crate::execution::checks_turn_end::transition_faults::fail("j-claim-fault", "claimed", 1);
+    cairn_core::execution::checks_turn_end::transition_faults::fail("j-claim-fault", "claimed", 1);
     spawn_turn_end_checks(&orch, "j-claim-fault", None);
 
     assert!(
@@ -2274,7 +2197,7 @@ async fn an_abandoned_guard_never_overwrites_a_terminal_state() {
     seed(&db, "initial").await;
     let orch = test_orchestrator(db);
     let (id, slot) = claimed_slot(&orch, "j-prod");
-    crate::execution::checks_turn_end::transition_turn_end_attempt(
+    cairn_core::execution::checks_turn_end::transition_turn_end_attempt(
         &orch,
         "j-prod",
         &id,
@@ -2301,7 +2224,11 @@ async fn a_terminal_write_failure_still_releases_the_slot() {
     let orch = test_orchestrator(db);
     let (id, slot) = claimed_slot(&orch, "j-terminal-fault");
 
-    crate::execution::checks_turn_end::transition_faults::fail("j-terminal-fault", "completed", 3);
+    cairn_core::execution::checks_turn_end::transition_faults::fail(
+        "j-terminal-fault",
+        "completed",
+        3,
+    );
     slot.finish("completed", "check wave completed").await;
 
     assert!(!orch.turn_end_checks_in_flight("j-terminal-fault"));
@@ -2377,7 +2304,7 @@ async fn a_recovery_edge_leaves_a_running_wave_alone() {
     let orch = test_orchestrator(db);
     let (_wave, slot) = claimed_slot(&orch, "j-prod");
 
-    assert!(!super::review_push::spawn_review_wave_unless_in_flight(
+    assert!(!cairn_core::internal::orchestrator::lifecycle::review_push::spawn_review_wave_unless_in_flight(
         &orch, "j-prod"
     ));
 
@@ -2431,16 +2358,16 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
         Arc::new(DbState::new(Arc::new(db), search_index)),
         services,
         config_dir,
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
-    let plan = crate::execution::selection::CheckPlan {
+    let plan = cairn_core::execution::selection::CheckPlan {
         workspace_inputs_reusable: true,
         name: "rust-tests".into(),
         applies: true,
         command: "true".into(),
-        scope: crate::execution::selection::CheckScope::Full,
-        resource_class: crate::config::project_settings::CheckResourceClass::Shared,
+        scope: cairn_core::execution::selection::CheckScope::Full,
+        resource_class: cairn_core::config::project_settings::CheckResourceClass::Shared,
         verdict_environment_names: Vec::new(),
         verdict_platforms: Vec::new(),
         reuse_refusal: None,
@@ -2452,7 +2379,7 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
     };
     let checks: std::collections::HashMap<
         String,
-        crate::config::project_settings::CheckCommand,
+        cairn_core::config::project_settings::CheckCommand,
     > = serde_yaml::from_str(
         "{rust-tests: {command: 'true', policy: advisory}, api: {command: 'true', policy: gate}}",
     )
@@ -2460,21 +2387,21 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
     let plans: Vec<_> = ["rust-tests", "api", "undeclared"]
         .into_iter()
         .map(|name| {
-            let plan = crate::execution::selection::CheckPlan {
+            let plan = cairn_core::execution::selection::CheckPlan {
                 name: name.into(),
                 ..plan.clone()
             };
             (plan, "input".to_string())
         })
         .collect();
-    let gates = crate::execution::checks_turn_end::GateLanes::of(&plans, &checks);
+    let gates = cairn_core::execution::checks_turn_end::GateLanes::of(&plans, &checks);
     assert_eq!(
         [&[][..], &[0], &[1], &[2], &[0, 1]].map(|recorded| gates.any_of(recorded)),
         [false, false, true, true, true],
         "a recorded group moves a gate by its members; a lane no contract declares counts as one"
     );
     let board =
-        crate::execution::checks_turn_end::review_wave_board(&orch, "j-prod", &plans, &gates);
+        cairn_core::execution::checks_turn_end::review_wave_board(&orch, "j-prod", &plans, &gates);
     let check_changes = || {
         sink.events
             .lock()
@@ -2512,7 +2439,7 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
 async fn only_a_create_pr_artifact_hands_a_job_off() {
     let db = test_db().await;
     seed(&db, "initial").await;
-    use super::review_push::job_has_handed_off;
+    use cairn_core::internal::orchestrator::lifecycle::review_push::job_has_handed_off;
     assert!(!job_has_handed_off(&db, "j-prod").await.unwrap());
     insert_plan_chain(&db, 1, &[]).await;
     assert!(
@@ -2542,18 +2469,18 @@ async fn submit_head(
     orch: &Orchestrator,
     head: &str,
     carried_from: Option<String>,
-) -> crate::merge_requests::submission::SubmitOutcome {
+) -> cairn_core::merge_requests::submission::SubmitOutcome {
     let head = head.to_string();
     orch.db
         .local
         .write(move |conn| {
             let (head, carried_from) = (head.clone(), carried_from.clone());
             Box::pin(async move {
-                crate::merge_requests::submission::submit_published_head_conn(
+                cairn_core::merge_requests::submission::submit_published_head_conn(
                     conn,
                     "j-prod",
                     &head,
-                    &crate::merge_requests::submission::Provenance {
+                    &cairn_core::merge_requests::submission::Provenance {
                         carried_from,
                         ..Default::default()
                     },
@@ -2586,7 +2513,7 @@ async fn a_gated_builder_is_announced_once_per_submission() {
         "an open PR with no submission is not reviewable"
     );
 
-    crate::execution::actions::complete_action_run(
+    cairn_core::execution::actions::complete_action_run(
         &orch,
         "ar-pr",
         &pr_node(),
@@ -2691,7 +2618,7 @@ async fn a_resting_delivery_builder_is_rearmed_every_boot_without_a_duplicate_re
     assert!(rearm_candidates(&orch)
         .await
         .contains(&"j-prod".to_string()));
-    super::rearm_review_checks_on_startup(&orch).await;
+    cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
     let first: Vec<Push> = pending(&orch, "j-watch")
         .await
         .into_iter()
@@ -2717,7 +2644,7 @@ async fn a_resting_delivery_builder_is_rearmed_every_boot_without_a_duplicate_re
             .contains(&"j-prod".to_string()),
         "the resting builder is a candidate on every boot"
     );
-    super::rearm_review_checks_on_startup(&orch).await;
+    cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
     assert!(pending(&orch, "j-watch")
         .await
         .iter()

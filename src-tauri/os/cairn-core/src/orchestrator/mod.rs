@@ -101,8 +101,9 @@ pub(crate) use store_lock::branch_preparation_operation;
 pub use store_lock::describe_preparation_wait;
 use store_lock::summarize_bounded;
 pub use store_lock::BatchAdmission;
-#[cfg(test)]
-pub(crate) use store_lock::BranchAdmissionRefusal;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use store_lock::BranchAdmissionRefusal;
 pub use store_lock::BranchReservation;
 pub(crate) use store_lock::BranchWritePermit;
 #[cfg(test)]
@@ -1158,7 +1159,8 @@ impl TurnEndCancel {
         &self.inner.attempt_id
     }
 
-    pub(crate) fn cancel(&self, reason: TurnEndCancelReason) {
+    #[doc(hidden)]
+    pub fn cancel(&self, reason: TurnEndCancelReason) {
         if self
             .inner
             .reason
@@ -1176,7 +1178,8 @@ impl TurnEndCancel {
         }
     }
 
-    fn is_cancelled(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_cancelled(&self) -> bool {
         self.inner.reason.load(Ordering::SeqCst) != NOT_CANCELLED
     }
 
@@ -1196,7 +1199,8 @@ impl TurnEndCancel {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    pub(crate) async fn cancelled(&self) -> TurnEndCancelReason {
+    #[doc(hidden)]
+    pub async fn cancelled(&self) -> TurnEndCancelReason {
         loop {
             if let Some(reason) =
                 TurnEndCancelReason::from_discriminant(self.inner.reason.load(Ordering::SeqCst))
@@ -1207,7 +1211,8 @@ impl TurnEndCancel {
         }
     }
 
-    pub(crate) fn set_runtime_status(
+    #[doc(hidden)]
+    pub fn set_runtime_status(
         &self,
         attempt_id: &str,
         plan: Arc<crate::execution::checks_turn_end::WavePlan>,
@@ -1277,7 +1282,8 @@ pub(crate) const TURN_END_ABANDONED_REASON: &str =
 const TURN_END_TERMINAL_WRITE_ATTEMPTS: u32 = 3;
 
 impl TurnEndSlot {
-    pub(crate) fn cancel(&self) -> &TurnEndCancel {
+    #[doc(hidden)]
+    pub fn cancel(&self) -> &TurnEndCancel {
         &self.cancel
     }
 
@@ -1289,7 +1295,8 @@ impl TurnEndSlot {
         self.cancel.is_cancelled()
     }
 
-    pub(crate) async fn finish(mut self, state: &str, reason: &str) {
+    #[doc(hidden)]
+    pub async fn finish(mut self, state: &str, reason: &str) {
         self.settled = true;
         let short = &self.job_id[..self.job_id.len().min(8)];
         let mut attempt = 1;
@@ -1415,11 +1422,12 @@ pub struct Orchestrator {
     #[doc(hidden)]
     pub park_slots: Arc<crate::orchestrator::lifecycle::ParkSlots>,
     pub quiesce: Arc<crate::teardown::QuiesceGate>,
-    pub(crate) turn_end_tails: Arc<crate::orchestrator::lifecycle::TurnEndTails>,
+    #[doc(hidden)]
+    pub turn_end_tails: Arc<crate::orchestrator::lifecycle::TurnEndTails>,
     pub(crate) permission_waiters: Arc<crate::authorization::permission::PermissionWaiters>,
     pub(crate) steerable_calls: Arc<crate::runs::batches::open_calls::SteerableCalls>,
-    pub(crate) resolution_responses:
-        Arc<Mutex<HashMap<String, Option<crate::transitions::Resolution>>>>,
+    #[doc(hidden)]
+    pub resolution_responses: Arc<Mutex<HashMap<String, Option<crate::transitions::Resolution>>>>,
     pub approval_keys: Arc<crate::approvals_client::ApprovalKeys>,
     pub(crate) page_renders: Arc<crate::pages::RenderSlots>,
     pub host_scratch: Arc<crate::scratch::residences::ResidenceState>,
@@ -1476,7 +1484,8 @@ pub struct Orchestrator {
     pub(crate) mcp_binary_path: String,
     pub jj_binary_path: String,
     pub config_dir: PathBuf,
-    pub(crate) automatic_compute_budget: std::time::Duration,
+    #[doc(hidden)]
+    pub automatic_compute_budget: std::time::Duration,
     build_service_runtime: Arc<
         Mutex<HashMap<String, crate::orchestrator::build_services::BuildServiceRuntimeDiagnostic>>,
     >,
@@ -2650,7 +2659,8 @@ impl Orchestrator {
         }
     }
 
-    fn end_turn_end_checks(&self, job_id: &str, owner: &TurnEndCancel) -> bool {
+    #[doc(hidden)]
+    pub fn end_turn_end_checks(&self, job_id: &str, owner: &TurnEndCancel) -> bool {
         let released = {
             let mut map = self
                 .turn_end_checks_in_flight
@@ -3531,7 +3541,8 @@ impl Orchestrator {
         });
     }
 
-    pub(crate) fn collect_warm_if_needed(&self) -> Vec<String> {
+    #[doc(hidden)]
+    pub fn collect_warm_if_needed(&self) -> Vec<String> {
         self.collect_warm(crate::agent_process::gc::SpawnRoom::NextProcess)
     }
 
@@ -3576,10 +3587,8 @@ impl Orchestrator {
         self.automatic_compute_budget
     }
 
-    pub(crate) fn collect_warm(
-        &self,
-        spawn_room: crate::agent_process::gc::SpawnRoom,
-    ) -> Vec<String> {
+    #[doc(hidden)]
+    pub fn collect_warm(&self, spawn_room: crate::agent_process::gc::SpawnRoom) -> Vec<String> {
         let Some(gc) = self.warm_gc.as_ref().cloned() else {
             return Vec::new();
         };
@@ -3594,7 +3603,8 @@ impl Orchestrator {
         plan.walk(|run_id| self.retire_for_memory(run_id))
     }
 
-    pub(crate) fn evict_one_warm_unit(
+    #[doc(hidden)]
+    pub fn evict_one_warm_unit(
         &self,
         unit_holders: &std::collections::HashSet<String>,
     ) -> Option<String> {
@@ -3611,7 +3621,7 @@ impl Orchestrator {
     }
 
     fn retire_for_memory(&self, run_id: &str) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         crate::agent_process::gc::test_hooks::before_warm_eviction_stop(&self.db.local, run_id);
         let short = &run_id[..run_id.len().min(8)];
         match lifecycle::retire_unowned_idle(self, run_id, lifecycle::RetireGrounds::MemoryPressure)
@@ -4188,9 +4198,6 @@ impl Orchestrator {
         });
     }
 }
-
-#[cfg(test)]
-mod detach_tests;
 
 #[cfg(test)]
 pub(crate) mod launch_coverage_tests;

@@ -574,7 +574,8 @@ impl PhaseClock {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeCheckStatus {
-    pub(crate) job_id: String,
+    #[doc(hidden)]
+    pub job_id: String,
     pub(crate) request_id: Option<String>,
     #[serde(skip)]
     pub(crate) pin_bump_suite: Option<String>,

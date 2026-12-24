@@ -9,7 +9,8 @@ use cairn_vcs::jj::{RecoveryCoordinates, RecoveryScope, RepairVerdict, StoreVali
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-pub(crate) const BUDGET_AUTOMATIC: &str = "automatic";
+#[doc(hidden)]
+pub const BUDGET_AUTOMATIC: &str = "automatic";
 pub(crate) const BUDGET_EXPLICIT: &str = "explicit";
 
 const REPAIR_ALLOWANCE: Duration = Duration::from_secs(20);
@@ -92,8 +93,9 @@ fn write_marker(store: &Path, entries: &[UnrecordedRecovery]) -> Result<(), Stri
         .map_err(|error| format!("write the unrecorded-recovery marker: {error}"))
 }
 
-#[cfg(test)]
-pub(crate) fn forget_process_state_for_test() {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn forget_process_state_for_test() {
     UNRECORDED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -122,7 +124,8 @@ pub struct RecoveryRecord {
     pub(crate) id: String,
     pub(crate) project_id: String,
     pub(crate) store_path: String,
-    pub(crate) scope: RecoveryScope,
+    #[doc(hidden)]
+    pub scope: RecoveryScope,
     pub(crate) phase: String,
     pub(crate) budget_class: String,
     pub(crate) principal: Option<String>,
@@ -280,7 +283,8 @@ fn record_from_row(
     })
 }
 
-pub(crate) async fn record_recoveries(
+#[doc(hidden)]
+pub async fn record_recoveries(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -428,7 +432,8 @@ async fn load(
     .map_err(|error| format!("load branch recoveries: {error}"))
 }
 
-pub(crate) async fn fences(db: &LocalDb, store: &Path) -> Result<Vec<RecoveryRecord>, String> {
+#[doc(hidden)]
+pub async fn fences(db: &LocalDb, store: &Path) -> Result<Vec<RecoveryRecord>, String> {
     load(
         db,
         "store_path = ?1 AND status = 'fenced' ORDER BY created_at",
@@ -437,6 +442,7 @@ pub(crate) async fn fences(db: &LocalDb, store: &Path) -> Result<Vec<RecoveryRec
     .await
 }
 
+#[doc(hidden)]
 pub async fn refuse_if_fenced(
     db: &LocalDb,
     store: &Path,

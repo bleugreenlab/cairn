@@ -54,7 +54,8 @@ impl SubmitOutcome {
         }
     }
 
-    pub(crate) fn recorded(&self) -> Option<&Submission> {
+    #[doc(hidden)]
+    pub fn recorded(&self) -> Option<&Submission> {
         match self {
             Self::Submitted(Submit::Recorded(submission)) => Some(submission.as_ref()),
             _ => None,
@@ -63,11 +64,16 @@ impl SubmitOutcome {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Provenance {
-    pub(crate) publish_attempt_id: Option<String>,
-    pub(crate) carried_from: Option<String>,
-    pub(crate) base_oid: Option<String>,
-    pub(crate) synced_artifact_id: Option<String>,
+#[doc(hidden)]
+pub struct Provenance {
+    #[doc(hidden)]
+    pub publish_attempt_id: Option<String>,
+    #[doc(hidden)]
+    pub carried_from: Option<String>,
+    #[doc(hidden)]
+    pub base_oid: Option<String>,
+    #[doc(hidden)]
+    pub synced_artifact_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +128,8 @@ async fn context(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<Cont
     }))
 }
 
-pub(crate) async fn submit_published_head_conn(
+#[doc(hidden)]
+pub async fn submit_published_head_conn(
     conn: &TrackedConnection,
     job_id: &str,
     published_head: &str,

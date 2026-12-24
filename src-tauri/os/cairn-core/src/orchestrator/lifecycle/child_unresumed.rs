@@ -36,25 +36,30 @@ pub(crate) struct RunEvidence {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Refusals {
-    pub(crate) count: i64,
+#[doc(hidden)]
+pub struct Refusals {
+    #[doc(hidden)]
+    pub count: i64,
     pub(crate) newest_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UnresumedChild {
+#[doc(hidden)]
+pub struct UnresumedChild {
     pub(crate) issue_id: String,
     pub(crate) issue_uri: String,
     pub(crate) node_uri: String,
     pub(crate) episode: Episode,
     pub(crate) run: Option<RunEvidence>,
-    pub(crate) refusals: Refusals,
+    #[doc(hidden)]
+    pub refusals: Refusals,
     pub(crate) resume_hold: Option<(String, String)>,
     pub(crate) given_up_reason: String,
 }
 
 impl UnresumedChild {
-    pub(crate) fn fingerprint(&self) -> String {
+    #[doc(hidden)]
+    pub fn fingerprint(&self) -> String {
         match &self.resume_hold {
             Some((id, _)) => format!("{}:held:{id}", self.episode.turn_id),
             None => self.episode.turn_id.clone(),
@@ -65,7 +70,8 @@ impl UnresumedChild {
         unresumed_push_key(&self.node_uri)
     }
 
-    pub(crate) fn render(&self, now: i64) -> String {
+    #[doc(hidden)]
+    pub fn render(&self, now: i64) -> String {
         if let Some((_, description)) = &self.resume_hold {
             return format!(
                 "Child `{}` has unfinished work, and {} is still open. {} Its restart resume is held: {description}",
@@ -320,7 +326,8 @@ struct Candidate {
     node_uri: String,
 }
 
-pub(crate) async fn unresumed_children(
+#[doc(hidden)]
+pub async fn unresumed_children(
     db: &LocalDb,
     claimed: &HashSet<String>,
 ) -> Result<Vec<UnresumedChild>, String> {
@@ -464,12 +471,16 @@ async fn withdraw_settled(db: &LocalDb, standing: &[UnresumedChild]) -> Result<u
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct UnresumedSweep {
-    pub(crate) told: Vec<(String, Vec<String>)>,
-    pub(crate) withdrawn: usize,
+#[doc(hidden)]
+pub struct UnresumedSweep {
+    #[doc(hidden)]
+    pub told: Vec<(String, Vec<String>)>,
+    #[doc(hidden)]
+    pub withdrawn: usize,
 }
 
-pub(crate) async fn sweep_unresumed_in(
+#[doc(hidden)]
+pub async fn sweep_unresumed_in(
     db: &LocalDb,
     claimed: &HashSet<String>,
 ) -> Result<UnresumedSweep, String> {

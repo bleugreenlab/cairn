@@ -3355,7 +3355,7 @@ mod tests {
         for case in ["handoff", "ended", "running"] {
             let (db, orch) = persistent_codex_turn(&format!("codex-tail-wait-{case}"), "").await;
             let _requests = register_goal_provider(&orch);
-            orch.turn_end_tails.run_on_lanes();
+            orch.turn_end_tails.set_inline(false);
             let identity = orch.process_state.capture_process_identity("r").unwrap();
             let owner = orch
                 .process_state
@@ -3449,7 +3449,7 @@ mod tests {
         use crate::orchestrator::lifecycle::test_hooks::{self, Seam};
         use std::time::{Duration, Instant};
         let (db, orch) = persistent_codex_turn("codex-reader-tail-held", "").await;
-        orch.turn_end_tails.run_on_lanes();
+        orch.turn_end_tails.set_inline(false);
         let (arrived_tx, arrived) = std::sync::mpsc::channel::<Instant>();
         let (release, release_rx) = std::sync::mpsc::channel::<()>();
         let (arrived_tx, release_rx) = (Mutex::new(arrived_tx), Mutex::new(release_rx));
@@ -3525,7 +3525,7 @@ mod tests {
         for case in ["recovers", "never_finishes"] {
             let (db, orch) = persistent_codex_turn(&format!("codex-tail-retry-{case}"), "").await;
             let _requests = register_goal_provider(&orch);
-            orch.turn_end_tails.run_on_lanes();
+            orch.turn_end_tails.set_inline(false);
             let failing = match case {
                 "recovers" => {
                     orch.turn_end_tails.inject_failure("missing_return", 1);

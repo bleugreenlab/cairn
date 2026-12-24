@@ -1,6 +1,13 @@
-use super::*;
-use crate::orchestrator::conflict_session::{load_active_session, ConflictSession};
-use std::path::PathBuf;
+use cairn_core::internal::orchestrator::base_advance::preparation::{
+    prepare_branch, ConflictRecord, PreparationPurpose, PreparationRefusal, PreparationRequest,
+    PreparedBranch,
+};
+use cairn_core::internal::orchestrator::base_advance::replay_requests::*;
+use cairn_core::internal::orchestrator::{self, conflict_session, Orchestrator};
+use cairn_core_base::storage::LocalDb;
+use orchestrator::conflict_session::{load_active_session, ConflictSession};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tempfile::TempDir;
 
 const LIST: &str = "list.txt";
@@ -103,7 +110,7 @@ fn build_repository(repo: &Path) {
         .unwrap();
     }
     let git = |args: &[&str]| {
-        let out = crate::env::git()
+        let out = cairn_core::internal::env::git()
             .args(args)
             .current_dir(repo)
             .output()
@@ -189,7 +196,7 @@ async fn replay_harness(bin: &str, name: &str, base_files: &[(&str, &str)]) -> R
         )),
         Arc::new(TestServicesBuilder::new().build()),
         fx.home.clone(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin)
@@ -429,7 +436,7 @@ async fn take_committed_tip_lands_over_an_integrated_main_resolution() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_refused_heal_is_its_own_condition_and_an_identical_repeat_is_refused() {
-    use crate::orchestrator::base_advance::preparation::tests::{refuse_heal, REFUSED_HEALED_TIP};
+    use orchestrator::base_advance::preparation::testing::{refuse_heal, REFUSED_HEALED_TIP};
     let bin = jj_or_skip!();
     let (r, d1, resolved) = same_spot_resolution(&bin, "heal-refused.db").await;
     refuse_heal(&r.fx.store, true);
@@ -527,9 +534,9 @@ fn conflicting(session: &ConflictSession) -> Vec<&str> {
 
 async fn set_merge_mode(r: &Replay) {
     let main = cairn_core_base::jj::bookmark_commit(&r.fx.jj, &r.fx.store, "main").unwrap();
-    crate::orchestrator::catch_up::set(
+    orchestrator::catch_up::set(
         &r.db,
-        crate::orchestrator::catch_up::SetCatchUpMode {
+        orchestrator::catch_up::SetCatchUpMode {
             project_id: "proj-1",
             store: &r.fx.store,
             bookmark: BRANCH,
@@ -686,7 +693,7 @@ async fn a_deferred_round_of_a_recovered_request_is_served_by_its_own_server() {
     let bin = jj_or_skip!();
     let (r, x, resolved) = resolved_at_x(&bin, "deferred-round.db", false).await;
     let y = main_moves_to_y(&r);
-    super::tests::defer_increments(&r.fx.store);
+    defer_increments(&r.fx.store);
     conflict_session::queue_replay_request(
         &r.db,
         "proj-1",

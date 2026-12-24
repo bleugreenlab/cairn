@@ -7,11 +7,14 @@ use cairn_db::turso::params;
 
 pub(crate) const DEAD_AIR_SETTLE_SECS: i64 = 60;
 
-pub(crate) const ESCALATE_BASE_SECS: i64 = 2 * 60 * 60;
+#[doc(hidden)]
+pub const ESCALATE_BASE_SECS: i64 = 2 * 60 * 60;
 
-pub(crate) const OPERATOR_AFTER_SECS: i64 = 8 * 60 * 60;
+#[doc(hidden)]
+pub const OPERATOR_AFTER_SECS: i64 = 8 * 60 * 60;
 
-pub(crate) const DEFER_MAX_SECS: i64 = 7 * 24 * 60 * 60;
+#[doc(hidden)]
+pub const DEFER_MAX_SECS: i64 = 7 * 24 * 60 * 60;
 
 pub(crate) const DEAD_AIR_EVENT: &str = "dead_air_rung";
 
@@ -404,7 +407,8 @@ pub(crate) async fn claim_operator(
     Ok(true)
 }
 
-pub(crate) async fn defer_conn(
+#[doc(hidden)]
+pub async fn defer_conn(
     conn: &TrackedConnection,
     job_id: &str,
     until: i64,

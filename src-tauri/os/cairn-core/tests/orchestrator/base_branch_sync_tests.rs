@@ -1,19 +1,36 @@
-use super::*;
-
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
+use cairn_core::internal::orchestrator::base_advance::{
+    load_tracked_base_branches, merge_origin_into_branch,
+    preparation::{prepare_branch, PreparationPurpose, PreparationRequest},
+    publish_managed_branch,
+};
+use cairn_core::internal::orchestrator::base_branch_sync::{
+    drive, fast_forward_now, fast_forward_sync_failure, fetch_origin_serialized, known_drift,
+    lost_ref_race_is_settled, poll_project, poll_project_within, read_ref, short, stale_reason,
+    sync, with_fetch_lock, BaseBranchSyncRegistry, BranchSync, FetchRecord, Phase, Source,
+    SyncError,
+};
+use cairn_core::internal::orchestrator::{BatchAdmission, Orchestrator, OrchestratorBuilder};
+use cairn_core::internal::SurfacePorts;
+use cairn_core::surface_testing::OutsideResolutionReads;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::{MockGitClient, TestServicesBuilder};
 use cairn_core_base::services::GitClient;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
+use chrono::{DateTime, Utc};
 
 const OLD: &str = "086a7e5f0000000000000000000000000000000a";
 const NEW: &str = "9e77a2750000000000000000000000000000000b";
 
 #[test]
 fn the_poll_starts_from_the_catch_up_both_boot_schedules_share() {
-    const ORCHESTRATOR: &str = include_str!("mod.rs");
+    const ORCHESTRATOR: &str = include_str!("../../src/orchestrator/mod.rs");
     assert_eq!(
         ORCHESTRATOR.matches("spawn_base_branch_poll(").count(),
         1,
@@ -46,18 +63,15 @@ fn real_jj_orchestrator(db: LocalDb) -> Orchestrator {
         .build()
 }
 
-fn test_orchestrator_builder(
-    db: LocalDb,
-    git: Arc<dyn GitClient>,
-) -> crate::orchestrator::OrchestratorBuilder {
-    test_orchestrator_builder_with(db, git, crate::surface_testing::surface_ports())
+fn test_orchestrator_builder(db: LocalDb, git: Arc<dyn GitClient>) -> OrchestratorBuilder {
+    test_orchestrator_builder_with(db, git, cairn_core::surface_testing::surface_ports())
 }
 
 fn test_orchestrator_builder_with(
     db: LocalDb,
     git: Arc<dyn GitClient>,
-    ports: crate::surface_ports::SurfacePorts,
-) -> crate::orchestrator::OrchestratorBuilder {
+    ports: SurfacePorts,
+) -> OrchestratorBuilder {
     let config_dir = tempfile::tempdir().unwrap().keep();
     let db_state = Arc::new(DbState::new(
         Arc::new(db),
@@ -66,113 +80,6 @@ fn test_orchestrator_builder_with(
     let mut services = TestServicesBuilder::new().build();
     services.git = git;
     Orchestrator::builder(db_state, Arc::new(services), config_dir, ports)
-}
-
-#[derive(Default)]
-pub(crate) struct OutsideResolutionReads {
-    reads: std::sync::Mutex<Vec<(String, String)>>,
-}
-
-impl OutsideResolutionReads {
-    pub(crate) fn surface_ports(self: &Arc<Self>) -> crate::surface_ports::SurfacePorts {
-        crate::surface_ports::SurfacePorts {
-            pr: self.clone(),
-            ..crate::surface_testing::surface_ports()
-        }
-    }
-
-    pub(crate) async fn expect_read(&self, project_id: &str, branch: &str) {
-        let wanted = (project_id.to_string(), branch.to_string());
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            if self.reads.lock().unwrap().contains(&wanted) {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the sync never asked for outside resolutions on {wanted:?}; it asked for {:?}",
-                self.reads.lock().unwrap()
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }
-}
-
-impl crate::merge_requests::port::PrPort for OutsideResolutionReads {
-    fn handle_pr_node<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a crate::models::ActionRun,
-        _: std::collections::HashMap<String, serde_json::Value>,
-    ) -> futures_util::future::BoxFuture<'a, Result<crate::merge_requests::port::PrOpened, String>>
-    {
-        crate::surface_testing::tripped("pull-request", "handle_pr_node")
-    }
-
-    fn open_pr_for_job<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a LocalDb,
-        _: &'a str,
-        _: &'a str,
-        _: Option<&'a str>,
-        _: &'a str,
-        _: Option<&'a str>,
-        _: &'a str,
-        _: Option<&'a str>,
-    ) -> futures_util::future::BoxFuture<'a, Result<crate::merge_requests::port::PrOpened, String>>
-    {
-        crate::surface_testing::tripped("pull-request", "open_pr_for_job")
-    }
-
-    fn refresh_pr_for_job<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, Result<crate::models::PrCache, String>> {
-        crate::surface_testing::tripped("pull-request", "refresh_pr_for_job")
-    }
-
-    fn merge_pr_for_job<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a str,
-        _: Option<String>,
-        _: Option<crate::merge_requests::resolution::PrResolutionAttribution>,
-        _: Option<crate::merge_requests::resolution::MergePrecondition>,
-    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
-        crate::surface_testing::tripped("pull-request", "merge_pr_for_job")
-    }
-
-    fn close_pr_for_job<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a str,
-        _: Option<crate::merge_requests::resolution::PrResolutionAttribution>,
-    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
-        crate::surface_testing::tripped("pull-request", "close_pr_for_job")
-    }
-
-    fn pr_publish_input_revision<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a crate::models::ActionRun,
-    ) -> futures_util::future::BoxFuture<'a, Result<Option<String>, String>> {
-        crate::surface_testing::tripped("pull-request", "pr_publish_input_revision")
-    }
-
-    fn observe_external_resolutions<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        project_id: &'a str,
-        branch: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, ()> {
-        self.reads
-            .lock()
-            .unwrap()
-            .push((project_id.to_string(), branch.to_string()));
-        Box::pin(async {})
-    }
 }
 
 async fn seed_project(db: &LocalDb, id: &str, repo_path: &str) {
@@ -404,7 +311,7 @@ async fn a_failed_poll_keeps_the_last_successful_check_time() {
     git.expect_ls_remote_branches()
         .returning(|_, _, _| Err("git ls-remote origin refs/heads/main failed: offline".into()));
     let orch = test_orchestrator(db, Arc::new(git));
-    let registry = &orch.base_branch_sync;
+    let registry = orch.base_branch_sync();
     registry.record_check(
         "proj",
         "main",
@@ -415,7 +322,7 @@ async fn a_failed_poll_keeps_the_last_successful_check_time() {
 
     poll_project(&orch, "proj", Path::new("/repo"), &["main".to_string()]).await;
 
-    let state = orch.base_branch_sync.snapshot("proj", "main").unwrap();
+    let state = orch.base_branch_sync().snapshot("proj", "main").unwrap();
     assert_eq!(state.checked_at, Some(at(100)));
     assert_eq!(state.remote_tip.as_deref(), Some(OLD));
     let error = state.last_error.unwrap();
@@ -444,7 +351,7 @@ async fn a_check_that_outlives_its_budget_is_recorded_as_failed() {
     )
     .await;
 
-    let state = orch.base_branch_sync.snapshot("proj", "main").unwrap();
+    let state = orch.base_branch_sync().snapshot("proj", "main").unwrap();
     assert_eq!(state.checked_at, None);
     let error = state.last_error.unwrap();
     assert_eq!(error.phase, Phase::Check);
@@ -466,7 +373,7 @@ async fn a_project_without_origin_is_recorded_as_such() {
     poll_project(&orch, "proj", Path::new("/repo"), &["main".to_string()]).await;
 
     assert!(
-        orch.base_branch_sync
+        orch.base_branch_sync()
             .snapshot("proj", "main")
             .unwrap()
             .no_origin
@@ -623,7 +530,7 @@ async fn a_recorded_fetch_failure_is_a_check_error() {
     .await
     .unwrap_err();
     assert!(error.contains("offline"));
-    let state = orch.base_branch_sync.snapshot("proj", "main").unwrap();
+    let state = orch.base_branch_sync().snapshot("proj", "main").unwrap();
     assert_eq!(state.checked_at, None);
     assert_eq!(state.last_error.unwrap().phase, Phase::Check);
 }
@@ -701,7 +608,7 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
     seed_job(&db, "child", CHILD, PARENT).await;
 
     assert_eq!(
-        crate::orchestrator::base_advance::load_tracked_base_branches(&db, "proj-parent", "main")
+        load_tracked_base_branches(&db, "proj-parent", "main")
             .await
             .unwrap(),
         vec![PARENT.to_string()],
@@ -734,7 +641,7 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
     );
     let landed = git_stdout(&clone, &["rev-parse", "HEAD"]);
 
-    let registry = &orch.base_branch_sync;
+    let registry = orch.base_branch_sync();
     registry.record_tip(
         "proj-parent",
         PARENT,
@@ -789,7 +696,6 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
         "the parent's move must not replay the child eagerly"
     );
 
-    use crate::orchestrator::base_advance::preparation::{prepare_branch, PreparationRequest};
     let request = PreparationRequest::for_run("proj-parent", CHILD, Some("child".to_string()));
     let prepared = prepare_branch(&orch, request)
         .await
@@ -928,13 +834,7 @@ impl PublishedParent {
     }
 
     async fn publish(&self) -> Result<(), String> {
-        crate::orchestrator::base_advance::publish_managed_branch(
-            &self.orch,
-            &self.store,
-            PARENT,
-            crate::orchestrator::BatchAdmission::None,
-        )
-        .await
+        publish_managed_branch(&self.orch, &self.store, PARENT, BatchAdmission::None).await
     }
 }
 
@@ -944,7 +844,7 @@ async fn a_prepared_replay_of_a_published_parent_is_published_over_its_old_tip()
         eprintln!("skipping: jj not resolvable");
         return;
     };
-    let registry = &f.orch.base_branch_sync;
+    let registry = f.orch.base_branch_sync();
     poll_project(
         &f.orch,
         "proj-parent",
@@ -969,9 +869,6 @@ async fn a_prepared_replay_of_a_published_parent_is_published_over_its_old_tip()
         "main's move must not replay the parent eagerly"
     );
 
-    use crate::orchestrator::base_advance::preparation::{
-        prepare_branch, PreparationPurpose, PreparationRequest,
-    };
     let request = PreparationRequest::new(
         "proj-parent",
         PARENT,
@@ -1014,7 +911,7 @@ async fn a_prepared_replay_of_a_published_parent_is_published_over_its_old_tip()
     );
     assert_eq!(
         f.orch
-            .base_branch_sync
+            .base_branch_sync()
             .snapshot("proj-parent", PARENT)
             .and_then(|state| state.last_error),
         None,
@@ -1028,10 +925,9 @@ async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
         eprintln!("skipping: jj not resolvable");
         return;
     };
-    use crate::orchestrator::base_advance::preparation::{prepare_branch, PreparationRequest};
     let f = &f;
     let carry = |expected_base: String| async move {
-        let sync = f.orch.base_branch_sync.snapshot("proj-parent", "main");
+        let sync = f.orch.base_branch_sync().snapshot("proj-parent", "main");
         assert_eq!(
             cairn_core_base::jj::default_base_commit(&f.jj, &f.store, "main")
                 .unwrap()
@@ -1223,10 +1119,9 @@ async fn merge_origin_combines_a_diverged_branch_without_rewriting_either_side()
         .await
         .unwrap();
 
-    let answer =
-        crate::orchestrator::base_advance::merge_origin_into_branch(&f.orch, "proj-parent", PARENT)
-            .await
-            .unwrap_or_else(|error| panic!("the merge was refused: {error}"));
+    let answer = merge_origin_into_branch(&f.orch, "proj-parent", PARENT)
+        .await
+        .unwrap_or_else(|error| panic!("the merge was refused: {error}"));
     let merge = f.store_tip();
     assert!(
         answer.contains("the store and origin now agree"),
@@ -1279,7 +1174,7 @@ async fn publishing_takes_an_outside_fast_forward_first() {
         return;
     };
     let outside = f.push_outside(PARENT, "outside.rs");
-    let registry = &f.orch.base_branch_sync;
+    let registry = f.orch.base_branch_sync();
     registry.record_tip(
         "proj-parent",
         PARENT,

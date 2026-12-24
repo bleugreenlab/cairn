@@ -15,9 +15,11 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-pub(crate) const EXPLICIT_REPLAY_BUDGET: Duration = Duration::from_secs(60);
+#[doc(hidden)]
+pub const EXPLICIT_REPLAY_BUDGET: Duration = Duration::from_secs(60);
 
-pub(crate) const EXPLICIT_STEP_MINIMUM: Duration = Duration::from_secs(1);
+#[doc(hidden)]
+pub const EXPLICIT_STEP_MINIMUM: Duration = Duration::from_secs(1);
 
 const REPLAY_ATTEMPTS: u32 = 3;
 
@@ -167,17 +169,28 @@ pub async fn latest_integration_refusal(
         .transpose()
 }
 
-struct ExplicitReplay<'a> {
-    job_id: &'a str,
-    branch: &'a str,
-    expected_fingerprint: Option<&'a str>,
-    take_committed_tip: bool,
-    drop_incoming_reason: Option<&'a str>,
-    withdrawal: Option<cairn_core_base::jj::IntegrationWithdrawal>,
-    budget: Duration,
-    step_minimum: Duration,
-    recovered: Option<PendingReplayRequest>,
-    increment_from: Option<&'a str>,
+#[doc(hidden)]
+pub struct ExplicitReplay<'a> {
+    #[doc(hidden)]
+    pub job_id: &'a str,
+    #[doc(hidden)]
+    pub branch: &'a str,
+    #[doc(hidden)]
+    pub expected_fingerprint: Option<&'a str>,
+    #[doc(hidden)]
+    pub take_committed_tip: bool,
+    #[doc(hidden)]
+    pub drop_incoming_reason: Option<&'a str>,
+    #[doc(hidden)]
+    pub withdrawal: Option<cairn_core_base::jj::IntegrationWithdrawal>,
+    #[doc(hidden)]
+    pub budget: Duration,
+    #[doc(hidden)]
+    pub step_minimum: Duration,
+    #[doc(hidden)]
+    pub recovered: Option<PendingReplayRequest>,
+    #[doc(hidden)]
+    pub increment_from: Option<&'a str>,
 }
 
 enum Settle {
@@ -204,7 +217,7 @@ struct Budget {
     minimum: Duration,
     steps: std::sync::Mutex<Vec<BudgetStep>>,
     coordinate: std::sync::Mutex<Option<(String, String)>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     elapsed_offset: std::sync::Mutex<Duration>,
 }
 
@@ -223,7 +236,7 @@ impl Budget {
             minimum,
             steps: Default::default(),
             coordinate: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             elapsed_offset: Default::default(),
         }
     }
@@ -325,7 +338,7 @@ impl Budget {
 
     fn admit(&self, branch: &str, step: &str) -> Result<Duration, String> {
         let left = self.deadline.saturating_duration_since(Instant::now());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         let left = left.saturating_sub(*self.elapsed_offset.lock().unwrap());
         if left < self.minimum {
             return Err(format!(
@@ -343,7 +356,8 @@ impl Budget {
     }
 }
 
-async fn replay(
+#[doc(hidden)]
+pub async fn replay(
     orch: &Orchestrator,
     db: &LocalDb,
     ask: &ExplicitReplay<'_>,
@@ -360,7 +374,8 @@ async fn replay(
     }
 }
 
-async fn replay_receipt(db: &LocalDb, request: &PendingReplayRequest) -> String {
+#[doc(hidden)]
+pub async fn replay_receipt(db: &LocalDb, request: &PendingReplayRequest) -> String {
     let (intent, bookmark, id) = (
         request.intent_id.clone(),
         request.bookmark.clone(),
@@ -611,8 +626,6 @@ async fn replay_attempt(
                 planned.base.clone(),
             ));
             placed = Some(planned.placed.clone());
-            #[cfg(test)]
-            tests::after_carry_plan(&store, attempt);
             if marker.is_none() {
                 marker = Some(
                     accept(
@@ -1291,10 +1304,12 @@ fn serving() -> &'static std::sync::Mutex<std::collections::HashSet<(String, Str
     SERVING.get_or_init(Default::default)
 }
 
-struct ServingClaim((String, String));
+#[doc(hidden)]
+pub struct ServingClaim((String, String));
 
 impl ServingClaim {
-    fn take(store_key: &str, bookmark: &str) -> Option<Self> {
+    #[doc(hidden)]
+    pub fn take(store_key: &str, bookmark: &str) -> Option<Self> {
         let key = (store_key.to_string(), bookmark.to_string());
         let claimed = serving()
             .lock()
@@ -1588,8 +1603,8 @@ async fn plan_take_committed_tip(
         &proof,
         matches!(&proof.outcome, Ok(RestoreProof::Assessed(_))),
     );
-    #[cfg(test)]
-    tests::after_budgeted_assessment(store, budget);
+    #[cfg(any(test, feature = "test-utils"))]
+    after_budgeted_assessment(store, budget);
     let proof = proof.outcome.map_err(|error| {
         if cairn_core_base::jj::is_jj_timeout_error(&error) {
             PlanStop::Answer(format!(
@@ -1882,8 +1897,8 @@ async fn increment_round(
         child.id
     );
     let admitted = budget.admit(branch, "the following round");
-    #[cfg(test)]
-    let admitted = if tests::increment_deferred(store) {
+    #[cfg(any(test, feature = "test-utils"))]
+    let admitted = if increment_deferred(store) {
         Err(String::new())
     } else {
         admitted
@@ -2150,10 +2165,47 @@ async fn load_replay_project(db: &LocalDb, job_id: &str) -> Result<ReplayProject
     .ok_or_else(|| "This node has no project repository to replay against.".to_string())
 }
 
-#[cfg(test)]
-#[path = "replay_requests_tests.rs"]
-mod tests;
+#[cfg(any(test, feature = "test-utils"))]
+use std::collections::HashSet;
+#[cfg(any(test, feature = "test-utils"))]
+use std::path::PathBuf;
+#[cfg(any(test, feature = "test-utils"))]
+use std::sync::{Mutex, OnceLock};
 
-#[cfg(test)]
-#[path = "replay_requests_corpus.rs"]
-mod corpus;
+#[cfg(any(test, feature = "test-utils"))]
+fn deferred_increments() -> &'static Mutex<HashSet<PathBuf>> {
+    static DEFERRED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    DEFERRED.get_or_init(Default::default)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn defer_increments(store: &Path) {
+    deferred_increments()
+        .lock()
+        .unwrap()
+        .insert(store.to_path_buf());
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn increment_deferred(store: &Path) -> bool {
+    deferred_increments().lock().unwrap().contains(store)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn exhausted_assessments() -> &'static Mutex<HashSet<PathBuf>> {
+    static STORES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    STORES.get_or_init(Default::default)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn after_budgeted_assessment(store: &Path, budget: &Budget) {
+    if exhausted_assessments().lock().unwrap().contains(store) {
+        let mut steps = budget.steps.lock().unwrap();
+        let step = steps.last_mut().unwrap();
+        step.elapsed = Duration::from_millis(59_900);
+        step.deterministic = step.elapsed;
+        *budget.elapsed_offset.lock().unwrap() = Duration::from_secs(60);
+    }
+}

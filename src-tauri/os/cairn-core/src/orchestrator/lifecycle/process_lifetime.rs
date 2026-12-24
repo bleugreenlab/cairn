@@ -21,7 +21,8 @@ pub(crate) const WORK_IN_PROCESS_SQL: &str =
                   AND l.provider_turn_id = j.current_turn_id
                   AND l.state = 'recovery_claimed'))";
 
-pub(crate) const TASK_RETURN_GRACE_SECS: u64 = 300;
+#[doc(hidden)]
+pub const TASK_RETURN_GRACE_SECS: u64 = 300;
 
 #[derive(Debug)]
 struct LifetimeFacts {

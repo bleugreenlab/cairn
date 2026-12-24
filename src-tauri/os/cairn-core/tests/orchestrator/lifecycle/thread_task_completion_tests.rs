@@ -1,11 +1,13 @@
-use super::transition_to_warm_state;
-use super::warm_completion_tests::{register_warm_process, test_orchestrator};
-use crate::models::{
+use cairn_core::internal::orchestrator::lifecycle::transition_to_warm_state;
+use cairn_core::internal::orchestrator::lifecycle::warm_completion_tests::{
+    register_warm_process, test_orchestrator,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::models::{
     ContextNodeConfig, CreateThread, DelegatedWorkPacket, ExecutionSnapshot, JobStatus,
     NodePosition, RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType, RecipeSnapshot,
     RecipeTrigger, TriggerContext, TriggerType, TurnEndReason,
 };
-use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
@@ -346,11 +348,11 @@ async fn unblock_turns(orch: &Orchestrator) -> i64 {
 }
 
 fn reconcile(orch: &Orchestrator) {
-    crate::runs::queries::reconcile_stale_runs(
+    cairn_core::runs::queries::reconcile_stale_runs(
         orch,
         orch.services.emitter.as_ref(),
         STALE_BOOT_AT,
-        &crate::agent_process::orphan::RecordingProcessTable::default(),
+        &cairn_session::agent_process::orphan::RecordingProcessTable::default(),
     );
 }
 
@@ -363,6 +365,7 @@ async fn thread_task_completion_resumes_parked_thread_once() {
     };
     seed(&db, ParentHead::Parked, &[task]).await;
     let orch = test_orchestrator(db);
+    orch.turn_end_tails.set_inline(true);
     register_warm_process(&orch, "run-j-task", Some("j-task"));
     orch.process_state
         .set_current_turn_id("run-j-task", Some("turn-j-task"));
@@ -414,11 +417,12 @@ async fn parked_parent_keeps_its_seat_through_its_resume_when_its_task_completes
         .await
         .unwrap();
     let orch = test_orchestrator(db);
-    orch.update_settings(crate::models::UpdateSettings {
+    orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(1),
         ..Default::default()
     })
     .unwrap();
+    orch.turn_end_tails.set_inline(true);
     register_warm_process(&orch, "run-j-task", Some("j-task"));
     orch.process_state
         .set_current_turn_id("run-j-task", Some("turn-j-task"));
@@ -456,11 +460,11 @@ async fn parked_parent_keeps_its_seat_through_its_resume_when_its_task_completes
         Some("launch_refused"),
         "a resume that did not launch releases its marker"
     );
-    let state = crate::execution::queue::read(&orch).await.unwrap();
+    let state = cairn_core::execution::queue::read(&orch).await.unwrap();
     let host = state.item(EXECUTION).unwrap();
     assert_eq!(
         host.activity,
-        crate::execution::queue::Activity::Dormant,
+        cairn_core::execution::queue::Activity::Dormant,
         "a stalled marker reads as nothing in flight"
     );
     assert_eq!(
@@ -473,7 +477,7 @@ async fn parked_parent_keeps_its_seat_through_its_resume_when_its_task_completes
         None,
         "never reads as queued"
     );
-    crate::execution::queue::tests::assert_job_facts(
+    cairn_core::execution::queue::testing::assert_job_facts(
         &orch.db.local,
         EXECUTION,
         "after the refused resume released its marker",
@@ -506,13 +510,13 @@ async fn thread_session_never_derives_complete() {
         .local
         .read(|conn| {
             Box::pin(async move {
-                crate::execution::advancement::recompute_job_status_conn(conn, SESSION).await
+                cairn_core::execution::advancement::recompute_job_status_conn(conn, SESSION).await
             })
         })
         .await
         .unwrap();
     assert_eq!(direct, JobStatus::Idle);
-    crate::execution::advancement::recompute_job(&orch, SESSION).unwrap();
+    cairn_core::execution::advancement::recompute_job(&orch, SESSION).unwrap();
     assert_eq!(status(&orch, SESSION).await, "idle");
 
     orch.db
@@ -525,7 +529,7 @@ async fn thread_session_never_derives_complete() {
         ))
         .await
         .unwrap();
-    crate::execution::advancement::recompute_job(&orch, SESSION).unwrap();
+    cairn_core::execution::advancement::recompute_job(&orch, SESSION).unwrap();
     assert_eq!(status(&orch, SESSION).await, "running");
 }
 
@@ -535,7 +539,7 @@ async fn child_thread_session_stays_liveness_only() {
     let orch = test_orchestrator(db);
     let mut sessions = Vec::new();
     for name in ["roadmap", "spinoff"] {
-        let thread = crate::threads::crud::create(
+        let thread = cairn_core::threads::crud::create(
             &orch.db.local,
             CreateThread {
                 parent_thread_id: None,
@@ -623,7 +627,7 @@ async fn child_thread_session_stays_liveness_only() {
         .await
         .unwrap();
 
-    crate::execution::advancement::recompute_execution_jobs(&orch, EXECUTION).unwrap();
+    cairn_core::execution::advancement::recompute_execution_jobs(&orch, EXECUTION).unwrap();
 
     assert_eq!(
         status(&orch, &child_session).await,
@@ -848,7 +852,7 @@ async fn repair_cancels_a_task_whose_last_turn_was_interrupted() {
     reconcile(&orch);
     assert_eq!(status(&orch, "j-deck").await, "cancelled");
 
-    crate::execution::advancement::recompute_execution_jobs(&orch, EXECUTION).unwrap();
+    cairn_core::execution::advancement::recompute_execution_jobs(&orch, EXECUTION).unwrap();
     assert_eq!(
         status(&orch, "j-deck").await,
         "cancelled",

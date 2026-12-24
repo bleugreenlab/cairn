@@ -1,6 +1,3 @@
-#[cfg(test)]
-pub(super) use crate::execution::review_verdicts::REPLAY_PREDECESSOR_SQL;
-
 use crate::execution::review_verdicts::replay_invariant_head;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{run_db_blocking, DbError, RowExt};
@@ -33,7 +30,8 @@ fn issue_for_attention_by_job(
     .flatten()
 }
 
-pub(crate) async fn record_bounded_rearm_lookup_failure(
+#[doc(hidden)]
+pub async fn record_bounded_rearm_lookup_failure(
     orch: &Orchestrator,
     job_id: &str,
     diagnostic: &str,
@@ -163,11 +161,13 @@ fn job_ships_a_pr(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
     })
 }
 
-pub(crate) fn spawn_turn_end_checks(orch: &Orchestrator, job_id: &str, turn_id: Option<&str>) {
+#[doc(hidden)]
+pub fn spawn_turn_end_checks(orch: &Orchestrator, job_id: &str, turn_id: Option<&str>) {
     arm_review_wave(orch, job_id, WaveTrigger::TurnEnd(turn_id));
 }
 
-pub(crate) fn spawn_review_wave_unless_in_flight(orch: &Orchestrator, job_id: &str) -> bool {
+#[doc(hidden)]
+pub fn spawn_review_wave_unless_in_flight(orch: &Orchestrator, job_id: &str) -> bool {
     if orch.turn_end_checks_in_flight(job_id) {
         log::debug!(
             "review wave for job {}: one is already in flight; its release arms any successor",
@@ -457,7 +457,8 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
     .await;
 }
 
-pub(crate) async fn evaluate_resume_gate(orch: &Orchestrator, issue_id: &str, job_id: &str) {
+#[doc(hidden)]
+pub async fn evaluate_resume_gate(orch: &Orchestrator, issue_id: &str, job_id: &str) {
     let db = match cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id).await {
         Ok(db) => db,
         Err(error) => {
@@ -540,7 +541,8 @@ pub(crate) async fn resolve_producing_job_for_issue(
     .map_err(|e| e.to_string())
 }
 
-pub(super) fn resolve_producing_job_sql() -> String {
+#[doc(hidden)]
+pub fn resolve_producing_job_sql() -> String {
     format!(
         "SELECT j.id FROM jobs j
           WHERE j.issue_id = ?1
@@ -738,7 +740,8 @@ pub async fn rearm_one_bounded_failed_review(orch: &Orchestrator) -> bool {
     spawn_review_wave_unless_in_flight(orch, &candidate.job_id)
 }
 
-pub(super) const DORMANT_INFRA_RETRY_COOLDOWN_SECONDS: i64 = 5 * 60;
+#[doc(hidden)]
+pub const DORMANT_INFRA_RETRY_COOLDOWN_SECONDS: i64 = 5 * 60;
 
 pub(super) async fn release_head_suppression_on_fact_change(
     orch: &Orchestrator,
@@ -769,11 +772,14 @@ pub(super) async fn release_head_suppression_on_fact_change(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct BoundedRearmCandidate {
-    pub(super) job_id: String,
+#[doc(hidden)]
+pub struct BoundedRearmCandidate {
+    #[doc(hidden)]
+    pub job_id: String,
     pub(super) tree_hash: String,
     pub(super) input_hash: String,
-    pub(super) ran_at: i64,
+    #[doc(hidden)]
+    pub ran_at: i64,
     pub(super) check_name: String,
     pub(super) failure_kind: String,
     pub(super) environment_fingerprint: String,
@@ -805,7 +811,8 @@ pub(super) async fn bounded_rearm_candidate(
     Ok(None)
 }
 
-pub(super) async fn bounded_rearm_candidates(
+#[doc(hidden)]
+pub async fn bounded_rearm_candidates(
     dbs: &cairn_core_base::db::DbState,
 ) -> Result<Vec<BoundedRearmCandidate>, String> {
     let mut candidates = Vec::new();
@@ -821,7 +828,8 @@ pub(super) async fn bounded_rearm_candidates(
 }
 
 // WHY: The planner lacks statistics; CROSS JOIN keeps the search rooted in unresolved issues.
-pub(super) const BOUNDED_REARM_CANDIDATES_SQL: &str = concat!(
+#[doc(hidden)]
+pub const BOUNDED_REARM_CANDIDATES_SQL: &str = concat!(
     "WITH live_job AS (
                         SELECT j.id AS job_id, j.issue_id AS issue_id, j.branch AS branch
                           FROM issues i
@@ -1088,7 +1096,8 @@ pub(super) async fn bounded_candidate_is_due(
         .is_some_and(|facts| facts != current_facts))
 }
 
-pub(super) fn capacity_relief_is_due(occupancy: &cairn_fleet::occupancy::MachineOccupancy) -> bool {
+#[doc(hidden)]
+pub fn capacity_relief_is_due(occupancy: &cairn_fleet::occupancy::MachineOccupancy) -> bool {
     match occupancy {
         cairn_fleet::occupancy::MachineOccupancy::Idle => true,
         cairn_fleet::occupancy::MachineOccupancy::Predicted(forecast) => forecast.relief_ms == 0,
@@ -1114,7 +1123,8 @@ async fn rearm_candidate_jobs(
 }
 
 // WHY: CROSS JOIN keeps the statistics-free planner from driving this lookup over all jobs.
-pub(super) fn rearm_candidate_jobs_sql() -> String {
+#[doc(hidden)]
+pub fn rearm_candidate_jobs_sql() -> String {
     format!(
         "SELECT j.id, j.issue_id FROM issues i
           CROSS JOIN jobs j INDEXED BY idx_jobs_issue_id ON j.issue_id = i.id
@@ -1406,9 +1416,12 @@ fn wake_review_recipients(orch: &Orchestrator, recipients: &[String]) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReviewableRef {
-    pub(crate) content_ref: String,
-    pub(crate) fingerprint: String,
+#[doc(hidden)]
+pub struct ReviewableRef {
+    #[doc(hidden)]
+    pub content_ref: String,
+    #[doc(hidden)]
+    pub fingerprint: String,
     pub(crate) written_by_job_id: Option<String>,
     pub(crate) output_name: Option<String>,
     pub(crate) awaits_confirmation: bool,
@@ -1632,7 +1645,8 @@ async fn open_pr_review_arm(
     Ok(Some((content_ref, fingerprint)))
 }
 
-pub(crate) async fn review_artifact_ref(
+#[doc(hidden)]
+pub async fn review_artifact_ref(
     db: &cairn_core_base::storage::LocalDb,
     project_key: &str,
     number: i32,
@@ -1729,7 +1743,8 @@ async fn artifact_ref(
     ))
 }
 
-pub(crate) async fn job_has_handed_off(
+#[doc(hidden)]
+pub async fn job_has_handed_off(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) -> Result<bool, String> {
@@ -1750,7 +1765,8 @@ pub(super) fn handed_off_sql() -> String {
     )
 }
 
-pub(super) fn review_artifact_ref_sql() -> String {
+#[doc(hidden)]
+pub fn review_artifact_ref_sql() -> String {
     format!(
         "{select}
           WHERE a.job_id = ?1
@@ -1761,7 +1777,8 @@ pub(super) fn review_artifact_ref_sql() -> String {
     )
 }
 
-pub(super) fn parked_gate_ref_sql() -> String {
+#[doc(hidden)]
+pub fn parked_gate_ref_sql() -> String {
     format!(
         "{select}
           WHERE a.job_id = ?1

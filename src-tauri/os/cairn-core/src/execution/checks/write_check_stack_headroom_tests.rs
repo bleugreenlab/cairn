@@ -4,7 +4,7 @@ use super::*;
 use crate::fleet::CoreFleetExt as _;
 use crate::fleet::DispatchFleetExt as _;
 use crate::runs::branch::BranchResolution;
-use crate::stack_headroom::within_budget;
+use crate::stack_headroom::{assert_state, within_budget};
 use cairn_common::executor_protocol::ExecutorMessage;
 use cairn_core_base::db::DbState;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
@@ -47,14 +47,6 @@ fn a_write_check_submission_fits_in_half_a_default_stack() {
     within_budget("write-check submission", move || {
         submission(bin, home, repo, base, sealed)
     });
-}
-
-pub(crate) fn assert_state(name: &str, limit: usize, future: &impl std::future::Future) {
-    let bytes = std::mem::size_of_val(future);
-    assert!(
-        bytes <= limit,
-        "{name} holds {bytes} bytes of future state (limit {limit})"
-    );
 }
 
 #[test]

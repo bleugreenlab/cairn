@@ -8,15 +8,18 @@ use sha2::{Digest, Sha256};
 use cairn_core_base::jj::{ComputePhase, ReplayCostObservation, REPLAY_ENGINE_VERSION};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-pub(crate) const EVIDENCE_VERSION: u32 = 1;
+#[doc(hidden)]
+pub const EVIDENCE_VERSION: u32 = 1;
 
-const SAMPLES_KEPT_PER_PROJECT: i64 = 500;
+#[doc(hidden)]
+pub const SAMPLES_KEPT_PER_PROJECT: i64 = 500;
 
 const COMPARABLE_SAMPLES: i64 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum BudgetClass {
+#[doc(hidden)]
+pub enum BudgetClass {
     Explicit,
     Background,
 }
@@ -56,7 +59,8 @@ impl ReplayMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "detail")]
-pub(crate) enum CostOutcome {
+#[doc(hidden)]
+pub enum CostOutcome {
     Installed,
     AlreadyCurrent,
     Conflicted,
@@ -90,38 +94,65 @@ impl CostOutcome {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PhaseTimings {
-    pub(crate) proof_ms: Option<u64>,
-    pub(crate) capture_ms: Option<u64>,
-    pub(crate) compute_ms: Option<u64>,
-    pub(crate) install_ms: Option<u64>,
-    pub(crate) export_ms: Option<u64>,
-    pub(crate) total_ms: u64,
+#[doc(hidden)]
+pub struct PhaseTimings {
+    #[doc(hidden)]
+    pub proof_ms: Option<u64>,
+    #[doc(hidden)]
+    pub capture_ms: Option<u64>,
+    #[doc(hidden)]
+    pub compute_ms: Option<u64>,
+    #[doc(hidden)]
+    pub install_ms: Option<u64>,
+    #[doc(hidden)]
+    pub export_ms: Option<u64>,
+    #[doc(hidden)]
+    pub total_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayCostEvidence {
-    pub(crate) version: u32,
-    pub(crate) engine_version: u32,
-    pub(crate) build: Option<String>,
-    pub(crate) recorded_at: i64,
-    pub(crate) host: Option<String>,
-    pub(crate) load1: Option<f64>,
-    pub(crate) branch: String,
-    pub(crate) head: String,
-    pub(crate) base_branch: String,
-    pub(crate) base: String,
-    pub(crate) mode: ReplayMode,
-    pub(crate) budget_class: BudgetClass,
-    pub(crate) resolution: String,
-    pub(crate) observed: ReplayCostObservation,
-    pub(crate) phases: PhaseTimings,
-    pub(crate) budget_ms: u64,
-    pub(crate) compute_allowance_ms: Option<u64>,
-    pub(crate) outcome: CostOutcome,
-    pub(crate) failure_phase: Option<String>,
+    #[doc(hidden)]
+    pub version: u32,
+    #[doc(hidden)]
+    pub engine_version: u32,
+    #[doc(hidden)]
+    pub build: Option<String>,
+    #[doc(hidden)]
+    pub recorded_at: i64,
+    #[doc(hidden)]
+    pub host: Option<String>,
+    #[doc(hidden)]
+    pub load1: Option<f64>,
+    #[doc(hidden)]
+    pub branch: String,
+    #[doc(hidden)]
+    pub head: String,
+    #[doc(hidden)]
+    pub base_branch: String,
+    #[doc(hidden)]
+    pub base: String,
+    #[doc(hidden)]
+    pub mode: ReplayMode,
+    #[doc(hidden)]
+    pub budget_class: BudgetClass,
+    #[doc(hidden)]
+    pub resolution: String,
+    #[doc(hidden)]
+    pub observed: ReplayCostObservation,
+    #[doc(hidden)]
+    pub phases: PhaseTimings,
+    #[doc(hidden)]
+    pub budget_ms: u64,
+    #[doc(hidden)]
+    pub compute_allowance_ms: Option<u64>,
+    #[doc(hidden)]
+    pub outcome: CostOutcome,
+    #[doc(hidden)]
+    pub failure_phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) diagnostic: Option<String>,
+    #[doc(hidden)]
+    pub diagnostic: Option<String>,
 }
 
 impl ReplayCostEvidence {
@@ -136,47 +167,76 @@ impl ReplayCostEvidence {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutKey {
-    pub(crate) project_id: String,
-    pub(crate) store_path: String,
-    pub(crate) branch: String,
-    pub(crate) head: String,
-    pub(crate) base_branch: String,
-    pub(crate) base: String,
-    pub(crate) mode: ReplayMode,
-    pub(crate) resolution: String,
-    pub(crate) engine_version: u32,
+    #[doc(hidden)]
+    pub project_id: String,
+    #[doc(hidden)]
+    pub store_path: String,
+    #[doc(hidden)]
+    pub branch: String,
+    #[doc(hidden)]
+    pub head: String,
+    #[doc(hidden)]
+    pub base_branch: String,
+    #[doc(hidden)]
+    pub base: String,
+    #[doc(hidden)]
+    pub mode: ReplayMode,
+    #[doc(hidden)]
+    pub resolution: String,
+    #[doc(hidden)]
+    pub engine_version: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimeoutBlocker {
-    pub(crate) key: TimeoutKey,
-    pub(crate) phase: Option<ComputePhase>,
-    pub(crate) compute_ms: u64,
-    pub(crate) allowance_ms: u64,
-    pub(crate) budget_ms: u64,
-    pub(crate) observed: ReplayCostObservation,
-    pub(crate) build: Option<String>,
-    pub(crate) host: Option<String>,
-    pub(crate) recorded_at: i64,
+    #[doc(hidden)]
+    pub key: TimeoutKey,
+    #[doc(hidden)]
+    pub phase: Option<ComputePhase>,
+    #[doc(hidden)]
+    pub compute_ms: u64,
+    #[doc(hidden)]
+    pub allowance_ms: u64,
+    #[doc(hidden)]
+    pub budget_ms: u64,
+    #[doc(hidden)]
+    pub observed: ReplayCostObservation,
+    #[doc(hidden)]
+    pub build: Option<String>,
+    #[doc(hidden)]
+    pub host: Option<String>,
+    #[doc(hidden)]
+    pub recorded_at: i64,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ExplicitCost {
-    pub(crate) started: Instant,
-    pub(crate) budget: Duration,
-    pub(crate) take_committed_tip: bool,
-    pub(crate) drop_incoming: bool,
+#[doc(hidden)]
+pub struct ExplicitCost {
+    #[doc(hidden)]
+    pub started: Instant,
+    #[doc(hidden)]
+    pub budget: Duration,
+    #[doc(hidden)]
+    pub take_committed_tip: bool,
+    #[doc(hidden)]
+    pub drop_incoming: bool,
 }
 
 pub(crate) const MATERIALLY_LONGER: Duration = super::replay_requests::EXPLICIT_STEP_MINIMUM;
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Attempt<'a> {
-    pub(crate) head: Option<&'a str>,
-    pub(crate) base: Option<&'a str>,
-    pub(crate) mode: Option<ReplayMode>,
-    pub(crate) resolution: Option<&'a str>,
-    pub(crate) allowance: Option<Duration>,
+#[doc(hidden)]
+pub struct Attempt<'a> {
+    #[doc(hidden)]
+    pub head: Option<&'a str>,
+    #[doc(hidden)]
+    pub base: Option<&'a str>,
+    #[doc(hidden)]
+    pub mode: Option<ReplayMode>,
+    #[doc(hidden)]
+    pub resolution: Option<&'a str>,
+    #[doc(hidden)]
+    pub allowance: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,7 +247,8 @@ pub enum Eligibility {
 }
 
 impl TimeoutBlocker {
-    pub(crate) fn eligibility(&self, attempt: &Attempt) -> Eligibility {
+    #[doc(hidden)]
+    pub fn eligibility(&self, attempt: &Attempt) -> Eligibility {
         let key = &self.key;
         if key.engine_version != REPLAY_ENGINE_VERSION {
             return Eligibility::Different(format!(
@@ -237,7 +298,8 @@ impl TimeoutBlocker {
     }
 }
 
-pub(crate) fn resolution_fingerprint(
+#[doc(hidden)]
+pub fn resolution_fingerprint(
     take_committed_tip: bool,
     drop_incoming: bool,
     carry: Option<&cairn_core_base::jj::ResolutionCarry>,
@@ -295,7 +357,8 @@ fn store_key(store: &Path) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_pre_rebase_refusal(
+#[doc(hidden)]
+pub async fn record_pre_rebase_refusal(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -342,7 +405,8 @@ pub(crate) async fn record_pre_rebase_refusal(
     record_sample(db, project_id, store, &evidence).await
 }
 
-pub(crate) async fn record_sample(
+#[doc(hidden)]
+pub async fn record_sample(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -397,7 +461,8 @@ pub(crate) async fn record_sample(
     .map_err(|error| format!("record replay cost sample: {error}"))
 }
 
-pub(crate) type StoredSample = Result<ReplayCostEvidence, String>;
+#[doc(hidden)]
+pub type StoredSample = Result<ReplayCostEvidence, String>;
 
 fn parse_sample(json: &str) -> StoredSample {
     let value: serde_json::Value =
@@ -478,7 +543,8 @@ pub async fn engine_samples(db: &LocalDb, project_id: &str) -> Result<Vec<Stored
     .await
 }
 
-pub(crate) async fn record_blocker(db: &LocalDb, blocker: &TimeoutBlocker) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn record_blocker(db: &LocalDb, blocker: &TimeoutBlocker) -> Result<(), String> {
     let json = serde_json::to_string(blocker).map_err(|error| error.to_string())?;
     let key = blocker.key.clone();
     let recorded_at = blocker.recorded_at;
@@ -516,7 +582,8 @@ pub(crate) async fn record_blocker(db: &LocalDb, blocker: &TimeoutBlocker) -> Re
     .map_err(|error| format!("record replay timeout blocker: {error}"))
 }
 
-pub(crate) async fn matching_blocker(
+#[doc(hidden)]
+pub async fn matching_blocker(
     db: &LocalDb,
     key: &TimeoutKey,
     allowance: Duration,
@@ -567,9 +634,9 @@ pub(crate) async fn matching_blocker(
         resolution: Some(&key.resolution),
         allowance: Some(allowance),
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     {
-        use super::preparation::tests::{observe_replay, ReplayAdmissionObservation};
+        use super::preparation::testing::{observe_replay, ReplayAdmissionObservation};
         let candidates: Vec<_> = rows
             .iter()
             .filter_map(|json| serde_json::from_str::<TimeoutBlocker>(json).ok())
@@ -977,7 +1044,3 @@ pub fn render_cost_section(
     out.push('\n');
     out
 }
-
-#[cfg(test)]
-#[path = "replay_cost_tests.rs"]
-mod tests;

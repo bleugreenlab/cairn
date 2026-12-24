@@ -1,45 +1,13 @@
-use super::*;
-use crate::orchestrator::base_advance::load_reconcile_quarantine;
-use crate::orchestrator::base_advance::preparation::tests::{
-    git, harness_or_skip, Harness, BRANCH, JOB,
+use cairn_core::internal::orchestrator::base_advance::preparation::{
+    prepare_branch, PreparationPurpose, PreparationRefusal, PreparationRequest,
 };
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
-
-type Hook = Box<dyn FnMut(u32) + Send>;
-
-fn hooks() -> &'static Mutex<HashMap<PathBuf, Hook>> {
-    static HOOKS: OnceLock<Mutex<HashMap<PathBuf, Hook>>> = OnceLock::new();
-    HOOKS.get_or_init(Default::default)
-}
-
-fn deferred_increments() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
-    static DEFERRED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
-    DEFERRED.get_or_init(Default::default)
-}
-
-pub(super) fn defer_increments(store: &Path) {
-    deferred_increments()
-        .lock()
-        .unwrap()
-        .insert(store.to_path_buf());
-}
-
-pub(super) fn increment_deferred(store: &Path) -> bool {
-    deferred_increments().lock().unwrap().contains(store)
-}
-
-pub(super) fn after_carry_plan(store: &Path, attempt: u32) {
-    let mut hook = hooks().lock().unwrap().remove(store);
-    if let Some(hook) = hook.as_mut() {
-        hook(attempt);
-    }
-    if let Some(hook) = hook {
-        hooks().lock().unwrap().insert(store.to_path_buf(), hook);
-    }
-}
-
+use cairn_core::internal::orchestrator::base_advance::replay_requests::*;
+use cairn_core::internal::orchestrator::{self, conflict_session};
+use cairn_core::preparation_harness_or_skip as harness_or_skip;
+use cairn_db::turso::params;
+use orchestrator::base_advance::load_reconcile_quarantine;
+use orchestrator::base_advance::preparation::testing::{git, Harness, BRANCH, JOB};
+use std::time::Duration;
 async fn unserved(h: &Harness) -> Vec<String> {
     conflict_session::list_pending_replay_requests(&h.db)
         .await
@@ -250,7 +218,7 @@ async fn a_printed_integration_withdrawal_repairs_the_branch_after_main_moves() 
 
 const SIBLING: &str = "agent/dormant";
 
-use crate::orchestrator::conflict_session::load_active_session;
+use orchestrator::conflict_session::load_active_session;
 
 async fn resolved_conflict(h: &Harness) -> (String, String) {
     h.commit(&h.branch_ws, BRANCH, "shared.txt", "original\nX\n");
@@ -282,11 +250,11 @@ async fn sibling_items(h: &Harness) -> i64 {
     .unwrap()
 }
 
-use crate::orchestrator::base_advance::preparation::tests::{
+use orchestrator::base_advance::preparation::testing::{
     expire_install, on_compute, starve_compute,
 };
-use crate::orchestrator::base_advance::preparation::ConflictRecord;
-use crate::orchestrator::base_advance::replay_cost::{
+use orchestrator::base_advance::preparation::ConflictRecord;
+use orchestrator::base_advance::replay_cost::{
     self as cost, branch_blockers, branch_samples, BudgetClass, CostOutcome,
 };
 
@@ -311,10 +279,10 @@ async fn sample_count(h: &Harness) -> usize {
 #[serial_test::serial(jj)]
 async fn an_explicit_compute_timeout_refuses_an_identical_repeat_before_computing() {
     let h = harness_or_skip!("explicit_identical_timeout");
-    use crate::orchestrator::base_advance::preparation::tests::{
+    use orchestrator::base_advance::preparation::testing::{
         ReplayAdmissionObservation, ReplayAllowances,
     };
-    crate::orchestrator::base_advance::preparation::tests::trace_replay(&h.store);
+    orchestrator::base_advance::preparation::testing::trace_replay(&h.store);
     let allowances =
         ReplayAllowances::new(&h.store, Duration::from_secs(58), Duration::from_secs(58));
     let head = h.commit(&h.branch_ws, BRANCH, "own.txt", "one\n");
@@ -356,7 +324,7 @@ async fn an_explicit_compute_timeout_refuses_an_identical_repeat_before_computin
     let samples = sample_count(&h).await;
 
     let second = request_branch_replay(&h.orch, &h.db, JOB, BRANCH, None, false, None).await;
-    let trace = crate::orchestrator::base_advance::preparation::tests::replay_trace(&h.store);
+    let trace = orchestrator::base_advance::preparation::testing::replay_trace(&h.store);
     eprintln!("replay admission: {trace:#?}");
     let second = second.unwrap_err();
     assert_eq!(
@@ -470,7 +438,7 @@ async fn a_background_timeout_never_blocks_an_explicit_replay() {
 }
 
 async fn quarantine(h: &Harness) -> Option<String> {
-    crate::orchestrator::base_advance::load_reconcile_quarantine(&h.db, "proj-1", &h.store, BRANCH)
+    orchestrator::base_advance::load_reconcile_quarantine(&h.db, "proj-1", &h.store, BRANCH)
         .await
         .unwrap()
         .map(|quarantine| format!("{}={}", quarantine.failure_kind, quarantine.fingerprint))
@@ -584,7 +552,7 @@ async fn an_owner_commit_under_its_open_session_is_never_held_by_a_timeout_coold
         .await
         .unwrap()
         .expect("the explicit replay records the conflict");
-    crate::orchestrator::base_advance::record_reconcile_timeout(
+    orchestrator::base_advance::record_reconcile_timeout(
         &h.db,
         "proj-1",
         &h.store,
@@ -651,9 +619,9 @@ async fn a_merge_mode_owner_commit_passes_a_cooldown_without_a_session() {
     let h = harness_or_skip!("merge_owner_commit_cooldown");
     let head = h.commit(&h.branch_ws, BRANCH, "own.txt", "one\n");
     let main = h.tip("main");
-    crate::orchestrator::catch_up::set(
+    orchestrator::catch_up::set(
         &h.db,
-        crate::orchestrator::catch_up::SetCatchUpMode {
+        orchestrator::catch_up::SetCatchUpMode {
             project_id: "proj-1",
             store: &h.store,
             bookmark: BRANCH,
@@ -856,21 +824,6 @@ async fn a_recovered_request_superseded_by_a_tip_move_returns_its_receipt() {
     assert!(answer.lines().next().unwrap().contains(&request.id));
 }
 
-fn exhausted_assessments() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
-    static STORES: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
-    STORES.get_or_init(Default::default)
-}
-
-pub(super) fn after_budgeted_assessment(store: &Path, budget: &Budget) {
-    if exhausted_assessments().lock().unwrap().contains(store) {
-        let mut steps = budget.steps.lock().unwrap();
-        let step = steps.last_mut().unwrap();
-        step.elapsed = Duration::from_millis(59_900);
-        step.deterministic = step.elapsed;
-        *budget.elapsed_offset.lock().unwrap() = Duration::from_secs(60);
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn exhausted_assessment_names_work_on_two_identical_replay_requests() {
@@ -909,7 +862,7 @@ async fn exhausted_assessment_names_work_on_two_identical_replay_requests() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn replay_allowance_at_capture_controls_whether_a_repeat_is_identical() {
-    use crate::orchestrator::base_advance::preparation::tests::{
+    use orchestrator::base_advance::preparation::testing::{
         replay_trace, trace_replay, ReplayAdmissionObservation, ReplayAllowances,
     };
     let h = harness_or_skip!("explicit_allowance_boundary");

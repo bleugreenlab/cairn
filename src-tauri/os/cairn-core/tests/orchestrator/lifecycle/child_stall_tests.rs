@@ -1,4 +1,6 @@
-use super::child_stall::*;
+use cairn_core::internal::orchestrator::lifecycle::child_stall::{
+    classify, stalled_children, tell_watchers, StallCause,
+};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 const REASON: &str = "provider_silence_already_terminal_reconciled";

@@ -6,7 +6,8 @@ use cairn_db::storage::RowExt;
 use cairn_db::turso::params;
 
 #[derive(Clone, Copy)]
-pub(crate) struct Observation<'a> {
+#[doc(hidden)]
+pub struct Observation<'a> {
     pub project_id: &'a str,
     pub branch: &'a str,
     pub source_head: &'a str,
@@ -15,8 +16,9 @@ pub(crate) struct Observation<'a> {
     pub detail: Option<&'a str>,
 }
 
-#[cfg(test)]
-pub(crate) async fn observe(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn observe(
     orch: &Orchestrator,
     db: &LocalDb,
     observation: Observation<'_>,
@@ -25,7 +27,8 @@ pub(crate) async fn observe(
     observe_ordered(orch, db, observation, ticket).await
 }
 
-pub(crate) async fn observe_ordered(
+#[doc(hidden)]
+pub async fn observe_ordered(
     orch: &Orchestrator,
     db: &LocalDb,
     observation: Observation<'_>,
@@ -286,7 +289,8 @@ pub(crate) async fn sweep_undelivered(orch: &Orchestrator) {
     }
 }
 
-pub(crate) async fn sweep_undelivered_in(orch: &Orchestrator, db: &LocalDb) {
+#[doc(hidden)]
+pub async fn sweep_undelivered_in(orch: &Orchestrator, db: &LocalDb) {
     let episodes = db
         .query_all(
             UNDELIVERED_SQL,
@@ -421,8 +425,9 @@ pub async fn resolved(db: &LocalDb, project_id: &str, branch: &str) -> Result<()
     .map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
-pub(crate) async fn clean(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn clean(
     _orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -443,7 +448,8 @@ pub(crate) async fn clean(
     .await
 }
 
-pub(crate) async fn clean_ordered(
+#[doc(hidden)]
+pub async fn clean_ordered(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -541,7 +547,8 @@ async fn claim(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NoticeDelivery {
+#[doc(hidden)]
+pub enum NoticeDelivery {
     Delivered,
     Queued,
     Undeliverable,
@@ -549,12 +556,16 @@ pub(crate) enum NoticeDelivery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OwnerNotice {
-    pub(crate) delivery: NoticeDelivery,
-    pub(crate) reason: Option<String>,
+#[doc(hidden)]
+pub struct OwnerNotice {
+    #[doc(hidden)]
+    pub delivery: NoticeDelivery,
+    #[doc(hidden)]
+    pub reason: Option<String>,
 }
 
-pub(crate) async fn owner_notice(
+#[doc(hidden)]
+pub async fn owner_notice(
     db: &LocalDb,
     project_id: &str,
     branch: &str,
@@ -634,12 +645,14 @@ pub(crate) async fn consumed(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Enqueued {
+#[doc(hidden)]
+pub struct Enqueued {
     inserted: bool,
     newly_queued: bool,
 }
 
-pub(super) async fn enqueue_episode(
+#[doc(hidden)]
+pub async fn enqueue_episode(
     db: &LocalDb,
     episode_id: &str,
     owner: &str,

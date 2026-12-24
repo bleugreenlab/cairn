@@ -1,10 +1,18 @@
-use super::payload::Patch;
-use super::*;
-use crate::orchestrator::OrchestratorBuilder;
+use std::sync::Arc;
+
+use cairn_core::internal::orchestrator::wakes::measures;
+use cairn_core::internal::orchestrator::wakes::metrics::payload::Patch;
+use cairn_core::internal::orchestrator::wakes::metrics::*;
+use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
+use cairn_core::internal::resource_support::sql_values::TypedRows;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::SearchIndex;
-use cairn_db::storage::metrics::{AlertOp, ReadingStatus};
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_db::storage::metrics::{
+    self as store, AlertOp, AlertRule, Metric, MetricChange, MetricStatus, NewMetric, Push,
+    ReadingStatus, SourceKind, Transition, Validation,
+};
+use cairn_db::turso::{params, Value};
 
 const CADENCE_MS: i64 = 300_000;
 
@@ -13,7 +21,7 @@ fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
         db,
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build()
 }
@@ -41,7 +49,7 @@ async fn fixture(name: &str) -> (Orchestrator, Arc<LocalDb>) {
             Box::pin(async move {
                 for (thread, run) in [("t-exec", "run-exec"), ("t-old", "run-old")] {
                     let job =
-                        crate::threads::ensure_thread_session_conn(conn, thread, None).await?;
+                        cairn_core::threads::ensure_thread_session_conn(conn, thread, None).await?;
                     conn.execute(
                         "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
                          VALUES(?1,'p',?2,'live',1,1)",
@@ -727,7 +735,8 @@ async fn one_owners_backlog_does_not_hide_another_owners_due_work() {
     let (orch, db) = fixture("metrics-fair-admission.db").await;
     db.write(|conn| {
         Box::pin(async move {
-            let job = crate::threads::ensure_thread_session_conn(conn, "t-storage", None).await?;
+            let job =
+                cairn_core::threads::ensure_thread_session_conn(conn, "t-storage", None).await?;
             conn.execute(
                 "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
                  VALUES('run-storage','p',?1,'live',1,1)",
@@ -877,14 +886,17 @@ async fn documented_queue_metrics_read_through_the_typed_evaluator() {
     let read = |sql: String| {
         let db = db.clone();
         async move {
-            crate::resource_support::sql_policy::validate_read_only_sql(&sql).unwrap();
+            cairn_core::internal::resource_support::sql_policy::validate_read_only_sql(&sql)
+                .unwrap();
             let read = cairn_core_base::storage::AdHocRead {
                 bound: std::time::Duration::from_secs(5),
                 on_behalf_of: None,
             };
-            let rows = crate::resource_support::sql_values::read_typed_rows(&db, read, &sql, 1)
-                .await
-                .unwrap();
+            let rows = cairn_core::internal::resource_support::sql_values::read_typed_rows(
+                &db, read, &sql, 1,
+            )
+            .await
+            .unwrap();
             reading_from_rows(&rows).unwrap()
         }
     };

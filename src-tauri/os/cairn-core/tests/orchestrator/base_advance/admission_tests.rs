@@ -1,12 +1,12 @@
+use cairn_core::internal::orchestrator;
+use cairn_core::preparation_harness_or_skip as harness_or_skip;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::orchestrator::base_advance::preparation::journal_store_key;
-use crate::orchestrator::base_advance::preparation::tests::{
-    harness_or_skip, Harness, BRANCH, MAIN_LINE,
-};
-use crate::orchestrator::{BranchAdmissionRefusal, Orchestrator, StoreLockClass};
 use cairn_core_base::storage::RowExt;
+use orchestrator::base_advance::preparation::journal_store_key;
+use orchestrator::base_advance::preparation::testing::{Harness, BRANCH, MAIN_LINE};
+use orchestrator::{BranchAdmissionRefusal, Orchestrator, StoreLockClass};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -70,7 +70,7 @@ async fn admit(
             &reservation,
             "proj-1",
             branch,
-            crate::orchestrator::BatchAdmission::None,
+            orchestrator::BatchAdmission::None,
         )
         .await
         .map(|_| ())
@@ -136,9 +136,9 @@ async fn a_name_the_journal_still_owes_cannot_be_created_again() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_in_flight_run_batch_refuses_every_writer_but_its_own_exact_sealed_publication() {
-    use crate::orchestrator::base_advance::preparation::tests::{JOB, RUN};
-    use crate::orchestrator::BatchAdmission;
-    use crate::runs::publication::SealedPublication;
+    use cairn_core::runs::publication::SealedPublication;
+    use orchestrator::base_advance::preparation::testing::{JOB, RUN};
+    use orchestrator::BatchAdmission;
     let h = harness_or_skip!("admit_in_flight_batch");
     h.db.execute_script(format!(
         "INSERT INTO sessions (id, job_id, status, backend_id, created_at, updated_at)
@@ -274,13 +274,13 @@ async fn an_in_flight_run_batch_refuses_every_writer_but_its_own_exact_sealed_pu
     admit(&h.orch, &h, BRANCH)
         .await
         .expect("a commitless wait admits sibling writes");
-    h.prepare(super::preparation::PreparationPurpose::OwnerCommit)
+    h.prepare(orchestrator::base_advance::preparation::PreparationPurpose::OwnerCommit)
         .await
         .unwrap_or_else(|refusal| panic!("a commitless wait cannot hold preparation: {refusal}"));
 }
 
 fn committing_batch_sql(request: &str) -> String {
-    use crate::orchestrator::base_advance::preparation::tests::{JOB, RUN};
+    use orchestrator::base_advance::preparation::testing::{JOB, RUN};
     format!(
         "INSERT INTO sessions (id, job_id, status, backend_id, created_at, updated_at)
            VALUES ('session-batch', '{JOB}', 'open', 'backend', 1, 1);
@@ -298,7 +298,7 @@ fn committing_batch_sql(request: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_file_write_is_admitted_beside_a_running_batch_but_not_a_regeneration() {
-    use crate::orchestrator::BatchAdmission;
+    use orchestrator::BatchAdmission;
     let h = harness_or_skip!("admit_file_write");
     h.db.execute_script(committing_batch_sql("req-running"))
         .await
@@ -345,13 +345,13 @@ async fn a_file_write_is_admitted_beside_a_running_batch_but_not_a_regeneration(
     );
 }
 
-fn beside_run_batches() -> super::preparation::PreparationRequest {
-    use crate::orchestrator::base_advance::preparation::tests::JOB;
-    let mut request = super::preparation::PreparationRequest::new(
+fn beside_run_batches() -> orchestrator::base_advance::preparation::PreparationRequest {
+    use orchestrator::base_advance::preparation::testing::JOB;
+    let mut request = orchestrator::base_advance::preparation::PreparationRequest::new(
         "proj-1",
         BRANCH,
         Some(JOB.to_string()),
-        super::preparation::PreparationPurpose::OwnerCommit,
+        orchestrator::base_advance::preparation::PreparationPurpose::OwnerCommit,
     );
     request.beside_run_batches = true;
     request
@@ -360,7 +360,9 @@ fn beside_run_batches() -> super::preparation::PreparationRequest {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_owners_file_commit_defers_the_advance_beside_a_running_batch() {
-    use super::preparation::{BusyReason, PreparationPurpose, PreparationRefusal};
+    use orchestrator::base_advance::preparation::{
+        BusyReason, PreparationPurpose, PreparationRefusal,
+    };
     let h = harness_or_skip!("prep_beside_batch");
     let own = h.commit(&h.branch_ws, BRANCH, "own.txt", "mine\n");
     let main = h.advance_main("shared.txt", "advanced\n");
@@ -377,9 +379,10 @@ async fn an_owners_file_commit_defers_the_advance_beside_a_running_batch() {
         "every other owner commit is still refused: {refused:?}"
     );
 
-    let prepared = super::preparation::prepare_branch(&h.orch, beside_run_batches())
-        .await
-        .expect("an owner's file commit lands beside the batch");
+    let prepared =
+        orchestrator::base_advance::preparation::prepare_branch(&h.orch, beside_run_batches())
+            .await
+            .expect("an owner's file commit lands beside the batch");
     assert_eq!(
         prepared.head_after, own,
         "it lands on the branch's own head"
@@ -398,9 +401,10 @@ async fn an_owners_file_commit_defers_the_advance_beside_a_running_batch() {
     h.db.execute("DELETE FROM agent_waits WHERE id = 'wait-batch'", ())
         .await
         .unwrap();
-    let carried = super::preparation::prepare_branch(&h.orch, beside_run_batches())
-        .await
-        .unwrap();
+    let carried =
+        orchestrator::base_advance::preparation::prepare_branch(&h.orch, beside_run_batches())
+            .await
+            .unwrap();
     assert!(carried.advanced && carried.advance_pending.is_none());
     assert!(h.is_ancestor(&main, &carried.head_after));
 }
@@ -415,7 +419,7 @@ async fn a_batch_bound_during_computation_restarts_the_install_into_a_deferral()
     h.advance_main("shared.txt", "advanced\n");
     let computes = Arc::new(AtomicUsize::new(0));
     let (db, observed) = (h.db.clone(), computes.clone());
-    super::preparation::tests::on_compute(
+    orchestrator::base_advance::preparation::testing::on_compute(
         &h.store,
         Box::new(move |_| {
             if observed.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -426,9 +430,10 @@ async fn a_batch_bound_during_computation_restarts_the_install_into_a_deferral()
         }),
     );
 
-    let prepared = super::preparation::prepare_branch(&h.orch, beside_run_batches())
-        .await
-        .expect("the retry defers rather than refusing");
+    let prepared =
+        orchestrator::base_advance::preparation::prepare_branch(&h.orch, beside_run_batches())
+            .await
+            .expect("the retry defers rather than refusing");
     assert_eq!(
         computes.load(Ordering::SeqCst),
         1,
@@ -460,7 +465,7 @@ async fn a_writer_without_the_branch_reservation_is_refused() {
             &other,
             "proj-1",
             BRANCH,
-            crate::orchestrator::BatchAdmission::None,
+            orchestrator::BatchAdmission::None,
         )
         .await
         .map(|_| ())

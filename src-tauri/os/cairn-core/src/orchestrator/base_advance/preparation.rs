@@ -27,17 +27,19 @@ pub const PREPARATION_ATTEMPTS: u32 = cairn_core_base::project_config_store::PUB
 
 pub(crate) const DEFAULT_LOCK_WAIT: Duration = crate::orchestrator::STORE_LOCK_TIMEOUT;
 
-pub(crate) const CHECK_REQUEST_COMPUTE_BUDGET: Duration =
-    super::replay_requests::EXPLICIT_REPLAY_BUDGET;
+#[doc(hidden)]
+pub const CHECK_REQUEST_COMPUTE_BUDGET: Duration = super::replay_requests::EXPLICIT_REPLAY_BUDGET;
 
 const EXPORT_RECOVERY_BUDGET: Duration = Duration::from_secs(30);
 
 const RESIDENCY_REFRESH_BUDGET: Duration = Duration::from_secs(30);
 const PATCH_COMPARE_BUDGET: Duration = Duration::from_secs(30);
 
-pub(super) const OUTCOME_EXPORT_PENDING: &str = "export_pending";
+#[doc(hidden)]
+pub const OUTCOME_EXPORT_PENDING: &str = "export_pending";
 const OUTCOME_EXPORTED: &str = "exported";
-pub(super) const OUTCOME_EXPORT_SUPERSEDED: &str = "export_superseded";
+#[doc(hidden)]
+pub const OUTCOME_EXPORT_SUPERSEDED: &str = "export_superseded";
 const OUTCOME_CHECK_CONFLICT: &str = "check_conflict";
 const OUTCOME_CONFLICTED: &str = "conflicted";
 
@@ -50,7 +52,8 @@ pub enum PreparationPurpose {
 }
 
 impl PreparationPurpose {
-    pub(crate) fn actionable(self) -> bool {
+    #[doc(hidden)]
+    pub fn actionable(self) -> bool {
         matches!(self, Self::OwnerCommit | Self::OwnerMerge)
     }
 
@@ -110,33 +113,41 @@ pub struct PreparationRequest {
     pub(crate) lock_wait: Duration,
     pub(crate) carry: Option<Arc<cairn_core_base::jj::ResolutionCarry>>,
     pub(crate) integration_withdrawal: Option<Box<cairn_core_base::jj::IntegrationWithdrawal>>,
-    pub(crate) capturing_review_of: Option<String>,
+    #[doc(hidden)]
+    pub capturing_review_of: Option<String>,
     pub(crate) check_request: Option<String>,
     pub(crate) requester_job_id: Option<String>,
-    pub(crate) explicit_replay: bool,
+    #[doc(hidden)]
+    pub explicit_replay: bool,
     pub(crate) carry_base: Option<String>,
-    pub(crate) exact_destination: Option<String>,
+    #[doc(hidden)]
+    pub exact_destination: Option<String>,
     pub(crate) reservation: Option<Arc<crate::orchestrator::BranchReservation>>,
     pub(crate) landing_issue: Option<String>,
     pub write_replay: Option<crate::callback::write_replay::WriteReplayProbe>,
     pub(crate) deadline: Option<std::time::Instant>,
-    pub(crate) expected_head: Option<String>,
+    #[doc(hidden)]
+    pub expected_head: Option<String>,
     pub(crate) recovery_base: Option<String>,
     pub(crate) explicit_cost: Option<super::replay_cost::ExplicitCost>,
     pub beside_run_batches: bool,
-    pub(crate) carry_policy: CarryPolicy,
+    #[doc(hidden)]
+    pub carry_policy: CarryPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum CarryPolicy {
+#[doc(hidden)]
+pub enum CarryPolicy {
     #[default]
     Always,
     WhenPatchChanges,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeclinedCarry {
-    pub(crate) onto_base: String,
+#[doc(hidden)]
+pub struct DeclinedCarry {
+    #[doc(hidden)]
+    pub onto_base: String,
 }
 
 fn within_deadline(request: &PreparationRequest, bound: Duration) -> Duration {
@@ -183,7 +194,8 @@ impl PreparationRequest {
         }
     }
 
-    pub(crate) fn for_check(
+    #[doc(hidden)]
+    pub fn for_check(
         project_id: impl Into<String>,
         branch: impl Into<String>,
         owner_job_id: Option<String>,
@@ -191,7 +203,8 @@ impl PreparationRequest {
         Self::new(project_id, branch, owner_job_id, PreparationPurpose::Check)
     }
 
-    pub(crate) fn for_check_request(
+    #[doc(hidden)]
+    pub fn for_check_request(
         orch: &Orchestrator,
         project_id: impl Into<String>,
         branch: impl Into<String>,
@@ -209,7 +222,8 @@ impl PreparationRequest {
         }
     }
 
-    pub(crate) fn for_run(
+    #[doc(hidden)]
+    pub fn for_run(
         project_id: impl Into<String>,
         branch: impl Into<String>,
         owner_job_id: Option<String>,
@@ -258,17 +272,23 @@ pub struct PreparedBranch {
     pub branch: String,
     pub head_before: String,
     pub head_after: String,
-    pub(crate) tree: String,
+    #[doc(hidden)]
+    pub tree: String,
     pub(crate) provenance: Provenance,
     pub base_commit: String,
-    pub(crate) pinned_base: bool,
-    pub(crate) advanced: bool,
+    #[doc(hidden)]
+    pub pinned_base: bool,
+    #[doc(hidden)]
+    pub advanced: bool,
     pub(crate) export: PreparedExport,
     pub(crate) attempts: u32,
-    pub(crate) session: Option<BoundSession>,
-    pub(crate) warnings: Vec<String>,
+    #[doc(hidden)]
+    pub session: Option<BoundSession>,
+    #[doc(hidden)]
+    pub warnings: Vec<String>,
     pub advance_pending: Option<String>,
-    pub(crate) declined_carry: Option<DeclinedCarry>,
+    #[doc(hidden)]
+    pub declined_carry: Option<DeclinedCarry>,
 }
 
 #[derive(Debug, Clone)]
@@ -308,11 +328,15 @@ impl PreparedBranch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BoundSession {
-    pub(crate) intent_id: String,
+#[doc(hidden)]
+pub struct BoundSession {
+    #[doc(hidden)]
+    pub intent_id: String,
     pub(crate) diagnostic_version: i64,
-    pub(crate) fingerprint: String,
-    pub(crate) ours: String,
+    #[doc(hidden)]
+    pub fingerprint: String,
+    #[doc(hidden)]
+    pub ours: String,
 }
 
 impl PreparedBranch {
@@ -441,7 +465,8 @@ impl PreparedBranch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConflictRecord {
+#[doc(hidden)]
+pub enum ConflictRecord {
     CheckEvidence {
         intent_id: String,
         owner_notice: Option<crate::orchestrator::conflict_wake::OwnerNotice>,
@@ -474,11 +499,15 @@ pub enum BusyReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseConflict {
     pub(crate) branch: String,
-    pub(crate) head: String,
+    #[doc(hidden)]
+    pub head: String,
     pub(crate) base_branch: String,
-    pub(crate) base_commit: String,
-    pub(crate) paths: Vec<String>,
-    pub(crate) record: ConflictRecord,
+    #[doc(hidden)]
+    pub base_commit: String,
+    #[doc(hidden)]
+    pub paths: Vec<String>,
+    #[doc(hidden)]
+    pub record: ConflictRecord,
 }
 
 #[derive(Debug, Clone)]
@@ -916,9 +945,11 @@ pub async fn prepare_branch(
 
 type SharedPreparation = Arc<tokio::sync::OnceCell<Result<PreparedBranch, PreparationRefusal>>>;
 
-type SharedPreparationKey = (String, String, Option<String>);
+#[doc(hidden)]
+pub type SharedPreparationKey = (String, String, Option<String>);
 
-pub(crate) type SharedPreparations =
+#[doc(hidden)]
+pub type SharedPreparations =
     std::sync::Mutex<std::collections::HashMap<SharedPreparationKey, SharedPreparation>>;
 
 fn forget_preparation(
@@ -954,7 +985,8 @@ impl Drop for AttachedPreparation<'_> {
     }
 }
 
-async fn shared_preparation<F, Fut>(
+#[doc(hidden)]
+pub async fn shared_preparation<F, Fut>(
     shared: &SharedPreparations,
     key: SharedPreparationKey,
     prepare: F,
@@ -983,7 +1015,8 @@ where
     .clone()
 }
 
-pub(crate) async fn prepare_for_check_request(
+#[doc(hidden)]
+pub async fn prepare_for_check_request(
     orch: &Orchestrator,
     request: PreparationRequest,
 ) -> Result<PreparedBranch, PreparationRefusal> {
@@ -1067,7 +1100,8 @@ async fn tell_owner_of_held_check(
     }
 }
 
-async fn prepare_branch_unobserved(
+#[doc(hidden)]
+pub async fn prepare_branch_unobserved(
     orch: &Orchestrator,
     request: PreparationRequest,
 ) -> Result<PreparedBranch, PreparationRefusal> {
@@ -1126,7 +1160,8 @@ async fn prepare_branch_unobserved(
     result
 }
 
-async fn prepare_in(context: &Context<'_>) -> Result<PreparedBranch, PreparationRefusal> {
+#[doc(hidden)]
+pub async fn prepare_in(context: &Context<'_>) -> Result<PreparedBranch, PreparationRefusal> {
     let request = context.request;
     if !cairn_core_base::jj::is_jj_dir(&context.store) {
         if !request.purpose.actionable() {
@@ -1186,7 +1221,8 @@ async fn prepare_in(context: &Context<'_>) -> Result<PreparedBranch, Preparation
     })
 }
 
-pub(super) async fn persist_preparation_recoveries(
+#[doc(hidden)]
+pub async fn persist_preparation_recoveries(
     db: &LocalDb,
     project_id: &str,
     store: &Path,
@@ -1299,8 +1335,8 @@ pub(crate) async fn fence_acceptances(
     db: &LocalDb,
     fences: &[AcceptanceFence],
 ) -> Result<(), String> {
-    #[cfg(test)]
-    if tests::fence_writes_fail() {
+    #[cfg(any(test, feature = "test-utils"))]
+    if testing::fence_writes_fail() {
         return Err("injected acceptance fence failure".to_string());
     }
     let fences = fences.to_vec();
@@ -1333,8 +1369,8 @@ pub(crate) async fn resolve_acceptance_fences(
     bracket_id: &str,
     moved_ids: &[String],
 ) -> Result<(), String> {
-    #[cfg(test)]
-    if tests::fence_writes_fail() {
+    #[cfg(any(test, feature = "test-utils"))]
+    if testing::fence_writes_fail() {
         return Err("injected acceptance fence failure".to_string());
     }
     let (bracket, moved) = (bracket_id.to_string(), moved_ids.to_vec());
@@ -1542,7 +1578,8 @@ pub async fn accepted_drop_claims(
     Ok(vec![(head_after, acceptance_claims(db, &id).await?)])
 }
 
-const ACCEPTED_ANCHORS_SQL: &str = "SELECT id, head_after FROM branch_advance_acceptances
+#[doc(hidden)]
+pub const ACCEPTED_ANCHORS_SQL: &str = "SELECT id, head_after FROM branch_advance_acceptances
       WHERE project_id = ?1 AND store_path = ?2 AND branch = ?3
         AND status = 'accepted'
       ORDER BY created_at DESC, id DESC
@@ -1787,9 +1824,9 @@ async fn settle_acceptances_at(
         } else {
             "unknown"
         };
-        #[cfg(test)]
-        let injected = tests::acceptance_write_fails(store);
-        #[cfg(not(test))]
+        #[cfg(any(test, feature = "test-utils"))]
+        let injected = testing::acceptance_write_fails(store);
+        #[cfg(not(any(test, feature = "test-utils")))]
         let injected = false;
         let written = if injected {
             Err("injected acceptance write failure".to_string())
@@ -2033,7 +2070,8 @@ struct RegenerablePlan {
 }
 
 #[derive(Clone, Default)]
-struct Settlement {
+#[doc(hidden)]
+pub struct Settlement {
     declared: Option<Arc<cairn_core_base::jj::DeclaredMergeEdits>>,
     regenerable: Option<Arc<RegenerablePlan>>,
 }
@@ -2051,35 +2089,56 @@ enum SettleOutcome {
     TimedOut,
 }
 
-enum Attempt {
+#[doc(hidden)]
+pub enum Attempt {
     Prepared(Box<PreparedBranch>),
     Raced(String),
     Settle(Settlement),
 }
 
-struct Context<'a> {
-    orch: &'a Orchestrator,
-    db: &'a LocalDb,
-    shared_db: Arc<LocalDb>,
-    observation_ticket: std::sync::atomic::AtomicI64,
-    jj: cairn_core_base::jj::JjEnv,
-    store: PathBuf,
-    repo_path: String,
-    request: &'a PreparationRequest,
-    compute_budget: Duration,
-    detached_budget: Duration,
-    owned: std::sync::Mutex<Option<Arc<crate::orchestrator::BranchReservation>>>,
-    pinned: std::sync::Mutex<Option<String>>,
-    recorded: std::sync::atomic::AtomicBool,
-    fenced_here: std::sync::Mutex<Option<String>>,
-    held_by_batch: std::sync::Mutex<Option<String>>,
-    compared: std::sync::Mutex<Option<(String, super::ReplayComparison)>>,
-    started: std::time::Instant,
-    cost: std::sync::Mutex<AttemptCost>,
+#[doc(hidden)]
+pub struct Context<'a> {
+    #[doc(hidden)]
+    pub orch: &'a Orchestrator,
+    #[doc(hidden)]
+    pub db: &'a LocalDb,
+    #[doc(hidden)]
+    pub shared_db: Arc<LocalDb>,
+    #[doc(hidden)]
+    pub observation_ticket: std::sync::atomic::AtomicI64,
+    #[doc(hidden)]
+    pub jj: cairn_core_base::jj::JjEnv,
+    #[doc(hidden)]
+    pub store: PathBuf,
+    #[doc(hidden)]
+    pub repo_path: String,
+    #[doc(hidden)]
+    pub request: &'a PreparationRequest,
+    #[doc(hidden)]
+    pub compute_budget: Duration,
+    #[doc(hidden)]
+    pub detached_budget: Duration,
+    #[doc(hidden)]
+    pub owned: std::sync::Mutex<Option<Arc<crate::orchestrator::BranchReservation>>>,
+    #[doc(hidden)]
+    pub pinned: std::sync::Mutex<Option<String>>,
+    #[doc(hidden)]
+    pub recorded: std::sync::atomic::AtomicBool,
+    #[doc(hidden)]
+    pub fenced_here: std::sync::Mutex<Option<String>>,
+    #[doc(hidden)]
+    pub held_by_batch: std::sync::Mutex<Option<String>>,
+    #[doc(hidden)]
+    pub compared: std::sync::Mutex<Option<(String, super::ReplayComparison)>>,
+    #[doc(hidden)]
+    pub started: std::time::Instant,
+    #[doc(hidden)]
+    pub cost: std::sync::Mutex<AttemptCost>,
 }
 
 #[derive(Default)]
-struct AttemptCost {
+#[doc(hidden)]
+pub struct AttemptCost {
     attempt_started: Option<std::time::Instant>,
     coordinate: Option<cairn_core_base::jj::AdvanceCoordinate>,
     merge_mode: bool,
@@ -2152,8 +2211,8 @@ impl Context<'_> {
     }
 
     fn compute_allowance(&self, bound: Duration) -> cairn_core_base::jj::ComputeBudget {
-        #[cfg(test)]
-        if self.request.deadline.is_none() && tests::compute_unbounded(&self.store) {
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.request.deadline.is_none() && testing::compute_unbounded(&self.store) {
             return cairn_core_base::jj::ComputeBudget::Unbounded;
         }
         within_deadline(self.request, bound).into()
@@ -2403,7 +2462,8 @@ impl Context<'_> {
         .map_err(PreparationRefusal::Repository)
     }
 
-    async fn attempt(
+    #[doc(hidden)]
+    pub async fn attempt(
         &self,
         attempt: u32,
         settlement: Settlement,
@@ -2840,8 +2900,8 @@ impl Context<'_> {
         if request.explicit_replay {
             let key = self.timeout_key(&coordinate, merge_mode);
             let allowance = within_deadline(request, self.compute_budget);
-            #[cfg(test)]
-            let allowance = tests::replay_allowance(&self.store, allowance, false);
+            #[cfg(any(test, feature = "test-utils"))]
+            let allowance = testing::replay_allowance(&self.store, allowance, false);
             if let Some(blocker) = super::replay_cost::matching_blocker(self.db, &key, allowance)
                 .await
                 .map_err(PreparationRefusal::Repository)?
@@ -2862,8 +2922,8 @@ impl Context<'_> {
                 return Err(PreparationRefusal::RepeatHealRefused(Box::new(recorded)));
             }
         }
-        #[cfg(test)]
-        tests::observe_replay(&self.store, tests::ReplayAdmissionObservation::Dependents);
+        #[cfg(any(test, feature = "test-utils"))]
+        testing::observe_replay(&self.store, testing::ReplayAdmissionObservation::Dependents);
         let snapshot = snapshot.with_dependent_bookmarks(self.dependents().await?);
         let replay_floor =
             crate::upstream_contributions::stack::replay_floor(self.db, &relationship.owner_job_id)
@@ -2905,17 +2965,17 @@ impl Context<'_> {
         let jj = self.jj.clone();
         let carry = request.carry.clone();
         let budget = self.compute_allowance(self.detached_budget);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         let budget = match budget {
             cairn_core_base::jj::ComputeBudget::Finite(allowance) => {
-                tests::replay_allowance(&self.store, allowance, true).into()
+                testing::replay_allowance(&self.store, allowance, true).into()
             }
             cairn_core_base::jj::ComputeBudget::Unbounded => budget,
         };
-        #[cfg(test)]
-        tests::observe_replay(
+        #[cfg(any(test, feature = "test-utils"))]
+        testing::observe_replay(
             &self.store,
-            tests::ReplayAdmissionObservation::Compute { allowance: budget },
+            testing::ReplayAdmissionObservation::Compute { allowance: budget },
         );
         let probe = cairn_core_base::jj::ReplayCostProbe::default();
         let snapshot = snapshot.with_cost_probe(probe.clone());
@@ -2941,20 +3001,20 @@ impl Context<'_> {
             cost.allowance = budget.duration();
             cost.probe = Some(probe);
         });
-        #[cfg(test)]
-        let budget = if tests::compute_starved(&self.store) {
+        #[cfg(any(test, feature = "test-utils"))]
+        let budget = if testing::compute_starved(&self.store) {
             Duration::ZERO.into()
         } else {
             budget
         };
         let compute_started = std::time::Instant::now();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         let hook_store = self.store.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         let (refused_store, refused_coordinate) = (self.store.clone(), coordinate.clone());
         let computed = tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            tests::during_compute(&hook_store);
+            #[cfg(any(test, feature = "test-utils"))]
+            testing::during_compute(&hook_store);
             let computed = if merge_mode {
                 cairn_core_base::jj::compute_branch_merge_advance(
                     &jj,
@@ -2971,9 +3031,9 @@ impl Context<'_> {
                     budget,
                 )
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             let computed =
-                tests::substituted_heal_refusal(&refused_store, &refused_coordinate, computed);
+                testing::substituted_heal_refusal(&refused_store, &refused_coordinate, computed);
             let candidate = computed?;
             let changes =
                 tokio::runtime::Handle::current().block_on(candidate.withdrawal_changed_paths())?;
@@ -3027,10 +3087,10 @@ impl Context<'_> {
                 return Err(PreparationRefusal::Repository(error));
             }
             Err(cairn_core_base::jj::AdvanceComputeError::TimedOut) => {
-                #[cfg(test)]
-                tests::observe_replay(
+                #[cfg(any(test, feature = "test-utils"))]
+                testing::observe_replay(
                     &self.store,
-                    tests::ReplayAdmissionObservation::Timeout {
+                    testing::ReplayAdmissionObservation::Timeout {
                         phase: format!("{:?}", TimeoutPhase::Compute),
                     },
                 );
@@ -3248,8 +3308,8 @@ impl Context<'_> {
             })));
         }
 
-        #[cfg(test)]
-        tests::before_install(&self.store, attempt);
+        #[cfg(any(test, feature = "test-utils"))]
+        testing::before_install(&self.store, attempt);
 
         let install_started = std::time::Instant::now();
         self.ensure_reserved().await?;
@@ -3295,9 +3355,9 @@ impl Context<'_> {
             }
         };
         let jj = self.jj.clone();
-        #[cfg(test)]
-        let expired = tests::install_expired(&self.store);
-        #[cfg(not(test))]
+        #[cfg(any(test, feature = "test-utils"))]
+        let expired = testing::install_expired(&self.store);
+        #[cfg(not(any(test, feature = "test-utils")))]
         let expired = false;
         let (guard, local) = under_guard(guard, "install prepared branch", move || {
             if expired {
@@ -3356,9 +3416,9 @@ impl Context<'_> {
             ));
         }
         let jj = self.jj.clone();
-        #[cfg(test)]
-        let inject_export_failure = tests::export_fails(&self.store);
-        #[cfg(not(test))]
+        #[cfg(any(test, feature = "test-utils"))]
+        let inject_export_failure = testing::export_fails(&self.store);
+        #[cfg(not(any(test, feature = "test-utils")))]
         let inject_export_failure = false;
         let (guard, installed) = under_guard(guard, "export prepared branch", move || {
             if inject_export_failure {
@@ -3467,8 +3527,8 @@ impl Context<'_> {
         let request = self.request;
         let branch = request.branch.as_str();
         let compare_budget = within_deadline(request, PATCH_COMPARE_BUDGET);
-        #[cfg(test)]
-        let compare_budget = tests::patch_compare_budget(&self.store).unwrap_or(compare_budget);
+        #[cfg(any(test, feature = "test-utils"))]
+        let compare_budget = testing::patch_compare_budget(&self.store).unwrap_or(compare_budget);
         let (comparison, fork) = super::read_replayed_patch_bounded(
             self.jj.clone(),
             self.store.clone(),
@@ -3680,8 +3740,8 @@ impl Context<'_> {
         .flatten()
         .is_some();
         let compare_budget = within_deadline(request, PATCH_COMPARE_BUDGET);
-        #[cfg(test)]
-        let compare_budget = tests::patch_compare_budget(&self.store).unwrap_or(compare_budget);
+        #[cfg(any(test, feature = "test-utils"))]
+        let compare_budget = testing::patch_compare_budget(&self.store).unwrap_or(compare_budget);
         let compared = self
             .compared
             .lock()
@@ -4448,8 +4508,8 @@ impl Context<'_> {
     }
 
     async fn accept_acceptance(&self, id: &str, operation: &str) -> Result<(), String> {
-        #[cfg(test)]
-        if tests::acceptance_write_fails(&self.store) {
+        #[cfg(any(test, feature = "test-utils"))]
+        if testing::acceptance_write_fails(&self.store) {
             return Err("injected acceptance write failure".to_string());
         }
         set_acceptance_status(self.db, id, "accepted", Some(operation)).await
@@ -4720,8 +4780,8 @@ impl Context<'_> {
         if let Some(fenced) = self.fenced_here.lock().unwrap().clone() {
             return (guard, Err(fenced));
         }
-        #[cfg(test)]
-        if tests::export_fails(&self.store) {
+        #[cfg(any(test, feature = "test-utils"))]
+        if testing::export_fails(&self.store) {
             return (guard, Err("injected export failure".to_string()));
         }
         let jj = self.jj.with_operation_budget(EXPORT_RECOVERY_BUDGET);
@@ -5275,8 +5335,8 @@ impl Context<'_> {
         } else {
             (None, Default::default())
         };
-        #[cfg(test)]
-        tests::after_basis_assessment(&self.store);
+        #[cfg(any(test, feature = "test-utils"))]
+        testing::after_basis_assessment(&self.store);
         let guard = self.lock("record conflict").await?;
         if let Some(raced) = self.moved_since(relationship, coordinate).await? {
             return Ok(Attempt::Raced(raced));
@@ -5393,8 +5453,8 @@ impl Context<'_> {
             }
 
             drop(guard);
-            #[cfg(test)]
-            tests::before_conflict_notice(&self.store);
+            #[cfg(any(test, feature = "test-utils"))]
+            testing::before_conflict_notice(&self.store);
             let current = self.relationship().await?;
             if !current.same_base(relationship) {
                 return Ok(Attempt::Raced(relationship_change(relationship, &current)));
@@ -6357,7 +6417,8 @@ fn build_held_check_note(branch: &str, named: &str, refusal: &PreparationRefusal
     )
 }
 
-fn unix_rfc3339(seconds: i64) -> String {
+#[doc(hidden)]
+pub fn unix_rfc3339(seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0).map_or_else(
         || format!("Unix time {seconds}"),
         |at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -6460,15 +6521,10 @@ fn build_preparation_conflict_sharer_note(
     )
 }
 
-#[cfg(test)]
-#[path = "preparation_tests.rs"]
-pub(super) mod tests;
-
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
     use cairn_core_base::storage::DbError;
-    #[allow(unused_imports)]
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use tempfile::TempDir;
@@ -6796,5 +6852,232 @@ pub mod testing {
         static OBSERVATIONS: OnceLock<Mutex<HashMap<PathBuf, Vec<ReplayAdmissionObservation>>>> =
             OnceLock::new();
         OBSERVATIONS.get_or_init(Default::default)
+    }
+
+    fn run_barrier(registry: &Mutex<HashMap<PathBuf, Barrier>>, store: &Path, attempt: u32) {
+        let hook = registry.lock().unwrap().remove(store);
+        if let Some(mut hook) = hook {
+            hook(attempt);
+            registry.lock().unwrap().insert(store.to_path_buf(), hook);
+        }
+    }
+
+    pub(super) fn before_install(store: &Path, attempt: u32) {
+        run_barrier(barriers(), store, attempt);
+    }
+
+    pub fn basis_barriers() -> &'static Mutex<HashMap<PathBuf, Barrier>> {
+        static BARRIERS: OnceLock<Mutex<HashMap<PathBuf, Barrier>>> = OnceLock::new();
+        BARRIERS.get_or_init(Default::default)
+    }
+    pub(super) fn after_basis_assessment(store: &Path) {
+        run_barrier(basis_barriers(), store, 0);
+    }
+
+    pub fn notice_barriers() -> &'static Mutex<HashMap<PathBuf, Barrier>> {
+        static BARRIERS: OnceLock<Mutex<HashMap<PathBuf, Barrier>>> = OnceLock::new();
+        BARRIERS.get_or_init(Default::default)
+    }
+
+    pub(super) fn before_conflict_notice(store: &Path) {
+        let barrier = notice_barriers().lock().unwrap().remove(store);
+        if let Some(mut barrier) = barrier {
+            barrier(0);
+        }
+    }
+
+    static FENCE_WRITES_FAIL: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    pub(super) fn fence_writes_fail() -> bool {
+        FENCE_WRITES_FAIL.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn failing_acceptances() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+        static FAILING: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+        FAILING.get_or_init(Default::default)
+    }
+    pub(super) fn acceptance_write_fails(store: &Path) -> bool {
+        failing_acceptances().lock().unwrap().contains(store)
+    }
+    fn failing_exports() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+        static FAILING: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+        FAILING.get_or_init(Default::default)
+    }
+    pub(super) fn export_fails(store: &Path) -> bool {
+        failing_exports().lock().unwrap().contains(store)
+    }
+    pub(super) fn during_compute(store: &Path) {
+        run_barrier(compute_hooks(), store, 0);
+    }
+    pub fn on_compute(store: &Path, hook: Barrier) {
+        compute_hooks()
+            .lock()
+            .unwrap()
+            .insert(store.to_path_buf(), hook);
+    }
+    pub(super) fn compute_unbounded(store: &Path) -> bool {
+        unbounded_computes().lock().unwrap().contains(store)
+    }
+    pub fn unbound_compute(store: &Path) {
+        unbounded_computes()
+            .lock()
+            .unwrap()
+            .insert(store.to_path_buf());
+    }
+    fn starved_computes() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+        static STARVED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+        STARVED.get_or_init(Default::default)
+    }
+    pub(super) fn compute_starved(store: &Path) -> bool {
+        starved_computes().lock().unwrap().contains(store)
+    }
+    pub fn starve_compute(store: &Path, starved: bool) {
+        let mut stores = starved_computes().lock().unwrap();
+        if starved {
+            stores.insert(store.to_path_buf());
+        } else {
+            stores.remove(store);
+        }
+    }
+    fn expired_installs() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+        static EXPIRED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+        EXPIRED.get_or_init(Default::default)
+    }
+    pub(super) fn install_expired(store: &Path) -> bool {
+        expired_installs().lock().unwrap().contains(store)
+    }
+    pub fn expire_install(store: &Path, expired: bool) {
+        let mut stores = expired_installs().lock().unwrap();
+        if expired {
+            stores.insert(store.to_path_buf());
+        } else {
+            stores.remove(store);
+        }
+    }
+    fn refused_heals() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+        static REFUSED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+        REFUSED.get_or_init(Default::default)
+    }
+    pub fn refuse_heal(store: &Path, refused: bool) {
+        let mut stores = refused_heals().lock().unwrap();
+        if refused {
+            stores.insert(store.to_path_buf());
+        } else {
+            stores.remove(store);
+        }
+    }
+    pub const REFUSED_HEALED_TIP: &str = "920cd1ed19ae0000000000000000000000000000";
+    const REFUSED_HEALED_TREE: &str = "b93db1c10000000000000000000000000000000f";
+    pub(super) fn substituted_heal_refusal(
+        store: &Path,
+        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        computed: Result<
+            cairn_core_base::jj::BranchAdvanceCandidate,
+            cairn_core_base::jj::AdvanceComputeError,
+        >,
+    ) -> Result<cairn_core_base::jj::BranchAdvanceCandidate, cairn_core_base::jj::AdvanceComputeError>
+    {
+        let candidate = match computed {
+            Ok(candidate)
+                if candidate.head() != coordinate.head
+                    && refused_heals().lock().unwrap().contains(store) =>
+            {
+                candidate
+            }
+            other => return other,
+        };
+        let refusal = cairn_core_base::jj::HealRefusal {
+            guard: cairn_core_base::jj::HealGuard::TipTreeChanged,
+            pre_heal_tip: candidate.head(),
+            pre_heal_tree: candidate.tree().unwrap(),
+            healed_tip: Some(REFUSED_HEALED_TIP.to_string()),
+            healed_tree: Some(REFUSED_HEALED_TREE.to_string()),
+            paths: vec!["shared.rs".to_string()],
+        };
+        let bin = cairn_core_base::jj::tests::jj_bin()
+            .expect("a heal refusal is substituted only under jj");
+        let fork = cairn_core_base::jj::merge_bases(
+            &cairn_core_base::jj::environment(&bin, store),
+            store,
+            &coordinate.head,
+            &coordinate.base,
+        )
+        .ok()
+        .and_then(|bases| bases.into_iter().next());
+        let mut diagnostic = cairn_core_base::jj::ConflictDiagnostic::heal_refused(refusal);
+        diagnostic.base = fork;
+        diagnostic.ours = Some(coordinate.head.clone());
+        diagnostic.theirs = Some(coordinate.base.clone());
+        Err(cairn_core_base::jj::AdvanceComputeError::HealRefused(
+            Box::new(diagnostic),
+        ))
+    }
+
+    pub fn patch_compare_budgets() -> &'static Mutex<HashMap<PathBuf, Duration>> {
+        static BUDGETS: OnceLock<Mutex<HashMap<PathBuf, Duration>>> = OnceLock::new();
+        BUDGETS.get_or_init(Default::default)
+    }
+    pub(super) fn patch_compare_budget(store: &Path) -> Option<Duration> {
+        patch_compare_budgets().lock().unwrap().remove(store)
+    }
+
+    pub fn observe_replay(store: &Path, observation: ReplayAdmissionObservation) {
+        if let Some(observations) = replay_observations().lock().unwrap().get_mut(store) {
+            observations.push(observation);
+        }
+    }
+    pub fn trace_replay(store: &Path) {
+        replay_observations()
+            .lock()
+            .unwrap()
+            .insert(store.to_path_buf(), Vec::new());
+    }
+    pub fn replay_trace(store: &Path) -> Vec<ReplayAdmissionObservation> {
+        replay_observations()
+            .lock()
+            .unwrap()
+            .get(store)
+            .cloned()
+            .unwrap_or_default()
+    }
+    fn replay_allowances() -> &'static Mutex<HashMap<PathBuf, (Duration, Duration)>> {
+        static ALLOWANCES: OnceLock<Mutex<HashMap<PathBuf, (Duration, Duration)>>> =
+            OnceLock::new();
+        ALLOWANCES.get_or_init(Default::default)
+    }
+    pub struct ReplayAllowances(PathBuf);
+    impl ReplayAllowances {
+        pub fn new(store: &Path, guard: Duration, compute: Duration) -> Self {
+            assert!(replay_allowances()
+                .lock()
+                .unwrap()
+                .insert(store.to_path_buf(), (guard, compute))
+                .is_none());
+            Self(store.to_path_buf())
+        }
+    }
+    impl Drop for ReplayAllowances {
+        fn drop(&mut self) {
+            replay_allowances().lock().unwrap().remove(&self.0);
+        }
+    }
+    pub(super) fn replay_allowance(store: &Path, actual: Duration, compute: bool) -> Duration {
+        replay_allowances()
+            .lock()
+            .unwrap()
+            .get(store)
+            .map(|&(guard, capture)| if compute { capture } else { guard })
+            .unwrap_or(actual)
+    }
+
+    #[doc(hidden)]
+    #[macro_export]
+    macro_rules! preparation_harness_or_skip {
+        ($name:expr) => {{
+            let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
+                return;
+            };
+            $crate::internal::orchestrator::base_advance::preparation::testing::harness(&bin, $name)
+                .await
+        }};
     }
 }

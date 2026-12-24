@@ -1,10 +1,10 @@
-use super::unanswered_calls::{
+use cairn_core::internal::orchestrator::lifecycle::unanswered_calls::{
     is_wait_call, lost_calls_note, render_lost_calls, resend_hint, CallEffect, CALL_ANSWERS_SQL,
     HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ASSISTANT_EVENTS_SQL, USER_STOP_REASON,
 };
-use crate::agent_process::stream::TranscriptEvent;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::Value;
+use cairn_session::agent_process::stream::TranscriptEvent;
 
 const WHOLE_TURN_SQL: &str = "SELECT data FROM events
      WHERE +run_id = ?1 AND turn_id = ?2 AND +event_type IN ('assistant', 'tool_result')

@@ -77,7 +77,8 @@ pub(crate) mod test_support;
 pub mod log_capture;
 
 #[cfg(any(test, feature = "test-utils"))]
-mod stack_headroom;
+#[doc(hidden)]
+pub mod stack_headroom;
 
 pub mod error;
 pub use error::CairnError;
@@ -123,7 +124,8 @@ mod node_segments;
 mod notify;
 mod orchestrator;
 mod project_services;
-pub(crate) mod resource_notices;
+#[doc(hidden)]
+pub mod resource_notices;
 mod resource_support;
 mod resume_timing;
 mod surface_ports;

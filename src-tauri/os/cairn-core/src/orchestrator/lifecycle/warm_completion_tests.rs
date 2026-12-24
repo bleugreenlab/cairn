@@ -399,7 +399,8 @@ pub fn test_orchestrator_with_emitter(
         emitter,
     )
 }
-pub(super) fn register_warm_process(orch: &Orchestrator, run_id: &str, job_id: Option<&str>) {
+#[doc(hidden)]
+pub fn register_warm_process(orch: &Orchestrator, run_id: &str, job_id: Option<&str>) {
     let mut processes = orch.process_state.processes.lock().unwrap();
     let child = Arc::new(Mutex::new(None));
     let stdin = Arc::new(Mutex::new(Some(
@@ -3595,10 +3596,10 @@ async fn a_turn_ending_into_its_checks_keeps_its_seat_against_a_claim() {
     let db = orch.db.local.clone();
     seed_project(&db).await;
     seed_turn_job(&db, 1, "running", "running").await;
-    super::review_push_tests::attach_build_topology(
+    super::review_push_testing::attach_build_topology(
         &db,
         "j1",
-        super::review_push_tests::NodeRole::Builder,
+        super::review_push_testing::NodeRole::Builder,
     )
     .await;
     admit(&orch, "j1").await;

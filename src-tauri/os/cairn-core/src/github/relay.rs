@@ -589,9 +589,7 @@ mod tests {
         git.expect_fetch_origin_branch()
             .returning(|_, _| Err("git fetch origin failed: offline".into()));
         let temp = tempfile::tempdir().unwrap().keep();
-        let outside_reads = Arc::new(
-            crate::orchestrator::base_branch_sync::tests::OutsideResolutionReads::default(),
-        );
+        let outside_reads = Arc::new(crate::surface_testing::OutsideResolutionReads::default());
         let orch = Orchestrator::builder(
             Arc::new(cairn_core_base::db::DbState::new(
                 db.clone(),
@@ -677,9 +675,7 @@ mod tests {
             .returning(|_| Ok("git@github.com:acme/repo.git".into()));
         git.expect_fetch_origin_branch()
             .returning(|_, _| Err("git fetch origin failed: offline".into()));
-        let outside_reads = Arc::new(
-            crate::orchestrator::base_branch_sync::tests::OutsideResolutionReads::default(),
-        );
+        let outside_reads = Arc::new(crate::surface_testing::OutsideResolutionReads::default());
         let (orch, db) = crate::routes::fixture::orchestrator_with_ports(
             temp.path(),
             &[],

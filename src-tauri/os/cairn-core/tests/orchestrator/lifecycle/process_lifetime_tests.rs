@@ -1,9 +1,13 @@
-use super::process_lifetime::TASK_RETURN_GRACE_SECS;
-use super::review_push_tests::{attach_build_topology, NodeRole};
-use super::warm_completion_tests::test_orchestrator;
-use super::{retire_unowned_idle, sweep_process_lifetimes, NotRetired, RetireCause, RetireGrounds};
-use crate::agent_process::process::RunHandle;
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::agent_process::process::RunHandle;
+use cairn_core::internal::orchestrator::lifecycle::process_lifetime::TASK_RETURN_GRACE_SECS;
+use cairn_core::internal::orchestrator::lifecycle::review_push_testing::{
+    attach_build_topology, NodeRole,
+};
+use cairn_core::internal::orchestrator::lifecycle::warm_completion_tests::test_orchestrator;
+use cairn_core::internal::orchestrator::lifecycle::{
+    retire_unowned_idle, sweep_process_lifetimes, NotRetired, RetireCause, RetireGrounds,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
 use std::time::{Duration, Instant};
 
@@ -202,7 +206,7 @@ async fn process_lifetime_missing_facts_preserve_process() {
 
 #[test]
 fn process_lifetime_periodic_wiring_precedes_warm_trim() {
-    let source = include_str!("../mod.rs");
+    let source = include_str!("../../../src/orchestrator/mod.rs");
     let start = source.find("pub fn spawn_process_sweep").unwrap();
     let source = &source[start..];
     let watchdog = source.find("sweep_stranded_watchdog_jobs(&orch)").unwrap();
@@ -348,7 +352,7 @@ impl cairn_core_base::services::ChildProcess for ObservedChild {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn process_lifetime_teardown_releases_admission_and_keeps_terminal() {
-    use crate::agent_process::process::ProcessAdmissionClaim;
+    use cairn_core::internal::agent_process::process::ProcessAdmissionClaim;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -532,7 +536,7 @@ async fn managed_swap_leaves_a_process_holding_an_inline_run_alone() {
 
 fn with_collector(orch: &mut Orchestrator) {
     orch.warm_gc = Some(std::sync::Arc::new(
-        crate::agent_process::gc::WarmProcessGC::new(6),
+        cairn_core::internal::agent_process::gc::WarmProcessGC::new(6),
     ));
 }
 

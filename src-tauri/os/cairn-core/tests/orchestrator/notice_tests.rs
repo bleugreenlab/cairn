@@ -1,5 +1,8 @@
-use super::*;
-use crate::execution::gates::sweep::testing::{env, resolve_issue};
+use cairn_attention::push::{direct_message_id_from_key, list_pending_live};
+use cairn_core::execution::gates::sweep::testing::{env, resolve_issue};
+use cairn_core::internal::orchestrator::base_advance::notify_on_branch_jobs;
+use cairn_core::models::DeliveryUrgency;
+use cairn_core_base::storage::LocalDb;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9,7 +12,7 @@ async fn branch_system_message_includes_live_notice_but_not_resolved_notice() {
         .execute("UPDATE jobs SET branch='agent-notice' WHERE id='coord'", ())
         .await
         .unwrap();
-    crate::resource_notices::set(&env.orch, "prj", "cairn://p/prj/*/*/*/rebase", "operator",
+    cairn_core::resource_notices::set(&env.orch, "prj", "cairn://p/prj/*/*/*/rebase", "operator",
         &json!({"text":"message-boundary-token","until":[{"fact":"issue_resolution","issue":"cairn://p/prj/1","resolution":"merged"}]}),
         false).await.unwrap();
     notify_on_branch_jobs(
@@ -41,12 +44,9 @@ async fn branch_system_message_includes_live_notice_but_not_resolved_notice() {
 }
 
 async fn pending_system_note(db: &LocalDb, token: &str) -> String {
-    let pending = crate::orchestrator::attention_push::list_pending_live(db, "coord")
-        .await
-        .unwrap();
+    let pending = list_pending_live(db, "coord").await.unwrap();
     for push in pending {
-        let Some(id) = crate::orchestrator::attention_push::direct_message_id_from_key(&push.key)
-        else {
+        let Some(id) = direct_message_id_from_key(&push.key) else {
             continue;
         };
         let content = db

@@ -34,7 +34,8 @@ pub(crate) fn sweep_dead_air(orch: &Orchestrator) -> usize {
     sweep_dead_air_at(orch, chrono::Utc::now().timestamp())
 }
 
-pub(crate) fn sweep_dead_air_at(orch: &Orchestrator, now: i64) -> usize {
+#[doc(hidden)]
+pub fn sweep_dead_air_at(orch: &Orchestrator, now: i64) -> usize {
     let dbs = {
         let orch = orch.clone();
         match cairn_core_base::storage::run_db_blocking(move || async move {
@@ -93,7 +94,8 @@ const OWED_REMINDER_WAKES_SQL: &str = "SELECT DISTINCT p.recipient
         AND j.head_turn = 'idle'
         AND j.status NOT IN ('failed', 'cancelled', 'complete')";
 
-pub(crate) fn reconcile_reminder_wakes(orch: &Orchestrator, db: &LocalDb) -> Vec<String> {
+#[doc(hidden)]
+pub fn reconcile_reminder_wakes(orch: &Orchestrator, db: &LocalDb) -> Vec<String> {
     let owed = cairn_core_base::storage::run_db_blocking(move || async move {
         db.query_all(OWED_REMINDER_WAKES_SQL, (), |row| row.text(0))
             .await

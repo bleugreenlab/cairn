@@ -30,7 +30,8 @@ pub(crate) enum InterruptCause {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CallEffect {
+#[doc(hidden)]
+pub enum CallEffect {
     None,
     Unknown,
     Partial,
@@ -416,7 +417,8 @@ pub(crate) fn lost_call_answer(
     }
 }
 
-pub(crate) fn resend_hint(call: &ToolCall, effect: CallEffect) -> Option<String> {
+#[doc(hidden)]
+pub fn resend_hint(call: &ToolCall, effect: CallEffect) -> Option<String> {
     use cairn_db::storage::tool_calls::StoredPayload;
     let from = format!("{}({{from:\"cairn:~/calls/{}\"", call.verb, call.number);
     let is_cell = call.verb == "run"
@@ -751,7 +753,8 @@ async fn answered_call_ids(db: &LocalDb, run_id: &str) -> DbResult<HashSet<Strin
     Ok(ids.into_iter().flatten().collect())
 }
 
-pub(super) fn is_wait_call(input: &serde_json::Value) -> bool {
+#[doc(hidden)]
+pub fn is_wait_call(input: &serde_json::Value) -> bool {
     cairn_common::call_shape::shaped("run", input)
         .get("commands")
         .and_then(serde_json::Value::as_array)
@@ -1015,12 +1018,15 @@ async fn lost_call_results(
     Ok(results)
 }
 
-pub(crate) const HOST_RESTART_REASON: &str = "host_restart";
+#[doc(hidden)]
+pub const HOST_RESTART_REASON: &str = "host_restart";
 
-pub(crate) const PROCESS_LOST_REASON: &str = "process_lost";
+#[doc(hidden)]
+pub const PROCESS_LOST_REASON: &str = "process_lost";
 
 pub(crate) const TURN_ENDED_REASON: &str = "turn_ended";
-pub(crate) const USER_STOP_REASON: &str = "user_stop";
+#[doc(hidden)]
+pub const USER_STOP_REASON: &str = "user_stop";
 pub(crate) const USER_STOP_AFTER_WRITE_EFFECT_REASON: &str = "user_stop_after_write_effect";
 
 fn pending_tool_results(
@@ -1388,7 +1394,8 @@ fn call_subject(input: &serde_json::Value) -> Option<String> {
 }
 
 // WHY: Turso needs the partial index predicate spelled identically to select the answers index.
-pub(crate) const CALL_ANSWERS_SQL: &str = "SELECT data
+#[doc(hidden)]
+pub const CALL_ANSWERS_SQL: &str = "SELECT data
      FROM events
      WHERE turn_id = ?2
        AND event_type = 'tool_result'
@@ -1397,7 +1404,8 @@ pub(crate) const CALL_ANSWERS_SQL: &str = "SELECT data
      ORDER BY sequence ASC, rowid ASC";
 
 // WHY: Unary plus keeps Turso from scanning the type-first index across unrelated turns.
-pub(crate) const TURN_ASSISTANT_EVENTS_SQL: &str = "SELECT data
+#[doc(hidden)]
+pub const TURN_ASSISTANT_EVENTS_SQL: &str = "SELECT data
      FROM events
      WHERE turn_id = ?2
        AND +run_id = ?1
@@ -1444,7 +1452,8 @@ fn answers_for(event: &TranscriptEvent, reasons: &[&str]) -> bool {
         .is_some_and(|reason| reasons.contains(&reason))
 }
 
-pub(crate) async fn lost_calls_note(
+#[doc(hidden)]
+pub async fn lost_calls_note(
     db: &LocalDb,
     run_id: &str,
     turn_id: &str,
@@ -1477,7 +1486,8 @@ fn is_synthetic(event: &TranscriptEvent) -> bool {
         == Some(true)
 }
 
-pub(crate) fn render_lost_calls(
+#[doc(hidden)]
+pub fn render_lost_calls(
     answers: &[TranscriptEvent],
     calls: &[TranscriptEvent],
     results: &[TranscriptEvent],

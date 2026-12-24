@@ -10,20 +10,23 @@ use cairn_session::agent_process::stream::TranscriptJson;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RecordedEvent {
+#[doc(hidden)]
+pub struct RecordedEvent {
     pub(crate) id: String,
     pub(crate) sequence: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PushCarry {
+#[doc(hidden)]
+pub enum PushCarry {
     Carried(RecordedEvent),
     Lost,
     Superseded,
     Failed,
 }
 
-pub(crate) async fn insert_attention_push_events(
+#[doc(hidden)]
+pub async fn insert_attention_push_events(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,

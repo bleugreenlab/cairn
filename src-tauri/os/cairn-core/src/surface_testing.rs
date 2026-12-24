@@ -8,7 +8,7 @@ use crate::callback::{
 };
 use crate::execution::terminal_refs::StopOutcome;
 use crate::merge_requests::{
-    port::PrPort,
+    port::{PrOpened, PrPort},
     resolution::{MergePrecondition, PrResolutionAttribution},
 };
 use crate::models::{ActionRun, PrCache};
@@ -195,6 +195,114 @@ impl PrPort for PrTripwire {
         _: &'a str,
     ) -> BoxFuture<'a, ()> {
         tripped("pull-request", "observe_external_resolutions")
+    }
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct OutsideResolutionReads {
+    reads: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl OutsideResolutionReads {
+    #[doc(hidden)]
+    pub fn surface_ports(self: &Arc<Self>) -> SurfacePorts {
+        SurfacePorts {
+            pr: self.clone(),
+            ..surface_ports()
+        }
+    }
+
+    #[doc(hidden)]
+    pub async fn expect_read(&self, project_id: &str, branch: &str) {
+        let wanted = (project_id.to_string(), branch.to_string());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if self.reads.lock().unwrap().contains(&wanted) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the sync never asked for outside resolutions on {wanted:?}; it asked for {:?}",
+                self.reads.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl PrPort for OutsideResolutionReads {
+    fn handle_pr_node<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a ActionRun,
+        _: HashMap<String, serde_json::Value>,
+    ) -> BoxFuture<'a, Result<PrOpened, String>> {
+        tripped("pull-request", "handle_pr_node")
+    }
+
+    fn open_pr_for_job<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a LocalDb,
+        _: &'a str,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PrOpened, String>> {
+        tripped("pull-request", "open_pr_for_job")
+    }
+
+    fn refresh_pr_for_job<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<PrCache, String>> {
+        tripped("pull-request", "refresh_pr_for_job")
+    }
+
+    fn merge_pr_for_job<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: Option<String>,
+        _: Option<PrResolutionAttribution>,
+        _: Option<MergePrecondition>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        tripped("pull-request", "merge_pr_for_job")
+    }
+
+    fn close_pr_for_job<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: Option<PrResolutionAttribution>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        tripped("pull-request", "close_pr_for_job")
+    }
+
+    fn pr_publish_input_revision<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a ActionRun,
+    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        tripped("pull-request", "pr_publish_input_revision")
+    }
+
+    fn observe_external_resolutions<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        project_id: &'a str,
+        branch: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((project_id.to_string(), branch.to_string()));
+        Box::pin(async {})
     }
 }
 

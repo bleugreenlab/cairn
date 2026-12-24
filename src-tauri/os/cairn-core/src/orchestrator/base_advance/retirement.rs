@@ -17,7 +17,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 pub(crate) const RETIRED: &str = "retired:";
 
 #[derive(Default)]
-pub(crate) struct LegacyQueue {
+#[doc(hidden)]
+pub struct LegacyQueue {
     captured: tokio::sync::Mutex<HashMap<usize, HashSet<String>>>,
 }
 
@@ -53,7 +54,8 @@ impl LegacyQueue {
     }
 }
 
-pub(crate) async fn upkeep_pass(orch: &Orchestrator, queue: &LegacyQueue) -> bool {
+#[doc(hidden)]
+pub async fn upkeep_pass(orch: &Orchestrator, queue: &LegacyQueue) -> bool {
     let mut complete = true;
     for db in orch.db.all_dbs().await {
         crate::orchestrator::branch_recovery::run_due_recoveries(orch, &db).await;
@@ -202,13 +204,20 @@ impl LegacyIntent {
 }
 
 #[derive(Debug, Clone)]
-struct LegacyItem {
-    bookmark: String,
-    status: String,
-    outcome_kind: Option<String>,
-    observed_tip: Option<String>,
-    open_session: bool,
-    replay_requested: bool,
+#[doc(hidden)]
+pub struct LegacyItem {
+    #[doc(hidden)]
+    pub bookmark: String,
+    #[doc(hidden)]
+    pub status: String,
+    #[doc(hidden)]
+    pub outcome_kind: Option<String>,
+    #[doc(hidden)]
+    pub observed_tip: Option<String>,
+    #[doc(hidden)]
+    pub open_session: bool,
+    #[doc(hidden)]
+    pub replay_requested: bool,
 }
 
 impl LegacyItem {
@@ -224,21 +233,27 @@ impl LegacyItem {
         matches!(self.status.as_str(), "pending" | "running")
     }
 
-    fn inspected(&self) -> bool {
+    #[doc(hidden)]
+    pub fn inspected(&self) -> bool {
         !self.open_session
             && (self.accepted_install() || (self.unfinished() && !self.replay_requested))
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Settlement {
-    outcome: &'static str,
-    observed_tip: String,
-    status: Option<&'static str>,
+#[doc(hidden)]
+pub struct Settlement {
+    #[doc(hidden)]
+    pub outcome: &'static str,
+    #[doc(hidden)]
+    pub observed_tip: String,
+    #[doc(hidden)]
+    pub status: Option<&'static str>,
     note: String,
 }
 
-fn settle(item: &LegacyItem, head: Option<&str>) -> Option<Settlement> {
+#[doc(hidden)]
+pub fn settle(item: &LegacyItem, head: Option<&str>) -> Option<Settlement> {
     let head = head?;
     let observed = item.observed_tip.as_deref();
     let was = |what: &str| {
@@ -478,7 +493,3 @@ async fn retire_intent(
     }
     Ok(retired.then_some(exports))
 }
-
-#[cfg(test)]
-#[path = "retirement_tests.rs"]
-mod tests;

@@ -785,7 +785,8 @@ async fn resolve_default_for_read(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum RevisionAuthority {
+#[doc(hidden)]
+pub enum RevisionAuthority {
     Managed {
         branch: String,
         owner_job_id: Option<String>,
@@ -797,7 +798,8 @@ pub(crate) enum RevisionAuthority {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum ExactRevisionKind {
+#[doc(hidden)]
+pub enum ExactRevisionKind {
     IntegrationBaseline,
     Commit,
     UnmanagedRef,
@@ -817,8 +819,10 @@ pub struct TypedRevision {
     pub project_id: String,
     pub project_path: PathBuf,
     pub default_branch: String,
-    pub(crate) requested: String,
-    pub(crate) authority: RevisionAuthority,
+    #[doc(hidden)]
+    pub requested: String,
+    #[doc(hidden)]
+    pub authority: RevisionAuthority,
 }
 
 #[derive(Clone, Copy)]
@@ -950,7 +954,8 @@ fn looks_like_commit_id(rev: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CapturePurpose {
+#[doc(hidden)]
+pub enum CapturePurpose {
     Check,
     CheckRequest {
         named: String,
@@ -1245,7 +1250,8 @@ fn told_owner(notice: Option<&crate::orchestrator::conflict_wake::OwnerNotice>) 
     }
 }
 
-pub(crate) async fn capture_revision(
+#[doc(hidden)]
+pub async fn capture_revision(
     orch: &Orchestrator,
     mut revision: TypedRevision,
     store: PathBuf,
@@ -2319,7 +2325,7 @@ mod tests {
             ),
             (
                 "async fn resolve_default_for_read(",
-                "pub(crate) enum RevisionAuthority {",
+                "enum RevisionAuthority {",
             ),
             (
                 "async fn resolve_read_in_project(",
@@ -2379,7 +2385,7 @@ mod tests {
     fn capturing_delivers_nothing_itself() {
         let source = include_str!("branch.rs");
         for start in [
-            "pub(crate) async fn capture_revision(",
+            "async fn capture_revision(",
             "pub async fn capture_for_run(",
         ] {
             let body = source

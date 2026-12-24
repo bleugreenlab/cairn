@@ -33,7 +33,8 @@ macro_rules! replay_predecessor {
     };
 }
 
-pub(crate) const REPLAY_PREDECESSOR_SQL: &str = replay_predecessor!("");
+#[doc(hidden)]
+pub const REPLAY_PREDECESSOR_SQL: &str = replay_predecessor!("");
 const PROVEN_PREDECESSOR_SQL: &str = replay_predecessor!(
     " AND EXISTS (
          SELECT 1 FROM replay_comparisons c

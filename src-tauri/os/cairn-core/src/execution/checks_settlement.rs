@@ -13,13 +13,18 @@ use cairn_core_base::storage::RowExt;
 pub(crate) const VERDICTLESS_DWELL_MS: i64 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Settlement {
-    Settled { verdictless: Vec<String> },
+#[doc(hidden)]
+pub enum Settlement {
+    Settled {
+        verdictless: Vec<String>,
+    },
+    #[doc(hidden)]
     Moving(Moving),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Moving {
+#[doc(hidden)]
+pub struct Moving {
     pub(crate) running: Vec<String>,
     pub(crate) awaiting: Vec<String>,
     pub(crate) reason: String,
@@ -38,11 +43,8 @@ impl Settlement {
     }
 }
 
-pub(crate) fn classify(
-    statuses: &[NodeCheckStatus],
-    turn: HeadTurn,
-    wave_in_flight: bool,
-) -> Settlement {
+#[doc(hidden)]
+pub fn classify(statuses: &[NodeCheckStatus], turn: HeadTurn, wave_in_flight: bool) -> Settlement {
     let named = |state: NodeCheckState| -> Vec<String> {
         statuses
             .iter()
@@ -107,16 +109,23 @@ fn plural_lanes(count: usize, one: &str, many: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct ChecksSnapshot {
-    pub(crate) statuses: Vec<NodeCheckStatus>,
-    pub(crate) settlement: Settlement,
-    pub(crate) terminal_reason: Option<String>,
-    pub(crate) wave_state: Option<String>,
-    pub(crate) retired: Option<Retirement>,
-    pub(crate) platform_gaps: Vec<PlatformGap>,
+    #[doc(hidden)]
+    pub statuses: Vec<NodeCheckStatus>,
+    #[doc(hidden)]
+    pub settlement: Settlement,
+    #[doc(hidden)]
+    pub terminal_reason: Option<String>,
+    #[doc(hidden)]
+    pub wave_state: Option<String>,
+    #[doc(hidden)]
+    pub retired: Option<Retirement>,
+    #[doc(hidden)]
+    pub platform_gaps: Vec<PlatformGap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Retirement {
+#[doc(hidden)]
+pub struct Retirement {
     pub(crate) outcome: String,
     pub(crate) head: Option<String>,
 }
