@@ -64,7 +64,7 @@ impl ExecutionDelivery {
         Ok(())
     }
 
-    fn publishes_pr(&self) -> bool {
+    pub fn publishes_pr(&self) -> bool {
         matches!(self, Self::Standard(StandardDelivery::Pr) | Self::Dual(_))
     }
 }
@@ -99,6 +99,10 @@ pub enum ExecutionChoice<T> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExecutionSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addons: Option<ExecutionChoice<Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub deliver: Option<ExecutionChoice<ExecutionDelivery>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<ExecutionChoice<bool>>,
@@ -112,20 +116,23 @@ pub struct ExecutionSettings {
     pub skills: Option<ExecutionChoice<Vec<String>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionSource {
     Explicit,
     Preset,
+    #[default]
     AutoPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSources {
     pub deliver: ExecutionSource,
-    pub plan: ExecutionSource,
+    #[serde(default)]
+    pub agent: ExecutionSource,
+    #[serde(default)]
+    pub addons: ExecutionSource,
     pub review: ExecutionSource,
-    pub team: ExecutionSource,
     pub models: ExecutionSource,
     pub skills: ExecutionSource,
 }
@@ -133,13 +140,54 @@ pub struct ExecutionSources {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectiveExecutionSettings {
     pub deliver: ExecutionDelivery,
-    pub plan: bool,
+    #[serde(default = "default_agent")]
+    pub agent: String,
+    #[serde(default)]
+    pub addons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addons_pinned: Vec<crate::addon::PinnedAddon>,
+    #[serde(rename = "plan", default, skip_serializing_if = "Option::is_none")]
+    legacy_plan: Option<bool>,
+    #[serde(rename = "team", default, skip_serializing_if = "Option::is_none")]
+    legacy_team: Option<bool>,
     pub review: bool,
-    pub team: bool,
     pub models: Vec<AllotmentEntry>,
     pub skills: Vec<String>,
     pub review_rounds: u32,
     pub source: ExecutionSources,
+}
+
+pub const EXECUTION_CONTRACT_VERSION: &str = "execution-contract-v2";
+
+fn default_agent() -> String {
+    "agent".into()
+}
+
+pub fn canonicalize_addons(addons: &mut Vec<String>) {
+    fn rank(id: &str) -> u8 {
+        match id {
+            "plan" => 0,
+            "team" => 1,
+            "coordinate" => 2,
+            _ => 3,
+        }
+    }
+    for id in addons.iter_mut() {
+        *id = id.trim().to_ascii_lowercase();
+    }
+    addons.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
+    addons.dedup();
+}
+
+impl EffectiveExecutionSettings {
+    pub fn has_addon(&self, id: &str) -> bool {
+        self.addons.iter().any(|addon| addon == id)
+            || match id {
+                "plan" => self.legacy_plan == Some(true),
+                "team" => self.legacy_team == Some(true),
+                _ => false,
+            }
+    }
 }
 
 fn resolve_field<T: Clone>(
@@ -163,13 +211,48 @@ impl ExecutionSettings {
         );
         deliver.validate()?;
         let constructive = deliver.publishes_pr();
-        let (plan, plan_source) = resolve_field(&self.plan, &preset.plan, constructive);
+        let (agent, agent_source) = match (&self.agent, &preset.agent) {
+            (Some(agent), _) => (agent.trim().to_ascii_lowercase(), ExecutionSource::Explicit),
+            (None, Some(agent)) => (agent.trim().to_ascii_lowercase(), ExecutionSource::Preset),
+            (None, None) => (default_agent(), ExecutionSource::AutoPolicy),
+        };
+        let auto_addons = || {
+            if constructive {
+                vec!["plan".into()]
+            } else {
+                Vec::new()
+            }
+        };
+        let (mut addons, addons_source) = match (&self.addons, &preset.addons) {
+            (Some(ExecutionChoice::Value(addons)), _) => {
+                (addons.clone(), ExecutionSource::Explicit)
+            }
+            (None, Some(ExecutionChoice::Value(addons))) => {
+                (addons.clone(), ExecutionSource::Preset)
+            }
+            (None, None)
+                if matches!(preset.plan, Some(ExecutionChoice::Value(_)))
+                    || matches!(preset.team, Some(ExecutionChoice::Value(_))) =>
+            {
+                let (plan, _) = resolve_field(&None, &preset.plan, constructive);
+                let (team, _) = resolve_field(&None, &preset.team, false);
+                (
+                    [("plan", plan), ("team", team)]
+                        .into_iter()
+                        .filter(|(_, enabled)| *enabled)
+                        .map(|(name, _)| name.into())
+                        .collect(),
+                    ExecutionSource::Preset,
+                )
+            }
+            _ => (auto_addons(), ExecutionSource::AutoPolicy),
+        };
+        canonicalize_addons(&mut addons);
         let (review, review_source) = resolve_field(
             &self.review,
             &preset.review,
             ExecutionReview::Enabled(constructive),
         );
-        let (team, team_source) = resolve_field(&self.team, &preset.team, false);
         let (models, models_source) = resolve_field(&self.models, &preset.models, Vec::new());
         let (skills, skills_source) = resolve_field(&self.skills, &preset.skills, Vec::new());
         let (review, review_rounds) = match review {
@@ -181,17 +264,20 @@ impl ExecutionSettings {
         }
         Ok(EffectiveExecutionSettings {
             deliver,
-            plan,
+            agent,
+            addons,
+            addons_pinned: Vec::new(),
+            legacy_plan: None,
+            legacy_team: None,
             review,
-            team,
             models,
             skills,
             review_rounds,
             source: ExecutionSources {
                 deliver: deliver_source,
-                plan: plan_source,
+                agent: agent_source,
+                addons: addons_source,
                 review: review_source,
-                team: team_source,
                 models: models_source,
                 skills: skills_source,
             },
@@ -263,16 +349,16 @@ mod tests {
     fn auto_replaces_preset_pins_and_empty_lists_clear_them() {
         let preset = serde_json::from_value(json!({
             "deliver": "report",
-            "plan": true,
+            "agent": "Writer",
+            "addons": ["team", "plan"],
             "review": {"rounds": 1},
-            "team": true,
             "models": ["claude/sonnet"],
             "skills": ["rust-dev"]
         }))
         .unwrap();
         let input = json!({
             "preset": "example",
-            "plan": "auto",
+            "addons": "auto",
             "review": "auto",
             "models": [],
             "skills": []
@@ -284,20 +370,107 @@ mod tests {
             resolved.deliver,
             ExecutionDelivery::Standard(StandardDelivery::Report)
         );
-        assert!(!resolved.plan && !resolved.review && resolved.team);
+        assert!(resolved.addons.is_empty() && !resolved.review);
+        assert_eq!(resolved.agent, "writer");
+        let explicit: ExecutionSettings =
+            serde_json::from_value(json!({"agent": "Editor"})).unwrap();
+        let explicit = explicit.resolve(&preset).unwrap();
+        assert_eq!(explicit.agent, "editor");
+        assert_eq!(explicit.source.agent, ExecutionSource::Explicit);
+        assert_eq!(explicit.addons, ["plan", "team"]);
         assert!(resolved.models.is_empty() && resolved.skills.is_empty());
         assert_eq!(resolved.review_rounds, 6);
         assert_eq!(
             resolved.source,
             ExecutionSources {
                 deliver: ExecutionSource::Preset,
-                plan: ExecutionSource::AutoPolicy,
+                agent: ExecutionSource::Preset,
+                addons: ExecutionSource::AutoPolicy,
                 review: ExecutionSource::AutoPolicy,
-                team: ExecutionSource::Preset,
                 models: ExecutionSource::Explicit,
                 skills: ExecutionSource::Explicit,
             }
         );
+    }
+
+    #[test]
+    fn addon_intent_and_legacy_preset_fallback_are_distinct() {
+        let preset: ExecutionSettings = serde_json::from_value(json!({"team": false})).unwrap();
+        for (input, expected, source) in [
+            (json!({}), vec!["plan"], ExecutionSource::Preset),
+            (
+                json!({"addons": "auto"}),
+                vec!["plan"],
+                ExecutionSource::AutoPolicy,
+            ),
+            (json!({"addons": []}), vec![], ExecutionSource::Explicit),
+            (
+                json!({"addons": ["z", "TEAM", "plan", "coordinate", "team", "a"]}),
+                vec!["plan", "team", "coordinate", "a", "z"],
+                ExecutionSource::Explicit,
+            ),
+        ] {
+            let requested: RequestedExecution = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&requested).unwrap(), input);
+            let effective = requested.settings.resolve(&preset).unwrap();
+            assert_eq!(effective.addons, expected);
+            assert_eq!(effective.source.addons, source);
+            assert_eq!(effective.agent, "agent");
+        }
+        let preset: ExecutionSettings = serde_json::from_value(json!({"plan": false})).unwrap();
+        assert!(ExecutionSettings::default()
+            .resolve(&preset)
+            .unwrap()
+            .addons
+            .is_empty());
+    }
+
+    #[test]
+    fn stored_v1_and_extensible_v2_provenance_decode() {
+        let old = json!({
+            "requested": {"preset": "build", "team": false},
+            "resolved": {
+                "path": "declarative", "allocator_version": "execution-contract-v1",
+                "deliver": "pr", "plan": true, "review": true, "team": false,
+                "models": [], "skills": [], "review_rounds": 6, "skills_pinned": [],
+                "source": {
+                    "deliver": "preset", "plan": "auto_policy", "review": "auto_policy",
+                    "team": "explicit", "models": "auto_policy", "skills": "auto_policy"
+                }
+            }
+        });
+        let record: ExecutionProvenance = serde_json::from_value(old).unwrap();
+        let ResolvedExecution::Declarative {
+            allocator_version,
+            settings,
+            ..
+        } = record.resolved
+        else {
+            panic!("expected a declarative v1 row");
+        };
+        assert_eq!(allocator_version, "execution-contract-v1");
+        assert!(settings.has_addon("plan"));
+        assert!(!settings.has_addon("team"));
+        let settings = Box::new(
+            ExecutionSettings::default()
+                .resolve(&ExecutionSettings::default())
+                .unwrap(),
+        );
+        let record = ExecutionProvenance {
+            requested: Default::default(),
+            resolved: ResolvedExecution::Declarative {
+                allocator_version: EXECUTION_CONTRACT_VERSION.into(),
+                features: Some(json!({"policy_arm": "trial-a", "future": {"key": 3}})),
+                score: None,
+                tier: None,
+                effort: None,
+                skills_pinned: vec![],
+                settings,
+            },
+        };
+        let roundtrip: ExecutionProvenance =
+            serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+        assert_eq!(roundtrip, record);
     }
 
     #[test]

@@ -35,7 +35,7 @@ pub(super) fn parse_execution_contract(
     recipe: Option<&str>,
 ) -> ResourceMutationResult<Option<cairn_core::models::RequestedExecution>> {
     let mut settings = serde_json::Map::new();
-    for key in ["deliver", "plan", "review", "team", "models", "skills"] {
+    for key in ["agent", "deliver", "addons", "review", "models", "skills"] {
         if let Some(value) = payload.and_then(|payload| payload.get(key)) {
             let field = serde_json::json!({key: value});
             if value.is_null() {

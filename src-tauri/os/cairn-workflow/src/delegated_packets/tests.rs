@@ -39,6 +39,7 @@ async fn db_with_execution(snapshot_packets: serde_json::Value) -> (tempfile::Te
 
 fn packet(id: &str, status: DelegatedStatus, job: Option<&str>) -> DelegatedWorkPacket {
     DelegatedWorkPacket {
+        read_only: None,
         id: id.to_string(),
         parent_job_id: "j-parent".to_string(),
         parent_turn_id: Some("t-parent".to_string()),

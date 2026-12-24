@@ -12,6 +12,24 @@ mod doors {
             )
             .await
             .unwrap();
+        let config = &env.orch.config_dir;
+        std::fs::create_dir_all(config.join("addons")).unwrap();
+        for (path, body) in [
+            (
+                "agents/agent.md",
+                include_str!("../../../../../packs/core/agents/agent.md"),
+            ),
+            (
+                "agents/review.md",
+                include_str!("../../../../../packs/core/agents/review.md"),
+            ),
+            (
+                "addons/plan.md",
+                include_str!("../../../../../packs/core/addons/plan.md"),
+            ),
+        ] {
+            std::fs::write(config.join(path), body).unwrap();
+        }
         env
     }
 
@@ -226,7 +244,7 @@ mod doors {
                 "append",
                 json!({
                     "title": "Pinned report",
-                    "execution": {"recipe":"pin-report","plan":"auto","after":gate}
+                    "execution": {"recipe":"pin-report","addons":"auto","after":gate}
                 }),
             )
             .await,
@@ -236,7 +254,7 @@ mod doors {
                 &env,
                 "cairn://p/prj/4/executions",
                 "append",
-                json!({"deliver":"none","plan":false,"skills":[],"after":gate}),
+                json!({"deliver":"none","addons":[],"skills":[],"after":gate}),
             )
             .await,
         );
@@ -260,18 +278,60 @@ mod doors {
         let record = snapshot.provenance.unwrap();
         assert_eq!(
             serde_json::to_value(&record.requested).unwrap(),
-            json!({"preset":"pin-report","plan":"auto"})
+            json!({"preset":"pin-report","addons":"auto"})
         );
         let resolved = serde_json::to_value(&record.resolved).unwrap();
         assert_eq!(
             resolved["source"],
-            json!({"deliver":"preset","plan":"auto_policy","review":"auto_policy","team":"auto_policy","models":"auto_policy","skills":"preset"})
+            json!({"deliver":"preset","agent":"auto_policy","addons":"auto_policy","review":"auto_policy","models":"auto_policy","skills":"preset"})
         );
         assert_eq!(
             resolved["skills_pinned"][0]["uri"],
             "cairn://skills/local-notes"
         );
         assert_eq!(resolved["skills_pinned"][0]["source"], "preset");
+        assert_eq!(resolved["allocator_version"], "execution-contract-v2");
+        assert_eq!(resolved["addons"], json!([]));
+        let explicit_empty: Value = serde_json::from_str(
+            &text(
+                &env,
+                "SELECT requested FROM executions WHERE issue_id = 'i4'",
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(explicit_empty["addons"], json!([]));
+        for (title, execution, expected) in [
+            (
+                "Missing addon",
+                json!({"addons":["no-such-addon"]}),
+                "no-such-addon",
+            ),
+            (
+                "Read-only PR",
+                json!({"agent":"review","addons":[]}),
+                "read-only",
+            ),
+        ] {
+            let refused = failure(
+                &write(
+                    &env,
+                    "cairn://p/prj/issues",
+                    "append",
+                    json!({"title":title,"execution":execution}),
+                )
+                .await,
+            );
+            assert!(refused.contains(expected), "{refused}");
+        }
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM issues WHERE title IN ('Missing addon','Read-only PR')"
+            )
+            .await,
+            0,
+        );
         let rendered = crate::callback_fixtures::read_resource_as_run(
             &env.orch,
             "cairn://p/prj/100/executions/1",
@@ -612,9 +672,9 @@ mod doors {
                 "{filed}"
             );
         }
-        assert_eq!(agent_steps(&env, 100).await, "build > pr-review");
-        assert_eq!(agent_steps(&env, 101).await, "build > pr-review");
-        assert_eq!(agent_steps(&env, 102).await, "build");
+        assert_eq!(agent_steps(&env, 100).await, "agent > review");
+        assert_eq!(agent_steps(&env, 101).await, "agent > review");
+        assert_eq!(agent_steps(&env, 102).await, "agent");
         assert_eq!(
             text(
                 &env,
@@ -773,7 +833,7 @@ mod doors {
                 filed.contains(&format!("\nFiled prj/{number} on recipe build; ")),
                 "{filed}"
             );
-            assert_eq!(agent_steps(&env, number).await, "build > pr-review");
+            assert_eq!(agent_steps(&env, number).await, "agent > review");
         }
         assert_eq!(
             text(
@@ -804,7 +864,7 @@ mod doors {
             ),
             "{filed}"
         );
-        assert_eq!(agent_steps(&env, 102).await, "build > pr-review");
+        assert_eq!(agent_steps(&env, 102).await, "agent > review");
 
         std::fs::write(
             env._temp.path().join("config/recipes/planbuild.yaml"),
@@ -863,7 +923,7 @@ mod doors {
     async fn an_append_without_a_recipe_resolves_the_same_way() {
         let env = preset_env("resolution-append.db").await;
         summary(&write(&env, "cairn://p/prj/1/executions", "append", json!({})).await);
-        assert_eq!(agent_steps(&env, 1).await, "build > pr-review");
+        assert_eq!(agent_steps(&env, 1).await, "agent > review");
 
         let first = text(&env, "SELECT execution_id FROM recipe_resolutions").await;
         std::fs::write(
@@ -930,7 +990,7 @@ mod doors {
                 &env,
                 "cairn://p/prj/1/executions",
                 "append",
-                json!({"recipe": "build", "overrides": {"agents": {"build": {"models": ["lg"]}}}}),
+                json!({"recipe": "build", "overrides": {"agents": {"agent": {"models": ["lg"]}}}}),
             )
             .await,
         );
@@ -942,7 +1002,7 @@ mod doors {
         let snapshot: cairn_core::models::ExecutionSnapshot =
             serde_json::from_str(&snapshot).unwrap();
         assert!(snapshot.is_declarative());
-        let build = &snapshot.agents["build"];
+        let build = &snapshot.agents["agent"];
         assert_eq!(serde_json::to_value(&build.models).unwrap(), json!(["lg"]));
         assert!(build.selection.is_none());
     }

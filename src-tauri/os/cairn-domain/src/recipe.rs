@@ -244,6 +244,8 @@ pub struct Recipe {
     pub child_recipe_id: Option<String>,
     pub nodes: Vec<RecipeNode>,
     pub edges: Vec<RecipeEdge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::ExecutionSettings>,
     #[serde(default = "default_branch_targets")]
     pub branch_targets: Vec<BranchTarget>,
     pub created_at: i64,
@@ -272,6 +274,8 @@ pub struct CreateRecipe {
     pub is_system: Option<bool>,
     pub nodes: Option<Vec<RecipeNode>>,
     pub edges: Option<Vec<RecipeEdge>>,
+    pub execution: Option<crate::ExecutionSettings>,
+    pub branch_targets: Option<Vec<BranchTarget>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -285,6 +289,8 @@ pub struct UpdateRecipe {
     pub is_system: Option<bool>,
     pub nodes: Option<Vec<RecipeNode>>,
     pub edges: Option<Vec<RecipeEdge>>,
+    pub execution: Option<crate::ExecutionSettings>,
+    pub branch_targets: Option<Vec<BranchTarget>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1004,6 +1010,7 @@ mod tests {
     #[test]
     fn recipe_scope_returns_trigger_node_scope() {
         let recipe = Recipe {
+            execution: None,
             branch_targets: crate::default_branch_targets(),
             id: "r1".into(),
             name: "Test".into(),
@@ -1045,6 +1052,7 @@ mod tests {
     #[test]
     fn recipe_scope_defaults_to_issue_when_no_trigger_node() {
         let recipe = Recipe {
+            execution: None,
             branch_targets: crate::default_branch_targets(),
             id: "r1".into(),
             name: "Test".into(),

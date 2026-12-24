@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -6,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::allotment::AllotmentEntry;
 
 pub const AGENT_PINS_FILE: &str = "agent-pins.yaml";
+const ROLE_MODEL_PINS_MIGRATED: &str = "role-model-pins-migrated";
+const ROLE_MODEL_PIN_MOVES: [(&str, &str); 2] = [("build", "agent"), ("pr-review", "review")];
 pub(crate) static LIBRARY_PIN_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,9 +131,62 @@ pub fn load_pins(config_dir: &Path) -> AgentPins {
     }
 }
 
+pub fn migrate_role_model_pins(config_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let _guard = LIBRARY_PIN_WRITES
+        .lock()
+        .map_err(|_| "Library pin write lock was poisoned")?;
+    let marker = config_dir.join(ROLE_MODEL_PINS_MIGRATED);
+    if marker
+        .try_exists()
+        .map_err(|error| format!("Failed to check {marker:?}: {error}"))?
+    {
+        return Ok(Vec::new());
+    }
+
+    let path = pins_path(config_dir);
+    let mut changed = Vec::new();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let mut document: serde_yaml::Value = serde_yaml::from_str(&text)
+                .map_err(|error| format!("Failed to parse {path:?}: {error}"))?;
+            let pins = serde_yaml::from_value::<Option<AgentPins>>(document.clone())
+                .map_err(|error| format!("Failed to parse {path:?}: {error}"))?
+                .unwrap_or_default();
+            let model_pin = |id| pins.get(id).cloned().and_then(|pin| pin.migrated().models);
+            let mut copied = false;
+            for (old, new) in ROLE_MODEL_PIN_MOVES {
+                if model_pin(new).is_some() {
+                    continue;
+                }
+                if let Some(models) = model_pin(old) {
+                    document["agents"][new]["models"] = serde_yaml::to_value(models)
+                        .map_err(|error| format!("Failed to serialize model pin: {error}"))?;
+                    copied = true;
+                }
+            }
+            if copied {
+                changed.push(write_pins(config_dir, &document)?);
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Failed to read {path:?}: {error}")),
+    }
+    std::fs::create_dir_all(config_dir)
+        .map_err(|error| format!("Failed to create {config_dir:?}: {error}"))?;
+    std::fs::write(&marker, b"").map_err(|error| {
+        format!("Failed to record role model pin migration at {marker:?}: {error}")
+    })?;
+    changed.push(marker);
+    Ok(changed)
+}
+
 // WHY: an emptied document is written rather than deleted, so the commit that
 // follows always has a path to stage.
 pub fn save_pins(config_dir: &Path, pins: &AgentPins) -> Result<PathBuf, String> {
+    write_pins(config_dir, pins)
+}
+
+fn write_pins(config_dir: &Path, pins: &impl Serialize) -> Result<PathBuf, String> {
     let path = pins_path(config_dir);
     let body = serde_yaml::to_string(pins)
         .map_err(|error| format!("Failed to serialize agent pins: {error}"))?;
@@ -138,7 +194,14 @@ pub fn save_pins(config_dir: &Path, pins: &AgentPins) -> Result<PathBuf, String>
         "# Overrides for agents and addons shipped by packs. They apply over the definition,\n\
          # so the pack keeps updating it. Edit pins in Cairn to change them.\n{body}"
     );
-    std::fs::write(&path, text).map_err(|error| format!("Failed to write {path:?}: {error}"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(config_dir)
+        .map_err(|error| format!("Failed to create temporary pin document: {error}"))?;
+    temporary
+        .write_all(text.as_bytes())
+        .map_err(|error| format!("Failed to write temporary pin document: {error}"))?;
+    temporary
+        .persist(&path)
+        .map_err(|error| format!("Failed to replace {path:?}: {}", error.error))?;
     Ok(path)
 }
 
@@ -184,6 +247,96 @@ mod tests {
 
         save_pins(temp.path(), &pins).unwrap();
         assert_eq!(load_pins(temp.path()), pins);
+    }
+
+    #[test]
+    fn role_model_pin_migration_copies_models_once_without_moving_icons() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let path = pins_path(home);
+        let original = "\
+agents:
+  build:
+    icon: hammer
+    tier: lg
+    backend: codex
+  agent:
+    icon: sparkles
+  pr-review:
+    icon: glasses
+    models: [md]
+addons:
+  plan:
+    models: [sm]
+";
+        std::fs::write(&path, original).unwrap();
+
+        assert_eq!(migrate_role_model_pins(home).unwrap().len(), 2);
+        let mut pins = load_pins(home);
+        assert_eq!(pins.agents["agent"].models, pins.agents["build"].models);
+        assert!(pins.agents["agent"].models.is_some());
+        assert_eq!(pins.agents["agent"].icon.as_deref(), Some("sparkles"));
+        assert_eq!(
+            pins.agents["review"].models,
+            pins.agents["pr-review"].models
+        );
+        assert!(pins.agents["review"].models.is_some());
+        assert!(pins.agents["review"].icon.is_none());
+
+        let before: serde_yaml::Value = serde_yaml::from_str(original).unwrap();
+        let after: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for old in ["build", "pr-review"] {
+            assert_eq!(before["agents"][old], after["agents"][old]);
+        }
+        assert_eq!(before["addons"], after["addons"]);
+
+        pins.agents.remove("review");
+        pins.agents.get_mut("agent").unwrap().models = None;
+        save_pins(home, &pins).unwrap();
+        assert!(migrate_role_model_pins(home).unwrap().is_empty());
+        assert_eq!(load_pins(home), pins);
+    }
+
+    #[test]
+    fn role_model_pin_migration_preserves_existing_destination_models() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let path = pins_path(home);
+        let original = "\
+agents:
+  build:
+    models: [lg]
+  agent:
+    models: []
+  pr-review:
+    models: [md]
+  review:
+    models: [sm]
+";
+        std::fs::write(&path, original).unwrap();
+
+        assert_eq!(migrate_role_model_pins(home).unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(migrate_role_model_pins(home).unwrap().is_empty());
+    }
+
+    #[test]
+    fn role_model_pin_migration_retries_after_unreadable_pins() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let path = pins_path(home);
+        let malformed = "agents: [not, a, map]\n";
+        std::fs::write(&path, malformed).unwrap();
+
+        assert!(migrate_role_model_pins(home).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+        std::fs::write(&path, "agents: { build: { models: [lg] } }\n").unwrap();
+        assert_eq!(migrate_role_model_pins(home).unwrap().len(), 2);
+        assert_eq!(
+            load_pins(home).agents["agent"].models,
+            Some(vec![AllotmentEntry::Pool("lg".into())])
+        );
     }
 
     #[test]

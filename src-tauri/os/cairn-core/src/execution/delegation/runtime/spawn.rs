@@ -37,6 +37,43 @@ pub(crate) const DELEGATED_TASKS_SUSPENDED_SUFFIX: &str =
 pub(crate) const DELEGATED_TASKS_SUSPENDED_PARENT_SUFFIX: &str =
     "suspended; the parent run will resume from the real child result(s).";
 
+async fn owner_delegate(
+    db: &LocalDb,
+    execution_id: &str,
+    job_id: &str,
+) -> Result<Option<cairn_domain::AddonDelegate>, String> {
+    let execution_id = execution_id.to_owned();
+    let node_id = select_optional_text(db, "SELECT recipe_node_id FROM jobs WHERE id = ?1", job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(node_id) = node_id else {
+        return Ok(None);
+    };
+    db.read(move |conn| {
+        let (execution_id, node_id) = (execution_id.clone(), node_id.clone());
+        Box::pin(async move {
+            let snapshot =
+                cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await?;
+            Ok(snapshot.and_then(|snapshot| {
+                if snapshot.declarative_owner() != Some(node_id.as_str()) {
+                    return None;
+                }
+                let cairn_domain::ResolvedExecution::Declarative { settings, .. } =
+                    snapshot.provenance?.resolved
+                else {
+                    return None;
+                };
+                settings
+                    .addons_pinned
+                    .into_iter()
+                    .find_map(|addon| addon.frontmatter.delegate)
+            }))
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
 async fn resolve_task_agent_config(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
@@ -89,7 +126,10 @@ async fn resolve_task_agent_config(
 }
 
 fn inherits_execution_skills(role_id: &str, read_only: bool) -> bool {
-    role_id.eq_ignore_ascii_case("build") && !read_only
+    !read_only
+        && ["agent", "build", "lead-builder"]
+            .iter()
+            .any(|id| role_id.eq_ignore_ascii_case(id))
 }
 
 fn select_task_skills(
@@ -317,6 +357,11 @@ pub async fn spawn_task_packets_within(
             Err(e) => return TaskSpawnOutcome::refuse_all(count, e.to_string()),
         };
 
+    let delegate = match owner_delegate(&execution_db, &execution_id, &parent_ctx.job_id).await {
+        Ok(delegate) => delegate,
+        Err(error) => return TaskSpawnOutcome::refuse_all(count, error),
+    };
+    let roots = library_roots::roots(&orch.config_dir, Some(&source));
     let multiple = count > 1;
     let mut resolved = Vec::with_capacity(count);
     for (index, payload) in input.payloads.iter().enumerate() {
@@ -324,13 +369,21 @@ pub async fn spawn_task_packets_within(
         if multiple && payload.task_index.is_none() {
             payload.task_index = Some(index as i32);
         }
+        if let Some(default) = &delegate {
+            if payload.models.is_none()
+                && default.models.is_some()
+                && config_agents::resolve_delegate(&roots, &payload.subagent_type)
+                    .is_ok_and(|role| role.id.eq_ignore_ascii_case(&default.agent))
+            {
+                payload.models.clone_from(&default.models);
+            }
+        }
         match resolve_task_agent_config(orch, &parent_ctx, Some(&source), &payload).await {
             Ok((config, inherits_skills)) => resolved.push((payload, config, inherits_skills)),
             Err(e) => return TaskSpawnOutcome::refuse_batch(count, index, e),
         }
     }
 
-    let roots = library_roots::roots(&orch.config_dir, Some(&source));
     let lock = orch.execution_lock(&execution_id);
     let guard = lock.lock().await;
     #[cfg(test)]
@@ -871,6 +924,7 @@ pub async fn spawn_call_packets(
             &execution_id,
             &parent_ctx,
             &prepared.agent_config.id,
+            Some(prepared.agent_config.read_only),
             &payload.description,
             &payload.prompt,
             cwd_for_packet,
@@ -1339,6 +1393,7 @@ pub async fn spawn_workflow_packets(
         &execution_id,
         &parent_ctx,
         "workflow",
+        None,
         &description,
         &input.args_json,
         cwd_for_packet,
@@ -2127,40 +2182,68 @@ pub mod unstarted_child_tests {
                 format!("---\nname: {name}\ndescription: Reads code\nreadOnly: true\n---\nRead the code.\n"),
             ).unwrap();
         }
-        let mut payload = explore_payload("Read the code");
-        for (reference, expected_id) in [
+        let cases = [
             ("Explore", "explore"),
             ("EXPLORE", "explore"),
             ("PR Review", "pr-review"),
-        ] {
-            payload.subagent_type = reference.into();
-            let (agent, _) = resolve_task_agent_config(&orch, &parent, None, &payload)
+        ];
+        let payloads = cases.map(|(reference, _)| DelegatedTaskPayload {
+            subagent_type: reference.into(),
+            ..explore_payload(&format!("Read the code as {reference}"))
+        });
+        let has_authoring = |run_id: &str, agent: Option<&crate::models::AgentConfig>| {
+            crate::orchestrator::session::current_prompt(&orch, run_id, agent, None, None)
+                .unwrap()
+                .segments
+                .iter()
+                .any(|segment| segment.text.contains("## Placing What You Learn"))
+        };
+        assert!(has_authoring(&parent.run_id, None));
+        for (payload, (_, expected_id)) in payloads.iter().zip(cases) {
+            let (agent, _) = resolve_task_agent_config(&orch, &parent, None, payload)
                 .await
                 .unwrap();
             assert_eq!(agent.id, expected_id);
-            let render = |agent| {
-                crate::orchestrator::session::current_prompt(
-                    &orch,
-                    &parent.run_id,
-                    agent,
-                    None,
-                    None,
-                )
-                .unwrap()
-            };
-            let has_authoring = |prompt: crate::orchestrator::session::CurrentPrompt| {
-                prompt
-                    .segments
-                    .iter()
-                    .any(|segment| segment.text.contains("## Placing What You Learn"))
-            };
-            assert!(has_authoring(render(None)));
-            assert!(!has_authoring(render(Some(&agent))));
-            if expected_id == "explore" {
-                let mut historical = agent.clone();
-                historical.id = "Explore".into();
-                assert!(!has_authoring(render(Some(&historical))));
-            }
+            assert!(agent.read_only);
+            assert!(has_authoring(&parent.run_id, Some(&agent)));
+        }
+
+        let outcome = spawn_task_packets_within(
+            &orch,
+            SpawnTaskPacketsInput {
+                run_id: Some(&parent.run_id),
+                cwd: "/tmp",
+                payloads: &payloads,
+                parent_tool_use_id: None,
+                background: true,
+                model_facing: false,
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+        assert_eq!(outcome.spawned.len(), cases.len());
+
+        for (id, name) in [("explore", "Explore"), ("pr-review", "PR Review")] {
+            std::fs::write(
+                orch.config_dir.join("agents").join(format!("{id}.md")),
+                format!("---\nname: {name}\ndescription: Edits code\nreadOnly: false\n---\nEdit the code.\n"),
+            )
+            .unwrap();
+        }
+
+        for (index, task) in outcome.spawned.iter().enumerate() {
+            let run_id = format!("run-reader-{index}");
+            orch.db
+                .local
+                .execute_script(format!(
+                    "INSERT INTO runs(id,job_id,issue_id,project_id,status,created_at,updated_at)
+                       VALUES('{run_id}','{}','i','p','live',1,1);",
+                    task.job_id
+                ))
+                .await
+                .unwrap();
+            assert!(!has_authoring(&run_id, None), "{run_id}");
         }
     }
 
@@ -2268,6 +2351,7 @@ pub mod unstarted_child_tests {
             .unwrap();
         let packet_a = packets[0].id.clone();
         let lost = crate::models::DelegatedWorkPacket {
+            read_only: None,
             id: "pkt-b".into(),
             title: "lost".into(),
             problem_statement: Some("lost".into()),
@@ -2277,6 +2361,7 @@ pub mod unstarted_child_tests {
             ..packets[0].clone()
         };
         let unlinked = crate::models::DelegatedWorkPacket {
+            read_only: None,
             id: "pkt-c".into(),
             title: "unlinked".into(),
             status: crate::models::DelegatedStatus::Materialized,

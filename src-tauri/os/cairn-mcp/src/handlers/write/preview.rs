@@ -985,6 +985,9 @@ pub(super) async fn handle_apply_change(
         .map(|failure| failure.index)
         .collect();
     super::home_targets::resolve(orch, request, &mut lowered_payload.changes).await;
+    if let Some(refusal) = super::read_only_write_refusal(orch, request, &lowered_payload).await {
+        return Some(refusal);
+    }
     let mut effects_hash = None;
     let mut store_hash = None;
     match orch

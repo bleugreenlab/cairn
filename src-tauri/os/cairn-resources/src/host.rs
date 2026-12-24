@@ -48,6 +48,32 @@ impl ResourcePort for ResourcesHost {
         Box::pin(crate::status::read_statuses(orch, request, identities))
     }
 
+    fn changes_definition_files(&self, item: &ChangeItem) -> bool {
+        use cairn_uri::CairnResource::*;
+        let Some(resource) = cairn_uri::parse_uri(&item.target) else {
+            return false;
+        };
+        let mcp_definition = matches!(resource, Mcp { resource: None, .. })
+            && matches!(
+                item.mode,
+                ChangeMode::Create | ChangeMode::Patch | ChangeMode::Delete
+            )
+            && (item.mode != ChangeMode::Patch
+                || !crate::mutations::mcp::is_connection_action(item.payload.as_ref()));
+        mcp_definition
+            || crate::mutations::library_plan::changes_definition_files(item, &resource)
+            || matches!(
+                (resource, item.mode),
+                (ProjectSettings { .. }, ChangeMode::Patch)
+                    | (ProjectReferences { .. } | Packs, ChangeMode::Create)
+                    | (
+                        ProjectReference { .. } | Pack { .. },
+                        ChangeMode::Patch | ChangeMode::Delete
+                    )
+                    | (Settings | SettingsSection { .. }, ChangeMode::Patch)
+            )
+    }
+
     fn plan_file_changes<'a>(
         &'a self,
         orch: &'a Orchestrator,

@@ -1095,6 +1095,7 @@ checks:
     # Whole pack directories, not the files MIRROR_ASSETS names today: a new
     # include_str! of a pack file publishes it, and a per-file list misses it
     # (cairn/8264). The directories are small and this lane is cheap.
+    - src-tauri/packs/core/addons/**
     - src-tauri/packs/core/agents/**
     - src-tauri/packs/core/responses/**
     - src-tauri/packs/core/skills/**
@@ -1161,6 +1162,7 @@ checks:
     - .cairn/services/echo/service.yaml
     - .cairn/services/judge/main.ts
     - .cairn/services/judge/service.yaml
+    - src-tauri/packs/core/addons/**
     - src-tauri/packs/core/agents/**
     - src-tauri/packs/core/responses/**
     - src-tauri/packs/core/skills/**

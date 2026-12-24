@@ -1109,6 +1109,7 @@ async fn seed_change_run(
     agents.insert(
         "agent-1".to_string(),
         AgentSnapshot {
+            read_only: None,
             edited_keys: Default::default(),
             id: "agent-1".to_string(),
             name: "Builder".to_string(),
@@ -2243,6 +2244,40 @@ async fn a_legacy_preview_address_still_applies_and_derives_a_commit_message() {
         .await
         .unwrap();
     let head = repo.branch_head();
+
+    let db = &repo.orch.db.local;
+    let raw = db
+        .query_opt_text(
+            "SELECT snapshot FROM executions WHERE id = 'exec-change'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut frozen: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    frozen["agents"]["agent-1"]["readOnly"] = json!(true);
+    db.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = 'exec-change'",
+        [frozen.to_string()],
+    )
+    .await
+    .unwrap();
+    let denied = repo
+        .change_raw(json!({
+            "changes": [{"target": preview["apply_uri"], "mode": "apply"}]
+        }))
+        .await;
+    assert!(
+        denied.contains("read-only and cannot write files"),
+        "{denied}"
+    );
+    assert_eq!(repo.branch_head(), head);
+    db.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = 'exec-change'",
+        [raw],
+    )
+    .await
+    .unwrap();
 
     let applied = parse_report(
         &handle_write(

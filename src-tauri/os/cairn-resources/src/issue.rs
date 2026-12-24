@@ -1160,7 +1160,7 @@ async fn render_issue_executions(
             if let Ok(Some(record)) = provenance {
                 use cairn_core::models::{ExecutionDelivery, ResolvedExecution, StandardDelivery};
                 if let ResolvedExecution::Declarative { settings, .. } = record.resolved {
-                    let delivery = match settings.deliver {
+                    let delivery = match &settings.deliver {
                         ExecutionDelivery::Standard(StandardDelivery::Pr) => "PR".to_string(),
                         ExecutionDelivery::Standard(StandardDelivery::Report) => {
                             "report".to_string()
@@ -1175,8 +1175,16 @@ async fn render_issue_executions(
                             format!("PR and artifact `{}`", delivery.artifact.artifact)
                         }
                     };
-                    let ownership = if settings.team { "team" } else { "direct" };
-                    let plan = if settings.plan { "plan" } else { "no plan" };
+                    let ownership = if settings.has_addon("team") {
+                        "team"
+                    } else {
+                        "direct"
+                    };
+                    let plan = if settings.has_addon("plan") {
+                        "plan"
+                    } else {
+                        "no plan"
+                    };
                     let review = if settings.review {
                         "review"
                     } else {
@@ -1804,6 +1812,7 @@ mod execution_snapshot_read_tests {
             edges: vec![],
         };
         let agent = AgentSnapshot {
+            read_only: None,
             edited_keys: Default::default(),
             id: "builder".to_string(),
             name: "Builder".to_string(),

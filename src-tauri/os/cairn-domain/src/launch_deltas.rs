@@ -513,6 +513,7 @@ mod tests {
 
     fn agent_snapshot(id: &str, model: &str) -> AgentSnapshot {
         AgentSnapshot {
+            read_only: None,
             edited_keys: Default::default(),
             id: id.to_string(),
             name: id.to_string(),

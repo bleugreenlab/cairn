@@ -65,6 +65,7 @@ impl LibraryItem for FileRecipe {
             updated_at: _,
             nodes,
             edges,
+            execution: _,
             branch_targets,
         } = recipe;
 
@@ -557,7 +558,8 @@ pub fn compile_recipe_definition(
             }
             let settings = ExecutionSettings::default().resolve(&preset.execution)?;
             let worker = preset.system.then(|| reserved_system_worker(id)).flatten();
-            let recipe = preset.compile(&settings, worker)?;
+            let mut recipe = preset.compile_projection(&settings, worker)?;
+            recipe.execution = Some(preset.execution.clone());
             (recipe, preset.bundles.clone(), Some(preset))
         }
     };
@@ -588,6 +590,7 @@ mod tests {
     fn minimal_recipe(id: &str, name: &str) -> Recipe {
         use crate::models::{NodePosition, RecipeNode, RecipeNodeType, RecipeTrigger};
         Recipe {
+            execution: None,
             branch_targets: cairn_db::models::default_branch_targets(),
             id: id.to_string(),
             name: name.to_string(),

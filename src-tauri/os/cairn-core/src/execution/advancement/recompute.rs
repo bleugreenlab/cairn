@@ -918,6 +918,7 @@ mod port_gate_tests {
                 title: "call",
                 problem_statement: "do it",
                 agent_config_id: "Explore",
+                read_only: None,
                 cwd: "/tmp",
                 output_contract: contract,
                 result_artifact_job_id: "j-call",

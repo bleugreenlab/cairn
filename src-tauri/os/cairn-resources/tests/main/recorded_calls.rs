@@ -1,4 +1,6 @@
-use crate::mcp_run_execution_fixtures::{request, setup_without_executor};
+use crate::mcp_run_execution_fixtures::{
+    agent_snapshot, request, setup_with_agent, setup_without_executor,
+};
 use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_mcp::dispatch::dispatch_tool;
@@ -44,6 +46,176 @@ async fn agent(run: &'static str) -> (tempfile::TempDir, Agent) {
 fn todo(text: &str) -> Value {
     json!({"target": "cairn:~/todos", "mode": "append",
            "payload": {"todos": [{"content": text, "status": "pending"}]}})
+}
+
+#[tokio::test]
+async fn read_only_tool_admission_follows_frozen_authority() {
+    let run = "run-read-only";
+    let mut snapshot = agent_snapshot();
+    snapshot.read_only = Some(true);
+    let (_temp, db, orch, cwd) = setup_with_agent(run, false, snapshot).await;
+    let agent = Agent { orch, cwd, run };
+    let read_only = || cairn_core::execution::jobs::run_is_read_only(&agent.orch, run);
+    let definitions = agent.orch.config_dir.join("agents");
+    std::fs::create_dir_all(&definitions).unwrap();
+    let role = definitions.join("agent-1.md");
+    std::fs::write(
+        &role,
+        "---\nname: Builder\ndescription: Writable now\n---\n\nBuild.",
+    )
+    .unwrap();
+    std::fs::rename(role, definitions.join("renamed.md")).unwrap();
+    assert!(read_only().await.unwrap());
+
+    let file = json!({"target": "file:blocked.rs", "mode": "create",
+                      "payload": {"content": "blocked"}});
+    let write = agent.call("write", json!({"changes": [file]})).await;
+    assert!(
+        write.contains("read-only and cannot write files"),
+        "{write}"
+    );
+    assert!(write.ends_with("Call cairn:~/calls/1."), "{write}");
+    let replay = agent
+        .call("write", json!({"from": "cairn:~/calls/1", "only": "all"}))
+        .await;
+    assert!(
+        replay.contains("read-only and cannot write files"),
+        "{replay}"
+    );
+
+    for change in [
+        json!({"target":"cairn://agents", "mode":"create",
+               "payload":{"id":"blocked","name":"Blocked","description":"d","prompt":"p"}}),
+        json!({"target":"cairn:@/agents/blocked", "mode":"patch", "payload":{"icon":"star"}}),
+        json!({"target":"cairn:@/settings", "mode":"patch", "payload":{"setupCommands":["false"]}}),
+    ] {
+        let write = agent.call("write", json!({"changes": [change]})).await;
+        assert!(
+            write.contains("read-only and cannot write files"),
+            "{write}"
+        );
+    }
+    let run_result = agent
+        .call(
+            "run",
+            json!({
+                "commands":[{"command":"echo should-not-run"}], "commit_msg":"Blocked"
+            }),
+        )
+        .await;
+    assert!(
+        run_result.contains("read-only and cannot run with commit_msg"),
+        "{run_result}"
+    );
+
+    let js_write = agent
+        .call(
+            "run",
+            json!({
+                "js": r#"return await cairn.write([{target: "file:blocked.js", mode: "create",
+                            payload: {content: "blocked"}}]);"#
+            }),
+        )
+        .await;
+    assert!(
+        js_write.contains("read-only and cannot write files"),
+        "{js_write}"
+    );
+    let js_run = agent.call("run", json!({
+        "js": r#"return await cairn.run([{command: "echo should-not-run"}], {commit_msg: "Blocked"});"#
+    })).await;
+    assert!(
+        js_run.contains("read-only and cannot run with commit_msg"),
+        "{js_run}"
+    );
+    assert!(agent
+        .call("run", json!({"js":"return 42;"}))
+        .await
+        .starts_with("42"));
+    let todo = agent
+        .call(
+            "write",
+            json!({"changes": [todo("read-only work continues")]}),
+        )
+        .await;
+    assert!(!todo.contains("failures"), "{todo}");
+    assert!(agent
+        .read("cairn:~/todos")
+        .await
+        .contains("read-only work continues"));
+    assert!(!definitions.join("blocked.md").exists());
+
+    std::fs::write(
+        definitions.join("agent-1.md"),
+        "---\nname: Builder\ndescription: Live declaration\nreadOnly: true\n---\n\nReview.",
+    )
+    .unwrap();
+    let exec = "exec-run-read-only";
+    let raw = db
+        .query_opt_text("SELECT snapshot FROM executions WHERE id = ?1", [exec])
+        .await
+        .unwrap()
+        .unwrap();
+    let mut snapshot: Value = serde_json::from_str(&raw).unwrap();
+    snapshot["agents"]["agent-1"]["readOnly"] = json!(false);
+    db.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
+        (snapshot.to_string(), exec),
+    )
+    .await
+    .unwrap();
+    assert!(!read_only().await.unwrap());
+    snapshot["agents"]["agent-1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("readOnly");
+    db.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
+        (snapshot.to_string(), exec),
+    )
+    .await
+    .unwrap();
+    assert!(read_only().await.unwrap());
+
+    let owner_job = "job-run-read-only";
+    for (child, frozen) in [("writable-child", false), ("read-only-child", true)] {
+        let packet: cairn_core::models::DelegatedWorkPacket = serde_json::from_value(json!({
+            "id": child, "parentJobId": owner_job, "origin": "task_tool", "title": child,
+            "agentConfigId": "agent-1", "ownership": {"cwd": "."},
+            "outputContract": {"schemaType": "return"}, "status": "running",
+            "materializedNodeIds": [child], "readOnly": frozen, "createdAt": 1
+        }))
+        .unwrap();
+        cairn_workflow::delegated_packets::insert_db(&db, exec, &packet)
+            .await
+            .unwrap();
+        db.execute(
+            "INSERT INTO jobs(id, parent_job_id, execution_id, recipe_node_id, issue_id, project_id, agent_config_id, status, created_at, updated_at)
+             SELECT ?1, id, execution_id, ?1, issue_id, project_id, agent_config_id, 'running', 1, 1 FROM jobs WHERE id = ?2",
+            (child, owner_job),
+        ).await.unwrap();
+        db.execute(
+            "INSERT INTO runs(id, project_id, issue_id, job_id, status, created_at, updated_at)
+             SELECT id, project_id, issue_id, id, 'live', 1, 1 FROM jobs WHERE id = ?1",
+            [child],
+        )
+        .await
+        .unwrap();
+        snapshot["agents"]["agent-1"]["readOnly"] = json!(!frozen);
+        db.execute(
+            "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
+            (snapshot.to_string(), exec),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_only().await.unwrap(), !frozen);
+        assert_eq!(
+            cairn_core::execution::jobs::run_is_read_only(&agent.orch, child)
+                .await
+                .unwrap(),
+            frozen
+        );
+    }
 }
 
 #[tokio::test]

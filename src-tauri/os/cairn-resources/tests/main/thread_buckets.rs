@@ -45,6 +45,7 @@ const SEED: &str = "
 
 fn snapshot() -> String {
     let agent = AgentSnapshot {
+        read_only: None,
         edited_keys: Default::default(),
         id: "agent-1".to_string(),
         name: "Agent".to_string(),
@@ -64,6 +65,7 @@ fn snapshot() -> String {
         seed_eras: None,
     };
     let deny = AgentSnapshot {
+        read_only: None,
         id: "agent-deny".to_string(),
         fence: Some(Fence::Deny),
         ..agent.clone()

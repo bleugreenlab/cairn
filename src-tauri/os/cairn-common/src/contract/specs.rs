@@ -277,20 +277,20 @@ pub(crate) const EXECUTION_DELIVER: KeySpec = KeySpec::new(
     KeyType::Any,
     "PR, report, none, or structured artifact delivery",
 );
-pub(crate) const EXECUTION_PLAN: KeySpec = KeySpec::new(
-    "plan",
-    KeyType::Any,
-    "true, false, or auto; controls the owner’s plan checkpoint",
+pub(crate) const EXECUTION_AGENT: KeySpec = KeySpec::new(
+    "agent",
+    KeyType::Str,
+    "non-system Library agent; defaults to agent",
 );
 pub(crate) const EXECUTION_REVIEW: KeySpec = KeySpec::new(
     "review",
     KeyType::Any,
     "true, false, auto, or {rounds:N}; controls independent review",
 );
-pub(crate) const EXECUTION_TEAM: KeySpec = KeySpec::new(
-    "team",
+pub(crate) const EXECUTION_ADDONS: KeySpec = KeySpec::new(
+    "addons",
     KeyType::Any,
-    "true, false, or auto; controls delegation independently of model selection",
+    "auto or a list of Library addon IDs; [] opts out, omission inherits the preset",
 );
 pub(crate) const EXECUTION_MODELS: KeySpec = KeySpec::new(
     "models",
@@ -306,15 +306,15 @@ pub(crate) const EXECUTION_SKILLS: KeySpec = KeySpec::new(
 pub(crate) const EXECUTION: KeySpec = KeySpec::new(
     "execution",
     KeyType::Object,
-    "true | {recipe?, deliver?, plan?, review?, team?, models?, skills?, branch?, continuity?, contribution?, cutFrom?, cutOnto?, overrides?, after?} — omit to create only the issue. Use true to start the configured default recipe, or supply an object to name a recipe or declare execution settings. A supplied field replaces its preset default; explicit auto asks policy instead. Without a recipe, declarative fields compile a standalone execution rather than selecting the default recipe. Legacy DAG overrides and declarative fields cannot be combined. Use after to hold the execution until every gate is satisfied. The execution read shows both requested and effective settings.",
+    "true | {recipe?, agent?, deliver?, addons?, review?, models?, skills?, branch?, continuity?, contribution?, cutFrom?, cutOnto?, overrides?, after?} — omit to create only the issue. Use true to start the configured default recipe, or supply an object to name a recipe or declare execution settings. A supplied field replaces its preset default; explicit auto asks policy instead. Without a recipe, declarative fields compile a standalone execution rather than selecting the default recipe. Legacy DAG overrides and declarative fields cannot be combined. Use after to hold the execution until every gate is satisfied. The execution read shows both requested and effective settings.",
 )
 .with_nested(
     &[
         EXECUTION_RECIPE,
+        EXECUTION_AGENT,
         EXECUTION_DELIVER,
-        EXECUTION_PLAN,
+        EXECUTION_ADDONS,
         EXECUTION_REVIEW,
-        EXECUTION_TEAM,
         EXECUTION_MODELS,
         EXECUTION_SKILLS,
 

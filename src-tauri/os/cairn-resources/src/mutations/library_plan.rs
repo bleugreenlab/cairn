@@ -50,6 +50,13 @@ fn address(r: &CairnResource) -> Option<(LibraryKind, Option<&str>, Option<&str>
         _ => return None,
     })
 }
+pub(crate) fn changes_definition_files(item: &ChangeItem, resource: &CairnResource) -> bool {
+    matches!(
+        item.mode,
+        ChangeMode::Create | ChangeMode::Patch | ChangeMode::Delete
+    ) && address(resource).is_some()
+}
+
 pub(super) fn layer_refusal(
     resource: &CairnResource,
     payload: Option<&serde_json::Value>,
@@ -149,13 +156,9 @@ pub(crate) async fn plan(
             continue;
         };
         super::dispatch::gate_resource_change(index, item, &resource)?;
-        if kind == LibraryKind::Addon && super::addons::pin_patch(item.payload.as_ref()) {
-            continue;
-        }
-        if matches!(
-            item.mode,
-            ChangeMode::Create | ChangeMode::Patch | ChangeMode::Delete
-        ) {
+        if changes_definition_files(item, &resource)
+            && !(kind == LibraryKind::Addon && super::addons::pin_patch(item.payload.as_ref()))
+        {
             addressed.push((
                 index,
                 kind,

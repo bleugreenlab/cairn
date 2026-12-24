@@ -21,6 +21,7 @@ fn settings_path(temp: &TempDir) -> std::path::PathBuf {
 
 fn agent_snapshot(sandbox: LegacySandbox, on_escape: LegacyOnEscape) -> AgentSnapshot {
     AgentSnapshot {
+        read_only: None,
         edited_keys: Default::default(),
         id: "agent-1".to_string(),
         name: "Builder".to_string(),

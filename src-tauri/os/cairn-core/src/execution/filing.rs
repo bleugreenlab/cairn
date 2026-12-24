@@ -1203,6 +1203,7 @@ mod snapshot_edit_guard_tests {
 
     fn agent_struct(id: &str, prompt: &str, fence: Fence) -> AgentSnapshot {
         AgentSnapshot {
+            read_only: None,
             edited_keys: Default::default(),
             id: id.to_string(),
             name: id.to_string(),

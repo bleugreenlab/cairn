@@ -26,6 +26,8 @@ pub struct DelegatedSessionStrategy {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedWorkPacket {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
     pub id: String,
     pub parent_job_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,6 +141,8 @@ pub enum ProviderAccountPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -364,7 +368,7 @@ pub fn merge_agent_patch(
 ) -> Result<AgentSnapshot, String> {
     let patch = &patch
         .iter()
-        .filter(|(key, _)| key.as_str() != EDITED_KEYS_FIELD && key.as_str() != "editedAt")
+        .filter(|(key, _)| !matches!(key.as_str(), EDITED_KEYS_FIELD | "editedAt" | "readOnly"))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<serde_json::Map<String, serde_json::Value>>();
     let merged = match base {
@@ -395,6 +399,7 @@ pub const DECLARATIVE_GRAPH_EDIT_REFUSAL: &str =
 
 impl SnapshotOverrides {
     pub fn apply_within_declarative(self, snapshot: &mut ExecutionSnapshot) -> Result<(), String> {
+        let has_recipe_override = self.recipe.is_some();
         if let Some(recipe) = self.recipe {
             let allotments = node_allotments_on_same_graph(&snapshot.recipe, &recipe)
                 .ok_or(DECLARATIVE_GRAPH_EDIT_REFUSAL)?;
@@ -409,6 +414,18 @@ impl SnapshotOverrides {
                 .agents
                 .get_mut(&agent_id)
                 .ok_or(DECLARATIVE_GRAPH_EDIT_REFUSAL)?;
+            if !has_recipe_override && agent.models != pin.models {
+                for config in snapshot
+                    .recipe
+                    .nodes
+                    .iter_mut()
+                    .filter_map(|node| node.agent_config.as_mut())
+                {
+                    if config.agent_config_id.as_deref() == Some(agent_id.as_str()) {
+                        config.models = Some(pin.models.clone());
+                    }
+                }
+            }
             agent.models = pin.models;
             agent.selection = pin.selection;
             agent.extras = pin.extras;
@@ -585,6 +602,7 @@ mod tests {
             agents: HashMap::from([(
                 "build".to_string(),
                 AgentSnapshot {
+                    read_only: None,
                     edited_keys: Default::default(),
                     id: "build".to_string(),
                     name: "Build Agent".to_string(),
@@ -623,6 +641,7 @@ mod tests {
                 initiated_via: None,
             },
             inline_delegated_packets: vec![DelegatedWorkPacket {
+                read_only: None,
                 id: "pkt-1".to_string(),
                 parent_job_id: "job-1".to_string(),
                 parent_turn_id: Some("turn-1".to_string()),

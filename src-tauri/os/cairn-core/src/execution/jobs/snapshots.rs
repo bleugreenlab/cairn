@@ -104,6 +104,89 @@ pub(crate) async fn job_prompt_pins(
     .map_err(|error| error.to_string())
 }
 
+pub async fn run_is_read_only(orch: &Orchestrator, run_id: &str) -> Result<bool, String> {
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let scope = db
+        .read(|conn| {
+            let run_id = run_id.to_owned();
+            Box::pin(async move {
+                let mut rows = conn.query(
+                "SELECT j.id, j.agent_config_id, j.project_id, j.execution_id, j.recipe_node_id
+                 FROM runs r JOIN jobs j ON j.id = r.job_id WHERE r.id = ?1",
+                [run_id],
+            ).await?;
+                let Some(row) = rows.next().await? else {
+                    return Ok(None);
+                };
+                let Some(agent_id) = row.opt_text(1)? else {
+                    return Ok(None);
+                };
+                let project_id = row.text(2)?;
+                let frozen = if let Some(execution_id) = row.opt_text(3)? {
+                    let node_id = row.opt_text(4)?;
+                    let packet = match node_id {
+                        Some(node_id) => {
+                            cairn_workflow::delegated_packets::find_by_node(
+                                conn,
+                                &execution_id,
+                                &node_id,
+                            )
+                            .await?
+                        }
+                        None => {
+                            cairn_workflow::delegated_packets::find_by_result_job(
+                                conn,
+                                &execution_id,
+                                &row.text(0)?,
+                            )
+                            .await?
+                        }
+                    };
+                    match packet {
+                        Some(packet) => packet.read_only,
+                        None => load_execution_snapshot_conn(conn, &execution_id)
+                            .await?
+                            .and_then(|snapshot| {
+                                snapshot
+                                    .agents
+                                    .get(&agent_id)
+                                    .and_then(|agent| agent.read_only)
+                            }),
+                    }
+                } else {
+                    None
+                };
+                Ok(Some((project_id, agent_id, frozen)))
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((project_id, agent_id, frozen)) = scope else {
+        return Ok(false);
+    };
+    if let Some(read_only) = frozen {
+        return Ok(read_only);
+    }
+    let library =
+        crate::config::library_roots::load(&db, &orch.config_dir, Some(&project_id)).await?;
+    let mut by_id = std::collections::BTreeMap::new();
+    for result in config_agents::list_agents(&library).unwrap_or_default() {
+        if let ConfigResult::Ok(agent) = result {
+            by_id.entry(agent.id.clone()).or_insert(agent.read_only);
+        }
+    }
+    Ok(by_id.get(&agent_id).copied().unwrap_or_else(|| {
+        let mut matches = by_id
+            .iter()
+            .filter(|(id, _)| id.eq_ignore_ascii_case(&agent_id));
+        matches
+            .next()
+            .is_some_and(|(_, read_only)| *read_only && matches.next().is_none())
+    }))
+}
+
 pub(super) struct AgentSnapshotData {
     pub(super) agent: Option<AgentConfig>,
 }
@@ -236,7 +319,7 @@ pub(super) async fn load_agent_snapshot_data(
                 .get(&agent_config_id)
                 .map(|agent: &AgentSnapshot| AgentConfig {
                     classification: cairn_domain::AgentClassification::from_id(&agent.id),
-                    read_only: false,
+                    read_only: agent.read_only.unwrap_or_default(),
                     id: agent.id.clone(),
                     name: agent.name.clone(),
                     description: agent.description.clone(),
@@ -742,6 +825,7 @@ fn carry_edited_fields(stored: &AgentSnapshot, resolved: &mut AgentSnapshot) -> 
         }
     }
     *resolved = serde_json::from_value(fresh).map_err(|e| e.to_string())?;
+    resolved.read_only = stored.read_only;
     resolved.edited_keys = stored.edited_keys.clone();
     Ok(())
 }

@@ -63,6 +63,18 @@ impl Orchestrator {
         self.enabled_providers().iter().any(|key| key == backend)
     }
 
+    pub fn migrate_role_model_pins(&self) -> Result<(), String> {
+        let changed = cairn_config::agent_pins::migrate_role_model_pins(&self.config_dir)?;
+        if !changed.is_empty() {
+            crate::config::commit_and_maybe_push(
+                &changed,
+                "cairn: carry model pins to core agent roles",
+                Some(&self.config_dir),
+            );
+        }
+        Ok(())
+    }
+
     pub fn migrate_enabled_providers(&self) -> Result<Option<Vec<String>>, String> {
         let mut credentialed: Vec<String> = self
             .get_credential_store()

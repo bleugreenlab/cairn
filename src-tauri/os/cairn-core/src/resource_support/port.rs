@@ -44,6 +44,10 @@ pub trait ResourcePort: Send + Sync {
         identities: &'a [&'a str],
     ) -> BoxFuture<'a, Vec<Result<String, String>>>;
 
+    fn changes_definition_files(&self, _item: &ChangeItem) -> bool {
+        false
+    }
+
     fn plan_file_changes<'a>(
         &'a self,
         _orch: &'a Orchestrator,

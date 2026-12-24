@@ -1376,6 +1376,72 @@ fn commits_to_branch(
     has_message && !preview && (has_file_targets || !store_bound)
 }
 
+async fn read_only_write_refusal(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    payload: &ChangePayload,
+) -> Option<String> {
+    let run_id = request.run_id.as_deref()?;
+    if payload.preview.unwrap_or_else(|| {
+        payload
+            .changes
+            .iter()
+            .any(|item| item.mode == ChangeMode::Rename)
+    }) {
+        return None;
+    }
+    let file_effect = |item: &cairn_core::internal::callback::types::ChangeItem| {
+        matches!(target_family(&item.target), Ok(TargetFamily::File))
+            || matches!(item.mode, ChangeMode::Revert | ChangeMode::UnifiedPatch)
+            || (item.mode == ChangeMode::Patch
+                && target_is_rebase(&item.target)
+                && matches!(
+                    item.payload
+                        .as_ref()
+                        .and_then(|payload| payload["action"].as_str())
+                        .map(str::trim),
+                    Some(
+                        "replay"
+                            | "fast-forward-from-origin"
+                            | "merge-origin"
+                            | "repair"
+                            | "regenerate"
+                            | "rebuild"
+                    )
+                ))
+            || orch.resources().changes_definition_files(item)
+    };
+    let first = payload.changes.iter().position(file_effect)?;
+    match cairn_core::execution::jobs::run_is_read_only(orch, run_id).await {
+        Ok(false) => None,
+        Err(error) => Some(deny_change(
+            &payload.changes,
+            first,
+            format!("Cannot verify the agent's authority to write files: {error}"),
+        )),
+        Ok(true) => {
+            let scratch = match scratch::Plan::resolve(orch, request, &payload.changes).await {
+                Ok(scratch) => scratch,
+                Err((index, message)) => {
+                    return Some(deny_change(&payload.changes, index, message))
+                }
+            };
+            payload
+                .changes
+                .iter()
+                .enumerate()
+                .find(|(index, item)| !scratch.items.contains_key(index) && file_effect(item))
+                .map(|(index, _)| {
+                    deny_change(
+                        &payload.changes,
+                        index,
+                        "This agent is read-only and cannot write files.".into(),
+                    )
+                })
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_write_attempt(
     orch: &Orchestrator,
@@ -1406,6 +1472,9 @@ async fn handle_write_attempt(
     }
 
     let home_targets = home_targets::resolve(orch, request, &mut payload.changes).await;
+    if let Some(refusal) = read_only_write_refusal(orch, request, &payload).await {
+        return refusal;
+    }
     if cairn_core::internal::callback::delivery::serving_inline_child() {
         if let Some((index, message)) = inline_child_refusal(orch, &payload).await {
             return deny_change(&payload.changes, index, message);

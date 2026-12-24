@@ -239,9 +239,9 @@ pub(crate) trait ConfigResource {
     fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String>;
     fn file_origin(file: &Self::File) -> Origin;
 
-    fn check_before_save(
+    fn prepare_before_save(
         _orch: &Orchestrator,
-        _file: &Self::File,
+        _file: &mut Self::File,
         _project_id: Option<&str>,
     ) -> Result<(), String> {
         Ok(())
@@ -561,8 +561,8 @@ pub(crate) fn create_config<R: ConfigResource>(
     refuse_existing_target::<R>(project.as_ref(), &write_root, &id)?;
     let now = now_timestamp();
     let origin = scope_origin(roots);
-    let file = R::build_create_file(input, id.clone(), origin, now);
-    R::check_before_save(orch, &file, project_id.as_deref())?;
+    let mut file = R::build_create_file(input, id.clone(), origin, now);
+    R::prepare_before_save(orch, &mut file, project_id.as_deref())?;
 
     crate::config::ensure_project_config_write_allowed(
         project.as_ref().and_then(ProjectWrite::reviewed_checkout),
@@ -704,7 +704,7 @@ pub(crate) fn update_config<R: ConfigResource>(
         crate::config::operator_save::ensure_write_allowed(R::primary_path(&existing).parent())?;
     }
     let mut file = R::build_update_file(&existing, input, id, new_origin, scope_changing, now);
-    R::check_before_save(orch, &file, new_project_id.as_deref())?;
+    R::prepare_before_save(orch, &mut file, new_project_id.as_deref())?;
     let dest_path = R::save_file(roots, &file, None)?;
 
     let message = config_commit_message::<R>("update", id);
@@ -836,8 +836,8 @@ fn save_pack_item_in_layer<R: ConfigResource>(
         .map_or(&workspace_roots, ProjectWrite::roots);
     let origin = scope_origin(roots);
     let now = now_timestamp();
-    let file = R::build_update_file(&existing, input, id, existing_origin, false, now);
-    R::check_before_save(orch, &file, project_id.as_deref())?;
+    let mut file = R::build_update_file(&existing, input, id, existing_origin, false, now);
+    R::prepare_before_save(orch, &mut file, project_id.as_deref())?;
     crate::config::ensure_project_config_write_allowed(
         project.as_ref().and_then(ProjectWrite::reviewed_checkout),
     )?;

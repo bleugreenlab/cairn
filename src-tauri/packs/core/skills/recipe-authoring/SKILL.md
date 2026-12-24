@@ -24,14 +24,14 @@ name: Measure
 description: Measure the system and return a report without opening a PR
 execution:
   deliver: report
-  plan: false
+  addons: []
   review: false
-  team: false
   models: [claude/sonnet]
 ```
 
-An explicit filing field replaces the preset field. Use `auto` to ask policy
-instead and `[]` to clear a list.
+Omit `addons` when filing to keep the preset's choice. Set `addons: auto` to
+use policy instead, `addons: []` for no addons, or name the addons explicitly
+(for example, `addons: [plan, team]`).
 
 Choose `deliver: pr`, `report`, or `none`, or supply a structured delivery as
 `{artifact, schema, confirm}`. To deliver a PR and a structured artifact

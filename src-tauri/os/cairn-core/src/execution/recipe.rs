@@ -80,7 +80,7 @@ fn select_recipe_for_launch(
 }
 use crate::config::{agents as config_agents, skills as config_skills, ConfigResult};
 use crate::execution::canonical;
-use crate::execution::model_selection::{ResolvedConstraints, SelectionRecord};
+use crate::execution::model_selection::{ResolvedConstraints, SelectionRecord, SelectionRefusal};
 use crate::execution::Initiator;
 use crate::models::{
     BranchTarget, Execution, ExecutionSnapshot, ExecutionStatus, Fence, Job, LaunchCustomization,
@@ -567,6 +567,75 @@ async fn settle_queue_after_filing(orch: &Orchestrator, execution_id: &str) {
     }
 }
 
+fn resolve_execution_owner(
+    roots: &LibraryRoots,
+    settings: &mut cairn_domain::EffectiveExecutionSettings,
+    worker: Option<cairn_domain::SystemWorker>,
+    branch_target: BranchTarget,
+) -> Result<config_agents::FileAgent, String> {
+    let owner = if let Some(worker) = worker {
+        config_agents::resolve_core_system_agent(roots, worker.agent_id())
+    } else {
+        config_agents::resolve_agent(roots, &settings.agent)
+    }
+    .map_err(|error| {
+        format!(
+            "Cannot resolve execution agent '{}': {error}",
+            settings.agent
+        )
+    })?
+    .item;
+    if worker.is_none() && owner.system {
+        return Err(format!(
+            "Agent '{}' is a system worker and cannot be selected as execution.agent",
+            owner.id
+        ));
+    }
+    settings.agent = owner.id.clone();
+
+    let mut pins = std::collections::BTreeMap::new();
+    for reference in &settings.addons {
+        let pin = cairn_config::addons::resolve_and_pin_addon(roots, reference)
+            .map_err(|error| format!("Cannot resolve execution addon '{reference}': {error}"))?;
+        if let Some(previous) = pins.insert(pin.id.to_ascii_lowercase(), pin.clone()) {
+            if previous != pin {
+                return Err(format!(
+                    "Addon '{}' selects two different definitions; choose one",
+                    pin.id
+                ));
+            }
+        }
+    }
+    settings.addons = pins.keys().cloned().collect();
+    cairn_domain::canonicalize_addons(&mut settings.addons);
+    settings.addons_pinned = settings
+        .addons
+        .iter()
+        .filter_map(|id| pins.remove(id))
+        .collect();
+    let publishes_pr = settings.deliver.publishes_pr();
+    if settings.has_addon("coordinate")
+        && (!publishes_pr || branch_target == BranchTarget::Base || owner.read_only)
+    {
+        return Err("The coordinate addon requires PR delivery, a new integration branch, and a writable agent. Use a Thread for standing work on the base branch.".into());
+    }
+    if publishes_pr && owner.read_only && !settings.has_addon("team") {
+        return Err(format!(
+            "Agent '{}' is read-only and cannot deliver a PR alone. Add the team addon, choose a writable agent, or use report delivery.",
+            owner.id
+        ));
+    }
+    if settings.source.models == cairn_domain::ExecutionSource::AutoPolicy {
+        settings.models = settings
+            .addons_pinned
+            .iter()
+            .find_map(|addon| addon.frontmatter.models.as_ref())
+            .cloned()
+            .unwrap_or_else(|| owner.models.clone());
+    }
+    Ok(owner)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn compose_launch_snapshot(
     orch: &Orchestrator,
@@ -617,6 +686,7 @@ async fn compose_launch_snapshot(
     let mut pinned_skill_packages = std::collections::BTreeMap::new();
     let worker =
         system.and_then(|binding| crate::config::recipes::reserved_system_worker(binding.id()));
+    let mut declarative_owner = None;
     let (recipe, provenance) = match file {
         Some(file) if file.preset.is_none() => {
             if requested.as_ref().is_some_and(|request| {
@@ -635,6 +705,7 @@ async fn compose_launch_snapshot(
             (file.recipe, provenance)
         }
         file => {
+            let standalone = file.is_none();
             let (preset, id) = match file {
                 Some(file) => (file.preset.expect("preset variant"), file.recipe.id),
                 None => (
@@ -644,7 +715,10 @@ async fn compose_launch_snapshot(
                         description: None,
                         bundles: Vec::new(),
                         system: false,
-                        branch_targets: cairn_domain::default_branch_targets(),
+                        branch_targets: branch_target
+                            .map_or_else(cairn_domain::default_branch_targets, |target| {
+                                vec![target]
+                            }),
                         execution: Default::default(),
                     },
                     "declarative".into(),
@@ -654,7 +728,24 @@ async fn compose_launch_snapshot(
                 preset: (named && system.is_none()).then(|| recipe_id.unwrap_or(&id).to_owned()),
                 settings: Default::default(),
             });
-            let settings = requested.settings.resolve(&preset.execution)?;
+            if requested.settings.plan.is_some() || requested.settings.team.is_some() {
+                return Err("Use execution.addons to select plan or team; plan and team fields are supported only in legacy presets".into());
+            }
+            let mut settings = requested.settings.resolve(&preset.execution)?;
+            if standalone
+                && branch_target == Some(BranchTarget::Base)
+                && settings.deliver.publishes_pr()
+            {
+                return Err("PR delivery requires a new branch. Choose a new branch, or use report or none delivery on the base branch.".into());
+            }
+            let owner = resolve_execution_owner(
+                &roots,
+                &mut settings,
+                worker,
+                branch_target
+                    .or_else(|| preset.branch_targets.first().copied())
+                    .unwrap_or_default(),
+            )?;
             use cairn_domain::ExecutionDelivery;
             let authored_schema = match &settings.deliver {
                 ExecutionDelivery::Structured(delivery) => delivery.schema.as_ref(),
@@ -665,29 +756,31 @@ async fn compose_launch_snapshot(
                 jsonschema::validator_for(schema)
                     .map_err(|error| format!("Invalid delivery schema: {error}"))?;
             }
-            let mut tier = match settings.models.as_slice() {
-                [AllotmentEntry::Pool(pool)] if matches!(pool.as_str(), "sm" | "md" | "lg") => {
-                    Some(pool.clone())
-                }
-                [] if settings.team => Some("lg".into()),
-                _ => None,
-            };
-            let mut effort = None;
-            for model in &settings.models {
-                let validated = orch
-                    .select_models(
-                        Some(project_id),
-                        std::slice::from_ref(model),
-                        VerbKind::Session,
-                        &ResolvedConstraints::default(),
-                        Default::default(),
-                    )
-                    .map_err(String::from)?;
-                if matches!(settings.models.as_slice(), [AllotmentEntry::Model(_)]) {
-                    tier = validated.band;
-                    effort = validated.extras.reasoning_effort;
+            let authored_models =
+                settings.source.models != cairn_domain::ExecutionSource::AutoPolicy;
+            let mut concrete = None;
+            if authored_models {
+                for model in &settings.models {
+                    match select_execution_model(orch, project_id, std::slice::from_ref(model)) {
+                        Ok(selection)
+                            if matches!(settings.models.as_slice(), [AllotmentEntry::Model(_)]) =>
+                        {
+                            concrete = Some((selection.band, selection.extras.reasoning_effort));
+                        }
+                        Ok(_) | Err(SelectionRefusal::NoSupply(_)) => {}
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
+            if settings.models.is_empty() {
+                settings.models = orch.effective_models(Some(project_id))?.default_models;
+            }
+            let (tier, effort) = concrete.unwrap_or_else(|| match settings.models.as_slice() {
+                [AllotmentEntry::Pool(pool)] if matches!(pool.as_str(), "sm" | "md" | "lg") => {
+                    (Some(pool.clone()), None)
+                }
+                _ => (None, None),
+            });
             let mut skills_pinned = Vec::new();
             for skill in &settings.skills {
                 let (pin, package) =
@@ -700,12 +793,13 @@ async fn compose_launch_snapshot(
                 }
                 skills_pinned.push(pin);
             }
+            declarative_owner = Some((settings.agent.clone(), owner.snapshot()));
             let mut recipe = preset.compile(&settings, worker)?;
             recipe.id = id;
             let provenance = cairn_domain::ExecutionProvenance {
                 requested,
                 resolved: cairn_domain::ResolvedExecution::Declarative {
-                    allocator_version: "execution-contract-v1".into(),
+                    allocator_version: cairn_domain::EXECUTION_CONTRACT_VERSION.into(),
                     features: None,
                     score: None,
                     effort,
@@ -729,6 +823,9 @@ async fn compose_launch_snapshot(
         Some(provenance),
         worker,
     )?;
+    if let Some((id, agent)) = declarative_owner {
+        snapshot.agents.insert(id, agent);
+    }
     snapshot.trigger_context.initiated_via = initiated_via.map(str::to_string);
     snapshot.pinned_skill_packages = pinned_skill_packages;
     let overrides = match customization {
@@ -762,7 +859,12 @@ async fn compose_launch_snapshot(
                 snapshot.recipe = recipe_override;
             }
             if let Some(agents_override) = overrides.agents {
-                for (agent_id, agent_snapshot) in agents_override {
+                for (agent_id, mut agent_snapshot) in agents_override {
+                    agent_snapshot.read_only = match snapshot.agents.get(&agent_id) {
+                        Some(agent) => agent.read_only,
+                        None => config_agents::get_agent(&roots, &agent_id)?
+                            .map(|agent| agent.read_only),
+                    };
                     snapshot.agents.insert(agent_id, agent_snapshot);
                 }
             }
@@ -1194,6 +1296,106 @@ pub struct LaunchOverrides {
     recipe: Option<RecipeSnapshot>,
 }
 
+fn select_execution_model(
+    orch: &Orchestrator,
+    project_id: &str,
+    allotment: &[AllotmentEntry],
+) -> Result<SelectionRecord, SelectionRefusal> {
+    orch.select_models(
+        Some(project_id),
+        allotment,
+        VerbKind::Session,
+        &ResolvedConstraints::default(),
+        Default::default(),
+    )
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionLaunchPreview {
+    preset: Option<cairn_domain::ExecutionSettings>,
+    requested: cairn_domain::RequestedExecution,
+    sources: Option<cairn_domain::ExecutionSources>,
+    resolved: Option<cairn_domain::EffectiveExecutionSettings>,
+    model: Option<ModelSelection>,
+    blocked_reason: Option<String>,
+    supply_reason: Option<String>,
+}
+
+pub async fn preview_execution_launch(
+    orch: &Orchestrator,
+    project_id: &str,
+    issue_id: Option<&str>,
+    recipe_id: Option<&str>,
+    requested: cairn_domain::RequestedExecution,
+    branch_target: Option<BranchTarget>,
+) -> Result<ExecutionLaunchPreview, String> {
+    let source = project_source_for_recipe(orch, project_id).await?;
+    let recipe_id = recipe_id.or(requested.preset.as_deref());
+    let mut response = ExecutionLaunchPreview {
+        preset: None,
+        requested: requested.clone(),
+        sources: None,
+        resolved: None,
+        model: None,
+        blocked_reason: None,
+        supply_reason: None,
+    };
+    if let Some(id) = recipe_id.filter(|id| *id != "declarative") {
+        match select_recipe_for_launch(&orch.config_dir, &source, id, None) {
+            Ok(file) => response.preset = file.preset.map(|preset| preset.execution),
+            Err(error) => {
+                response.blocked_reason = Some(error);
+                return Ok(response);
+            }
+        }
+    }
+    let defaults = cairn_domain::ExecutionSettings::default();
+    if let Ok(settings) = requested
+        .settings
+        .resolve(response.preset.as_ref().unwrap_or(&defaults))
+    {
+        response.sources = Some(settings.source.clone());
+        response.resolved = Some(settings);
+    }
+    let result = compose_launch_snapshot(
+        orch,
+        issue_id,
+        recipe_id,
+        project_id,
+        Some(LaunchCustomization::Contract(requested.clone())),
+        None,
+        branch_target,
+        None,
+        TriggerType::Manual,
+        None,
+        None,
+    )
+    .await;
+    match result {
+        Ok((_, snapshot)) => {
+            if let Some(cairn_domain::ResolvedExecution::Declarative { settings, .. }) =
+                snapshot.provenance.map(|record| record.resolved)
+            {
+                match select_execution_model(orch, project_id, &settings.models) {
+                    Ok(selection) => response.model = Some(selection.chosen),
+                    Err(SelectionRefusal::NoSupply(refusal)) => {
+                        response.supply_reason = Some(refusal.reason);
+                    }
+                    Err(error) => response.blocked_reason = Some(error.into()),
+                }
+                response.sources = Some(settings.source.clone());
+                response.resolved = Some(*settings);
+            } else {
+                response.resolved = None;
+                response.sources = None;
+            }
+        }
+        Err(error) => response.blocked_reason = Some(error),
+    }
+    Ok(response)
+}
+
 pub async fn resolve_recipe_launch(
     orch: &Orchestrator,
     recipe_id: &str,
@@ -1202,8 +1404,21 @@ pub async fn resolve_recipe_launch(
     overrides: Option<LaunchOverrides>,
 ) -> Result<LaunchPlan, String> {
     let source = project_source_for_recipe(orch, project_id).await?;
-    let recipe = get_selected_recipe(&orch.config_dir, &source, recipe_id)?;
     let roots = library_roots::roots(&orch.config_dir, Some(&source));
+    let file = select_recipe_for_launch(&orch.config_dir, &source, recipe_id, None)?;
+    let mut recipe = file.recipe;
+    if let Some(preset) = file.preset {
+        let mut settings = cairn_domain::ExecutionSettings::default().resolve(&preset.execution)?;
+        resolve_execution_owner(
+            &roots,
+            &mut settings,
+            None,
+            preset.branch_targets.first().copied().unwrap_or_default(),
+        )?;
+        let mut scoped = preset.compile(&settings, None)?;
+        scoped.id = recipe.id;
+        recipe = scoped;
+    }
     let overrides = overrides.unwrap_or_default();
 
     let recipe_snapshot = overrides.recipe.clone().unwrap_or_else(|| RecipeSnapshot {
@@ -1906,10 +2121,6 @@ fn build_execution_snapshot_from_files(
         trigger_context,
     );
     snapshot.provenance = provenance;
-    let owner_agent_id = snapshot
-        .declarative_owner()
-        .and_then(|owner| snapshot.recipe.nodes.iter().find(|node| node.id == owner))
-        .and_then(|node| node.agent_config.as_ref()?.agent_config_id.clone());
     for agent_id in agent_ids {
         let agent = if worker.is_some_and(|worker| agent_id == worker.agent_id()) {
             Some(config_agents::resolve_core_system_agent(roots, &agent_id)?.item)
@@ -1922,11 +2133,6 @@ fn build_execution_snapshot_from_files(
                     .skills
                     .entry(skill_id.clone())
                     .or_insert_with(|| skill_snapshot.clone());
-            }
-            if owner_agent_id.as_deref() == Some(agent_id.as_str())
-                && file_agent.has_shipped_core_worker_body()
-            {
-                snapshot.neutral_owner_body = Some(file_agent.prompt.clone());
             }
             snapshot.agents.insert(agent_id, file_agent.snapshot());
         }
@@ -1960,6 +2166,124 @@ mod tests {
     use cairn_config::allotment::parse_model_ref;
 
     #[test]
+    fn execution_owner_preflight_pins_addons_and_refuses_incompatible_roles() {
+        use cairn_config::library::{test_support, LibraryKind, ProjectTrust};
+        use cairn_domain::ExecutionSettings;
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        test_support::install_pack_lock(home.path(), "core", &[(LibraryKind::Addon, "removed")]);
+        let roots = LibraryRoots::workspace(home.path()).with_project(test_support::project(
+            repo.path(),
+            "sample",
+            ProjectTrust::Untrusted,
+        ));
+        let write = |kind, id, body| test_support::write_item(home.path(), kind, id, body);
+        write(
+            LibraryKind::Agent,
+            "agent",
+            "---\nname: Agent\ndescription: Fixture agent\nmodels: [sm]\n---\nOwner",
+        );
+        write(
+            LibraryKind::Agent,
+            "reader",
+            "---\nname: Reader\ndescription: Fixture agent\nreadOnly: true\n---\nReader",
+        );
+        for (id, definition) in [
+            (
+                "plan",
+                include_str!("../../../../packs/core/addons/plan.md"),
+            ),
+            (
+                "team",
+                include_str!("../../../../packs/core/addons/team.md"),
+            ),
+            (
+                "coordinate",
+                include_str!("../../../../packs/core/addons/coordinate.md"),
+            ),
+        ] {
+            write(LibraryKind::Addon, id, definition);
+        }
+        write(LibraryKind::Addon, "invalid", "---\nunknown: true\n---\n");
+        test_support::write_pack_item(
+            home.path(),
+            "core",
+            LibraryKind::Agent,
+            "inference-profiler",
+            "---\nname: Inference profiler\ndescription: Fixture agent\nsystem: true\n---\nSystem",
+        );
+        test_support::write_item(
+            &repo.path().join(".cairn"),
+            LibraryKind::Addon,
+            "local-addon",
+            "---\nname: Project addon\n---\nLocal",
+        );
+
+        let resolve = |input, target| {
+            let mut settings = serde_json::from_value::<ExecutionSettings>(input)
+                .unwrap()
+                .resolve(&ExecutionSettings::default())
+                .unwrap();
+            resolve_execution_owner(&roots, &mut settings, None, target)?;
+            Ok::<_, String>(settings)
+        };
+        let effective = resolve(
+            json!({"agent":"reader","addons":["team","PLAN","team"]}),
+            BranchTarget::New,
+        )
+        .unwrap();
+        assert_eq!(effective.addons, ["plan", "team"]);
+        assert_eq!(effective.models, [AllotmentEntry::Pool("lg".into())]);
+        assert!(effective.addons_pinned.iter().all(|pin| {
+            pin.address.starts_with("cairn://") && !pin.revision.is_empty() && !pin.body.is_empty()
+        }));
+        let refusals = [
+            (
+                json!({"agent":"reader","addons":[]}),
+                BranchTarget::New,
+                "read-only",
+            ),
+            (
+                json!({"addons":["coordinate"],"deliver":"report"}),
+                BranchTarget::New,
+                "Use a Thread",
+            ),
+            (
+                json!({"addons":["coordinate"]}),
+                BranchTarget::Base,
+                "Use a Thread",
+            ),
+            (
+                json!({"addons":["coordinate","team"],"agent":"reader"}),
+                BranchTarget::New,
+                "Use a Thread",
+            ),
+            (
+                json!({"agent":"inference-profiler","addons":[]}),
+                BranchTarget::New,
+                "system worker",
+            ),
+        ];
+        for (input, target, expected) in refusals {
+            let refusal = resolve(input, target).unwrap_err();
+            assert!(refusal.contains(expected), "{refusal}");
+        }
+        for (id, expected) in [
+            ("absent", "not found"),
+            ("cairn://packs/core/addons/removed", "was removed"),
+            ("invalid", "unknown"),
+            ("local-addon", "has not been trusted"),
+        ] {
+            let refusal = resolve(json!({"addons":[id]}), BranchTarget::New)
+                .unwrap_err()
+                .to_ascii_lowercase();
+            assert!(refusal.contains(expected), "{refusal}");
+        }
+    }
+
+    #[test]
     fn a_former_name_is_carried_only_when_no_file_answers_it() {
         let temp = tempfile::tempdir().unwrap();
         let config_dir = temp.path();
@@ -1989,6 +2313,208 @@ mod tests {
     use cairn_config::allotment::NodeConstraints;
     #[allow(unused_imports)]
     use cairn_config::library::{LibraryRoots, Origin};
+
+    fn install_declarative_fixture(orch: &Orchestrator) {
+        for (path, body) in [
+            (
+                "agents/agent.md",
+                include_str!("../../../../packs/core/agents/agent.md"),
+            ),
+            (
+                "agents/review.md",
+                include_str!("../../../../packs/core/agents/review.md"),
+            ),
+            (
+                "addons/plan.md",
+                include_str!("../../../../packs/core/addons/plan.md"),
+            ),
+            (
+                "recipes/build.yaml",
+                include_str!("../../../../packs/core/recipes/build.yaml"),
+            ),
+        ] {
+            let path = orch.config_dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn default_filing_and_preview_survive_exhausted_supply() {
+        use crate::execution::filing::{resolve_filing, start_execution_from_collection};
+        use crate::execution::gates::{
+            authoring::parse_after,
+            sweep::testing::{env, execution},
+        };
+        use crate::execution::model_selection::tests::{band, discovered, rung};
+        use cairn_models::types::{catalog::ProviderModelCatalog, usage::ProviderUsageSnapshot};
+        use serde_json::json;
+
+        let env = env("declarative-filing-supply.db").await;
+        let orch = &env.orch;
+        install_declarative_fixture(orch);
+        orch.update_settings(crate::models::UpdateSettings {
+            enabled_providers: Some(vec!["openrouter".into()]),
+            models: Some(cairn_config::allotment::ModelsConfig {
+                pools: ["sm", "md", "lg"].into_iter().map(band).collect(),
+                ladder: vec![rung("openrouter/fixture/model", "md")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        orch.seed_model_catalog_for_test(ProviderModelCatalog {
+            backend: "openrouter".into(),
+            models: vec![discovered("fixture/model", &[], None)],
+            options: Vec::new(),
+            refreshed_at: Some(1),
+            error: None,
+        });
+
+        let preview =
+            || preview_execution_launch(orch, "p", Some("i2"), None, Default::default(), None);
+        let available = preview().await.unwrap();
+        assert!(available.model.is_some(), "{:?}", available.blocked_reason);
+        let (_, snapshot) =
+            prepare_issue_launch(orch, Some("i2"), "build", "p", None, None, None, None)
+                .await
+                .unwrap();
+        assert!(matches!(
+            snapshot.provenance.unwrap().resolved,
+            cairn_domain::ResolvedExecution::Declarative {
+                tier: None,
+                effort: None,
+                ..
+            }
+        ));
+        let now = chrono::Utc::now().timestamp();
+        let (mut window, _) = windows("claude").unwrap();
+        window[0].used_percent = 100.0;
+        window[0].remaining_percent = 0.0;
+        window[0].resets_at = Some(now + 3600);
+        orch.provider_usage_snapshots
+            .record(
+                None,
+                ProviderUsageSnapshot {
+                    backend: "openrouter".into(),
+                    source: "fixture".into(),
+                    captured_at: now,
+                    windows: window,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let exhausted = preview().await.unwrap();
+        assert!(
+            exhausted.blocked_reason.is_none(),
+            "{:?}",
+            exhausted.blocked_reason
+        );
+        assert!(exhausted.supply_reason.is_some());
+        assert!(exhausted.model.is_none());
+        assert_eq!(
+            exhausted.resolved.unwrap().models,
+            available.resolved.unwrap().models
+        );
+
+        let filing = resolve_filing(orch, "prj", 2, None, Default::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(filing.resolution.recipe, "build");
+        let after = parse_after(
+            Some(&json!([{
+                "fact": "issue_resolution", "issue": "cairn://p/prj/1", "resolution": "merged"
+            }])),
+            "after",
+        )
+        .unwrap();
+        start_execution_from_collection(
+            orch,
+            "prj",
+            2,
+            filing,
+            None,
+            None,
+            None,
+            LaunchIntent::NewAttempt,
+            after,
+        )
+        .await
+        .unwrap();
+        let (id, status, released, jobs) = execution(&env, 2).await;
+        assert_eq!((status.as_str(), released, jobs), ("held", None, 0));
+        let stored = env
+            .db
+            .query_opt_text("SELECT snapshot FROM executions WHERE id = ?1", (id,))
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot: ExecutionSnapshot = serde_json::from_str(&stored).unwrap();
+        assert!(matches!(
+            snapshot.provenance.unwrap().resolved,
+            cairn_domain::ResolvedExecution::Declarative {
+                tier: None,
+                effort: None,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn standalone_base_preview_and_launch_agree_on_delivery() {
+        use crate::execution::gates::sweep::testing::env;
+        use serde_json::json;
+
+        let env = env("declarative-base-delivery.db").await;
+        install_declarative_fixture(&env.orch);
+        for (deliver, refused) in [
+            (json!("pr"), true),
+            (
+                json!({"pr": true, "artifact": {"artifact": "result"}}),
+                true,
+            ),
+            (json!("report"), false),
+            (json!("none"), false),
+        ] {
+            let requested = cairn_domain::RequestedExecution {
+                preset: None,
+                settings: serde_json::from_value(json!({"deliver": deliver, "review": false}))
+                    .unwrap(),
+            };
+            let preview = preview_execution_launch(
+                &env.orch,
+                "p",
+                Some("i2"),
+                None,
+                requested.clone(),
+                Some(BranchTarget::Base),
+            )
+            .await
+            .unwrap();
+            let launch = prepare_issue_launch(
+                &env.orch,
+                Some("i2"),
+                "declarative",
+                "p",
+                Some(LaunchCustomization::Contract(requested)),
+                Some(BranchTarget::Base),
+                None,
+                None,
+            )
+            .await;
+            if refused {
+                let Err(error) = launch else {
+                    panic!("cannot publish a PR on base");
+                };
+                assert!(error.contains("requires a new branch"), "{error}");
+                assert_eq!(preview.blocked_reason.as_deref(), Some(error.as_str()));
+            } else {
+                assert_eq!(launch.unwrap().1.branch_target, BranchTarget::Base);
+                assert!(preview.resolved.is_some());
+            }
+        }
+    }
 
     async fn pending_filing(
         env: &crate::execution::gates::sweep::testing::Env,
@@ -2629,7 +3155,7 @@ mod tests {
         test_support::write_item(
             &project_dir.join(".cairn"),
             LibraryKind::Agent,
-            "build",
+            "agent",
             "---\nname: Project Builder\ndescription: Project implementation\n---\n\nUse the vocabulary from the project playbook.",
         );
         let cairn_domain::RecipeDefinition::Preset(preset) = cairn_domain::RecipeDefinition::parse(
@@ -2654,55 +3180,6 @@ mod tests {
                 settings: Box::new(settings.clone()),
             },
         };
-        let pack_root = test_support::pack_root(&config_dir, "core");
-        let shipped_root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/core/agents");
-        let stock_roots = library_roots::roots(&config_dir, None);
-        for worker in ["build", "lead", "report"] {
-            let path = shipped_root.join(format!("{worker}.md"));
-            let source = match std::fs::read_to_string(&path) {
-                Ok(source) => source,
-                Err(error) if worker != "build" && error.kind() == std::io::ErrorKind::NotFound => {
-                    continue
-                }
-                Err(error) => panic!("Could not read {}: {error}", path.display()),
-            };
-            let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
-            test_support::write_item(&pack_root, LibraryKind::Agent, worker, &crlf);
-            let agent = config_agents::get_agent(&stock_roots, worker)
-                .unwrap()
-                .unwrap();
-            assert!(
-                agent.has_shipped_core_worker_body(),
-                "Stock identity changed for {worker}"
-            );
-        }
-        let stock = build_execution_snapshot_from_files(
-            &orch,
-            &stock_roots,
-            &recipe,
-            None,
-            "p",
-            TriggerType::Manual,
-            None,
-            Some(provenance.clone()),
-            None,
-        )
-        .unwrap();
-        let stock_body = &stock.agents["build"].prompt;
-        let base = crate::orchestrator::session::declarative_owner_base(
-            stock_body,
-            stock.neutral_owner_body.as_deref(),
-        );
-        assert!(base.starts_with("You own this execution."));
-        assert_ne!(base, stock_body);
-        assert!(crate::orchestrator::session::declarative_owner_sections(
-            &stock,
-            stock.declarative_owner().unwrap(),
-            &settings,
-        )
-        .contains("cairn:~/create-pr"));
-
         let snapshot = build_execution_snapshot_from_files(
             &orch,
             &roots,
@@ -2717,7 +3194,7 @@ mod tests {
         .unwrap();
         let owner = snapshot.declarative_owner().unwrap();
         let body = crate::orchestrator::session::declarative_owner_base(
-            &snapshot.agents["build"].prompt,
+            &snapshot.agents["agent"].prompt,
             snapshot.neutral_owner_body.as_deref(),
         );
         assert!(body.contains("Use the vocabulary from the project playbook."));

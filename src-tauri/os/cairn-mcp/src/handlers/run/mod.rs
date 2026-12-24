@@ -2379,6 +2379,25 @@ async fn handle_normalized_run(
     if let Err(error) = refuse_malformed_items(&payload) {
         return run_input_refusal(error);
     }
+    if let Some(run_id) = request
+        .run_id
+        .as_deref()
+        .filter(|_| payload.commit_msg.is_some())
+    {
+        match cairn_core::execution::jobs::run_is_read_only(orch, run_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return run_input_refusal(
+                    "This agent is read-only and cannot run with commit_msg.".into(),
+                );
+            }
+            Err(error) => {
+                return run_input_refusal(format!(
+                    "Cannot verify the agent's authority to commit: {error}"
+                ));
+            }
+        }
+    }
     let (mut rerun, recorded_call) = match nested {
         Some(_) => (None, None),
         None => (

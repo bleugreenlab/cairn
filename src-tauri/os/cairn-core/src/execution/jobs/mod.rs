@@ -141,8 +141,8 @@ pub(crate) use snapshots::{
     seat_job_selection, seat_job_selection_conn, PreparedHost, SnapshotFreshness,
 };
 
-pub use snapshots::ensure_job_agent_snapshot;
 pub(crate) use snapshots::store_blocking_write_result_with_resolution;
+pub use snapshots::{ensure_job_agent_snapshot, run_is_read_only};
 pub use snapshots::{store_tool_result_event_with_resolution, store_tool_result_event_with_turn};
 
 #[cfg(any(test, feature = "test-utils"))]

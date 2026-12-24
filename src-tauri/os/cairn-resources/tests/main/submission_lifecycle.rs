@@ -128,6 +128,7 @@ fn pr_node() -> RecipeNode {
 
 fn builder_agent() -> AgentSnapshot {
     AgentSnapshot {
+        read_only: None,
         edited_keys: Default::default(),
         id: "builder".to_string(),
         name: "builder".to_string(),
@@ -1430,9 +1431,24 @@ fn build_snapshot(project_id: &str) -> (String, String) {
     let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
         panic!("build must be a preset");
     };
-    let settings = ExecutionSettings::default()
+    let mut settings = ExecutionSettings::default()
         .resolve(&preset.execution)
         .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let addons = home.path().join("addons");
+    std::fs::create_dir_all(&addons).unwrap();
+    std::fs::write(
+        addons.join("plan.md"),
+        include_str!("../../../../packs/core/addons/plan.md"),
+    )
+    .unwrap();
+    settings.addons_pinned.push(
+        cairn_config::addons::resolve_and_pin_addon(
+            &cairn_config::library::LibraryRoots::workspace(home.path()),
+            "plan",
+        )
+        .unwrap(),
+    );
     owner_snapshot(
         preset.compile(&settings, None).unwrap(),
         project_id,

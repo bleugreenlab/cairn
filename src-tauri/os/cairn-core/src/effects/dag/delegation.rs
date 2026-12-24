@@ -21,6 +21,7 @@ mod tests {
 
     fn packet(id: &str, parent_job_id: &str, title: &str, node_id: &str) -> DelegatedWorkPacket {
         DelegatedWorkPacket {
+            read_only: None,
             id: id.into(),
             parent_job_id: parent_job_id.into(),
             parent_turn_id: Some("turn-1".into()),

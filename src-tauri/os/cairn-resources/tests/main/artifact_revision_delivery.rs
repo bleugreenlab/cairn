@@ -572,7 +572,7 @@ execution:
             node.agent_config
                 .as_ref()
                 .and_then(|config| config.agent_config_id.as_deref())
-                == Some("build")
+                == Some("agent")
         })
         .unwrap()
         .id

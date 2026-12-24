@@ -120,8 +120,8 @@ async fn sync(fx: &MergeFixture) {
     test_support::write_item(
         &fx.orch.config_dir,
         LibraryKind::Agent,
-        "build",
-        include_str!("../../../../../../packs/core/agents/build.md"),
+        "agent",
+        include_str!("../../../../../../packs/core/agents/agent.md"),
     );
     settled(fx).await;
     upstream_merge::attempt(&fx.orch, &fx.orch.db.local, PROJECT)

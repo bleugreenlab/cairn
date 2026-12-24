@@ -646,6 +646,7 @@ mod tests {
                 )
                 .await?;
                 let packet = DelegatedWorkPacket {
+                    read_only: None,
                     id: "pk".to_string(),
                     parent_job_id: "j-parent".to_string(),
                     parent_turn_id: None,

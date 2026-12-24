@@ -467,6 +467,7 @@ mod tests {
 
     fn make_job_ended_recipe(name: &str, filter: Option<EventFilter>) -> Recipe {
         Recipe {
+            execution: None,
             branch_targets: cairn_db::models::default_branch_targets(),
             id: format!("recipe-{}", name),
             name: name.to_string(),
@@ -506,6 +507,7 @@ mod tests {
 
     fn make_skill_called_recipe(name: &str, filter: Option<EventFilter>) -> Recipe {
         Recipe {
+            execution: None,
             branch_targets: cairn_db::models::default_branch_targets(),
             id: format!("recipe-{}", name),
             name: name.to_string(),
@@ -707,6 +709,7 @@ mod tests {
     #[test]
     fn manual_recipe_never_matches_job_ended() {
         let recipe = Recipe {
+            execution: None,
             branch_targets: cairn_db::models::default_branch_targets(),
             id: "manual".to_string(),
             name: "Manual".to_string(),

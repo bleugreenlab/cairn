@@ -130,6 +130,7 @@ pub(crate) struct CreateDelegatedPacketInput<'a> {
     agent_config_id: &'a str,
     cwd: &'a str,
     fence: Option<crate::models::Fence>,
+    read_only: bool,
     acceptance: Vec<String>,
     output_contract: DelegatedOutputContract,
     session: DelegatedSessionStrategy,
@@ -183,6 +184,7 @@ pub(crate) fn create_or_reuse_task_packet(
     }
 
     let packet = DelegatedWorkPacket {
+        read_only: Some(input.read_only),
         id: ids::mint_child(input.parent_job_id),
         parent_job_id: input.parent_job_id.to_string(),
         parent_turn_id: input.parent_turn_id.map(str::to_string),
@@ -221,6 +223,7 @@ pub(crate) struct CreateCallPacketInput<'a> {
     pub(crate) title: &'a str,
     pub(crate) problem_statement: &'a str,
     pub(crate) agent_config_id: &'a str,
+    pub(crate) read_only: Option<bool>,
     pub(crate) cwd: &'a str,
     pub(crate) output_contract: DelegatedOutputContract,
     pub(crate) result_artifact_job_id: &'a str,
@@ -231,6 +234,7 @@ pub(crate) struct CreateCallPacketInput<'a> {
 
 pub(crate) fn create_call_packet(input: CreateCallPacketInput<'_>) -> DelegatedWorkPacket {
     DelegatedWorkPacket {
+        read_only: input.read_only,
         id: ids::mint_child(input.parent_job_id),
         parent_job_id: input.parent_job_id.to_string(),
         parent_turn_id: input.parent_turn_id.map(str::to_string),
@@ -275,6 +279,7 @@ mod call_packet_tests {
             agent_config_id: "Explore",
             cwd: "/tmp",
             fence: None,
+            read_only: false,
             acceptance: vec![],
             output_contract: resolve_delegated_output_contract(None).unwrap(),
             session: DelegatedSessionStrategy::default(),
@@ -290,6 +295,7 @@ mod call_packet_tests {
         use cairn_domain::TaskSkillSelection;
         let mut first = task_input("do it");
         first.requested_skills = Some(&[]);
+        first.read_only = true;
         let (packet, _) =
             create_or_reuse_task_packet(&[], first, || Ok(TaskSkillSelection::ExplicitEmpty))
                 .unwrap();
@@ -303,6 +309,12 @@ mod call_packet_tests {
                 .contains("Cannot change")
         );
         assert_eq!(existing[0].task_skills, TaskSkillSelection::ExplicitEmpty);
+        let (reused, created) = create_or_reuse_task_packet(&existing, task_input("do it"), || {
+            panic!("retry recaptured")
+        })
+        .unwrap();
+        assert!(!created);
+        assert_eq!(reused.read_only, Some(true));
     }
 
     #[test]

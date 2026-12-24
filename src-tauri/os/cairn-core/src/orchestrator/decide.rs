@@ -2196,6 +2196,8 @@ edges:
                 is_system: None,
                 nodes: Some(recipe.nodes),
                 edges: Some(recipe.edges),
+                execution: None,
+                branch_targets: None,
             },
             None,
         )
@@ -2272,6 +2274,8 @@ edges:
                     is_system: None,
                     nodes: Some(wide.nodes),
                     edges: Some(wide.edges),
+                    execution: None,
+                    branch_targets: None,
                 },
                 None,
                 Some("default"),

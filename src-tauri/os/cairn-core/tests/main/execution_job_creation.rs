@@ -129,6 +129,7 @@ fn node_ids(jobs: &[Job]) -> HashSet<String> {
 
 fn delegated_packet(parent_job_id: &str, agent_node_id: &str) -> DelegatedWorkPacket {
     DelegatedWorkPacket {
+        read_only: None,
         id: "packet-1".to_string(),
         parent_job_id: parent_job_id.to_string(),
         parent_turn_id: None,

@@ -400,6 +400,15 @@ fn build_node_file_config(node: &RecipeNode) -> Option<NodeFileConfig> {
 
 impl RecipeFile {
     pub fn into_recipe(self, workspace_id: Option<String>, project_id: Option<String>) -> Recipe {
+        self.into_recipe_with_graph_ids(workspace_id, project_id, false)
+    }
+
+    fn into_recipe_with_graph_ids(
+        self,
+        workspace_id: Option<String>,
+        project_id: Option<String>,
+        stable_graph_ids: bool,
+    ) -> Recipe {
         let legacy_context = self.context.clone();
 
         // WHY: every id is minted before any node converts, so a reference to a later
@@ -407,7 +416,14 @@ impl RecipeFile {
         let id_map: HashMap<String, String> = self
             .nodes
             .iter()
-            .map(|n| (n.id.clone(), Uuid::new_v4().to_string()))
+            .map(|n| {
+                let id = if stable_graph_ids {
+                    n.id.clone()
+                } else {
+                    Uuid::new_v4().to_string()
+                };
+                (n.id.clone(), id)
+            })
             .collect();
         let mut nodes: Vec<RecipeNode> = self
             .nodes
@@ -436,7 +452,15 @@ impl RecipeFile {
         let edges: Vec<RecipeEdge> = self
             .edges
             .into_iter()
-            .map(|e| e.into_edge(&id_map))
+            .enumerate()
+            .map(|(index, edge)| {
+                let id = if stable_graph_ids {
+                    format!("edge-{index}")
+                } else {
+                    Uuid::new_v4().to_string()
+                };
+                edge.into_edge_with_id(&id_map, id)
+            })
             .collect();
 
         let now = chrono::Utc::now().timestamp();
@@ -455,6 +479,7 @@ impl RecipeFile {
             nodes,
             edges,
             branch_targets: self.branch_targets,
+            execution: None,
             created_at: now,
             updated_at: now,
         }
@@ -942,7 +967,12 @@ fn parse_node_handle(s: &str) -> (&str, Option<&str>) {
 }
 
 impl RecipeFileEdge {
+    #[cfg(test)]
     fn into_edge(self, id_map: &HashMap<String, String>) -> RecipeEdge {
+        self.into_edge_with_id(id_map, Uuid::new_v4().to_string())
+    }
+
+    fn into_edge_with_id(self, id_map: &HashMap<String, String>, id: String) -> RecipeEdge {
         let (source_node, source_handle_opt) = parse_node_handle(&self.from);
         let (target_node, target_handle_opt) = parse_node_handle(&self.to);
 
@@ -971,7 +1001,7 @@ impl RecipeFileEdge {
                 });
 
         RecipeEdge {
-            id: Uuid::new_v4().to_string(),
+            id,
             edge_type: self.edge_type,
             source_node_id: source_id,
             source_handle,
@@ -1230,6 +1260,7 @@ mod tests {
 
     fn make_test_recipe() -> Recipe {
         Recipe {
+            execution: None,
             branch_targets: crate::default_branch_targets(),
             id: "test-recipe-id".to_string(),
             name: "Test Recipe".to_string(),
@@ -1625,6 +1656,7 @@ edges: []
     #[test]
     fn test_context_node_roundtrip() {
         let recipe = Recipe {
+            execution: None,
             branch_targets: crate::default_branch_targets(),
             id: "test-recipe".to_string(),
             name: "Context Test".to_string(),
@@ -1704,6 +1736,7 @@ edges: []
     #[test]
     fn test_instruction_node_roundtrip() {
         let recipe = Recipe {
+            execution: None,
             branch_targets: crate::default_branch_targets(),
             id: "test-recipe".to_string(),
             name: "Instruction Test".to_string(),

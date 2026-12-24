@@ -23,6 +23,23 @@ impl ExecutionPresetFile {
         settings: &EffectiveExecutionSettings,
         system: Option<SystemWorker>,
     ) -> Result<Recipe, String> {
+        self.compile_graph(settings, system, false)
+    }
+
+    pub fn compile_projection(
+        &self,
+        settings: &EffectiveExecutionSettings,
+        system: Option<SystemWorker>,
+    ) -> Result<Recipe, String> {
+        self.compile_graph(settings, system, true)
+    }
+
+    fn compile_graph(
+        &self,
+        settings: &EffectiveExecutionSettings,
+        system: Option<SystemWorker>,
+        stable_graph_ids: bool,
+    ) -> Result<Recipe, String> {
         if self.system != system.is_some() {
             return Err("A system preset requires a trusted worker binding".into());
         }
@@ -30,8 +47,7 @@ impl ExecutionPresetFile {
             Some(worker @ SystemWorker::InferenceProfiler) => {
                 ("profiler-1", "Profiler", worker.agent_id())
             }
-            None if settings.team => ("lead-1", "Lead", "lead"),
-            None => ("builder-1", "Builder", "build"),
+            None => ("builder-1", "Builder", settings.agent.as_str()),
         };
         let mut file = RecipeFile {
             cairn_version: self.cairn_version,
@@ -61,11 +77,7 @@ impl ExecutionPresetFile {
             RecipeNodeType::Agent,
             NodeFileConfig {
                 agent: Some(worker.into()),
-                models: match settings.models.as_slice() {
-                    [] if settings.team => Some(vec![AllotmentEntry::Pool("lg".into())]),
-                    [] => None,
-                    _ => Some(settings.models.clone()),
-                },
+                models: (!settings.models.is_empty()).then(|| settings.models.clone()),
                 ..Default::default()
             },
         );
@@ -84,20 +96,39 @@ impl ExecutionPresetFile {
             RecipeEdgeType::Context,
         );
 
-        if settings.plan {
-            file.push_artifact("plan-1", "Plan", "plan", Some(json!({
-                "type": "object",
-                "required": ["title", "content"],
-                "properties": {
-                    "title": {"type": "string"},
-                    "content": {"type": "string", "description": "Implementation plan (markdown)"},
-                    "summary": {"type": "string"}
-                }
-            })), ConfirmPolicy::User);
+        let mut checkpoints = std::collections::BTreeSet::new();
+        let delivery_name = match &settings.deliver {
+            ExecutionDelivery::Standard(StandardDelivery::Report) => Some("report"),
+            ExecutionDelivery::Structured(delivery) => Some(delivery.artifact.as_str()),
+            ExecutionDelivery::Dual(delivery) => Some(delivery.artifact.artifact.as_str()),
+            _ => None,
+        };
+        for artifact in settings
+            .addons_pinned
+            .iter()
+            .filter_map(|addon| addon.frontmatter.artifact.as_ref())
+        {
+            let name = artifact.name.as_str();
+            if matches!(name, "create-pr" | "verdict" | "review-verdict")
+                || delivery_name == Some(name)
+                || !checkpoints.insert(name)
+            {
+                return Err(format!(
+                    "Addon artifact '{name}' conflicts with another execution artifact"
+                ));
+            }
+            let node_id = format!("checkpoint-{name}");
+            file.push_artifact(
+                &node_id,
+                name,
+                name,
+                Some(artifact.schema.clone()),
+                artifact.confirm_policy,
+            );
             file.connect(
                 owner,
                 "context-self",
-                "plan-1",
+                &node_id,
                 "context-in",
                 RecipeEdgeType::Context,
             );
@@ -195,7 +226,7 @@ impl ExecutionPresetFile {
                 "Review",
                 RecipeNodeType::Agent,
                 NodeFileConfig {
-                    agent: Some("pr-review".into()),
+                    agent: Some("review".into()),
                     branch_mode: Some(BranchMode::Inherit),
                     rounds: Some(settings.review_rounds),
                     constraints: Some(NodeConstraints {
@@ -222,9 +253,9 @@ impl ExecutionPresetFile {
                     RecipeEdgeType::Control,
                 );
             }
-            if settings.plan {
+            for checkpoint in checkpoints {
                 file.connect(
-                    "plan-1",
+                    &format!("checkpoint-{checkpoint}"),
                     "context-out",
                     "review-1",
                     "context-ref",
@@ -270,7 +301,7 @@ impl ExecutionPresetFile {
                 validation.errors.join(", ")
             ));
         }
-        Ok(file.into_recipe(None, None))
+        Ok(file.into_recipe_with_graph_ids(None, None, stable_graph_ids))
     }
 }
 
@@ -342,22 +373,22 @@ mod tests {
             (
                 include_str!("../../../../packs/core/recipes/build.yaml"),
                 None,
-                "build",
+                "agent",
             ),
             (
                 include_str!("../../../../packs/core/recipes/chore.yaml"),
                 None,
-                "build",
+                "agent",
             ),
             (
                 include_str!("../../../../packs/core/recipes/report.yaml"),
                 None,
-                "build",
+                "agent",
             ),
             (
                 "cairnVersion: 1\nname: Lead\nexecution: {team: true, plan: true, review: true}",
                 None,
-                "lead",
+                "agent",
             ),
             (
                 include_str!("../../../../packs/core/recipes/inference-generate.yaml"),
@@ -367,7 +398,7 @@ mod tests {
             (
                 include_str!("../../tests/fixtures/autoresearch.yaml"),
                 None,
-                "build",
+                "agent",
             ),
         ] {
             let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
@@ -378,13 +409,6 @@ mod tests {
                 .unwrap();
             let recipe = preset.compile(&effective, binding).unwrap();
             assert_eq!(recipe.is_system, binding.is_some());
-            if effective.team {
-                let models = recipe.nodes.iter().find_map(|node| {
-                    let config = node.agent_config.as_ref()?;
-                    (config.agent_config_id.as_deref() == Some(owner)).then_some(&config.models)
-                });
-                assert_eq!(models, Some(&Some(vec![AllotmentEntry::Pool("lg".into())])));
-            }
             let agents: Vec<_> = recipe
                 .nodes
                 .iter()
@@ -393,7 +417,7 @@ mod tests {
             assert_eq!(
                 agents,
                 if effective.review {
-                    vec![owner, "pr-review"]
+                    vec![owner, "review"]
                 } else {
                     vec![owner]
                 }
@@ -425,9 +449,23 @@ mod tests {
                 }))
                 .unwrap(),
             };
-            let effective = ExecutionSettings::default()
+            let mut effective = ExecutionSettings::default()
                 .resolve(&preset.execution)
                 .unwrap();
+            effective.addons_pinned.push(crate::PinnedAddon {
+                id: "plan".into(),
+                address: "cairn://addons/plan".into(),
+                revision: "fixture".into(),
+                body: "Plan".into(),
+                frontmatter: crate::AddonFrontmatter {
+                    artifact: Some(crate::AddonArtifact {
+                        name: "plan".into(),
+                        schema: json!({"type": "object"}),
+                        confirm_policy: ConfirmPolicy::User,
+                    }),
+                    ..Default::default()
+                },
+            });
             let recipe = preset.compile(&effective, None).unwrap();
             let owner = recipe
                 .nodes
@@ -435,7 +473,7 @@ mod tests {
                 .find(|node| node.name == "Builder")
                 .unwrap();
             let owner_config = owner.agent_config.as_ref().unwrap();
-            assert_eq!(owner_config.agent_config_id.as_deref(), Some("build"));
+            assert_eq!(owner_config.agent_config_id.as_deref(), Some("agent"));
             assert_eq!(
                 owner_config.models,
                 Some(vec![AllotmentEntry::Pool("lg".into())])

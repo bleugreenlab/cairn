@@ -1994,6 +1994,7 @@ mod restart_call_tests {
                     title: "call",
                     problem_statement: "do the thing",
                     agent_config_id: "Explore",
+                    read_only: None,
                     cwd: "/tmp",
                     output_contract:
                         crate::execution::delegation::resolve_delegated_output_contract(None)

@@ -1742,7 +1742,15 @@ pub(crate) fn declarative_owner_sections(
 ) -> String {
     use crate::models::{ConfirmPolicy, RecipeNodeType};
 
-    let mut sections = Vec::new();
+    let mut sections = settings
+        .addons_pinned
+        .iter()
+        .map(|addon| addon.body.trim())
+        .filter(|body| !body.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let legacy_flags = settings.addons.is_empty() && settings.addons_pinned.is_empty();
+    let legacy_plan = legacy_flags && settings.has_addon("plan");
     let mut delivery = Vec::new();
     for edge in snapshot
         .recipe
@@ -1759,20 +1767,31 @@ pub(crate) fn declarative_owner_sections(
             continue;
         };
         match (edge.source_handle.as_str(), &target.node_type) {
-            ("context-self", RecipeNodeType::Artifact) if settings.plan => {
+            ("context-self", RecipeNodeType::Artifact) => {
                 if let Some(artifact) = &target.artifact_config {
-                    let mut plan = format!(
-                        "## Plan\n\nWrite your implementation plan to `cairn:~/{}` (mode `create`).",
-                        artifact.name
-                    );
+                    let mut wire = if legacy_plan {
+                        format!(
+                            "## Plan\n\nWrite your implementation plan to `cairn:~/{}` (mode `create`).",
+                            artifact.name
+                        )
+                    } else {
+                        format!(
+                            "Artifact: `cairn:~/{}` (mode `create`; use `patch` to revise).",
+                            artifact.name
+                        )
+                    };
                     if artifact.confirm_policy == ConfirmPolicy::User {
-                        plan.push_str(" Write it on its own: the call waits for confirmation. If changes are requested, revise the plan with mode `patch` and wait again. Resume implementation in this same session after approval.");
+                        if legacy_plan {
+                            wire.push_str(" Write it on its own: the call waits for confirmation. If changes are requested, revise the plan with mode `patch` and wait again. Resume implementation in this same session after approval.");
+                        } else {
+                            wire.push_str(" The write waits for user confirmation.");
+                        }
                     }
                     if let Some(schema) = &artifact.schema {
-                        plan.push_str("\n\n");
-                        plan.push_str(&render_schema_fields(schema));
+                        wire.push_str("\n\n");
+                        wire.push_str(&render_schema_fields(schema));
                     }
-                    sections.push(plan);
+                    sections.push(wire);
                 }
             }
             ("context-out", RecipeNodeType::Pr) => {
@@ -1832,7 +1851,7 @@ pub(crate) fn declarative_owner_sections(
             sections.push(format!("## Review\n\nCairn routes your work to an independent reviewer for up to {rounds} review rounds. Address review findings in this session."));
         }
     }
-    if settings.team {
+    if legacy_flags && settings.has_addon("team") {
         sections.push("## Team\n\nExplore the work, delegate separable implementation to writable Build tasks, then review and integrate their results before handoff.".into());
     }
     sections.join("\n\n")
@@ -1840,12 +1859,72 @@ pub(crate) fn declarative_owner_sections(
 
 #[cfg(test)]
 mod declarative_owner_prompt_tests {
-    use super::declarative_owner_sections;
+    use super::{declarative_owner_base, declarative_owner_sections};
     use cairn_domain::{
         default_branch_targets, ExecutionPresetFile, ExecutionSettings, ExecutionSnapshot,
         RecipeSnapshot, TriggerContext, TriggerType,
     };
     use serde_json::json;
+
+    #[test]
+    fn resumed_v1_lead_keeps_plan_and_team_guidance() {
+        let snapshot: ExecutionSnapshot = serde_json::from_value(json!({
+            "recipe": {
+                "id": "lead", "name": "Lead", "trigger": "manual",
+                "nodes": [
+                    {"id": "trigger-1", "nodeType": "trigger", "name": "Trigger", "position": {"x": 0, "y": 0}},
+                    {"id": "lead-1", "nodeType": "agent", "name": "Lead", "position": {"x": 1, "y": 0}},
+                    {"id": "plan-1", "nodeType": "artifact", "name": "Plan", "position": {"x": 2, "y": 0},
+                     "artifactConfig": {
+                         "name": "plan", "confirmPolicy": "user",
+                         "schema": {"type": "object", "required": ["content"], "properties": {"content": {"type": "string"}}}
+                     }}
+                ],
+                "edges": [
+                    {"id": "start", "edgeType": "control", "sourceNodeId": "trigger-1",
+                     "sourceHandle": "control-out", "targetNodeId": "lead-1", "targetHandle": "control-in"},
+                    {"id": "plan", "edgeType": "context", "sourceNodeId": "lead-1",
+                     "sourceHandle": "context-self", "targetNodeId": "plan-1", "targetHandle": "context-in"}
+                ]
+            },
+            "agents": {"lead": {"id": "lead", "name": "Lead", "description": "", "prompt": "Stock Lead body"}},
+            "skills": {},
+            "provenance": {
+                "requested": {"preset": "lead"},
+                "resolved": {
+                    "path": "declarative", "allocator_version": "execution-contract-v1",
+                    "deliver": "pr", "plan": true, "team": true, "review": true,
+                    "models": ["lg"], "skills": [], "review_rounds": 6, "skills_pinned": [],
+                    "source": {"deliver": "preset", "plan": "preset", "team": "preset",
+                               "review": "preset", "models": "auto_policy", "skills": "auto_policy"}
+                }
+            },
+            "neutralOwnerBody": "Stock Lead body",
+            "triggerContext": {"projectId": "p", "triggerType": "manual"},
+            "createdAt": 1
+        }))
+        .unwrap();
+        let cairn_domain::ResolvedExecution::Declarative { settings, .. } =
+            &snapshot.provenance.as_ref().unwrap().resolved
+        else {
+            panic!("expected a declarative v1 row");
+        };
+        let owner = snapshot.declarative_owner().unwrap();
+        let base = declarative_owner_base(
+            &snapshot.agents["lead"].prompt,
+            snapshot.neutral_owner_body.as_deref(),
+        );
+        assert_ne!(base, snapshot.agents["lead"].prompt);
+        let prompt = declarative_owner_sections(&snapshot, owner, settings);
+        assert!(prompt.contains(
+            "## Plan\n\nWrite your implementation plan to `cairn:~/plan` (mode `create`)."
+        ));
+        assert!(prompt.contains("Write it on its own: the call waits for confirmation."));
+        assert!(prompt.contains("revise the plan with mode `patch` and wait again"));
+        assert!(prompt.contains("Resume implementation in this same session after approval."));
+        assert!(prompt.contains("`content` (string, required)"));
+        assert!(prompt.contains("## Team\n\nExplore the work, delegate separable implementation to writable Build tasks, then review and integrate their results before handoff."));
+    }
 
     #[test]
     fn owner_instructions_match_compiled_delivery_and_workflow_flags() {
@@ -1854,6 +1933,20 @@ mod declarative_owner_prompt_tests {
             "confirm": false,
             "schema": {"type": "object", "properties": {"finding": {"type": "string"}}}
         });
+        let root = tempfile::tempdir().unwrap();
+        let roots = cairn_config::library::LibraryRoots::workspace(root.path());
+        for id in ["plan", "team", "coordinate"] {
+            let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packs/core/addons")
+                .join(format!("{id}.md"));
+            let source = std::fs::read_to_string(shipped).unwrap();
+            cairn_config::library::test_support::write_item(
+                root.path(),
+                cairn_config::library::LibraryKind::Addon,
+                id,
+                &source,
+            );
+        }
         for (delivery, pr, memo) in [
             (json!("none"), false, false),
             (json!("pr"), true, false),
@@ -1870,15 +1963,21 @@ mod declarative_owner_prompt_tests {
                     branch_targets: default_branch_targets(),
                     execution: serde_json::from_value(json!({
                         "deliver": delivery,
-                        "plan": enabled,
-                        "team": enabled,
+                        "addons": if enabled && pr { vec!["plan", "team", "coordinate"] }
+                            else if enabled { vec!["plan", "team"] }
+                            else { vec![] },
                         "review": if enabled { json!({"rounds": 2}) } else { json!(false) },
                     }))
                     .unwrap(),
                 };
-                let settings = ExecutionSettings::default()
+                let mut settings = ExecutionSettings::default()
                     .resolve(&preset.execution)
                     .unwrap();
+                settings.addons_pinned = settings
+                    .addons
+                    .iter()
+                    .map(|id| cairn_config::addons::resolve_and_pin_addon(&roots, id).unwrap())
+                    .collect();
                 let recipe = preset.compile(&settings, None).unwrap();
                 let snapshot = ExecutionSnapshot::new(
                     RecipeSnapshot {
@@ -1921,9 +2020,14 @@ mod declarative_owner_prompt_tests {
                 assert_eq!(prompt.contains("`finding` (string, optional)"), memo);
                 assert_eq!(prompt.contains("Complete both handoffs"), pr && memo);
                 assert_eq!(prompt.contains("cairn:~/plan"), enabled);
-                assert_eq!(prompt.contains("same session after approval"), enabled);
+                assert_eq!(prompt.contains("dispatching parallel"), enabled);
                 assert_eq!(prompt.contains("up to 2 review rounds"), enabled);
-                assert_eq!(prompt.contains("writable Build tasks"), enabled);
+                assert_eq!(prompt.contains("one worker for a cohesive"), enabled);
+                assert_eq!(prompt.contains("cairn:~/board"), enabled && pr);
+                assert_eq!(prompt.contains("`action_items`"), enabled && pr);
+                for addon in &settings.addons_pinned {
+                    assert!(prompt.contains(addon.body.trim()));
+                }
                 assert!(!prompt.contains("artifact waits for user confirmation"));
             }
         }
@@ -3355,7 +3459,7 @@ impl LaunchLibrary {
 fn load_launch_library(
     orch: &Orchestrator,
     project_id: Option<&str>,
-    agent_config: Option<&crate::models::AgentConfig>,
+    run_id: &str,
 ) -> Result<LaunchLibrary, String> {
     let project_source = project_id
         .map(|project_id| orch.project_source_context(project_id))
@@ -3372,6 +3476,7 @@ fn load_launch_library(
     let contextual_policy =
         crate::config::library_roots::contextual_packages(project_source.as_ref());
 
+    let read_only = run_db_blocking(|| crate::execution::jobs::run_is_read_only(orch, run_id))?;
     let (available_agents, prompt_profile) = {
         use crate::config::contextual_packages::ContextualPackageKind;
         use crate::config::{agents as config_agents, ConfigResult};
@@ -3381,17 +3486,6 @@ fn load_launch_library(
                 by_id.entry(agent.id.clone()).or_insert(agent);
             }
         }
-        let read_only = agent_config
-            .and_then(|config| {
-                by_id.get(&config.id).or_else(|| {
-                    let mut matches = by_id
-                        .values()
-                        .filter(|agent| agent.id.eq_ignore_ascii_case(&config.id));
-                    let first = matches.next()?;
-                    matches.next().is_none().then_some(first)
-                })
-            })
-            .is_some_and(|agent| agent.read_only);
         by_id.retain(|id, agent| {
             agent.classification() != cairn_domain::AgentClassification::System
                 && contextual_policy.is_selected(ContextualPackageKind::Agent, id, &agent.bundles)
@@ -3713,7 +3807,7 @@ pub(crate) fn current_prompt(
     execution_id: Option<&str>,
 ) -> Result<CurrentPrompt, String> {
     let db_context = session_db_context(orch, run_id)?;
-    let library = load_launch_library(orch, db_context.project_id.as_deref(), agent_config)?;
+    let library = load_launch_library(orch, db_context.project_id.as_deref(), run_id)?;
     let head = role_prompt_head(
         orch,
         run_id,
@@ -3798,7 +3892,7 @@ pub(crate) fn start_agent_session(
     log::info!("Session home URI: {}", home_uri);
 
     let contextual_ready = std::time::Instant::now();
-    let library = load_launch_library(orch, db_context.project_id.as_deref(), agent_config)?;
+    let library = load_launch_library(orch, db_context.project_id.as_deref(), run_id)?;
     let prompt_profile = library.prompt_profile;
     let authoring = library.authoring();
 

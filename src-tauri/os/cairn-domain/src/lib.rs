@@ -108,6 +108,7 @@ pub use recipe::{
 pub use execution_contract::*;
 pub use recipe_file::{
     ExecutionPresetFile, RecipeDefinition, RecipeFile, RecipeFileValidation, SystemWorker,
+    CURRENT_CAIRN_VERSION,
 };
 
 pub use slug::slugify;

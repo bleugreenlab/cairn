@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{recipes as config_recipes, ConfigResult};
 use crate::models::{
-    slugify, CreateRecipe, Recipe, RecipeFile, RecipeFileValidation, RecipeVersionInfo,
-    UpdateRecipe,
+    default_branch_targets, slugify, CreateRecipe, ExecutionPresetFile, Recipe, RecipeDefinition,
+    RecipeFile, RecipeFileValidation, RecipeTrigger, RecipeVersionInfo, UpdateRecipe,
+    CURRENT_CAIRN_VERSION,
 };
 
 use super::config_resource::{self, merge_optional, ConfigResource};
@@ -24,6 +25,45 @@ fn file_recipe_to_model(
     recipe
 }
 
+fn prepare_preset(file: &mut config_recipes::FileRecipe) -> Result<(), String> {
+    let recipe = &file.recipe;
+    let Some(execution) = recipe.execution.clone() else {
+        return Ok(());
+    };
+    if recipe.trigger != RecipeTrigger::Manual {
+        return Err("Declarative execution presets require a manual trigger".into());
+    }
+    let preset = ExecutionPresetFile {
+        cairn_version: CURRENT_CAIRN_VERSION,
+        name: recipe.name.clone(),
+        description: recipe.description.clone(),
+        bundles: file.bundles.clone(),
+        system: recipe.is_system,
+        branch_targets: recipe.branch_targets.clone(),
+        execution,
+    };
+    let compiled = config_recipes::compile_recipe_definition(
+        RecipeDefinition::Preset(preset),
+        &recipe.id,
+        file.origin.clone(),
+    )?;
+    if file.preset.is_some() {
+        let graph = |recipe: &Recipe| {
+            serde_json::to_value((&recipe.nodes, &recipe.edges)).map_err(|err| err.to_string())
+        };
+        if graph(recipe)? != graph(&compiled.recipe)? {
+            return Err(
+                "The graph of a declarative preset is read-only. Update its execution settings instead."
+                    .into(),
+            );
+        }
+    }
+    file.recipe.nodes = compiled.recipe.nodes;
+    file.recipe.edges = compiled.recipe.edges;
+    file.preset = compiled.preset;
+    Ok(())
+}
+
 pub(crate) struct RecipeResource;
 
 impl ConfigResource for RecipeResource {
@@ -31,11 +71,12 @@ impl ConfigResource for RecipeResource {
     type File = config_recipes::FileRecipe;
     type CreateInput = CreateRecipe;
 
-    fn check_before_save(
+    fn prepare_before_save(
         orch: &Orchestrator,
-        file: &Self::File,
+        file: &mut Self::File,
         project_id: Option<&str>,
     ) -> Result<(), String> {
+        prepare_preset(file)?;
         let recipe_file: crate::models::RecipeFile = file.recipe.clone().into();
         let mut errors = recipe_file.decision_errors();
         errors.extend(recipe_file.publication_errors());
@@ -122,7 +163,8 @@ impl ConfigResource for RecipeResource {
         now: i64,
     ) -> Self::File {
         let recipe = Recipe {
-            branch_targets: cairn_db::models::default_branch_targets(),
+            branch_targets: input.branch_targets.unwrap_or_else(default_branch_targets),
+            execution: input.execution,
             id,
             name: input.name,
             description: input.description,
@@ -180,6 +222,15 @@ impl ConfigResource for RecipeResource {
         if let Some(is_system) = input.is_system {
             recipe.is_system = is_system;
         }
+        let preset = if let Some(execution) = input.execution {
+            recipe.execution = Some(execution);
+            None
+        } else {
+            existing.preset.clone()
+        };
+        if let Some(branch_targets) = input.branch_targets {
+            recipe.branch_targets = branch_targets;
+        }
         if let Some(nodes) = input.nodes {
             recipe.nodes = nodes;
         }
@@ -196,7 +247,7 @@ impl ConfigResource for RecipeResource {
 
         config_recipes::FileRecipe {
             recipe,
-            preset: None,
+            preset,
             bundles: existing.bundles.clone(),
             origin: new_origin,
             file_path: if scope_changing {
@@ -278,14 +329,16 @@ impl Orchestrator {
         let roots = project
             .as_ref()
             .map_or(&workspace_roots, ProjectWrite::roots);
-        let file_recipe = config_recipes::FileRecipe {
-            recipe: recipe.clone(),
+        let mut file_recipe = config_recipes::FileRecipe {
+            recipe,
             preset: None,
             bundles: Vec::new(),
             origin: config_resource::scope_origin(roots),
             file_path: PathBuf::new(),
         };
+        prepare_preset(&mut file_recipe)?;
         let saved_path = config_recipes::save_recipe(roots, &file_recipe, None)?;
+        let recipe = file_recipe.recipe;
         let action = if event.config_action == "created" {
             "create"
         } else {
@@ -617,6 +670,7 @@ mod tests {
     fn existing_recipe(is_system: bool) -> crate::config::recipes::FileRecipe {
         crate::config::recipes::FileRecipe {
             recipe: Recipe {
+                execution: None,
                 branch_targets: cairn_db::models::default_branch_targets(),
                 id: "recipe".to_string(),
                 name: "Recipe".to_string(),
@@ -650,6 +704,8 @@ mod tests {
             is_system,
             nodes: None,
             edges: None,
+            execution: None,
+            branch_targets: None,
         }
     }
 
@@ -775,6 +831,8 @@ edges:
                     is_system: None,
                     nodes: None,
                     edges: None,
+                    execution: None,
+                    branch_targets: None,
                 },
                 None,
             )

@@ -137,7 +137,7 @@ impl RecipeResolution {
             recipe: "declarative".into(),
             source: RecipeSource::Named,
             reason: "The filer supplied execution settings without a preset".into(),
-            measured_by: "execution-contract-v1".into(),
+            measured_by: cairn_domain::EXECUTION_CONTRACT_VERSION.into(),
             confidence: None,
             abstain_reason: None,
             chooser: None,

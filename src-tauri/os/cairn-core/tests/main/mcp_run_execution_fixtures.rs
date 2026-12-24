@@ -77,6 +77,7 @@ pub(crate) fn init_git_repo(repo: &Path) {
 
 pub(crate) fn agent_snapshot() -> AgentSnapshot {
     AgentSnapshot {
+        read_only: None,
         edited_keys: Default::default(),
         id: "agent-1".to_string(),
         name: "Builder".to_string(),

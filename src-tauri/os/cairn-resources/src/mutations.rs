@@ -7,7 +7,7 @@ pub(super) mod dispatch;
 mod hash;
 mod labels;
 pub(crate) mod library_plan;
-mod mcp;
+pub(crate) mod mcp;
 mod models_accounts;
 pub(crate) mod models_clients;
 mod not_filed;
