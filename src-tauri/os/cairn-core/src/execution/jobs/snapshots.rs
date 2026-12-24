@@ -235,6 +235,8 @@ pub(super) async fn load_agent_snapshot_data(
                 .agents
                 .get(&agent_config_id)
                 .map(|agent: &AgentSnapshot| AgentConfig {
+                    classification: cairn_domain::AgentClassification::from_id(&agent.id),
+                    read_only: false,
                     id: agent.id.clone(),
                     name: agent.name.clone(),
                     description: agent.description.clone(),

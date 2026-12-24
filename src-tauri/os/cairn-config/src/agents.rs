@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
-use crate::agent_markdown::{agent_to_markdown, parse_agent_markdown, AgentExportData};
+use crate::agent_markdown::{
+    agent_to_markdown, parse_agent_markdown_in, validate_agent_id, validate_system_flag,
+    AgentExportData,
+};
 use crate::agent_pins::{self, AgentPin};
 use crate::allotment::AllotmentEntry;
 use crate::library::{
@@ -36,6 +39,8 @@ pub struct FileAgent {
     pub seed_eras: Option<i32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    #[serde(default)]
+    pub system: bool,
     pub origin: Origin,
     pub file_path: PathBuf,
 }
@@ -60,6 +65,7 @@ impl LibraryItem for FileAgent {
             seed_budget_tokens,
             seed_eras,
             read_only: _,
+            system: _,
             origin: _,
             file_path: _,
         } = self;
@@ -97,9 +103,18 @@ impl FileAgent {
         self.origin.is_project()
     }
 
+    pub fn classification(&self) -> cairn_domain::AgentClassification {
+        if self.system {
+            return cairn_domain::AgentClassification::System;
+        }
+        cairn_domain::AgentClassification::from_id(&self.id)
+    }
+
     pub fn agent_config(&self, project_id: &str) -> crate::models::AgentConfig {
         crate::models::AgentConfig {
             id: self.id.clone(),
+            classification: self.classification(),
+            read_only: self.read_only,
             name: self.name.clone(),
             description: self.description.clone(),
             prompt: self.prompt.clone(),
@@ -133,7 +148,8 @@ impl FileAgent {
                 "{:x}",
                 Sha256::digest(source.replace("\r\n", "\n").as_bytes())
             ) == shipped
-                && parse_agent_markdown(&source).is_ok_and(|parsed| parsed.prompt == self.prompt)
+                && parse_agent_markdown_in(&source, Some(&self.id), &self.origin)
+                    .is_ok_and(|parsed| parsed.prompt == self.prompt)
         })
     }
 
@@ -240,12 +256,43 @@ pub fn find_agent_in(
     Ok(found)
 }
 
+pub fn resolve_core_system_agent(
+    roots: &LibraryRoots,
+    id: &str,
+) -> Result<Resolved<FileAgent>, ResolveError> {
+    let core = Origin::Pack { id: "core".into() };
+    find_agent_in(roots, &core, id)
+}
+
 pub fn get_agent(roots: &LibraryRoots, id: &str) -> Result<Option<FileAgent>, String> {
     match resolve_agent(roots, id) {
         Ok(resolved) => Ok(Some(resolved.item)),
         Err(error) if error.is_not_found() => Ok(None),
         Err(error) => Err(error.to_string()),
     }
+}
+
+pub fn resolve_delegate(roots: &LibraryRoots, reference: &str) -> Result<FileAgent, String> {
+    let agent = match get_agent(roots, reference)
+        .map_err(|error| format!("Failed to load agent config: {error}"))?
+    {
+        Some(agent) => agent,
+        None => list_agents(roots)
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|result| match result {
+                ConfigResult::Ok(agent) if agent.name == reference => Some(agent),
+                _ => None,
+            })
+            .ok_or_else(|| format!("Agent config not found: {reference}"))?,
+    };
+    if agent.classification() == cairn_domain::AgentClassification::System {
+        return Err(format!(
+            "Agent '{}' is a system agent and cannot be delegated to",
+            agent.id
+        ));
+    }
+    Ok(agent)
 }
 
 fn pack_version(roots: &LibraryRoots, pack: &str, id: &str) -> Result<FileAgent, String> {
@@ -257,8 +304,6 @@ fn pack_version(roots: &LibraryRoots, pack: &str, id: &str) -> Result<FileAgent,
         .resolve(LibraryKind::Agent, &reference, load_agent_in)?
         .item)
 }
-
-static AGENT_WRITES: Mutex<()> = Mutex::new(());
 
 fn resolve_for_write(
     roots: &LibraryRoots,
@@ -340,10 +385,12 @@ pub fn save_agent(
 ) -> Result<PathBuf, String> {
     // WHY: read and save share one lock so a stale edit cannot restore a wider
     // fence after another save narrowed it.
-    let _guard = AGENT_WRITES
+    let _guard = agent_pins::LIBRARY_PIN_WRITES
         .lock()
         .map_err(|_| "Agent write lock was poisoned")?;
     let target = layer.unwrap_or(&agent.origin);
+    validate_agent_id(&agent.id, target)?;
+    validate_system_flag(agent.system, target)?;
     let mut pins = agent_pins::load_pins(&roots.workspace);
 
     if let Origin::Pack { id: pack } = target {
@@ -476,6 +523,7 @@ fn same_definition(a: &FileAgent, b: &FileAgent) -> bool {
         && a.seed_budget_tokens == b.seed_budget_tokens
         && a.seed_eras == b.seed_eras
         && a.read_only == b.read_only
+        && a.system == b.system
 }
 
 fn write_agent_file(path: &Path, agent: &FileAgent) -> Result<(), String> {
@@ -504,7 +552,7 @@ pub fn delete_agent(
     layer: Option<&Origin>,
     gate: AgentFenceGate<'_>,
 ) -> Result<Option<PathBuf>, String> {
-    let _guard = AGENT_WRITES
+    let _guard = agent_pins::LIBRARY_PIN_WRITES
         .lock()
         .map_err(|_| "Agent write lock was poisoned")?;
     let (origin, path) = match layer {
@@ -541,6 +589,12 @@ pub fn delete_agent(
             Err(error) => return Err(error.to_string()),
         },
     };
+    let canonical = id_from_path(&path).unwrap_or_else(|| id.to_owned());
+    if validate_agent_id(&canonical, &origin).is_err() {
+        gate.check(None)?;
+        return library::remove_definition(roots, LibraryKind::Agent, &canonical, &origin, &path)
+            .map(Some);
+    }
     let mut widening = None;
     if let Some(fallback) = resolve_for_write(roots, &origin, id, Some(&origin))? {
         let active = resolve_for_write(roots, &origin, id, None)?;
@@ -562,7 +616,6 @@ pub fn delete_agent(
         }
     }
     gate.check(widening)?;
-    let canonical = id_from_path(&path).unwrap_or_else(|| id.to_owned());
     let id = canonical.as_str();
     let changed = library::remove_definition(roots, LibraryKind::Agent, id, &origin, &path)?;
     let mut pins = agent_pins::load_pins(&roots.workspace);
@@ -594,7 +647,7 @@ fn load_agent_file(path: &Path, origin: Origin) -> ConfigResult<FileAgent> {
         }
     };
 
-    match parse_agent_markdown(&content) {
+    match parse_agent_markdown_in(&content, Some(&id), &origin) {
         Ok(parsed) => ConfigResult::Ok(FileAgent {
             id,
             name: parsed.name,
@@ -609,6 +662,7 @@ fn load_agent_file(path: &Path, origin: Origin) -> ConfigResult<FileAgent> {
             seed_budget_tokens: parsed.seed_budget_tokens,
             seed_eras: parsed.seed_eras,
             read_only: parsed.read_only,
+            system: parsed.system,
             origin,
             file_path: path.to_path_buf(),
         }),
@@ -718,6 +772,62 @@ mod tests {
         assert!(agent_pins::load_pins(config_dir).get("mine").is_none());
         let reloaded = get_agent(&roots, "mine").unwrap().unwrap();
         assert_eq!(reloaded.icon, None);
+    }
+
+    #[test]
+    fn reserved_agent_overrides_can_be_deleted_without_removing_core_pins() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let project_dir = temp.path().join("project");
+        install_pack_lock(&workspace, "core", &[]);
+        let roots = LibraryRoots::workspace(&workspace).with_project(project(
+            &project_dir,
+            "demo",
+            crate::library::ProjectTrust::Trusted,
+        ));
+        let core = Origin::Pack { id: "core".into() };
+        let definitions = project_root(&project_dir);
+        let project = Origin::Project { key: "demo".into() };
+        let mut pins = agent_pins::AgentPins::default();
+        for (id, dir, layer) in [
+            ("queue-fix", &workspace, None),
+            ("inference-profiler", &definitions, Some(&project)),
+        ] {
+            write_item(
+                &pack_root(&workspace, "core"),
+                LibraryKind::Agent,
+                id,
+                &agent_body(id),
+            );
+            let leftover = write_item(dir, LibraryKind::Agent, id, &agent_body("Leftover"));
+            pins.set(
+                id,
+                AgentPin {
+                    icon: Some("pinned".into()),
+                    ..Default::default()
+                },
+            );
+            agent_pins::save_pins(&workspace, &pins).unwrap();
+
+            assert!(matches!(
+                resolve_agent(&roots, id),
+                Err(ResolveError::Invalid { .. })
+            ));
+            let observed = OnceLock::new();
+            let preview = delete_agent(&roots, id, layer, AgentFenceGate::Inspect(&observed));
+            assert_eq!(preview.unwrap_err(), FENCE_INSPECTION_COMPLETE);
+            assert!(observed.get().is_some_and(Option::is_none));
+            assert!(leftover.exists());
+
+            assert_eq!(
+                delete_agent(&roots, id, layer, AgentFenceGate::Unverified).unwrap(),
+                Some(leftover.clone())
+            );
+            assert!(!leftover.exists());
+            let resolved = resolve_agent(&roots, id).unwrap();
+            assert_eq!(resolved.origin, core);
+            assert_eq!(resolved.item.icon.as_deref(), Some("pinned"));
+        }
     }
 
     #[test]

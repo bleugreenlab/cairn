@@ -2,7 +2,7 @@ use cairn_core::internal::resource_support::values::PackMutationResult;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use cairn_core::config::pack::{self, PackItem, PackItemKind};
+use cairn_core::config::pack::{self, lock::PackItemSelector, PackItem, PackItemKind};
 use cairn_core::internal::library::{PackAuthority, OPERATOR_ONLY_PACK_ACT};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::workspace::bundle::{sync_one_pack, sync_resolved_pack, uninstall_pack};
@@ -141,7 +141,14 @@ fn stage_plugin_snapshot(
         .map_err(|e| e.to_string())?;
     cairn_core_base::services::guarded_copy_tree(&canonical, stage.path())?;
 
-    for dir in ["agents", "recipes", "responses", "routes", "workflows"] {
+    for dir in [
+        "addons",
+        "agents",
+        "recipes",
+        "responses",
+        "routes",
+        "workflows",
+    ] {
         let source = stage
             .path()
             .join(pack::agent_plugin::CAIRN_EXTENSION)
@@ -501,9 +508,11 @@ fn update_library_pack(
 fn restore_snapshot_pack(
     orch: &Orchestrator,
     lock: &pack::PackLock,
+    item: Option<&PackItemSelector>,
 ) -> Result<PackMutationResult, String> {
     let manifest = cairn_core::internal::library::snapshot_manifest(&orch.config_dir, lock)?;
-    let restored = pack::lock::restore_removed_items(&RealFileSystem, &orch.config_dir, &lock.id)?;
+    let restored =
+        pack::lock::restore_selected_items(&RealFileSystem, &orch.config_dir, &lock.id, item)?;
     let result = resync_from_shipped(orch, lock, manifest).inspect_err(|_| {
         let _ = pack::lock::rewrite_lock(&RealFileSystem, &orch.config_dir, lock);
     })?;
@@ -589,6 +598,25 @@ pub fn apply_pack_action_as(
     pack_id: &str,
     authority: PackAuthority,
 ) -> Result<PackMutationResult, String> {
+    apply_pack_action_inner(orch, action, pack_id, authority, None)
+}
+
+pub fn restore_pack_items_as(
+    orch: &Orchestrator,
+    pack_id: &str,
+    authority: PackAuthority,
+    item: Option<&PackItemSelector>,
+) -> Result<PackMutationResult, String> {
+    apply_pack_action_inner(orch, "restore", pack_id, authority, item)
+}
+
+fn apply_pack_action_inner(
+    orch: &Orchestrator,
+    action: &str,
+    pack_id: &str,
+    authority: PackAuthority,
+    item: Option<&PackItemSelector>,
+) -> Result<PackMutationResult, String> {
     let lock = pack::lock::read_lock(&orch.config_dir, pack_id);
     match (action, &lock) {
         ("update", Some(lock)) if lock.source.kind == pack::PackSourceKind::Local => {
@@ -598,7 +626,7 @@ pub fn apply_pack_action_as(
             return update_library_pack(orch, lock, authority);
         }
         ("restore", Some(lock)) if lock.source.kind != pack::PackSourceKind::Bundled => {
-            return restore_snapshot_pack(orch, lock);
+            return restore_snapshot_pack(orch, lock, item);
         }
         ("install", None) => {
             let shipped = pack::source_dir(&orch.config_dir)
@@ -639,8 +667,12 @@ pub fn apply_pack_action_as(
             ));
         }
         "restore" => {
-            restored_items =
-                pack::lock::restore_removed_items(&RealFileSystem, &orch.config_dir, pack_id)?;
+            restored_items = pack::lock::restore_selected_items(
+                &RealFileSystem,
+                &orch.config_dir,
+                pack_id,
+                item,
+            )?;
         }
         "install" | "update" => {}
         other => {
@@ -792,6 +824,7 @@ pub fn apply_pack_item_removal(
     let config_dir = orch.config_dir.as_path();
     match kind {
         PackItemKind::Agent
+        | PackItemKind::Addon
         | PackItemKind::Skill
         | PackItemKind::Recipe
         | PackItemKind::Response
@@ -1235,6 +1268,10 @@ mod tests {
             "---\nname: local-kit\ndescription: Useful.\n---\n",
         );
         write(
+            &source.join("addons/brief.md"),
+            "---\nname: Brief\ndescription: Draft a brief.\n---\nWrite the brief.\n",
+        );
+        write(
             &source.join("services/local-probe/service.yaml"),
             PROBE_SERVICE,
         );
@@ -1250,6 +1287,14 @@ mod tests {
         let none = MachineServiceSnapshot::empty();
         let catalog = pack_catalog(&ws.home, &ws.orch.library, &none);
         let entry = catalog.find("local-kit").unwrap();
+        assert!(entry
+            .items
+            .iter()
+            .any(|item| item.kind == "addon" && item.id == "brief"));
+        assert!(entry
+            .counts
+            .iter()
+            .any(|count| count.kind == "addon" && count.count == 1));
         assert!(entry.items.iter().all(|item| item.kind != "service"));
         assert!(!ws.home.join("services/local-probe").exists());
         assert!(
@@ -1759,7 +1804,7 @@ mod tests {
         write(
             &plugin.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{}","name":"skill-check"}}"#,
+                r#"{{"$schema":"{}","name":"skill-check","extensions":{{"dev.cairn":{{"version":1}}}}}}"#,
                 pack::agent_plugin::PLUGIN_SCHEMA_URI
             ),
         );
@@ -1768,6 +1813,10 @@ mod tests {
             "---\nname: good\ndescription: Useful.\n---\n",
         );
         write(&plugin.join("skills/bad/SKILL.md"), "---\nname: bad\n---\n");
+        write(
+            &plugin.join("dev.cairn/addons/focus.md"),
+            "---\nname: Focus\n---\nFocus on the current task.\n",
+        );
 
         import_agent_plugin(&ws.orch, &plugin).expect_err("a rejected skill refuses");
         assert!(!ws.home.join("skills/bad").exists());
@@ -1785,6 +1834,16 @@ mod tests {
             .home
             .join("packs/skill-check/skills/good/SKILL.md")
             .is_file());
+        assert!(lock.item(PackItemKind::Addon, "focus").is_some());
+        let roots = cairn_config::library::LibraryRoots::workspace(&ws.home);
+        for reference in [
+            "cairn://addons/focus",
+            "cairn://packs/skill-check/addons/focus",
+        ] {
+            let addon = cairn_config::addons::resolve_and_pin_addon(&roots, reference).unwrap();
+            assert_eq!(addon.address, "cairn://packs/skill-check/addons/focus");
+            assert_eq!(addon.body.trim(), "Focus on the current task.");
+        }
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ const UNRESOLVED: &[&str] = &[
     "cairn://p/cairn/design-review/child-x/task/probe/tools/probe",
     "cairn://p/cairn/42/2/builder/task/probe/tools/probe",
     "cairn://p/cairn/t/design-review",
+    "cairn://packs/core/addons",
     "cairn://nope",
     "https://example.com",
     "",

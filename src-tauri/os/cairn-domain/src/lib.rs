@@ -1,5 +1,7 @@
 mod action;
+mod addon;
 mod agent;
+pub use addon::{AddonArtifact, AddonDelegate, AddonFrontmatter, PinnedAddon};
 pub mod allotment;
 mod artifact;
 mod check_result;
@@ -119,7 +121,8 @@ pub use pr::{
 };
 
 pub use agent::{
-    AgentConfig, CreateAgentConfig, OutputSchema, OutputSchemaInfo, UpdateAgentConfig,
+    AgentClassification, AgentConfig, CreateAgentConfig, OutputSchema, OutputSchemaInfo,
+    UpdateAgentConfig,
 };
 
 pub use permissions::{Fence, LegacyOnEscape, LegacySandbox};

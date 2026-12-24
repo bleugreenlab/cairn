@@ -489,6 +489,7 @@ pub(super) fn external_uri(content_type: &SearchContentType, source_id: &str) ->
         SearchContentType::File => Some(format!("file:{key}?branch=main")),
         SearchContentType::Skill => Some(format!("cairn://skills/{key}")),
         SearchContentType::Agent => Some(format!("cairn://agents/{key}")),
+        SearchContentType::Addon => Some(cairn_uri::build_addon_uri(key)),
         SearchContentType::Recipe => Some(format!("cairn://recipes/{key}")),
         SearchContentType::Workflow => Some(format!("cairn://workflows/{key}")),
         SearchContentType::Response => Some(format!("cairn://responses/{key}")),

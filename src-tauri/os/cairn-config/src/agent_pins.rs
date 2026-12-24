@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::allotment::AllotmentEntry;
 
 pub const AGENT_PINS_FILE: &str = "agent-pins.yaml";
+pub(crate) static LIBRARY_PIN_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -55,6 +56,31 @@ impl AgentPin {
 pub struct AgentPins {
     #[serde(default)]
     pub agents: BTreeMap<String, AgentPin>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub addons: BTreeMap<String, AddonPin>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddonPin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<AllotmentEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_models: Option<Vec<AllotmentEntry>>,
+}
+
+impl AddonPin {
+    pub(crate) fn normalize(&mut self) {
+        for slot in [&mut self.models, &mut self.delegate_models] {
+            if slot.as_ref().is_some_and(Vec::is_empty) {
+                *slot = None;
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.models.is_none() && self.delegate_models.is_none()
+    }
 }
 
 impl AgentPins {
@@ -81,15 +107,20 @@ pub fn load_pins(config_dir: &Path) -> AgentPins {
         return AgentPins::default();
     };
     match serde_yaml::from_str::<Option<AgentPins>>(&text) {
-        Ok(pins) => AgentPins {
-            agents: pins
-                .unwrap_or_default()
+        Ok(pins) => {
+            let mut pins = pins.unwrap_or_default();
+            pins.agents = pins
                 .agents
                 .into_iter()
                 .map(|(id, pin)| (id, pin.migrated()))
                 .filter(|(_, pin)| !pin.is_empty())
-                .collect(),
-        },
+                .collect();
+            pins.addons.retain(|_, pin| {
+                pin.normalize();
+                !pin.is_empty()
+            });
+            pins
+        }
         Err(error) => {
             log::warn!("Ignoring unreadable agent pins at {path:?}: {error}");
             AgentPins::default()
@@ -104,8 +135,8 @@ pub fn save_pins(config_dir: &Path, pins: &AgentPins) -> Result<PathBuf, String>
     let body = serde_yaml::to_string(pins)
         .map_err(|error| format!("Failed to serialize agent pins: {error}"))?;
     let text = format!(
-        "# Settings you chose for agents a pack ships. They apply over the agent file,\n\
-         # so the pack keeps updating it. Edit an agent in Cairn to change them.\n{body}"
+        "# Overrides for agents and addons shipped by packs. They apply over the definition,\n\
+         # so the pack keeps updating it. Edit pins in Cairn to change them.\n{body}"
     );
     std::fs::write(&path, text).map_err(|error| format!("Failed to write {path:?}: {error}"))?;
     Ok(path)

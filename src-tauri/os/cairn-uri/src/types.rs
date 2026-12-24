@@ -1587,6 +1587,17 @@ pub enum CairnResource {
         project: String,
         agent_id: String,
     },
+    Addons,
+    Addon {
+        addon_id: String,
+    },
+    ProjectAddons {
+        project: String,
+    },
+    ProjectAddon {
+        project: String,
+        addon_id: String,
+    },
     /// Contextual actions collection (workspace + current project).
     Actions,
     /// A single action addressed by id (resolves project-first, then workspace).
@@ -2136,6 +2147,10 @@ impl CairnResource {
             Self::Agent { .. } => ResourceKind::Agent,
             Self::ProjectAgents { .. } => ResourceKind::ProjectAgents,
             Self::ProjectAgent { .. } => ResourceKind::ProjectAgent,
+            Self::Addons => ResourceKind::Addons,
+            Self::Addon { .. } => ResourceKind::Addon,
+            Self::ProjectAddons { .. } => ResourceKind::ProjectAddons,
+            Self::ProjectAddon { .. } => ResourceKind::ProjectAddon,
             Self::Actions => ResourceKind::Actions,
             Self::Action { .. } => ResourceKind::Action,
             Self::ProjectActions { .. } => ResourceKind::ProjectActions,

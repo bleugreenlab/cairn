@@ -23,6 +23,7 @@ pub enum PackFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PackItemKind {
+    Addon,
     Agent,
     Credential,
     Mcp,
@@ -38,6 +39,7 @@ pub enum PackItemKind {
 impl PackItemKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            PackItemKind::Addon => "addon",
             PackItemKind::Agent => "agent",
             PackItemKind::Credential => "credential",
             PackItemKind::Mcp => "mcp",
@@ -53,6 +55,7 @@ impl PackItemKind {
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "addon" => Some(PackItemKind::Addon),
             "agent" => Some(PackItemKind::Agent),
             "credential" => Some(PackItemKind::Credential),
             "mcp" => Some(PackItemKind::Mcp),
@@ -67,7 +70,8 @@ impl PackItemKind {
         }
     }
 
-    pub const ALL: [PackItemKind; 10] = [
+    pub const ALL: [PackItemKind; 11] = [
+        PackItemKind::Addon,
         PackItemKind::Agent,
         PackItemKind::Credential,
         PackItemKind::Mcp,
@@ -117,7 +121,8 @@ impl ItemRuns {
                 Some(server) if remote(server) => ItemRuns::Endpoint,
                 _ => ItemRuns::Here,
             },
-            PackItemKind::Agent
+            PackItemKind::Addon
+            | PackItemKind::Agent
             | PackItemKind::Recipe
             | PackItemKind::Response
             | PackItemKind::Route
@@ -271,7 +276,7 @@ pub fn load(dir: &Path) -> Result<PackManifest, String> {
 
     Err(format!(
         "{dir:?} is not a pack: expected {MANIFEST_FILE}, {CLAUDE_PLUGIN_MANIFEST}, a SKILL.md, \
-         or one of the conventional content directories (agents, recipes, responses, routes, \
+         or one of the conventional content directories (addons, agents, recipes, responses, routes, \
          services, skills, workflows)"
     ))
 }
@@ -537,12 +542,14 @@ pub fn discover_items(root: &Path) -> Vec<PackItem> {
                         items.push(PackItem::file(PackItemKind::Service, file_name, rel));
                     }
                 }
-                "agents" | "credentials" | "providers" | "recipes" | "responses" | "routes" => {
+                "addons" | "agents" | "credentials" | "providers" | "recipes" | "responses"
+                | "routes" => {
                     if !path.is_file() {
                         continue;
                     }
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     let (kind, matches) = match dir_name {
+                        "addons" => (PackItemKind::Addon, ext == "md"),
                         "agents" => (PackItemKind::Agent, ext == "md"),
                         "credentials" => (PackItemKind::Credential, ext == "yaml"),
                         "providers" => (PackItemKind::Provider, ext == "yaml"),

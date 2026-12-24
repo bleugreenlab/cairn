@@ -8,6 +8,17 @@ pub enum SystemWorker {
     QueueFix,
 }
 
+impl SystemWorker {
+    pub const ALL: [Self; 2] = [Self::InferenceProfiler, Self::QueueFix];
+
+    pub fn agent_id(self) -> &'static str {
+        match self {
+            Self::InferenceProfiler => "inference-profiler",
+            Self::QueueFix => "queue-fix",
+        }
+    }
+}
+
 impl ExecutionPresetFile {
     pub fn compile(
         &self,
@@ -18,10 +29,10 @@ impl ExecutionPresetFile {
             return Err("A system preset requires a trusted worker binding".into());
         }
         let (owner, owner_name, worker) = match system {
-            Some(SystemWorker::InferenceProfiler) => {
-                ("profiler-1", "Profiler", "inference-profiler")
+            Some(worker @ SystemWorker::InferenceProfiler) => {
+                ("profiler-1", "Profiler", worker.agent_id())
             }
-            Some(SystemWorker::QueueFix) => ("builder-1", "Queue fix", "queue-fix"),
+            Some(worker @ SystemWorker::QueueFix) => ("builder-1", "Queue fix", worker.agent_id()),
             None if settings.team => ("lead-1", "Lead", "lead"),
             None => ("builder-1", "Builder", "build"),
         };

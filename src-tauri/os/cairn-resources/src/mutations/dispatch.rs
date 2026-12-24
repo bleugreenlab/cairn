@@ -860,6 +860,11 @@ pub async fn dispatch_resource_change_under_store(
     {
         summary
     } else if let Some(summary) =
+        off_frame(|| super::addons::dispatch(orch, request, index, item, dry_run, &resource))
+            .await?
+    {
+        summary
+    } else if let Some(summary) =
         off_frame(|| agents::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary

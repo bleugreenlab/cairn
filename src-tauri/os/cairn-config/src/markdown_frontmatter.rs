@@ -1,4 +1,9 @@
 pub fn split_yaml_frontmatter(content: &str) -> Result<(&str, String), String> {
+    let (frontmatter, body) = split_yaml_frontmatter_body(content)?;
+    Ok((frontmatter, body.trim().to_string()))
+}
+
+pub(crate) fn split_yaml_frontmatter_body(content: &str) -> Result<(&str, &str), String> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let after_start = content
         .strip_prefix("---\n")
@@ -16,8 +21,7 @@ pub fn split_yaml_frontmatter(content: &str) -> Result<(&str, String), String> {
     };
 
     let frontmatter = &after_start[..frontmatter_end];
-    let prompt = after_start[prompt_start..].trim().to_string();
-    Ok((frontmatter, prompt))
+    Ok((frontmatter, &after_start[prompt_start..]))
 }
 
 #[cfg(test)]

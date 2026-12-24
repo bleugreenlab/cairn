@@ -212,6 +212,8 @@ fn status_source(kind: K) -> StatusSource {
         | K::ProjectResponseHistory
         | K::Agents
         | K::ProjectAgents
+        | K::Addons
+        | K::ProjectAddons
         | K::Actions
         | K::ProjectActions => StatusSource::NoStatus,
         K::ProjectTerminal
@@ -306,6 +308,8 @@ fn status_source(kind: K) -> StatusSource {
         | K::ProjectResponse
         | K::Agent
         | K::ProjectAgent
+        | K::Addon
+        | K::ProjectAddon
         | K::Action
         | K::ProjectAction
         | K::StoredSearch

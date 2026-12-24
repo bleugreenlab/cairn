@@ -28,6 +28,7 @@ pub mod skills;
 pub mod snapshot_migrate;
 pub mod tree_readers;
 pub mod workflows;
+pub use cairn_config::addons;
 pub use cairn_config::files::*;
 pub use cairn_config::library;
 pub use cairn_config::project_source;
@@ -69,7 +70,14 @@ pub async fn get_project_path(db: &LocalDb, project_id: &str) -> Result<PathBuf,
 }
 
 pub fn ensure_config_dirs(config_dir: &Path) -> Result<(), String> {
-    for dir in ["recipes", "agents", "responses", "routes", "skills"] {
+    for dir in [
+        "recipes",
+        "agents",
+        "addons",
+        "responses",
+        "routes",
+        "skills",
+    ] {
         let path = config_dir.join(dir);
         std::fs::create_dir_all(&path)
             .map_err(|e| format!("Failed to create directory {:?}: {}", path, e))?;
@@ -209,6 +217,7 @@ pub fn library_index(
     }
     let mut index = std::collections::BTreeMap::new();
     index.extend(rows(LibraryKind::Agent, agents::list_agent_rows(roots)));
+    index.extend(rows(LibraryKind::Addon, addons::list_addon_rows(roots)));
     index.extend(rows(LibraryKind::Recipe, recipes::list_recipe_rows(roots)));
     index.extend(rows(LibraryKind::Skill, skills::list_skill_rows(roots)));
     index.extend(rows(
@@ -260,6 +269,7 @@ pub fn project_definitions(roots: &library::LibraryRoots) -> Vec<ProjectDefiniti
     }
     let mut all = Vec::new();
     all.extend(rows(LibraryKind::Agent, agents::list_agent_rows(roots)));
+    all.extend(rows(LibraryKind::Addon, addons::list_addon_rows(roots)));
     all.extend(rows(LibraryKind::Recipe, recipes::list_recipe_rows(roots)));
     all.extend(rows(LibraryKind::Skill, skills::list_skill_rows(roots)));
     all.extend(rows(

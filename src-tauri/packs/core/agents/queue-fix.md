@@ -1,4 +1,5 @@
 ---
+system: true
 name: Queue fix
 bundles: [coding]
 description: Repairs a merge-queue head the queue ejected, on the same branch and PR, without changing what the change means

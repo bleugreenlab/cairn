@@ -1,5 +1,6 @@
 pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "actions",
+    "addons",
     "agents",
     "all",
     "attachments",

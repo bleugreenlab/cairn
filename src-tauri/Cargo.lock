@@ -1229,6 +1229,7 @@ dependencies = [
  "cairn-uri",
  "dirs 5.0.1",
  "hex",
+ "jsonschema",
  "log",
  "parking_lot",
  "serde",

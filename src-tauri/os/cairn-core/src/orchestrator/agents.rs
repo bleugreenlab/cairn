@@ -16,6 +16,8 @@ fn file_agent_to_config(
 ) -> AgentConfig {
     let now = now as i32;
     AgentConfig {
+        classification: agent.classification(),
+        read_only: agent.read_only,
         id: agent.id,
         name: agent.name,
         description: agent.description,
@@ -48,7 +50,19 @@ impl ConfigResource for AgentResource {
         cairn_config::library::LibraryKind::Agent;
 
     fn list_files(roots: &LibraryRoots) -> Result<Vec<ConfigResult<Self::File>>, String> {
-        config_agents::list_agents(roots)
+        let mut agents = config_agents::list_agents(roots)?;
+        for worker in cairn_domain::SystemWorker::ALL {
+            let id = worker.agent_id();
+            if !agents
+                .iter()
+                .any(|entry| matches!(entry, ConfigResult::Ok(agent) if agent.id == id))
+            {
+                if let Ok(core) = config_agents::resolve_core_system_agent(roots, id) {
+                    agents.push(ConfigResult::Ok(core.item));
+                }
+            }
+        }
+        Ok(agents)
     }
 
     fn extra_list_inputs(config_dir: &Path) -> Vec<PathBuf> {
@@ -56,6 +70,15 @@ impl ConfigResource for AgentResource {
     }
 
     fn get_file(roots: &LibraryRoots, id: &str) -> Result<Option<Self::File>, String> {
+        if cairn_domain::AgentClassification::from_id(id)
+            == cairn_domain::AgentClassification::System
+        {
+            return match config_agents::resolve_core_system_agent(roots, id) {
+                Ok(core) => Ok(Some(core.item)),
+                Err(error) if error.is_not_found() => Ok(None),
+                Err(error) => Err(error.to_string()),
+            };
+        }
         config_agents::get_agent(roots, id)
     }
 
@@ -142,7 +165,8 @@ impl ConfigResource for AgentResource {
             file_path: PathBuf::new(),
             seed_budget_tokens: None,
             seed_eras: None,
-            read_only: false,
+            read_only: input.read_only,
+            system: false,
         }
     }
 
@@ -166,13 +190,13 @@ impl ConfigResource for AgentResource {
     fn build_update_file(
         existing: &Self::File,
         input: Self::UpdateInput,
-        id: &str,
+        _id: &str,
         new_origin: Origin,
         scope_changing: bool,
         _now: i64,
     ) -> Self::File {
         config_agents::FileAgent {
-            id: id.to_string(),
+            id: existing.id.clone(),
             name: input.name.unwrap_or_else(|| existing.name.clone()),
             description: input
                 .description
@@ -192,7 +216,8 @@ impl ConfigResource for AgentResource {
             },
             seed_budget_tokens: existing.seed_budget_tokens,
             seed_eras: existing.seed_eras,
-            read_only: existing.read_only,
+            read_only: input.read_only.unwrap_or(existing.read_only),
+            system: existing.system,
         }
     }
 
@@ -237,6 +262,7 @@ impl ConfigResource for AgentResource {
             seed_budget_tokens: None,
             seed_eras: None,
             read_only: source.read_only,
+            system: source.system,
         }
     }
 
@@ -423,6 +449,7 @@ mod tests {
         orch.create_agent_config(
             CreateAgentConfig {
                 id: "my-agent".to_string(),
+                read_only: true,
                 name: "My Agent".to_string(),
                 description: "desc".to_string(),
                 prompt: "prompt".to_string(),
@@ -442,6 +469,31 @@ mod tests {
         let valid = orch.list_agent_configs(None, None).unwrap();
         assert_eq!(valid.len(), 1);
         assert_eq!(valid[0].id, "my-agent");
+        assert!(valid[0].read_only);
+        assert_eq!(
+            valid[0].classification,
+            cairn_domain::AgentClassification::Custom
+        );
+        let updated = orch
+            .update_agent_config(
+                "my-agent",
+                crate::models::UpdateAgentConfig {
+                    read_only: Some(false),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(!updated.read_only);
+        assert!(
+            !orch
+                .get_agent_config("my-agent", None)
+                .unwrap()
+                .unwrap()
+                .read_only
+        );
 
         let invalid = orch.list_invalid_configs(None, None, None).unwrap();
         assert!(invalid.is_empty(), "UI-created agent must not be invalid");
@@ -453,6 +505,7 @@ mod tests {
         icon: Option<&str>,
     ) -> crate::models::UpdateAgentConfig {
         crate::models::UpdateAgentConfig {
+            read_only: None,
             name: Some(agent.name.clone()),
             description: Some(agent.description.trim().to_string()),
             prompt: Some(agent.prompt.trim().to_string()),

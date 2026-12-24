@@ -206,6 +206,8 @@ impl CairnResource {
             }
             Self::Agents => "Agents".to_string(),
             Self::Agent { agent_id } => workspace("Agent", Some(agent_id)),
+            Self::Addons => "Addons".to_string(),
+            Self::Addon { addon_id } => workspace("Addon", Some(addon_id)),
             Self::Actions => "Actions".to_string(),
             Self::Action { action_id } => workspace("Action", Some(action_id)),
             Self::Db => "Database".to_string(),
@@ -438,6 +440,10 @@ impl CairnResource {
             Self::ProjectAgents { project } => in_project(project, "agents"),
             Self::ProjectAgent { project, agent_id } => {
                 in_project(project, format!("agent {agent_id}"))
+            }
+            Self::ProjectAddons { project } => in_project(project, "addons"),
+            Self::ProjectAddon { project, addon_id } => {
+                in_project(project, format!("addon {addon_id}"))
             }
             Self::ProjectActions { project } => in_project(project, "actions"),
             Self::ProjectAction { project, action_id } => {

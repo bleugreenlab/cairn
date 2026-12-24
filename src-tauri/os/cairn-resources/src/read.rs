@@ -4597,6 +4597,24 @@ async fn render_resource_body(
             response_id,
             seq,
         } => off_frame(|| async move {super::responses::entry(orch, &response_id, seq, Some(&project)).await}).await?,
+        CairnResource::Addons | CairnResource::ProjectAddons { .. } => off_frame(|| async move {
+            if let Some(error) = reject_query_params("addons", &params) {
+                return Err(error);
+            }
+            super::addons::collection(orch, request, resource.project_key()).await
+        }).await?,
+        CairnResource::Addon { addon_id } => off_frame(|| async move {
+            if let Some(error) = reject_query_params("addon", &params) {
+                return Err(error);
+            }
+            super::addons::item(orch, request, &addon_id, None).await
+        }).await?,
+        CairnResource::ProjectAddon { project, addon_id } => off_frame(|| async move {
+            if let Some(error) = reject_query_params("project addon", &params) {
+                return Err(error);
+            }
+            super::addons::item(orch, request, &addon_id, Some(&project)).await
+        }).await?,
         CairnResource::Agents => off_frame(|| async move {
             if let Some(error) = reject_query_params("agents", &params) {
                 Err(error)

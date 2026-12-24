@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use cairn_config::library::{LibraryKind, Origin};
-use cairn_core::agents::{agent_to_markdown, parse_agent_markdown, AgentExportData};
+use cairn_core::agents::{agent_to_markdown, AgentExportData};
 use cairn_core::config::agents::FileAgent;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 use cairn_core::models::slugify;
@@ -31,6 +31,9 @@ pub(super) fn plan(
     let id = if mode == ChangeMode::Create {
         match kind {
             LibraryKind::Agent => slugify(required_name(payload)?),
+            LibraryKind::Addon => payload_str(payload, "id", &[])
+                .ok_or("payload.id is required")?
+                .to_string(),
             LibraryKind::Recipe => {
                 let recipe = recipe(required_content(payload)?)?;
                 payload_trimmed_non_empty_str(payload, "id", &[])
@@ -48,11 +51,15 @@ pub(super) fn plan(
     if mode == ChangeMode::Create && existing.is_some() {
         return Err(format!("Library definition already exists: {id}"));
     }
-    if mode != ChangeMode::Create && existing.is_none() {
+    if mode != ChangeMode::Create
+        && existing.is_none()
+        && !(kind == LibraryKind::Addon && mode == ChangeMode::Patch)
+    {
         return Err(format!("Library definition not found in project: {id}"));
     }
     let path = existing.unwrap_or_else(|| match kind {
         LibraryKind::Agent => cairn_config::project_source::tree_rel(&format!("agents/{id}.md")),
+        LibraryKind::Addon => cairn_config::project_source::tree_rel(&format!("addons/{id}.md")),
         LibraryKind::Recipe => {
             cairn_config::project_source::tree_rel(&format!("recipes/{id}.yaml"))
         }
@@ -79,7 +86,23 @@ pub(super) fn plan(
     }
     let source = files.get(&path).map(String::as_str);
     let content = match kind {
-        LibraryKind::Agent => agent(&id, source, payload)?,
+        LibraryKind::Agent => {
+            let canonical_id = path
+                .rsplit('/')
+                .next()
+                .and_then(|file| file.strip_suffix(".md"))
+                .unwrap_or(&id);
+            agent(canonical_id, source, payload)?
+        }
+        LibraryKind::Addon => {
+            let content = crate::mutations::addons::content(payload)?;
+            let canonical = std::path::Path::new(&path)
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .ok_or("Invalid addon filename")?;
+            cairn_core::config::addons::parse_addon(canonical, content, Origin::Workspace)?;
+            content.to_string()
+        }
         LibraryKind::Recipe => recipe_content(source, payload)?,
         LibraryKind::Skill => skill(&id, source, payload)?,
         _ => unreachable!(),
@@ -95,6 +118,9 @@ pub(super) fn plan(
         ]);
     }
     let (mode, payload) = match source {
+        Some("") if kind == LibraryKind::Addon => {
+            (ChangeMode::Replace, json!({"content": content}))
+        }
         Some("") => return Err("Cannot safely patch an empty library definition".into()),
         Some(source) => (
             ChangeMode::Patch,
@@ -132,9 +158,11 @@ fn validate_id(kind: LibraryKind, id: &str) -> Result<(), String> {
     if kind == LibraryKind::Skill {
         validate_skill_name(id)?;
     }
-    if kind == LibraryKind::Recipe && !cairn_core::config::recipes::is_recipe_id(id) {
+    if matches!(kind, LibraryKind::Recipe | LibraryKind::Addon)
+        && !cairn_core::config::recipes::is_recipe_id(id)
+    {
         return Err(format!(
-            "Invalid recipe id {id:?}: {}",
+            "Invalid {kind} id {id:?}: {}",
             cairn_core::models::RECIPE_ID_SHAPE
         ));
     }
@@ -147,6 +175,23 @@ pub(super) fn existing_path(
     files: &BTreeMap<String, String>,
 ) -> Result<Option<String>, String> {
     match kind {
+        LibraryKind::Addon => {
+            use std::path::{Path, PathBuf};
+            let dir = cairn_config::project_source::tree_rel("addons");
+            let dir = Path::new(&dir);
+            let candidates = files
+                .keys()
+                .map(Path::new)
+                .filter(|path| path.parent() == Some(dir))
+                .map(PathBuf::from);
+            cairn_config::library::matching_definition_paths(dir, id, candidates, |path| {
+                if path.extension()?.to_str()? != "md" {
+                    return None;
+                }
+                Some((path.file_stem()?.to_str()?, 0))
+            })
+            .map(|path| path.map(|path| path.to_string_lossy().into_owned()))
+        }
         LibraryKind::Agent => {
             let path = cairn_config::project_source::tree_rel(&format!("agents/{id}.md"));
             Ok(files.contains_key(&path).then_some(path))
@@ -199,8 +244,9 @@ pub(super) fn existing_path(
 }
 
 fn agent(id: &str, source: Option<&str>, payload: &Value) -> Result<String, String> {
+    use cairn_config::agent_markdown::parse_agent_markdown_in;
     let mut agent = if let Some(source) = source {
-        let parsed = parse_agent_markdown(source)?;
+        let parsed = parse_agent_markdown_in(source, Some(id), &Origin::Workspace)?;
         FileAgent {
             id: id.to_string(),
             name: parsed.name,
@@ -215,6 +261,7 @@ fn agent(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
             seed_budget_tokens: parsed.seed_budget_tokens,
             seed_eras: parsed.seed_eras,
             read_only: parsed.read_only,
+            system: parsed.system,
             origin: Origin::Workspace,
             file_path: Default::default(),
         }
@@ -233,6 +280,7 @@ fn agent(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
             seed_budget_tokens: None,
             seed_eras: None,
             read_only: false,
+            system: false,
             origin: Origin::Workspace,
             file_path: Default::default(),
         }
@@ -260,7 +308,7 @@ fn agent(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
         seed_eras: agent.seed_eras,
         read_only: agent.read_only,
     });
-    parse_agent_markdown(&markdown)?;
+    parse_agent_markdown_in(&markdown, Some(id), &Origin::Workspace)?;
     Ok(markdown)
 }
 
@@ -524,7 +572,10 @@ mod tests {
         let payload = changes[0].payload.as_ref().unwrap();
         assert_eq!(payload["old_string"], source);
         assert_eq!(payload["replace_all"], false);
-        let parsed = parse_agent_markdown(payload["new_string"].as_str().unwrap()).unwrap();
+        let parsed = cairn_config::agent_markdown::parse_agent_markdown(
+            payload["new_string"].as_str().unwrap(),
+        )
+        .unwrap();
         assert_eq!(parsed.name, "Renamed");
         assert_eq!(parsed.description, "Existing");
         assert_eq!(parsed.prompt, "New prompt");

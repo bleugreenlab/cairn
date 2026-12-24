@@ -1,14 +1,15 @@
-use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
+use cairn_config::library::{LibraryKind, LibraryRoots, Origin, ResolveError, Resolved};
 use std::path::PathBuf;
 
 use cairn_uri::{build_agent_uri, build_project_agent_uri};
 
-use cairn_core::agents::{agent_to_markdown, parse_agent_markdown, AgentExportData};
+use cairn_config::agent_markdown::parse_agent_markdown_in;
+use cairn_core::agents::{agent_to_markdown, AgentExportData};
 use cairn_core::config::agents::{self as config_agents, FileAgent};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::slugify;
-use cairn_core::models::{Fence, LegacyOnEscape, LegacySandbox};
+use cairn_core::models::{AgentClassification, Fence, LegacyOnEscape, LegacySandbox};
 
 fn payload_string_array(
     payload: &serde_json::Value,
@@ -82,6 +83,12 @@ pub(super) fn apply_fields(
     if let Some(skills) = payload_string_array(payload, "skills", None)? {
         agent.skills = Some(skills);
     }
+    if let Some(read_only) = parse_enum::<bool>(payload, "readOnly", None)? {
+        agent.read_only = read_only;
+    }
+    if parse_enum::<bool>(payload, "system", None)? == Some(true) {
+        return Err("system: true is reserved for agents in the core pack".into());
+    }
     if let Some(hooks) = payload.get("hooks") {
         if !hooks.is_null() {
             agent.hooks = Some(hooks.clone());
@@ -106,7 +113,7 @@ fn validate_roundtrip(agent: &FileAgent) -> Result<(), String> {
         seed_eras: None,
         read_only: agent.read_only,
     });
-    parse_agent_markdown(&markdown).map(|_| ())
+    parse_agent_markdown_in(&markdown, Some(&agent.id), &agent.origin).map(|_| ())
 }
 
 fn agent_file_exists(roots: &LibraryRoots, id: &str, layer: &Origin) -> bool {
@@ -115,16 +122,23 @@ fn agent_file_exists(roots: &LibraryRoots, id: &str, layer: &Origin) -> bool {
         .is_some_and(|dir| dir.join(format!("{id}.md")).exists())
 }
 
+fn resolve_addressed_agent(
+    roots: &LibraryRoots,
+    agent_id: &str,
+    explicit_project: Option<&str>,
+) -> Result<Resolved<FileAgent>, ResolveError> {
+    match (explicit_project, roots.project_origin()) {
+        (Some(_), Some(layer)) => config_agents::find_agent_in(roots, &layer, agent_id),
+        _ => config_agents::resolve_agent(roots, agent_id),
+    }
+}
+
 fn addressed_agent(
     roots: &LibraryRoots,
     agent_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<FileAgent, String> {
-    let resolved = match (explicit_project, roots.project_origin()) {
-        (Some(_), Some(layer)) => config_agents::find_agent_in(roots, &layer, agent_id),
-        _ => config_agents::resolve_agent(roots, agent_id),
-    };
-    match resolved {
+    match resolve_addressed_agent(roots, agent_id, explicit_project) {
         Ok(resolved) => Ok(resolved.item),
         Err(error) if error.is_not_found() => Err(not_found(agent_id, explicit_project)),
         Err(error) => Err(error.to_string()),
@@ -164,6 +178,7 @@ pub(super) async fn apply_agent_create(
         seed_budget_tokens: None,
         seed_eras: None,
         read_only: false,
+        system: false,
     };
     apply_fields(&mut agent, payload)?;
     validate_roundtrip(&agent)?;
@@ -201,7 +216,14 @@ pub(super) async fn apply_agent_patch(
     let roots = super::scope_roots(orch, request, explicit_project).await?;
     let layer = super::write_layer(Some(payload), &roots, explicit_project)?;
     let view = super::layer_view(&roots, layer.as_ref());
-    let mut agent = addressed_agent(&view, agent_id, explicit_project)?;
+    let mut agent = if explicit_project.is_none()
+        && layer.is_none()
+        && AgentClassification::from_id(agent_id) == AgentClassification::System
+    {
+        config_agents::resolve_core_system_agent(&view, agent_id)?.item
+    } else {
+        addressed_agent(&view, agent_id, explicit_project)?
+    };
     let layer = layer.filter(|layer| *layer != agent.origin);
 
     if let Some(name) = super::payload_trimmed_non_empty_str(payload, "name", &[]) {
@@ -239,7 +261,21 @@ pub(super) async fn apply_agent_delete(
     let roots = super::scope_roots(orch, request, explicit_project).await?;
     let origin = match super::write_layer(payload, &roots, explicit_project)? {
         Some(layer) if explicit_project.is_none() => layer,
-        _ => addressed_agent(&roots, agent_id, explicit_project)?.origin,
+        _ => match resolve_addressed_agent(&roots, agent_id, explicit_project) {
+            Ok(resolved) => resolved.origin,
+            Err(ResolveError::Invalid {
+                origin: Some(origin),
+                ..
+            }) if AgentClassification::from_id(agent_id) == AgentClassification::System
+                && origin.pack_id() != Some("core") =>
+            {
+                origin
+            }
+            Err(error) if error.is_not_found() => {
+                return Err(not_found(agent_id, explicit_project))
+            }
+            Err(error) => return Err(error.to_string()),
+        },
     };
     let changed = config_agents::delete_agent(
         &roots,

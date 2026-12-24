@@ -1,4 +1,5 @@
 ---
+system: true
 name: Inference Profiler
 description: generates an inference profile for one model on one pool of machines, as the one agent of a `Generate profile` issue
 models: [md]

@@ -103,6 +103,7 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
 
     exercise_skill_bytes(&repo).await;
     exercise_project_layer(&repo).await;
+    exercise_addon_branch(&repo).await;
     assert_main_untouched();
     let patched_head = repo.branch_head();
     let ledger_before = count_rows(
@@ -702,4 +703,43 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         .join(".cairn/skills/generic-created")
         .exists());
     assert_eq!(repo.branch_head(), code_before);
+}
+
+async fn exercise_addon_branch(repo: &ChangeTestRepo) {
+    let collection = "cairn://p/chg/addons";
+    let item = "cairn://p/chg/addons/branch-addon";
+    let path = ".cairn/addons/Branch-Addon.md";
+    let content = "---\nname: Branch package\n---\n\nBranch-only body.";
+    let created = repo.change_report(json!({"changes": [{
+        "target": collection, "mode": "create", "payload": {"id": "Branch-Addon", "content": content}
+    }]})).await;
+    assert_successful_change(&created, 1);
+    assert_eq!(repo.read(path), content);
+    assert!(!repo.project.path().join(path).exists());
+
+    let patched_content = content.replace("Branch-only body.", "Patched branch body.");
+    let patched = repo
+        .change_report(json!({"changes": [{
+            "target": item, "mode": "patch", "payload": {"content": patched_content}
+        }]}))
+        .await;
+    assert_successful_change(&patched, 1);
+    assert_eq!(repo.read(path), patched_content);
+
+    let head = repo.branch_head();
+    let rejected = repo
+        .change_report(json!({"changes": [{
+            "target": item, "mode": "patch",
+            "payload": {"content": "---\nname: Invalid\ntools: []\n---\n\nShould not commit."}
+        }]}))
+        .await;
+    assert!(rejected.to_string().contains("unknown field"), "{rejected}");
+    assert_eq!(repo.branch_head(), head);
+
+    let deleted = repo
+        .change_report(json!({"changes": [{"target": item, "mode": "delete"}]}))
+        .await;
+    assert_successful_change(&deleted, 1);
+    assert_ne!(repo.branch_head(), head);
+    assert!(!repo.project.path().join(path).exists());
 }

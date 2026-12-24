@@ -1,4 +1,5 @@
 mod actions;
+mod addons;
 mod agents;
 mod blocking;
 mod browsers;

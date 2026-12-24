@@ -62,6 +62,31 @@ fn a_workspace_skill_is_found_at_its_library_address() {
 }
 
 #[test]
+fn installed_pack_addon_is_searchable_by_title_and_body() {
+    use cairn_config::library::test_support;
+    let workspace = tempfile::tempdir().unwrap();
+    test_support::install_pack_lock(workspace.path(), "core", &[]);
+    test_support::write_pack_item(
+        workspace.path(),
+        "core",
+        LibraryKind::Addon,
+        "searchable",
+        "---\nname: Searchable\ndescription: Find the guide\n---\n\nQuillwort prompt.",
+    );
+    let documents = read_documents(&LibraryRoots::workspace(workspace.path()), None);
+    assert_eq!(
+        keys(&documents),
+        [(SearchContentType::Addon, "searchable".into())]
+    );
+    assert_eq!(documents[0].title, "Searchable: Find the guide");
+    assert!(documents[0].body.contains("Quillwort prompt."));
+    assert_eq!(
+        parse_uri("cairn://addons/searchable").unwrap().kind(),
+        ResourceKind::Addon
+    );
+}
+
+#[test]
 fn an_untrusted_project_layer_is_not_indexed() {
     let workspace = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -186,4 +211,41 @@ async fn each_search_sees_one_scopes_definitions() {
         names.uri(&rows["skill::from-workspace"], None).as_deref(),
         Some("cairn://skills/from-workspace")
     );
+}
+
+#[tokio::test]
+async fn installed_addon_is_discoverable_by_its_prompt_and_opens_by_address() {
+    use cairn_config::library::test_support::{install_pack_lock, write_pack_item};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let home = workspace.path();
+    install_pack_lock(home, "starter", &[]);
+    write_pack_item(
+        home,
+        "starter",
+        LibraryKind::Addon,
+        "inspect",
+        "---\nname: Inspect\ndescription: Inspect a draft.\n---\nUse zephyrwort for the report.\n",
+    );
+
+    let db = cairn_core_base::storage::migrated_test_db("search-addon.db").await;
+    let directory = tempfile::tempdir().unwrap();
+    let index = SearchIndex::open_or_create(directory.path()).unwrap();
+    index.add_external_source(Arc::new(LibraryDefinitions::new(home.to_path_buf())));
+    index.rebuild(&db).await.unwrap();
+    let filters = SearchFilters {
+        content_types: Some(vec!["addon".into()]),
+        library_project: Some(String::new()),
+        ..Default::default()
+    };
+    let hits = index
+        .search_in_projects("zephyrwort", Some(filters), &[String::new()])
+        .unwrap();
+    let keys: Vec<_> = hits.into_iter().map(|hit| hit.key).collect();
+    assert_eq!(keys, ["addon::inspect"]);
+    let rows = index.document_metadata(&keys).await.unwrap();
+    let names = Names::load(&db).await.unwrap();
+    let hit = names.uri(&rows["addon::inspect"], None).unwrap();
+    assert_eq!(hit, "cairn://addons/inspect");
+    assert_eq!(parse_uri(&hit).unwrap().kind(), ResourceKind::Addon);
 }

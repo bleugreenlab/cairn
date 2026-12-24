@@ -242,6 +242,80 @@ async fn agent_pack_delete_records_the_removal_in_the_pack_lock() {
     assert!(!item.contains("Shipped by a pack"), "read: {item}");
 }
 
+#[tokio::test]
+async fn addon_resources_edit_layers_and_pin_packs_without_writing_the_body() {
+    use cairn_config::library::{test_support, LibraryKind};
+
+    let (temp, db) = common::migrated_db().await;
+    let orch = orchestrator(&temp, Arc::new(db));
+    let cfg = config_dir(&temp);
+    test_support::install_pack_lock(&cfg, "core", &[]);
+    let source = "---\nname: Shipped extra\nmodels: [md]\ndelegate: {agent: agent, models: [md]}\n---\n\nPacked addon body.";
+    let packed = test_support::write_pack_item(&cfg, "core", LibraryKind::Addon, "extra", source);
+    let item = "cairn://addons/extra";
+
+    let collection = read(&orch, "cairn://addons").await;
+    assert!(
+        collection.contains("cairn://packs/core/addons/extra"),
+        "{collection}"
+    );
+    let qualified = read(&orch, "cairn://packs/core/addons/extra").await;
+    assert!(qualified.contains("Packed addon body."), "{qualified}");
+
+    let pins = change(
+        &orch,
+        json!([{
+            "target": item, "mode": "patch", "payload": {"models": ["sm"], "delegateModels": ["lg"]}
+        }]),
+    )
+    .await;
+    assert!(pins.contains("Updated model pins"), "{pins}");
+    let reset = change(
+        &orch,
+        json!([{
+            "target": item, "mode": "patch", "payload": {"models": null}
+        }]),
+    )
+    .await;
+    assert!(reset.contains("Updated model pins"), "{reset}");
+    let after = read(&orch, item).await;
+    assert!(after.contains("Model pins: delegate"), "{after}");
+    assert!(after.contains("Packed addon body."), "{after}");
+    assert_eq!(std::fs::read_to_string(packed).unwrap(), source);
+
+    let created = change(&orch, json!([{
+        "target": "cairn://addons", "mode": "create",
+        "payload": {"id": "extra", "content": "---\nname: Workspace Extra\n---\n\nWorkspace body."}
+    }])).await;
+    assert!(created.contains("Created addon"), "{created}");
+    let after = read(&orch, item).await;
+    assert!(after.contains("Workspace body."), "{after}");
+    assert!(after.contains("core"), "{after}");
+
+    let updated = change(
+        &orch,
+        json!([{
+            "target": item, "mode": "patch",
+            "payload": {"content": "---\nname: Workspace Extra\n---\n\nEdited body."}
+        }]),
+    )
+    .await;
+    assert!(updated.contains("Updated addon"), "{updated}");
+    let after = read(&orch, item).await;
+    assert!(after.contains("Edited body."), "{after}");
+
+    let deleted = change(&orch, json!([{"target": item, "mode": "delete"}])).await;
+    assert!(deleted.contains("Deleted addon"), "{deleted}");
+    let after = read(&orch, item).await;
+    assert!(after.contains("Packed addon body."), "{after}");
+    assert!(!cfg.join("addons/extra.md").exists());
+
+    let removed = change(&orch, json!([{"target": item, "mode": "delete"}])).await;
+    assert!(removed.contains("Removed addon"), "{removed}");
+    let after = read(&orch, item).await;
+    assert!(!after.contains("Packed addon body."), "{after}");
+}
+
 const COLON_DESCRIPTION: &str = "Owns one issue from plan to merge: plans, reviews";
 
 #[tokio::test]

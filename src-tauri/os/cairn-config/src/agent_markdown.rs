@@ -1,6 +1,7 @@
 use crate::allotment::{parse_allotment, retired_model_key, AllotmentEntry};
+use crate::library::Origin;
 use crate::models::{Fence, LegacyOnEscape, LegacySandbox};
-use cairn_domain::slugify;
+use cairn_domain::{slugify, AgentClassification};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +21,8 @@ pub struct AgentFrontmatter {
     seed_eras: Option<i32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     read_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    system: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icon: Option<String>,
     #[serde(default)]
@@ -59,13 +62,42 @@ pub struct ParsedAgent {
     pub seed_budget_tokens: Option<i32>,
     pub seed_eras: Option<i32>,
     pub read_only: bool,
+    pub system: bool,
+}
+
+pub(crate) fn validate_agent_id(id: &str, origin: &Origin) -> Result<(), String> {
+    if AgentClassification::from_id(id) == AgentClassification::System
+        && origin.pack_id() != Some("core")
+    {
+        return Err(format!("Agent name '{id}' is reserved for the core pack"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_system_flag(system: bool, origin: &Origin) -> Result<(), String> {
+    if system && origin.pack_id() != Some("core") {
+        return Err("system: true is reserved for agents in the core pack".into());
+    }
+    Ok(())
 }
 
 pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
+    parse_agent_markdown_in(content, None, &Origin::Workspace)
+}
+
+pub fn parse_agent_markdown_in(
+    content: &str,
+    canonical_id: Option<&str>,
+    origin: &Origin,
+) -> Result<ParsedAgent, String> {
+    if let Some(id) = canonical_id {
+        validate_agent_id(id, origin)?;
+    }
     let (frontmatter_str, prompt) = crate::markdown_frontmatter::split_yaml_frontmatter(content)?;
 
     let mut frontmatter: AgentFrontmatter = serde_yaml::from_str(frontmatter_str)
         .map_err(|e| format!("Failed to parse frontmatter: {}", e))?;
+    validate_system_flag(frontmatter.system, origin)?;
     crate::contextual_packages::normalize_bundles(&mut frontmatter.bundles)?;
 
     if frontmatter.name.is_empty() {
@@ -97,6 +129,9 @@ pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
         (slugify(&frontmatter.name), true)
     };
 
+    let id = canonical_id.map_or(id, str::to_owned);
+    validate_agent_id(&id, origin)?;
+
     let fence = frontmatter.fence.or_else(|| {
         Some(Fence::from_legacy(
             frontmatter.sandbox,
@@ -119,6 +154,7 @@ pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
         seed_budget_tokens: frontmatter.seed_budget_tokens,
         seed_eras: frontmatter.seed_eras,
         read_only: frontmatter.read_only,
+        system: frontmatter.system,
     })
 }
 
@@ -165,6 +201,7 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
         seed_budget_tokens,
         seed_eras,
         read_only,
+        system: false,
         icon: icon.map(str::to_string),
         fence: fence.filter(|f| *f != Fence::Ask),
         skills: skills
@@ -187,6 +224,38 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservation_uses_the_filename_and_non_core_files_cannot_claim_system_status() {
+        let ordinary = "---\nid: harmless\nname: Harmless\ndescription: d\n---\n\np";
+        let non_core = [
+            Origin::Workspace,
+            Origin::Project { key: "demo".into() },
+            Origin::Pack {
+                id: "third-party".into(),
+            },
+        ];
+        for origin in non_core {
+            for id in ["Queue-Fix", "inference-profiler"] {
+                let error = parse_agent_markdown_in(ordinary, Some(id), &origin).unwrap_err();
+                assert!(error.contains("reserved for the core pack"), "{error}");
+            }
+            let counterfeit = ordinary.replace("id: harmless", "system: true");
+            let error = parse_agent_markdown_in(&counterfeit, Some("custom"), &origin).unwrap_err();
+            assert!(error.contains("system: true is reserved"), "{error}");
+        }
+        let misleading = ordinary.replace("id: harmless", "id: queue-fix");
+        let custom =
+            parse_agent_markdown_in(&misleading, Some("custom"), &Origin::Workspace).unwrap();
+        assert_eq!(custom.id, "custom");
+        let marked = ordinary.replace("id: harmless", "system: true");
+        let core = Origin::Pack { id: "core".into() };
+        assert!(
+            parse_agent_markdown_in(&marked, Some("future-worker"), &core)
+                .unwrap()
+                .system
+        );
+    }
 
     fn export<'a>(name: &'a str, prompt: &'a str) -> AgentExportData<'a> {
         AgentExportData {

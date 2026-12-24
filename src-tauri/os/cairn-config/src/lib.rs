@@ -3,6 +3,7 @@ pub use cairn_packs as pack;
 pub use cairn_platform::env;
 pub mod files;
 pub use files::*;
+pub mod addons;
 pub mod agent_markdown;
 pub mod agent_pins;
 pub mod agents;

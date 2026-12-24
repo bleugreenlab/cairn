@@ -10,6 +10,10 @@ pub struct Links {
 pub fn links(kind: LibraryKind) -> Links {
     use cairn_uri::*;
     match kind {
+        LibraryKind::Addon => Links {
+            bare: build_addon_uri,
+            project: build_project_addon_uri,
+        },
         LibraryKind::Agent => Links {
             bare: build_agent_uri,
             project: build_project_agent_uri,

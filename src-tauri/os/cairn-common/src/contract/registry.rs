@@ -292,6 +292,124 @@ pub(crate) const PROJECT_AGENT_CONTRACT: ResourceContract =
         ],
     };
 
+const ADDON_ID: KeySpec = KeySpec::new(
+    "id",
+    KeyType::Str,
+    "filename stem, independent of the display name",
+);
+const ADDON_CONTENT: KeySpec =
+    KeySpec::new("content", KeyType::Str, "Markdown with addon frontmatter");
+const ADDON_MODELS: KeySpec = KeySpec::new(
+    "models",
+    KeyType::Array(&KeyType::Str),
+    "owner model allotment; null restores the file default",
+);
+const ADDON_DELEGATE_MODELS: KeySpec = KeySpec::new(
+    "delegateModels",
+    KeyType::Array(&KeyType::Str),
+    "delegate model allotment; null restores the file default",
+);
+
+pub(crate) const ADDONS_CONTRACT: ResourceContract =
+    ResourceContract {
+        kind: ResourceKind::Addons,
+        uri_template: "cairn://addons",
+        name: "Addons",
+        description: "Addons in resolution order, with origins, shadows, and invalid definitions",
+        read_projections: NO_PROJECTIONS,
+        related: NO_RELATED,
+        cross_actions: NO_CROSS_ACTIONS,
+        mutations: &[
+            MutationSpec {
+                mode: ChangeMode::Create,
+                required: &[ADDON_ID, ADDON_CONTENT],
+                optional: &[LIBRARY_LAYER],
+                authority: Authority::Anyone,
+                label: "create addon",
+                example: "write({changes:[{target:\"cairn://addons\",mode:\"create\",payload:{id:\"ID\",content:\"---\\nname: ...\\ndescription: ...\\n---\\n...\"}}]})",
+            },
+        ],
+    };
+
+pub(crate) const ADDON_CONTRACT: ResourceContract =
+    ResourceContract {
+        kind: ResourceKind::Addon,
+        uri_template: "cairn://addons/{addon_id}",
+        name: "Addon",
+        description: "One addon resolved in the caller's context",
+        read_projections: NO_PROJECTIONS,
+        related: NO_RELATED,
+        cross_actions: NO_CROSS_ACTIONS,
+        mutations: &[
+            MutationSpec {
+                mode: ChangeMode::Patch,
+                required: &[],
+                optional: &[ADDON_CONTENT, LIBRARY_LAYER, ADDON_MODELS, ADDON_DELEGATE_MODELS],
+                authority: Authority::Anyone,
+                label: "edit addon or pin its models",
+                example: "write({changes:[{target:\"cairn://addons/ID\",mode:\"patch\",payload:{content:\"---\\nname: ...\\ndescription: ...\\n---\\n...\"}}]})",
+            },
+            MutationSpec {
+                mode: ChangeMode::Delete,
+                required: &[],
+                optional: &[LIBRARY_LAYER],
+                authority: Authority::Anyone,
+                label: "delete addon",
+                example: "write({changes:[{target:\"cairn://addons/ID\",mode:\"delete\"}]})",
+            },
+        ],
+    };
+
+pub(crate) const PROJECT_ADDONS_CONTRACT: ResourceContract =
+    ResourceContract {
+        kind: ResourceKind::ProjectAddons,
+        uri_template: "cairn://p/{project}/addons",
+        name: "Project addons",
+        description: "Addon definitions in the project",
+        read_projections: NO_PROJECTIONS,
+        related: NO_RELATED,
+        cross_actions: NO_CROSS_ACTIONS,
+        mutations: &[
+            MutationSpec {
+                mode: ChangeMode::Create,
+                required: &[ADDON_ID, ADDON_CONTENT],
+                optional: &[LIBRARY_LAYER],
+                authority: Authority::Anyone,
+                label: "create addon",
+                example: "write({changes:[{target:\"cairn://p/PROJECT/addons\",mode:\"create\",payload:{id:\"ID\",content:\"---\\nname: ...\\ndescription: ...\\n---\\n...\"}}]})",
+            },
+        ],
+    };
+
+pub(crate) const PROJECT_ADDON_CONTRACT: ResourceContract =
+    ResourceContract {
+        kind: ResourceKind::ProjectAddon,
+        uri_template: "cairn://p/{project}/addons/{addon_id}",
+        name: "Project addon",
+        description: "One addon defined in the project",
+        read_projections: NO_PROJECTIONS,
+        related: NO_RELATED,
+        cross_actions: NO_CROSS_ACTIONS,
+        mutations: &[
+            MutationSpec {
+                mode: ChangeMode::Patch,
+                required: &[ADDON_CONTENT],
+                optional: &[LIBRARY_LAYER],
+                authority: Authority::Anyone,
+                label: "edit addon",
+                example: "write({changes:[{target:\"cairn://p/PROJECT/addons/ID\",mode:\"patch\",payload:{content:\"---\\nname: ...\\ndescription: ...\\n---\\n...\"}}]})",
+            },
+            MutationSpec {
+                mode: ChangeMode::Delete,
+                required: &[],
+                optional: &[LIBRARY_LAYER],
+                authority: Authority::Anyone,
+                label: "delete addon",
+                example: "write({changes:[{target:\"cairn://p/PROJECT/addons/ID\",mode:\"delete\"}]})",
+            },
+        ],
+    };
+
 pub(crate) const ACTIONS_CONTRACT: ResourceContract =
     ResourceContract {
         kind: ResourceKind::Actions,

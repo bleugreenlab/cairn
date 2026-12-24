@@ -804,6 +804,12 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         },
     ),
     dir(
+        "addons",
+        "workspace addon definitions",
+        "library",
+        Authored("removed with their declaration"),
+    ),
+    dir(
         "agents",
         "workspace agents",
         "performance",

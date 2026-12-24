@@ -189,6 +189,7 @@ fn build_uri(
         SearchContentType::DbTable => "cairn://db".to_string(),
         SearchContentType::File
         | SearchContentType::Skill
+        | SearchContentType::Addon
         | SearchContentType::Agent
         | SearchContentType::Recipe
         | SearchContentType::Workflow

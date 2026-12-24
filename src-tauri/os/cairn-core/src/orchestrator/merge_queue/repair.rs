@@ -753,11 +753,39 @@ mod tests {
             "queue-fix",
             include_str!("../../../../../packs/core/recipes/queue-fix.yaml"),
         );
-        std::fs::write(
-            config.join("agents/queue-fix.md"),
+        test_support::write_item(
+            &test_support::pack_root(config, "core"),
+            LibraryKind::Agent,
+            "queue-fix",
             include_str!("../../../../../packs/core/agents/queue-fix.md"),
-        )
-        .unwrap();
+        );
+        test_support::write_item(
+            config,
+            LibraryKind::Agent,
+            "queue-fix",
+            "---\nname: Shadow\ndescription: Leftover workspace agent\n---\nWrong worker body",
+        );
+        let pin = vec![cairn_config::allotment::AllotmentEntry::Pool("sm".into())];
+        env.orch
+            .update_agent_config(
+                "queue-fix",
+                crate::models::UpdateAgentConfig {
+                    models: Some(pin.clone()),
+                    ..Default::default()
+                },
+                None,
+                Some("default"),
+                None,
+            )
+            .unwrap();
+        let agents = env.orch.list_agent_configs(None, None).unwrap();
+        assert!(agents.iter().any(|agent| agent.id == "queue-fix"
+            && agent.classification == cairn_domain::AgentClassification::System));
+        let invalid = env.orch.list_invalid_configs(None, None, None).unwrap();
+        assert!(invalid
+            .iter()
+            .any(|entry| entry.id == "queue-fix"
+                && entry.error.contains("reserved for the core pack")));
         assert!(snapshot_for_launch(&env.orch, "p", "queue-fix")
             .await
             .is_err());
@@ -781,6 +809,9 @@ mod tests {
         let snapshot =
             cairn_workflow::advancement::load_execution_snapshot(env.db.clone(), "repair").unwrap();
         assert_eq!(snapshot.recipe.name, "Queue fix");
+        let worker = &snapshot.agents["queue-fix"];
+        assert!(worker.prompt.starts_with("# Queue fix"));
+        assert_eq!(worker.models, pin);
         assert_eq!(snapshot.adopted_branch.as_deref(), Some("agent/checked-in"));
         let reviewed = snapshot
             .recipe

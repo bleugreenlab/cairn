@@ -7924,6 +7924,8 @@ mod tests {
                 session_id: "s".into(),
                 agent_config: crate::models::AgentConfig {
                     id: "Explore".into(),
+                    classification: cairn_domain::AgentClassification::Core,
+                    read_only: false,
                     name: "Explore".into(),
                     description: String::new(),
                     prompt: String::new(),

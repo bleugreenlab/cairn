@@ -13,7 +13,8 @@ use cairn_platform::services::{guarded_copy_file, guarded_copy_tree, FileSystem,
 
 const LEGACY_BUNDLE_SYNC_MARKER: &str = ".bundle-sync";
 
-pub const STAGED_DIRS: [&str; 8] = [
+pub const STAGED_DIRS: [&str; 9] = [
+    "addons",
     "agents",
     "credentials",
     "providers",
@@ -77,7 +78,8 @@ pub struct PackCollision {
 fn has_bare_address(kind: PackItemKind) -> bool {
     matches!(
         kind,
-        PackItemKind::Agent
+        PackItemKind::Addon
+            | PackItemKind::Agent
             | PackItemKind::Recipe
             | PackItemKind::Response
             | PackItemKind::Route
@@ -1015,6 +1017,67 @@ mod tests {
             lock.staged_hash,
             Some(staged_hash(&config, "core").unwrap())
         );
+    }
+
+    #[test]
+    fn an_installed_addon_is_reported_in_collisions_and_can_be_restored() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("home");
+        let kit = temp.path().join("kit");
+        let other = temp.path().join("other");
+        let path = "addons/brief.md";
+        let content = "---\nname: Brief\ndescription: Draft a brief.\n---\nWrite the brief.\n";
+        write(&kit.join(path), content);
+        write(&kit.join("addons/sibling.md"), content);
+        write(&other.join(path), content);
+        let manifest = manifest::load(&kit).unwrap();
+        let other_manifest = manifest::load(&other).unwrap();
+        let source = PackSource::local(kit.to_string_lossy().into_owned());
+        let result =
+            sync_resolved_pack(&RealGitClient, &RealFileSystem, &config, manifest, source).unwrap();
+        let staged = config.join("packs/kit").join(path);
+        assert_eq!(std::fs::read_to_string(staged).unwrap(), content);
+        assert!(!config.join(path).exists());
+        assert!(result.changed_paths.contains(&format!("packs/kit/{path}")));
+
+        let kind = PackItemKind::Addon;
+        let read_installed = || pack_lock::read_lock(&config, "kit").unwrap();
+        let collisions =
+            || check_install_collisions(&config, &other_manifest, &library_source(), &[]).unwrap();
+        assert!(read_installed().item(kind, "brief").is_some());
+        assert_eq!(
+            collisions(),
+            vec![PackCollision {
+                kind,
+                name: "brief".into(),
+                packs: vec!["kit".into(), "other".into()],
+            }]
+        );
+
+        pack_lock::record_removal_from(&RealFileSystem, &config, "kit", kind, "brief").unwrap();
+        let removed = read_installed();
+        assert!(removed.is_removed(kind, "brief"));
+        assert!(removed.item(kind, "brief").is_none());
+        assert!(collisions().is_empty());
+
+        pack_lock::record_removal_from(&RealFileSystem, &config, "kit", kind, "sibling").unwrap();
+        let selected = pack_lock::PackItemSelector {
+            kind,
+            id: "brief".into(),
+        };
+        let result =
+            pack_lock::restore_selected_items(&RealFileSystem, &config, "kit", Some(&selected))
+                .unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, "brief");
+        let restored = read_installed();
+        assert!(restored.is_removed(kind, "sibling"));
+        assert!(!restored.is_removed(kind, "brief"));
+        assert_eq!(
+            restored.item(kind, "brief").unwrap().path.as_deref(),
+            Some(path)
+        );
+        assert_eq!(collisions().len(), 1);
     }
 
     #[test]

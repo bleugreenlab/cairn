@@ -227,6 +227,8 @@ impl CairnResource {
             | Self::ResponseHistoryEntry { .. }
             | Self::Agents
             | Self::Agent { .. }
+            | Self::Addons
+            | Self::Addon { .. }
             | Self::Actions
             | Self::Action { .. }
             | Self::DbTable { .. }
@@ -390,6 +392,8 @@ impl CairnResource {
             | Self::ProjectResponseHistoryEntry { .. }
             | Self::ProjectAgents { .. }
             | Self::ProjectAgent { .. }
+            | Self::ProjectAddons { .. }
+            | Self::ProjectAddon { .. }
             | Self::ProjectActions { .. }
             | Self::ProjectAction { .. }
             | Self::ProjectImages { .. }

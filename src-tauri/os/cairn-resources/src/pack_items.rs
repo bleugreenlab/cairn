@@ -88,6 +88,14 @@ fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> Result<String, 
     let address = library::pack_item_uri(read.pack_id, read.kind, read.name);
     let (bare, name) = (read.roots, read.name);
     match read.kind {
+        LibraryKind::Addon => compose(
+            read,
+            entry,
+            installed,
+            cairn_core::config::addons::resolve_addon(&pinned_roots, &address),
+            || cairn_core::config::addons::resolve_addon(bare, name),
+            |resolved, _| super::addons::render(resolved),
+        ),
         LibraryKind::Agent => compose(
             read,
             entry,

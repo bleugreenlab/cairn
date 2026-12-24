@@ -1394,6 +1394,22 @@ pub fn build_project_agent_uri(project: &str, agent_id: &str) -> String {
     format!("{}/agents/{}", build_project_uri(project), agent_id)
 }
 
+fn build_addons_uri() -> String {
+    "cairn://addons".to_string()
+}
+
+pub fn build_addon_uri(addon_id: &str) -> String {
+    format!("cairn://addons/{}", addon_id)
+}
+
+fn build_project_addons_uri(project: &str) -> String {
+    format!("{}/addons", build_project_uri(project))
+}
+
+pub fn build_project_addon_uri(project: &str, addon_id: &str) -> String {
+    format!("{}/addons/{}", build_project_uri(project), addon_id)
+}
+
 fn build_actions_uri() -> String {
     "cairn://actions".to_string()
 }
@@ -2250,6 +2266,10 @@ impl CairnResource {
             Self::Agent { agent_id } => build_agent_uri(agent_id),
             Self::ProjectAgents { project } => build_project_agents_uri(project),
             Self::ProjectAgent { project, agent_id } => build_project_agent_uri(project, agent_id),
+            Self::Addons => build_addons_uri(),
+            Self::Addon { addon_id } => build_addon_uri(addon_id),
+            Self::ProjectAddons { project } => build_project_addons_uri(project),
+            Self::ProjectAddon { project, addon_id } => build_project_addon_uri(project, addon_id),
             Self::Actions => build_actions_uri(),
             Self::Action { action_id } => build_action_uri(action_id),
             Self::ProjectActions { project } => build_project_actions_uri(project),

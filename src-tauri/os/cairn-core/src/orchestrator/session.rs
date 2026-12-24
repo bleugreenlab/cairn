@@ -3393,7 +3393,8 @@ fn load_launch_library(
             })
             .is_some_and(|agent| agent.read_only);
         by_id.retain(|id, agent| {
-            contextual_policy.is_selected(ContextualPackageKind::Agent, id, &agent.bundles)
+            agent.classification() != cairn_domain::AgentClassification::System
+                && contextual_policy.is_selected(ContextualPackageKind::Agent, id, &agent.bundles)
         });
         let mut available: Vec<_> = by_id
             .into_values()

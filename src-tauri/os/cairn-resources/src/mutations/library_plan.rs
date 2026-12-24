@@ -14,6 +14,10 @@ use std::collections::BTreeMap;
 fn address(r: &CairnResource) -> Option<(LibraryKind, Option<&str>, Option<&str>)> {
     use CairnResource::*;
     Some(match r {
+        Addons => (LibraryKind::Addon, None, None),
+        ProjectAddons { project } => (LibraryKind::Addon, Some(project), None),
+        Addon { addon_id } => (LibraryKind::Addon, None, Some(addon_id)),
+        ProjectAddon { project, addon_id } => (LibraryKind::Addon, Some(project), Some(addon_id)),
         Agents => (LibraryKind::Agent, None, None),
         ProjectAgents { project } => (LibraryKind::Agent, Some(project), None),
         Agent { agent_id } => (LibraryKind::Agent, None, Some(agent_id)),
@@ -54,6 +58,14 @@ pub(super) fn layer_refusal(
     super::requested_layer(payload, project).err()
 }
 pub(super) fn definition_exists(dir: &std::path::Path, kind: LibraryKind, id: &str) -> bool {
+    if kind == LibraryKind::Addon {
+        return !matches!(
+            cairn_config::library::matching_definition(dir, id, |path| {
+                cairn_config::library::file_definition(path, "md")
+            }),
+            Ok(None)
+        );
+    }
     let relative = kind.item_rel_path(id);
     let tail = relative
         .split_once('/')
@@ -83,7 +95,7 @@ fn existing_path(
 ) -> Result<Option<String>, String> {
     if matches!(
         kind,
-        LibraryKind::Agent | LibraryKind::Recipe | LibraryKind::Skill
+        LibraryKind::Agent | LibraryKind::Addon | LibraryKind::Recipe | LibraryKind::Skill
     ) {
         return definitions::existing_path(kind, id, files);
     }
@@ -137,6 +149,9 @@ pub(crate) async fn plan(
             continue;
         };
         super::dispatch::gate_resource_change(index, item, &resource)?;
+        if kind == LibraryKind::Addon && super::addons::pin_patch(item.payload.as_ref()) {
+            continue;
+        }
         if matches!(
             item.mode,
             ChangeMode::Create | ChangeMode::Patch | ChangeMode::Delete
@@ -308,7 +323,7 @@ pub(crate) async fn plan(
         let mut inputs = files.clone();
         let mut inherited = None;
         let mut inherited_package = BTreeMap::new();
-        if item.mode == ChangeMode::Patch {
+        if item.mode == ChangeMode::Patch && kind != LibraryKind::Addon {
             if let Some(id) = id.as_deref() {
                 if existing.is_none() {
                     let (source, package) =
@@ -325,7 +340,7 @@ pub(crate) async fn plan(
         }
         let mut planned = if matches!(
             kind,
-            LibraryKind::Agent | LibraryKind::Recipe | LibraryKind::Skill
+            LibraryKind::Agent | LibraryKind::Addon | LibraryKind::Recipe | LibraryKind::Skill
         ) {
             definitions::plan(kind, item.mode, id.as_deref(), payload, &inputs)
                 .map_err(|e| fail(index, e))?
@@ -557,6 +572,9 @@ pub(super) async fn refuse_direct(
     let Some((kind, project, id)) = address(resource) else {
         return Ok(());
     };
+    if kind == LibraryKind::Addon && super::addons::pin_patch(item.payload.as_ref()) {
+        return Ok(());
+    }
     let layer = super::requested_layer(item.payload.as_ref(), project)?;
     let scope = crate::library_scope::LibraryScope::resolve(orch, request, project).await?;
     let directory = scope

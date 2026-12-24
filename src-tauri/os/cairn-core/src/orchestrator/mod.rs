@@ -6,6 +6,7 @@ use crate::fleet::ResidencyRoutesFleetInternal as _;
 use cairn_common::task::spawn_onto;
 pub mod account_events;
 pub mod account_manager;
+pub mod addons;
 pub mod agents;
 mod agy_profiles;
 pub mod attention;

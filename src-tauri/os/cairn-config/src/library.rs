@@ -18,6 +18,7 @@ pub trait LibraryKindLayout {
 impl LibraryKindLayout for LibraryKind {
     fn pack_kind(self) -> PackItemKind {
         match self {
+            LibraryKind::Addon => PackItemKind::Addon,
             LibraryKind::Agent => PackItemKind::Agent,
             LibraryKind::Recipe => PackItemKind::Recipe,
             LibraryKind::Skill => PackItemKind::Skill,
@@ -29,7 +30,9 @@ impl LibraryKindLayout for LibraryKind {
 
     fn item_rel_path(self, name: &str) -> String {
         match self {
-            LibraryKind::Agent | LibraryKind::Response => format!("{}/{name}.md", self.dir()),
+            LibraryKind::Addon | LibraryKind::Agent | LibraryKind::Response => {
+                format!("{}/{name}.md", self.dir())
+            }
             LibraryKind::Recipe | LibraryKind::Route => format!("{}/{name}.yaml", self.dir()),
             LibraryKind::Skill => format!("skills/{name}/SKILL.md"),
             LibraryKind::Workflow => format!("workflows/{name}/workflow.yaml"),
@@ -721,16 +724,22 @@ impl LibraryRoots {
         }
 
         let mut pack_hits = Vec::new();
+        let mut removed = None;
         for layer in &self.packs {
             let origin = Origin::Pack {
                 id: layer.id.clone(),
             };
             let dir = layer.root.join(kind.dir());
             if let Some(entry) = load(&dir, name, &origin) {
-                if layer
-                    .removed
-                    .contains(&(kind, entry_name(&entry, &dir, kind, name)))
-                {
+                let canonical = entry_name(&entry, &dir, kind, name);
+                if layer.removed.contains(&(kind, canonical.clone())) {
+                    if kind == LibraryKind::Addon {
+                        removed.get_or_insert_with(|| ResolveError::Removed {
+                            kind,
+                            pack: layer.id.clone(),
+                            name: canonical,
+                        });
+                    }
                     continue;
                 }
                 pack_hits.push((origin, entry));
@@ -764,10 +773,10 @@ impl LibraryRoots {
                     project: project.key.clone(),
                     path,
                 }),
-                _ => Err(ResolveError::NotFound {
+                _ => Err(removed.unwrap_or_else(|| ResolveError::NotFound {
                     kind,
                     name: name.clone(),
-                }),
+                })),
             },
         }
     }
@@ -879,15 +888,30 @@ pub fn matching_definition(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(None);
     };
-    let mut candidates = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Some((stem, rank)) = classify(&path) {
-            if stem.eq_ignore_ascii_case(id) {
-                candidates.push((stem != id, rank, stem.to_owned(), path));
+    matching_definition_paths(
+        dir,
+        id,
+        entries.flatten().map(|entry| entry.path()),
+        classify,
+    )
+}
+
+pub fn matching_definition_paths(
+    dir: &Path,
+    id: &str,
+    paths: impl IntoIterator<Item = PathBuf>,
+    classify: impl Fn(&Path) -> Option<(&str, u8)>,
+) -> Result<Option<PathBuf>, String> {
+    let candidates = paths
+        .into_iter()
+        .filter_map(|path| {
+            let (stem, rank) = classify(&path)?;
+            if !stem.eq_ignore_ascii_case(id) {
+                return None;
             }
-        }
-    }
+            Some((stem != id, rank, stem.to_owned(), path))
+        })
+        .collect();
     select_definition(dir, id, candidates)
 }
 

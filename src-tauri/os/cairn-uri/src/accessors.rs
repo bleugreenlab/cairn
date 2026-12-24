@@ -145,6 +145,8 @@ impl CairnResource {
             | ProjectResponseHistoryEntry { project, .. }
             | ProjectAgents { project, .. }
             | ProjectAgent { project, .. }
+            | ProjectAddons { project, .. }
+            | ProjectAddon { project, .. }
             | ProjectActions { project, .. }
             | ProjectAction { project, .. }
             | ProjectSettings { project, .. }
@@ -323,6 +325,8 @@ impl CairnResource {
             | Self::ProjectResponseHistoryEntry { project, .. }
             | Self::ProjectAgents { project }
             | Self::ProjectAgent { project, .. }
+            | Self::ProjectAddons { project }
+            | Self::ProjectAddon { project, .. }
             | Self::ProjectActions { project }
             | Self::ProjectAction { project, .. }
             | Self::NodeSymbols { project, .. }
@@ -354,6 +358,8 @@ impl CairnResource {
             | Self::ResponseHistoryEntry { .. }
             | Self::Agents
             | Self::Agent { .. }
+            | Self::Addons
+            | Self::Addon { .. }
             | Self::Actions
             | Self::Action { .. }
             | Self::Db
@@ -608,6 +614,10 @@ impl CairnResource {
             | Self::Agent { .. }
             | Self::ProjectAgents { .. }
             | Self::ProjectAgent { .. }
+            | Self::Addons
+            | Self::Addon { .. }
+            | Self::ProjectAddons { .. }
+            | Self::ProjectAddon { .. }
             | Self::Actions
             | Self::Action { .. }
             | Self::ProjectActions { .. }

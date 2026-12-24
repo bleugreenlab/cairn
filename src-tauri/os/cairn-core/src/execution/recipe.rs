@@ -648,6 +648,8 @@ async fn compose_launch_snapshot(
     };
 
     let mut pinned_skill_packages = std::collections::BTreeMap::new();
+    let worker =
+        system.and_then(|binding| crate::config::recipes::reserved_system_worker(binding.id()));
     let (recipe, provenance) = match file {
         Some(file) if file.preset.is_none() => {
             if requested.as_ref().is_some_and(|request| {
@@ -731,8 +733,6 @@ async fn compose_launch_snapshot(
                 }
                 skills_pinned.push(pin);
             }
-            let worker = system
-                .and_then(|binding| crate::config::recipes::reserved_system_worker(binding.id()));
             let mut recipe = preset.compile(&settings, worker)?;
             recipe.id = id;
             let provenance = cairn_domain::ExecutionProvenance {
@@ -760,6 +760,7 @@ async fn compose_launch_snapshot(
         trigger_type,
         None,
         Some(provenance),
+        worker,
     )?;
     snapshot.trigger_context.initiated_via = initiated_via.map(str::to_string);
     snapshot.pinned_skill_packages = pinned_skill_packages;
@@ -1044,6 +1045,7 @@ pub(crate) async fn start_event_triggered_execution(
         project_id,
         trigger_type,
         Some(event_payload),
+        None,
         None,
     )?;
     cairn_core_base::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
@@ -1917,6 +1919,7 @@ fn build_execution_snapshot_from_files(
     trigger_type: TriggerType,
     event_payload: Option<serde_json::Value>,
     provenance: Option<cairn_domain::ExecutionProvenance>,
+    worker: Option<cairn_domain::SystemWorker>,
 ) -> Result<ExecutionSnapshot, String> {
     let recipe = recipe.clone();
     orch.refuse_unanswerable_decisions(&recipe.nodes, Some(project_id))?;
@@ -1959,7 +1962,12 @@ fn build_execution_snapshot_from_files(
         .and_then(|owner| snapshot.recipe.nodes.iter().find(|node| node.id == owner))
         .and_then(|node| node.agent_config.as_ref()?.agent_config_id.clone());
     for agent_id in agent_ids {
-        if let Ok(Some(file_agent)) = config_agents::get_agent(roots, &agent_id) {
+        let agent = if worker.is_some_and(|worker| agent_id == worker.agent_id()) {
+            Some(config_agents::resolve_core_system_agent(roots, &agent_id)?.item)
+        } else {
+            config_agents::get_agent(roots, &agent_id).ok().flatten()
+        };
+        if let Some(file_agent) = agent {
             for (skill_id, skill_snapshot) in &all_skills {
                 snapshot
                     .skills
@@ -2494,6 +2502,7 @@ mod tests {
             seed_budget_tokens: None,
             seed_eras: None,
             read_only: false,
+            system: false,
         }
     }
 
@@ -2740,6 +2749,7 @@ mod tests {
                 TriggerType::Manual,
                 None,
                 None,
+                None,
             )
         };
 
@@ -2817,6 +2827,7 @@ mod tests {
             TriggerType::Manual,
             None,
             Some(provenance.clone()),
+            None,
         )
         .unwrap();
         let stock_body = &stock.agents["build"].prompt;
@@ -2842,6 +2853,7 @@ mod tests {
             TriggerType::Manual,
             None,
             Some(provenance),
+            None,
         )
         .unwrap();
         let owner = snapshot.declarative_owner().unwrap();

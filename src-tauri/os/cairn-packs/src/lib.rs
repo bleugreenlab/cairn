@@ -67,7 +67,8 @@ pub fn hash_item_path(kind: PackItemKind, root: &Path, path: &Path) -> Result<Co
     match kind {
         PackItemKind::Service | PackItemKind::Skill | PackItemKind::Workflow => hash_tree(path),
         PackItemKind::Mcp => Err("MCP items must be hashed from their server definition".into()),
-        PackItemKind::Agent
+        PackItemKind::Addon
+        | PackItemKind::Agent
         | PackItemKind::Credential
         | PackItemKind::Provider
         | PackItemKind::Recipe
@@ -107,7 +108,8 @@ pub fn canonical_json(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-pub const CONTENT_DIRS: [&str; 7] = [
+pub const CONTENT_DIRS: [&str; 8] = [
+    "addons",
     "agents",
     "recipes",
     "responses",

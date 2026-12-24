@@ -555,6 +555,17 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             project: canonical_project(project),
             agent_id: (*agent_id).to_string(),
         }),
+        ["addons"] => Some(CairnResource::Addons),
+        ["addons", addon_id] => Some(CairnResource::Addon {
+            addon_id: (*addon_id).to_string(),
+        }),
+        [PROJECT_SCOPE, project, "addons"] => Some(CairnResource::ProjectAddons {
+            project: canonical_project(project),
+        }),
+        [PROJECT_SCOPE, project, "addons", addon_id] => Some(CairnResource::ProjectAddon {
+            project: canonical_project(project),
+            addon_id: (*addon_id).to_string(),
+        }),
         ["posts"] => Some(CairnResource::Posts),
         ["posts", id] => Some(CairnResource::Post {
             id: id.parse::<i64>().ok().filter(|id| *id > 0)?,

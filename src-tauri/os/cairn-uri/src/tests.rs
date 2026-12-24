@@ -56,11 +56,14 @@ fn pack_item_addresses_parse_for_every_library_kind() {
         assert_eq!(parse_uri(&uri), Some(resource.clone()), "{uri}");
         assert_eq!(resource.to_uri(), uri);
         assert_eq!(resource.kind(), ResourceKind::PackItem);
+        assert_eq!(
+            parse_uri(&format!("cairn://packs/core/{}", kind.dir())),
+            None
+        );
     }
     assert_eq!(parse_uri("cairn://packs/core/mcp/axon"), None);
     assert_eq!(parse_uri("cairn://packs/core/agent/build"), None);
     assert_eq!(parse_uri("cairn://packs/core/agents/build/extra"), None);
-    assert_eq!(parse_uri("cairn://packs/core/agents"), None);
     assert!(matches!(
         parse_uri("cairn://packs/core"),
         Some(CairnResource::Pack { .. })

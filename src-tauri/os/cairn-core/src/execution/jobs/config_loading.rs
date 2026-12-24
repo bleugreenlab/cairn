@@ -140,6 +140,8 @@ fn load_agent_definition(orch: &Orchestrator, job: &DbJob) -> Result<Option<Agen
         .map(|fa| {
             let snapshot = fa.snapshot();
             AgentConfig {
+                classification: fa.classification(),
+                read_only: fa.read_only,
                 id: snapshot.id,
                 name: snapshot.name,
                 description: snapshot.description,

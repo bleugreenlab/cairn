@@ -343,3 +343,34 @@ fn workflow_authority_fields_change_the_projection_and_prose_does_not() {
         base: base.clone(),
     });
 }
+
+#[test]
+fn addon_trust_preview_separates_mechanics_from_prose() {
+    const P: &str = "addons/helper.md";
+    let base = vec![(
+        P,
+        "---\nname: Helper\ndescription: Helps.\nmodels: [md]\ndelegate: {agent: explore}\nartifact: {name: board, schema: {}, confirmPolicy: auto}\n---\nHelp.\n".into(),
+    )];
+    check(Table {
+        kind: LibraryKind::Addon,
+        name: "helper",
+        authority: vec![
+            ("models", edit(&base, P, "[md]", "[lg]")),
+            ("delegate", edit(&base, P, "agent: explore", "agent: agent")),
+            (
+                "artifact policy",
+                edit(&base, P, "confirmPolicy: auto", "confirmPolicy: user"),
+            ),
+            (
+                "artifact schema",
+                edit(&base, P, "schema: {}", "schema: {type: object}"),
+            ),
+        ],
+        prose: vec![
+            ("name", edit(&base, P, "name: Helper", "name: Assistant")),
+            ("description", edit(&base, P, "Helps.", "Assists.")),
+            ("body", edit(&base, P, "\nHelp.\n", "\nAssist.\n")),
+        ],
+        base,
+    });
+}

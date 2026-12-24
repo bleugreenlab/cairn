@@ -290,23 +290,51 @@ fn pack_supplies_mcp(config_dir: &Path, pack_id: &str, server: &str) -> bool {
             .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackItemSelector {
+    pub kind: PackItemKind,
+    pub id: String,
+}
+
 pub fn restore_removed_items(
     fs: &dyn FileSystem,
     config_dir: &Path,
     pack_id: &str,
 ) -> Result<Vec<PackItem>, String> {
+    restore_selected_items(fs, config_dir, pack_id, None)
+}
+
+pub fn restore_selected_items(
+    fs: &dyn FileSystem,
+    config_dir: &Path,
+    pack_id: &str,
+    selector: Option<&PackItemSelector>,
+) -> Result<Vec<PackItem>, String> {
     let Some(mut lock) = read_lock(config_dir, pack_id) else {
         return Err(format!("Pack `{pack_id}` is not installed"));
     };
-    if lock.removed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let restored = lock.removed.clone();
-    lock.items.extend(
+    let restored = if let Some(selector) = selector {
+        let pos = lock
+            .removed
+            .iter()
+            .position(|item| item.kind == selector.kind && item.id == selector.id)
+            .ok_or_else(|| {
+                format!(
+                    "Pack `{pack_id}` has no removed {} named `{}`",
+                    selector.kind.as_str(),
+                    selector.id
+                )
+            })?;
+        vec![lock.removed.remove(pos)]
+    } else {
         std::mem::take(&mut lock.removed)
-            .into_iter()
-            .map(PackLockItem::from),
-    );
+    };
+    if restored.is_empty() {
+        return Ok(restored);
+    }
+    lock.items
+        .extend(restored.iter().cloned().map(PackLockItem::from));
     lock.items
         .sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
     lock.items.dedup();

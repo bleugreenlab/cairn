@@ -76,6 +76,7 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::Help => Indexed(T::Help),
         ResourceKind::Skill => Indexed(T::Skill),
         ResourceKind::Agent => Indexed(T::Agent),
+        ResourceKind::Addon => Indexed(T::Addon),
         ResourceKind::Recipe => Indexed(T::Recipe),
         ResourceKind::Workflow => Indexed(T::Workflow),
         ResourceKind::Response => Indexed(T::Response),
@@ -94,6 +95,7 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
 
         ResourceKind::ProjectSkill => Indexed(T::Skill),
         ResourceKind::ProjectAgent => Indexed(T::Agent),
+        ResourceKind::ProjectAddon => Indexed(T::Addon),
         ResourceKind::ProjectRecipe => Indexed(T::Recipe),
         ResourceKind::ProjectWorkflow => Indexed(T::Workflow),
         ResourceKind::ProjectResponse => Indexed(T::Response),
@@ -178,6 +180,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::ProjectResponses
         | ResourceKind::Agents
         | ResourceKind::ProjectAgents
+        | ResourceKind::Addons
+        | ResourceKind::ProjectAddons
         | ResourceKind::Actions
         | ResourceKind::ProjectActions => NotIndexed(LISTING),
 

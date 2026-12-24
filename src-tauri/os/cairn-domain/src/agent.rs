@@ -21,10 +21,38 @@ pub struct OutputSchemaInfo {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentClassification {
+    Core,
+    #[default]
+    Custom,
+    System,
+}
+
+impl AgentClassification {
+    pub fn from_id(id: &str) -> Self {
+        if crate::SystemWorker::ALL
+            .iter()
+            .any(|worker| worker.agent_id().eq_ignore_ascii_case(id))
+        {
+            return Self::System;
+        }
+        match id.to_ascii_lowercase().as_str() {
+            "agent" | "explore" | "review" | "thread" => Self::Core,
+            _ => Self::Custom,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfig {
     pub id: String,
+    #[serde(default)]
+    pub classification: AgentClassification,
+    #[serde(default)]
+    pub read_only: bool,
     pub name: String,
     pub description: String,
     pub prompt: String,
@@ -48,6 +76,8 @@ pub struct AgentConfig {
 #[serde(rename_all = "camelCase")]
 pub struct CreateAgentConfig {
     pub id: String,
+    #[serde(default)]
+    pub read_only: bool,
     pub name: String,
     pub description: String,
     pub prompt: String,
@@ -68,6 +98,7 @@ pub struct CreateAgentConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAgentConfig {
+    pub read_only: Option<bool>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub prompt: Option<String>,

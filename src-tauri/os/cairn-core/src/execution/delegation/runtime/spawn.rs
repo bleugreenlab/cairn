@@ -44,26 +44,7 @@ async fn resolve_task_agent_config(
     payload: &DelegatedTaskPayload,
 ) -> Result<(AgentConfig, bool), String> {
     let roots = library_roots::roots(&orch.config_dir, source);
-    let file_agent = match config_agents::get_agent(&roots, &payload.subagent_type) {
-        Ok(Some(agent)) => agent,
-        Ok(None) => {
-            let agents = config_agents::list_agents(&roots).unwrap_or_default();
-            let mut found = None;
-            for result in agents {
-                if let crate::config::ConfigResult::Ok(agent) = result {
-                    if agent.name == payload.subagent_type {
-                        found = Some(agent);
-                        break;
-                    }
-                }
-            }
-            match found {
-                Some(agent) => agent,
-                None => return Err(format!("Agent config not found: {}", payload.subagent_type)),
-            }
-        }
-        Err(e) => return Err(format!("Failed to load agent config: {}", e)),
-    };
+    let file_agent = config_agents::resolve_delegate(&roots, &payload.subagent_type)?;
 
     let policy = library_roots::contextual_packages(source);
     let selection = policy.selection(
@@ -2043,6 +2024,97 @@ pub mod unstarted_child_tests {
         assert_eq!(successor_count(&orch).await, 0, "T1 was never claimed");
         assert_ne!(text(&orch, head).await.as_deref(), Some("T1"));
     }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn system_workers_are_not_delegable_or_advertised() {
+        use cairn_config::library::{test_support, LibraryKind};
+        let (orch, _executor) = parent_fixture("system-workers-not-delegable.db").await;
+        test_support::install_pack_lock(&orch.config_dir, "core", &[]);
+        let core = test_support::pack_root(&orch.config_dir, "core");
+        let parent = ParentRunContext {
+            run_id: "run-parent".into(),
+            job_id: "j-parent".into(),
+            execution_id: Some("e".into()),
+            project_id: "p".into(),
+            project_key: "prj".into(),
+        };
+        let mut payload = explore_payload("Read the code");
+        for (id, name) in [
+            ("queue-fix", "Queue fix"),
+            ("inference-profiler", "Inference Profiler"),
+        ] {
+            test_support::write_item(
+                &core,
+                LibraryKind::Agent,
+                id,
+                &format!(
+                    "---\nname: {name}\ndescription: System worker\nsystem: true\n---\nCore worker"
+                ),
+            );
+            for reference in [
+                id.into(),
+                name.into(),
+                format!("cairn://packs/core/agents/{id}"),
+            ] {
+                payload.subagent_type = reference;
+                let task = resolve_task_agent_config(&orch, &parent, None, &payload)
+                    .await
+                    .map(|_| ());
+                let call = prepare_call_run(
+                    &orch,
+                    CreateCallRunInput {
+                        parent_job_id: parent.job_id.clone(),
+                        execution_id: parent.execution_id.clone(),
+                        subagent_type: payload.subagent_type.clone(),
+                        description: payload.description.clone(),
+                        prompt: payload.prompt.clone(),
+                        models: None,
+                        output_contract:
+                            crate::execution::delegation::resolve_delegated_output_contract(None)
+                                .unwrap(),
+                        branch_policy: Default::default(),
+                        label: None,
+                        phase: None,
+                        parent_tool_use_id: None,
+                        task_index: None,
+                        workflow_journal_link: None,
+                    },
+                )
+                .map(|_| ());
+                let child = crate::execution::jobs::create_child_task(
+                    &orch,
+                    crate::execution::jobs::CreateChildTaskInput {
+                        parent_job_id: parent.job_id.clone(),
+                        subagent_type: payload.subagent_type.clone(),
+                        description: payload.description.clone(),
+                        prompt: payload.prompt.clone(),
+                        models: None,
+                    },
+                )
+                .map(|_| ());
+                for (path, result) in [("task", task), ("call", call), ("cross-node task", child)] {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        format!("Agent '{id}' is a system agent and cannot be delegated to"),
+                        "{path}: {}",
+                        payload.subagent_type
+                    );
+                }
+            }
+        }
+        let prompt =
+            crate::orchestrator::session::current_prompt(&orch, &parent.run_id, None, None, None)
+                .unwrap();
+        let text = prompt
+            .segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Available Agents"), "{text}");
+        assert!(!text.contains("Queue fix"));
+        assert!(!text.contains("Inference Profiler"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn delegated_explore_uses_the_reading_prompt() {
         let (orch, _executor) = parent_fixture("explore-reading.db").await;

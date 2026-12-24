@@ -99,6 +99,7 @@ const PRODUCTION_HOME: &[&str] = &[
     ".gitignore",
     ".storage-reserve",
     "AGENTS.md",
+    "addons",
     "agents",
     "archive",
     "backups",

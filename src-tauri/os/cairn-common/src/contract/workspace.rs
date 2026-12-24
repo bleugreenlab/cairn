@@ -124,7 +124,7 @@ pub(crate) const PACK_ITEM_CONTRACT: ResourceContract =
         kind: ResourceKind::PackItem,
         uri_template: "cairn://packs/{pack_id}/{kind}/{name}",
         name: "Pack item",
-        description: "One pack's own version of a library item (`kind` is agents, recipes, skills, responses, routes or workflows), whether or not a nearer layer shadows it, with a line naming what wins resolution when something does. Launches and configs accept the same address to pin that version",
+        description: "One pack's own version of a library item (`kind` is addons, agents, recipes, skills, responses, routes or workflows), whether or not a nearer layer shadows it, with a line naming what wins resolution when something does. Launches and configs accept the same address to pin that version",
         read_projections: NO_PROJECTIONS,
         related: NO_RELATED,
         cross_actions: NO_CROSS_ACTIONS,

@@ -30,26 +30,8 @@ pub(crate) fn prepare_call_run(
         .or_else(|| parent_job.execution_id.clone());
 
     let roots = orch.library_roots(Some(&project_id))?;
-    let mut agent_config: AgentConfig = {
-        let file_agent = match config_agents::get_agent(&roots, &input.subagent_type) {
-            Ok(Some(agent)) => agent,
-            Ok(None) => {
-                let agents = config_agents::list_agents(&roots).unwrap_or_default();
-                let mut found = None;
-                for result in agents {
-                    if let ConfigResult::Ok(agent) = result {
-                        if agent.name == input.subagent_type {
-                            found = Some(agent);
-                            break;
-                        }
-                    }
-                }
-                found.ok_or_else(|| format!("Agent config not found: {}", input.subagent_type))?
-            }
-            Err(e) => return Err(format!("Failed to load agent config: {}", e)),
-        };
-        file_agent.agent_config(&project_id)
-    };
+    let mut agent_config =
+        config_agents::resolve_delegate(&roots, &input.subagent_type)?.agent_config(&project_id);
 
     let job_id = ids::mint_child(&project_id);
     let run_id = ids::mint_child(&job_id);
@@ -1373,6 +1355,8 @@ mod admission_backend_tests_support {
             session_id: "s".into(),
             agent_config: AgentConfig {
                 id: "Explore".into(),
+                classification: cairn_domain::AgentClassification::Core,
+                read_only: false,
                 name: "Explore".into(),
                 description: String::new(),
                 prompt: String::new(),
@@ -1415,6 +1399,8 @@ mod admission_backend_tests {
             session_id: "s".into(),
             agent_config: AgentConfig {
                 id: "Explore".into(),
+                classification: cairn_domain::AgentClassification::Core,
+                read_only: false,
                 name: "Explore".into(),
                 description: String::new(),
                 prompt: String::new(),

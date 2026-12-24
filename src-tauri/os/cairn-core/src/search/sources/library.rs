@@ -20,6 +20,7 @@ pub fn content_type(kind: LibraryKind) -> SearchContentType {
     match kind {
         LibraryKind::Skill => SearchContentType::Skill,
         LibraryKind::Agent => SearchContentType::Agent,
+        LibraryKind::Addon => SearchContentType::Addon,
         LibraryKind::Recipe => SearchContentType::Recipe,
         LibraryKind::Workflow => SearchContentType::Workflow,
         LibraryKind::Response => SearchContentType::Response,
@@ -89,6 +90,20 @@ fn definitions(roots: &LibraryRoots) -> Vec<Definition> {
             (
                 titled(&skill.name, &skill.description),
                 skill.file_path.clone(),
+            )
+        },
+        &mut out,
+    );
+    in_force(
+        LibraryKind::Addon,
+        crate::config::addons::list_addon_rows(roots),
+        |addon| {
+            (
+                titled(
+                    addon.name(),
+                    addon.frontmatter.description.as_deref().unwrap_or_default(),
+                ),
+                addon.file_path.clone(),
             )
         },
         &mut out,

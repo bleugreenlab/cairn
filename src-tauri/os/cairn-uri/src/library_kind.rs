@@ -9,6 +9,7 @@ use std::fmt;
 )]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum LibraryKind {
+    Addon,
     Agent,
     Recipe,
     Skill,
@@ -18,7 +19,8 @@ pub enum LibraryKind {
 }
 
 impl LibraryKind {
-    pub const ALL: [LibraryKind; 6] = [
+    pub const ALL: [LibraryKind; 7] = [
+        LibraryKind::Addon,
         LibraryKind::Agent,
         LibraryKind::Recipe,
         LibraryKind::Skill,
@@ -30,6 +32,7 @@ impl LibraryKind {
     pub fn dir(self) -> &'static str {
         match self {
             LibraryKind::Agent => "agents",
+            LibraryKind::Addon => "addons",
             LibraryKind::Recipe => "recipes",
             LibraryKind::Skill => "skills",
             LibraryKind::Response => "responses",
@@ -41,6 +44,7 @@ impl LibraryKind {
     pub fn as_str(self) -> &'static str {
         match self {
             LibraryKind::Agent => "agent",
+            LibraryKind::Addon => "addon",
             LibraryKind::Recipe => "recipe",
             LibraryKind::Skill => "skill",
             LibraryKind::Response => "response",

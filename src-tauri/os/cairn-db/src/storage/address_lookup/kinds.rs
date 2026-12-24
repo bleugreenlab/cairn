@@ -222,6 +222,8 @@ pub fn lookup(kind: K) -> Lookup {
         | K::ProjectResponseHistory
         | K::Agents
         | K::ProjectAgents
+        | K::Addons
+        | K::ProjectAddons
         | K::Actions
         | K::ProjectActions => Lookup::Collection,
 
@@ -236,6 +238,8 @@ pub fn lookup(kind: K) -> Lookup {
         | K::ProjectWorkflow
         | K::Agent
         | K::ProjectAgent
+        | K::Addon
+        | K::ProjectAddon
         | K::Action
         | K::ProjectAction
         | K::Route

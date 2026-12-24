@@ -1103,6 +1103,79 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn the_profiler_launch_uses_the_pinned_core_worker_over_a_leftover_workspace_file() {
+        use crate::execution::recipe::{
+            snapshot_for_system_launch, start_inference_generate_execution, SystemRecipe,
+        };
+        use cairn_config::library::{test_support, LibraryKind};
+
+        let env = crate::execution::gates::sweep::testing::env("profiler-core-worker.db").await;
+        let config = &env.orch.config_dir;
+        test_support::install_pack_lock(config, "core", &[]);
+        let core = test_support::pack_root(config, "core");
+        test_support::write_item(
+            &core,
+            LibraryKind::Recipe,
+            RECIPE,
+            include_str!("../../../../../packs/core/recipes/inference-generate.yaml"),
+        );
+        test_support::write_item(
+            &core,
+            LibraryKind::Agent,
+            "inference-profiler",
+            include_str!("../../../../../packs/core/agents/inference-profiler.md"),
+        );
+        test_support::write_item(
+            config,
+            LibraryKind::Agent,
+            "inference-profiler",
+            "---\nname: Shadow\ndescription: Leftover workspace agent\n---\nWrong worker body",
+        );
+        let pin = vec![cairn_config::allotment::AllotmentEntry::Pool("lg".into())];
+        env.orch
+            .update_agent_config(
+                "inference-profiler",
+                crate::models::UpdateAgentConfig {
+                    models: Some(pin.clone()),
+                    ..Default::default()
+                },
+                None,
+                Some("default"),
+                None,
+            )
+            .unwrap();
+        let agents = env.orch.list_agent_configs(None, None).unwrap();
+        assert!(agents.iter().any(|agent| agent.id == "inference-profiler"
+            && agent.classification == cairn_domain::AgentClassification::System));
+        let invalid = env.orch.list_invalid_configs(None, None, None).unwrap();
+        assert!(invalid.iter().any(|entry| entry.id == "inference-profiler"
+            && entry.error.contains("reserved for the core pack")));
+        let (recipe, snapshot) =
+            snapshot_for_system_launch(&env.orch, "p", SystemRecipe::InferenceGenerate)
+                .await
+                .unwrap();
+        let prepared = crate::models::LaunchCustomization::Prepared(Box::new((recipe, snapshot)));
+        start_inference_generate_execution(
+            &env.orch,
+            "profile-run".into(),
+            "i2",
+            Some(prepared),
+            "p",
+            Some("inference-generate"),
+            crate::models::TriggerType::Manual,
+            crate::execution::recipe::LaunchIntent::NewAttempt,
+        )
+        .await
+        .unwrap();
+        let snapshot =
+            cairn_workflow::advancement::load_execution_snapshot(env.db.clone(), "profile-run")
+                .unwrap();
+        let worker = &snapshot.agents["inference-profiler"];
+        assert!(worker.prompt.starts_with("You are the one agent"));
+        assert_eq!(worker.models, pin);
+    }
+
     #[test]
     fn the_profiler_is_told_to_draft_on_omlx_on_apple_silicon() {
         let prompt = launch_prompt("g1", "org/M", "studio", None, None);

@@ -283,6 +283,7 @@ fn discover_extension(
         }
     };
     for (dir, kind, suffix, marker) in [
+        ("addons", PackItemKind::Addon, "md", None),
         ("agents", PackItemKind::Agent, "md", None),
         ("recipes", PackItemKind::Recipe, "yaml", None),
         ("responses", PackItemKind::Response, "md", None),
@@ -499,6 +500,9 @@ pub fn export(
                 validate_skill(&canonical_root, &item.id, &source)?;
                 PathBuf::from("skills").join(&item.id)
             }
+            PackItemKind::Addon => PathBuf::from(CAIRN_EXTENSION)
+                .join("addons")
+                .join(source.file_name().unwrap()),
             PackItemKind::Agent => PathBuf::from(CAIRN_EXTENSION)
                 .join("agents")
                 .join(source.file_name().unwrap()),

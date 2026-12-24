@@ -162,6 +162,9 @@ impl Orchestrator {
         entity_type: Option<&str>,
     ) -> Result<Vec<InvalidConfig>, String> {
         let mut invalid = Vec::new();
+        if entity_type.is_none() || entity_type == Some("addon") {
+            invalid.extend(self.list_addon_entries(workspace_id, project_id)?.1);
+        }
         if entity_type.is_none() || entity_type == Some("agent") {
             invalid.extend(
                 list_configs_with_invalid::<super::agents::AgentResource>(
@@ -1362,6 +1365,7 @@ mod tests {
         orch.create_agent_config(
             CreateAgentConfig {
                 id: "planner".to_string(),
+                read_only: false,
                 name: "Planner".to_string(),
                 description: "Plans things".to_string(),
                 prompt: "Plan.".to_string(),
@@ -1509,6 +1513,7 @@ mod tests {
         orch.create_agent_config(
             CreateAgentConfig {
                 id: "planner".to_string(),
+                read_only: false,
                 name: "Planner".to_string(),
                 description: "Plans things".to_string(),
                 prompt: "Plan.".to_string(),
@@ -1720,6 +1725,7 @@ mod tests {
                 .create_agent_config(
                     CreateAgentConfig {
                         id: "helper".to_string(),
+                        read_only: false,
                         name: "Helper".to_string(),
                         description: "Helps".to_string(),
                         prompt: "Help.".to_string(),
