@@ -513,6 +513,21 @@ pub async fn begin(db: &LocalDb, project_id: &str, branch: &str) -> Result<i64, 
     }).await.map_err(|e| e.to_string())
 }
 
+pub(crate) async fn claim_recovery(
+    db: &LocalDb,
+    project: &str,
+    branch: &str,
+    ticket: i64,
+) -> Result<bool, String> {
+    let (project, branch) = (project.to_string(), branch.to_string());
+    db.write(move |conn| {
+        let (project, branch) = (project.clone(), branch.clone());
+        Box::pin(async move { claim(conn, &project, &branch, ticket).await })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
 async fn claim(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,

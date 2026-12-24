@@ -120,6 +120,7 @@ pub struct PreparationRequest {
     pub write_replay: Option<crate::callback::write_replay::WriteReplayProbe>,
     pub(crate) deadline: Option<std::time::Instant>,
     pub(crate) expected_head: Option<String>,
+    pub(crate) recovery_base: Option<String>,
     pub(crate) explicit_cost: Option<super::replay_cost::ExplicitCost>,
     pub beside_run_batches: bool,
     pub(crate) carry_policy: CarryPolicy,
@@ -173,6 +174,7 @@ impl PreparationRequest {
             write_replay: None,
             deadline: None,
             expected_head: None,
+            recovery_base: None,
             explicit_cost: None,
             beside_run_batches: false,
             carry_policy: CarryPolicy::Always,
@@ -813,6 +815,16 @@ pub async fn held_by_parent_conflict(
             parent_destination,
         },
     ))
+}
+
+pub(crate) fn regenerate_rules_at(
+    config: &crate::config::project_source_context::ProjectSourceContext,
+    jj: &cairn_core_base::jj::JjEnv,
+    store: &Path,
+    base: &str,
+) -> crate::orchestrator::landing::RegenerateRules {
+    use crate::orchestrator::landing::{landing_settings_at, RegenerateRules};
+    RegenerateRules::from_settings(&landing_settings_at(&config.source(), jj, store, base))
 }
 
 pub async fn prepare_branch(
@@ -2037,7 +2049,7 @@ impl Settlement {
 
 enum SettleOutcome {
     Settle(Settlement),
-    Pending,
+    Pending { regenerable_only: bool },
     None,
     TimedOut,
 }
@@ -2417,6 +2429,16 @@ impl Context<'_> {
         .is_some();
         self.refuse_fenced(&guard, &[branch]).await?;
         let relationship = self.relationship().await?;
+        if request.recovery_base.is_some()
+            && relationship.base_branch != relationship.project_default
+        {
+            return Err(PreparationRefusal::Moved {
+                what: format!(
+                    "the PR target {} is no longer the project default",
+                    relationship.base_branch
+                ),
+            });
+        }
         if !merge_mode {
             crate::execution::contribution_branch::refuse_replay(
                 self.db,
@@ -2445,6 +2467,13 @@ impl Context<'_> {
             .pin_session_base(guard, &relationship, snapshot)
             .await?;
         let coordinate = snapshot.coordinate().clone();
+        if let Some(expected) = &request.recovery_base {
+            if *expected != coordinate.base {
+                return Err(PreparationRefusal::Moved {
+                    what: format!("the target moved from {expected} to {}", coordinate.base),
+                });
+            }
+        }
         if let Some(expected) = &request.expected_head {
             if *expected != coordinate.head {
                 drop(guard);
@@ -3061,33 +3090,47 @@ impl Context<'_> {
                         SettleOutcome::Settle(settlement) => {
                             return Ok(Attempt::Settle(settlement))
                         }
-                        SettleOutcome::Pending => {
+                        SettleOutcome::Pending { regenerable_only }
+                            if coordinate.base_branch == relationship.project_default =>
+                        {
                             let _notification_gate = self.merge_queue_gate(&relationship).await?;
                             self.refuse_merge_queue_hold(&relationship).await?;
                             let paths = diagnostic.conflicting_paths();
-                            if let Err(error) = crate::orchestrator::conflict_wake::observe_ordered(
-                                self.orch,
-                                self.db,
-                                crate::orchestrator::conflict_wake::Observation {
-                                    project_id: &request.project_id,
-                                    branch,
-                                    source_head: &coordinate.head,
-                                    base_head: &coordinate.base,
-                                    paths: &paths,
-                                    detail: Some(REGENERABLE_CONFLICT_DETAIL),
-                                },
-                                self.observation_ticket
-                                    .load(std::sync::atomic::Ordering::SeqCst),
-                            )
-                            .await
-                            {
-                                log::warn!("regenerable conflict wake for `{branch}`: {error}");
+                            let ticket = self
+                                .observation_ticket
+                                .load(std::sync::atomic::Ordering::SeqCst);
+                            if !regenerable_only {
+                                crate::orchestrator::conflict_wake::observe_ordered(
+                                    self.orch,
+                                    self.db,
+                                    crate::orchestrator::conflict_wake::Observation {
+                                        project_id: &request.project_id,
+                                        branch,
+                                        source_head: &coordinate.head,
+                                        base_head: &coordinate.base,
+                                        paths: &paths,
+                                        detail: None,
+                                    },
+                                    ticket,
+                                )
+                                .await
+                                .map_err(PreparationRefusal::Repository)?;
                             }
-                            super::regenerate::request_owner_preparation(
+                            super::regenerate::schedule_recovery(
                                 self.orch,
-                                &request.project_id,
-                                branch,
-                                &coordinate.base,
+                                self.shared_db.clone(),
+                                (
+                                    self.store.clone(),
+                                    request.project_id.clone(),
+                                    branch.to_string(),
+                                ),
+                                super::regenerate::Recovery {
+                                    target: coordinate.base_branch.clone(),
+                                    source: coordinate.head.clone(),
+                                    base: coordinate.base.clone(),
+                                    paths: paths.clone(),
+                                    ticket,
+                                },
                             );
                             return Err(PreparationRefusal::RegenerationPending(Box::new(
                                 BaseConflict {
@@ -3103,6 +3146,7 @@ impl Context<'_> {
                                 },
                             )));
                         }
+                        SettleOutcome::Pending { .. } => {}
                         SettleOutcome::TimedOut => {
                             log::warn!(
                                 "declared merge plan for `{branch}` timed out at {}:{}; \
@@ -3882,7 +3926,10 @@ impl Context<'_> {
     ) -> Result<(JjStoreGuard, cairn_core_base::jj::BranchAdvanceSnapshot), PreparationRefusal>
     {
         let request = self.request;
-        if request.exact_destination.is_some() || !request.purpose.actionable() {
+        if request.exact_destination.is_some()
+            || request.recovery_base.is_some()
+            || !request.purpose.actionable()
+        {
             return Ok((guard, snapshot));
         }
         let coordinate = snapshot.coordinate().clone();
@@ -3975,6 +4022,7 @@ impl Context<'_> {
         let unconditional = timeout_class || batch_hold;
         if request.purpose != PreparationPurpose::OwnerCommit
             || request.explicit_replay
+            || request.recovery_base.is_some()
             || !(unconditional || merge_conflict)
         {
             return Err(refusal);
@@ -4999,7 +5047,9 @@ impl Context<'_> {
                         regenerable,
                     })
                 } else {
-                    SettleOutcome::Pending
+                    SettleOutcome::Pending {
+                        regenerable_only: true,
+                    }
                 });
             }
         }
@@ -5012,7 +5062,9 @@ impl Context<'_> {
                 .await?
             {
                 DeclaredOutcome::Plan(_) if regenerable.is_some() && !actionable => {
-                    SettleOutcome::Pending
+                    SettleOutcome::Pending {
+                        regenerable_only: false,
+                    }
                 }
                 DeclaredOutcome::Plan(edits) => SettleOutcome::Settle(Settlement {
                     declared: Some(Arc::new(edits)),
@@ -5032,16 +5084,8 @@ impl Context<'_> {
         let budget = self.compute_allowance(self.compute_budget);
         let jj = budget.scope(&self.jj.at_operation(&coordinate.operation));
         let (store, base) = (self.store.clone(), coordinate.base.clone());
-        let read = tokio::task::spawn_blocking(move || {
-            crate::orchestrator::landing::RegenerateRules::from_settings(
-                &crate::orchestrator::landing::landing_settings_at(
-                    &config.source(),
-                    &jj,
-                    &store,
-                    &base,
-                ),
-            )
-        });
+        let read =
+            tokio::task::spawn_blocking(move || regenerate_rules_at(&config, &jj, &store, &base));
         let result = match budget.duration() {
             Some(duration) => tokio::time::timeout(duration, read).await,
             None => Ok(read.await),
@@ -5651,6 +5695,9 @@ impl Context<'_> {
         .await
         {
             log::warn!("close clean episode for branch {}: {error}", request.branch);
+        }
+        if request.recovery_base.is_some() {
+            return;
         }
         let note = build_preparation_clean_note(
             &request.branch,
@@ -6336,10 +6383,6 @@ fn short(commit: &str) -> &str {
 fn clean_delivery_key(project_id: &str, branch: &str, job_id: &str, base_commit: &str) -> String {
     format!("prepare:{project_id}:{branch}:{job_id}:clean:{base_commit}")
 }
-
-const REGENERABLE_CONFLICT_DETAIL: &str = "All conflicting paths are declared regenerable. Cairn \
-     has started your branch's preparation, which regenerates them; no manual merge of these \
-     outputs is needed.";
 
 fn sharer_conflict_delivery_key(
     project_id: &str,

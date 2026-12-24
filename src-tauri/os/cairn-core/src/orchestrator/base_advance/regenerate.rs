@@ -1821,49 +1821,168 @@ pub(crate) async fn candidate_job(
     })
 }
 
-pub(crate) fn request_owner_preparation(
-    orch: &Orchestrator,
-    project_id: &str,
-    branch: &str,
-    base_commit: &str,
-) {
-    static REQUESTED: LazyLock<Mutex<HashSet<(String, String, String)>>> =
-        LazyLock::new(Default::default);
-    let key = (
-        project_id.to_string(),
-        branch.to_string(),
-        base_commit.to_string(),
-    );
-    if !REQUESTED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key.clone())
-    {
-        return;
-    }
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let orch = orch.clone();
-    cairn_common::task::spawn_on(&runtime, async move {
-        use super::preparation::{prepare_branch, PreparationPurpose, PreparationRequest};
-        let (project_id, branch, _) = &key;
-        let request = PreparationRequest::new(
-            project_id.clone(),
-            branch.clone(),
-            None,
-            PreparationPurpose::OwnerCommit,
-        );
-        if let Err(refusal) = prepare_branch(&orch, request).await {
-            log::info!(
-                "the owner preparation a capture asked for on `{branch}` did not install: {refusal}"
-            );
-            REQUESTED
+#[derive(Clone)]
+pub(crate) struct Recovery {
+    pub(crate) target: String,
+    pub(crate) source: String,
+    pub(crate) base: String,
+    pub(crate) paths: Vec<String>,
+    pub(crate) ticket: i64,
+}
+
+type RecoveryKey = (PathBuf, String, String);
+type RecoverySender = tokio::sync::watch::Sender<Recovery>;
+static RECOVERIES: LazyLock<Mutex<HashMap<RecoveryKey, RecoverySender>>> =
+    LazyLock::new(Default::default);
+
+struct RecoverySlot(Option<RecoveryKey>);
+
+impl Drop for RecoverySlot {
+    fn drop(&mut self) {
+        if let Some(key) = self.0.take() {
+            RECOVERIES
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
         }
+    }
+}
+
+async fn current_recovery(key: &RecoveryKey, recovery: &Recovery) -> bool {
+    let (store, _, branch) = key;
+    let source = cairn_vcs::resolve_coordinate(store, branch).await;
+    let base = cairn_vcs::resolve_coordinate(store, &recovery.target).await;
+    source.ok().as_deref() == Some(recovery.source.as_str())
+        && base.ok().as_deref() == Some(recovery.base.as_str())
+}
+
+pub(crate) fn schedule_recovery(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    key: RecoveryKey,
+    recovery: Recovery,
+) {
+    use std::collections::hash_map::Entry;
+    let mut rx = {
+        let mut active = RECOVERIES.lock().unwrap_or_else(|e| e.into_inner());
+        match active.entry(key.clone()) {
+            Entry::Occupied(slot) => {
+                slot.get().send_if_modified(|latest| {
+                    if recovery.ticket <= latest.ticket {
+                        return false;
+                    }
+                    let moved = recovery.source != latest.source
+                        || recovery.base != latest.base
+                        || recovery.target != latest.target;
+                    *latest = recovery;
+                    moved
+                });
+                return;
+            }
+            Entry::Vacant(slot) => {
+                let (tx, rx) = tokio::sync::watch::channel(recovery);
+                slot.insert(tx);
+                rx
+            }
+        }
+    };
+    let orch = orch.clone();
+    let mut guard = RecoverySlot(Some(key.clone()));
+    cairn_common::task::spawn(async move {
+        loop {
+            let recovery = rx.borrow_and_update().clone();
+            let retry = match recover_conflict(&orch, &db, &key, &recovery).await {
+                Ok(retry) => retry,
+                Err(error) => {
+                    log::warn!("background conflict recovery for {}: {error}", key.2);
+                    None
+                }
+            };
+            if let Some(delay) = retry {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {},
+                    _ = rx.changed() => {},
+                }
+                continue;
+            }
+            let mut active = RECOVERIES.lock().unwrap_or_else(|e| e.into_inner());
+            if rx.borrow().ticket == recovery.ticket {
+                active.remove(&key);
+                guard.0.take();
+                break;
+            }
+        }
     });
+}
+
+fn cooldown_delay(retry_at: i64) -> Duration {
+    let now = chrono::Utc::now().timestamp();
+    Duration::from_secs(retry_at.saturating_sub(now).max(1) as u64)
+}
+
+async fn recover_conflict(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    key: &RecoveryKey,
+    recovery: &Recovery,
+) -> Result<Option<Duration>, String> {
+    use super::preparation::{
+        prepare_branch, BusyReason, PreparationPurpose, PreparationRefusal, PreparationRequest,
+    };
+    use crate::orchestrator::conflict_wake;
+    let (_, project, branch) = key;
+    if !current_recovery(key, recovery).await
+        || !conflict_wake::claim_recovery(db, project, branch, recovery.ticket).await?
+    {
+        return Ok(None);
+    }
+    let mut request =
+        PreparationRequest::new(project, branch, None, PreparationPurpose::OwnerCommit);
+    request.target_override = Some(recovery.target.clone());
+    request.expected_head = Some(recovery.source.clone());
+    request.recovery_base = Some(recovery.base.clone());
+    let detail = match prepare_branch(orch, request).await {
+        Ok(prepared) if prepared.advanced => return Ok(None),
+        Err(PreparationRefusal::Busy(BusyReason::Regenerating(_))) => {
+            let _ = wait_for_settle(db, project, branch, None).await;
+            return Ok(Some(Duration::ZERO));
+        }
+        Err(PreparationRefusal::Cooldown { retry_at, .. }) => {
+            return Ok(Some(cooldown_delay(retry_at)));
+        }
+        Err(PreparationRefusal::Busy(BusyReason::RunBatch(_))) => {
+            return Ok(Some(Duration::from_secs(30)));
+        }
+        Err(PreparationRefusal::Busy(
+            BusyReason::StoreLock { .. } | BusyReason::Reservation(_),
+        )) => {
+            return Ok(Some(Duration::from_secs(5)));
+        }
+        Err(PreparationRefusal::Moved { .. } | PreparationRefusal::AlreadyPublished) => {
+            return Ok(None)
+        }
+        Ok(_) => "Background preparation did not advance the branch.".to_string(),
+        Err(refusal) => {
+            format!("Background preparation could not recover this conflict: {refusal}.")
+        }
+    };
+    if current_recovery(key, recovery).await {
+        conflict_wake::observe_ordered(
+            orch,
+            db,
+            conflict_wake::Observation {
+                project_id: project,
+                branch,
+                source_head: &recovery.source,
+                base_head: &recovery.base,
+                paths: &recovery.paths,
+                detail: Some(&detail),
+            },
+            recovery.ticket,
+        )
+        .await?;
+    }
+    Ok(None)
 }
 
 struct FleetRunner;

@@ -1,8 +1,14 @@
 use super::conflict::{SourceConflictReport, SourceConflicts, StoreView};
+use super::snapshot::ConflictObservation;
+use crate::orchestrator::{
+    base_advance::{load_project_default_branch, preparation, regenerate},
+    conflict_wake, Orchestrator,
+};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -422,24 +428,84 @@ fn compute_probe(view: &StoreView, source: &str, base: &str) -> CachedProbe {
     }
 }
 
-pub(crate) async fn observe(
-    orch: &crate::orchestrator::Orchestrator,
+async fn regenerable_only(
+    orch: &Orchestrator,
     db: &LocalDb,
-    observation: crate::orchestrator::conflict_wake::Observation<'_>,
-    probe: &CachedProbe,
-    provider_conflicting: bool,
-    ticket: i64,
+    store: &Path,
+    observation: &ConflictObservation,
+) -> bool {
+    if !matches!(
+        load_project_default_branch(db, &orch.config_dir, &observation.project_id).await,
+        Ok(Some(default)) if default == observation.target
+    ) {
+        return false;
+    }
+    let Ok(config) = crate::config::project_source_context::ProjectSourceContext::load_in(
+        db,
+        &orch.config_dir,
+        &observation.project_id,
+    )
+    .await
+    else {
+        return false;
+    };
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir)
+        .with_operation_budget(Duration::from_secs(5));
+    let (store, base) = (store.to_path_buf(), observation.base.clone());
+    let read = tokio::task::spawn_blocking(move || {
+        preparation::regenerate_rules_at(&config, &jj, &store, &base)
+    });
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), read).await,
+        Ok(Ok(rules)) if observation.probe.paths.iter().all(|path| rules.covers(path))
+    )
+}
+
+pub(crate) async fn observe(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    observed: &ConflictObservation,
+    store: &Path,
 ) -> Result<(), String> {
+    let probe = &observed.probe;
     if probe.native_unknown.is_some() || probe.base_conflicted {
         return Ok(());
     }
+    let observation = conflict_wake::Observation {
+        project_id: &observed.project_id,
+        branch: &observed.branch,
+        source_head: &observed.source,
+        base_head: &observed.base,
+        paths: &probe.paths,
+        detail: probe.detail.as_deref(),
+    };
+    let ticket = observed.ticket;
     if probe.outcome == ProbeOutcome::Conflicting && !probe.paths.is_empty() {
-        crate::orchestrator::conflict_wake::observe_ordered(orch, db, observation, ticket).await
-    } else if provider_conflicting {
-        crate::orchestrator::conflict_wake::observe_ordered(
+        if regenerable_only(orch, db, store, observed).await {
+            regenerate::schedule_recovery(
+                orch,
+                db.clone(),
+                (
+                    store.to_path_buf(),
+                    observed.project_id.clone(),
+                    observed.branch.clone(),
+                ),
+                regenerate::Recovery {
+                    target: observed.target.clone(),
+                    source: observed.source.clone(),
+                    base: observed.base.clone(),
+                    paths: probe.paths.clone(),
+                    ticket,
+                },
+            );
+            return Ok(());
+        }
+        conflict_wake::observe_ordered(orch, db, observation, ticket).await
+    } else if observed.provider_conflicting {
+        conflict_wake::observe_ordered(
             orch,
             db,
-            crate::orchestrator::conflict_wake::Observation {
+            conflict_wake::Observation {
                 paths: &[],
                 detail: Some(
                     "The provider reports a conflict; conflict paths could not be computed.",
@@ -450,7 +516,7 @@ pub(crate) async fn observe(
         )
         .await
     } else if probe.outcome == ProbeOutcome::Clean {
-        crate::orchestrator::conflict_wake::clean_ordered(
+        conflict_wake::clean_ordered(
             orch,
             db,
             observation.project_id,

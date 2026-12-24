@@ -210,22 +210,8 @@ impl ConflictObservation {
             Ok(None) => {}
             Ok(Some(_)) | Err(_) => return,
         }
-        if let Err(error) = crate::merge_requests::conflict_probe::observe(
-            orch,
-            &db,
-            crate::orchestrator::conflict_wake::Observation {
-                project_id: &self.project_id,
-                branch: &self.branch,
-                source_head: &self.source,
-                base_head: &self.base,
-                paths: &self.probe.paths,
-                detail: self.probe.detail.as_deref(),
-            },
-            &self.probe,
-            self.provider_conflicting,
-            self.ticket,
-        )
-        .await
+        if let Err(error) =
+            crate::merge_requests::conflict_probe::observe(orch, &db, self, &store).await
         {
             log::warn!("PR conflict observation failed: {error}");
         }

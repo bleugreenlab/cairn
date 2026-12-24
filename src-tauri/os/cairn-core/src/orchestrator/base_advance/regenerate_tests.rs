@@ -255,6 +255,270 @@ async fn settled(h: &Harness) -> regenerate::Regeneration {
         .expect("a regeneration was recorded")
 }
 
+async fn pr_conflict(h: &Harness) -> crate::merge_requests::snapshot::ConflictObservation {
+    use crate::merge_requests::{
+        conflict::StoreView,
+        conflict_probe::{cached_probe, ProbeOutcome},
+        snapshot::ConflictObservation,
+    };
+    let repo_path = h.repo.to_string_lossy().into_owned();
+    let view = StoreView::capture(&h.orch.jj_binary_path, &h.orch.config_dir, &repo_path);
+    let source = h.tip(BRANCH);
+    let base = h.tip("main");
+    let probe = cached_probe(&h.db, PROJECT, BRANCH, &source, &base, &view)
+        .await
+        .unwrap();
+    assert_eq!(probe.outcome, ProbeOutcome::Conflicting);
+    ConflictObservation {
+        project_id: PROJECT.into(),
+        repo_path,
+        branch: BRANCH.into(),
+        target: "main".into(),
+        source,
+        base,
+        probe,
+        provider_conflicting: false,
+        ticket: crate::orchestrator::conflict_wake::begin(&h.db, PROJECT, BRANCH)
+            .await
+            .unwrap(),
+        verified: Default::default(),
+        verification_runs: Default::default(),
+    }
+}
+
+async fn episode_count(h: &Harness) -> i64 {
+    h.db.query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn wait_until_recorded(h: &Harness) {
+    tokio::time::timeout(SETTLE, async {
+        while regenerate::latest(&h.db, PROJECT, BRANCH)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the PR observation scheduled regeneration");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn pr_probe_recovers_generated_conflicts_without_a_conflict_wake() {
+    use super::preparation::tests::JOB;
+    let h = harness_or_skip!("pr-probe-generated.db");
+    diverge(&h, false);
+    let origin = with_origin(&h);
+    open_pull_request(&h).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fake = Fake::install(
+        &h,
+        Some(gate.clone()),
+        vec![Plan::Pass("fresh from the probe\n")],
+    );
+    let observation = pr_conflict(&h).await;
+    assert_eq!(observation.probe.paths, ["out.gen"]);
+    futures_util::future::join_all((0..6).map(|_| observation.settle(&h.orch, JOB))).await;
+    wait_until_recorded(&h).await;
+    assert_eq!(episode_count(&h).await, 0);
+    assert!(h
+        .messages()
+        .await
+        .iter()
+        .all(|(message, _)| !message.contains("conflicts with its base")));
+    gate.add_permits(1);
+    let row = settled(&h).await;
+    assert_eq!(row.state, regenerate::SUCCEEDED);
+    assert_eq!(fake.runs(), 1);
+    assert_eq!(show(&h, &h.tip(BRANCH), "out.gen"), "fresh from the probe");
+    reaches_origin(&h, &origin).await;
+    assert_eq!(episode_count(&h).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn pr_probe_keeps_only_the_latest_base_while_regeneration_holds_the_branch() {
+    use super::preparation::tests::JOB;
+    let h = harness_or_skip!("pr-probe-advancing-base.db");
+    diverge(&h, false);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fake = Fake::install(
+        &h,
+        Some(gate.clone()),
+        vec![Plan::Fresh, Plan::Pass("fresh at latest base\n")],
+    );
+    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    wait_until_recorded(&h).await;
+    let first = regenerate::latest(&h.db, PROJECT, BRANCH)
+        .await
+        .unwrap()
+        .unwrap();
+    h.advance_main("out.gen", "next output from main\n");
+    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    let latest_base = h.advance_main("out.gen", "latest output from main\n");
+    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    assert_eq!(
+        regenerate::latest(&h.db, PROJECT, BRANCH)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        first.id
+    );
+    assert_eq!(episode_count(&h).await, 0);
+    gate.add_permits(2);
+    tokio::time::timeout(SETTLE, async {
+        loop {
+            let row = regenerate::latest(&h.db, PROJECT, BRANCH)
+                .await
+                .unwrap()
+                .unwrap();
+            if row.id != first.id && !row.holds() {
+                assert_eq!(row.base_commit, latest_base);
+                assert_eq!(row.state, regenerate::SUCCEEDED);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("only the newest probe runs after the hold releases");
+    assert_eq!(fake.runs(), 2);
+    assert_eq!(episode_count(&h).await, 0);
+    assert_eq!(show(&h, &h.tip(BRANCH), "out.gen"), "fresh at latest base");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn pr_probe_does_not_retry_preparation_during_cooldown() {
+    use super::preparation::tests::JOB;
+    let h = harness_or_skip!("pr-probe-cooldown.db");
+    diverge(&h, false);
+    let observation = pr_conflict(&h).await;
+    super::record_reconcile_timeout(
+        &h.db,
+        PROJECT,
+        &h.store,
+        BRANCH,
+        &observation.source,
+        &observation.base,
+        "reconcile_timeout: injected",
+    )
+    .await
+    .unwrap();
+
+    let sequence = || async {
+        h.db.query_opt_i64(
+            "SELECT sequence FROM branch_conflict_clock WHERE project_id=?1 AND branch=?2",
+            (PROJECT, BRANCH),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    observation.settle(&h.orch, JOB).await;
+    let prepared = tokio::time::timeout(SETTLE, async {
+        loop {
+            let sequence = sequence().await;
+            if sequence >= observation.ticket + 2 {
+                break sequence;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("background preparation reached the cooldown after taking its reservation");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(sequence().await, prepared);
+    assert_eq!(episode_count(&h).await, 0);
+    assert!(regenerate::latest(&h.db, PROJECT, BRANCH)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn pr_probe_keeps_the_conflict_wake_for_mixed_paths() {
+    use super::preparation::tests::JOB;
+    let h = harness_or_skip!("pr-probe-mixed.db");
+    diverge(&h, true);
+    let observation = pr_conflict(&h).await;
+    assert_eq!(observation.probe.paths, ["out.gen", "shared.txt"]);
+    observation.settle(&h.orch, JOB).await;
+    assert_eq!(episode_count(&h).await, 1);
+    assert!(h
+        .messages()
+        .await
+        .iter()
+        .any(|(message, _)| message.contains("Conflicting paths: out.gen, shared.txt.")));
+    assert!(regenerate::latest(&h.db, PROJECT, BRANCH)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn pr_probe_background_regeneration_failure_notifies_the_owner() {
+    use super::preparation::tests::JOB;
+    let h = harness_or_skip!("pr-probe-regenerate-failure.db");
+    diverge(&h, false);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fake = Fake::install(&h, Some(gate.clone()), vec![Plan::Fail(3)]);
+    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    wait_until_recorded(&h).await;
+    gate.add_permits(1);
+    let row = settled(&h).await;
+    assert_eq!(row.state, regenerate::FAILED);
+    let notes = tokio::time::timeout(SETTLE, async {
+        loop {
+            let notes = h.messages().await;
+            if notes
+                .iter()
+                .any(|(text, _)| text.contains("regeneration failed"))
+            {
+                break notes;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the failure was delivered to the owner");
+    let failures: Vec<_> = notes
+        .iter()
+        .filter(|(message, _)| message.contains("regeneration failed"))
+        .collect();
+    assert_eq!(failures.len(), 1, "{notes:?}");
+    assert!(failures[0].0.contains("exit 3"));
+    assert_eq!(fake.runs(), 1);
+    assert_eq!(episode_count(&h).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn pr_probe_never_takes_regeneration_rules_from_the_source() {
+    use super::preparation::tests::JOB;
+    let h = harness_or_skip!("pr-probe-source-rules.db");
+    h.advance_main("out.gen", "main's output\n");
+    h.commit(&h.branch_ws, BRANCH, "out.gen", "branch's output\n");
+    std::fs::create_dir_all(h.branch_ws.join(".cairn")).unwrap();
+    h.commit(&h.branch_ws, BRANCH, ".cairn/config.yaml", CONFIG);
+    let observation = pr_conflict(&h).await;
+    assert_eq!(observation.probe.paths, ["out.gen"]);
+    observation.settle(&h.orch, JOB).await;
+    assert_eq!(episode_count(&h).await, 1);
+    assert!(regenerate::latest(&h.db, PROJECT, BRANCH)
+        .await
+        .unwrap()
+        .is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_regenerable_conflict_lands_the_branch_side_and_one_batch_regenerates_it() {
@@ -581,13 +845,7 @@ async fn a_capture_never_takes_a_side_and_asks_for_the_owner_replay() {
         .to_string()
         .contains("waiting on regeneration of `out.gen`"));
     assert_eq!(pending.head, before, "the capture installed nothing");
-    assert_eq!(
-        h.db.query_opt_i64("SELECT COUNT(*) FROM branch_conflict_episodes", ())
-            .await
-            .unwrap(),
-        Some(1),
-        "the capture's regenerable conflict opened the owner's episode"
-    );
+    assert_eq!(episode_count(&h).await, 0);
 
     let row = tokio::time::timeout(SETTLE, async {
         loop {
@@ -600,6 +858,7 @@ async fn a_capture_never_takes_a_side_and_asks_for_the_owner_replay() {
     .await
     .expect("the owner replay ran");
     assert_eq!(row.state, regenerate::SUCCEEDED, "{row:?}");
+    assert_eq!(episode_count(&h).await, 0);
     assert_eq!(fake.runs(), 1);
     assert_eq!(show(&h, &h.tip(BRANCH), "out.gen"), "captured");
 }
