@@ -15,6 +15,8 @@ const BLOB_CACHE_CAPACITY: usize = 256 * 1024 * 1024;
 const QUERY_BLOB_BYTE_CAPACITY: usize = 512 * 1024 * 1024;
 const SYMLINK_MODE: u16 = 0o120000;
 
+pub type SharedOverlayEntry = (String, Arc<[u8]>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileRecord {
     blob_sha: String,
@@ -345,12 +347,12 @@ impl ProjectOverlay {
         })
     }
 
-    fn load_entries(
+    fn load_entries_shared(
         &self,
         entries: &[ContentEntry],
         limits: &ObjectReadLimits,
         capacity: usize,
-    ) -> Result<Vec<(String, Vec<u8>)>, ObjectReadError> {
+    ) -> Result<Vec<SharedOverlayEntry>, ObjectReadError> {
         let store = ObjectStore::new(&self.repository_path, None)
             .map_err(|error| ObjectReadError::InvalidPath(error.to_string()))?;
         let mut budget = QueryByteBudget::new(limits);
@@ -360,7 +362,7 @@ impl ProjectOverlay {
             .map(|entry| {
                 let bytes = self.blobs.get_or_read(&entry.oid, &store, limits)?;
                 budget.bytes(bytes.len())?;
-                Ok((entry.path.clone(), bytes.to_vec()))
+                Ok((entry.path.clone(), bytes))
             })
             .collect()
     }
@@ -523,11 +525,25 @@ impl ProjectOverlayRegistry {
         entries: &[ContentEntry],
         limits: &ObjectReadLimits,
     ) -> Result<Vec<(String, Vec<u8>)>, ObjectReadError> {
+        Ok(self
+            .load_entries_shared(project_id, repository_path, entries, limits)?
+            .into_iter()
+            .map(|(path, bytes)| (path, bytes.to_vec()))
+            .collect())
+    }
+
+    pub fn load_entries_shared(
+        &self,
+        project_id: &str,
+        repository_path: &Path,
+        entries: &[ContentEntry],
+        limits: &ObjectReadLimits,
+    ) -> Result<Vec<SharedOverlayEntry>, ObjectReadError> {
         let capacity = QUERY_BLOB_BYTE_CAPACITY;
         #[cfg(any(test, feature = "test-utils"))]
         let capacity = self.query_capacity.unwrap_or(capacity);
         let state = self.state(project_id, repository_path);
-        let result = state.load_entries(entries, limits, capacity);
+        let result = state.load_entries_shared(entries, limits, capacity);
         let diagnostics = state.blobs.diagnostics();
         tracing::debug!(
             project_id,
@@ -734,6 +750,76 @@ mod tests {
         );
         assert_eq!(bypass.diagnostics().oversize_rejections, 1);
         assert_eq!(bypass.diagnostics().resident_bytes, 0);
+    }
+
+    #[test]
+    fn shared_loader_reuses_cached_blobs_and_preserves_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        write_file(repo, "a.rs", b"ab");
+        write_file(repo, "b.rs", b"cd");
+        let commit = commit_all(repo, "blobs");
+        let registry = ProjectOverlayRegistry::with_query_capacity(3);
+        let mut limits = ObjectReadLimits {
+            max_blob_bytes: None,
+            ..ObjectReadLimits::default()
+        };
+        let entries = registry
+            .entries("project", repo, &commit, &commit, "", &limits)
+            .unwrap();
+        let shared = registry
+            .load_entries_shared("project", repo, &entries, &limits)
+            .unwrap();
+        let owned = registry
+            .load_entries("project", repo, &entries, &limits)
+            .unwrap();
+        let state = registry.state("project", repo);
+        for ((entry, (path, bytes)), (owned_path, owned_bytes)) in
+            entries.iter().zip(&shared).zip(&owned)
+        {
+            assert!(Arc::ptr_eq(
+                bytes,
+                &state.blobs.lru.get(&entry.oid).unwrap()
+            ));
+            assert_eq!(path, owned_path);
+            assert_eq!(bytes.as_ref(), owned_bytes.as_slice());
+        }
+
+        let assert_load_error = |limits: &ObjectReadLimits, expected| {
+            assert_eq!(
+                registry
+                    .load_entries_shared("project", repo, &entries, limits)
+                    .unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                registry
+                    .load_entries("project", repo, &entries, limits)
+                    .unwrap_err(),
+                expected
+            );
+        };
+        limits.max_blob_bytes = Some(2);
+        assert_load_error(
+            &limits,
+            ObjectReadError::AggregateBlobLimitExceeded { size: 4, limit: 3 },
+        );
+        limits.max_blob_bytes = Some(1);
+        assert_load_error(
+            &limits,
+            ObjectReadError::BlobLimitExceeded { size: 2, limit: 1 },
+        );
+        limits.max_entries = Some(1);
+        assert!(matches!(
+            registry.entries("project", repo, &commit, &commit, "", &limits),
+            Err(ObjectReadError::EntryLimitExceeded { .. })
+        ));
+        limits.deadline = Instant::now() - Duration::from_millis(1);
+        assert_load_error(&limits, ObjectReadError::DeadlineExceeded);
+        limits.deadline = Instant::now() + Duration::from_secs(1);
+        limits.cancellation.store(true, Ordering::Relaxed);
+        assert_load_error(&limits, ObjectReadError::Cancelled);
     }
 
     #[test]

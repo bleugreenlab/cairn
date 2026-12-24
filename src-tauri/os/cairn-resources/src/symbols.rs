@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use cairn_common::query::QueryParam;
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::symbols::nav::{query as symbol_query, NavProjection, SymbolOp};
+use cairn_core::symbols::engine::lang_for_path;
+use cairn_core::symbols::nav::{query as symbol_query, query_bytes, NavProjection, SymbolOp};
 use cairn_core_base::storage::RowExt;
 
 use super::common::{load_node_job, parse_optional_usize_param, read_resource, NodeCoordinate};
@@ -62,15 +63,6 @@ pub(crate) async fn read_node_symbols(
             Ok(resolution) => resolution,
             Err(error) => return Err(format!("instance unavailable — {error}")),
         };
-    let service = match cairn_core_base::git::object_read::ObjectReadService::for_request(
-        resolution.object_repository_path.clone(),
-        resolution.commit_id.clone(),
-        String::new(),
-        reader,
-    ) {
-        Ok(service) => service,
-        Err(error) => return Err(error),
-    };
     let Some(symbol) = symbol else {
         return Ok("append a symbol name, e.g. `/IssueStatus`".to_string());
     };
@@ -78,46 +70,46 @@ pub(crate) async fn read_node_symbols(
         Ok(query) => query,
         Err(error) => return Err(error),
     };
-    let entries = match orch.project_overlays().entries(
-        &resolution.project_id,
-        &resolution.object_repository_path,
-        &resolution.default_commit_id,
-        service.commit_id(),
-        "",
-        service.limits(),
-    ) {
-        Ok(entries) => entries,
-        Err(error) => return Err(error.to_string()),
-    };
-    let entries = match cairn_core::symbols::walk::select_entries(
-        entries,
-        |entry| entry.path.as_str(),
-        glob.as_deref(),
-    ) {
-        Ok(entries) => entries,
-        Err(error) => return Err(error),
-    };
-    let files = match orch.project_overlays().load_entries(
-        &resolution.project_id,
-        &resolution.object_repository_path,
-        &entries,
-        service.limits(),
-    ) {
-        Ok(files) => files,
-        Err(error) => return Err(error.to_string()),
-    };
-    let texts = files
-        .into_iter()
-        .filter_map(|(path, bytes)| String::from_utf8(bytes).ok().map(|text| (path, text)))
-        .collect::<Vec<_>>();
-    let body = cairn_core::symbols::nav::query_texts(&texts, op, symbol, None, &projection).body;
-    if job.branch.is_some() {
+    let overlays = orch.project_overlays().clone();
+    let symbol = symbol.to_owned();
+    let provenance = job
+        .branch
+        .is_none()
+        .then(|| base_provenance(&resolution.rev, &resolution.commit_id));
+    let limits = cairn_core_base::git::object_read::read_limits_for(reader);
+    let body = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let entries = overlays
+            .entries(
+                &resolution.project_id,
+                &resolution.object_repository_path,
+                &resolution.default_commit_id,
+                &resolution.commit_id,
+                "",
+                &limits,
+            )
+            .map_err(|error| error.to_string())?;
+        let mut entries = cairn_core::symbols::walk::select_entries(
+            entries,
+            |entry| entry.path.as_str(),
+            glob.as_deref(),
+        )?;
+        entries.retain(|entry| lang_for_path(Path::new(&entry.path)).is_some());
+        let files = overlays
+            .load_entries_shared(
+                &resolution.project_id,
+                &resolution.object_repository_path,
+                &entries,
+                &limits,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(query_bytes(&files, op, &symbol, None, &projection).body)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let Some(provenance) = provenance else {
         return Ok(body);
-    }
-    Ok(format!(
-        "{}\n\n{body}",
-        base_provenance(&resolution.rev, &resolution.commit_id)
-    ))
+    };
+    Ok(format!("{provenance}\n\n{body}"))
 }
 
 fn base_provenance(rev: &str, commit_id: &str) -> String {
@@ -153,7 +145,11 @@ pub(crate) async fn read_project_symbols(
             )
         }
     };
-    dispatch(&worktree, symbol, params)
+    let symbol = symbol.map(str::to_owned);
+    let params = params.to_vec();
+    tokio::task::spawn_blocking(move || dispatch(&worktree, symbol.as_deref(), &params))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 async fn latest_run_id_for_job(

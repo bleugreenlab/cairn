@@ -96,9 +96,7 @@ pub(crate) fn render_locations_with_text_context(
     before: usize,
     after: usize,
 ) -> Rendered {
-    render_locations_with_source(hits, before, after, |path| {
-        sources.get(path).map(|source| (*source).to_string())
-    })
+    render_locations_with_source(hits, before, after, |path| sources.get(path).copied())
 }
 
 pub(crate) fn render_locations_with_context(
@@ -112,11 +110,11 @@ pub(crate) fn render_locations_with_context(
     })
 }
 
-fn render_locations_with_source(
+fn render_locations_with_source<S: AsRef<str>>(
     hits: &[LocationHit],
     before: usize,
     after: usize,
-    mut source: impl FnMut(&str) -> Option<String>,
+    mut source: impl FnMut(&str) -> Option<S>,
 ) -> Rendered {
     let mut groups: Vec<(String, Vec<&LocationHit>)> = Vec::new();
     for hit in hits {
@@ -132,7 +130,7 @@ fn render_locations_with_source(
             lines.extend(group.iter().copied().map(match_line));
             continue;
         };
-        let src_lines: Vec<&str> = src.lines().collect();
+        let src_lines: Vec<&str> = src.as_ref().lines().collect();
         let total = src_lines.len();
         let match_lines: BTreeSet<usize> = group.iter().map(|h| h.line as usize).collect();
         for hit in group {
