@@ -106,56 +106,6 @@ pub async fn complete_manifest_flow(code: &str) -> Result<ManifestResponse, Stri
         .map_err(|e| format!("Failed to parse manifest response: {e}"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn short_channel_id_uses_whole_segment() {
-        let m = create_manifest("https://example.com/hooks/abc", "http://redir", None);
-        assert_eq!(m.name, "Cairn abc");
-    }
-
-    fn required_permission(event: &str) -> Option<&'static str> {
-        match event {
-            "pull_request" | "pull_request_review" => Some("pull_requests"),
-            "check_run" | "check_suite" => Some("checks"),
-            "push" => Some("contents"),
-            "issue_comment" => Some("issues"),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn every_default_event_has_its_required_permission() {
-        let m = create_manifest("https://example.com/hooks/ch123", "http://redir", None);
-        let json = serde_json::to_value(&m).unwrap();
-        let permissions = json["default_permissions"].as_object().unwrap();
-        for event in json["default_events"].as_array().unwrap() {
-            let event = event.as_str().unwrap();
-            let permission = required_permission(event).unwrap_or_else(|| {
-                panic!("default event `{event}` has no known required permission; add it to required_permission")
-            });
-            let level = permissions.get(permission).and_then(|v| v.as_str());
-            assert!(
-                matches!(level, Some("read" | "write")),
-                "default event `{event}` requires the `{permission}` permission, manifest has {level:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn manifest_fields_are_correct() {
-        let m = create_manifest(
-            "https://example.com/hooks/ch123",
-            "http://redir",
-            Some("Bob"),
-        );
-        assert_eq!(m.hook_attributes.url, "https://example.com/hooks/ch123");
-        assert_eq!(m.redirect_url, "http://redir");
-    }
-}
-
 pub async fn start_github_connect(
     orch: &crate::internal::orchestrator::Orchestrator,
 ) -> Result<String, String> {
@@ -206,4 +156,54 @@ pub(crate) async fn store_manifest_credentials(
     orch.relay.notify_github_app_changed();
     crate::operator_requests::settings_change::close_stale_github_drafts(orch).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_channel_id_uses_whole_segment() {
+        let m = create_manifest("https://example.com/hooks/abc", "http://redir", None);
+        assert_eq!(m.name, "Cairn abc");
+    }
+
+    fn required_permission(event: &str) -> Option<&'static str> {
+        match event {
+            "pull_request" | "pull_request_review" => Some("pull_requests"),
+            "check_run" | "check_suite" => Some("checks"),
+            "push" => Some("contents"),
+            "issue_comment" => Some("issues"),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn every_default_event_has_its_required_permission() {
+        let m = create_manifest("https://example.com/hooks/ch123", "http://redir", None);
+        let json = serde_json::to_value(&m).unwrap();
+        let permissions = json["default_permissions"].as_object().unwrap();
+        for event in json["default_events"].as_array().unwrap() {
+            let event = event.as_str().unwrap();
+            let permission = required_permission(event).unwrap_or_else(|| {
+                panic!("default event `{event}` has no known required permission; add it to required_permission")
+            });
+            let level = permissions.get(permission).and_then(|v| v.as_str());
+            assert!(
+                matches!(level, Some("read" | "write")),
+                "default event `{event}` requires the `{permission}` permission, manifest has {level:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_fields_are_correct() {
+        let m = create_manifest(
+            "https://example.com/hooks/ch123",
+            "http://redir",
+            Some("Bob"),
+        );
+        assert_eq!(m.hook_attributes.url, "https://example.com/hooks/ch123");
+        assert_eq!(m.redirect_url, "http://redir");
+    }
 }
