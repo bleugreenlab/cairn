@@ -1330,7 +1330,7 @@ pub fn cancel_github_connect(orch: &Orchestrator, request_id: &str) -> Result<()
         .ok_or("This GitHub connection is no longer waiting for authorization")?;
     callback
         .send(GitHubBrowserReturn::Cancel)
-        .map_err(|_| "This GitHub connection is no longer active")
+        .map_err(|_| "This GitHub connection is no longer active".to_string())
 }
 
 async fn connect_github(
