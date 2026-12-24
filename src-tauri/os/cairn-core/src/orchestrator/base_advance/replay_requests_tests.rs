@@ -184,6 +184,70 @@ async fn an_explicit_resolved_replay_lands_past_the_bound_session_shortcut_on_it
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_printed_integration_withdrawal_repairs_the_branch_after_main_moves() {
+    let h = harness_or_skip!("withdraw_partial_integration");
+    h.commit(&h.branch_ws, BRANCH, "own.txt", "own\n");
+    h.commit(&h.branch_ws, BRANCH, "shared.txt", "original\nX\n");
+    h.advance_main("incoming.txt", "incoming\n");
+    let base = h.advance_main("shared.txt", "original\nA\n");
+    let _ = h.prepare(PreparationPurpose::OwnerCommit).await;
+    assert!(load_active_session(&h.db, BRANCH).await.unwrap().is_some());
+    std::fs::write(h.branch_ws.join("shared.txt"), "original\nA\nX\n").unwrap();
+    cairn_core_base::jj::seal(
+        &h.jj,
+        &h.branch_ws,
+        &format!("Resolve shared file\n\nIntegrates: {base}"),
+        None,
+    )
+    .unwrap();
+    let claim = h.tip(BRANCH);
+    let refusal = request_branch_replay(&h.orch, &h.db, JOB, BRANCH, None, false, None)
+        .await
+        .expect_err("the partial claim must not advance the branch");
+    assert_eq!(h.tip(BRANCH), claim);
+    assert!(refusal.contains("incoming.txt"), "{refusal}");
+
+    let live = h.advance_main("newer.txt", "newer base\n");
+    let recorded = latest_integration_refusal(&h.db, "proj-1", &h.store, BRANCH, &claim)
+        .await
+        .unwrap()
+        .expect("repair remains available after main advances");
+    let open = load_active_session(&h.db, BRANCH).await.unwrap().unwrap();
+    let printed = integration_refusal_text(&recorded, &claim, Some(&open.fingerprint()));
+    let encoded = printed
+        .lines()
+        .find(|line| line.starts_with("write("))
+        .unwrap()
+        .split_once("payload:")
+        .unwrap()
+        .1
+        .strip_suffix("}]})")
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(encoded).unwrap();
+    let withdrawal = serde_json::from_value(payload["withdraw_integration"].clone()).unwrap();
+    let answer = request_branch_replay_with_withdrawal(
+        &h.orch,
+        &h.db,
+        JOB,
+        BRANCH,
+        payload["fingerprint"].as_str(),
+        payload["resolution"] == "take-committed-tip",
+        None,
+        Some(withdrawal),
+    )
+    .await
+    .unwrap();
+    assert!(answer.contains("incoming.txt"), "{answer}");
+    let tip = h.tip(BRANCH);
+    assert!(h.is_ancestor(&live, &tip));
+    assert_eq!(show(&h, &tip, "own.txt"), "own");
+    assert_eq!(show(&h, &tip, "shared.txt"), "original\nA\nX");
+    assert_eq!(show(&h, &tip, "incoming.txt"), "incoming");
+    assert_eq!(show(&h, &tip, "newer.txt"), "newer base");
+}
+
 const SIBLING: &str = "agent/dormant";
 
 use crate::orchestrator::conflict_session::load_active_session;
@@ -779,6 +843,7 @@ async fn a_recovered_request_superseded_by_a_tip_move_returns_its_receipt() {
             expected_fingerprint: None,
             take_committed_tip: false,
             drop_incoming_reason: None,
+            withdrawal: None,
             budget: EXPLICIT_REPLAY_BUDGET,
             step_minimum: EXPLICIT_STEP_MINIMUM,
             recovered: Some(request.clone()),

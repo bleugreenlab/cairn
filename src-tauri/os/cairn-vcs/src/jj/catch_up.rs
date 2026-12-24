@@ -345,6 +345,7 @@ mod tests {
 
     struct ContentMerge {
         fx: Fixture,
+        recorded: bool,
         integrated: String,
         block: &'static str,
         expected: String,
@@ -356,6 +357,7 @@ mod tests {
     fn content_merge(bin: &str, record: bool) -> ContentMerge {
         let fx = fixture(bin);
         let block = STRUCT_BLOCK;
+        fx.commit(&["main"], "main", "revert.txt", "original\n");
         let pad = "fn pad1() {}\nfn pad2() {}\nfn pad3() {}\n";
         let trimmed = "fn trimmed() {\n    assert!(one);\n}\n";
         let full = "fn trimmed() {\n    assert!(one);\n    assert!(two);\n}\n";
@@ -371,7 +373,9 @@ mod tests {
             "lib.rs",
             &format!("fn a() {{}}\n\n{pad}\n{trimmed}"),
         );
-        let integrated = fx.commit(
+        fx.commit(&["main"], "main", "revert.txt", "base change\n");
+        fx.commit(&[BRANCH], BRANCH, "revert.txt", "base change\n");
+        let mut integrated = fx.commit(
             &["main"],
             "main",
             "lib.rs",
@@ -389,6 +393,17 @@ mod tests {
             &format!("fn a() {{}}\n\n{pad}\n{trimmed}\n{block}"),
             &description,
         );
+        fx.commit(&[BRANCH], BRANCH, "revert.txt", "original\n");
+        if record {
+            integrated = fx.commit(&["main"], "main", "second.txt", "base addition\n");
+            fx.commit_described(
+                &[BRANCH],
+                BRANCH,
+                "second.txt",
+                "base addition\n",
+                &format!("Integrate the next base\n\n{INTEGRATES_TRAILER} {integrated}"),
+            );
+        }
         fx.commit(
             &["main"],
             "main",
@@ -397,6 +412,7 @@ mod tests {
         );
         ContentMerge {
             fx,
+            recorded: record,
             integrated,
             block,
             expected: format!("fn a() {{ later(); }}\n\n{pad}\n{trimmed}\n{block}"),
@@ -405,6 +421,15 @@ mod tests {
 
     impl ContentMerge {
         fn branch_file(&self) -> String {
+            if self.recorded {
+                let reverted = text_at_revision(&self.fx.jj, &self.fx.store, BRANCH, "revert.txt")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    reverted, "original\n",
+                    "an edit made after integration is retained"
+                );
+            }
             text_at_revision(&self.fx.jj, &self.fx.store, BRANCH, "lib.rs")
                 .unwrap()
                 .unwrap()
@@ -496,6 +521,246 @@ mod tests {
             recorded.expected,
             "the struct once where the branch placed it, main's later change, the trim"
         );
+    }
+
+    fn assert_partial_integration_is_refused(merge: bool) {
+        let Some(bin) = jj_bin() else { return };
+        let fx = fixture(&bin);
+        fx.commit(&["main"], "main", "removed.txt", "remove me\n");
+        fx.commit(&["main"], "main", "updated.txt", "old\n");
+        fx.commit(&["main"], "main", "shared.txt", "fork\n");
+        fx.commit(&["main"], BRANCH, "shared.txt", "branch\n");
+        fx.commit(&[BRANCH], BRANCH, "own.txt", "branch only\n");
+        fx.commit(&["main"], "main", "shared.txt", "main\n");
+        fx.commit(&["main"], "main", "updated.txt", "new\n");
+        fx.commit(&["main"], "main", "added.txt", "base addition\n");
+        fx.jj
+            .run(&fx.store, &["new", "main"], "fixture new")
+            .unwrap();
+        std::fs::remove_file(fx.store.join("removed.txt")).unwrap();
+        fx.jj
+            .run(
+                &fx.store,
+                &["bookmark", "set", "main", "-r", "@"],
+                "fixture deletion",
+            )
+            .unwrap();
+        let integrated = fx.tip("main");
+        let claim = fx.commit_described(
+            &[BRANCH],
+            BRANCH,
+            "shared.txt",
+            "branch and main\n",
+            &format!("Resolve shared file\n\n{INTEGRATES_TRAILER} {integrated}"),
+        );
+        let second_base = fx.commit(&["main"], "main", "second.txt", "second base addition\n");
+        let second_claim = fx.commit_described(
+            &[BRANCH],
+            BRANCH,
+            "second-own.txt",
+            "another branch edit\n",
+            &format!("Claim a second partial integration\n\n{INTEGRATES_TRAILER} {second_base}"),
+        );
+        let before = operation_id(&fx.jj, &fx.store).unwrap();
+        let snapshot = capture_branch_advance(&fx.store, BRANCH, "main").unwrap();
+        let budget = std::time::Duration::from_secs(30);
+        let result = if merge {
+            compute_branch_merge_advance(&fx.jj, snapshot, None, budget)
+        } else {
+            compute_branch_advance(&fx.jj, snapshot, None, budget)
+        };
+        let error = match result {
+            Ok(candidate) => panic!("accepted partial integration as {}", candidate.head()),
+            Err(error) => error.to_string(),
+        };
+        for expected in [
+            claim.as_str(),
+            &integrated,
+            &second_claim,
+            &second_base,
+            "updated.txt",
+            "added.txt",
+            "removed.txt",
+        ] {
+            assert!(error.contains(expected), "missing {expected} in {error}");
+        }
+        assert_eq!(fx.tip(BRANCH), second_claim);
+        assert_eq!(operation_id(&fx.jj, &fx.store).unwrap(), before);
+        fx.commit(&["main"], "main", "latest.txt", "later main\n");
+        let snapshot = capture_branch_advance(&fx.store, BRANCH, "main")
+            .unwrap()
+            .with_integration_withdrawal(IntegrationWithdrawal {
+                claims: vec![
+                    IntegrationClaim {
+                        claim,
+                        base: integrated,
+                    },
+                    IntegrationClaim {
+                        claim: second_claim.clone(),
+                        base: second_base,
+                    },
+                ],
+                expected_head: second_claim.clone(),
+            });
+        let carry = ResolutionCarry::from_tip(&second_claim, &["shared.txt".to_string()]);
+        let recovered = if merge {
+            compute_branch_merge_advance(&fx.jj, snapshot, Some(&carry), budget)
+        } else {
+            compute_branch_advance(&fx.jj, snapshot, Some(&carry), budget)
+        }
+        .unwrap_or_else(|error| panic!("repair did not compute: {error}"));
+        let changed = futures::executor::block_on(recovered.withdrawal_changed_paths()).unwrap();
+        assert_eq!(
+            changed,
+            ["added.txt", "removed.txt", "second.txt", "updated.txt"]
+        );
+        install_branch_advance_local(&fx.jj, recovered).unwrap();
+        for (path, content) in [
+            ("shared.txt", Some("branch and main\n")),
+            ("own.txt", Some("branch only\n")),
+            ("added.txt", Some("base addition\n")),
+            ("removed.txt", None),
+            ("updated.txt", Some("new\n")),
+            ("latest.txt", Some("later main\n")),
+            ("second.txt", Some("second base addition\n")),
+            ("second-own.txt", Some("another branch edit\n")),
+        ] {
+            let actual = text_at_revision(&fx.jj, &fx.store, BRANCH, path).unwrap();
+            assert_eq!(actual.as_deref(), content, "{path}");
+        }
+        if merge {
+            fx.commit(&["main"], "main", "next.txt", "next\n");
+            let snapshot = capture_branch_advance(&fx.store, BRANCH, "main").unwrap();
+            compute_branch_merge_advance(&fx.jj, snapshot, None, budget)
+                .unwrap_or_else(|error| panic!("withdrawn records became active again: {error}"));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(jj)]
+    fn partial_integration_refuses_replay() {
+        assert_partial_integration_is_refused(false);
+    }
+
+    #[test]
+    #[serial_test::serial(jj)]
+    fn partial_integration_refuses_catch_up_merge() {
+        assert_partial_integration_is_refused(true);
+    }
+
+    #[test]
+    #[serial_test::serial(jj)]
+    fn flattened_same_commit_revert_is_disclosed_and_can_be_reapplied() {
+        let Some(bin) = jj_bin() else { return };
+        let fx = fixture(&bin);
+        fx.commit(&["main"], "main", "reverted.txt", "original\n");
+        let parent = fx.commit(&["main"], BRANCH, "own.txt", "own\n");
+        fx.commit(&["main"], "main", "reverted.txt", "base edit\n");
+        let integrated = fx.commit(&["main"], "main", "added.txt", "base addition\n");
+        let merged = fx.commit(
+            &[&parent, &integrated],
+            "unflattened",
+            "reverted.txt",
+            "original\n",
+        );
+        let git_dir = git_backend_root(&fx.jj, &fx.store).unwrap();
+        let extra =
+            flattened_merge_parents(std::path::Path::new(&git_dir), &parent, &merged).unwrap();
+        assert_eq!(extra.as_slice(), std::slice::from_ref(&integrated));
+        let message =
+            with_integration_trailers("Integrate main with an intentional revert", &extra);
+        let claim =
+            fx.commit_described(&[&parent], BRANCH, "added.txt", "base addition\n", &message);
+        let tree = |revision: &str| {
+            git_stdout(
+                &fx.store,
+                &[
+                    "--git-dir",
+                    &git_dir,
+                    "rev-parse",
+                    &format!("{revision}^{{tree}}"),
+                ],
+            )
+        };
+        assert_eq!(
+            tree(&merged),
+            tree(&claim),
+            "flattening preserves the real merge's tree"
+        );
+
+        let error = fx.refused_merge();
+        let AdvanceComputeError::UnverifiedIntegration(refusal) = error else {
+            panic!("the flattening is ambiguous: {error}");
+        };
+        assert_eq!(refusal.paths, ["reverted.txt"]);
+        assert_eq!(fx.tip(BRANCH), claim);
+        let snapshot = capture_branch_advance(&fx.store, BRANCH, "main")
+            .unwrap()
+            .with_integration_withdrawal(IntegrationWithdrawal {
+                claims: vec![IntegrationClaim {
+                    claim: claim.clone(),
+                    base: integrated,
+                }],
+                expected_head: claim,
+            });
+        let repaired = compute_branch_merge_advance(
+            &fx.jj,
+            snapshot,
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(
+            futures::executor::block_on(repaired.withdrawal_changed_paths()).unwrap(),
+            ["reverted.txt"]
+        );
+        install_branch_advance_local(&fx.jj, repaired).unwrap();
+        let read = |name| {
+            text_at_revision(&fx.jj, &fx.store, BRANCH, name)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(read("reverted.txt"), "base edit\n");
+        fx.commit(&[BRANCH], BRANCH, "reverted.txt", "original\n");
+        assert_eq!(read("reverted.txt"), "original\n");
+        assert_eq!(read("added.txt"), "base addition\n");
+    }
+
+    #[test]
+    #[serial_test::serial(jj)]
+    fn a_verified_sibling_record_cannot_move_the_merge_base_behind_the_fork() {
+        let Some(bin) = jj_bin() else { return };
+        let fx = fixture(&bin);
+        fx.commit(&["main"], "main", "f.txt", "one\n");
+        let side = fx.commit(&["main"], "side", "side.txt", "side addition\n");
+        fx.commit(&["main"], "main", "f.txt", "two\n");
+        fx.commit(&["main"], BRANCH, "own.txt", "branch addition\n");
+        fx.commit_described(
+            &[BRANCH],
+            BRANCH,
+            "side.txt",
+            "side addition\n",
+            &format!("Integrate sibling\n\n{INTEGRATES_TRAILER} {side}"),
+        );
+        fx.commit(&["main", "side"], "main", "", "");
+        fx.commit(&["main"], "main", "f.txt", "three\n");
+        let snapshot = capture_branch_advance(&fx.store, BRANCH, "main").unwrap();
+        let candidate = compute_branch_merge_advance(
+            &fx.jj,
+            snapshot,
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap_or_else(|error| panic!("catch-up must retain the graph fork: {error}"));
+        install_branch_advance_local(&fx.jj, candidate).unwrap();
+        for (path, content) in [
+            ("f.txt", "three\n"),
+            ("side.txt", "side addition\n"),
+            ("own.txt", "branch addition\n"),
+        ] {
+            let actual = text_at_revision(&fx.jj, &fx.store, BRANCH, path).unwrap();
+            assert_eq!(actual.as_deref(), Some(content), "{path}");
+        }
     }
 
     #[test]

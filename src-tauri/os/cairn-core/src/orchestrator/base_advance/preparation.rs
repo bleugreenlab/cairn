@@ -109,6 +109,7 @@ pub struct PreparationRequest {
     pub(crate) detached_compute_budget: Option<Duration>,
     pub(crate) lock_wait: Duration,
     pub(crate) carry: Option<Arc<cairn_core_base::jj::ResolutionCarry>>,
+    pub(crate) integration_withdrawal: Option<Box<cairn_core_base::jj::IntegrationWithdrawal>>,
     pub(crate) capturing_review_of: Option<String>,
     pub(crate) check_request: Option<String>,
     pub(crate) requester_job_id: Option<String>,
@@ -163,6 +164,7 @@ impl PreparationRequest {
             detached_compute_budget: None,
             lock_wait: DEFAULT_LOCK_WAIT,
             carry: None,
+            integration_withdrawal: None,
             capturing_review_of: None,
             check_request: None,
             requester_job_id: None,
@@ -2123,7 +2125,12 @@ impl Context<'_> {
             .map_or((false, false), |cost| {
                 (cost.take_committed_tip, cost.drop_incoming)
             });
-        super::replay_cost::resolution_fingerprint(take, drop, self.request.carry.as_deref())
+        let resolution =
+            super::replay_cost::resolution_fingerprint(take, drop, self.request.carry.as_deref());
+        match &self.request.integration_withdrawal {
+            Some(withdrawal) => format!("{resolution};withdraw={:?}", withdrawal.claims),
+            None => resolution,
+        }
     }
 
     fn timeout_key(
@@ -2912,6 +2919,10 @@ impl Context<'_> {
         );
         let probe = cairn_core_base::jj::ReplayCostProbe::default();
         let snapshot = snapshot.with_cost_probe(probe.clone());
+        let snapshot = match request.integration_withdrawal.as_deref() {
+            Some(withdrawal) => snapshot.with_integration_withdrawal(withdrawal.clone()),
+            None => snapshot,
+        };
         let snapshot = match &settlement.regenerable {
             Some(plan) => {
                 let plan = plan.clone();
@@ -2940,11 +2951,11 @@ impl Context<'_> {
         #[cfg(test)]
         let hook_store = self.store.clone();
         #[cfg(test)]
-        let refused_store = self.store.clone();
+        let (refused_store, refused_coordinate) = (self.store.clone(), coordinate.clone());
         let computed = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             tests::during_compute(&hook_store);
-            if merge_mode {
+            let computed = if merge_mode {
                 cairn_core_base::jj::compute_branch_merge_advance(
                     &jj,
                     snapshot,
@@ -2959,17 +2970,22 @@ impl Context<'_> {
                     declared.as_deref(),
                     budget,
                 )
-            }
+            };
+            #[cfg(test)]
+            let computed =
+                tests::substituted_heal_refusal(&refused_store, &refused_coordinate, computed);
+            let candidate = computed?;
+            let changes =
+                tokio::runtime::Handle::current().block_on(candidate.withdrawal_changed_paths())?;
+            Ok((candidate, changes))
         })
         .await
         .map_err(|error| PreparationRefusal::Repository(format!("preparation worker: {error}")))?;
-        #[cfg(test)]
-        let computed = tests::substituted_heal_refusal(&refused_store, &coordinate, computed);
         self.with_cost(|cost| {
             cost.phases.compute_ms = Some(super::replay_cost::millis(compute_started.elapsed()));
         });
 
-        let candidate = match computed {
+        let (candidate, withdrawal_changes) = match computed {
             Ok(candidate) => candidate,
             Err(cairn_core_base::jj::AdvanceComputeError::BaseConflicted { base }) => {
                 return Err(PreparationRefusal::BaseConflicted {
@@ -3022,6 +3038,33 @@ impl Context<'_> {
                 return self
                     .timed_out(&relationship, &coordinate, TimeoutPhase::Compute)
                     .await;
+            }
+            Err(cairn_core_base::jj::AdvanceComputeError::UnverifiedIntegration(refusal)) => {
+                let message = super::replay_requests::integration_refusal_text(
+                    &refusal,
+                    &coordinate.head,
+                    None,
+                );
+                if request.purpose.actionable() {
+                    let guard = self.lock("record integration refusal").await?;
+                    if let Some(raced) = self.moved_since(&relationship, &coordinate).await? {
+                        return Ok(Attempt::Raced(raced));
+                    }
+                    self.refuse_fenced(&guard, &[branch]).await?;
+                    let intent_id = self
+                        .outcome_intent(&coordinate.base_branch, &coordinate.base)
+                        .await?;
+                    super::replay_requests::record_integration_refusal(
+                        self.db,
+                        &intent_id,
+                        branch,
+                        &coordinate.head,
+                        &refusal,
+                    )
+                    .await
+                    .map_err(PreparationRefusal::Repository)?;
+                }
+                return Err(PreparationRefusal::Repository(message));
             }
             Err(cairn_core_base::jj::AdvanceComputeError::AmbiguousOwnership { commit }) => {
                 return Err(PreparationRefusal::AmbiguousOwnership {
@@ -3295,6 +3338,13 @@ impl Context<'_> {
         });
         let export_started = std::time::Instant::now();
         let mut warnings = Vec::new();
+        if !withdrawal_changes.is_empty() {
+            warnings.push(format!(
+                "Withdrawing the integration changed these previously ambiguous paths: {}. \
+                 Review them and reapply any intended differences in a separate commit.",
+                withdrawal_changes.join(", ")
+            ));
+        }
         let accepted = match local.accepted_operation.as_deref() {
             Some(operation) => self.accept_acceptance(&acceptance, operation).await,
             None => Err("the install reported no operation".to_string()),

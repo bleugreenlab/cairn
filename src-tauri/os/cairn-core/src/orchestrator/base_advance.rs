@@ -39,7 +39,8 @@ mod replay_requests;
 pub(crate) mod retirement;
 
 pub use replay_requests::{
-    on_branch_hold_released, on_branch_hold_released_for_run, request_branch_replay,
+    integration_refusal_text, latest_integration_refusal, on_branch_hold_released,
+    on_branch_hold_released_for_run, request_branch_replay, request_branch_replay_with_withdrawal,
     serve_pending_replay_requests, HEAL_REFUSED, HEAL_REPEAT_REFUSED, REPEAT_REFUSED,
 };
 
@@ -4388,9 +4389,9 @@ fn duplicated_guidance(refusal: Option<&cairn_core_base::jj::ValidationRefusal>)
          If your committed version of each file already holds what the base added, request the \
          replay with `resolution:\"take-committed-tip\"`; otherwise write the merged file with \
          ordinary edits, commit it on your branch, {REQUEST_THE_REPLAY}. Never rebase or \
-         force-push by hand. Whenever you bring the base in by hand, end that commit's message \
-         (or a later commit's) with `Integrates: <the full base commit you merged>`: the next \
-         catch-up then merges against that commit instead of your original fork."
+         force-push by hand. Use `Integrates: <full base commit>` only on a commit that brings \
+         in the entire base, including changes outside the conflicts. Leave it out when editing \
+         only the conflicting files."
     )
 }
 

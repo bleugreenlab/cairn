@@ -448,6 +448,11 @@ pub(crate) const REBASE_DISMISS_REASON: KeySpec = KeySpec::new(
     KeyType::Str,
     "dismiss-acceptance only: why retiring the row is correct; recorded",
 );
+pub(crate) const REBASE_WITHDRAW_INTEGRATION: KeySpec = KeySpec::new(
+    "withdraw_integration",
+    KeyType::Object,
+    "replay only: withdraw unverified Integrates records with claims: [{claim, base}] and expected_head, using full commit IDs",
+);
 pub(crate) const REBASE_CANCEL_HOLDING_BATCH: KeySpec = KeySpec::new(
     "cancel_holding_batch",
     KeyType::Bool,

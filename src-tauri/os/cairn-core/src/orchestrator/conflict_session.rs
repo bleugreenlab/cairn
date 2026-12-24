@@ -1292,10 +1292,12 @@ pub(crate) struct PendingReplayRequest {
     pub(crate) requested_tip: Option<String>,
     pub(crate) take_committed_tip: bool,
     pub(crate) drop_incoming_reason: Option<String>,
+    pub(crate) withdrawal: Option<cairn_core_base::jj::IntegrationWithdrawal>,
     pub(crate) requested_at: i64,
     pub(crate) parent_request_id: Option<String>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn queue_replay_request(
     db: &LocalDb,
@@ -1308,6 +1310,34 @@ pub(crate) async fn queue_replay_request(
     take_committed_tip: bool,
     drop_incoming_reason: Option<&str>,
 ) -> Result<PendingReplayRequest, String> {
+    queue_replay_with_withdrawal(
+        db,
+        project_id,
+        store,
+        target_branch,
+        destination,
+        bookmark,
+        tip,
+        take_committed_tip,
+        drop_incoming_reason,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn queue_replay_with_withdrawal(
+    db: &LocalDb,
+    project_id: &str,
+    store: &Path,
+    target_branch: &str,
+    destination: &str,
+    bookmark: &str,
+    tip: Option<&str>,
+    take_committed_tip: bool,
+    drop_incoming_reason: Option<&str>,
+    withdrawal: Option<&cairn_core_base::jj::IntegrationWithdrawal>,
+) -> Result<PendingReplayRequest, String> {
     queue_request(
         db,
         project_id,
@@ -1318,6 +1348,7 @@ pub(crate) async fn queue_replay_request(
         tip,
         take_committed_tip,
         drop_incoming_reason,
+        withdrawal,
         None,
     )
     .await
@@ -1344,6 +1375,7 @@ pub(crate) async fn queue_increment_request(
         Some(tip),
         false,
         None,
+        None,
         Some(parent),
     )
     .await
@@ -1360,6 +1392,7 @@ async fn queue_request(
     tip: Option<&str>,
     take_committed_tip: bool,
     drop_incoming_reason: Option<&str>,
+    withdrawal: Option<&cairn_core_base::jj::IntegrationWithdrawal>,
     parent: Option<&PendingReplayRequest>,
 ) -> Result<PendingReplayRequest, String> {
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -1390,15 +1423,21 @@ async fn queue_request(
         requested_tip: tip.map(str::to_string),
         take_committed_tip,
         drop_incoming_reason: drop_incoming_reason.map(str::to_string),
+        withdrawal: withdrawal.cloned(),
         requested_at,
         parent_request_id: parent.map(|parent| parent.id.clone()),
     };
+    let withdrawal_json = withdrawal
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let queued = request.clone();
     let intent_id = db
         .write(|conn| {
             let request = queued.clone();
             let fresh_intent_id = fresh_intent_id.clone();
             let sources = sources.clone();
+            let withdrawal_json = withdrawal_json.clone();
             Box::pin(async move {
                 conn.execute(
                     "INSERT INTO jj_reconcile_intents
@@ -1455,13 +1494,14 @@ async fn queue_request(
                        (intent_id, bookmark, observed_tip, status, updated_at,
                         replay_request_id, replay_resolution, replay_drop_incoming_reason,
                         replay_served_at, replay_requested_at, replay_requested_tip,
-                        replay_requested_destination, replay_parent_request_id)
-                     VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, NULL, ?4, ?3, ?8, ?9)
+                        replay_requested_destination, replay_parent_request_id, replay_withdrawal_json)
+                     VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, NULL, ?4, ?3, ?8, ?9, ?10)
                      ON CONFLICT(intent_id, bookmark) DO UPDATE SET
                        replay_request_id = excluded.replay_request_id,
                        replay_parent_request_id = excluded.replay_parent_request_id,
                        replay_resolution = excluded.replay_resolution,
                        replay_drop_incoming_reason = excluded.replay_drop_incoming_reason,
+                       replay_withdrawal_json = excluded.replay_withdrawal_json,
                        replay_served_at = NULL,
                        replay_result_json = NULL,
                        replay_requested_at = excluded.replay_requested_at,
@@ -1476,7 +1516,8 @@ async fn queue_request(
                         resolution,
                         request.drop_incoming_reason.as_deref(),
                         request.destination_commit.as_str(),
-                        request.parent_request_id.as_deref()
+                        request.parent_request_id.as_deref(),
+                        withdrawal_json.as_deref()
                     ],
                 )
                 .await?;
@@ -1497,13 +1538,19 @@ async fn queue_request(
 const PENDING_REQUEST_COLUMNS: &str = "i.replay_request_id, i.intent_id, n.project_id, \
      n.store_path, n.target_branch, n.destination_commit, i.bookmark, i.replay_requested_tip, \
      i.replay_resolution, i.replay_drop_incoming_reason, i.replay_requested_at, \
-     i.replay_parent_request_id";
+     i.replay_parent_request_id, i.replay_withdrawal_json";
+
+struct StoredReplayRequest {
+    request: PendingReplayRequest,
+    resolution: Option<String>,
+    withdrawal: Option<String>,
+}
 
 fn pending_request_row(
     row: &cairn_db::turso::Row,
-) -> cairn_db::storage::DbResult<(PendingReplayRequest, Option<String>)> {
-    Ok((
-        PendingReplayRequest {
+) -> cairn_db::storage::DbResult<StoredReplayRequest> {
+    Ok(StoredReplayRequest {
+        request: PendingReplayRequest {
             id: row.text(0)?,
             intent_id: row.text(1)?,
             project_id: row.text(2)?,
@@ -1516,16 +1563,28 @@ fn pending_request_row(
             drop_incoming_reason: row.opt_text(9)?,
             requested_at: row.opt_i64(10)?.unwrap_or(0),
             parent_request_id: row.opt_text(11)?,
+            withdrawal: None,
         },
-        row.opt_text(8)?,
-    ))
+        resolution: row.opt_text(8)?,
+        withdrawal: row.opt_text(12)?,
+    })
 }
 
-fn judged_request(
-    (mut request, resolution): (PendingReplayRequest, Option<String>),
-) -> Result<PendingReplayRequest, String> {
+fn judged_request(stored: StoredReplayRequest) -> Result<PendingReplayRequest, String> {
+    let mut request = stored.request;
     request.take_committed_tip =
-        parse_replay_resolution(&request.id, &request.bookmark, resolution.as_deref())?;
+        parse_replay_resolution(&request.id, &request.bookmark, stored.resolution.as_deref())?;
+    request.withdrawal = stored
+        .withdrawal
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| {
+            format!(
+                "replay request {} has an invalid integration withdrawal: {error}",
+                request.id
+            )
+        })?;
     Ok(request)
 }
 
@@ -1606,11 +1665,11 @@ pub(crate) async fn list_pending_replay_requests(
     let mut newest = Vec::new();
     let mut seen = BTreeSet::new();
     for row in rows {
-        if seen.insert((row.0.store_path.clone(), row.0.bookmark.clone())) {
+        if seen.insert((row.request.store_path.clone(), row.request.bookmark.clone())) {
             newest.push(ListedReplayRequest {
-                id: row.0.id.clone(),
-                store_path: row.0.store_path.clone(),
-                bookmark: row.0.bookmark.clone(),
+                id: row.request.id.clone(),
+                store_path: row.request.store_path.clone(),
+                bookmark: row.request.bookmark.clone(),
                 request: judged_request(row),
             });
         }
@@ -2967,7 +3026,27 @@ mod tests {
         async fn a_queued_request_survives_reopening_the_database() {
             let path = tempfile::tempdir().unwrap().keep().join("reload.db");
             let db = seeded(&path).await;
-            let queued = queue(&db, "dest-a", true).await;
+            let withdrawal = cairn_core_base::jj::IntegrationWithdrawal {
+                claims: vec![cairn_core_base::jj::IntegrationClaim {
+                    claim: "a".repeat(40),
+                    base: "b".repeat(40),
+                }],
+                expected_head: "c".repeat(40),
+            };
+            let queued = queue_replay_with_withdrawal(
+                &db,
+                "proj-1",
+                Path::new(STORE),
+                "main",
+                "dest-a",
+                BRANCH,
+                Some(&withdrawal.expected_head),
+                true,
+                Some("incoming change is obsolete"),
+                Some(&withdrawal),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 item_state(&db, &queued.intent_id).await,
                 ("pending".to_string(), 0, "completed".to_string())
@@ -2977,6 +3056,7 @@ mod tests {
             let reopened = seeded(&path).await;
             let loaded = pending(&reopened).await.expect("request is pending");
             assert_eq!(loaded, queued);
+            assert_eq!(loaded.withdrawal, Some(withdrawal));
             assert!(loaded.take_committed_tip);
             assert_eq!(
                 loaded.drop_incoming_reason.as_deref(),

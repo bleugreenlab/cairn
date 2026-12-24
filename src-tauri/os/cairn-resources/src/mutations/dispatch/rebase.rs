@@ -18,6 +18,7 @@ enum RebaseAction<'a> {
         take_committed_tip: bool,
         drop_incoming_reason: Option<&'a str>,
         cancel_holding_batch: bool,
+        withdrawal: Option<cairn_core_base::jj::IntegrationWithdrawal>,
     },
     FastForwardFromOrigin {
         base: bool,
@@ -36,7 +37,8 @@ struct Dismissal<'a> {
 }
 
 const DISMISSAL_KEYS: [&str; 3] = ["acceptance_id", "expected_head", "reason"];
-const REPLAY_AND_FAST_FORWARD_KEYS: [&str; 5] = [
+const REPLAY_AND_FAST_FORWARD_KEYS: [&str; 6] = [
+    "withdraw_integration",
     "fingerprint",
     "resolution",
     "drop_incoming_reason",
@@ -133,6 +135,27 @@ fn parse_rebase_action(payload: &serde_json::Value) -> Result<RebaseAction<'_>, 
                     plain replay drops nothing"
             .to_string());
     }
+    let withdrawal = match payload.get("withdraw_integration") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            if action != "replay" {
+                return Err("payload.withdraw_integration applies only to replay".to_string());
+            }
+            let withdrawal: cairn_core_base::jj::IntegrationWithdrawal =
+                serde_json::from_value(value.clone())
+                    .map_err(|error| format!("payload.withdraw_integration: {error}"))?;
+            if !is_full_commit_id(&withdrawal.expected_head)
+                || withdrawal.claims.is_empty()
+                || withdrawal
+                    .claims
+                    .iter()
+                    .any(|pair| !is_full_commit_id(&pair.claim) || !is_full_commit_id(&pair.base))
+            {
+                return Err("payload.withdraw_integration needs a nonempty claims list and full claim, base, and expected_head commit IDs".to_string());
+            }
+            Some(withdrawal)
+        }
+    };
     Ok(if action == "fast-forward-from-origin" {
         RebaseAction::FastForwardFromOrigin {
             base: fast_forward_branch.is_some(),
@@ -143,6 +166,7 @@ fn parse_rebase_action(payload: &serde_json::Value) -> Result<RebaseAction<'_>, 
             take_committed_tip: resolution.is_some(),
             drop_incoming_reason,
             cancel_holding_batch,
+            withdrawal,
         }
     })
 }
@@ -1299,6 +1323,7 @@ async fn dispatch_action(
                     take_committed_tip,
                     drop_incoming_reason,
                     cancel_holding_batch,
+                    withdrawal,
                 } => {
                     let cancelled = if cancel_holding_batch {
                         cancel_holding(orch, request, &db, &rows.job_id, &branch)
@@ -1308,7 +1333,7 @@ async fn dispatch_action(
                         String::new()
                     };
                     let replay =
-                        cairn_core::internal::orchestrator::base_advance::request_branch_replay(
+                        cairn_core::internal::orchestrator::base_advance::request_branch_replay_with_withdrawal(
                             orch,
                             &db,
                             &rows.job_id,
@@ -1316,6 +1341,7 @@ async fn dispatch_action(
                             fingerprint,
                             take_committed_tip,
                             drop_incoming_reason,
+                            withdrawal,
                         )
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
@@ -2180,6 +2206,27 @@ mod tests {
     }
 
     #[test]
+    fn withdrawing_an_integration_requires_exact_replay_coordinates() {
+        let full = "a".repeat(40);
+        let mut payload = serde_json::json!({
+            "action": "replay",
+            "withdraw_integration": {"claims": [{"claim": full, "base": full}], "expected_head": full}
+        });
+        assert!(matches!(
+            parse_rebase_action(&payload),
+            Ok(RebaseAction::Replay {
+                withdrawal: Some(_),
+                ..
+            })
+        ));
+        payload["action"] = "fast-forward-from-origin".into();
+        assert!(parse_rebase_action(&payload).is_err());
+        payload["action"] = "replay".into();
+        payload["withdraw_integration"]["expected_head"] = "aabb".into();
+        assert!(parse_rebase_action(&payload).is_err());
+    }
+
+    #[test]
     fn the_replay_and_fast_forward_shapes_are_unchanged() {
         assert_eq!(
             parse_rebase_action(&serde_json::json!({
@@ -2193,6 +2240,7 @@ mod tests {
                 fingerprint: Some("fp"),
                 take_committed_tip: true,
                 drop_incoming_reason: Some("moot"),
+                withdrawal: None,
                 cancel_holding_batch: false,
             }
         );
@@ -2206,6 +2254,7 @@ mod tests {
                 take_committed_tip: false,
                 drop_incoming_reason: None,
                 cancel_holding_batch: true,
+                withdrawal: None,
             }
         );
         assert_eq!(

@@ -36,6 +36,30 @@ pub async fn request_branch_replay(
     take_committed_tip: bool,
     drop_incoming_reason: Option<&str>,
 ) -> Result<String, String> {
+    request_branch_replay_with_withdrawal(
+        orch,
+        db,
+        job_id,
+        branch,
+        expected_fingerprint,
+        take_committed_tip,
+        drop_incoming_reason,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn request_branch_replay_with_withdrawal(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    branch: &str,
+    expected_fingerprint: Option<&str>,
+    take_committed_tip: bool,
+    drop_incoming_reason: Option<&str>,
+    withdrawal: Option<cairn_core_base::jj::IntegrationWithdrawal>,
+) -> Result<String, String> {
     replay(
         orch,
         db,
@@ -45,6 +69,7 @@ pub async fn request_branch_replay(
             expected_fingerprint,
             take_committed_tip,
             drop_incoming_reason,
+            withdrawal,
             budget: EXPLICIT_REPLAY_BUDGET,
             step_minimum: EXPLICIT_STEP_MINIMUM,
             recovered: None,
@@ -54,12 +79,101 @@ pub async fn request_branch_replay(
     .await
 }
 
+pub fn integration_refusal_text(
+    refusal: &cairn_core_base::jj::UnverifiedIntegration,
+    head: &str,
+    carry_fingerprint: Option<&str>,
+) -> String {
+    let mut payload = serde_json::json!({
+        "action": "replay",
+        "withdraw_integration": {
+            "claims": refusal.claims,
+            "expected_head": head,
+        }
+    });
+    if let Some(fingerprint) = carry_fingerprint {
+        payload["fingerprint"] = serde_json::json!(fingerprint);
+        payload["resolution"] = serde_json::json!("take-committed-tip");
+    }
+    format!(
+        "{refusal}. The branch is unchanged. Withdraw the listed records and replay:\n\n\x60\x60\x60\nwrite({{changes:[{{target:\"cairn:~/rebase\",mode:\"patch\",payload:{payload}}}]}})\n\x60\x60\x60\n\n\
+         Review the paths above against the pre-replay head. The replay may restore base changes \
+         there. Reapply any intentional differences in a separate commit after the replay."
+    )
+}
+
+const INTEGRATION_REFUSAL: &str = "unverified_integration";
+
+pub(super) async fn record_integration_refusal(
+    db: &LocalDb,
+    intent: &str,
+    branch: &str,
+    head: &str,
+    refusal: &cairn_core_base::jj::UnverifiedIntegration,
+) -> Result<(), String> {
+    let encoded = serde_json::to_string(&(head, refusal)).map_err(|error| error.to_string())?;
+    db.execute(
+        "INSERT INTO jj_reconcile_items
+            (intent_id, bookmark, observed_tip, status, updated_at, failure_kind, outcome_kind, integration_refusal_json)
+         VALUES (?1, ?2, ?3, 'completed', unixepoch(), ?4, 'failed', ?5)
+         ON CONFLICT(intent_id, bookmark) DO UPDATE SET observed_tip=excluded.observed_tip,
+             updated_at=excluded.updated_at, integration_refusal_json=excluded.integration_refusal_json",
+        (intent, branch, head, INTEGRATION_REFUSAL, encoded),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub async fn latest_integration_refusal(
+    db: &LocalDb,
+    project: &str,
+    store: &Path,
+    branch: &str,
+    head: &str,
+) -> Result<Option<cairn_core_base::jj::UnverifiedIntegration>, String> {
+    let key = (
+        project.to_string(),
+        store.to_string_lossy().into_owned(),
+        branch.to_string(),
+        head.to_string(),
+    );
+    let encoded = db
+        .read(move |conn| {
+            let key = key.clone();
+            Box::pin(async move {
+                let mut result = conn
+                    .query(
+                        "SELECT i.integration_refusal_json FROM jj_reconcile_items i
+                 JOIN jj_reconcile_intents n ON n.id=i.intent_id
+                 WHERE n.project_id=?1 AND n.store_path=?2 AND i.bookmark=?3
+                   AND i.observed_tip=?4 AND i.integration_refusal_json IS NOT NULL
+                   AND json_extract(i.integration_refusal_json,'$[0]')=?4
+                 ORDER BY i.updated_at DESC LIMIT 1",
+                        key,
+                    )
+                    .await?;
+                result.next().await?.map(|row| row.text(0)).transpose()
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    encoded
+        .map(|encoded| {
+            serde_json::from_str::<(String, cairn_core_base::jj::UnverifiedIntegration)>(&encoded)
+                .map(|(_, refusal)| refusal)
+                .map_err(|error| error.to_string())
+        })
+        .transpose()
+}
+
 struct ExplicitReplay<'a> {
     job_id: &'a str,
     branch: &'a str,
     expected_fingerprint: Option<&'a str>,
     take_committed_tip: bool,
     drop_incoming_reason: Option<&'a str>,
+    withdrawal: Option<cairn_core_base::jj::IntegrationWithdrawal>,
     budget: Duration,
     step_minimum: Duration,
     recovered: Option<PendingReplayRequest>,
@@ -574,6 +688,10 @@ async fn replay_attempt(
             .recovered
             .as_ref()
             .and_then(|recovered| recovered.requested_tip.clone());
+        request.integration_withdrawal = ask.withdrawal.clone().map(Box::new);
+        if let Some(withdrawal) = &ask.withdrawal {
+            request.expected_head = Some(withdrawal.expected_head.clone());
+        }
         let mut carry_refusals: Option<String> = None;
         if let Some(planned) = carry {
             if !planned.plan.refused.is_empty() {
@@ -779,7 +897,7 @@ async fn accept(
     base: &str,
     tip: &str,
 ) -> Result<PendingReplayRequest, String> {
-    conflict_session::queue_replay_request(
+    conflict_session::queue_replay_with_withdrawal(
         db,
         project_id,
         store,
@@ -789,6 +907,7 @@ async fn accept(
         Some(tip),
         ask.take_committed_tip,
         ask.drop_incoming_reason,
+        ask.withdrawal.as_ref(),
     )
     .await
     .map_err(|error| {
@@ -1139,6 +1258,7 @@ async fn serve_one(
             expected_fingerprint: None,
             take_committed_tip: request.take_committed_tip,
             drop_incoming_reason: request.drop_incoming_reason.as_deref(),
+            withdrawal: request.withdrawal.clone(),
             budget,
             step_minimum: EXPLICIT_STEP_MINIMUM,
             recovered: Some(request.clone()),
@@ -1787,6 +1907,7 @@ async fn increment_round(
             expected_fingerprint: None,
             take_committed_tip: false,
             drop_incoming_reason: None,
+            withdrawal: None,
             budget: left,
             step_minimum: ask.step_minimum,
             recovered: Some(child),

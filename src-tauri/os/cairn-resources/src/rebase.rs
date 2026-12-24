@@ -260,15 +260,18 @@ async fn render_node_rebase(
         "{}{cost_section}{regeneration_section}{comparison_section}",
         explicit_request_section(orch, &db, &rows.job_id, &branch).await,
     );
-    let session = match load_active_session(&db, &branch).await {
-        Ok(Some(session)) => session,
-        Ok(None) => {
-            return Ok(format!(
-                "{name_section}{request_section}{}",
-                render_closed_session(orch, &db, &rows, &view, &branch, blocked.as_deref()).await
-            ))
-        }
-        Err(error) => return Err(error),
+    let session = load_active_session(&db, &branch).await?;
+    let withdrawal_section = if matches!(request.view, RebaseView::Summary) {
+        integration_withdrawal_section(orch, &db, &rows, &view, &branch, session.as_ref()).await
+    } else {
+        String::new()
+    };
+    let name_section = format!("{name_section}{withdrawal_section}");
+    let Some(session) = session else {
+        return Ok(format!(
+            "{name_section}{request_section}{}",
+            render_closed_session(orch, &db, &rows, &view, &branch, blocked.as_deref()).await
+        ));
     };
 
     let rendered = match request.view {
@@ -313,6 +316,54 @@ async fn render_node_rebase(
         return Ok(rendered);
     }
     Ok(format!("{name_section}{rendered}"))
+}
+
+async fn integration_withdrawal_section(
+    orch: &Orchestrator,
+    db: &cairn_core_base::storage::LocalDb,
+    rows: &NodeRebaseRows,
+    view: &StoreView,
+    branch: &str,
+    session: Option<&ConflictSession>,
+) -> String {
+    use cairn_core::internal::orchestrator::base_advance::{
+        integration_refusal_text, latest_integration_refusal,
+    };
+
+    let (Some(project), Ok((jj, store)), Some(head)) = (
+        rows.project_id(),
+        view.pinned(),
+        view.bookmark_commit(branch),
+    ) else {
+        return String::new();
+    };
+    match latest_integration_refusal(db, project, store, branch, &head).await {
+        Ok(Some(refusal)) => {
+            let mut fingerprint = None;
+            if let Some(session) = session.filter(|session| {
+                session.conflicting().next().is_some()
+                    && session
+                        .conflicting()
+                        .all(|file| !refusal.paths.contains(&file.path))
+            }) {
+                let scope = replay_scope(orch, db, rows, branch).await;
+                if assess_session_tip(jj, store, session, scope).is_some_and(|assessment| {
+                    assessment.tip == head
+                        && assessment.truncated == 0
+                        && assessment.unresolved.is_empty()
+                        && assessment.unproven().is_empty()
+                }) {
+                    fingerprint = Some(session.fingerprint());
+                }
+            }
+            let repair = integration_refusal_text(&refusal, &head, fingerprint.as_deref());
+            format!("\n## Unverified integration\n\n{repair}\n\n")
+        }
+        Ok(None) => String::new(),
+        Err(error) => {
+            format!("\n## Unverified integration\n\nCould not load the latest finding: {error}\n\n")
+        }
+    }
 }
 
 async fn explicit_request_section(
@@ -1697,9 +1748,9 @@ fn render_summary(
              merge was judged against your original fork and inserted it again. The merged view \
              below IS that repeating text: do not commit it as is. When your committed file \
              already holds the base's additions, request the replay below; otherwise write the \
-             merged file, commit it, then request it. Record a hand-made merge of the base with \
-             an `Integrates: <full base commit>` line in that commit's message (or a later \
-             one's), and the next catch-up merges against it instead of your fork."
+             merged file, commit it, then request it. Use `Integrates: <full base commit>` only \
+             on a commit that brings in the entire base, including changes outside the conflicts. \
+             Leave it out when editing only the conflicting files."
                 .to_string(),
             "action:\"replay\",resolution:\"take-committed-tip\"",
         )

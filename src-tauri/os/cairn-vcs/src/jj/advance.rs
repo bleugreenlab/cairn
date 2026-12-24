@@ -92,10 +92,68 @@ pub struct BranchAdvanceSnapshot {
     replay_floor: Option<CommitId>,
     cost: Option<ReplayCostProbe>,
     regenerable: Option<RegenerablePaths>,
+    withdrawal: Option<Box<IntegrationWithdrawal>>,
     _lease: super::object_lease::ObjectLease,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationWithdrawal {
+    pub claims: Vec<IntegrationClaim>,
+    pub expected_head: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationClaim {
+    pub claim: String,
+    pub base: String,
+}
+
 impl BranchAdvanceSnapshot {
+    pub fn with_integration_withdrawal(mut self, withdrawal: IntegrationWithdrawal) -> Self {
+        self.withdrawal = Some(Box::new(withdrawal));
+        self
+    }
+
+    async fn verify_withdrawal(
+        &self,
+        deadline: &Deadline,
+    ) -> Result<Option<UnverifiedIntegration>, AdvanceComputeError> {
+        let Some(withdrawal) = &self.withdrawal else {
+            return Ok(None);
+        };
+        deadline.check()?;
+        if withdrawal.expected_head != self.coordinate.head {
+            return Err(AdvanceComputeError::CoordinatesChanged);
+        }
+        let repo = self.repo.as_ref();
+        let head = indexed_evidence(repo, &self.coordinate.head)?;
+        let base = indexed_evidence(repo, &self.coordinate.base)?;
+        let commits = branch_commits(repo, &head, &base, deadline, None).await?;
+        let (_, refusal) = scan_integrations(repo, &commits, &head, &base, deadline).await?;
+        if refusal.claims.is_empty()
+            || !withdrawal
+                .claims
+                .iter()
+                .all(|claim| refusal.claims.contains(claim))
+        {
+            return Err(compute_error(
+                "the withdrawal includes a claim that is not unverified on this branch head",
+            ));
+        }
+        Ok(Some(refusal))
+    }
+
+    fn withdraws(&self, claim: &Commit, base: &CommitId) -> bool {
+        self.withdrawal.as_ref().is_some_and(|withdrawal| {
+            withdrawal
+                .claims
+                .iter()
+                .any(|pair| pair.claim == claim.id().hex() && pair.base == base.hex())
+        })
+    }
+
     pub fn with_replay_floor(mut self, floor: &str) -> Result<Self, AdvanceComputeError> {
         self.replay_floor = Some(parsed_evidence(self.repo.as_ref(), floor)?);
         Ok(self)
@@ -400,6 +458,7 @@ fn capture_replay_typed(
         replay_floor: None,
         cost: None,
         regenerable: None,
+        withdrawal: None,
         _lease: lease,
     })
 }
@@ -416,6 +475,39 @@ pub struct BranchAdvanceCandidate {
 impl BranchAdvanceCandidate {
     pub fn coordinate(&self) -> &AdvanceCoordinate {
         self.snapshot.coordinate()
+    }
+
+    pub async fn withdrawal_changed_paths(&self) -> Result<Vec<String>, AdvanceComputeError> {
+        if self.snapshot.withdrawal.is_none() {
+            return Ok(Vec::new());
+        }
+        let deadline = Deadline::at(self.expires_at);
+        let Some(refusal) = self.snapshot.verify_withdrawal(&deadline).await? else {
+            return Ok(Vec::new());
+        };
+        let head = self
+            .snapshot
+            .repo
+            .store()
+            .get_commit(&indexed_evidence(
+                self.snapshot.repo.as_ref(),
+                &self.snapshot.coordinate.head,
+            )?)
+            .map_err(compute_error)?;
+        let before = head.tree();
+        let after = self.head.tree();
+        let mut changed = Vec::new();
+        for path in refusal.paths {
+            deadline.check()?;
+            let path_buf =
+                RepoPathBuf::from_internal_string(path.clone()).map_err(compute_error)?;
+            if before.path_value(&path_buf).await.map_err(compute_error)?
+                != after.path_value(&path_buf).await.map_err(compute_error)?
+            {
+                changed.push(path);
+            }
+        }
+        Ok(changed)
     }
 
     pub fn stale_regenerable(&self) -> &[StaleRegenerable] {
@@ -484,7 +576,37 @@ pub enum AdvanceComputeError {
         limit: usize,
     },
     HealRefused(Box<super::ConflictDiagnostic>),
+    UnverifiedIntegration(Box<UnverifiedIntegration>),
     Repository(String),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UnverifiedIntegration {
+    pub claims: Vec<IntegrationClaim>,
+    pub paths: Vec<String>,
+    pub reasons: Vec<String>,
+}
+
+impl std::fmt::Display for UnverifiedIntegration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let claims = self
+            .claims
+            .iter()
+            .map(|pair| format!("{} claims Integrates: {}", pair.claim, pair.base))
+            .collect::<Vec<_>>();
+        write!(f, "Unverified integration: {}", claims.join("; "))?;
+        if !self.paths.is_empty() {
+            write!(
+                f,
+                ". Cannot account for the base changes on: {}",
+                self.paths.join(", ")
+            )?;
+        }
+        if !self.reasons.is_empty() {
+            write!(f, ". {}", self.reasons.join("; "))?;
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Display for AdvanceComputeError {
@@ -521,6 +643,7 @@ impl std::fmt::Display for AdvanceComputeError {
                 Some(refusal) => refusal.fmt(f),
                 None => write!(f, "{} refused", super::ANCESTRY_HEAL_GUARD),
             },
+            Self::UnverifiedIntegration(refusal) => refusal.fmt(f),
             Self::Repository(error) => f.write_str(error),
         }
     }
@@ -841,7 +964,7 @@ impl Deadline {
 
 // WHY: bump whenever a change alters the engine's work for the same branch and base; cost and
 // timeout evidence is never compared across versions.
-pub const REPLAY_ENGINE_VERSION: u32 = 2;
+pub const REPLAY_ENGINE_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1081,6 +1204,7 @@ async fn compute_merge_candidate(
     deadline: &Deadline,
 ) -> Result<(Commit, Vec<StaleRegenerable>), AdvanceComputeError> {
     deadline.check()?;
+    snapshot.verify_withdrawal(deadline).await?;
     snapshot.note(|observed| observed.phase = Some(ComputePhase::Merge));
     let repo = &snapshot.repo;
     let ours = repo
@@ -1148,21 +1272,24 @@ async fn compute_merge_candidate(
         let graph_fork = repo.store().get_commit(&bases[0]).map_err(compute_error)?;
         let own_commits =
             branch_commits(repo.as_ref(), ours.id(), graph_fork.id(), deadline, None).await?;
+        let verified = verified_integrations(
+            repo.as_ref(),
+            &own_commits,
+            ours.id(),
+            base.id(),
+            snapshot,
+            deadline,
+        )
+        .await?;
         let mut recorded = Vec::new();
-        for commit in &own_commits {
-            for id in resolve_recorded_integrations(repo.as_ref(), commit.description())? {
-                deadline.check()?;
-                let index = repo.index();
-                if id != *graph_fork.id()
-                    && index
-                        .checked_is_ancestor(graph_fork.id(), &id)
-                        .map_err(compute_error)?
-                    && index
-                        .checked_is_ancestor(&id, base.id())
-                        .map_err(compute_error)?
-                {
-                    recorded.push(id);
-                }
+        for record in verified {
+            deadline.check()?;
+            if repo
+                .index()
+                .checked_is_ancestor(graph_fork.id(), &record.base)
+                .map_err(compute_error)?
+            {
+                recorded.push(record.base);
             }
         }
         merge_base = newest_recorded(repo.as_ref(), &recorded)?
@@ -2585,44 +2712,213 @@ async fn rewrite_hidden(
     Ok(commit)
 }
 
-fn recorded_integration_parent(
+struct VerifiedIntegration {
+    claim: CommitId,
+    base: CommitId,
+    previous: Option<CommitId>,
+}
+
+fn previous_integration(
     repo: &dyn jj_lib::repo::Repo,
-    old: &Commit,
-    parents: &[CommitId],
-    destination: &Commit,
+    verified: &[VerifiedIntegration],
+    claim: &Commit,
+    base: &CommitId,
     deadline: &Deadline,
-) -> Result<Option<Commit>, AdvanceComputeError> {
-    let [old_parent] = old.parent_ids() else {
+) -> Result<Option<CommitId>, AdvanceComputeError> {
+    let [parent] = claim.parent_ids() else {
         return Ok(None);
     };
-    if parents == old.parent_ids() {
-        return Ok(None);
-    }
-    let mut recorded = Vec::new();
-    for id in resolve_recorded_integrations(repo, old.description())? {
+    let index = repo.index();
+    let mut candidates = Vec::new();
+    for record in verified {
         deadline.check()?;
-        if repo
-            .index()
-            .checked_is_ancestor(&id, destination.id())
+        if index
+            .checked_is_ancestor(&record.claim, parent)
             .map_err(compute_error)?
-            && !repo
-                .index()
-                .checked_is_ancestor(&id, old_parent)
+            && index
+                .checked_is_ancestor(&record.base, base)
+                .map_err(compute_error)?
+            && !index
+                .checked_is_ancestor(&record.base, parent)
                 .map_err(compute_error)?
         {
-            recorded.push(id);
+            candidates.push(record.base.clone());
         }
     }
-    newest_recorded(repo, &recorded)?
-        .map(|id| repo.store().get_commit(&id))
-        .transpose()
-        .map_err(compute_error)
+    newest_recorded(repo, &candidates)
+}
+
+async fn verified_integrations(
+    repo: &dyn jj_lib::repo::Repo,
+    commits: &[Commit],
+    head: &CommitId,
+    destination: &CommitId,
+    snapshot: &BranchAdvanceSnapshot,
+    deadline: &Deadline,
+) -> Result<Vec<VerifiedIntegration>, AdvanceComputeError> {
+    let (verified, refusal) = scan_integrations(repo, commits, head, destination, deadline).await?;
+    let mut wanted = snapshot
+        .withdrawal
+        .as_ref()
+        .map_or_else(Vec::new, |withdrawal| withdrawal.claims.clone());
+    wanted.sort();
+    if !refusal.claims.is_empty() && wanted != refusal.claims {
+        return Err(AdvanceComputeError::UnverifiedIntegration(Box::new(
+            refusal,
+        )));
+    }
+    Ok(verified)
+}
+
+async fn scan_integrations(
+    repo: &dyn jj_lib::repo::Repo,
+    commits: &[Commit],
+    head: &CommitId,
+    destination: &CommitId,
+    deadline: &Deadline,
+) -> Result<(Vec<VerifiedIntegration>, UnverifiedIntegration), AdvanceComputeError> {
+    let mut verified = Vec::new();
+    let mut refusal = UnverifiedIntegration {
+        claims: Vec::new(),
+        paths: Vec::new(),
+        reasons: Vec::new(),
+    };
+    for claim in commits {
+        for base in resolve_recorded_integrations(repo, claim.description())? {
+            deadline.check()?;
+            let index = repo.index();
+            if !index
+                .checked_is_ancestor(&base, destination)
+                .map_err(compute_error)?
+                || index
+                    .checked_is_ancestor(&base, head)
+                    .map_err(compute_error)?
+            {
+                continue;
+            }
+            let integrated = repo.store().get_commit(&base).map_err(compute_error)?;
+            let previous = previous_integration(repo, &verified, claim, &base, deadline)?;
+            match verify_recorded_integration(repo, claim, &integrated, previous.as_ref(), deadline)
+                .await
+            {
+                Ok(previous) => verified.push(VerifiedIntegration {
+                    claim: claim.id().clone(),
+                    base,
+                    previous,
+                }),
+                Err(AdvanceComputeError::UnverifiedIntegration(finding)) => {
+                    refusal.claims.extend(finding.claims);
+                    refusal.paths.extend(finding.paths);
+                    refusal.reasons.extend(finding.reasons);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    refusal.claims.sort();
+    refusal.claims.dedup();
+    refusal.paths.sort();
+    refusal.paths.dedup();
+    refusal.reasons.sort();
+    refusal.reasons.dedup();
+    Ok((verified, refusal))
+}
+
+async fn verify_recorded_integration(
+    repo: &dyn jj_lib::repo::Repo,
+    claim: &Commit,
+    base: &Commit,
+    previous: Option<&CommitId>,
+    deadline: &Deadline,
+) -> Result<Option<CommitId>, AdvanceComputeError> {
+    let refuse = |paths, reasons| {
+        AdvanceComputeError::UnverifiedIntegration(Box::new(UnverifiedIntegration {
+            claims: vec![IntegrationClaim {
+                claim: claim.id().hex(),
+                base: base.id().hex(),
+            }],
+            paths,
+            reasons,
+        }))
+    };
+    let [parent_id] = claim.parent_ids() else {
+        return Err(refuse(
+            Vec::new(),
+            vec!["No single claiming parent".to_string()],
+        ));
+    };
+    let forks = repo
+        .index()
+        .checked_common_ancestors(
+            std::slice::from_ref(parent_id),
+            std::slice::from_ref(base.id()),
+        )
+        .map_err(compute_error)?;
+    let [fork_id] = forks.as_slice() else {
+        return Err(refuse(
+            Vec::new(),
+            vec!["No single common ancestor".to_string()],
+        ));
+    };
+    let previous = match previous {
+        Some(previous)
+            if repo
+                .index()
+                .checked_is_ancestor(fork_id, previous)
+                .map_err(compute_error)? =>
+        {
+            Some(previous)
+        }
+        _ => None,
+    };
+    let fork = repo
+        .store()
+        .get_commit(previous.unwrap_or(fork_id))
+        .map_err(compute_error)?
+        .tree();
+    let parent = repo
+        .store()
+        .get_commit(parent_id)
+        .map_err(compute_error)?
+        .tree();
+    let base_tree = base.tree();
+    let claim_tree = claim.tree();
+    let mut changes = fork.diff_stream(&base_tree, &EverythingMatcher);
+    let mut suspect = Vec::new();
+    while let Some(entry) = changes.next().await {
+        deadline.check()?;
+        let values = entry.values.map_err(compute_error)?;
+        let claimed = claim_tree
+            .path_value(&entry.path)
+            .await
+            .map_err(compute_error)?;
+        if claimed == values.after {
+            continue;
+        }
+        let previous = parent
+            .path_value(&entry.path)
+            .await
+            .map_err(compute_error)?;
+        if !claimed.is_resolved()
+            || previous == values.before
+            || claimed == values.before
+            || claimed == previous
+        {
+            suspect.push(entry.path.as_internal_file_string().to_string());
+        }
+    }
+    if suspect.is_empty() {
+        Ok(previous.cloned())
+    } else {
+        Err(refuse(suspect, Vec::new()))
+    }
 }
 
 async fn rewrite_recorded_integration(
     repo: &mut MutableRepo,
     old: &Commit,
     integrated: &Commit,
+    previous: Option<&CommitId>,
     parents: Vec<CommitId>,
     deadline: &Deadline,
 ) -> Result<Commit, AdvanceComputeError> {
@@ -2630,9 +2926,20 @@ async fn rewrite_recorded_integration(
         .store()
         .get_commit(&old.parent_ids()[0])
         .map_err(compute_error)?;
-    let stood_for = jj_lib::rewrite::merge_commit_trees(&*repo, &[old_parent, integrated.clone()])
+    let stood_for = if let Some(previous) = previous {
+        let previous = repo.store().get_commit(previous).map_err(compute_error)?;
+        MergedTree::merge(Merge::from_vec(vec![
+            (old_parent.tree(), "claim parent".to_string()),
+            (previous.tree(), "previous verified integration".to_string()),
+            (integrated.tree(), "recorded integration".to_string()),
+        ]))
         .await
-        .map_err(compute_error)?;
+        .map_err(compute_error)?
+    } else {
+        jj_lib::rewrite::merge_commit_trees(&*repo, &[old_parent, integrated.clone()])
+            .await
+            .map_err(compute_error)?
+    };
     let new_parents = parents
         .iter()
         .map(|id| repo.store().get_commit(id))
@@ -3403,6 +3710,7 @@ async fn compute_candidate(
             base: base.id().hex(),
         });
     }
+    snapshot.verify_withdrawal(deadline).await?;
     if resolution.is_some_and(|carry| carry.expected_pre_tip != snapshot.coordinate.head) {
         return Err(AdvanceComputeError::CoordinatesChanged);
     }
@@ -3430,6 +3738,15 @@ async fn compute_candidate(
         None => base.id().clone(),
     };
     let commits = branch_commits(repo.as_ref(), ours.id(), &floor, deadline, None).await?;
+    let verified = verified_integrations(
+        repo.as_ref(),
+        &commits,
+        ours.id(),
+        base.id(),
+        snapshot,
+        deadline,
+    )
+    .await?;
     let flagged_in_history = commits
         .iter()
         .filter(|commit| commit.has_conflict())
@@ -3582,24 +3899,63 @@ async fn compute_candidate(
                     mapping.insert(old.id().clone(), base.id().clone());
                     continue;
                 }
-                let current = match recorded_integration_parent(
-                    transaction.repo(),
-                    old,
-                    &parents,
-                    &base,
-                    deadline,
-                )? {
-                    Some(integrated) => {
+                let records: Vec<_> = verified
+                    .iter()
+                    .filter(|record| parents != old.parent_ids() && &record.claim == old.id())
+                    .collect();
+                let ids: Vec<_> = records.iter().map(|record| record.base.clone()).collect();
+                let current = match newest_recorded(transaction.repo(), &ids)? {
+                    Some(id) => {
+                        let integrated = repo.store().get_commit(&id).map_err(compute_error)?;
+                        let previous = records
+                            .iter()
+                            .find(|record| record.base == id)
+                            .and_then(|record| record.previous.as_ref());
                         rewrite_recorded_integration(
                             transaction.repo_mut(),
                             old,
                             &integrated,
+                            previous,
                             parents,
                             deadline,
                         )
                         .await?
                     }
                     None => rewrite_hidden(transaction.repo_mut(), old, parents, deadline).await?,
+                };
+                let current = if snapshot.withdrawal.as_ref().is_some_and(|withdrawal| {
+                    withdrawal
+                        .claims
+                        .iter()
+                        .any(|pair| pair.claim == old.id().hex())
+                }) {
+                    let mut kept = Vec::new();
+                    for line in current.description().lines() {
+                        let names_withdrawn_base =
+                            resolve_recorded_integrations(transaction.repo(), line)?
+                                .iter()
+                                .any(|id| snapshot.withdraws(old, id));
+                        if !names_withdrawn_base {
+                            kept.push(line);
+                        }
+                    }
+                    let current = transaction
+                        .repo_mut()
+                        .rewrite_commit(&current)
+                        .set_predecessors(rewrite_predecessors(old, deadline)?)
+                        .set_description(kept.join("\n").trim_end())
+                        .detach()
+                        .write_hidden()
+                        .await
+                        .map_err(compute_error)?;
+                    transaction
+                        .repo_mut()
+                        .add_head(&current)
+                        .await
+                        .map_err(compute_error)?;
+                    current
+                } else {
+                    current
                 };
                 deadline.reached_step("advance: hidden commit written");
                 deadline.check()?;
