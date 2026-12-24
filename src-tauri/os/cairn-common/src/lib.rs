@@ -63,6 +63,8 @@ pub mod pinned_tls;
 pub mod pipe_health;
 pub mod pq;
 pub mod preview_shell;
+
+pub const SANDBOXED_DOCUMENT_JS: &str = include_str!("sandboxed_document.js");
 pub mod process_identity;
 pub mod protocol;
 pub mod query;

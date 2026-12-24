@@ -22,7 +22,7 @@ pub const HEADERS: [(&str, &str); 5] = [
 ];
 
 pub fn document() -> String {
-    let runtime = serde_json::Value::from(RUNTIME)
+    let runtime = serde_json::Value::from(format!("{}\n{RUNTIME}", crate::SANDBOXED_DOCUMENT_JS))
         .to_string()
         .replace("</", "<\\/");
     format!(
@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn neither_script_can_close_the_element_it_is_inlined_in() {
-        for script in [SHELL, RUNTIME] {
+        for script in [SHELL, RUNTIME, crate::SANDBOXED_DOCUMENT_JS] {
             assert!(!script.to_ascii_lowercase().contains("</script"));
         }
         assert_eq!(document().matches("</script").count(), 1);
