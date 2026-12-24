@@ -86,7 +86,6 @@ const STATIC_QUERY_KEYS: &[&str] = &[
     "-C",
     "-i",
     "-n",
-    "head_limit",
     "head_offset",
     "multiline",
     "only_matching",
