@@ -603,8 +603,12 @@ pub(crate) async fn recover_inline_settings_attempts(orch: &Orchestrator) -> Res
             continue;
         }
         let message = match draft(attempt.acceptance.target.as_deref()).map(|facts| facts.section) {
-            Ok(SettingsSection::Accounts) => "Account confirmation was interrupted. Check Accounts before trying again.",
-            Ok(SettingsSection::Github) => "GitHub connection was interrupted. Check GitHub settings before trying again.",
+            Ok(SettingsSection::Accounts) => {
+                "Account confirmation was interrupted. Check Accounts before trying again."
+            }
+            Ok(SettingsSection::Github) => {
+                "GitHub connection was interrupted. Check GitHub settings before trying again."
+            }
             _ => continue,
         };
         let adapter = orch.operator_requests.consumer("settings_change")?;
@@ -1288,7 +1292,9 @@ pub fn pending_github_connect(orch: &Orchestrator, request_id: &str) -> Option<S
         .lock()
         .ok()?
         .values()
-        .find(|pending| pending.callback.is_some() && pending.request_ids.iter().any(|id| id == request_id))
+        .find(|pending| {
+            pending.callback.is_some() && pending.request_ids.iter().any(|id| id == request_id)
+        })
         .map(|pending| pending.url.clone())
 }
 
@@ -1314,13 +1320,16 @@ pub async fn return_github_connect(
 }
 
 pub fn cancel_github_connect(orch: &Orchestrator, request_id: &str) -> Result<(), String> {
-    let callback = orch.pending_github_connect.lock()
+    let callback = orch
+        .pending_github_connect
+        .lock()
         .map_err(|_| "Could not read the active GitHub connection")?
         .values_mut()
         .find(|pending| pending.request_ids.iter().any(|id| id == request_id))
         .and_then(|pending| pending.callback.take())
         .ok_or("This GitHub connection is no longer waiting for authorization")?;
-    callback.send(GitHubBrowserReturn::Cancel)
+    callback
+        .send(GitHubBrowserReturn::Cancel)
         .map_err(|_| "This GitHub connection is no longer active")
 }
 
@@ -1336,7 +1345,8 @@ async fn connect_github(
         crate::github::manifest::start_github_connect(orch),
         |code| async move { crate::github::manifest::complete_manifest_flow(&code).await },
         std::time::Duration::from_secs(240),
-    ).await
+    )
+    .await
 }
 
 pub(super) async fn connect_github_with<S, E, F>(
@@ -1357,8 +1367,7 @@ where
     context.recheck_claim(orch).await?;
     validate_facts(orch, facts).await?;
     let state = uuid::Uuid::new_v4().to_string();
-    let mut url = url::Url::parse(&setup.await?)
-        .map_err(|error| error.to_string())?;
+    let mut url = url::Url::parse(&setup.await?).map_err(|error| error.to_string())?;
     url.query_pairs_mut().append_pair("state", &state);
     let (callback, mut browser_return) = tokio::sync::oneshot::channel();
     let publication = PublishedGitHubConnect {
@@ -1393,14 +1402,17 @@ where
             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
         }
     };
-    let GitHubBrowserReturn::Code { code, result: response } = returned else {
+    let GitHubBrowserReturn::Code {
+        code,
+        result: response,
+    } = returned
+    else {
         return Err("GitHub connection was cancelled".into());
     };
     let result = async {
-        let credentials =
-            tokio::time::timeout_at(deadline, exchange(code))
-                .await
-                .map_err(|_| "GitHub connection timed out")??;
+        let credentials = tokio::time::timeout_at(deadline, exchange(code))
+            .await
+            .map_err(|_| "GitHub connection timed out")??;
         context.recheck_claim(orch).await?;
         validate_facts(orch, facts).await?;
         manifest::store_manifest_credentials(orch, credentials).await?;
