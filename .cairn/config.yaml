@@ -294,8 +294,8 @@ checks:
   # Regenerates the tracked third-party notices and the docs inventory when an
   # input moves, so a dependency bump folds its regenerated notices into the
   # same commit; it also fails when the Acknowledgments page credits a package
-  # the inventory no longer has. Offline: with unchanged inputs it only compares
-  # digests, and a regeneration reads cargo metadata --offline and node_modules.
+  # the inventory no longer has. Resolves packages offline from locked Cargo
+  # metadata and bun.lock, and compares the rendered notices and inventory.
   # The two outputs are also declared under landing.regenerate, so a replay that
   # conflicts only in them regenerates them at the new head instead of stopping.
   third-party-notices:
@@ -374,6 +374,9 @@ checks:
     impact:
     - src-tauri/Cargo.toml
     - src-tauri/**/Cargo.toml
+    # Cargo discovers these targets even without a manifest edit.
+    - src-tauri/**/build.rs
+    - src-tauri/**/src/lib.rs
     - src-tauri/Cargo.lock
     - src-tauri/.cargo/**
     - src-tauri/rust-toolchain*
@@ -939,7 +942,7 @@ checks:
     - triple: aarch64-unknown-linux-gnu
       hostOs: macos
       sysrootDigest: c392b9a877b1e6762054253974aed1e12f972d6a1883c90f48c259e8b53674b7
-    when: main
+    when: review
     mainCadence:
       platforms:
       - linux
@@ -1421,7 +1424,7 @@ checks:
     - CAIRN_PROPTEST_CASES
     - CAIRN_SYNC_TESTS_OPTIONAL
     - CAIRN_TEST_SYNC_URL
-    when: main
+    when: review
     # `impact` is the lane's branch trigger; its reuse key is `impact` plus
     # `mainImpact`. `impact` is a glob list, not a `scope`, so it folds no
     # extraInputs on its own: every out-of-tree file a crate declares is
@@ -2160,8 +2163,8 @@ landing:
     # regeneration. A check whose impact merely includes the pair does not.
     lane: uri-wasm
   # The generated cairn-workspace-hack manifest (scripts/workspace-hack.ts). Its
-  # inputs-fingerprint line conflicts whenever a branch and main both move a
-  # lockfile or a member manifest. generate also rewrites the hack's own entry
+  # inputs-fingerprint line can conflict when both sides change the hack's
+  # generation inputs. generate also rewrites the hack's own entry
   # in Cargo.lock, but that entry lists only the pinned crates' names, and the
   # line-merged lock already carries each side's change to it, so regenerating
   # leaves the lock as merged (measured on replays with a lock bump, and with a
@@ -2173,8 +2176,8 @@ landing:
   # lock moved past, which fails a locked fetch. generate drops every pin and
   # resolves the lock itself, fetching what it needs, before it reads a graph.
   # Declared before the notices: an install's rules run one after another in
-  # declaration order, and the notices' fingerprint digests this manifest and
-  # their cargo metadata --locked resolves it, so they must see it regenerated.
+  # declaration order. The notices resolve this manifest with cargo metadata
+  # --locked, so they must see it regenerated.
   # generate took 115 s on a 36-core arm64 Mac with CARGO_BUILD_JOBS=8 (its
   # unit-graph pool is 8 wide); check takes seconds.
   # Placement: the batch runs only on a platform the `workspace-hack` lane's
@@ -2191,8 +2194,7 @@ landing:
     timeout: 900
     lane: workspace-hack
   # The third-party notices and the docs inventory scripts/third-party-notices.ts
-  # derives from both lockfiles and the Cargo manifests. The inventory's
-  # fingerprint line conflicts whenever a branch and main both move a lockfile.
+  # derives from the shipped packages and their licenses.
   # Every cell runs setupCommands (bun install) first, so node_modules is in
   # place; cargo fetch brings any crate main's lockfile added onto the machine
   # before the script's cargo metadata --offline reads it.

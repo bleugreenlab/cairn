@@ -4089,8 +4089,7 @@ approvedCommands:
 
     #[test]
     fn the_repository_config_regenerates_the_workspace_hack_before_the_notices() {
-        // WHY: the notices fingerprint digests the workspace-hack manifest, so
-        // the hack's rule must run first.
+        // WHY: notices resolve the regenerated hack manifest with locked Cargo metadata.
         let Some(repository) = live_repo_config() else {
             return;
         };

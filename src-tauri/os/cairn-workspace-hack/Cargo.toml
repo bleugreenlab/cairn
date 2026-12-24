@@ -7,9 +7,9 @@
 # --features test-utils` gives it, so the scoped build and the workspace build
 # share artifacts both ways. See scripts/lib/workspace-hack.ts.
 #
-# A Cargo.lock or member-manifest change makes this file stale, and the
-# workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: 847aa26ae63382c2e3ae2d1d76e576ccd180ae0a4be406ee725de0e02ff527af
+# The workspace-hack check detects changes to feature-unification inputs
+# and verifies scoped build parity on the current platform.
+# inputs-fingerprint: ac311c046bad3541053c5eff6e79e91e55b1c3990952a1000761a049531bb483
 
 [package]
 name = "cairn-workspace-hack"
