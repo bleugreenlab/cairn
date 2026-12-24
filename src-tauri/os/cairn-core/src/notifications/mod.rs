@@ -246,7 +246,7 @@ pub(crate) fn finish(
     since: i64,
 ) -> Vec<OperatorNotification> {
     for entry in &mut entries {
-        if entry.is_open() && entry.kind != NotificationKind::ReleaseFailed {
+        if entry.is_open() {
             if let Some(&at) = dismissals.get(&entry.key) {
                 entry.state = NotificationState::Dismissed;
                 entry.state_at = Some(at);

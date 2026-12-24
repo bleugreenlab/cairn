@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn desktop_release_failure_stays_open_until_the_same_version_is_verified_public() {
+async fn desktop_release_failure_stays_open_until_dismissed_or_verified_public() {
     let db = cairn_core_base::storage::migrated_test_db("notif-release-failure").await;
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -29,9 +29,10 @@ async fn desktop_release_failure_stays_open_until_the_same_version_is_verified_p
 
     let holds = HoldRegistry::default();
     let now = RECENT_WINDOW_SECS + 10;
+    let undismissed = HashMap::new();
     let dismissals = HashMap::from([("release_failed:failed".into(), now - 1)]);
-    let read = |view| read_project(&db, &db, &holds, "p", view, now, &dismissals);
-    let open = read(NotificationView::Open).await.unwrap();
+    let read = |view, dismissals| read_project(&db, &db, &holds, "p", view, now, dismissals);
+    let open = read(NotificationView::Open, &undismissed).await.unwrap();
     let [failure] = open.as_slice() else {
         panic!("expected only the failed live attempt, got {open:?}");
     };
@@ -41,14 +42,25 @@ async fn desktop_release_failure_stays_open_until_the_same_version_is_verified_p
     assert_eq!(failure.source_uri, "cairn://p/cairn/publish/failed");
     assert_eq!(failure.state, NotificationState::Open);
 
+    let dismissed = read(NotificationView::Open, &dismissals).await.unwrap();
+    let [dismissed] = dismissed.as_slice() else {
+        panic!("expected only the dismissed attempt, got {dismissed:?}");
+    };
+    assert_eq!(dismissed.key, failure.key);
+    assert_eq!(dismissed.state, NotificationState::Dismissed);
+    assert_eq!(dismissed.state_at, Some(now - 1));
+
     db.execute(
         "UPDATE publications SET state = 'settled', ended_at = 11000 WHERE id = 'retry'",
         (),
     )
     .await
     .unwrap();
-    assert!(read(NotificationView::Open).await.unwrap().is_empty());
-    let all = read(NotificationView::All).await.unwrap();
+    assert!(read(NotificationView::Open, &undismissed)
+        .await
+        .unwrap()
+        .is_empty());
+    let all = read(NotificationView::All, &undismissed).await.unwrap();
     let [resolved] = all.as_slice() else {
         panic!("expected only the resolved attempt, got {all:?}");
     };
