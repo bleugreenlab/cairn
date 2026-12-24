@@ -1,6 +1,7 @@
 use crate::backend::*;
 use crate::file::FileBackend;
 use crate::keys::blob_key;
+use crate::local_cas::LocalCasBackend;
 use crate::testing::{MemoryBackend, MockS3};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
@@ -124,6 +125,45 @@ async fn contract(backend: &dyn BlobBackend, plant: &dyn Fn(&str, Bytes)) {
     let streamed = backend.get_stream(&good).await.unwrap().unwrap();
     assert_eq!(drain(streamed).await.unwrap(), "content");
 
+    let fresh = blob_key(&hash(b"batch")).unwrap();
+    let batch_item = (fresh.clone(), Bytes::from_static(b"batch"));
+    assert!(matches!(
+        backend
+            .put_bytes_batch(vec![
+                batch_item.clone(),
+                (good.clone(), Bytes::from_static(b"wrong")),
+            ])
+            .await,
+        Err(StorageError::Integrity)
+    ));
+    assert!(backend.head(&fresh).await.unwrap().is_none());
+    assert_eq!(backend.get_bytes(&good).await.unwrap().unwrap(), "content");
+    assert!(matches!(
+        backend
+            .put_bytes_batch(vec![
+                batch_item.clone(),
+                ("c/l/1".into(), Bytes::from_static(b"first")),
+                ("c/l/1".into(), Bytes::from_static(b"second")),
+            ])
+            .await,
+        Err(StorageError::InvalidInput("conflicting batch key"))
+    ));
+    assert!(backend.head(&fresh).await.unwrap().is_none());
+    assert_eq!(backend.head("c/l/1").await.unwrap().unwrap().length, 1);
+    backend
+        .put_bytes_batch(vec![
+            batch_item.clone(),
+            batch_item,
+            ("c/l/1".into(), Bytes::from_static(b"replaced")),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(backend.get_bytes(&fresh).await.unwrap().unwrap(), "batch");
+    assert_eq!(
+        backend.get_bytes("c/l/1").await.unwrap().unwrap(),
+        "replaced"
+    );
+
     let rotten = blob_key(&hash(b"pristine")).unwrap();
     plant(&rotten, Bytes::from_static(b"pristinE"));
     let streamed = backend.get_stream(&rotten).await.unwrap().unwrap();
@@ -187,4 +227,106 @@ async fn file_backend_keeps_the_contract() {
         std::fs::write(path, bytes).unwrap();
     })
     .await;
+}
+
+#[tokio::test]
+async fn local_cas_backend_keeps_the_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let backend = LocalCasBackend::new(root.clone());
+    contract(&backend, &|key, bytes| {
+        let path = root.join(key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn local_cas_reopens_and_pages_packed_streamed_and_legacy_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("bucket-blobs");
+    let legacy = blob_key(&hash(b"old")).unwrap();
+    let packed = blob_key(&hash(b"packed")).unwrap();
+    let streamed = blob_key(&hash(b"streamed")).unwrap();
+    let large_bytes = Bytes::from(vec![0x42; 64 * 1024 + 1]);
+    let large = blob_key(&hash(&large_bytes)).unwrap();
+    FileBackend::new(root.clone())
+        .put_bytes(&legacy, Bytes::from_static(b"old"))
+        .await
+        .unwrap();
+
+    let backend = LocalCasBackend::new(root.clone());
+    let small = vec![
+        (legacy.clone(), Bytes::from_static(b"old")),
+        (packed.clone(), Bytes::from_static(b"packed")),
+    ];
+    backend.put_bytes_batch(small.clone()).await.unwrap();
+    backend.put_bytes_batch(small).await.unwrap();
+    backend.put_bytes(&large, large_bytes).await.unwrap();
+    backend.copy(&packed, "staging/upload").await.unwrap();
+    backend
+        .put_stream(
+            &streamed,
+            Box::pin(futures_util::stream::once(async {
+                Ok(Bytes::from_static(b"streamed"))
+            })),
+            Some(8),
+        )
+        .await
+        .unwrap();
+    assert!(root.join(&legacy).is_file());
+    assert!(root.join(&streamed).is_file());
+    assert!(root.join(&large).is_file());
+    assert!(!root.join(&packed).exists());
+    drop(backend);
+
+    let backend = LocalCasBackend::new(root.clone());
+    assert_eq!(backend.get_bytes(&packed).await.unwrap().unwrap(), "packed");
+    assert_eq!(
+        backend
+            .get_range(&packed, range(1, 3))
+            .await
+            .unwrap()
+            .unwrap(),
+        "ack"
+    );
+    assert!(matches!(
+        backend.get_range(&packed, range(0, 6)).await,
+        Err(StorageError::Protocol("range length"))
+    ));
+    assert_eq!(
+        backend.get_bytes("staging/upload").await.unwrap().unwrap(),
+        "packed"
+    );
+
+    let duplicate = root.join(&packed);
+    std::fs::create_dir_all(duplicate.parent().unwrap()).unwrap();
+    std::fs::write(duplicate, b"fallen").unwrap();
+    let mut expected = vec![
+        legacy.clone(),
+        packed.clone(),
+        streamed.clone(),
+        large,
+        "staging/upload".to_owned(),
+    ];
+    expected.sort();
+    let mut token = None;
+    for key in expected {
+        let page = backend.list_prefix("", token.as_ref(), 1).await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].key, key);
+        token = page.next_token;
+    }
+    assert!(token.is_none());
+    let deletes = [packed.clone(), legacy.clone()];
+    backend.delete_batch(&deletes).await.unwrap();
+    backend.delete_batch(&deletes).await.unwrap();
+    drop(backend);
+
+    let backend = LocalCasBackend::new(root.clone());
+    assert!(backend.get_bytes(&packed).await.unwrap().is_none());
+    assert!(backend.get_bytes(&legacy).await.unwrap().is_none());
+    assert!(!root.join(&packed).exists());
+    assert!(backend.head(".small-cas/small-blobs.db").await.is_err());
 }

@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -16,6 +16,14 @@ pub struct FileBackend {
     confined: bool,
 }
 
+pub(crate) struct StagedFile(PathBuf);
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn io(error: std::io::Error) -> StorageError {
     log::warn!("file storage I/O failed: {}", error.kind());
     StorageError::Offline
@@ -25,7 +33,7 @@ fn absent(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-async fn sync_dir(dir: &Path) -> Result<(), StorageError> {
+pub(crate) async fn sync_dir(dir: &Path) -> Result<(), StorageError> {
     #[cfg(unix)]
     tokio::fs::File::open(dir)
         .await
@@ -33,8 +41,7 @@ async fn sync_dir(dir: &Path) -> Result<(), StorageError> {
         .sync_all()
         .await
         .map_err(io)?;
-    // WHY: Windows cannot open a directory as a file, and its renames are
-    // durable once they return.
+    // WHY: This file-handle directory sync is a Unix operation.
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -109,20 +116,118 @@ impl FileBackend {
     }
 
     fn unchecked_path(&self, key: &str) -> Result<PathBuf, StorageError> {
+        Self::validate_key(key)?;
+        Ok(self.root.join(key))
+    }
+
+    pub(crate) fn validate_key(key: &str) -> Result<(), StorageError> {
         let invalid = StorageError::InvalidInput("object key");
         crate::keys::encode_key(key).map_err(|_| StorageError::InvalidInput("object key"))?;
         if key.contains('\\') || key.split('/').next() == Some(STAGING) {
             return Err(invalid);
         }
-        let mut path = self.root.clone();
         for segment in key.split('/') {
             let mut components = Path::new(segment).components();
             match (components.next(), components.next()) {
-                (Some(Component::Normal(name)), None) if name == segment => path.push(name),
+                (Some(Component::Normal(name)), None) if name == segment => {}
                 _ => return Err(invalid),
             }
         }
-        Ok(path)
+        Ok(())
+    }
+
+    pub(crate) async fn delete_durable_batch(&self, keys: &[&String]) -> Result<(), StorageError> {
+        let mut dirs = BTreeSet::new();
+        for key in keys {
+            let path = self.path(key)?;
+            let parent = path.parent().expect("a key path lies beneath the root");
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    // WHY: An asynchronous unlink can finish after cancellation
+                    // releases the CAS authority gate.
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(error) if absent(&error) => {}
+                        Err(error) => return Err(io(error)),
+                    }
+                }
+                Ok(meta) if meta.is_dir() => continue,
+                Ok(_) => return Err(StorageError::Offline),
+                Err(error) if absent(&error) => {}
+                Err(error) => return Err(io(error)),
+            }
+            if !dirs.contains(parent) {
+                match tokio::fs::metadata(parent).await {
+                    Ok(_) => dirs.extend(
+                        parent
+                            .ancestors()
+                            .take_while(|dir| dir.starts_with(&self.root))
+                            .map(Path::to_owned),
+                    ),
+                    Err(error) if absent(&error) => {}
+                    Err(error) => return Err(io(error)),
+                }
+            }
+        }
+        for dir in dirs.iter().rev() {
+            sync_dir(dir).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn sync_existing(&self, key: &str) -> Result<(), StorageError> {
+        let path = self.path(key)?;
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(&path)
+            .await
+            .map_err(io)?;
+        file.sync_all().await.map_err(io)?;
+        self.sync_ancestors(path.parent().expect("a key path lies beneath the root"))
+            .await
+    }
+
+    async fn sync_ancestors(&self, dir: &Path) -> Result<(), StorageError> {
+        for current in dir
+            .ancestors()
+            .take_while(|path| path.starts_with(&self.root))
+        {
+            sync_dir(current).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn list_bounded(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+        hidden: &str,
+    ) -> Result<BTreeMap<String, ListEntry>, StorageError> {
+        let root = self.root.clone();
+        let prefix = prefix.to_owned();
+        let after = after.to_owned();
+        let hidden = hidden.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut entries = BTreeMap::<String, ListEntry>::new();
+            walk(&root, "", &prefix, &after, &hidden, &mut |entry| {
+                if entries.len() == limit
+                    && entries
+                        .last_key_value()
+                        .is_some_and(|(last, _)| &entry.key >= last)
+                {
+                    return;
+                }
+                entries.insert(entry.key.clone(), entry);
+                if entries.len() > limit {
+                    entries.pop_last();
+                }
+            })?;
+            Ok(entries)
+        })
+        .await
+        .map_err(|_| StorageError::Offline)?
     }
 
     async fn open(path: &Path) -> Result<Option<(tokio::fs::File, u64)>, StorageError> {
@@ -144,7 +249,18 @@ impl FileBackend {
         stream: ByteStream,
         length: Option<u64>,
     ) -> Result<(), StorageError> {
+        let file = self.stage_stream(key, stream, length).await?;
         let dst = self.path(key)?;
+        Self::rename(&file.0, &dst).await
+    }
+
+    pub(crate) async fn stage_stream(
+        &self,
+        key: &str,
+        stream: ByteStream,
+        length: Option<u64>,
+    ) -> Result<StagedFile, StorageError> {
+        self.path(key)?;
         let staging = self.root.join(STAGING);
         self.no_symlink_below_root(&staging)?;
         tokio::fs::create_dir_all(&staging).await.map_err(io)?;
@@ -153,29 +269,37 @@ impl FileBackend {
             rand::random::<u64>(),
             rand::random::<u64>()
         ));
-        let result = Self::stage(&temp, key, stream, length).await;
-        let result = match result.and_then(|()| self.no_symlink_below_root(&dst)) {
-            Ok(()) => Self::rename(&temp, &dst).await,
-            Err(error) => Err(error),
-        };
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(&temp).await;
-        }
-        result
+        let output = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .await
+            .map_err(io)?;
+        let file = StagedFile(temp);
+        Self::stage(output, key, stream, length).await?;
+        Ok(file)
+    }
+
+    pub(crate) async fn publish_serialized(
+        &self,
+        key: &str,
+        file: StagedFile,
+    ) -> Result<(), StorageError> {
+        let dst = self.path(key)?;
+        let parent = dst.parent().expect("a key path lies beneath the root");
+        tokio::fs::create_dir_all(parent).await.map_err(io)?;
+        // WHY: Cancellation must not release the authority gate with an
+        // outstanding rename that could publish after a database insert.
+        std::fs::rename(&file.0, &dst).map_err(io)?;
+        self.sync_ancestors(parent).await
     }
 
     async fn stage(
-        temp: &Path,
+        mut file: tokio::fs::File,
         key: &str,
         mut stream: ByteStream,
         length: Option<u64>,
     ) -> Result<(), StorageError> {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temp)
-            .await
-            .map_err(io)?;
         let mut digest = Sha256::new();
         let mut written = 0u64;
         while let Some(chunk) = stream.next().await {
@@ -225,7 +349,14 @@ impl FileBackend {
     }
 }
 
-fn walk(dir: &Path, key: &str, prefix: &str, out: &mut Vec<ListEntry>) -> Result<(), StorageError> {
+fn walk(
+    dir: &Path,
+    key: &str,
+    prefix: &str,
+    after: &str,
+    hidden: &str,
+    visit: &mut impl FnMut(ListEntry),
+) -> Result<(), StorageError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if absent(&error) => return Ok(()),
@@ -236,19 +367,21 @@ fn walk(dir: &Path, key: &str, prefix: &str, out: &mut Vec<ListEntry>) -> Result
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if key.is_empty() && name == STAGING {
+        if key.is_empty() && (name == STAGING || name.eq_ignore_ascii_case(hidden)) {
             continue;
         }
         let child = format!("{key}{name}");
         let kind = entry.file_type().map_err(io)?;
         if kind.is_dir() {
             let nested = format!("{child}/");
-            if nested.starts_with(prefix) || prefix.starts_with(&nested) {
-                walk(&entry.path(), &nested, prefix, out)?;
+            if (nested.starts_with(prefix) || prefix.starts_with(&nested))
+                && (nested.as_str() > after || after.starts_with(&nested))
+            {
+                walk(&entry.path(), &nested, prefix, after, hidden, visit)?;
             }
-        } else if kind.is_file() && child.starts_with(prefix) {
+        } else if kind.is_file() && child.as_str() > after && child.starts_with(prefix) {
             let meta = entry.metadata().map_err(io)?;
-            out.push(ListEntry {
+            visit(ListEntry {
                 key: child,
                 meta: BlobMeta {
                     length: meta.len(),
@@ -370,20 +503,16 @@ impl BlobBackend for FileBackend {
         if !(1..=1000).contains(&max_keys) {
             return Err(StorageError::InvalidInput("list page size"));
         }
-        let root = self.root.clone();
-        let owned = prefix.to_owned();
-        let mut entries = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
-            walk(&root, "", &owned, &mut out).map(|()| out)
-        })
-        .await
-        .map_err(|_| StorageError::Offline)??;
-        entries.sort_by(|a, b| a.key.cmp(&b.key));
-        if let Some(token) = token {
-            entries.retain(|entry| entry.key.as_str() > token.as_str());
-        }
+        let entries = self
+            .list_bounded(
+                prefix,
+                token.map_or("", ContinuationToken::as_str),
+                max_keys as usize + 1,
+                "",
+            )
+            .await?;
         let more = entries.len() > max_keys as usize;
-        entries.truncate(max_keys as usize);
+        let entries: Vec<_> = entries.into_values().take(max_keys as usize).collect();
         let next_token = match entries.last() {
             Some(last) if more => Some(ContinuationToken::new(last.key.clone())?),
             _ => None,

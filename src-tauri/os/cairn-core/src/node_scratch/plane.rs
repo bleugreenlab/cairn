@@ -7,13 +7,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use cairn_common::executor_protocol::{
-    ScratchBlobsRequest, ScratchChange, ScratchHeadCheck, ScratchSkeletonRequest,
+    PeerFeature, ScratchBlobsRequest, ScratchChange, ScratchHeadCheck, ScratchSkeletonRequest,
     ScratchUploadBegin, ScratchUploadComplete, ScratchUploadPlan, ScratchUploadResult,
     NODE_SCRATCH_MAX_FILE_BYTES, NODE_SCRATCH_TRANSFER_BATCH_BYTES, SCRATCH_SERVED_HEADER,
     SCRATCH_UPLOAD_HEADER,
 };
 
 use super::owner::{self, NodeScratch};
+use super::{cas, legacy};
+use crate::fleet::CoreFleetInternal2 as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::node_scratch::{
     merge,
@@ -21,7 +23,8 @@ use cairn_core_base::node_scratch::{
     store,
 };
 
-const MAX_CHANGES: usize = 1_000_000;
+pub(super) const MAX_CHANGES: usize = 1_000_000;
+pub(super) const BEGIN_JSON_LIMIT: usize = 256 * 1024 * 1024;
 
 pub fn router(orch: Orchestrator) -> Router {
     Router::new()
@@ -39,7 +42,7 @@ pub fn router(orch: Orchestrator) -> Router {
         )
         .route(
             "/upload/begin",
-            post(begin).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+            post(begin).layer(DefaultBodyLimit::max(BEGIN_JSON_LIMIT)),
         )
         .route(
             "/upload/pack",
@@ -51,20 +54,25 @@ pub fn router(orch: Orchestrator) -> Router {
             "/upload/complete",
             post(complete).layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .nest("/cas", super::cas_http::router())
         .with_state(orch)
 }
 
-type Refusal = (StatusCode, String);
+pub(super) type Refusal = (StatusCode, String);
 
-fn refuse(status: StatusCode, detail: impl Into<String>) -> Refusal {
+pub(super) fn refuse(status: StatusCode, detail: impl Into<String>) -> Refusal {
     (status, detail.into())
 }
 
-fn now_ms() -> i64 {
+fn unavailable(error: String) -> Refusal {
+    refuse(StatusCode::SERVICE_UNAVAILABLE, error)
+}
+
+pub(super) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn authenticate(
+pub(super) fn authenticate(
     orch: &Orchestrator,
     route: &str,
     headers: &HeaderMap,
@@ -84,10 +92,35 @@ fn authenticate(
                 "invalid object-channel credential",
             )
         })?;
+    let connections = orch.fleet.lock_connections();
+    match connections.get(&session.executor_id) {
+        Some(connection)
+            if connection.generation == session.generation && !connection.sender.is_closed() =>
+        {
+            let cas_route = route.starts_with("/scratch/cas/");
+            if connection
+                .peer_protocol
+                .supports(PeerFeature::ScratchCasSync)
+                != cas_route
+            {
+                return Err(refuse(
+                    StatusCode::FORBIDDEN,
+                    "scratch route does not match the negotiated executor protocol",
+                ));
+            }
+        }
+        None if cfg!(any(test, feature = "test-utils")) => {}
+        _ => {
+            return Err(refuse(
+                StatusCode::UNAUTHORIZED,
+                "scratch credential does not name a live executor connection",
+            ));
+        }
+    }
     Ok((session.executor_id, session.generation))
 }
 
-async fn authorized_scratch(
+pub(super) async fn authorized_scratch(
     orch: &Orchestrator,
     executor_id: &str,
     generation: u64,
@@ -161,8 +194,16 @@ async fn check_head(
     into_response(
         async {
             let (executor, generation) = authenticate(&orch, "/scratch/check-head", &headers)?;
-            let scratch =
+            let lock = orch.object_plane.scratch.lock(&request.scratch_id);
+            let _held = lock.lock().await;
+            let mut scratch =
                 authorized_scratch(&orch, &executor, generation, &request.scratch_id).await?;
+            let tree = cas::ensure(&orch, &mut scratch)
+                .await
+                .map_err(unavailable)?;
+            legacy::project(&orch, &mut scratch, &tree)
+                .await
+                .map_err(unavailable)?;
             if scratch.head_commit != request.head_commit || scratch.head_seq != request.head_seq {
                 return Err(refuse(
                     StatusCode::CONFLICT,
@@ -183,11 +224,19 @@ async fn skeleton(
     into_response(
         async {
             let (executor, generation) = authenticate(&orch, "/scratch/skeleton", &headers)?;
-            let scratch =
+            let lock = orch.object_plane.scratch.lock(&request.scratch_id);
+            let _held = lock.lock().await;
+            let mut scratch =
                 authorized_scratch(&orch, &executor, generation, &request.scratch_id).await?;
+            let tree = cas::ensure(&orch, &mut scratch)
+                .await
+                .map_err(unavailable)?;
+            legacy::project(&orch, &mut scratch, &tree)
+                .await
+                .map_err(unavailable)?;
             let config_dir = orch.config_dir.clone();
             let pack = blocking(move || {
-                let repo = store::open(&config_dir, &scratch.project_id, &scratch.id)?;
+                let repo = legacy::open(&config_dir, &scratch.project_id, &scratch.id)?;
                 if !repo.has_commit(&request.want_commit) {
                     return Err(format!(
                         "node scratch {} holds no commit {}",
@@ -219,14 +268,22 @@ async fn blobs(
     into_response(
         async {
             let (executor, generation) = authenticate(&orch, "/scratch/blobs", &headers)?;
-            let scratch =
+            let lock = orch.object_plane.scratch.lock(&request.scratch_id);
+            let _held = lock.lock().await;
+            let mut scratch =
                 authorized_scratch(&orch, &executor, generation, &request.scratch_id).await?;
+            let tree = cas::ensure(&orch, &mut scratch)
+                .await
+                .map_err(unavailable)?;
+            legacy::project(&orch, &mut scratch, &tree)
+                .await
+                .map_err(unavailable)?;
             if request.oids.is_empty() {
                 return Err(refuse(StatusCode::BAD_REQUEST, "no blobs requested"));
             }
             let config_dir = orch.config_dir.clone();
             let (pack, served) = blocking(move || {
-                let repo = store::open(&config_dir, &scratch.project_id, &scratch.id)?;
+                let repo = legacy::open(&config_dir, &scratch.project_id, &scratch.id)?;
                 let sizes = repo.sizes(&request.oids)?;
                 let mut take = Vec::new();
                 let mut bytes = 0u64;
@@ -290,9 +347,17 @@ async fn begin(
     into_response(
         async {
             let (executor, generation) = authenticate(&orch, "/scratch/upload/begin", &headers)?;
-            let scratch =
+            let lock = orch.object_plane.scratch.lock(&request.scratch_id);
+            let _held = lock.lock().await;
+            let mut scratch =
                 authorized_scratch(&orch, &executor, generation, &request.scratch_id).await?;
+            let tree = cas::ensure(&orch, &mut scratch)
+                .await
+                .map_err(unavailable)?;
             validate_changes(&request.changes)?;
+            legacy::project(&orch, &mut scratch, &tree)
+                .await
+                .map_err(unavailable)?;
             orch.object_plane.scratch.expire_uploads(now_ms());
             let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
             let config_dir = orch.config_dir.clone();
@@ -301,7 +366,7 @@ async fn begin(
                 let changes = request.changes.clone();
                 let writer = request.writer.clone();
                 blocking(move || {
-                    let repo = store::open(&config_dir, &scratch.project_id, &scratch.id)?;
+                    let repo = legacy::open(&config_dir, &scratch.project_id, &scratch.id)?;
                     let head = store::tree(&repo, scratch.head_commit.as_deref())?;
                     let plan = merge::plan(&head, &changes, &writer);
                     if let Some(refusal) =
@@ -394,7 +459,10 @@ async fn upload_pack(
                 .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "missing upload id header"))?
                 .to_owned();
             let (scratch_id, staging) = session_paths(&orch, &upload_id, &executor, generation)?;
+            let lock = orch.object_plane.scratch.lock(&scratch_id);
+            let _held = lock.lock().await;
             authorized_scratch(&orch, &executor, generation, &scratch_id).await?;
+            session_paths(&orch, &upload_id, &executor, generation)?;
             let path = blocking(move || {
                 cairn_codec::transfer::validate_pack(
                     &body,
@@ -427,7 +495,13 @@ async fn complete(
             let (scratch_id, _) = session_paths(&orch, &request.upload_id, &executor, generation)?;
             let lock = orch.object_plane.scratch.lock(&scratch_id);
             let _held = lock.lock().await;
-            let scratch = authorized_scratch(&orch, &executor, generation, &scratch_id).await?;
+            let mut scratch = authorized_scratch(&orch, &executor, generation, &scratch_id).await?;
+            let canonical = cas::ensure(&orch, &mut scratch)
+                .await
+                .map_err(unavailable)?;
+            legacy::project(&orch, &mut scratch, &canonical)
+                .await
+                .map_err(unavailable)?;
             let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
             let (changes, writer, packs) = orch
                 .object_plane
@@ -451,15 +525,15 @@ async fn complete(
                 Missing(Vec<String>),
                 Ready {
                     head: String,
-                    head_bytes: u64,
-                    added: u64,
-                    conflicts: Vec<cairn_common::executor_protocol::ScratchConflict>,
+                    plan: merge::MergePlan,
+                    previous: merge::Tree,
+                    repo: cairn_codec::scratch_tree::ScratchRepo,
                 },
             }
             let folded = {
                 let scratch = scratch.clone();
                 blocking(move || {
-                    let repo = store::open(&config_dir, &scratch.project_id, &scratch.id)?;
+                    let repo = legacy::open(&config_dir, &scratch.project_id, &scratch.id)?;
                     for pack in &packs {
                         let bytes = std::fs::read(pack)
                             .map_err(|error| format!("read staged scratch pack: {error}"))?;
@@ -487,14 +561,14 @@ async fn complete(
                     };
                     Ok(Folded::Ready {
                         head: new_head,
-                        head_bytes: plan.merged_bytes,
-                        added: plan.added_bytes(&head),
-                        conflicts: plan.conflicts,
+                        plan,
+                        previous: head,
+                        repo,
                     })
                 })
                 .await?
             };
-            let (head, head_bytes, added, conflicts) = match folded {
+            let (head, plan, previous, repo) = match folded {
                 Folded::Refused(refusal) => {
                     let _ = owner::record_refusal(
                         &orch.db.local,
@@ -511,69 +585,77 @@ async fn complete(
                 }
                 Folded::Ready {
                     head,
-                    head_bytes,
-                    added,
-                    conflicts,
-                } => (head, head_bytes, added, conflicts),
+                    plan,
+                    previous,
+                    repo,
+                } => (head, plan, previous, repo),
             };
-            let advanced = if Some(&head) == scratch.head_commit.as_ref() {
-                true
-            } else {
-                owner::advance_head(
-                    &orch.db.local,
-                    &scratch.id,
-                    scratch.head_commit.as_deref(),
-                    &head,
-                    head_bytes,
-                    added,
-                    &executor,
+            let head_bytes = plan.merged_bytes;
+            let added = plan.added_bytes(&previous);
+            if plan.changed || scratch.head_commit.is_none() {
+                let translated = previous
+                    .iter()
+                    .filter_map(|(path, git)| {
+                        canonical
+                            .get(path)
+                            .map(|cas| (git.oid.clone(), (cas.oid.clone(), cas.size)))
+                    })
+                    .collect();
+                let mut result = plan.result;
+                cas::translate_git_tree(
+                    &orch,
+                    &scratch_id,
+                    &request.upload_id,
+                    &repo,
+                    &mut result,
+                    translated,
                 )
                 .await
-                .map_err(|error| refuse(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?
-            };
-            if !advanced {
-                return Err(refuse(
-                    StatusCode::CONFLICT,
-                    "the node scratch head moved during this write-back; complete again",
-                ));
+                .map_err(|error| match error {
+                    cas::GitImportError::Size => refuse(
+                        StatusCode::BAD_REQUEST,
+                        "scratch blob size differs from the declared size",
+                    ),
+                    cas::GitImportError::Read(error) => {
+                        refuse(StatusCode::UNPROCESSABLE_ENTITY, error)
+                    }
+                    cas::GitImportError::Stage(error) => unavailable(error),
+                })?;
+                let digest = cas::publish(&orch, &scratch, &result, &executor, added, false)
+                    .await
+                    .map_err(unavailable)?;
+                scratch.head_seq += 1;
+                scratch.manifest_digest = Some(digest);
+                scratch.written_bytes += added;
+                legacy::record_projection(&orch, &mut scratch, &head)
+                    .await
+                    .map_err(unavailable)?;
             }
-            let written_bytes = scratch.written_bytes + added;
+            cas::release(&orch, &scratch_id, &request.upload_id).await;
             if let Err(error) = owner::record_state(
                 &orch.db.local,
                 &scratch.id,
                 &executor,
                 Some(&head),
-                written_bytes,
+                scratch.written_bytes,
                 false,
             )
             .await
             {
                 log::warn!("record node scratch replica {}: {error}", scratch.id);
             }
-            let config_dir = orch.config_dir.clone();
-            let maintained = {
-                let scratch = scratch.clone();
-                let head = head.clone();
-                tokio::task::spawn_blocking(move || {
-                    let repo = store::open(&config_dir, &scratch.project_id, &scratch.id)?;
-                    store::maintain(&repo, Some(&head), head_bytes)
-                })
-                .await
-            };
-            if let Ok(Err(error)) | Err(error) = maintained.map_err(|e| e.to_string()) {
-                log::warn!("maintain node scratch store {}: {error}", scratch.id);
+            let maintained_head = head.clone();
+            if let Err(error) =
+                blocking(move || store::maintain(&repo, Some(&maintained_head), head_bytes)).await
+            {
+                log::warn!("retain legacy scratch projection {}: {error:?}", scratch.id);
             }
             orch.object_plane.scratch.finish_upload(&request.upload_id);
-            let head_seq = if Some(&head) == scratch.head_commit.as_ref() {
-                scratch.head_seq
-            } else {
-                scratch.head_seq + 1
-            };
             Ok(Json(ScratchUploadResult::Applied {
                 head,
                 head_bytes,
-                head_seq,
-                conflicts,
+                head_seq: scratch.head_seq,
+                conflicts: plan.conflicts,
             }))
         }
         .await,

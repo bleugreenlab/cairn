@@ -51,6 +51,13 @@ pub trait FleetHost: CallbackSink {
     fn residency(&self) -> &dyn ResidencyHost;
 
     fn retain_for_dispatch(&self) -> Box<dyn FleetHost>;
+
+    fn prepare_scratch_grant<'a>(
+        &'a self,
+        grant: &'a mut cairn_common::executor_protocol::NodeScratchGrant,
+        peer: cairn_common::executor_protocol::PeerProtocol,
+        preserve_head: bool,
+    ) -> BoxFuture<'a, Result<(), (cairn_common::executor_protocol::HeldScratchFailure, String)>>;
     fn record_operator_grant<'a>(
         &'a self,
         attempt: &'a str,

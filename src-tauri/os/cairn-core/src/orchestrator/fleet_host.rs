@@ -30,6 +30,21 @@ impl FleetHost for Orchestrator {
         Box::new(self.clone())
     }
 
+    fn prepare_scratch_grant<'a>(
+        &'a self,
+        grant: &'a mut cairn_common::executor_protocol::NodeScratchGrant,
+        peer: cairn_common::executor_protocol::PeerProtocol,
+        preserve_head: bool,
+    ) -> BoxFuture<'a, Result<(), (cairn_common::executor_protocol::HeldScratchFailure, String)>>
+    {
+        Box::pin(crate::node_scratch::prepare_grant(
+            self,
+            grant,
+            peer,
+            preserve_head,
+        ))
+    }
+
     fn record_operator_grant<'a>(
         &'a self,
         attempt: &'a str,

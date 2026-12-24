@@ -7,6 +7,8 @@ use cairn_common::buckets::BucketPath;
 use cairn_storage::backend::{verified_stream, ByteStream, StorageError};
 use cairn_storage::signing::{PresignS3Request, PresignedUrl};
 
+use crate::node_scratch::snapshot::PinnedFile;
+
 use super::authorize::{authorize, Ask};
 use super::commit::{self, Committed, Lease};
 use super::events::{self, EventKind, GrantEvent, GrantScope};
@@ -77,6 +79,13 @@ fn validate_content_type(content_type: Option<&str>) -> Result<(), BucketError> 
     }
 }
 
+#[derive(Clone, Copy)]
+enum UploadSource {
+    Local,
+    Direct { multipart: bool },
+    PinnedScratch,
+}
+
 impl BucketService<'_> {
     #[allow(clippy::too_many_arguments)]
     pub async fn begin_upload(
@@ -122,8 +131,7 @@ impl BucketService<'_> {
             sha256,
             size,
             content_type,
-            true,
-            multipart,
+            UploadSource::Direct { multipart },
         )
         .await
     }
@@ -152,8 +160,7 @@ impl BucketService<'_> {
             sha256,
             size,
             content_type,
-            false,
-            false,
+            UploadSource::Local,
         )
         .await
     }
@@ -178,8 +185,7 @@ impl BucketService<'_> {
                 &sha256,
                 bytes.len() as u64,
                 content_type,
-                false,
-                false,
+                UploadSource::Local,
             )
             .await?;
         if !matches!(grant.transfer, Transfer::AlreadyPresent) {
@@ -192,6 +198,33 @@ impl BucketService<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub async fn promote_scratch(
+        &self,
+        actor: &BucketActor,
+        bucket_id: &str,
+        path: &BucketPath,
+        mutation: AuthorityMutation,
+        source: PinnedFile,
+        content_type: Option<&str>,
+    ) -> Result<Committed, BucketError> {
+        let grant = self
+            .open_upload_lease(
+                actor,
+                bucket_id,
+                path,
+                mutation,
+                &source.entry.digest,
+                source.entry.size,
+                content_type,
+                UploadSource::PinnedScratch,
+            )
+            .await?;
+        let result = self.commit(actor, &grant.upload_id).await;
+        drop(source);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn open_upload_lease(
         &self,
         actor: &BucketActor,
@@ -201,8 +234,7 @@ impl BucketService<'_> {
         sha256: &str,
         size: u64,
         content_type: Option<&str>,
-        mint_presign: bool,
-        multipart: bool,
+        source: UploadSource,
     ) -> Result<UploadGrant, BucketError> {
         if mutation == AuthorityMutation::Delete {
             return Err(BucketError::Invalid(
@@ -264,8 +296,9 @@ impl BucketService<'_> {
             multipart: None,
         };
         let retention_cutoff = now - bucket.retention.retention_ms();
-        let s3_direct = mint_presign && self.store.presigner().is_some();
-        let multipart = multipart
+        let s3_direct =
+            matches!(source, UploadSource::Direct { .. }) && self.store.presigner().is_some();
+        let multipart = matches!(source, UploadSource::Direct { multipart: true })
             && s3_direct
             && self
                 .store
@@ -298,6 +331,18 @@ impl BucketService<'_> {
                             )));
                         }
                         let present_here = match blob {
+                            Some((state, size))
+                                if matches!(source, UploadSource::PinnedScratch)
+                                    && state == "present"
+                                    && size == lease.size_bytes =>
+                            {
+                                true
+                            }
+                            _ if matches!(source, UploadSource::PinnedScratch) => {
+                                return Ok(Err(BucketError::Unverified(
+                                    "the pinned scratch file has no matching verified blob".into(),
+                                )));
+                            }
                             Some((_, size)) if size == lease.size_bytes => {
                                 let mut rows = conn
                                     .query(

@@ -4359,6 +4359,7 @@ struct CommandAttempt<'a, J> {
     stop: Option<&'a PlacementStop>,
     binding: Option<&'a dyn GrantBinding>,
     join_host: &'a J,
+    fleet_host: &'a dyn crate::host::FleetHost,
 }
 
 impl<'a, H> EntryDropGuard<'a, H> {
@@ -4376,6 +4377,7 @@ impl<'a, H> EntryDropGuard<'a, H> {
             stop,
             binding,
             join_host,
+            fleet_host,
         } = attempt;
         use crate::host::GRANT_BINDING_BUDGET;
         use cairn_common::executor_protocol::{ObjectTransferCoordinate, PlacementOutcome};
@@ -4445,7 +4447,7 @@ impl<'a, H> EntryDropGuard<'a, H> {
                 }
             };
             let shared_grant = runtime.hold_shared_grant(shared_charge_id);
-            let attempt_batch = match batch.clone() {
+            let mut attempt_batch = match batch.clone() {
                 Some(batch)
                     if selected.colocated
                         && !cell_client_env.is_empty()
@@ -4455,6 +4457,52 @@ impl<'a, H> EntryDropGuard<'a, H> {
                 }
                 batch => batch,
             };
+            if let Some(grant) = attempt_batch
+                .as_mut()
+                .and_then(|batch| batch.node_scratch.as_mut())
+            {
+                let horizon = Duration::from_millis(
+                    request.wait_horizon_unix_ms.saturating_sub(unix_time_ms()),
+                );
+                let exact = grant.require_exact_head;
+                let preserve_head =
+                    cairn_common::requests::fenced_command_attempt(&key.0).is_some();
+                tokio::select! {
+                    biased;
+                    stopped_at = runtime.runner_stop.stopped() => {
+                        self.cause = Some(WithdrawalCause::RunnerStopped(stopped_at));
+                        return Err(Box::new(runtime.stopped_outcome(stopped_at, key, None).into()));
+                    }
+                    () = runtime.retired_or_stopped(key, stop) => {
+                        runtime.queue.take(key, queue::TerminalState::Cancelled, unix_time_ms());
+                        self.disarm();
+                        return Err(Box::new(CellOutcome::Cancelled {
+                            request_id: key.0.clone(),
+                            attempt_id: key.1.clone(),
+                        }.into()));
+                    }
+                    () = tokio::time::sleep(horizon) => {
+                        let outcome = runtime.refuse_at_horizon(&request, Some(&entry_id), Vec::new(), || join_host.refusal_policy(&request));
+                        runtime.queue.take(key, queue::TerminalState::Expired, unix_time_ms());
+                        self.disarm();
+                        return Err(Box::new(outcome.into()));
+                    }
+                    prepared = fleet_host.prepare_scratch_grant(grant, selected.peer_protocol, preserve_head) => {
+                        if let Err((failure, diagnostic)) = prepared {
+                            runtime.queue.take(key, queue::TerminalState::Cancelled, unix_time_ms());
+                            self.disarm();
+                            return Err(Box::new(CellOutcome::Unavailable {
+                                reason: if exact {
+                                    CellUnavailableReason::HeldScratchInput { failure, blockers: Vec::new() }
+                                } else {
+                                    CellUnavailableReason::Preparation
+                                },
+                                diagnostic,
+                            }.into()));
+                        }
+                    }
+                }
+            }
             let profile_context = selected.profile_context();
             let mut attempt_request = request.clone();
             if let Some(resolved) = reservation {
@@ -4701,6 +4749,7 @@ impl<'a, H> EntryDropGuard<'a, H> {
             stop,
             binding,
             join_host,
+            ..
         } = attempt;
         let runtime = self.runtime;
         let entry_id = self.entry_id.clone();
@@ -5066,6 +5115,7 @@ impl<H> FleetRuntime<H> {
             stop,
             binding,
             join_host,
+            fleet_host: orch,
         };
         let ClaimedCommand {
             selected,

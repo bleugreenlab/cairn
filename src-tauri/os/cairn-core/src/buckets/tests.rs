@@ -950,6 +950,89 @@ async fn gc_reaps_only_what_nothing_references() {
         "superseded rows outlive their blob"
     );
     assert_eq!(count(&orch, "SELECT count(*) FROM bucket_uploads").await, 0);
+
+    let source = crate::node_scratch::owner::owner_for_job(&orch.db.local, "thread-job")
+        .await
+        .unwrap()
+        .unwrap();
+    let scratch = crate::node_scratch::owner::open_addressed(&orch, &orch.db.local, &source)
+        .await
+        .unwrap();
+    let retained = b"scratch promoted";
+    let disposable = b"scratch only";
+    crate::node_scratch::put::put(
+        &orch,
+        &scratch.id,
+        vec![
+            crate::node_scratch::put::PutFile {
+                path: "keep".into(),
+                bytes: retained.to_vec(),
+            },
+            crate::node_scratch::put::PutFile {
+                path: "drop".into(),
+                bytes: disposable.to_vec(),
+            },
+        ],
+        "writer",
+    )
+    .await
+    .unwrap();
+    let retained_key = store.blob_key(&sha(retained)).unwrap();
+    let disposable_key = store.blob_key(&sha(disposable)).unwrap();
+    let pin =
+        crate::node_scratch::snapshot::pin_file(&orch, &orch.db.local, &source, b"keep", true)
+            .await
+            .unwrap();
+    let who = actor(&orch, "thread-run").await;
+    orch.buckets()
+        .unwrap()
+        .promote_scratch(&who, "b2", &p("promoted"), Create, pin, None)
+        .await
+        .unwrap();
+    let report = gc::pass(&orch.db.local, &store, &mut state, now_ms()).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(
+        backend.object(&disposable_key).is_some(),
+        "still in open scratch"
+    );
+    let db = &orch.db.local;
+    db.execute(
+        "INSERT INTO node_scratch_blob_pins(scratch_id,pin_id,sha256,expires_at)
+         VALUES(?1,'stream:active',?2,?3)",
+        (scratch.id.clone(), sha(disposable), now_ms() + DAY_MS),
+    )
+    .await
+    .unwrap();
+    crate::node_scratch::lifecycle::close_scratch(&orch, &scratch).await;
+    let report = gc::pass(db, &store, &mut state, now_ms()).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(backend.object(&disposable_key).is_some());
+    assert!(crate::node_scratch::owner::load(db, &scratch.id)
+        .await
+        .unwrap()
+        .is_some_and(|row| row.closed_at.is_some()));
+
+    db.execute(
+        "DELETE FROM node_scratch_blob_pins WHERE scratch_id=?1 AND pin_id='stream:active'",
+        (scratch.id.clone(),),
+    )
+    .await
+    .unwrap();
+    crate::node_scratch::lifecycle::retry_closed(&orch).await;
+    assert!(crate::node_scratch::owner::load(db, &scratch.id)
+        .await
+        .unwrap()
+        .is_none());
+    let report = gc::pass(db, &store, &mut state, now_ms()).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(
+        backend.object(&disposable_key).is_none(),
+        "unpromoted bytes reclaimed"
+    );
+    assert!(
+        backend.object(&retained_key).is_some(),
+        "promoted bytes retained"
+    );
 }
 
 #[tokio::test]
@@ -1053,6 +1136,128 @@ async fn leases_shield_and_collection_hands_off_cleanly() {
         .await,
         0
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gc_retries_a_partly_deleted_local_batch_after_reopen() {
+    use cairn_common::home_retention::BUCKET_BLOBS_DIR;
+    use cairn_storage::file::FileBackend;
+
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("buckets.db");
+    let db = Arc::new(
+        LocalDb::open_migrated_for_test(db_path.clone())
+            .await
+            .unwrap(),
+    );
+    let store = BucketBlobStore::local(home.path());
+    let root = home.path().join(BUCKET_BLOBS_DIR);
+    let loose = FileBackend::new(root.clone());
+    let mut objects = [b"a".as_slice(), b"b", b"c"].map(|bytes| (sha(bytes), bytes));
+    objects.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let [(legacy, legacy_bytes), (packed, packed_bytes), (blocked, blocked_bytes)] = objects;
+    let legacy_key = store.blob_key(&legacy).unwrap();
+    let packed_key = store.blob_key(&packed).unwrap();
+    let blocked_key = store.blob_key(&blocked).unwrap();
+
+    loose
+        .put_bytes(&legacy_key, Payload::from_static(legacy_bytes))
+        .await
+        .unwrap();
+    for (key, bytes) in [(&packed_key, packed_bytes), (&blocked_key, blocked_bytes)] {
+        store
+            .backend()
+            .put_bytes_batch(vec![(key.clone(), Payload::from_static(bytes))])
+            .await
+            .unwrap();
+        assert!(
+            !root.join(key).exists(),
+            "a packed key must have no loose file"
+        );
+    }
+    for digest in [&legacy, &packed, &blocked] {
+        db.execute(
+            "INSERT INTO bucket_blobs(sha256,size_bytes,verified_at,state) VALUES (?1,1,1,'present')",
+            vec![text(digest)],
+        )
+        .await
+        .unwrap();
+    }
+    let obstruction = root.join(&blocked_key);
+    std::fs::create_dir_all(obstruction.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&obstruction, &obstruction).unwrap();
+
+    let report = gc::pass(&db, &store, &mut GcState::default(), now_ms()).await;
+    assert_eq!(report.blobs_collected, 0, "{report:?}");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT count(*) FROM bucket_blobs WHERE state = 'collecting'",
+            ()
+        )
+        .await
+        .unwrap(),
+        Some(3),
+    );
+    assert!(loose.head(&legacy_key).await.unwrap().is_none());
+    assert!(store.backend().head(&packed_key).await.unwrap().is_some());
+
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         INSERT INTO bucket_blobs(sha256,size_bytes,verified_at,state,collecting_since)
+         SELECT printf('f%063x', i),1,1,'collecting',1 FROM n",
+        vec![int(gc::PAGE)],
+    )
+    .await
+    .unwrap();
+    drop(store);
+    drop(db);
+    let db = Arc::new(LocalDb::open_migrated_for_test(db_path).await.unwrap());
+    let store = BucketBlobStore::local(home.path());
+    let mut state = GcState::default();
+    let report = gc::pass(&db, &store, &mut state, now_ms()).await;
+    assert_eq!(report.blobs_collected, gc::PAGE as u64 - 1, "{report:?}");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(report.errors[0].contains(&blocked), "{report:?}");
+    assert!(store.backend().head(&packed_key).await.unwrap().is_none());
+
+    let report = gc::pass(&db, &store, &mut state, now_ms()).await;
+    assert_eq!(report.blobs_collected, 3, "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    let report = gc::pass(&db, &store, &mut state, now_ms()).await;
+    assert_eq!(report.blobs_collected, 0, "{report:?}");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(report.errors[0].contains(&blocked), "{report:?}");
+
+    std::fs::remove_file(obstruction).unwrap();
+    assert!(store.backend().head(&blocked_key).await.unwrap().is_some());
+    let stray = b"untracked packed object";
+    let stray_key = store.blob_key(&sha(stray)).unwrap();
+    store
+        .backend()
+        .put_bytes_batch(vec![(stray_key.clone(), Payload::from_static(stray))])
+        .await
+        .unwrap();
+    let report = gc::pass(
+        &db,
+        &store,
+        &mut GcState::default(),
+        now_ms() + 2 * STRAY_AGE_MS,
+    )
+    .await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.blobs_collected, 1, "{report:?}");
+    assert_eq!(report.strays_deleted, 1, "{report:?}");
+    assert_eq!(
+        db.query_opt_i64("SELECT count(*) FROM bucket_blobs", ())
+            .await
+            .unwrap(),
+        Some(0),
+    );
+    for key in [legacy_key, packed_key, blocked_key, stray_key] {
+        assert!(store.backend().head(&key).await.unwrap().is_none(), "{key}");
+    }
 }
 
 #[tokio::test]

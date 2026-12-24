@@ -14,6 +14,7 @@ pub struct NodeScratch {
     pub thread_id: Option<String>,
     pub issue_id: Option<String>,
     pub head_commit: Option<String>,
+    pub manifest_digest: Option<String>,
     pub head_bytes: u64,
     pub head_seq: u64,
     pub written_bytes: u64,
@@ -22,11 +23,29 @@ pub struct NodeScratch {
 }
 
 impl NodeScratch {
+    pub fn head_identity(&self) -> Option<&str> {
+        if self.head_seq == 0 && self.head_commit.is_none() {
+            return None;
+        }
+        self.manifest_digest
+            .as_deref()
+            .or(self.head_commit.as_deref())
+    }
+
+    pub fn matches_head(&self, identity: Option<&str>) -> bool {
+        match identity {
+            None => self.head_identity().is_none(),
+            Some(identity) => [self.manifest_digest.as_deref(), self.head_commit.as_deref()]
+                .contains(&Some(identity)),
+        }
+    }
+
     pub fn grant(&self, ceiling_bytes: u64) -> NodeScratchGrant {
         NodeScratchGrant {
             scratch_id: self.id.clone(),
             owner_uri: self.owner_uri.clone(),
             head_commit: self.head_commit.clone(),
+            manifest_digest: self.manifest_digest.clone(),
             head_seq: self.head_seq,
             ceiling_bytes,
             require_exact_head: false,
@@ -44,7 +63,7 @@ pub struct ScratchOwner {
 }
 
 const COLUMNS: &str = "id, project_id, owner_uri, thread_id, issue_id, head_commit, head_bytes,
-     written_bytes, head_executor_id, closed_at, head_seq";
+     written_bytes, head_executor_id, closed_at, head_seq, manifest_digest";
 
 fn from_row(row: &cairn_db::turso::Row) -> DbResult<NodeScratch> {
     Ok(NodeScratch {
@@ -59,6 +78,7 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<NodeScratch> {
         head_executor_id: row.opt_text(8)?,
         closed_at: row.opt_i64(9)?,
         head_seq: row.i64(10)?.max(0) as u64,
+        manifest_digest: row.opt_text(11)?,
     })
 }
 
@@ -440,6 +460,7 @@ async fn finish_thread_open(
     Err(closed_refusal(owner))
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub async fn advance_head(
     local: &LocalDb,
     scratch_id: &str,

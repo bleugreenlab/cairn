@@ -1,8 +1,9 @@
-use cairn_codec::scratch_tree::ScratchRepo;
-use cairn_core_base::node_scratch::store;
 use cairn_core_base::storage::LocalDb;
 
-use super::owner::{self, ScratchOwner};
+use super::{
+    cas,
+    owner::{self, ScratchOwner},
+};
 use crate::orchestrator::Orchestrator;
 
 pub const INLINE_READ_MAX: u64 = 4 << 20;
@@ -55,7 +56,7 @@ pub async fn read(
     let lock = orch.object_plane.scratch.lock(&initial.id);
     let _held = lock.lock().await;
     let current = owner::synced_head(orch, db, owner).await?;
-    let Some(head) = current else {
+    let Some(mut head) = current else {
         return Ok(Snapshot {
             head_seq: None,
             head_bytes: 0,
@@ -69,25 +70,16 @@ pub async fn read(
 
     let head_seq = Some(head.head_seq);
     let head_bytes = head.head_bytes;
-    let body = if let Some(commit) = head.head_commit {
-        let repo = ScratchRepo::bare(store::store_path(
-            &orch.config_dir,
-            &head.project_id,
-            &head.id,
-        ));
-        let path = path.join("/").into_bytes();
-        let result =
-            tokio::task::spawn_blocking(move || read_tree(&repo, &commit, &path, may_read_private))
-                .await
-                .map_err(|error| format!("Reading the scratch snapshot failed: {error}"))?;
-        let current = owner::synced_head(orch, db, owner).await?;
-        if current.is_none_or(|current| current.id != head.id) {
-            return Err("The scratch owner reopened while reading; read the address again.".into());
-        }
-        result?
-    } else {
+    let body = if head.head_identity().is_none() {
         SnapshotBody::OpenEmpty
+    } else {
+        let tree = cas::ensure(orch, &mut head).await?;
+        read_tree(orch, tree, path.join("/").as_bytes(), may_read_private).await?
     };
+    let current = owner::synced_head(orch, db, owner).await?;
+    if current.is_none_or(|current| current.id != head.id) {
+        return Err("The scratch owner reopened while reading; read the address again.".into());
+    }
     Ok(Snapshot {
         head_seq,
         head_bytes,
@@ -96,13 +88,12 @@ pub async fn read(
     })
 }
 
-fn read_tree(
-    repo: &ScratchRepo,
-    commit: &str,
+async fn read_tree(
+    orch: &Orchestrator,
+    tree: cairn_core_base::node_scratch::merge::Tree,
     path: &[u8],
     may_read_private: bool,
 ) -> Result<SnapshotBody, String> {
-    let tree = store::tree(repo, Some(commit))?;
     let mut listing = Vec::new();
     for (raw, blob) in tree {
         let exact = raw == path;
@@ -122,11 +113,13 @@ fn read_tree(
             digest: blob.oid,
         };
         if exact {
-            if entry.private && !may_read_private {
-                return Err("Scratch access refused: this file is private (0600); only the owner, its tasks, and the operator can read its contents.".into());
-            }
+            check_private(&entry, may_read_private)?;
             let bytes = if entry.size <= INLINE_READ_MAX {
-                Some(repo.run(["cat-file", "blob", &entry.digest], None)?)
+                Some(
+                    cas::get_bytes(orch, &entry.digest, entry.size)
+                        .await?
+                        .to_vec(),
+                )
             } else {
                 None
             };
@@ -138,4 +131,89 @@ fn read_tree(
         return Ok(SnapshotBody::Missing);
     }
     Ok(SnapshotBody::Listing(listing))
+}
+
+fn check_private(entry: &Entry, may_read_private: bool) -> Result<(), String> {
+    if entry.private && !may_read_private {
+        return Err("Scratch access refused: this file is private (0600); only the owner, its tasks, and the operator can read its contents.".into());
+    }
+    Ok(())
+}
+
+pub struct PinnedFile {
+    pub entry: Entry,
+    _held: tokio::sync::OwnedMutexGuard<()>,
+}
+
+pub async fn pin_file(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    owner: &ScratchOwner,
+    raw_path: &[u8],
+    may_read_private: bool,
+) -> Result<PinnedFile, String> {
+    let (held, mut head) = lock_source(orch, db, owner).await?;
+    let tree = cas::ensure(orch, &mut head).await?;
+    let entry = file_entry(&tree, raw_path, may_read_private)?;
+    Ok(PinnedFile { entry, _held: held })
+}
+
+pub async fn preview_file_size(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    owner: &ScratchOwner,
+    raw_path: &[u8],
+    may_read_private: bool,
+) -> Result<u64, String> {
+    let (_held, head) = lock_source(orch, db, owner).await?;
+    let tree = cas::preview_tree(orch, &head).await?;
+    Ok(file_entry(&tree, raw_path, may_read_private)?.size)
+}
+
+async fn lock_source(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    owner: &ScratchOwner,
+) -> Result<(tokio::sync::OwnedMutexGuard<()>, owner::NodeScratch), String> {
+    let lookup = || owner::synced_head(orch, db, owner);
+    let unopened = || {
+        format!(
+            "the scratch of {} is closed or has not been opened",
+            owner.uri
+        )
+    };
+    let initial = lookup().await?.ok_or_else(unopened)?;
+    let held = orch
+        .object_plane
+        .scratch
+        .lock(&initial.id)
+        .lock_owned()
+        .await;
+    let head = lookup().await?.ok_or_else(unopened)?;
+    if initial.id != head.id {
+        return Err("The scratch owner reopened while reading; read the address again.".into());
+    }
+    Ok((held, head))
+}
+
+fn file_entry(
+    tree: &cairn_core_base::node_scratch::merge::Tree,
+    raw_path: &[u8],
+    may_read_private: bool,
+) -> Result<Entry, String> {
+    let blob = tree
+        .get(raw_path)
+        .ok_or("the source must name an existing scratch file")?;
+    let entry = Entry {
+        path: raw_path.to_vec(),
+        size: blob.size,
+        mode: blob.mode,
+        private: blob.private,
+        digest: blob.oid.clone(),
+    };
+    check_private(&entry, may_read_private)?;
+    if entry.is_symlink() {
+        return Err("the source is a symlink, not a scratch file".into());
+    }
+    Ok(entry)
 }

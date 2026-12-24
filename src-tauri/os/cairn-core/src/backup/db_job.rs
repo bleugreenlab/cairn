@@ -118,6 +118,21 @@ async fn compact_and_verify(clone: PathBuf, out: PathBuf) -> Result<Compacted, S
     let baseline = cairn_common::memory::own_resident_bytes()
         .ok_or("the process's resident memory cannot be read, so the compaction's cap could not be enforced")?;
     let limits = ReclaimLimits::with_cap(baseline.saturating_add(COMPACT_MEMORY_HEADROOM));
+    let staged = open_store(&clone).await?;
+    staged
+        .execute_script(
+            "DELETE FROM node_scratch_blob_pins;
+             DELETE FROM node_scratch_blob_refs;
+             DELETE FROM node_scratch_manifests;
+             DELETE FROM node_scratch_replicas;
+             DELETE FROM node_scratches;
+             DELETE FROM bucket_blobs
+              WHERE NOT EXISTS (SELECT 1 FROM bucket_objects o WHERE o.sha256 = bucket_blobs.sha256)
+                AND NOT EXISTS (SELECT 1 FROM bucket_uploads u WHERE u.sha256 = bucket_blobs.sha256);",
+        )
+        .await
+        .map_err(|error| format!("exclude scratch from the snapshot: {error}"))?;
+    drop(staged);
     let copy = reclaim::copy_compacted(&clone, &out, limits, |_| {})
         .await
         .map_err(|error| format!("compact: {error}"))?;

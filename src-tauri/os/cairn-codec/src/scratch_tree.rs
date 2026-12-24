@@ -238,6 +238,16 @@ impl ScratchRepo {
         command
     }
 
+    pub fn cat_file_batch_command(&self) -> Command {
+        let mut command = self.command();
+        command
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command
+    }
+
     pub fn run<I, S>(&self, args: I, stdin: Option<&[u8]>) -> Result<Vec<u8>, String>
     where
         I: IntoIterator<Item = S>,

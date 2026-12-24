@@ -38,6 +38,11 @@ const OBJECT_UPLOAD: KeySpec = KeySpec::new(
     KeyType::Object,
     "{sha256, size, contentType?, capability?}: lease the path for a direct upload instead of sending content; answers with the upload descriptor (uploadId and where to send the bytes)",
 );
+const OBJECT_FROM: KeySpec = KeySpec::new(
+    "from",
+    KeyType::Str,
+    "a readable synced scratch file URI, for example cairn:~/scratch/result.bin; use instead of content or upload to bind verified bytes without transferring them",
+);
 const OBJECT_CONTENT_TYPE: KeySpec = KeySpec::new(
     "contentType",
     KeyType::Str,
@@ -90,24 +95,24 @@ pub(crate) const THREAD_BUCKET_CONTRACT: ResourceContract = ResourceContract {
         MutationSpec {
             mode: ChangeMode::Create,
             required: &[],
-            optional: &[OBJECT_CONTENT, OBJECT_ENCODING, OBJECT_CONTENT_TYPE, OBJECT_UPLOAD],
+            optional: &[OBJECT_CONTENT, OBJECT_ENCODING, OBJECT_CONTENT_TYPE, OBJECT_UPLOAD, OBJECT_FROM],
             authority: Authority::OperatorApproval {
                 when: ", which",
                 after: " unless you own the bucket or hold a grant at this path",
             },
-            label: "write a new object at a path that holds none (content, or upload to lease a direct upload)",
+            label: "write a new object at a path that holds none (inline content, direct upload, or scratch source)",
             example: "write({changes:[{target:\"cairn://p/P/THREAD/buckets/results/run-7/metrics.json\",mode:\"create\",payload:{content:\"{\\\"loss\\\":0.12}\"}}]})",
         },
         MutationSpec {
             mode: ChangeMode::Replace,
             required: &[],
-            optional: &[OBJECT_CONTENT, OBJECT_ENCODING, OBJECT_CONTENT_TYPE, OBJECT_UPLOAD],
+            optional: &[OBJECT_CONTENT, OBJECT_ENCODING, OBJECT_CONTENT_TYPE, OBJECT_UPLOAD, OBJECT_FROM],
             authority: Authority::OperatorApproval {
                 when: ", which",
                 after: " unless you own the bucket or hold read and write at this path",
             },
             label: "overwrite the object at a path (its earlier version stays in ?history)",
-            example: "write({changes:[{target:\"cairn://p/P/THREAD/buckets/results/run-7/metrics.json\",mode:\"replace\",payload:{content:\"{\\\"loss\\\":0.11}\"}}]})",
+            example: "write({changes:[{target:\"cairn://p/P/THREAD/buckets/results/run-7/metrics.json\",mode:\"replace\",payload:{from:\"cairn:~/scratch/metrics.json\"}}]})",
         },
         MutationSpec {
             mode: ChangeMode::Patch,

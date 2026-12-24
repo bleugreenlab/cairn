@@ -727,7 +727,7 @@ pub(super) async fn recover_legacy_inputs(
     let scratches = db
         .query_all(
             "SELECT id,head_seq FROM node_scratches
-         WHERE owner_uri=?1 AND project_id=?2 AND head_commit=?3
+         WHERE owner_uri=?1 AND project_id=?2 AND (head_commit=?3 OR manifest_digest=?3)
            AND created_at<?4 AND closed_at IS NULL LIMIT 2",
             params![
                 crate::node_scratch::owner::node_uri(&accepted.act.node),
@@ -783,7 +783,7 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
     let floor = available_floor(orch, &act)?;
     let scratch_head = node_scratch_now(orch, &act)
         .await?
-        .and_then(|scratch| scratch.head_commit);
+        .and_then(|scratch| scratch.head_identity().map(str::to_owned));
     let read_alternative = read_alternative::for_act(orch, &act).await;
     facts_with_floor(orch, act, floor, scratch_head, read_alternative)
 }
@@ -977,13 +977,17 @@ mod alone_tests {
 
 pub(crate) const SCRATCH_MOVED: &str = "the requesting node's $TMPDIR changed since this was accepted (a batch of that node wrote to it); nothing ran. The card is current; accept again to run what it holds now";
 
+fn scratch_matches(scratch: Option<&crate::node_scratch::NodeScratch>, head: Option<&str>) -> bool {
+    scratch.map_or(head.is_none(), |scratch| scratch.matches_head(head))
+}
+
 fn check_live(
     accepted: &FencedCommandAcceptance,
     floor: &ExecutorFloor,
-    scratch_head: Option<&str>,
+    scratch: Option<&crate::node_scratch::NodeScratch>,
 ) -> Result<(), String> {
     check_machine(accepted, floor)?;
-    if scratch_head != accepted.scratch_head.as_deref() {
+    if !scratch_matches(scratch, accepted.scratch_head.as_deref()) {
         return Err(SCRATCH_MOVED.into());
     }
     Ok(())
@@ -1042,13 +1046,7 @@ pub(crate) async fn recheck_live(
 ) -> Result<ExecutorFloor, String> {
     let floor = executor_floor(orch, &accepted.act.executor_id)?;
     let scratch = node_scratch_now(orch, &accepted.act).await?;
-    check_live(
-        accepted,
-        &floor,
-        scratch
-            .as_ref()
-            .and_then(|scratch| scratch.head_commit.as_deref()),
-    )?;
+    check_live(accepted, &floor, scratch.as_ref())?;
     Ok(floor)
 }
 
@@ -1100,8 +1098,24 @@ mod tests {
     #[test]
     fn the_claim_refuses_a_changed_device_measurement_connection_or_scratch() {
         let accepted = accepted_act();
-        let head = "c".repeat(40);
+        let mut head = crate::node_scratch::NodeScratch {
+            id: "scratch".into(),
+            project_id: accepted.act.project_id.clone(),
+            owner_uri: accepted.act.node.clone(),
+            thread_id: None,
+            issue_id: None,
+            head_commit: accepted.scratch_head.clone(),
+            manifest_digest: Some("a".repeat(64)),
+            head_bytes: 10,
+            head_seq: 1,
+            written_bytes: 10,
+            head_executor_id: None,
+            closed_at: None,
+        };
         assert!(check_live(&accepted, &live(&accepted), Some(&head)).is_ok());
+        let mut current = accepted.clone();
+        current.scratch_head = head.manifest_digest.clone();
+        assert!(check_live(&current, &live(&current), Some(&head)).is_ok());
 
         let mut other_device = live(&accepted);
         other_device.device_id = "device-2".into();
@@ -1127,8 +1141,9 @@ mod tests {
             .unwrap_err()
             .contains("not online"));
 
+        head.head_commit = Some("d".repeat(40));
         assert_eq!(
-            check_live(&accepted, &live(&accepted), Some(&"d".repeat(40))).unwrap_err(),
+            check_live(&accepted, &live(&accepted), Some(&head)).unwrap_err(),
             SCRATCH_MOVED
         );
         assert_eq!(

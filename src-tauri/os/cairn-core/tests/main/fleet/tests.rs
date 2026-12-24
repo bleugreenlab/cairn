@@ -6191,6 +6191,7 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
             scratch_id: "refused-scratch".into(),
             owner_uri: "cairn://p/p/1/1/builder".into(),
             head_commit: None,
+            manifest_digest: None,
             head_seq: 0,
             ceiling_bytes: 1024,
         });

@@ -154,7 +154,23 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ),
     (
         "node_scratches",
-        "a node scratch's authority row describes a Git store on this runner and replicas on this runner's executors; neither travels with an export, and the scratch ends with its node",
+        "a node scratch's head and owner describe temporary work that ends with its node",
+    ),
+    (
+        "node_scratch_manifests",
+        "path manifests describe temporary files owned by a node",
+    ),
+    (
+        "node_scratch_blob_refs",
+        "content references belong to a temporary node scratch, not a durable bucket",
+    ),
+    (
+        "node_scratch_blob_pins",
+        "transfer pins protect in-flight scratch bytes only on the source runner",
+    ),
+    (
+        "node_scratch_replicas",
+        "replica rows describe executor-local copies that do not travel with the project",
     ),
     (
         "execution_outputs",

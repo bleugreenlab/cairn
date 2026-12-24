@@ -299,24 +299,18 @@ mod tests {
     }
 
     async fn in_scratch(orch: &Orchestrator, path: &str) -> Option<Vec<u8>> {
-        let scratch =
-            cairn_core::internal::node_scratch::resolve_scratch(orch, &orch.db.local, "j")
-                .await
-                .unwrap()
-                .expect("run r's job belongs to a node")
-                .scratch;
-        let repo = cairn_core_base::node_scratch::store::open(
-            &orch.config_dir,
-            &scratch.project_id,
-            &scratch.id,
-        )
-        .unwrap();
-        let file = repo
-            .files(scratch.head_commit.as_deref())
+        use cairn_core::internal::node_scratch::{owner, snapshot};
+        let db = &orch.db.local;
+        let owner = owner::owner_for_job(db, "j").await.unwrap().unwrap();
+        let path = path.split('/').map(str::to_owned).collect::<Vec<_>>();
+        match snapshot::read(orch, db, &owner, &path, true)
+            .await
             .unwrap()
-            .into_iter()
-            .find(|file| file.path == path.as_bytes())?;
-        Some(repo.run(["cat-file", "blob", &file.oid], None).unwrap())
+            .body
+        {
+            snapshot::SnapshotBody::File(_, bytes) => bytes,
+            _ => None,
+        }
     }
 
     fn read_npy(bytes: &[u8]) -> (String, Vec<f32>) {
@@ -398,7 +392,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .scratch;
-        assert_eq!(scratch.head_commit, None, "save: false writes nothing");
+        assert_eq!(scratch.head_identity(), None, "save: false writes nothing");
 
         let orch = hub().await;
         let nowhere = embed(&orch, false, None).await;

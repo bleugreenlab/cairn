@@ -6,7 +6,6 @@ use cairn_common::executor_protocol::{ExecutorMessage, NodeScratchReplica};
 use super::owner::{self, NodeScratch};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
-use cairn_core_base::node_scratch::store;
 use cairn_core_base::object_plane::ObjectPlaneState;
 use cairn_fleet::{node_scratch::NodeScratchEvent, runtime::FleetRuntime};
 
@@ -123,11 +122,9 @@ async fn reconcile_advertised<H>(
             .into_iter()
             .find(|known| known.executor_id == executor_id);
         let synced_written_bytes = match (&known, &replica.synced_commit) {
+            (_, Some(synced)) if scratch.matches_head(Some(synced)) => scratch.written_bytes,
             (Some(known), Some(synced)) if known.synced_commit.as_ref() == Some(synced) => {
                 known.synced_written_bytes
-            }
-            (_, Some(synced)) if scratch.head_commit.as_ref() == Some(synced) => {
-                scratch.written_bytes
             }
             (Some(known), _) => known.synced_written_bytes,
             _ => 0,
@@ -159,8 +156,11 @@ async fn retire_tombstone(lifecycle: &Lifecycle, scratch_id: &str) {
                 return;
             }
         };
-        let path = store::store_path(&lifecycle.config_dir, &scratch.project_id, scratch_id);
-        match tokio::task::spawn_blocking(move || store::delete(&path)).await {
+        let config_dir = lifecycle.config_dir.clone();
+        let (project, id) = (scratch.project_id, scratch.id);
+        match tokio::task::spawn_blocking(move || super::legacy::delete(&config_dir, &project, &id))
+            .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 log::warn!("delete node scratch store {scratch_id}: {error}");
@@ -173,8 +173,9 @@ async fn retire_tombstone(lifecycle: &Lifecycle, scratch_id: &str) {
         }
         let _ = local
             .execute(
-                "DELETE FROM node_scratches WHERE id = ?1 AND closed_at IS NOT NULL",
-                (scratch_id.to_owned(),),
+                "DELETE FROM node_scratches WHERE id = ?1 AND closed_at IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM node_scratch_blob_pins WHERE scratch_id=?1 AND expires_at >= ?2)",
+                (scratch_id.to_owned(), chrono::Utc::now().timestamp_millis()),
             )
             .await;
     }
@@ -184,6 +185,8 @@ pub async fn close_scratch(orch: &Orchestrator, scratch: &NodeScratch) {
     ensure_subscribed(orch);
     let lifecycle = Lifecycle::of(orch);
     let local = &lifecycle.db.local;
+    let lock = lifecycle.plane.scratch.lock(&scratch.id);
+    let held = lock.lock().await;
     let now = chrono::Utc::now().timestamp_millis();
     match cairn_db::storage::requests::close_unheld_node_scratch(local, &scratch.id, now).await {
         Ok(true) => {}
@@ -194,12 +197,36 @@ pub async fn close_scratch(orch: &Orchestrator, scratch: &NodeScratch) {
         }
     }
     lifecycle.plane.scratch.revoke_scratch(&scratch.id);
-    let path = store::store_path(&lifecycle.config_dir, &scratch.project_id, &scratch.id);
-    match tokio::task::spawn_blocking(move || store::delete(&path)).await {
+    let config_dir = lifecycle.config_dir.clone();
+    let (project, id) = (scratch.project_id.clone(), scratch.id.clone());
+    match tokio::task::spawn_blocking(move || super::legacy::delete(&config_dir, &project, &id))
+        .await
+    {
         Ok(Ok(())) => {}
         Ok(Err(error)) => log::warn!("delete node scratch store {}: {error}", scratch.id),
         Err(error) => log::warn!("delete node scratch store {}: {error}", scratch.id),
     }
+    for sql in [
+        "DELETE FROM node_scratch_manifests WHERE scratch_id=?1",
+        "DELETE FROM node_scratch_blob_refs WHERE scratch_id=?1",
+    ] {
+        if let Err(error) = local.execute(sql, (scratch.id.as_str(),)).await {
+            log::warn!("retire scratch manifest {}: {error}", scratch.id);
+        }
+    }
+    if let Err(error) = local
+        .execute(
+            "DELETE FROM node_scratch_blob_pins WHERE scratch_id=?1 AND pin_id NOT LIKE ?2",
+            (
+                scratch.id.as_str(),
+                format!("{}%", super::cas_http::STREAM_PIN_PREFIX),
+            ),
+        )
+        .await
+    {
+        log::warn!("retire scratch transfer leases {}: {error}", scratch.id);
+    }
+    drop(held);
     let mut holders: Vec<String> = owner::replicas(local, &scratch.id)
         .await
         .unwrap_or_default()

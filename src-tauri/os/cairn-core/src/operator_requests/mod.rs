@@ -1994,7 +1994,7 @@ async fn accept_inner(
                     .then(|| (issue.id.clone(), *generation)),
                 scratch: scratch.map(|scratch| store::HeldRunScratch {
                     id: scratch.id,
-                    head: scratch.head_commit,
+                    head: accepted.scratch_head.clone(),
                     sequence: scratch.head_seq,
                 }),
             };

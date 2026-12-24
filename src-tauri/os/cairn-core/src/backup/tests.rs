@@ -187,6 +187,30 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
         return;
     }
     seed_multipart(&orch.db.local).await;
+    orch.db.local.execute_script(
+        "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('backup-fixture-workspace','W',1,1);
+         INSERT INTO projects(id,workspace_id,name,key,repo_path,next_issue_number,created_at,updated_at)
+            VALUES('backup-fixture-project','backup-fixture-workspace','P','backup-fixture-project','/tmp/buckets',2,1,1);
+         INSERT INTO threads(id,project_id,name,created_at,updated_at)
+            VALUES('backup-fixture-thread','backup-fixture-project','devops',1,1);
+         INSERT INTO buckets(id,project_id,thread_id,name,max_bytes,retention_policy_json,sensitivity,
+                             created_by_principal_json,created_by_appearance_json,approved_request_id,created_at)
+            VALUES('backup-fixture-bucket','backup-fixture-project','backup-fixture-thread','data',1000,'{}','internal','{}','{}','request',1);
+         INSERT INTO bucket_objects(id,bucket_id,path,kind,sha256,size_bytes,creator_principal_json,
+                                    creator_appearance_json,created_at)
+            VALUES('backup-fixture-object','backup-fixture-bucket','promoted','binding','shared',4,'{}','{}',1);
+         INSERT INTO bucket_blobs(sha256,size_bytes,verified_at,state)
+            VALUES('shared',4,1,'present'),('scratch-only',4,1,'present'),('pin-only',4,1,'present');
+         INSERT INTO node_scratches(id,project_id,owner_uri,head_commit,manifest_digest,created_at)
+            VALUES('backup-fixture-scratch','backup-fixture-project','cairn://p/backup-fixture-project/1/1/builder','legacy-head','manifest-head',1);
+         INSERT INTO node_scratch_manifests VALUES('backup-fixture-scratch','[]');
+         INSERT INTO node_scratch_blob_refs VALUES('backup-fixture-scratch','scratch-only'),('backup-fixture-scratch','shared');
+         INSERT INTO node_scratch_blob_pins VALUES('backup-fixture-scratch','pin','pin-only',1000);
+         INSERT INTO node_scratch_replicas(scratch_id,executor_id,synced_commit,updated_at)
+            VALUES('backup-fixture-scratch','executor','legacy-head',1);",
+    )
+    .await
+    .unwrap();
     crate::threads::testing::seed_record(&orch.db.local, "backup-thread")
         .await
         .execute_script(
@@ -290,6 +314,46 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
         .await
         .unwrap();
     assert_eq!(row_digests(&restored).await, rows_at_first);
+    for table in [
+        "node_scratches",
+        "node_scratch_manifests",
+        "node_scratch_blob_refs",
+        "node_scratch_blob_pins",
+        "node_scratch_replicas",
+    ] {
+        let sql = format!("SELECT count(*) FROM {table}");
+        assert_ne!(
+            orch.db.local.query_opt_i64(&sql, ()).await.unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            restored.query_opt_i64(&sql, ()).await.unwrap(),
+            Some(0),
+            "{table}"
+        );
+    }
+    assert_eq!(
+        restored
+            .query_all(
+                "SELECT sha256 FROM bucket_blobs ORDER BY sha256",
+                (),
+                |row| row.text(0)
+            )
+            .await
+            .unwrap(),
+        ["shared"],
+    );
+    assert_eq!(
+        restored
+            .query_opt_text(
+                "SELECT sha256 FROM bucket_objects WHERE path = 'promoted'",
+                ()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("shared"),
+    );
     let restored = Arc::new(restored);
     let record = crate::threads::db_store::ThreadStore::open(&restored, "backup-thread")
         .await

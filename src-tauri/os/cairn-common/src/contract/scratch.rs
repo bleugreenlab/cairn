@@ -54,7 +54,7 @@ const MUTATIONS: &[MutationSpec] = &[
     },
 ];
 
-const DESCRIPTION: &str = "The owner's ephemeral $TMPDIR scratch. Read the last synced head: the root or a directory lists entries; files read at their path. Writes need no commit_msg and are limited to the owner, its tasks, and the operator. The address stops answering when the owner closes; a reopened issue starts with empty scratch at the same address. Use a thread bucket for durable storage and citations.";
+const DESCRIPTION: &str = "The owner's ephemeral $TMPDIR scratch. Read the last synced head: the root or a directory lists entries; files read at their path. Writes need no commit_msg and are limited to the owner, its tasks, and the operator. The address stops answering when the owner closes; a reopened issue starts with empty scratch at the same address. For durable storage, create or replace a thread bucket object with {from: \"cairn:~/scratch/<path>\"}.";
 
 pub(crate) const NODE_SCRATCH_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::NodeScratch,

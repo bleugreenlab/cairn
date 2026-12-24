@@ -107,6 +107,45 @@ async fn resolve<'a>(
     })
 }
 
+pub(crate) enum PromotionSource {
+    Preview { size: u64 },
+    Pinned(snapshot::PinnedFile),
+}
+
+pub(crate) async fn promotion_source(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    address: &str,
+    dry_run: bool,
+) -> Result<PromotionSource, String> {
+    let resource = super::mutations::resource_for_request(orch, request, address).await?;
+    let target = resolve(orch, request, &resource, false).await?;
+    if target.path.is_empty() {
+        return Err("payload.from must address a scratch file, not the scratch root.".into());
+    }
+    let path = target.path.join("/");
+    if dry_run {
+        let size = snapshot::preview_file_size(
+            orch,
+            &target.db,
+            &target.owner,
+            path.as_bytes(),
+            target.privileged,
+        )
+        .await?;
+        return Ok(PromotionSource::Preview { size });
+    }
+    snapshot::pin_file(
+        orch,
+        &target.db,
+        &target.owner,
+        path.as_bytes(),
+        target.privileged,
+    )
+    .await
+    .map(PromotionSource::Pinned)
+}
+
 pub(crate) enum Body {
     Text(String),
     Image { bytes: Vec<u8>, media_type: String },

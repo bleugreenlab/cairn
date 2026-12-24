@@ -215,8 +215,11 @@ metrics id:0o project_id:0o name:0o owner_thread_id:0o owner_name:0o source_kind
 model_pins deployment_id:0o model:0o holder:0o at:0o
 model_pool_preferences pool_key:0o warm_model:0o idle_override_secs:0o updated_at:0o
 model_requests id:0o ts:0o door:0o client_id:0o principal_json:0o appearance_json:0o model_asked:0o model:0o provider:0o account_id:0o sent_model:0o status:0o stream:0o input_tokens:0o output_tokens:0o cached_tokens:0o cost:0o latency_ms:0o wait_ms:0o upstream_request_id:0o grant_id:0o outcome:0o detail:0o
+node_scratch_blob_pins scratch_id:0o pin_id:0o sha256:0o expires_at:0o
+node_scratch_blob_refs scratch_id:0o sha256:0o
+node_scratch_manifests scratch_id:0o entries_json:0o
 node_scratch_replicas scratch_id:0o executor_id:0o synced_commit:0o synced_written_bytes:0o dirty:0o refused_bytes:0o updated_at:0o
-node_scratches id:0o project_id:0o owner_uri:0o thread_id:0o issue_id:0o head_commit:0o head_bytes:0o head_seq:0o written_bytes:0o head_executor_id:0o created_at:0o closed_at:0o retired_at:0o owner_generation:0o
+node_scratches id:0o project_id:0o owner_uri:0o thread_id:0o issue_id:0o head_commit:0o head_bytes:0o head_seq:0o written_bytes:0o head_executor_id:0o created_at:0o closed_at:0o retired_at:0o owner_generation:0o manifest_digest:0o
 node_tools job_id:0v name:0v definition:0j
 object_grant_events id:0o grant_id:0o kind:0o asserted_by_json:0o observed:0o principal_json:0o audience_json:0o scope_json:0o request_id:0o attempt_id:0o expires_at:0o reason:0o bytes:0o build:0o build_ms:0o occurred_at:0o
 operator_deliveries id:0o job_id:0o source_queue_id:0o source_payload:0o author_provenance:0o event_id:0o item_ordinal:0o run_id:0o session_id:0o turn_id:0o delivery_order:0o current_revision:0o provider_checkpoint:0o created_at:0o

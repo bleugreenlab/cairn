@@ -3,17 +3,15 @@ use std::collections::BTreeMap;
 use base64::Engine;
 use cairn_common::contract::ChangeMode;
 
-use cairn_codec::scratch_tree::ScratchRepo;
 use cairn_common::executor_paths::is_portable_node_scratch_path;
 use cairn_common::executor_protocol::{
     ScratchBlob, ScratchChange, ScratchPath, ScratchRefusal, NODE_SCRATCH_MAX_FILE_BYTES,
 };
-use cairn_db::turso::params;
 use serde_json::Value;
 
-use super::{owner, report};
+use super::{cas, owner, report};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::node_scratch::{merge, store};
+use cairn_core_base::node_scratch::merge;
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
 
 const FILE_MODE: u32 = 0o100644;
@@ -31,46 +29,48 @@ pub async fn put(
 ) -> Result<(), String> {
     let lock = orch.object_plane.scratch.lock(scratch_id);
     let _held = lock.lock().await;
-    let scratch = load_open(orch, scratch_id).await?;
+    let mut scratch = load_open(orch, scratch_id).await?;
     let ceiling = owner::ceiling_bytes(orch, &scratch.project_id).await;
-    let config_dir = orch.config_dir.clone();
-    let folding = {
-        let scratch = scratch.clone();
-        let writer = writer.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let repo = store::open(&config_dir, &scratch.project_id, &scratch.id)?;
-            let head = store::tree(&repo, scratch.head_commit.as_deref())?;
-            let mut changes = Vec::with_capacity(files.len());
-            for file in files {
-                let path = file.path.into_bytes();
-                changes.push(ScratchChange {
-                    base: head.get(&path).cloned(),
-                    new: Some(ScratchBlob {
-                        oid: store::write_blob(&repo, &file.bytes)?,
-                        mode: FILE_MODE,
-                        size: file.bytes.len() as u64,
-                        private: false,
-                    }),
-                    path: ScratchPath(path),
-                });
-            }
-            let plan = merge::plan(&head, &changes, &writer);
-            if let Some(refusal) =
-                merge::refusal(&plan, scratch.head_bytes, ceiling, &scratch.owner_uri)
-            {
-                return Err(refusal_text(&refusal));
-            }
-            let commit = match (&scratch.head_commit, plan.changed) {
-                (Some(head), false) => head.clone(),
-                _ => store::commit(&repo, &plan.result)?,
-            };
-            Ok((commit, plan.merged_bytes, plan.added_bytes(&head)))
+    let head = cas::ensure(orch, &mut scratch).await?;
+    let changes: Vec<_> = files
+        .iter()
+        .map(|file| ScratchChange {
+            base: head.get(file.path.as_bytes()).cloned(),
+            new: Some(ScratchBlob {
+                oid: cas::digest(&file.bytes),
+                mode: FILE_MODE,
+                size: file.bytes.len() as u64,
+                private: false,
+            }),
+            path: ScratchPath(file.path.as_bytes().to_vec()),
         })
-    };
-    let (head, head_bytes, added) = folding
-        .await
-        .map_err(|error| format!("the scratch put failed: {error}"))??;
-    publish(orch, scratch, head, head_bytes, added, writer, false).await
+        .collect();
+    let plan = merge::plan(&head, &changes, writer);
+    if let Some(refusal) = merge::refusal(&plan, scratch.head_bytes, ceiling, &scratch.owner_uri) {
+        return Err(refusal_text(&refusal));
+    }
+    if !plan.changed {
+        return Ok(());
+    }
+    let pin_id = uuid::Uuid::new_v4().to_string();
+    let result = async {
+        for file in files {
+            cas::stage_bytes(orch, scratch_id, &pin_id, file.bytes.into()).await?;
+        }
+        cas::publish(
+            orch,
+            &scratch,
+            &plan.result,
+            writer,
+            plan.added_bytes(&head),
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    cas::release(orch, scratch_id, &pin_id).await;
+    result
 }
 
 async fn load_open(orch: &Orchestrator, scratch_id: &str) -> Result<owner::NodeScratch, String> {
@@ -80,84 +80,6 @@ async fn load_open(orch: &Orchestrator, scratch_id: &str) -> Result<owner::NodeS
         Ok(None) => Err(format!("there is no node scratch {scratch_id}")),
         Err(error) => Err(format!("reading node scratch {scratch_id} failed: {error}")),
     }
-}
-
-async fn publish(
-    orch: &Orchestrator,
-    scratch: owner::NodeScratch,
-    head: String,
-    head_bytes: u64,
-    added: u64,
-    writer: &str,
-    check_sequence: bool,
-) -> Result<(), String> {
-    if check_sequence && scratch.head_commit.as_ref() == Some(&head) {
-        let current = load_open(orch, &scratch.id).await?;
-        if current.head_seq != scratch.head_seq {
-            return Err(format!(
-                "the scratch of {} moved during the put",
-                scratch.owner_uri
-            ));
-        }
-        return Ok(());
-    }
-    if scratch.head_commit.as_ref() != Some(&head) {
-        let advanced = if check_sequence {
-            // WHY: A content-addressed head can recur after intervening writes.
-            orch.db
-                .local
-                .execute(
-                    "UPDATE node_scratches
-                 SET head_commit = ?3, head_bytes = ?4, written_bytes = written_bytes + ?5,
-                     head_executor_id = ?6, head_seq = head_seq + 1
-                 WHERE id = ?1 AND closed_at IS NULL AND head_seq = ?2",
-                    params![
-                        scratch.id.as_str(),
-                        scratch.head_seq as i64,
-                        head.as_str(),
-                        head_bytes as i64,
-                        added as i64,
-                        writer
-                    ],
-                )
-                .await
-                .map(|count| count == 1)
-        } else {
-            owner::advance_head(
-                &orch.db.local,
-                &scratch.id,
-                scratch.head_commit.as_deref(),
-                &head,
-                head_bytes,
-                added,
-                writer,
-            )
-            .await
-        }
-        .map_err(|error| {
-            format!(
-                "advancing the scratch of {} failed: {error}",
-                scratch.owner_uri
-            )
-        })?;
-        if !advanced {
-            return Err(format!(
-                "the scratch of {} moved during the put",
-                scratch.owner_uri
-            ));
-        }
-    }
-    let config_dir = orch.config_dir.clone();
-    let scratch_id = scratch.id.clone();
-    let maintained = tokio::task::spawn_blocking(move || {
-        let repo = store::open(&config_dir, &scratch.project_id, &scratch.id)?;
-        store::maintain(&repo, Some(&head), head_bytes)
-    })
-    .await;
-    if let Ok(Err(error)) | Err(error) = maintained.map_err(|error| error.to_string()) {
-        log::warn!("maintain node scratch store {scratch_id}: {error}");
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -290,7 +212,7 @@ pub async fn put_checked(
 ) -> Result<PutBatch, String> {
     let lock = orch.object_plane.scratch.lock(scratch_id);
     let _held = lock.lock().await;
-    let scratch = load_open(orch, scratch_id).await?;
+    let mut scratch = load_open(orch, scratch_id).await?;
     if let Some(expected) = options.expected_head_seq {
         if expected != scratch.head_seq {
             return Err(format!(
@@ -301,32 +223,40 @@ pub async fn put_checked(
     }
 
     let ceiling = owner::ceiling_bytes(orch, &scratch.project_id).await;
-    let repo = ScratchRepo::bare(store::store_path(
-        &orch.config_dir,
-        &scratch.project_id,
-        &scratch.id,
-    ));
-    let (repo, head, staged, results) = {
-        let owner_uri = scratch.owner_uri.clone();
-        let head_commit = scratch.head_commit.clone();
-        let head_bytes = scratch.head_bytes;
-        tokio::task::spawn_blocking(move || {
-            let head = store::tree(&repo, head_commit.as_deref())?;
-            let (staged, results) = stage(
-                &head,
-                head_bytes,
-                ceiling,
-                &owner_uri,
-                files,
-                options.atomic,
-                |oid| repo.run(["cat-file", "blob", oid], None),
-            );
-            Ok::<_, String>((repo, head, staged, results))
-        })
-        .await
-        .map_err(|error| format!("staging scratch writes failed: {error}"))??
-    };
-
+    let head =
+        if options.dry_run && scratch.manifest_digest.is_none() && scratch.head_commit.is_none() {
+            merge::Tree::new()
+        } else {
+            cas::ensure(orch, &mut scratch).await?
+        };
+    let mut prior = BTreeMap::new();
+    for file in &files {
+        if matches!(file.mutation, Mutation::Append(_) | Mutation::Patch { .. }) {
+            if let Some(blob) = head.get(file.path.as_bytes()) {
+                if !prior.contains_key(&blob.oid) && matches!(blob.mode, FILE_MODE | 0o100755) {
+                    prior.insert(
+                        blob.oid.clone(),
+                        cas::get_bytes(orch, &blob.oid, blob.size).await,
+                    );
+                }
+            }
+        }
+    }
+    let (staged, results) = stage(
+        &head,
+        scratch.head_bytes,
+        ceiling,
+        &scratch.owner_uri,
+        files,
+        options.atomic,
+        |sha| {
+            prior
+                .get(sha)
+                .ok_or_else(|| "scratch blob was not loaded".to_string())?
+                .clone()
+                .map(|bytes| bytes.to_vec())
+        },
+    );
     let head_seq = scratch.head_seq;
     let mut resulting_head_seq = head_seq;
     if !options.dry_run && !staged.is_empty() {
@@ -334,40 +264,45 @@ pub async fn put_checked(
             return Err("the delivery ended before the scratch write could publish".into());
         }
 
-        let (commit, bytes, added) = {
-            let writer = writer.to_owned();
-            tokio::task::spawn_blocking(move || {
-                repo.ensure()?;
-                let changes = staged
-                    .into_iter()
-                    .map(|(path, file)| {
-                        let new = file
-                            .map(|file| {
-                                Ok::<_, String>(ScratchBlob {
-                                    oid: store::write_blob(&repo, &file.bytes)?,
-                                    mode: file.mode,
-                                    size: file.bytes.len() as u64,
-                                    private: file.private,
-                                })
-                            })
-                            .transpose()?;
-                        Ok(ScratchChange {
-                            new,
-                            base: head.get(&path).cloned(),
-                            path: ScratchPath(path),
-                        })
+        let pin_id = uuid::Uuid::new_v4().to_string();
+        let result = async {
+            let mut changes = Vec::with_capacity(staged.len());
+            for (path, file) in staged {
+                let new = if let Some(file) = file {
+                    let size = file.bytes.len() as u64;
+                    Some(ScratchBlob {
+                        oid: cas::stage_bytes(orch, scratch_id, &pin_id, file.bytes.into()).await?,
+                        size,
+                        mode: file.mode,
+                        private: file.private,
                     })
-                    .collect::<Result<Vec<_>, String>>()?;
-                let plan = merge::plan(&head, &changes, &writer);
-                debug_assert!(plan.conflicts.is_empty(), "staging rejects path collisions");
-                let commit = store::commit(&repo, &plan.result)?;
-                Ok::<_, String>((commit, plan.merged_bytes, plan.added_bytes(&head)))
-            })
-            .await
-            .map_err(|error| format!("preparing scratch publication failed: {error}"))??
-        };
-        resulting_head_seq += u64::from(scratch.head_commit.as_ref() != Some(&commit));
-        publish(orch, scratch, commit, bytes, added, writer, true).await?;
+                } else {
+                    None
+                };
+                changes.push(ScratchChange {
+                    new,
+                    base: head.get(&path).cloned(),
+                    path: ScratchPath(path),
+                });
+            }
+            let plan = merge::plan(&head, &changes, writer);
+            debug_assert!(plan.conflicts.is_empty(), "staging rejects path collisions");
+            if plan.changed {
+                cas::publish(
+                    orch,
+                    &scratch,
+                    &plan.result,
+                    writer,
+                    plan.added_bytes(&head),
+                    false,
+                )
+                .await?;
+            }
+            Ok::<_, String>(plan.changed)
+        }
+        .await;
+        cas::release(orch, scratch_id, &pin_id).await;
+        resulting_head_seq += u64::from(result?);
     }
 
     Ok(PutBatch {

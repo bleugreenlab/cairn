@@ -351,9 +351,9 @@ async fn write_path(
             let payload = item.payload.clone().unwrap_or(serde_json::Value::Null);
             let content_type = payload_str(&payload, "contentType", &["content_type"]);
             if let Some(upload) = payload.get("upload") {
-                if payload.get("content").is_some() {
+                if payload.get("content").is_some() || payload.get("from").is_some() {
                     return Err(fail(
-                        "a write sends content or leases an upload, not both".into(),
+                        "a write takes exactly one of payload.content, payload.upload, or payload.from".into(),
                     ));
                 }
                 let sha256 = upload
@@ -439,19 +439,50 @@ async fn write_path(
                     upload_id, upload_id
                 ));
             }
-            let bytes = inline_bytes(&payload).map_err(fail)?.ok_or_else(|| {
-                fail(
-                    "a write sends payload.content, or payload.upload to lease a direct upload"
-                        .into(),
-                )
-            })?;
-            if dry_run {
-                return Ok(format!("Would write {} bytes at {address}", bytes.len()));
+            let committed = if let Some(from) = payload.get("from") {
+                if payload.get("content").is_some() || payload.get("encoding").is_some() {
+                    return Err(fail(
+                        "payload.from cannot be combined with content or encoding".into(),
+                    ));
+                }
+                let from = from
+                    .as_str()
+                    .ok_or_else(|| fail("payload.from must be a scratch file URI".into()))?;
+                use crate::scratch::PromotionSource;
+                match crate::scratch::promotion_source(orch, request, from, dry_run)
+                    .await
+                    .map_err(fail)?
+                {
+                    PromotionSource::Preview { size } => {
+                        return Ok(format!(
+                            "Would promote {size} bytes from {from} to {address}"
+                        ));
+                    }
+                    PromotionSource::Pinned(pinned) => {
+                        service
+                            .promote_scratch(
+                                &actor,
+                                &bucket_id,
+                                &object,
+                                mutation,
+                                pinned,
+                                content_type,
+                            )
+                            .await
+                    }
+                }
+            } else {
+                let bytes = inline_bytes(&payload).map_err(fail)?.ok_or_else(|| {
+                    fail("a write takes payload.content, payload.upload, or payload.from".into())
+                })?;
+                if dry_run {
+                    return Ok(format!("Would write {} bytes at {address}", bytes.len()));
+                }
+                service
+                    .put_bytes(&actor, &bucket_id, &object, mutation, bytes, content_type)
+                    .await
             }
-            let committed = service
-                .put_bytes(&actor, &bucket_id, &object, mutation, bytes, content_type)
-                .await
-                .map_err(|error| fail(mutation_refusal(error, item.mode, project, home)))?;
+            .map_err(|error| fail(mutation_refusal(error, item.mode, project, home)))?;
             *applied_data = Some(serde_json::json!({
                 "path": committed.path,
                 "sha256": committed.sha256,

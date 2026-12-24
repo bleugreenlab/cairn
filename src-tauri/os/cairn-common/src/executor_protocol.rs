@@ -891,9 +891,10 @@ pub enum EdgeId {
     KernelTlsAttach,
     BucketBlobConsume,
     ExecutorBucketTransfer,
+    ExecutorScratchTransfer,
 }
 impl EdgeId {
-    pub const COUNT: usize = 82;
+    pub const COUNT: usize = 83;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -3034,6 +3035,29 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
+    EdgeDefinition {
+        id: EdgeId::ExecutorScratchTransfer,
+        key: EdgeKey {
+            source: TrustDomain::ExecutorHost,
+            destination: TrustDomain::Runner,
+            direction: Direction::Bidirectional,
+            carrier: Carrier::ObjectChannel,
+            process_class: ProcessClass::ExecutorItself,
+            effect: EffectClass::ReadWrite,
+            policy_mode: PolicyMode::NotApplicable,
+        },
+        authentication: Authentication::RunnerGrant,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::ExecutorLink,
+        scoping: EdgeScoping::Execution,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Execution,
+        audit_evidence: AuditEvidence::ProtocolJournal,
+        revocation: Revocation::Disconnect,
+        invalidation_inputs: LINK_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3124,6 +3148,7 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::KernelTlsAttach,
     EdgeId::BucketBlobConsume,
     EdgeId::ExecutorBucketTransfer,
+    EdgeId::ExecutorScratchTransfer,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -11981,7 +12006,12 @@ pub struct LearnedResourceEstimate {
 /// The execution integration tests use existing runner declarations with
 /// wider Rust visibility. The check result's local publication field stays
 /// skipped by serde. No frame, version negotiation, or peer behavior changes.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 221;
+///
+/// Version 222 adds scratch manifests and SHA-256 blob streaming on the object channel,
+/// including small-blob HTTP batches bounded by both count and bytes.
+/// Older executors: gated by [`PeerFeature::ScratchCasSync`]. Keep the Git pack
+/// scratch routes for peers without this feature.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 222;
 
 #[cfg(test)]
 #[test]
@@ -12088,10 +12118,11 @@ impl std::fmt::Display for PeerProtocol {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
     BucketTransfers,
+    ScratchCasSync,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 1] = [Self::BucketTransfers];
+    pub const ALL: [Self; 2] = [Self::BucketTransfers, Self::ScratchCasSync];
 
     pub const fn since(self) -> u32 {
         derived::peer_feature_since(self)
@@ -12100,12 +12131,14 @@ impl PeerFeature {
     pub const fn name(self) -> &'static str {
         match self {
             Self::BucketTransfers => "BucketTransfers",
+            Self::ScratchCasSync => "ScratchCasSync",
         }
     }
 
     pub const fn describe(self) -> &'static str {
         match self {
             Self::BucketTransfers => "executor-mediated bucket transfers",
+            Self::ScratchCasSync => "SHA-256 scratch synchronization",
         }
     }
 }
@@ -26556,8 +26589,9 @@ pub struct NodeScratchGrant {
     pub owner_uri: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_commit: Option<String>,
-    // WHY: Heads are parentless commits, so this sequence is what orders them. A replica already
-    // at a later sequence must not be moved back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<String>,
+    // WHY: A replica already at a later sequence must not be moved back.
     #[serde(default)]
     pub head_seq: u64,
     pub ceiling_bytes: u64,
@@ -26647,6 +26681,80 @@ pub struct ScratchChange {
     pub new: Option<ScratchBlob>,
 }
 
+pub const SCRATCH_CAS_MANIFEST: &str = "/scratch/cas/manifest";
+pub const SCRATCH_CAS_FETCH: &str = "/scratch/cas/blob";
+pub const SCRATCH_CAS_BEGIN: &str = "/scratch/cas/upload/begin";
+pub const SCRATCH_CAS_UPLOAD: &str = "/scratch/cas/upload/blob";
+pub const SCRATCH_CAS_COMPLETE: &str = "/scratch/cas/upload/complete";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchCasEntry {
+    pub path: ScratchPath,
+    pub sha256: String,
+    pub size: u64,
+    pub mode: u32,
+    pub private: bool,
+    pub is_symlink: bool,
+}
+
+pub fn scratch_manifest_digest(entries: &[ScratchCasEntry]) -> serde_json::Result<String> {
+    use sha2::Digest;
+    let mut ordered: Vec<_> = entries.iter().collect();
+    ordered.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    let bytes = serde_json::to_vec(&ordered)?;
+    Ok(hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchCasManifestRequest {
+    pub scratch_id: String,
+    pub have_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchCasManifest {
+    pub manifest_digest: String,
+    pub head_seq: u64,
+    pub head_bytes: u64,
+    pub snapshot_id: String,
+    pub entries: Option<Vec<ScratchCasEntry>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchCasFetch {
+    pub scratch_id: String,
+    pub snapshot_id: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchCasWriteBegin {
+    pub scratch_id: String,
+    pub base_digest: Option<String>,
+    pub changes: Vec<ScratchChange>,
+    pub writer: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchCasFetchBatch {
+    pub scratch_id: String,
+    pub snapshot_id: String,
+    pub digests: Vec<String>,
+}
+
+pub const SCRATCH_CAS_FETCH_BATCH: &str = "/scratch/cas/blobs";
+pub const SCRATCH_CAS_UPLOAD_BATCH: &str = "/scratch/cas/upload/blobs";
+pub const SCRATCH_CAS_BATCH_COUNT: usize = 512;
+pub const SCRATCH_CAS_SMALL_BLOB: usize = 16 * 1024;
+pub const SCRATCH_CAS_FRAME_HEADER: usize = 64 + 4;
+pub const SCRATCH_CAS_BATCH_BYTES: usize = 64 * (SCRATCH_CAS_FRAME_HEADER + SCRATCH_CAS_SMALL_BLOB);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScratchEntrySize {
@@ -26672,6 +26780,7 @@ pub struct ScratchBlobsRequest {
 
 pub const SCRATCH_SERVED_HEADER: &str = "x-cairn-scratch-served";
 pub const SCRATCH_UPLOAD_HEADER: &str = "x-cairn-scratch-upload";
+pub const SCRATCH_SHA256_HEADER: &str = "x-cairn-scratch-sha256";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -26747,6 +26856,8 @@ pub struct ScratchRefusal {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScratchSyncReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_head_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub materialize: Option<ScratchMaterializeReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

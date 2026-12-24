@@ -33,7 +33,7 @@ pub async fn estimate(orch: &Orchestrator, resolved: &ResolvedScratch) -> Scratc
         scratch.head_bytes,
         cairn_core_base::node_scratch::plane::UNMEASURED_REMOTE_BYTES_PER_SECOND,
     );
-    if scratch.head_commit.is_none() {
+    if scratch.head_identity().is_none() {
         return ScratchSyncEstimate::default();
     }
     let recorded = owner::replicas(&orch.db.local, &scratch.id)
@@ -50,14 +50,15 @@ pub async fn estimate(orch: &Orchestrator, resolved: &ResolvedScratch) -> Scratc
             .find(|replica| replica.executor_id == executor_id);
         let advertised_current = advertised.iter().any(|replica| {
             replica.executor_id == executor_id
-                && replica.replica.synced_commit.is_some()
-                && replica.replica.synced_commit == scratch.head_commit
+                && scratch.matches_head(replica.replica.synced_commit.as_deref())
         });
-        let missing = if advertised_current {
+        let recorded_current =
+            recorded.is_some_and(|replica| scratch.matches_head(replica.synced_commit.as_deref()));
+        let missing = if advertised_current || recorded_current {
             0
         } else {
             missing_bytes(
-                scratch.head_commit.as_deref(),
+                scratch.head_identity(),
                 scratch.head_bytes,
                 scratch.written_bytes,
                 recorded.and_then(|replica| {

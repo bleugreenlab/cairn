@@ -1,4 +1,7 @@
+mod cas;
+mod cas_http;
 pub mod holders;
+mod legacy;
 pub mod lifecycle;
 pub mod owner;
 pub mod placement;
@@ -12,10 +15,71 @@ mod sync_tests;
 
 pub use owner::{resolve_scratch, NodeScratch, ResolvedScratch};
 
-use cairn_common::executor_protocol::NodeScratchGrant;
+use cairn_common::executor_protocol::{
+    HeldScratchFailure, NodeScratchGrant, PeerFeature, PeerProtocol,
+};
 
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
+
+pub async fn prepare_grant(
+    orch: &Orchestrator,
+    grant: &mut NodeScratchGrant,
+    peer: PeerProtocol,
+    preserve_head: bool,
+) -> Result<(), (HeldScratchFailure, String)> {
+    let temporary = |error| (HeldScratchFailure::Temporary, error);
+    let _held = orch
+        .object_plane
+        .scratch
+        .lock(&grant.scratch_id)
+        .lock_owned()
+        .await;
+    let mut scratch = owner::load(&orch.db.local, &grant.scratch_id)
+        .await
+        .map_err(|error| temporary(error.to_string()))?
+        .filter(|scratch| scratch.closed_at.is_none() && scratch.owner_uri == grant.owner_uri)
+        .ok_or_else(|| {
+            (
+                HeldScratchFailure::Missing,
+                "the node scratch no longer exists".into(),
+            )
+        })?;
+    if (preserve_head || grant.require_exact_head)
+        && (scratch.head_seq != grant.head_seq
+            || !scratch.matches_head(
+                grant
+                    .manifest_digest
+                    .as_deref()
+                    .or(grant.head_commit.as_deref()),
+            ))
+    {
+        return Err((
+            HeldScratchFailure::Changed,
+            "the accepted scratch head changed".into(),
+        ));
+    }
+    let legacy_peer = !peer.supports(PeerFeature::ScratchCasSync);
+    if scratch.manifest_digest.is_none()
+        || (legacy_peer && legacy::needs_projection(orch, &scratch).await)
+    {
+        let tree = cas::ensure(orch, &mut scratch).await.map_err(temporary)?;
+        if legacy_peer {
+            legacy::project(orch, &mut scratch, &tree)
+                .await
+                .map_err(temporary)?;
+        }
+    }
+    let exact = grant.require_exact_head;
+    *grant = scratch.grant(grant.ceiling_bytes);
+    grant.require_exact_head = exact;
+    if legacy_peer {
+        grant.manifest_digest = None;
+    } else {
+        grant.head_commit = None;
+    }
+    Ok(())
+}
 
 pub async fn grant_for_run(
     orch: &Orchestrator,

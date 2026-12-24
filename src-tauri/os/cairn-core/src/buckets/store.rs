@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cairn_config::storage::{StorageBackendSettings, StorageSettings};
 use cairn_storage::backend::BlobBackend;
-use cairn_storage::file::FileBackend;
+use cairn_storage::local_cas::LocalCasBackend;
 use cairn_storage::s3::S3Backend;
 use tokio::sync::Semaphore;
 
@@ -47,7 +47,7 @@ impl Drop for CommitClaim<'_> {
 impl BucketBlobStore {
     pub fn local(home: &Path) -> Self {
         Self::over(
-            Arc::new(FileBackend::new(
+            Arc::new(LocalCasBackend::new(
                 home.join(cairn_common::home_retention::BUCKET_BLOBS_DIR),
             )),
             "",

@@ -3585,15 +3585,23 @@ async fn record_run_inputs(
         return Err(error("held run inputs do not match the acceptance"));
     }
     let mut rows = conn.query(
-        "SELECT id,head_commit,head_seq FROM node_scratches WHERE owner_uri=?1 AND closed_at IS NULL AND retired_at IS NULL",
+        "SELECT id,head_commit,head_seq,manifest_digest FROM node_scratches WHERE owner_uri=?1 AND closed_at IS NULL AND retired_at IS NULL",
         params![accepted.act.node.split_once("/task/").map_or(accepted.act.node.as_str(), |(node, _)| node)],
     ).await?;
     let matching = match (rows.next().await?, &inputs.scratch) {
         (None, None) => true,
         (Some(row), Some(scratch)) => {
+            let git_head = row.opt_text(1)?;
+            let sequence = u64::try_from(row.i64(2)?).ok();
+            let manifest = row.opt_text(3)?;
             row.text(0)? == scratch.id
-                && row.opt_text(1)? == scratch.head
-                && u64::try_from(row.i64(2)?).ok() == Some(scratch.sequence)
+                && sequence == Some(scratch.sequence)
+                && match scratch.head.as_deref() {
+                    None => git_head.is_none() && sequence == Some(0),
+                    Some(head) => {
+                        git_head.as_deref() == Some(head) || manifest.as_deref() == Some(head)
+                    }
+                }
         }
         _ => false,
     };
@@ -3623,7 +3631,7 @@ pub async fn install_legacy_run_inputs(db: &LocalDb, inputs: &HeldRunInputs) -> 
            AND state IN ('accepted','acting')
            AND EXISTS (SELECT 1 FROM requests r WHERE r.id=?3 AND r.current_attempt=?1)
            AND EXISTS (SELECT 1 FROM node_scratches s
-                       WHERE s.id=?4 AND s.head_commit=?5 AND s.head_seq=?6
+                       WHERE s.id=?4 AND (s.head_commit=?5 OR s.manifest_digest=?5) AND s.head_seq=?6
                          AND s.closed_at IS NULL)",
             params![
                 inputs.root_attempt_id.clone(),

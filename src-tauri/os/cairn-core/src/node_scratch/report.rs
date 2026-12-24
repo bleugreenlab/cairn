@@ -290,15 +290,11 @@ pub async fn settle(
             .iter()
             .find(|replica| replica.executor_id == executor_id);
         let synced_written_bytes = match (&report.synced_commit, mine) {
-            (Some(synced), _) if current.head_commit.as_ref() == Some(synced) => {
-                current.written_bytes
-            }
+            (Some(synced), _) if current.matches_head(Some(synced)) => current.written_bytes,
             (Some(synced), Some(mine)) if mine.synced_commit.as_ref() == Some(synced) => {
                 mine.synced_written_bytes
             }
-            (Some(synced), _) if scratch.head_commit.as_ref() == Some(synced) => {
-                scratch.written_bytes
-            }
+            (Some(synced), _) if scratch.matches_head(Some(synced)) => scratch.written_bytes,
             (_, Some(mine)) => mine.synced_written_bytes,
             _ => 0,
         };

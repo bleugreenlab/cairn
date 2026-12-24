@@ -899,7 +899,8 @@ pub(in crate::operator_requests) async fn node_scratch(
                     "the accepted scratch no longer exists".into(),
                 )
             })?;
-        if scratch.head_commit != expected.head || scratch.head_seq != expected.sequence {
+        if !scratch.matches_head(expected.head.as_deref()) || scratch.head_seq != expected.sequence
+        {
             return Err(ScratchRefusal::Held(
                 Failure::ScratchChanged,
                 super::SCRATCH_MOVED.into(),
@@ -910,11 +911,7 @@ pub(in crate::operator_requests) async fn node_scratch(
         let scratch = super::node_scratch_now(orch, &accepted.act)
             .await
             .map_err(ScratchRefusal::Unheld)?;
-        if scratch
-            .as_ref()
-            .and_then(|scratch| scratch.head_commit.as_ref())
-            != accepted.scratch_head.as_ref()
-        {
+        if !super::scratch_matches(scratch.as_ref(), accepted.scratch_head.as_deref()) {
             return Err(ScratchRefusal::Unheld(super::SCRATCH_MOVED.into()));
         }
         scratch
@@ -1316,13 +1313,33 @@ impl LandsRunner for FleetLands {
 pub(crate) struct ActRun {
     pub(crate) observed: Observed,
     pub(crate) scratch_note: Option<String>,
-    pub(crate) scratch_after: Result<Option<String>, String>,
+    pub(crate) scratch_after: Result<Option<ScratchAfterRun>, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScratchAfterRun {
+    scratch_id: String,
+    identity: Option<String>,
+    sequence: Option<u64>,
+}
+
+impl ScratchAfterRun {
+    fn unchanged(scratch: &NodeScratch) -> Self {
+        Self {
+            scratch_id: scratch.id.clone(),
+            identity: scratch.head_identity().map(str::to_owned),
+            sequence: Some(scratch.head_seq),
+        }
+    }
 }
 
 #[async_trait]
 pub(crate) trait ActRunner: Send + Sync {
     async fn run(&self, sandbox: ProcessSandboxMode, cell_attempt_id: &str) -> ActRun;
-    async fn recheck_for_rerun(&self, scratch_head: Option<&str>) -> Result<(), String>;
+    async fn recheck_for_rerun(
+        &self,
+        scratch_after: Option<&ScratchAfterRun>,
+    ) -> Result<(), String>;
     async fn report(&self, report: ConsumerReport);
 }
 
@@ -1394,7 +1411,7 @@ pub(crate) async fn perform_raw(
                 )
             };
             let standing = match &outcome.first.scratch_after {
-                Ok(head) => runner.recheck_for_rerun(head.as_deref()).await,
+                Ok(head) => runner.recheck_for_rerun(head.as_ref()).await,
                 Err(why) => Err(why.clone()),
             };
             match standing {
@@ -1603,13 +1620,19 @@ impl ActRunner for FleetAct {
             ) => {
                 let note = settle_scratch(orch, scratch, report, &metadata.executor_id).await;
                 let after = match report.write_back.as_ref().map(|write| &write.outcome) {
-                    None => Ok(scratch.head_commit.clone()),
-                    Some(ScratchWriteBackOutcome::Applied { head, .. }) => Ok(Some(head.clone())),
+                    None => Ok(Some(ScratchAfterRun::unchanged(scratch))),
+                    Some(ScratchWriteBackOutcome::Applied { head, .. }) => {
+                        Ok(Some(ScratchAfterRun {
+                            scratch_id: scratch.id.clone(),
+                            identity: Some(head.clone()),
+                            sequence: report.applied_head_seq,
+                        }))
+                    }
                     Some(_) => Err("the first run's $TMPDIR write-back did not apply".to_string()),
                 };
                 (note, after)
             }
-            (Some((scratch, _)), _) => (None, Ok(scratch.head_commit.clone())),
+            (Some((scratch, _)), _) => (None, Ok(Some(ScratchAfterRun::unchanged(scratch)))),
             (None, _) => (None, Ok(None)),
         };
         ActRun {
@@ -1623,7 +1646,10 @@ impl ActRunner for FleetAct {
         }
     }
 
-    async fn recheck_for_rerun(&self, scratch_head: Option<&str>) -> Result<(), String> {
+    async fn recheck_for_rerun(
+        &self,
+        scratch_after: Option<&ScratchAfterRun>,
+    ) -> Result<(), String> {
         let orch = &self.orch;
         let act = &self.accepted.act;
         self.context.recheck_claim(orch).await?;
@@ -1653,11 +1679,16 @@ impl ActRunner for FleetAct {
         } else {
             super::node_scratch_now(orch, act).await?
         };
-        if reopened
-            .as_ref()
-            .and_then(|scratch| scratch.head_commit.as_deref())
-            != scratch_head
-        {
+        let same = match (reopened.as_ref(), scratch_after) {
+            (None, None) => true,
+            (Some(scratch), Some(after)) => {
+                scratch.id == after.scratch_id
+                    && scratch.matches_head(after.identity.as_deref())
+                    && after.sequence.is_none_or(|seq| seq == scratch.head_seq)
+            }
+            _ => false,
+        };
+        if !same {
             return Err(
                 "the requesting node's $TMPDIR changed after the first run (another batch of that node wrote to it)"
                     .into(),
@@ -2303,11 +2334,14 @@ mod tests {
                 .expect("no further run was expected")
         }
 
-        async fn recheck_for_rerun(&self, scratch_head: Option<&str>) -> Result<(), String> {
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("recheck {scratch_head:?}"));
+        async fn recheck_for_rerun(
+            &self,
+            scratch_after: Option<&ScratchAfterRun>,
+        ) -> Result<(), String> {
+            self.events.lock().unwrap().push(format!(
+                "recheck {:?}",
+                scratch_after.and_then(|head| head.identity.as_deref())
+            ));
             self.recheck.clone()
         }
 
@@ -2590,7 +2624,11 @@ mod tests {
     #[tokio::test]
     async fn a_failed_recheck_or_a_moved_scratch_leaves_one_run_and_says_why() {
         let mut wrote = act_run(refused(64, false));
-        wrote.scratch_after = Ok(Some("h2".into()));
+        wrote.scratch_after = Ok(Some(ScratchAfterRun {
+            scratch_id: "scratch".into(),
+            identity: Some("h2".into()),
+            sequence: Some(2),
+        }));
         let (events, report) = perform(
             &accepted(),
             vec![wrote],

@@ -183,6 +183,259 @@ async fn bindings(fixture: &Fixture, path: &str) -> i64 {
 }
 
 #[tokio::test]
+async fn scratch_promotion_binds_authorized_bytes_without_backend_transfer() {
+    use cairn_common::executor_protocol::{scratch_manifest_digest, ScratchCasEntry, ScratchPath};
+    use cairn_common::identity::{Address, AppearanceSnapshot, AppearanceTransport, PrincipalRef};
+    use cairn_core::buckets::testing::{supply_s3_slot, MockS3};
+    use cairn_core::internal::callback::types::McpCallbackRequest;
+    use cairn_core_base::jj;
+
+    const ACCESS: &str = "AKIDPROMOTIONFIXTURE";
+    const SECRET: &str = "scratch-promotion-fixture-key";
+    let s3 = MockS3::start_with_secret(SECRET).await;
+    let fixture = fixture_over(Some(s3.endpoint())).await;
+    supply_s3_slot(
+        &fixture.orch,
+        &McpCallbackRequest {
+            run_id: Some(OWNER.into()),
+            ..Default::default()
+        },
+        s3.endpoint(),
+        ACCESS,
+        SECRET,
+    )
+    .await;
+
+    let repo = fixture._temp.path().join("repo");
+    let config = fixture._temp.path().join("config");
+    let commit = crate::node_scratch_acceptance_fixtures::init_repo(&repo, None);
+    let store = jj::project_store_dir(&config, &repo);
+    let env = jj::environment_with_binary(common::pinned_jj_bin().to_string_lossy(), &config);
+    jj::ensure_project_store(&env, &store, &repo).unwrap();
+    fixture
+        .db
+        .execute(
+            "UPDATE jobs SET branch = ?1 WHERE id = 'job-child'",
+            (commit.clone(),),
+        )
+        .await
+        .unwrap();
+
+    let target = bucket("mirror/runs/result.txt");
+    let source = "cairn:~/scratch/result.txt";
+    let explicit_source = format!("cairn://p/{PROJECT}/1/1/builder/scratch/result.txt");
+    let bytes = "scratch result";
+    let digest = format!("{:x}", sha2::Sha256::digest(bytes));
+    applied(&write(&fixture, CHILD, source, "create", json!({"content": bytes})).await);
+    applied(
+        &write(
+            &fixture,
+            OWNER,
+            &format!("cairn://p/{PROJECT}/1"),
+            "patch",
+            json!({"buckets": [{"uri": bucket("mirror/runs"), "mode": "append"}]}),
+        )
+        .await,
+    );
+
+    let owner = format!("cairn://p/{PROJECT}/1/1/builder");
+    let (scratch_id, entries) = fixture.db.query_opt(
+        "SELECT id, entries_json FROM node_scratches JOIN node_scratch_manifests ON id = scratch_id
+         WHERE owner_uri = ?1",
+        (owner.clone(),),
+        |row| {
+            use cairn_core_base::storage::RowExt;
+            Ok((row.text(0)?, row.text(1)?))
+        },
+    ).await.unwrap().unwrap();
+    let mut entries: Vec<ScratchCasEntry> = serde_json::from_str(&entries).unwrap();
+    let public = entries[0].clone();
+    entries.extend([
+        ScratchCasEntry {
+            path: ScratchPath(b"private.txt".to_vec()),
+            private: true,
+            ..public.clone()
+        },
+        ScratchCasEntry {
+            path: ScratchPath(b"link.txt".to_vec()),
+            mode: 0o120000,
+            is_symlink: true,
+            ..public
+        },
+    ]);
+    let manifest = serde_json::to_string(&entries).unwrap();
+    let manifest_digest = scratch_manifest_digest(&entries).unwrap();
+    fixture
+        .db
+        .execute(
+            "UPDATE node_scratch_manifests SET entries_json = ?1 WHERE scratch_id = ?2",
+            (manifest, scratch_id.clone()),
+        )
+        .await
+        .unwrap();
+    fixture.db.execute(
+        "UPDATE node_scratches SET manifest_digest = ?1, head_bytes = 3 * head_bytes WHERE id = ?2",
+        (manifest_digest, scratch_id),
+    ).await.unwrap();
+
+    s3.clear_requests();
+    for (path, reason) in [
+        ("private.txt", "private (0600)"),
+        ("link.txt", "symlink"),
+        ("missing.txt", "existing scratch file"),
+    ] {
+        let report = write(
+            &fixture,
+            OWNER,
+            &target,
+            "create",
+            json!({"from": format!("{owner}/scratch/{path}")}),
+        )
+        .await;
+        assert!(refused(&report).contains(reason), "{report}");
+        assert_eq!(bindings(&fixture, "runs/result.txt").await, 0);
+    }
+    let preview = cairn_mcp::handlers::write::handle_write(
+        &fixture.orch,
+        &McpCallbackRequest {
+            run_id: Some(CHILD.into()),
+            tool: "write".into(),
+            payload: json!({"preview": true, "changes": [
+                {"target": target, "mode": "create", "payload": {"from": source}}
+            ]}),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(preview.contains("Would promote"), "{preview}");
+    assert_eq!(bindings(&fixture, "runs/result.txt").await, 0);
+    assert!(s3.requests().is_empty(), "{:?}", s3.requests());
+
+    for extra in [
+        json!({"from": source, "content": bytes}),
+        json!({"from": source, "upload": {"sha256": digest, "size": bytes.len()}}),
+        json!({"from": source, "encoding": "utf8"}),
+    ] {
+        assert!(refused(&write(&fixture, CHILD, &target, "create", extra).await).contains("from"));
+    }
+    let stranger = write(
+        &fixture,
+        STRANGER,
+        &target,
+        "create",
+        json!({"from": explicit_source}),
+    )
+    .await;
+    assert!(!stranger.to_string().contains("objectId"), "{stranger}");
+    assert_eq!(bindings(&fixture, "runs/result.txt").await, 0);
+
+    fixture
+        .db
+        .execute("UPDATE buckets SET max_bytes = 1 WHERE id = 'b-mirror'", ())
+        .await
+        .unwrap();
+    let over_quota =
+        refused(&write(&fixture, CHILD, &target, "create", json!({"from": source})).await);
+    assert!(
+        over_quota.contains("binding") && over_quota.contains("bytes"),
+        "{over_quota}"
+    );
+    assert_eq!(bindings(&fixture, "runs/result.txt").await, 0);
+    fixture
+        .db
+        .execute(
+            "UPDATE buckets SET max_bytes = ?1 WHERE id = 'b-mirror'",
+            (bytes.len() as i64,),
+        )
+        .await
+        .unwrap();
+
+    let result = write(
+        &fixture,
+        CHILD,
+        &target,
+        "create",
+        json!({"from": "cairn:~/scratch/private.txt", "contentType": "text/plain"}),
+    )
+    .await;
+    let data = &applied(&result)["data"];
+    assert_eq!(data["path"], "runs/result.txt");
+    assert_eq!(data["size"], bytes.len());
+    assert_eq!(data["sha256"], digest);
+    let object_id = data["objectId"].as_str().unwrap();
+    let (run, issue, sha, principal, appearance, media_type, upload_mode) = fixture.db.query_opt(
+        "SELECT run_id, issue_uri, commit_sha, creator_principal_json, creator_appearance_json,
+                bucket_objects.content_type, upload_mode FROM bucket_objects JOIN bucket_uploads ON upload_id = bucket_uploads.id
+         WHERE bucket_objects.id = ?1",
+        (object_id.to_owned(),),
+        |row| {
+            use cairn_core_base::storage::RowExt;
+            Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?, row.text(4)?, row.text(5)?, row.text(6)?))
+        },
+    ).await.unwrap().unwrap();
+    assert_eq!(run, CHILD);
+    assert_eq!(issue, format!("cairn://p/{PROJECT}/1"));
+    assert_eq!(sha, commit);
+    let principal: PrincipalRef = serde_json::from_str(&principal).unwrap();
+    let appearance: AppearanceSnapshot = serde_json::from_str(&appearance).unwrap();
+    assert_eq!(
+        principal,
+        PrincipalRef::Agent {
+            node: owner.clone(),
+            run_id: Some(CHILD.into()),
+        }
+    );
+    assert_eq!(appearance.principal(), &principal);
+    assert_eq!(
+        appearance.evidence().transport,
+        AppearanceTransport::ResourcePatch
+    );
+    assert_eq!(
+        appearance.evidence().address,
+        Address::Resource { node: owner }
+    );
+    assert_eq!(media_type, "text/plain");
+    assert_eq!(upload_mode, "already_present");
+
+    let replace = write(
+        &fixture,
+        OWNER,
+        &target,
+        "replace",
+        json!({"from": explicit_source}),
+    )
+    .await;
+    assert_ne!(applied(&replace)["data"]["objectId"], object_id);
+    assert_eq!(bindings(&fixture, "runs/result.txt").await, 2);
+    let requests = s3.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        requests
+            .iter()
+            .all(|(method, key)| method == "HEAD" && key.ends_with(&digest)),
+        "{requests:?}"
+    );
+    let body = read_resource_as_run(&fixture.orch, &target, Some(OWNER)).await;
+    assert!(body.starts_with(bytes), "{body}");
+
+    fixture
+        .db
+        .execute("UPDATE issues SET status = 'closed' WHERE id = 'i-1'", ())
+        .await
+        .unwrap();
+    let closed = write(
+        &fixture,
+        OWNER,
+        &target,
+        "replace",
+        json!({"from": explicit_source}),
+    )
+    .await;
+    assert!(refused(&closed).contains("closed"), "{closed}");
+    assert_eq!(bindings(&fixture, "runs/result.txt").await, 2);
+}
+
+#[tokio::test]
 async fn a_thread_hands_its_child_issue_exactly_what_it_attached() {
     let fixture = fixture().await;
     let train = bucket("data/train.jsonl");

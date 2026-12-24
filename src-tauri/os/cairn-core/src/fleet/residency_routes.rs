@@ -10,6 +10,7 @@ use super::{
     RESIDENCY_ACQUIRE_ATTEMPT_ID,
 };
 use crate::fleet::*;
+use crate::orchestrator::Orchestrator;
 use cairn_fleet::candidate::HostedWork;
 use cairn_fleet::eligibility::ENVIRONMENT_LEASE_GRACE_MS;
 use cairn_fleet::execution_lifetime::{
@@ -111,6 +112,7 @@ pub trait ResidencyRoutesFleetInternal2 {
         &self,
         orch: &dyn ResidencyHost,
         operation: ResidencyOperation,
+        scratch_host: Option<&Orchestrator>,
     ) -> impl std::future::Future<Output = ResidencyResult> + Send;
     #[cfg(test)]
     fn stage_link_absent(&self, executor_id: &str, ago_ms: u64);
@@ -192,6 +194,7 @@ impl ResidencyRoutesFleetInternal2 for Fleet {
                 ResidencyOperation::Acquire {
                     request: Box::new(acquisition),
                 },
+                None,
             )
             .await;
         drop(reattaching);
@@ -593,6 +596,7 @@ impl ResidencyRoutesFleetInternal2 for Fleet {
         &self,
         orch: &dyn ResidencyHost,
         mut operation: ResidencyOperation,
+        scratch_host: Option<&Orchestrator>,
     ) -> ResidencyResult {
         let mut admission_request = None;
         let (selected, executor_config, object_request, object_plane) = match &mut operation {
@@ -727,6 +731,22 @@ impl ResidencyRoutesFleetInternal2 for Fleet {
                 }
             }
         };
+        if let (Some(host), ResidencyOperation::StartProcess { process, .. }) =
+            (scratch_host, &mut operation)
+        {
+            if let Some(grant) = process.node_scratch.as_mut() {
+                if let Err((_, diagnostic)) =
+                    crate::node_scratch::prepare_grant(host, grant, selected.peer_protocol, false)
+                        .await
+                {
+                    return residency_core_failure(
+                        ResidencyFailureKind::InvalidState,
+                        diagnostic,
+                        None,
+                    );
+                }
+            }
+        }
         self.dispatch_prepared_residency(
             orch,
             PreparedResidencyDispatch {
@@ -1053,7 +1073,7 @@ impl ResidencyRoutesFleetExt for Fleet {
                 self.acquire_priced_home(orch, *request, HomePrices::default())
                     .await
             }
-            operation => Box::pin(self.operate_residency_rpc(orch, operation)).await,
+            operation => Box::pin(self.operate_residency_rpc(orch, operation, None)).await,
         }
     }
 

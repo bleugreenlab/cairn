@@ -2,9 +2,14 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, pin::Pin};
+use std::{
+    collections::{btree_map::Entry, BTreeMap},
+    pin::Pin,
+};
 
 pub use bytes::Bytes as Payload;
+
+pub(crate) const BATCH_CONCURRENCY: usize = 8;
 
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>;
 
@@ -154,6 +159,18 @@ pub trait BlobBackend: Send + Sync {
     async fn get_stream(&self, key: &str) -> Result<Option<ByteStream>, StorageError>;
     async fn get_range(&self, key: &str, range: ByteRange) -> Result<Option<Bytes>, StorageError>;
     async fn put_bytes(&self, key: &str, bytes: Bytes) -> Result<(), StorageError>;
+    // WHY: Callers bound bytes and item count, and register only after success.
+    // Input verification precedes writes; I/O errors can leave published objects.
+    async fn put_bytes_batch(&self, items: Vec<(String, Bytes)>) -> Result<(), StorageError> {
+        let items = validate_batch(items)?;
+        let mut writes = futures_util::stream::iter(items)
+            .map(|(key, bytes)| async move { self.put_bytes(&key, bytes).await })
+            .buffer_unordered(BATCH_CONCURRENCY);
+        while let Some(result) = writes.next().await {
+            result?;
+        }
+        Ok(())
+    }
     async fn put_stream(
         &self,
         key: &str,
@@ -161,6 +178,14 @@ pub trait BlobBackend: Send + Sync {
         length: Option<u64>,
     ) -> Result<(), StorageError>;
     async fn delete(&self, key: &str) -> Result<(), StorageError>;
+    // WHY: An error can leave some keys deleted. Callers retain every claim
+    // until success; deleting a missing key on retry must succeed.
+    async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
+        for key in keys {
+            self.delete(key).await?;
+        }
+        Ok(())
+    }
     // WHY: S3 copies server-side without reading the bytes, so a caller copying
     // into a content key verifies the source.
     async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError>;
@@ -170,6 +195,30 @@ pub trait BlobBackend: Send + Sync {
         token: Option<&ContinuationToken>,
         max_keys: u32,
     ) -> Result<ListPage, StorageError>;
+}
+
+pub(crate) fn validate_batch(
+    items: Vec<(String, Bytes)>,
+) -> Result<BTreeMap<String, Bytes>, StorageError> {
+    let mut unique = BTreeMap::new();
+    for (key, bytes) in items {
+        crate::keys::encode_key(&key).map_err(|_| StorageError::InvalidInput("object key"))?;
+        match unique.entry(key) {
+            Entry::Occupied(entry) if entry.get() != &bytes => {
+                return Err(StorageError::InvalidInput("conflicting batch key"));
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(entry) => {
+                entry.insert(bytes);
+            }
+        }
+    }
+    for (key, bytes) in &unique {
+        if let Some(hash) = blob_hash(key) {
+            verify_bytes(hash, bytes)?;
+        }
+    }
+    Ok(unique)
 }
 
 pub fn verify_bytes(hash: &str, bytes: &[u8]) -> Result<(), StorageError> {

@@ -370,6 +370,13 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "files roll FIFO under each root's byte budget or expire after settlement and issue resolution; live and pinned captures are protected, and current owners keep eviction metadata",
     )
     .budget(16),
+    owned("node_scratch_manifests", "node_scratches"),
+    owned("node_scratch_blob_refs", "node_scratches"),
+    owned_by(
+        "node_scratch_blob_pins",
+        "cairn-core buckets::gc",
+        "expired pins are swept by bucket GC; node closure drops its pins",
+    ),
     owned_by(
         "node_scratch_replicas",
         "cairn-core node_scratch::owner",

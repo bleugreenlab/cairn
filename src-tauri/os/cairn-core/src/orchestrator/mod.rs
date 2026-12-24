@@ -398,7 +398,9 @@ impl OrchestratorBuilder {
 
         Self {
             db,
-            bucket_store: None,
+            bucket_store: Some(Arc::new(crate::buckets::BucketBlobStore::local(
+                &config_dir,
+            ))),
             remote_archive: None,
             services,
             surfaces,

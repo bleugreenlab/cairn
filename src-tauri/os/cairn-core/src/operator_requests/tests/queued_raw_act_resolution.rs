@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use cairn_common::executor_protocol::{
-    HeldScratchFailure, NodeScratchGrant, ScratchWriteBackOutcome,
+    HeldScratchFailure, NodeScratchGrant, PeerProtocol, ScratchWriteBackOutcome,
 };
 use cairn_common::requests::{HeldRunInputFailure, OperatorRequest, RequestAttempt};
 use cairn_exec::node_scratch::{self as replica, Replicas, ScratchTransport};
@@ -116,7 +116,10 @@ async fn queued() -> Queued {
         }
     };
     let builder = machine("builder-machine", "wa");
-    let executor = machine("exec-1", "wb");
+    let mut executor = machine("exec-1", "wb");
+    executor.transport = executor
+        .transport
+        .with_protocol(Some(PeerProtocol::CURRENT));
 
     let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
     let written = replica::prepare(
@@ -564,6 +567,7 @@ async fn a_kept_act_whose_scratch_is_lost_is_refused_as_missing_before_any_comma
         scratch_id: q.scratch_id.clone(),
         owner_uri: NODE.into(),
         head_commit: Some(q.head.clone()),
+        manifest_digest: None,
         head_seq: q.head_seq,
         ceiling_bytes: 1 << 20,
         require_exact_head: true,
@@ -629,7 +633,6 @@ async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval
     let jj = cairn_core_base::jj::environment(&q.orch.jj_binary_path, &q.orch.config_dir);
     cairn_core_base::jj::ensure_store_initialized(&jj, &store, &q.repo).unwrap();
     let frozen = &q.attempt.acceptance.fenced_command.as_ref().unwrap().act;
-    use cairn_common::executor_protocol::PeerProtocol;
     let filing = || {
         let mut filing = input(
             RequestKind::FencedCommand,
@@ -653,6 +656,16 @@ async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval
     .unwrap()
     .held_by_resident("terminal/vectors", "writer");
     grant.require_exact_head = true;
+    let contention = replica::prepare(
+        &q.executor.replicas,
+        Some(&q.executor.transport),
+        &grant,
+        "exact",
+    )
+    .await
+    .err()
+    .expect("the accepted attempt races the resident");
+    assert_eq!(contention.failure, HeldScratchFailure::InUse);
 
     let mut messages = q
         .orch
@@ -699,16 +712,6 @@ async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval
         refusal.contains("No approval was filed") && refusal.contains("terminal/vectors"),
         "{refusal}"
     );
-    let contention = replica::prepare(
-        &q.executor.replicas,
-        Some(&q.executor.transport),
-        &grant,
-        "exact",
-    )
-    .await
-    .err()
-    .expect("the accepted attempt races the resident");
-    assert_eq!(contention.failure, HeldScratchFailure::InUse);
 
     for _ in 0..2 {
         q.consumer

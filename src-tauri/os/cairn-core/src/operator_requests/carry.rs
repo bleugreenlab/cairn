@@ -229,7 +229,7 @@ pub(crate) async fn evaluate(
                     "The accepted scratch no longer exists",
                 )),
                 Some(scratch)
-                    if scratch.head_commit != expected.head
+                    if !scratch.matches_head(expected.head.as_deref())
                         || scratch.head_seq != expected.sequence =>
                 {
                     Some((

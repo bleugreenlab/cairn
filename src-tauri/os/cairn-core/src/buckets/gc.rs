@@ -11,12 +11,14 @@ pub const GC_ENV: &str = "CAIRN_BUCKET_GC";
 pub const PASS_INTERVAL: Duration = Duration::from_secs(10 * 60);
 pub const PAGE: i64 = 500;
 const PAGES_PER_PASS: usize = 10;
+const RECOVERY_BATCH_BUDGET: usize = 32;
 pub const STRAY_AGE_MS: i64 = 24 * 60 * 60_000;
 pub const STRAY_SWEEP_EVERY: u64 = 6;
 
 #[derive(Default)]
 pub struct GcState {
     passes: u64,
+    collecting_cursor: String,
     blob_cursor: Option<ContinuationToken>,
     staging_cursor: Option<ContinuationToken>,
 }
@@ -25,6 +27,7 @@ pub struct GcState {
 pub struct GcReport {
     pub leases_expired: u64,
     pub leases_removed: u64,
+    pub scratch_pins_expired: u64,
     pub blobs_collected: u64,
     pub strays_deleted: u64,
     pub errors: Vec<String>,
@@ -45,7 +48,11 @@ fn references_sql(sha: &str, now: &str) -> String {
                              - COALESCE(json_extract(b.retention_policy_json, '$.supersededBlobRetentionDays'), 0) * 86400000))
           OR EXISTS (SELECT 1 FROM bucket_uploads u
                       WHERE u.sha256 = {sha}
-                        AND (u.state = 'open' OR u.expires_at + {LEASE_GRACE_MS} >= {now})))"
+                        AND (u.state = 'open' OR u.expires_at + {LEASE_GRACE_MS} >= {now}))
+          OR EXISTS (SELECT 1 FROM node_scratch_blob_refs r JOIN node_scratches s ON s.id = r.scratch_id
+                      WHERE r.sha256 = {sha} AND s.closed_at IS NULL)
+          OR EXISTS (SELECT 1 FROM node_scratch_blob_pins p
+                      WHERE p.sha256 = {sha} AND p.expires_at >= {now}))"
     )
 }
 
@@ -118,26 +125,25 @@ pub async fn pass(
         Ok(expired) => report.leases_expired = expired,
         Err(error) => report.errors.push(format!("expiring leases: {error}")),
     }
-    abort_ended_multipart(db, store, now, &mut report).await;
-    let orphans = remove_dead_leases(db, store, now, &mut report).await;
-
-    let mut candidates = Vec::new();
     match db
-        .query_all(
-            "SELECT sha256 FROM bucket_blobs WHERE state = 'collecting' ORDER BY sha256 LIMIT ?1",
-            vec![int(PAGE)],
-            |row| row.text(0),
+        .execute(
+            "DELETE FROM node_scratch_blob_pins WHERE expires_at < ?1",
+            vec![int(now)],
         )
         .await
     {
-        Ok(resumed) => candidates.extend(resumed),
+        Ok(expired) => report.scratch_pins_expired = expired,
         Err(error) => report
             .errors
-            .push(format!("reading collecting blobs: {error}")),
+            .push(format!("expiring scratch pins: {error}")),
     }
-    candidates.extend(orphans);
-    for sha in candidates {
-        collect(db, store, &sha, now, &mut report).await;
+    abort_ended_multipart(db, store, now, &mut report).await;
+    let orphans = remove_dead_leases(db, store, now, &mut report).await;
+
+    resume_collecting(db, store, state, now, &mut report).await;
+    for page in orphans.chunks(PAGE as usize) {
+        report.blobs_collected +=
+            collect_batch(db, store, page, now, None, &mut report.errors).await;
     }
     let mut after = String::new();
     for _ in 0..PAGES_PER_PASS {
@@ -163,10 +169,11 @@ pub async fn pass(
             }
         };
         let full = page.len() as i64 == PAGE;
-        for sha in page {
-            collect(db, store, &sha, now, &mut report).await;
-            after = sha;
+        if let Some(last) = page.last() {
+            after.clone_from(last);
         }
+        report.blobs_collected +=
+            collect_batch(db, store, &page, now, None, &mut report.errors).await;
         if !full {
             break;
         }
@@ -177,6 +184,46 @@ pub async fn pass(
     }
     state.passes += 1;
     report
+}
+
+async fn resume_collecting(
+    db: &LocalDb,
+    store: &BucketBlobStore,
+    state: &mut GcState,
+    now: i64,
+    report: &mut GcReport,
+) {
+    match db
+        .query_all(
+            "SELECT sha256 FROM bucket_blobs WHERE state = 'collecting' AND sha256 > ?1
+              ORDER BY sha256 LIMIT ?2",
+            vec![text(&state.collecting_cursor), int(PAGE)],
+            |row| row.text(0),
+        )
+        .await
+    {
+        Ok(page) => {
+            if page.len() as i64 == PAGE {
+                state
+                    .collecting_cursor
+                    .clone_from(page.last().expect("full page"));
+            } else {
+                state.collecting_cursor.clear();
+            }
+            report.blobs_collected += collect_batch(
+                db,
+                store,
+                &page,
+                now,
+                Some(&mut state.collecting_cursor),
+                &mut report.errors,
+            )
+            .await;
+        }
+        Err(error) => report
+            .errors
+            .push(format!("reading collecting blobs: {error}")),
+    }
 }
 
 async fn abort_ended_multipart(
@@ -342,15 +389,9 @@ enum Claim {
     ReferencedWhileCollecting,
 }
 
-async fn collect(
-    db: &LocalDb,
-    store: &BucketBlobStore,
-    sha: &str,
-    now: i64,
-    report: &mut GcReport,
-) {
+async fn claim_blob(db: &LocalDb, sha: &str, now: i64) -> Result<Claim, DbError> {
     let owned = sha.to_string();
-    let claim = db
+    db
         .exclusive(move |conn| {
             let sha = owned.clone();
             Box::pin(async move {
@@ -393,57 +434,115 @@ async fn collect(
                 Ok(Claim::Collecting)
             })
         })
-        .await;
-    let key = match store.blob_key(sha) {
-        Ok(key) => key,
+        .await
+}
+
+async fn collect_batch(
+    db: &LocalDb,
+    store: &BucketBlobStore,
+    candidates: &[String],
+    now: i64,
+    mut retry_cursor: Option<&mut String>,
+    errors: &mut Vec<String>,
+) -> u64 {
+    let mut claimed = Vec::new();
+    let mut keys = Vec::new();
+    for sha in candidates {
+        let key = match store.blob_key(sha) {
+            Ok(key) => key,
+            Err(error) => {
+                errors.push(error.to_string());
+                continue;
+            }
+        };
+        match claim_blob(db, sha, now).await {
+            Ok(Claim::Kept) => {}
+            Ok(Claim::Collecting) => {
+                claimed.push(sha);
+                keys.push(key);
+            }
+            Ok(Claim::ReferencedWhileCollecting) => {
+                settle_referenced(db, store, sha, &key, errors).await;
+            }
+            Err(error) => errors.push(format!("claiming blob {sha}: {error}")),
+        }
+    }
+    if keys.is_empty() {
+        return 0;
+    }
+    let mut confirmed = Vec::new();
+    let mut pending = vec![(0, keys.len())];
+    let mut attempts = 0;
+    while let Some((start, end)) = pending.pop() {
+        if attempts == RECOVERY_BATCH_BUDGET {
+            if let Some(cursor) = retry_cursor.as_deref_mut() {
+                // WHY: Left-first traversal settles a prefix before the cap;
+                // skip only that prefix on the next recovery page.
+                cursor.clone_from(claimed[start - 1]);
+            }
+            errors.push(format!(
+                "delete retry budget exhausted; {} claimed blobs remain unchecked",
+                keys.len() - start
+            ));
+            break;
+        }
+        attempts += 1;
+        match store.backend().delete_batch(&keys[start..end]).await {
+            Ok(()) => confirmed.extend(claimed[start..end].iter().map(|sha| text(sha))),
+            Err(_) if retry_cursor.is_some() && end - start > 1 => {
+                let mid = start + (end - start) / 2;
+                pending.push((mid, end));
+                pending.push((start, mid));
+            }
+            Err(error) if end - start == 1 => {
+                errors.push(format!("deleting claimed blob {}: {error}", claimed[start]));
+            }
+            Err(error) => errors.push(format!(
+                "deleting batch of {} claimed blobs: {error}",
+                end - start
+            )),
+        }
+    }
+    if confirmed.is_empty() {
+        return 0;
+    }
+    let count = confirmed.len();
+    let placeholders = cairn_db::sql::placeholders(count);
+    match db
+        .execute(
+            format!("DELETE FROM bucket_blobs WHERE state = 'collecting' AND sha256 IN ({placeholders})"),
+            confirmed,
+        )
+        .await
+    {
+        Ok(removed) => removed,
         Err(error) => {
-            report.errors.push(error.to_string());
+            errors.push(format!("forgetting batch of {count} claimed blobs: {error}"));
+            0
+        }
+    }
+}
+
+async fn settle_referenced(
+    db: &LocalDb,
+    store: &BucketBlobStore,
+    sha: &str,
+    key: &str,
+    errors: &mut Vec<String>,
+) {
+    let sql = match store.backend().head(key).await {
+        Ok(Some(_)) => {
+            "UPDATE bucket_blobs SET state = 'present', collecting_since = NULL
+              WHERE sha256 = ?1 AND state = 'collecting'"
+        }
+        Ok(None) => "DELETE FROM bucket_blobs WHERE sha256 = ?1 AND state = 'collecting'",
+        Err(error) => {
+            errors.push(format!("checking blob {sha}: {error}"));
             return;
         }
     };
-    let finish = |sql: &'static str| {
-        let sha = sha.to_string();
-        async move {
-            db.exclusive(move |conn| {
-                let sha = sha.clone();
-                Box::pin(async move { Ok(conn.execute(sql, vec![text(&sha)]).await?) })
-            })
-            .await
-        }
-    };
-    match claim {
-        Ok(Claim::Kept) => {}
-        Ok(Claim::Collecting) => {
-            if let Err(error) = store.backend().delete(&key).await {
-                report.errors.push(format!("deleting blob {sha}: {error}"));
-                return;
-            }
-            match finish("DELETE FROM bucket_blobs WHERE sha256 = ?1 AND state = 'collecting'")
-                .await
-            {
-                Ok(_) => report.blobs_collected += 1,
-                Err(error) => report
-                    .errors
-                    .push(format!("forgetting blob {sha}: {error}")),
-            }
-        }
-        Ok(Claim::ReferencedWhileCollecting) => {
-            let sql = match store.backend().head(&key).await {
-                Ok(Some(_)) => {
-                    "UPDATE bucket_blobs SET state = 'present', collecting_since = NULL
-                      WHERE sha256 = ?1 AND state = 'collecting'"
-                }
-                Ok(None) => "DELETE FROM bucket_blobs WHERE sha256 = ?1 AND state = 'collecting'",
-                Err(error) => {
-                    report.errors.push(format!("checking blob {sha}: {error}"));
-                    return;
-                }
-            };
-            if let Err(error) = finish(sql).await {
-                report.errors.push(format!("settling blob {sha}: {error}"));
-            }
-        }
-        Err(error) => report.errors.push(format!("claiming blob {sha}: {error}")),
+    if let Err(error) = db.execute(sql, vec![text(sha)]).await {
+        errors.push(format!("settling blob {sha}: {error}"));
     }
 }
 
@@ -471,6 +570,7 @@ async fn sweep_strays(
     {
         Ok(page) => {
             state.blob_cursor = page.next_token;
+            let mut candidates = Vec::new();
             for entry in page.entries.iter().filter(|entry| old(entry)) {
                 let Some(sha) = store.sha_of_blob_key(&entry.key) else {
                     continue;
@@ -485,17 +585,14 @@ async fn sweep_strays(
                     .await;
                 match known {
                     Ok(Some(known)) if known != 0 => {}
-                    Ok(_) => {
-                        let before = report.blobs_collected;
-                        collect(db, store, sha, now, report).await;
-                        if report.blobs_collected > before {
-                            report.blobs_collected = before;
-                            report.strays_deleted += 1;
-                        }
-                    }
+                    Ok(_) => candidates.push(sha.to_owned()),
                     Err(error) => report.errors.push(format!("checking stray {sha}: {error}")),
                 }
             }
+            candidates.sort_unstable();
+            candidates.dedup();
+            report.strays_deleted +=
+                collect_batch(db, store, &candidates, now, None, &mut report.errors).await;
         }
         Err(error) => {
             state.blob_cursor = None;

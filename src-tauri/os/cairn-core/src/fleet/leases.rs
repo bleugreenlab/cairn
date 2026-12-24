@@ -531,6 +531,19 @@ impl Orchestrator {
         operation: cairn_common::executor_protocol::ResidencyOperation,
         caller_job: Option<String>,
     ) -> cairn_common::executor_protocol::ResidencyResult {
+        if matches!(&operation, cairn_common::executor_protocol::ResidencyOperation::StartProcess { process, .. } if process.node_scratch.is_some())
+        {
+            return CALLER_JOB
+                .scope(
+                    caller_job,
+                    Box::pin(self.fleet.operate_residency_rpc(
+                        self.residency_ports().as_ref(),
+                        operation,
+                        Some(self),
+                    )),
+                )
+                .await;
+        }
         CALLER_JOB
             .scope(
                 caller_job,

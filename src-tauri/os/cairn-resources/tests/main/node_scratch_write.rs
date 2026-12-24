@@ -54,21 +54,27 @@ async fn materialize(world: &World, uri: &str) -> String {
 }
 
 async fn scratch_files(world: &World) -> Vec<(String, Vec<u8>)> {
-    let scratch = world.scratch().await;
-    let repo = cairn_core_base::node_scratch::store::open(
-        &world.orch.config_dir,
-        &scratch.project_id,
-        &scratch.id,
-    )
-    .unwrap();
-    repo.files(scratch.head_commit.as_deref())
-        .unwrap()
-        .into_iter()
-        .map(|file| {
-            let bytes = repo.run(["cat-file", "blob", &file.oid], None).unwrap();
-            (String::from_utf8(file.path).unwrap(), bytes)
-        })
-        .collect()
+    use engine::node_scratch::{
+        owner,
+        snapshot::{read, SnapshotBody},
+    };
+    let db = &world.orch.db.local;
+    let owner = owner::owner_for_job(db, "job").await.unwrap().unwrap();
+    let root = read(&world.orch, db, &owner, &[], true).await.unwrap();
+    let SnapshotBody::Listing(entries) = root.body else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for entry in entries {
+        let name = String::from_utf8(entry.path).unwrap();
+        let path = name.split('/').map(str::to_owned).collect::<Vec<_>>();
+        let entry = read(&world.orch, db, &owner, &path, true).await.unwrap();
+        let SnapshotBody::File(_, Some(bytes)) = entry.body else {
+            panic!("expected inline scratch file: {name}");
+        };
+        result.push((name, bytes));
+    }
+    result
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -107,7 +113,7 @@ async fn materialize_preview_does_not_open_scratch() {
         .unwrap();
     assert_eq!(count, before_count);
     let after = world.scratch().await;
-    assert_eq!(after.head_commit, before.head_commit);
+    assert_eq!(after.head_identity(), before.head_identity());
     assert_eq!(after.head_seq, before.head_seq);
     assert_eq!(after.id, before.id);
     assert_eq!(after.closed_at, before.closed_at);

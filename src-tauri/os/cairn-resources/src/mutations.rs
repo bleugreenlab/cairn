@@ -215,10 +215,16 @@ pub(super) async fn target_resource_for_request(
     request: &McpCallbackRequest,
     item: &ChangeItem,
 ) -> Result<CairnResource, String> {
+    resource_for_request(orch, request, &item.target).await
+}
+
+pub(crate) async fn resource_for_request(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    address: &str,
+) -> Result<CairnResource, String> {
     let target = cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
-        &orch.db,
-        request,
-        &item.target,
+        &orch.db, request, address,
     )
     .await?;
     let routed = match target
