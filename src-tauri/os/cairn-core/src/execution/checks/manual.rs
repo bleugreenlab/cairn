@@ -326,34 +326,27 @@ async fn names_a_commit(
     captured: &CapturedRevision,
     request_spec: Option<&str>,
 ) -> bool {
-    use crate::runs::branch::{
-        resolve_typed_revision, ExactRevisionKind, RevisionAuthority, RevisionScope,
+    use crate::runs::branch::{ExactRevisionKind, RevisionAuthority};
+    let exact_commit = |capture: &CapturedRevision| {
+        matches!(
+            capture.revision.authority,
+            RevisionAuthority::Exact {
+                kind: ExactRevisionKind::Commit,
+                ..
+            }
+        )
     };
-    let exact_commit = matches!(
-        captured.revision.authority,
-        RevisionAuthority::Exact {
-            kind: ExactRevisionKind::Commit,
-            ..
-        }
-    );
-    if captured.prepared.is_some() || !exact_commit {
+    if captured.prepared.is_some() || !exact_commit(captured) {
         return false;
     }
-    let Some(spec) = request_spec.filter(|spec| *spec != captured.commit_id) else {
+    let Some(spec) = request_spec.filter(|spec| *spec != captured.revision.requested) else {
         return true;
     };
-    resolve_typed_revision(orch, RevisionScope::Project(&row.project_id), spec)
-        .await
-        .is_ok_and(|filed| {
-            matches!(
-                filed.authority,
-                RevisionAuthority::Managed { .. }
-                    | RevisionAuthority::Exact {
-                        kind: ExactRevisionKind::Commit,
-                        ..
-                    }
-            )
-        })
+    match classify_manual_check_revision(orch, &row.job_id, spec).await {
+        Ok(ManualCheckRevision::Managed(_)) => true,
+        Ok(ManualCheckRevision::Captured(filed)) => exact_commit(&filed),
+        _ => false,
+    }
 }
 
 pub(super) struct CheckRequestNamed {

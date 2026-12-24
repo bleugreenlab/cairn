@@ -1389,6 +1389,20 @@ pub async fn resolve_coordinate(
     repository_path: &Path,
     coordinate: &str,
 ) -> Result<String, CoordinateResolutionError> {
+    resolve_coordinate_with_kind(repository_path, coordinate)
+        .await
+        .map(|resolved| resolved.commit_id)
+}
+
+pub struct ResolvedCoordinate {
+    pub commit_id: String,
+    pub names_commit: bool,
+}
+
+pub async fn resolve_coordinate_with_kind(
+    repository_path: &Path,
+    coordinate: &str,
+) -> Result<ResolvedCoordinate, CoordinateResolutionError> {
     let coordinate = coordinate.trim();
     if coordinate.is_empty() {
         return Err(CoordinateResolutionError::Invalid(coordinate.to_string()));
@@ -1421,13 +1435,16 @@ async fn resolve_coordinate_inner(
     cached: &repo_cache::CachedStore,
     repository_path: &Path,
     coordinate: &str,
-) -> Result<String, CoordinateResolutionError> {
+) -> Result<ResolvedCoordinate, CoordinateResolutionError> {
     if let Some(id) = CommitId::try_from_hex(coordinate) {
         let store = cached.loader().store();
         if coordinate.len() == store.commit_id_length() * 2 {
             return store
                 .get_commit(&id)
-                .map(|commit| commit.id().hex())
+                .map(|commit| ResolvedCoordinate {
+                    commit_id: commit.id().hex(),
+                    names_commit: true,
+                })
                 .map_err(|error| match error {
                     jj_lib::backend::BackendError::ObjectNotFound { .. } => {
                         CoordinateResolutionError::Absent {
@@ -1442,10 +1459,24 @@ async fn resolve_coordinate_inner(
     let coordinate = authoritative_coordinate(cached, repository_path, coordinate);
     let settled = cached.settled_view(repository_path).await?;
     if let Some(answer) = resolve_from_view(&settled.view, &coordinate) {
-        return answer.map(|id| id.hex());
+        return answer.map(|id| ResolvedCoordinate {
+            commit_id: id.hex(),
+            names_commit: false,
+        });
     }
     let repo = cached.settled_repo(repository_path).await?;
-    resolve_symbol_at(&repo, &coordinate).map(|id| id.hex())
+    let commit_id = resolve_symbol_at(&repo, &coordinate)?.hex();
+    let names_commit = coordinate.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && commit_id
+            .get(..coordinate.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&coordinate))
+        && !local_symbol_targets(repo.view(), &coordinate)
+            .iter()
+            .any(|target| target.is_present());
+    Ok(ResolvedCoordinate {
+        commit_id,
+        names_commit,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1980,14 +2011,7 @@ fn resolve_from_view(
             });
         }
     }
-    let qualified = format!("refs/{coordinate}");
-    let targets = [
-        view.get_local_tag(RefName::new(coordinate)),
-        view.get_local_bookmark(RefName::new(coordinate)),
-        view.get_git_ref(jj_lib::ref_name::GitRefName::new(coordinate)),
-        view.get_git_ref(jj_lib::ref_name::GitRefName::new(&qualified)),
-    ];
-    for target in targets {
+    for target in local_symbol_targets(view, coordinate) {
         match target.as_resolved() {
             Some(Some(id)) => return Some(Ok(id.clone())),
             Some(None) => continue,
@@ -1995,6 +2019,16 @@ fn resolve_from_view(
         }
     }
     None
+}
+
+fn local_symbol_targets<'a>(view: &'a jj_lib::view::View, coordinate: &str) -> [&'a RefTarget; 4] {
+    let qualified = format!("refs/{coordinate}");
+    [
+        view.get_local_tag(RefName::new(coordinate)),
+        view.get_local_bookmark(RefName::new(coordinate)),
+        view.get_git_ref(jj_lib::ref_name::GitRefName::new(coordinate)),
+        view.get_git_ref(jj_lib::ref_name::GitRefName::new(&qualified)),
+    ]
 }
 
 fn resolve_with_symbol_resolver(
@@ -2915,6 +2949,32 @@ mod tests {
                 commit
             );
             eprintln!("embedded bookmark resolution: {:?}", started.elapsed());
+            let short = &commit[..12];
+            let resolved = resolve_coordinate_with_kind(dir.path(), short)
+                .await
+                .unwrap();
+            assert_eq!(resolved.commit_id, commit);
+            assert!(resolved.names_commit);
+
+            let repo = load_repo_at_head(dir.path()).await.unwrap();
+            let mut tx = repo.start_transaction();
+            let commit_id = CommitId::try_from_hex(&commit).unwrap();
+            for name in [short, commit.as_str()] {
+                tx.repo_mut()
+                    .set_local_tag_target(RefName::new(name), RefTarget::normal(commit_id.clone()));
+            }
+            tx.commit("tag the commit with its IDs").await.unwrap();
+            let resolved = resolve_coordinate_with_kind(dir.path(), short)
+                .await
+                .unwrap();
+            assert_eq!(resolved.commit_id, commit);
+            assert!(!resolved.names_commit);
+            let resolved = resolve_coordinate_with_kind(dir.path(), &commit)
+                .await
+                .unwrap();
+            assert_eq!(resolved.commit_id, commit);
+            assert!(resolved.names_commit);
+
             let remote_commit = command(
                 "git",
                 &["-C", dir.path().to_str().unwrap(), "rev-parse", "HEAD"],

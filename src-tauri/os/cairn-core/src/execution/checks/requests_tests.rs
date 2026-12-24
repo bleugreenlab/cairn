@@ -637,14 +637,48 @@ async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
     }
 
     let short = &agent[..12];
-    let (abbreviated, _) = accepted_revision(orch, SUBJECT_JOB, Some(short))
+    let (abbreviated, short_coordinate) = accepted_revision(orch, SUBJECT_JOB, Some(short))
         .await
         .unwrap();
-    assert_eq!(
-        judged_reason(orch, &filed, &abbreviated, false, &agent).await,
-        NotANodeHead,
-        "an abbreviated id"
-    );
+    assert_eq!(short_coordinate, Coordinate::Commit(agent.clone()));
+    let accepted = accept(
+        &orch.db.local,
+        &spec("unit", Some(short)),
+        "unit",
+        &short_coordinate,
+    )
+    .await
+    .unwrap();
+    let short_filing = row(orch, &accepted.id).await;
+    assert_eq!(short_filing.revision_spec.as_deref(), Some(short));
+    let short_replay = revision_for_redrive(orch, &short_filing, SUBJECT_JOB)
+        .await
+        .unwrap();
+    for (revision, redrive) in [(&abbreviated, false), (&short_replay, true)] {
+        let decision = seat::judge_for(orch, &short_filing, revision, redrive)
+            .await
+            .decide(orch, &agent)
+            .await;
+        assert_eq!(
+            (decision.reason, decision.seat),
+            (MissingVerdictOnHandedOffHead, CheckSeat::Ordinary),
+            "an abbreviated id (redrive: {redrive})"
+        );
+    }
+    use super::super::manual::{capture_manual_check_coordinate, load_manual_job_row};
+    let job = load_manual_job_row(&orch.db.local, SUBJECT_JOB)
+        .await
+        .unwrap();
+    let before_shadow = capture_manual_check_coordinate(
+        orch,
+        &job,
+        short_replay.clone(),
+        "unit",
+        Some(accepted.number),
+    )
+    .await
+    .unwrap();
+    assert!(before_shadow.attribution_commit.is_some());
     let hex_bookmark = short;
     let created = std::process::Command::new(&bin)
         .args(["--ignore-working-copy", "bookmark", "create", hex_bookmark])
@@ -662,10 +696,22 @@ async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
         other => panic!("a hex bookmark was not captured exactly: {other:?}"),
     }
     assert_eq!(
-        judged_reason(orch, &filed, &by_bookmark, false, &agent).await,
+        judged_reason(orch, &short_filing, &by_bookmark, false, &agent).await,
         NotANodeHead,
         "a hex-spelled bookmark names no node head"
     );
+    assert_eq!(
+        judged_reason(orch, &short_filing, &short_replay, true, &agent).await,
+        NotANodeHead,
+        "a bookmark shadows the recorded abbreviation on redrive"
+    );
+    for revision in [by_bookmark, short_replay] {
+        let shadowed =
+            capture_manual_check_coordinate(orch, &job, revision, "unit", Some(accepted.number))
+                .await
+                .unwrap();
+        assert_eq!(shadowed.attribution_commit, None);
+    }
 
     orch.db
         .local

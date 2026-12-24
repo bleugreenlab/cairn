@@ -1246,7 +1246,7 @@ fn told_owner(notice: Option<&crate::orchestrator::conflict_wake::OwnerNotice>) 
 
 pub(crate) async fn capture_revision(
     orch: &Orchestrator,
-    revision: TypedRevision,
+    mut revision: TypedRevision,
     store: PathBuf,
     purpose: CapturePurpose,
 ) -> Result<CapturedRevision, RevisionCaptureError> {
@@ -1279,14 +1279,24 @@ pub(crate) async fn capture_revision(
                     })
                 })?
         } else {
-            cairn_vcs::resolve_coordinate(&store, rev)
+            let resolved = cairn_vcs::resolve_coordinate_with_kind(&store, rev)
                 .await
                 .map_err(|error| {
                     RevisionCaptureError::Resolution(map_coordinate_error(
                         error,
                         &revision.requested,
                     ))
-                })?
+                })?;
+            if let RevisionAuthority::Exact {
+                kind: kind @ ExactRevisionKind::Commit,
+                ..
+            } = &mut revision.authority
+            {
+                if !resolved.names_commit {
+                    *kind = ExactRevisionKind::UnmanagedRef;
+                }
+            }
+            resolved.commit_id
         };
         return Ok(CapturedRevision {
             revision,

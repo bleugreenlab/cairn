@@ -82,8 +82,6 @@ fn target_job<'a>(row: &'a CheckRequestRow, revision: &'a ManualCheckRevision) -
     }
 }
 
-// WHY: Short hex resolves through bookmarks before commit prefixes; only a full object ID proves
-// exact commit naming.
 fn names_exact_commit(filed: &ManualCheckRevision, judged: &ManualCheckRevision) -> bool {
     let (ManualCheckRevision::Captured(filed), ManualCheckRevision::Captured(judged)) =
         (filed, judged)
@@ -97,7 +95,10 @@ fn names_exact_commit(filed: &ManualCheckRevision, judged: &ManualCheckRevision)
     else {
         return false;
     };
-    judged.commit_id.eq_ignore_ascii_case(rev)
+    judged
+        .commit_id
+        .get(..rev.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(rev))
 }
 
 async fn paced_requester(orch: &Orchestrator, row: &CheckRequestRow) -> bool {
