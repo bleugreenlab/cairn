@@ -257,11 +257,27 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
                     announce_subscription_change(orch);
-                    format!(
-                        "Subscribed wake {} {}",
-                        sub.source_kind,
-                        sub.source_ref.unwrap_or_else(|| "*".to_string())
-                    )
+                    let reference = sub.source_ref.as_deref().unwrap_or("*");
+                    let mut summary = format!("Subscribed wake {} {reference}", sub.source_kind);
+                    // WHY: Read after registration so a concurrent resolution is
+                    // visible here if it was dispatched before the subscription existed.
+                    if sub.source_kind == "issue"
+                        && cairn_core::internal::orchestrator::wakes::subscription_accepts_fact(
+                            &sub, "resolved",
+                        )
+                    {
+                        let status = observed_issue_status(orch, reference)
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?;
+                        if let Some(status) =
+                            status.filter(cairn_core::models::IssueStatus::is_terminal)
+                        {
+                            summary.push_str(&format!(
+                                ". The issue is already {status}; no need to wait for this resolution."
+                            ));
+                        }
+                    }
+                    summary
                 }
             } else if let Some(value) = payload.get("mute") {
                 if let Some((kind, wake_id)) =
@@ -747,6 +763,29 @@ async fn resolve_request_watch(
         id: resolved.id,
         uri,
     })
+}
+
+async fn observed_issue_status(
+    orch: &Orchestrator,
+    reference: &str,
+) -> Result<Option<cairn_core::models::IssueStatus>, String> {
+    let Some(CairnResource::Issue { project, number }) = cairn_uri::parse_uri(reference) else {
+        return Ok(None);
+    };
+    let uri = cairn_uri::build_issue_uri(&project, number);
+    orch.db
+        .for_project(&project)
+        .await
+        .read(move |conn| {
+            let uri = uri.clone();
+            Box::pin(async move {
+                Ok(cairn_db::relations::resolve_issue_uri(conn, &uri)
+                    .await?
+                    .map(|issue| issue.status))
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
 }
 
 fn validate_wake_source(

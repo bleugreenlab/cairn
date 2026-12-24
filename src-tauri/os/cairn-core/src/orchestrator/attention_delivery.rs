@@ -1124,41 +1124,66 @@ mod tests {
         assert_eq!(watcher[0].wake, Wake::Passive);
     }
     #[tokio::test]
-    async fn create_resolved_push_wakes_watcher_for_failed_child() {
+    async fn active_issue_subscriptions_wake_on_resolution() {
         use crate::models::{IssueAttention, IssueStatus};
         use crate::orchestrator::attention::{AttentionEvent, AttentionFact};
         use crate::orchestrator::attention_push::list_pending;
-        let db = migrated_db().await;
-        seed(&db, "active", None, None).await;
-        db.execute(
-            "UPDATE issues SET status='failed',completed_at=1 WHERE id='issue-1'",
-            (),
-        )
-        .await
-        .unwrap();
-        let orch = test_orchestrator(db);
+        for (fact_kinds, parent, expected) in [
+            (None, None, Some(Wake::Wake)),
+            (Some(r#"["resolved"]"#), None, Some(Wake::Wake)),
+            (Some(r#"["review"]"#), None, None),
+            (Some(r#"["resolved"]"#), Some("parent"), Some(Wake::Wake)),
+        ] {
+            let db = migrated_db().await;
+            seed(&db, "active", fact_kinds, None).await;
+            let orch = test_orchestrator(db);
 
-        super::create_resolved_push(
-            &orch,
-            &AttentionEvent {
-                issue_id: "issue-1".into(),
-                issue_uri: CHILD_URI.into(),
-                fact: AttentionFact::Resolved {
-                    final_status: IssueStatus::Failed,
-                    settlement: None,
-                },
-                attention: IssueAttention::None,
-                status: IssueStatus::Failed,
-                updated_at: 1,
-                route_provenance: None,
-            },
-        )
-        .unwrap();
+            for status in [
+                IssueStatus::Merged,
+                IssueStatus::Closed,
+                IssueStatus::Done,
+                IssueStatus::Failed,
+            ] {
+                orch.db
+                    .local
+                    .execute(
+                        "UPDATE issues SET status=?1,parent_issue_id=?2 WHERE id='issue-1'",
+                        params![status.to_string(), parent],
+                    )
+                    .await
+                    .unwrap();
 
-        let watcher = list_pending(&orch.db.local, "watcher").await.unwrap();
-        assert_eq!(watcher.len(), 1);
-        assert_eq!(watcher[0].wake, Wake::Wake);
-        assert_eq!(watcher[0].key, format!("resolved:{CHILD_URI}"));
+                super::create_resolved_push(
+                    &orch,
+                    &AttentionEvent {
+                        issue_id: "issue-1".into(),
+                        issue_uri: CHILD_URI.into(),
+                        fact: AttentionFact::Resolved {
+                            final_status: status.clone(),
+                            settlement: None,
+                        },
+                        attention: IssueAttention::None,
+                        status: status.clone(),
+                        updated_at: 1,
+                        route_provenance: None,
+                    },
+                )
+                .unwrap();
+
+                let pushes = list_pending(&orch.db.local, "watcher").await.unwrap();
+                let wakes: Vec<_> = pushes
+                    .iter()
+                    .filter(|push| push.key == format!("resolved:{CHILD_URI}"))
+                    .map(|push| push.wake)
+                    .collect();
+                assert_eq!(
+                    wakes,
+                    expected.into_iter().collect::<Vec<_>>(),
+                    "{status}, filter {fact_kinds:?}, parent {parent:?}"
+                );
+                deliver_pending(&orch, "watcher").await;
+            }
+        }
     }
     #[tokio::test]
     async fn muted_failed_resolution_is_passive() {

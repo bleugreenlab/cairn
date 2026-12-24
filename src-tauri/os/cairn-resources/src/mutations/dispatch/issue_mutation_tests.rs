@@ -271,6 +271,58 @@ async fn file_unrelated_run_request(
 }
 
 #[tokio::test]
+async fn issue_watch_reports_an_already_resolved_status() {
+    use serde_json::json;
+
+    let orch = seeded_orch().await;
+    let (target, _, subscriber_number) = seed_checks_node(&orch, false).await;
+    let watched_number = subscriber_number + 1;
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+             SELECT 'watched-issue',id,?1,'Watched issue','active',1,1 FROM projects WHERE key='cairn'",
+            (i64::from(watched_number),),
+        )
+        .await
+        .unwrap();
+    let reference = format!("cairn://p/cairn/{watched_number}");
+    for status in ["active", "merged", "closed", "done", "failed"] {
+        orch.db
+            .local
+            .execute(
+                "UPDATE issues SET status=?1 WHERE id='watched-issue'",
+                (status.to_string(),),
+            )
+            .await
+            .unwrap();
+
+        for (fact_kinds, accepts_resolution) in [
+            (None, true),
+            (Some(json!(["resolved"])), true),
+            (Some(json!(["review"])), false),
+        ] {
+            let mut filter = json!({"kind": "issue", "ref": reference});
+            if let Some(fact_kinds) = fact_kinds {
+                filter["factKinds"] = fact_kinds;
+            }
+            let item = change_item(
+                &target,
+                ChangeMode::Append,
+                Some(json!({"subscribe": filter})),
+            );
+            let summary = apply(&orch, &item).await.unwrap();
+            assert!(summary.contains(&reference), "{summary}");
+            assert_eq!(
+                summary.contains(&format!("already {status}; no need to wait")),
+                accepts_resolution && status != "active",
+                "{summary}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn request_watch_preview_aliases_listing_and_cancellation_share_one_address() {
     use serde_json::json;
 

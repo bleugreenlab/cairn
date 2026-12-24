@@ -34,12 +34,7 @@ pub(crate) async fn create_resolved_push_async(
     };
     let fingerprint = format!("status:{final_status}:{identity}");
     let key = format!("resolved:{}", event.issue_uri);
-    let watcher_level = if final_status == crate::models::IssueStatus::Failed {
-        Wake::Wake
-    } else {
-        Wake::Passive
-    };
-    let mut audience = crate::wakes::FactAudience::new("resolved", watcher_level, Wake::Wake);
+    let mut audience = crate::wakes::FactAudience::new("resolved", Wake::Wake, Wake::Wake);
     audience.source = Some(crate::wakes::SourceRef::issue(&event.issue_uri));
     audience.exclude.subject_issue_jobs = true;
     let push = AudiencePush {
