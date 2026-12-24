@@ -12100,7 +12100,7 @@ mod tests {
                         )
                         .to_string(),
                         whole_suite: true,
-                        retry: reason.independent,
+                        retry: true,
                         inputs: "inputs".into(),
                     }],
                     "{reason:?}"
