@@ -1543,7 +1543,6 @@ fn resident_process_cell(
             clone_source: None,
         },
         seeded_from: None,
-        sticky_until_unix_ms: None,
     }
 }
 

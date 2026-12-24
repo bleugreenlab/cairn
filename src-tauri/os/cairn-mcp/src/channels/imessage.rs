@@ -236,9 +236,6 @@ pub trait IMessageExecutor: Send + Sync {
     }
 
     async fn run(&self, args: Vec<String>) -> Result<CommandResult, ChannelSendError>;
-    async fn run_shell(&self, _args: Vec<String>) -> Result<CommandResult, String> {
-        Err("this iMessage placement cannot read the Messages database".to_string())
-    }
     async fn watch(
         &self,
         args: Vec<String>,
@@ -275,24 +272,6 @@ impl IMessageExecutor for LocalProcessExecutor {
         })
         .await
         .map_err(|error| format!("imsg task failed: {error}"))?
-    }
-
-    async fn run_shell(&self, args: Vec<String>) -> Result<CommandResult, String> {
-        let process = self.process.clone();
-        tokio::task::spawn_blocking(move || {
-            let output = process.run(SpawnConfig::new("sh").args(&args))?;
-            if !output.success {
-                return Err(format!(
-                    "sh exited unsuccessfully: {}",
-                    output.stderr.trim()
-                ));
-            }
-            Ok(CommandResult {
-                stdout: output.stdout,
-            })
-        })
-        .await
-        .map_err(|error| format!("sh task failed: {error}"))?
     }
 
     async fn watch(
@@ -458,20 +437,6 @@ impl IMessageExecutor for PlacedProcessExecutor {
         Ok(CommandResult { stdout })
     }
 
-    async fn run_shell(&self, args: Vec<String>) -> Result<CommandResult, String> {
-        let output = self
-            .lease
-            .run_one_shot("sh", args, PLACED_COMMAND_TIMEOUT)
-            .await
-            .map_err(|error| error.to_string())?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if output.exit_code != Some(0) {
-            return Err(format!("sh exited unsuccessfully: {}", stderr.trim()));
-        }
-        Ok(CommandResult { stdout })
-    }
-
     async fn watch(
         &self,
         args: Vec<String>,
@@ -550,6 +515,7 @@ impl IMessageExecutor for PlacedProcessExecutor {
 
 pub struct IMessageProvider {
     executor: Arc<dyn IMessageExecutor>,
+    operator_handle: String,
     allow_from: Vec<String>,
     health: Arc<RwLock<ChannelHealth>>,
     send_failures: Mutex<(u32, String)>,
@@ -571,10 +537,15 @@ pub struct WatchLiveness {
 }
 
 impl IMessageProvider {
-    pub fn new(executor: Arc<dyn IMessageExecutor>, allow_from: Vec<String>) -> Self {
+    pub fn new(
+        executor: Arc<dyn IMessageExecutor>,
+        operator_handle: String,
+        allow_from: Vec<String>,
+    ) -> Self {
         let (inbound_tx, inbound_rx) = mpsc::channel(128);
         Self {
             executor,
+            operator_handle,
             allow_from,
             health: Arc::new(RwLock::new(ChannelHealth::Unavailable {
                 reason: "health check has not completed".into(),
@@ -878,12 +849,21 @@ impl ChannelProvider for IMessageProvider {
             });
             rendered.append(body);
         }
+        let history_handle = message
+            .conversation
+            .strip_prefix("imessage:")
+            .unwrap_or(&message.conversation);
+        let configured_handle = self.operator_handle.trim();
+        let recipient = if !configured_handle.is_empty()
+            && normalize_imessage_handle(history_handle)
+                == normalize_imessage_handle(configured_handle)
+        {
+            configured_handle
+        } else {
+            history_handle
+        };
         let result = self
-            .send_rendered(
-                &message.conversation,
-                &rendered,
-                message.reply_to.as_deref(),
-            )
+            .send_rendered(recipient, &rendered, message.reply_to.as_deref())
             .await;
         let mut failures = self
             .send_failures
@@ -942,17 +922,6 @@ impl ChannelProvider for IMessageProvider {
                 OperatorPresence::Away
             }
         }
-    }
-
-    async fn read_receipts(&self, guids: &[String]) -> Result<Vec<(String, i64)>, String> {
-        let Some(sql) = super::imessage_receipts::receipt_query(guids) else {
-            return Ok(Vec::new());
-        };
-        let output = self
-            .executor
-            .run_shell(super::imessage_receipts::query_command(&sql))
-            .await?;
-        super::imessage_receipts::parse(&output.stdout)
     }
 }
 
@@ -1187,10 +1156,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_watch_retries_never_claim_an_active_connection() {
-        let provider = Arc::new(IMessageProvider::new(
-            Arc::new(FailingWatchExecutor),
-            vec![],
-        ));
+        let provider = Arc::new(test_provider(Arc::new(FailingWatchExecutor), vec![]));
 
         for _ in 0..2 {
             let (cursor_tx, _cursor_rx) = mpsc::channel(1);
@@ -1275,9 +1241,16 @@ mod tests {
             .any(|format| format.styles == ["italic"]));
     }
 
+    fn test_provider(
+        executor: Arc<dyn IMessageExecutor>,
+        allow_from: Vec<String>,
+    ) -> IMessageProvider {
+        IMessageProvider::new(executor, "+15551234567".into(), allow_from)
+    }
+
     fn message() -> OutboundMessage {
         OutboundMessage {
-            conversation: "+15551234567".into(),
+            conversation: "imessage:5551234567".into(),
             text: "An intentional message".into(),
             context_header: "[cairn-3373 · builder]".into(),
             reply_to: None,
@@ -1291,10 +1264,7 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             watch_lines: vec![r#"{"rowid":42,"sender":"+14155550123","text":"hello"}"#.into()],
         });
-        let provider = Arc::new(IMessageProvider::new(
-            fake.clone(),
-            vec!["+14155550123".into()],
-        ));
+        let provider = Arc::new(test_provider(fake.clone(), vec!["+14155550123".into()]));
         let (cursor_tx, mut cursor_rx) = mpsc::channel(1);
 
         provider.spawn_watch(41, cursor_tx).await.unwrap().unwrap();
@@ -1320,7 +1290,7 @@ mod tests {
             REAL_CHATS.into(),
             REAL_HISTORY.into(),
         ]));
-        let provider = IMessageProvider::new(fake.clone(), vec!["+15551234567".into()]);
+        let provider = test_provider(fake.clone(), vec!["+15551234567".into()]);
         assert!(matches!(
             provider.refresh_health().await,
             ChannelHealth::Degraded { .. }
@@ -1330,7 +1300,7 @@ mod tests {
             "63E47F81-B45E-49A5-B241-E94926FAEDEC"
         );
         let calls = fake.calls.lock().unwrap();
-        assert_eq!(calls[1][0], "send");
+        assert_eq!(&calls[1][..4], &["send", "--json", "--to", "+15551234567"]);
         assert_eq!(calls[2][0], "chats");
         assert_eq!(&calls[3][..4], &["history", "--json", "--chat-id", "2"]);
     }
@@ -1348,7 +1318,7 @@ mod tests {
             bridgeless,
             r#"{"guid":"plain-guid"}"#.to_string(),
         ]));
-        let provider = IMessageProvider::new(fake.clone(), vec![]);
+        let provider = test_provider(fake.clone(), vec![]);
         provider.refresh_health().await;
         let mut message = message();
         message.context_header.clear();
@@ -1399,7 +1369,7 @@ mod tests {
                 }),
             );
         }
-        let provider = IMessageProvider::new(fake, vec![]);
+        let provider = test_provider(fake, vec![]);
         assert!(matches!(
             provider.refresh_health().await,
             ChannelHealth::Ready
@@ -1437,7 +1407,7 @@ mod tests {
             .push_front(Err(ChannelSendError::OutcomeUnknown(
                 "imsg send timed out".into(),
             )));
-        let provider = IMessageProvider::new(fake.clone(), vec![]);
+        let provider = test_provider(fake.clone(), vec![]);
         let mut message = message();
         message.context_header.clear();
         message.text = "plain text".into();
@@ -1466,7 +1436,7 @@ mod tests {
             unanswered.as_str(),
             r#"{"guid":"plain-guid"}"#,
         ]));
-        let provider = IMessageProvider::new(fake.clone(), vec![]);
+        let provider = test_provider(fake.clone(), vec![]);
         provider.refresh_health().await;
         assert!(provider.capabilities().native_reply);
         let mut message = message();
@@ -1489,7 +1459,7 @@ mod tests {
             REAL_CHATS,
             r#"{"guid":"reply-guid"}"#,
         ]));
-        let provider = IMessageProvider::new(fake.clone(), vec![]);
+        let provider = test_provider(fake.clone(), vec![]);
         assert!(!provider.capabilities().native_reply);
         provider.refresh_health().await;
         assert!(provider.capabilities().native_reply);
@@ -1510,7 +1480,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_inbound_message_carries_its_own_guid() {
-        let provider = IMessageProvider::new(
+        let provider = test_provider(
             Arc::new(FakeExecutor::new(Vec::<String>::new())),
             vec!["+15551234567".into()],
         );
@@ -1543,7 +1513,7 @@ mod tests {
             REAL_CHATS,
             r#"{"guid":"rich-guid"}"#,
         ]));
-        let provider = IMessageProvider::new(fake.clone(), vec![]);
+        let provider = test_provider(fake.clone(), vec![]);
         assert_eq!(provider.refresh_health().await, ChannelHealth::Ready);
         let mut message = message();
         message.context_header.clear();
@@ -1615,7 +1585,7 @@ mod tests {
 
     #[test]
     fn parses_allowlisted_replies_and_ignores_poll_votes_and_echoes() {
-        let provider = IMessageProvider::new(
+        let provider = test_provider(
             Arc::new(FakeExecutor::new(Vec::<String>::new())),
             vec!["+14155550123".into(), "+15551234567".into()],
         );

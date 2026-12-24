@@ -377,7 +377,7 @@ impl CairnResource {
             | Self::ChannelsProvider { .. }
             | Self::ChannelsConversation { .. }
             | Self::Operator
-            | Self::OperatorMessage { .. }
+            | Self::OperatorTransport { .. }
             | Self::Executors
             | Self::Executor { .. }
             | Self::ExecutorLease { .. }
@@ -651,7 +651,7 @@ impl CairnResource {
             | Self::ChannelsProvider { .. }
             | Self::ChannelsConversation { .. }
             | Self::Operator
-            | Self::OperatorMessage { .. }
+            | Self::OperatorTransport { .. }
             | Self::Executors
             | Self::Executor { .. }
             | Self::ExecutorLease { .. }

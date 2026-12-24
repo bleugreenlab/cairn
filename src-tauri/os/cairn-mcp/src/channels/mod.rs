@@ -1,6 +1,5 @@
 mod host;
 pub mod imessage;
-pub mod imessage_receipts;
 mod router;
 
 pub use host::{

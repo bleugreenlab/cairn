@@ -2150,11 +2150,8 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
         current.private_dedicated_process_capacity = (value > 0).then_some(value);
     }
     if let Some(mut value) = input.channels {
-        // WHY: purpose and defaultProject have one writer, the cairn://channels
-        // patch; the panel's whole-block snapshot would restore stale values.
-        value.app.purpose = current.channels.app.purpose.take();
-        value.imessage.purpose = current.channels.imessage.purpose.take();
-        value.telegram.purpose = current.channels.telegram.purpose.take();
+        // WHY: The cairn://channels patch owns defaultProject; a whole-block
+        // settings snapshot could otherwise restore its stale value.
         value.default_project = current.channels.default_project.take();
         value.legacy_default_thread = None;
         current.channels = value;
@@ -2795,21 +2792,16 @@ mod tests {
         let channels = ChannelsConfig {
             default_project: Some("cairn".to_string()),
             legacy_default_thread: None,
-            app: crate::models::AppChannelConfig {
-                purpose: Some("everything else".to_string()),
-            },
             imessage: IMessageChannelConfig {
                 enabled: true,
                 executor: Some("bglab-mac".to_string()),
                 to: "+15551234567".to_string(),
                 allow_from: vec!["+15551234567".to_string()],
-                purpose: Some("urgent asks reach the operator's phone".to_string()),
             },
             telegram: TelegramChannelConfig {
                 enabled: true,
                 chat_id: "-1001234567890".to_string(),
                 allow_from: vec!["123456789".to_string()],
-                purpose: None,
             },
         };
         let settings = Settings {
@@ -2825,20 +2817,27 @@ mod tests {
         assert_eq!(file.to_settings().channels, channels);
 
         let legacy_yaml = yaml
+            .replace("channels:\n", "channels:\n  app: {purpose: old}\n")
             .replace(
                 "  imessage:\n",
-                "  imessage:\n    inboundPolicy: bounded\n    route: { question: true, permission: true, notify: false }\n",
+                "  imessage:\n    purpose: old\n    inboundPolicy: bounded\n    route: { question: true, permission: true, notify: false }\n",
             )
             .replace(
                 "  telegram:\n",
-                "  telegram:\n    inboundCapabilities: { permissions: true, answers: true, freeText: false }\n    route: { question: false, permission: false, notify: true }\n",
+                "  telegram:\n    purpose: old\n    inboundCapabilities: { permissions: true, answers: true, freeText: false }\n    route: { question: false, permission: false, notify: true }\n",
             );
         let legacy_settings = serde_yaml::from_str::<SettingsFile>(&legacy_yaml)
             .unwrap()
             .to_settings();
         assert_eq!(legacy_settings.channels, channels);
         let saved = serde_yaml::to_string(&SettingsFile::from_settings(&legacy_settings)).unwrap();
-        for key in ["inboundPolicy:", "inboundCapabilities:", "route:"] {
+        for key in [
+            "app:",
+            "purpose:",
+            "inboundPolicy:",
+            "inboundCapabilities:",
+            "route:",
+        ] {
             assert!(legacy_yaml.contains(key));
             assert!(!saved.contains(key));
         }
@@ -3083,17 +3082,15 @@ mod tests {
     }
 
     #[test]
-    fn channel_purposes_survive_a_general_save_of_a_stale_snapshot() {
+    fn channel_default_project_survives_a_general_save_of_a_stale_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = test_settings();
-        settings.channels.imessage.purpose = Some("ops pages".into());
-        settings.channels.telegram.purpose = Some("urgent: my phone".into());
-        settings.channels.app.purpose = Some("everything else".into());
+        settings.channels.default_project = Some("cairn".into());
         save_settings(dir.path(), &settings).unwrap();
 
         let mut snapshot = test_settings().channels;
         snapshot.imessage.enabled = true;
-        snapshot.imessage.purpose = Some("stale".into());
+        snapshot.default_project = Some("stale".into());
         update_settings(
             dir.path(),
             UpdateSettings {
@@ -3105,13 +3102,8 @@ mod tests {
         .unwrap();
 
         let channels = load_settings(dir.path()).channels;
-        assert!(channels.imessage.enabled, "the toggle itself still lands");
-        assert_eq!(channels.imessage.purpose.as_deref(), Some("ops pages"));
-        assert_eq!(
-            channels.telegram.purpose.as_deref(),
-            Some("urgent: my phone")
-        );
-        assert_eq!(channels.app.purpose.as_deref(), Some("everything else"));
+        assert!(channels.imessage.enabled);
+        assert_eq!(channels.default_project.as_deref(), Some("cairn"));
     }
 
     #[test]

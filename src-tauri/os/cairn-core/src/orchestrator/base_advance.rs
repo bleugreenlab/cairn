@@ -341,7 +341,7 @@ pub(crate) async fn publish_released_branch(
     {
         return Ok(());
     }
-    // WHY: A queue fix or a successor execution shares the branch with the finished job before it,
+    // WHY: A successor execution shares the branch with the finished job before it,
     // whose authority reads frozen or retired; the newest owner is the one the carry served.
     let owner = preparation::live_branch_owner(db, project_id, branch).await?;
     let owner = owner.as_deref().unwrap_or(job_id);

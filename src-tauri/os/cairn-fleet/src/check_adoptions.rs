@@ -314,68 +314,6 @@ impl<H> FleetRuntime<H> {
         }
     }
 
-    pub async fn record_merge_queue_grant(
-        &self,
-        request: &RequestIdentity,
-        selected: &SelectedExecutor,
-        at: u64,
-    ) -> Result<(), String> {
-        let key = {
-            let registry = self.purposes.lock().unwrap();
-            registry
-                .live_key_of(request)
-                .cloned()
-                .or_else(|| {
-                    registry
-                        .debts()
-                        .into_iter()
-                        .find(|debt| &debt.request == request)
-                        .map(|debt| debt.key)
-                })
-                .filter(|key| key.is_merge_queue_lane())
-        };
-        let Some(key) = key else {
-            return Ok(());
-        };
-        let db = self
-            .check_adoptions
-            .lock()
-            .unwrap()
-            .db
-            .clone()
-            .ok_or("merge-queue grant has no durable fleet journal")?;
-        // WHY: A runner can die after the executor starts fetching but before it journals the send.
-        purpose::apply_changes(
-            &db,
-            vec![purpose::DebtChange::Upsert(purpose::PurposeDebtRow {
-                key,
-                request: request.clone(),
-                state: purpose::DebtRowState::Live,
-                phase: purpose::ItemPhase::Dispatched,
-                placement: purpose::DebtPlacement {
-                    executor_id: selected.executor_id.clone(),
-                    generation: selected.generation,
-                    dispatched_at_unix_ms: at,
-                    awaiting_post_boot_account: false,
-                },
-                cause: None,
-                confirmation: None,
-                retired_at_unix_ms: None,
-            })],
-            at,
-        )
-        .await?;
-        if !self.purposes.lock().unwrap().dispatched(
-            request,
-            &selected.executor_id,
-            selected.generation,
-            at,
-        ) {
-            return Err("merge-queue lane lost fleet ownership before grant".into());
-        }
-        Ok(())
-    }
-
     fn attach_check_adoption_storage(
         &self,
         db: Arc<LocalDb>,
@@ -446,10 +384,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             self.purposes.lock().unwrap().machine_lost(executor_id)
         } else {
             let mut registry = self.purposes.lock().unwrap();
-            let merge_queue = registry.merge_queue_attempts();
-            registry.settle_on_machine(executor_id, |key, _| {
-                !protected.contains(key) && !merge_queue.contains(key)
-            })
+            registry.settle_on_machine(executor_id, |key, _| !protected.contains(key))
         };
         self.note_purpose_settlements(&settled, evidence);
     }
@@ -502,11 +437,9 @@ impl<H: Send + 'static> FleetRuntime<H> {
                         .any(|cell| cell.request_id == key.0 && cell.attempt_id == key.1)
             },
         );
-        let mut protected_checks = self.protected_check_claims(executor_id);
+        let protected_checks = self.protected_check_claims(executor_id);
         let (post_boot, completions, superseded) = {
             let mut registry = self.purposes.lock().unwrap();
-            let merge_queue = registry.merge_queue_attempts();
-            protected_checks.retain(|request| !merge_queue.contains(request));
             let post_boot = registry.post_boot_account(executor_id, generation, |request| {
                 protected_checks.contains(request)
                     || (listed.contains(request) && !completed.contains(request))
@@ -590,9 +523,6 @@ impl<H: Send + 'static> FleetRuntime<H> {
         executor_id: Option<&str>,
         operator: &str,
     ) -> Result<PurposeDebtView, String> {
-        if key.is_merge_queue_lane() {
-            return Err("merge-queue candidate cleanup requires executor evidence".into());
-        }
         if self.adoption_owner(request).is_some() {
             let debt = self
                 .purposes

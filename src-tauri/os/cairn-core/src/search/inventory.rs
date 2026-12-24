@@ -211,6 +211,7 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::Channels
         | ResourceKind::ChannelsProvider
         | ResourceKind::Operator
+        | ResourceKind::OperatorTransport
         | ResourceKind::Executors
         | ResourceKind::Executor
         | ResourceKind::ExecutorLease
@@ -276,9 +277,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         }
         ResourceKind::ProjectReference => {
             NotIndexed("A reference checkout outside the project, read by its absolute path.")
-        }
-        ResourceKind::OperatorMessage => {
-            NotIndexed("Private to its sender, who reads it at cairn://operator.")
         }
         ResourceKind::ModelsClientMessages => {
             NotIndexed("An enrolled outside client's inbox, private to that client.")

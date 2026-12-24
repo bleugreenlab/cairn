@@ -38,7 +38,6 @@ impl HostedWork {
             hosted.reservation.stated = Some(cairn_common::executor_protocol::StatedReservation {
                 floor_bytes: stated.memory_bytes,
                 exclusive: stated.exclusive,
-                companion_group: stated.companion_group,
             });
         }
         hosted

@@ -2120,136 +2120,6 @@ async fn direct_write_check_rejected_settlement_retains_result_until_retry() {
     direct_write_settlement(true, true).await;
 }
 
-#[tokio::test]
-async fn stopped_regeneration_waits_for_executor_settlement() {
-    regeneration_dispatch_stop(true).await;
-}
-
-#[tokio::test]
-async fn regeneration_stopped_before_grant_leaves_no_fleet_debt() {
-    regeneration_dispatch_stop(false).await;
-}
-
-async fn regeneration_dispatch_stop(grant: bool) {
-    use cairn_common::executor_protocol::CellOutcome;
-    use std::time::Duration;
-
-    let home = tempfile::tempdir().unwrap();
-    let local = Arc::new(
-        LocalDb::open_migrated_for_test(home.path().join("runner.db"))
-            .await
-            .unwrap(),
-    );
-    local
-        .execute(
-            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-             VALUES('p','default','P','P','/fixture',1,1)",
-            (),
-        )
-        .await
-        .unwrap();
-    let orch = boot(home.path(), local).await;
-    let mut frames = orch.fleet.attach_reported_machine_for_test(REMOTE, &[]);
-    let generation = orch.fleet.link_generation(REMOTE).unwrap();
-    let control = Arc::new(crate::fleet::purpose::RegenerationLease {
-        owner: format!("regen-{}", uuid::Uuid::new_v4()),
-        stop: Default::default(),
-    });
-    let owner = orch.fleet.hold_regeneration_owner(&control.owner);
-    let mut request = orch.fleet.cell_request_for_test(REQUEST);
-    request.attempt_id = ATTEMPT.into();
-    request.project_id = "p".into();
-    request.base_commit = "original-commit".into();
-    request.repository = RepositoryLocator::ScratchOnly {
-        owner_id: "p".into(),
-    };
-    request.pinned_executor_id = Some(REMOTE.into());
-    request.mutation_policy = MutationPolicy::AllowDelta;
-    request.wait_horizon_unix_ms = u64::MAX;
-    if !grant {
-        control.stop.stop();
-    }
-    let mut submission = cairn_common::task::spawn({
-        let orch = orch.clone();
-        let control = control.clone();
-        async move {
-            let process = batch_item("smoke", "original-input", "regenerate").process;
-            orch.fleet
-                .submit_write_check_batch(&orch, request, vec![process], None, None, Some(&control))
-                .await
-        }
-    });
-    if grant {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                tokio::select! {
-                    frame = frames.recv() => {
-                        if let Some(ExecutorMessage::Offer { entry_id, .. }) = frame {
-                            orch.fleet.handle_executor_message(
-                                REMOTE, generation, ExecutorMessage::Claim { entry_id }
-                            );
-                        } else if let Some(ExecutorMessage::Granted { request, .. }) = frame {
-                            assert_eq!((request.request_id.as_str(), request.attempt_id.as_str()), (REQUEST, ATTEMPT));
-                            break;
-                        }
-                    }
-                    ended = &mut submission => panic!("regeneration ended before grant: {:?}", ended.map(|r| r.outcome)),
-                }
-            }
-        }).await.unwrap();
-        control.stop.stop();
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                tokio::select! {
-                    frame = frames.recv() => {
-                        if let Some(ExecutorMessage::Cancel { request_id, attempt_id }) = frame {
-                            assert_eq!((request_id.as_str(), attempt_id.as_str()), (REQUEST, ATTEMPT));
-                            break;
-                        }
-                    }
-                    ended = &mut submission => panic!("regeneration returned without a terminal report: {:?}", ended.map(|r| r.outcome)),
-                }
-            }
-        }).await.unwrap();
-        assert!(!submission.is_finished());
-        orch.fleet.handle_executor_message(
-            REMOTE,
-            generation,
-            ExecutorMessage::Result {
-                request_id: REQUEST.into(),
-                attempt_id: ATTEMPT.into(),
-                outcome: CellOutcome::Cancelled {
-                    request_id: REQUEST.into(),
-                    attempt_id: ATTEMPT.into(),
-                },
-            },
-        );
-    }
-    let result = tokio::time::timeout(Duration::from_secs(15), submission)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(result.outcome, CellOutcome::Cancelled { .. }),
-        "{:?}",
-        result.outcome
-    );
-    if !grant {
-        while let Ok(frame) = frames.try_recv() {
-            assert!(!matches!(
-                frame,
-                ExecutorMessage::Offer { .. } | ExecutorMessage::Granted { .. }
-            ));
-        }
-    }
-    drop(owner);
-    assert!(orch
-        .fleet
-        .orphaned_regeneration_drained(&control.owner)
-        .await
-        .unwrap());
-}
-
 async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) {
     let home = tempfile::tempdir().unwrap();
     let local = Arc::new(
@@ -2294,7 +2164,7 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
     let mut submission = cairn_common::task::spawn(async move {
         submitting
             .fleet
-            .submit_write_check_batch(&submitting, request, vec![process], None, None, None)
+            .submit_write_check_batch(&submitting, request, vec![process], None, None)
             .await
     });
     let next_frame = |frames: &mut mpsc::UnboundedReceiver<ExecutorMessage>| {

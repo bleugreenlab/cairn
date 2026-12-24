@@ -235,13 +235,6 @@ pub static MESSAGE_BY_NUMBER: KeyStep = KeyStep::point(
     "SELECT id FROM messages WHERE number = ?1 LIMIT 6",
 );
 
-pub static OPERATOR_MESSAGE_BY_NUMBER: KeyStep = KeyStep::point(
-    "operator message by number",
-    "operator_messages",
-    &["number"],
-    "SELECT id FROM operator_messages WHERE number = ?1 LIMIT 6",
-);
-
 pub static OPERATOR_REQUEST_BY_NUMBER: KeyStep = KeyStep::point(
     "operator request by number",
     "requests",

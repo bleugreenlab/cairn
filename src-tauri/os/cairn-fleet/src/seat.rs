@@ -2,9 +2,6 @@ use super::purpose::PurposeKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Seat {
-    MergeQueue {
-        recovery: bool,
-    },
     Deferred,
     Ordinary,
     Cadence {
@@ -36,8 +33,6 @@ impl Seat {
             }
             Seat::Ordinary => 2,
             Seat::Cadence { .. } => 3,
-            Seat::MergeQueue { recovery: false } => 4,
-            Seat::MergeQueue { recovery: true } => 5,
         }
     }
 
@@ -47,7 +42,6 @@ impl Seat {
                 standing_from_unix_ms,
                 ..
             } => Some(standing_from_unix_ms),
-            Seat::MergeQueue { .. } => Some(0),
             Seat::Ordinary | Seat::Deferred => None,
         }
     }
@@ -55,12 +49,8 @@ impl Seat {
     pub fn of_all(seats: impl IntoIterator<Item = Seat>) -> Option<Seat> {
         let mut standing_from: Option<u64> = None;
         let mut base: Option<Seat> = None;
-        let mut merge_queue: Option<bool> = None;
         for seat in seats {
             match seat {
-                Seat::MergeQueue { recovery } => {
-                    merge_queue = Some(merge_queue.unwrap_or(false) || recovery);
-                }
                 Seat::Cadence {
                     standing_from_unix_ms,
                     answers_ordinary,
@@ -79,9 +69,6 @@ impl Seat {
                 }
             }
         }
-        if let Some(recovery) = merge_queue {
-            return Some(Seat::MergeQueue { recovery });
-        }
         match standing_from {
             Some(standing_from_unix_ms) => Some(Seat::Cadence {
                 standing_from_unix_ms,
@@ -96,8 +83,7 @@ impl Seat {
     }
 
     pub fn stands(self, now_unix_ms: u64) -> bool {
-        matches!(self, Seat::Cadence { .. } | Seat::MergeQueue { .. })
-            && self.tier(now_unix_ms) > Seat::Ordinary.tier(0)
+        self.tier(now_unix_ms) > Seat::Ordinary.tier(0)
     }
 
     pub fn describe(self, now_unix_ms: u64) -> String {
@@ -106,12 +92,6 @@ impl Seat {
                 "deferred: a one-off run, behind every other kind of waiting work".to_string()
             }
             Seat::Ordinary => "ordinary".to_string(),
-            Seat::MergeQueue { recovery: false } => {
-                "merge queue batch, ahead of all other waiting work".to_string()
-            }
-            Seat::MergeQueue { recovery: true } => {
-                "merge queue recovery batch, ahead of all other waiting work".to_string()
-            }
             Seat::Cadence {
                 standing_from_unix_ms,
                 answers_ordinary: true,
@@ -146,33 +126,13 @@ pub enum CheckSeat {
         purpose: PurposeKey,
         standing_from_unix_ms: u64,
     },
-    MergeQueue {
-        recovery: bool,
-        cell: MergeQueueCell,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeQueueCell {
-    pub affinity_key: String,
-    pub companion_group: Option<u64>,
-    pub warm_executor: Option<String>,
-}
-
-impl CheckSeat {
-    pub fn merge_queue_cell(&self) -> Option<&MergeQueueCell> {
-        match self {
-            CheckSeat::MergeQueue { cell, .. } => Some(cell),
-            CheckSeat::Ordinary | CheckSeat::Deferred | CheckSeat::Cadence { .. } => None,
-        }
-    }
 }
 
 impl CheckSeat {
     pub fn purpose(&self) -> Option<&PurposeKey> {
         match self {
             CheckSeat::Cadence { purpose, .. } => Some(purpose),
-            CheckSeat::Ordinary | CheckSeat::Deferred | CheckSeat::MergeQueue { .. } => None,
+            CheckSeat::Ordinary | CheckSeat::Deferred => None,
         }
     }
 
@@ -184,9 +144,6 @@ impl CheckSeat {
                 standing_from_unix_ms,
                 ..
             } => Seat::cadence(*standing_from_unix_ms),
-            CheckSeat::MergeQueue { recovery, .. } => Seat::MergeQueue {
-                recovery: *recovery,
-            },
         }
     }
 }
@@ -257,28 +214,5 @@ mod tests {
             Some(Seat::Deferred)
         );
         assert_eq!(Seat::of_all([]), None);
-    }
-
-    #[test]
-    fn merge_queue_seats_stand_above_every_other_tier() {
-        let now = 1_000;
-        let regular = Seat::MergeQueue { recovery: false };
-        let recovery = Seat::MergeQueue { recovery: true };
-        assert!(recovery.tier(now) > regular.tier(now));
-        assert!(regular.tier(now) > Seat::cadence(0).tier(now));
-        assert!(regular.tier(0) > Seat::Ordinary.tier(0));
-        assert!(regular.stands(0) && recovery.stands(0));
-        assert!(!regular.yields(0));
-        assert_eq!(regular.entitled_from(), Some(0));
-        assert_eq!(Seat::cadence(now).entitled_from(), Some(now));
-        assert_eq!(Seat::Ordinary.entitled_from(), None);
-        assert_eq!(
-            Seat::of_all([Seat::cadence(now), regular, Seat::Ordinary]),
-            Some(regular)
-        );
-        assert_eq!(Seat::of_all([regular, recovery]), Some(recovery));
-        assert_eq!(Seat::of_all([recovery, regular]), Some(recovery));
-        assert!(regular.describe(now).contains("merge queue batch"));
-        assert!(recovery.describe(now).contains("recovery"));
     }
 }

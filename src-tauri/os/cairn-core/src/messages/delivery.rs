@@ -4198,60 +4198,6 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_operators_inbox_reply_to_a_node_releases_its_gated_turn() {
-        let orch = test_orchestrator(migrated_db().await);
-        let db = orch.db.local.clone();
-        seed_thread_head(&db).await;
-        db.execute("UPDATE runs SET status = 'exited' WHERE id = 'run-1'", ())
-            .await
-            .unwrap();
-        end_head_turn(
-            &db,
-            "failed",
-            Some(crate::models::TurnEndReason::ProviderRetryTerminal.to_string()),
-        )
-        .await;
-        let message = crate::operator::messages::Message {
-            id: "om-1".into(),
-            project_id: "proj-1".into(),
-            sender_home: "cairn://p/proj/42/1/builder".into(),
-            sender_job_id: "job-thread".into(),
-            via: crate::operator::messages::Via::App,
-            content: "which base should I rebase onto?".into(),
-            default_text: None,
-            headline: None,
-            headline_thread_id: None,
-            headline_row_id: None,
-            created_at: 1,
-            seen_at: None,
-            seen_via: None,
-            answered_at: None,
-            answered_via: None,
-            answer_ref: None,
-            number: 1,
-        };
-        crate::operator::messages::deliver_answer(
-            &orch,
-            &message,
-            "operator",
-            "main",
-            crate::operator::messages::AnswerHeader::Reply,
-        )
-        .await
-        .unwrap();
-
-        let turns = "SELECT COUNT(*) FROM turns WHERE job_id = 'job-thread'";
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while count(&db, turns).await < 2 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the operator's reply must start the gated node's next turn"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn only_the_operator_launches_past_a_gated_provider_limit_hold() {
         use crate::execution::jobs::WakeCause;

@@ -16,7 +16,7 @@ use crate::fleet::DrainProjectionFleetExt as _;
 #[cfg(test)]
 use crate::fleet::HealthFleetExt as _;
 use crate::fleet::SelectionFleetInternal as _;
-const MERGE_QUEUE_CADENCE: &str = "merge_queue";
+use cairn_core_base::storage::check_lane_adoptions::RETIRED_CANDIDATE_CADENCE;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -5179,7 +5179,7 @@ impl CandidateRead {
         if lane.verdict == LaneVerdict::Exit {
             params.extend(adopted.iter().cloned().map(SqlValue::Text));
         }
-        narrowing.push_str(&format!(" AND cadence != '{MERGE_QUEUE_CADENCE}'"));
+        narrowing.push_str(&format!(" AND cadence != '{RETIRED_CANDIDATE_CADENCE}'"));
         if filter.main_armed_only {
             narrowing.push_str(" AND cadence = 'main'");
         }
@@ -5345,7 +5345,7 @@ pub(crate) async fn row_at_base(
                       WHERE project_id = ?1 AND check_name = ?2 AND verdict_platform = ?3
                         AND tree_hash = ?4 AND complete = 1 AND failure_kind IS NULL
                         AND {PER_TEST_WHOLE_SUITE} AND COALESCE(job_id, '') != ?5
-                        AND cadence != '{MERGE_QUEUE_CADENCE}'
+                        AND cadence != '{RETIRED_CANDIDATE_CADENCE}'
                       ORDER BY ran_at DESC LIMIT {TREE_CANDIDATE_SCAN}"
                 ),
                 (
@@ -5409,7 +5409,7 @@ pub(crate) async fn rates_on_chain(
                 "SELECT o.id, o.commit_sha FROM check_result_observations o
                   WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
                     AND o.complete = 1 AND o.failure_kind IS NULL AND {PER_TEST_WHOLE_SUITE}
-                    AND o.cadence != '{MERGE_QUEUE_CADENCE}'
+                    AND o.cadence != '{RETIRED_CANDIDATE_CADENCE}'
                     AND (EXISTS (
                         SELECT 1 FROM check_test_results t
                          WHERE t.observation_id = o.id
@@ -11956,7 +11956,7 @@ mod tests {
     async fn seed(db: &LocalDb, landing: Landing) {
         match landing {
             Landing::HistoricalQueue => {
-                keyed_row(db, "mq", "tip", MERGE_QUEUE_CADENCE, "full").await
+                keyed_row(db, "mq", "tip", RETIRED_CANDIDATE_CADENCE, "full").await
             }
             Landing::MainRun => keyed_row(db, "main-run", "tip", "main", "full").await,
             Landing::Review => keyed_row(db, "review-run", "tip", "review", "full").await,

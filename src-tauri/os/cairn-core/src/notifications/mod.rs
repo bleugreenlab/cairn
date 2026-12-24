@@ -81,7 +81,6 @@ pub enum NotificationKind {
     AwaitingReview,
     Hold,
     ChildDeadAir,
-    OperatorMessage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -133,11 +132,6 @@ pub enum NotificationAction {
         expected_release: Option<ExpectedRelease>,
         #[serde(skip_serializing_if = "Option::is_none")]
         override_label: Option<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Reply {
-        message: String,
-        default_text: String,
     },
 }
 
@@ -221,8 +215,7 @@ pub async fn read_project(
         key,
     };
     let since = now - RECENT_WINDOW_SECS;
-    let mut entries = derive::operator_messages(local, &project, since).await?;
-    entries.extend(derive::stored(db, &project, view, since, now).await?);
+    let mut entries = derive::stored(db, &project, view, since, now).await?;
     entries.extend(derive::holds(holds, &project));
     entries.extend(derive::release_failures(local, &project, view, since).await?);
     derive::attach_headlines(db, &project, &mut entries).await;

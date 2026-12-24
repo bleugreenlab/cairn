@@ -198,7 +198,6 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
     demand.stated = Some(cairn_common::executor_protocol::StatedReservation {
         floor_bytes: Some(64 * GIB),
         exclusive: false,
-        companion_group: None,
     });
     let reason =
         crate::connection::stated_floor_rejection(&small, &demand).expect("refused outright");

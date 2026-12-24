@@ -1336,7 +1336,6 @@ pub(crate) mod tests {
             stated: Some(StatedReservation {
                 floor_bytes: Some(18 << 30),
                 exclusive,
-                companion_group: None,
             }),
             ..ResourceReservation::default()
         };
@@ -1348,7 +1347,6 @@ pub(crate) mod tests {
                     class: Some(CellCommandClass::ReleaseBuild),
                     memory_bytes: Some(18 << 30),
                     exclusive: true,
-                    companion_group: None,
                 }),
                 ..Description::default()
             });

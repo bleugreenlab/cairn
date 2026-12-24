@@ -3741,17 +3741,6 @@ pub struct PlacementPolicyEvidence {
     pub constrained_by_mobility: bool,
 }
 
-// WHY: Six hours is one working day of landings: a merge-queue lane keeps its warm cell through
-// the day, and a stopped queue frees its cells the same day.
-pub const MERGE_QUEUE_STICKY_HOLD_MS: u64 = 6 * 60 * 60 * 1000;
-
-impl CellRequest {
-    pub fn sticky_hold_ms(&self) -> Option<u64> {
-        (self.placement_work_class == PlacementWorkClass::MergeQueue && self.affinity_key.is_some())
-            .then_some(MERGE_QUEUE_STICKY_HOLD_MS)
-    }
-}
-
 #[derive(
     Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
 )]
@@ -3759,7 +3748,6 @@ impl CellRequest {
 pub enum PlacementWorkClass {
     ReviewChecks,
     WriteChecks,
-    MergeQueue,
     // WHY: The default for an omitted class. A request from an older peer must not become
     // spillable to other machines merely because it predates placement profiles.
     #[default]
@@ -3769,10 +3757,9 @@ pub enum PlacementWorkClass {
 }
 
 impl PlacementWorkClass {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::ReviewChecks,
         Self::WriteChecks,
-        Self::MergeQueue,
         Self::AgentSessions,
         Self::DevInstances,
         Self::Services,
@@ -3780,7 +3767,7 @@ impl PlacementWorkClass {
 
     pub fn is_check_lane(self) -> bool {
         match self {
-            Self::ReviewChecks | Self::WriteChecks | Self::MergeQueue => true,
+            Self::ReviewChecks | Self::WriteChecks => true,
             Self::AgentSessions | Self::DevInstances | Self::Services => false,
         }
     }
@@ -3789,7 +3776,6 @@ impl PlacementWorkClass {
         match self {
             Self::ReviewChecks => "reviewChecks",
             Self::WriteChecks => "writeChecks",
-            Self::MergeQueue => "mergeQueue",
             Self::AgentSessions => "agentSessions",
             Self::DevInstances => "devInstances",
             Self::Services => "services",
@@ -3871,7 +3857,6 @@ impl MachineRole {
             Self::BuildsOnly => match class {
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
-                | PlacementWorkClass::MergeQueue
                 | PlacementWorkClass::AgentSessions
                 | PlacementWorkClass::DevInstances
                 | PlacementWorkClass::Services => true,
@@ -3879,7 +3864,6 @@ impl MachineRole {
             Self::InferenceOnly => match class {
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
-                | PlacementWorkClass::MergeQueue
                 | PlacementWorkClass::AgentSessions
                 | PlacementWorkClass::DevInstances
                 | PlacementWorkClass::Services => false,
@@ -3888,14 +3872,12 @@ impl MachineRole {
                 PlacementWorkClass::Services => true,
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
-                | PlacementWorkClass::MergeQueue
                 | PlacementWorkClass::AgentSessions
                 | PlacementWorkClass::DevInstances => false,
             },
             Self::ExplicitOnly | Self::PublishOnly => match class {
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
-                | PlacementWorkClass::MergeQueue
                 | PlacementWorkClass::AgentSessions
                 | PlacementWorkClass::DevInstances
                 | PlacementWorkClass::Services => false,
@@ -11277,12 +11259,12 @@ pub struct LearnedResourceEstimate {
 /// and sends the same frames with the same meaning.
 ///
 /// Version 205 (cairn/9431) carries merge-queue batch lanes (tenet 1547):
-/// the [`PlacementWorkClass::MergeQueue`] class; [`CellRequest::sticky_hold_ms`],
+/// the `PlacementWorkClass::MergeQueue` class; `CellRequest::sticky_hold_ms`,
 /// which pins the cell a lane's affinity key claims against idle-ceiling and
 /// pressure-band eviction until the hold lapses (the critical band still takes
 /// it, after every unpinned idle cell); and a companion group on stated
-/// exclusive admission ([`StatedAdmission::companion_group`],
-/// [`StatedReservation::companion_group`], [`AloneHold::group`]), so lanes of
+/// exclusive admission (`StatedAdmission::companion_group`,
+/// `StatedReservation::companion_group`, `AloneHold::group`), so lanes of
 /// one batch run beside each other and nothing outside the group compiles
 /// beside them. What a runner gets wrong talking to an older executor: that
 /// executor cannot decode the class, ignores the hold so a batch's warm cell is
@@ -11915,7 +11897,15 @@ pub struct LearnedResourceEstimate {
 ///
 /// Removing unused runner imports and the stale call to the retired supervisor
 /// changes neither frame contents nor handling for any supported executor.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
+///
+/// Version 220 (cairn/10853) removes the retired queue work class and optional
+/// companion and cell-retention fields. An executor with this decoder cannot
+/// serve a runner that still sends the retired class, so it publishes under a
+/// new artifact version rather than replacing the v219 artifact.
+/// Older executors: compatible after a staged rollout, because a current
+/// runner never sends the retired class and v219 defaults the omitted fields.
+/// The current runner ignores the retired optional fields in v219 reports.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 220;
 
 #[cfg(test)]
 #[test]
@@ -11961,8 +11951,8 @@ pub const MIN_SUPPORTED_EXECUTOR_PROTOCOL: u32 = derived::MIN_SUPPORTED_EXECUTOR
 
 // WHY: Each version in the window is a gate the runner carries; a week of
 // gates gives the fleet time to update against the two-hour Windows publish.
-// A NEXT paragraph raises the floor to its own version, so using it to enforce
-// the prior span would reject every older peer at Hello.
+// A floor-raising NEXT paragraph rejects every older peer at Hello, so
+// compatible artifact rollouts leave the floor unchanged.
 pub const MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN: u32 = 8;
 
 const _: () = assert!(
@@ -13804,8 +13794,6 @@ pub struct StatedReservation {
     pub floor_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub exclusive: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_group: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -13821,16 +13809,11 @@ pub struct StatedAdmission {
     pub memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub exclusive: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_group: Option<u64>,
 }
 
 impl StatedAdmission {
     pub fn is_empty(&self) -> bool {
-        self.class.is_none()
-            && self.memory_bytes.is_none()
-            && !self.exclusive
-            && self.companion_group.is_none()
+        self.class.is_none() && self.memory_bytes.is_none() && !self.exclusive
     }
 
     pub fn of_batch(items: impl IntoIterator<Item = Self>, sequential: bool) -> Option<Self> {
@@ -13853,7 +13836,6 @@ impl StatedAdmission {
                 floors.reduce(u64::saturating_add)
             },
             exclusive: stated.iter().any(|stated| stated.exclusive),
-            companion_group: stated.iter().find_map(|stated| stated.companion_group),
         })
     }
 
@@ -13872,7 +13854,6 @@ impl StatedAdmission {
             },
             memory_bytes: items.memory_bytes.max(call.memory_bytes),
             exclusive: items.exclusive || call.exclusive,
-            companion_group: items.companion_group.or(call.companion_group),
         })
     }
 
@@ -13896,7 +13877,6 @@ impl StatedAdmission {
             target.class = Some(target.class.map_or(class, |own| own.heavier(class)));
         }
         target.exclusive |= call.exclusive;
-        target.companion_group = target.companion_group.or(call.companion_group);
         if let Some(floor) = call.memory_bytes {
             let combined = combined
                 .and_then(|combined| combined.memory_bytes)
@@ -13961,12 +13941,6 @@ impl ResourceReservation {
 
     pub fn stated_exclusive(&self) -> bool {
         self.stated.is_some_and(|stated| stated.exclusive)
-    }
-
-    pub fn companion_group(&self) -> Option<u64> {
-        self.stated
-            .filter(|stated| stated.exclusive)
-            .and_then(|stated| stated.companion_group)
     }
 
     // WHY: Each co-placed lane is charged its own whole figure and lanes are summed at their
@@ -14824,7 +14798,6 @@ pub struct Need {
     pub interactive: bool,
     pub stated: bool,
     pub exclusive: bool,
-    pub companion_group: Option<u64>,
     pub work: crate::pipe_health::PipeFloorWork,
     pub needs_build_volume: bool,
     pub provisions: Option<String>,
@@ -14875,7 +14848,6 @@ impl Need {
             interactive,
             stated: reservation.stated.is_some(),
             exclusive: reservation.stated_exclusive(),
-            companion_group: reservation.companion_group(),
             work,
             needs_build_volume,
             provisions: provisions.map(str::to_string),
@@ -15205,12 +15177,10 @@ fn fits_ordinarily(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
         return Ok(());
     }
     if let Some(alone) = room.alone.as_ref().filter(|alone| {
-        let companion = need.companion_group.is_some() && alone.hold.group == need.companion_group;
-        !companion
-            && (need.compile
-                || need.exclusive
-                || (need.unclassified
-                    && (!need.interactive || !alone.hold.allows_interactive_unclassified())))
+        need.compile
+            || need.exclusive
+            || (need.unclassified
+                && (!need.interactive || !alone.hold.allows_interactive_unclassified()))
     }) {
         return Err(memory_short(
             need.memory_bytes.saturating_add(alone.charge_bytes),
@@ -15309,7 +15279,6 @@ impl AnnouncedRoom {
                 hold: AloneHold {
                     request_id: String::new(),
                     reason: AloneReason::IdleMemoryFallback,
-                    group: None,
                 },
                 charge_bytes: need.budget_memory_bytes,
             });
@@ -15506,7 +15475,6 @@ impl AnnouncedRoom {
                 hold: AloneHold {
                     request_id: String::new(),
                     reason: AloneReason::CallerStated,
-                    group: need.companion_group,
                 },
                 charge_bytes: need.budget_memory_bytes,
             });
@@ -16280,7 +16248,6 @@ mod room_tests {
         let floored = lane(Some(StatedReservation {
             floor_bytes: Some(18 * GIB),
             exclusive: false,
-            companion_group: None,
         }));
         assert_eq!(floored.test_phase_charge_bytes(4), Some(18 * GIB));
         let (charged, _) = lane_memory_charge(
@@ -16302,7 +16269,6 @@ mod room_tests {
                     stated: Some(StatedReservation {
                         floor_bytes: floor,
                         exclusive,
-                        companion_group: None,
                     }),
                     ..reservation(memory_bytes)
                 },
@@ -16342,7 +16308,6 @@ mod room_tests {
             hold: AloneHold {
                 request_id: "r1".into(),
                 reason: AloneReason::CallerStated,
-                group: None,
             },
             charge_bytes: 20 * GIB,
         });
@@ -16351,7 +16316,6 @@ mod room_tests {
                 stated: Some(StatedReservation {
                     floor_bytes: None,
                     exclusive: true,
-                    companion_group: None,
                 }),
                 ..reservation(GIB)
             },
@@ -16399,7 +16363,6 @@ mod room_tests {
             hold: AloneHold {
                 request_id: "r1".into(),
                 reason: AloneReason::CommandSetsJobs,
-                group: None,
             },
             charge_bytes: 20 * GIB,
         });
@@ -16492,7 +16455,6 @@ mod room_tests {
             hold: AloneHold {
                 request_id: "lane".into(),
                 reason: AloneReason::CommandSetsJobs,
-                group: None,
             },
             charge_bytes: 20 * GIB,
         });
@@ -16505,7 +16467,6 @@ mod room_tests {
             hold: AloneHold {
                 request_id: "lane".into(),
                 reason: AloneReason::CallerStated,
-                group: None,
             },
             charge_bytes: 20 * GIB,
         });
@@ -16556,7 +16517,6 @@ mod room_tests {
             hold: AloneHold {
                 request_id: "r1".into(),
                 reason: AloneReason::CommandSetsJobs,
-                group: None,
             },
             charge_bytes: 20 * GIB,
         });
@@ -16584,11 +16544,10 @@ mod room_tests {
 
     #[test]
     fn interactive_other_respects_hold_scope_and_live_memory() {
-        for (reason, group, shares) in [
-            (AloneReason::CallerStated, Some(7), true),
-            (AloneReason::CommandSetsJobs, None, true),
-            (AloneReason::CallerStated, None, false),
-            (AloneReason::IdleMemoryFallback, None, false),
+        for (reason, shares) in [
+            (AloneReason::CommandSetsJobs, true),
+            (AloneReason::CallerStated, false),
+            (AloneReason::IdleMemoryFallback, false),
         ] {
             let mut room = idle();
             room.cores.committed = room.cores.limit;
@@ -16597,7 +16556,6 @@ mod room_tests {
                 hold: AloneHold {
                     request_id: "lane".into(),
                     reason,
-                    group,
                 },
                 charge_bytes: 8 * GIB,
             });
@@ -16637,15 +16595,6 @@ mod room_tests {
                     }
                 }
             }
-            if group.is_some() {
-                room.compiling = 1;
-                room.cores.committed = 0;
-                let sibling = Need {
-                    companion_group: group,
-                    ..need(GIB, CellCommandClass::CargoClippy, false)
-                };
-                assert_eq!(fits(&room, &sibling), Ok(()));
-            }
             if shares {
                 let plain = need(GIB, CellCommandClass::Other, true);
                 let floored = Need {
@@ -16676,7 +16625,6 @@ mod room_tests {
         let hold = AloneHold {
             request_id: "r1".into(),
             reason: AloneReason::CommandSetsJobs,
-            group: None,
         };
         assert_eq!(
             describe_memory_short(63 * GIB, Some(64 * GIB), 0, &[], 2 * GIB, Some(&hold)),
@@ -17221,8 +17169,6 @@ pub enum JobsSetBy {
 pub struct AloneHold {
     pub request_id: String,
     pub reason: AloneReason,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -17240,16 +17186,12 @@ pub enum AloneReason {
 pub mod build_jobs;
 
 impl AloneReason {
-    fn allows_interactive_unclassified(self, group: Option<u64>) -> bool {
-        match self {
-            Self::CommandSetsJobs => true,
-            Self::CallerStated => group.is_some(),
-            Self::IdleMemoryFallback => false,
-        }
+    fn allows_interactive_unclassified(self) -> bool {
+        self == Self::CommandSetsJobs
     }
 
-    pub fn consequence(self, group: Option<u64>) -> &'static str {
-        if self.allows_interactive_unclassified(group) {
+    pub fn consequence(self) -> &'static str {
+        if self.allows_interactive_unclassified() {
             "outside compiles, exclusive work, and background unclassified work wait; interactive non-compile work can run when memory fits"
         } else if self == Self::IdleMemoryFallback {
             "all other work waits until it ends"
@@ -17261,15 +17203,12 @@ impl AloneReason {
 
 impl AloneHold {
     fn allows_interactive_unclassified(&self) -> bool {
-        self.reason.allows_interactive_unclassified(self.group)
+        self.reason.allows_interactive_unclassified()
     }
 
     fn cause(&self) -> &'static str {
         match self.reason {
             AloneReason::CommandSetsJobs => "it sets its own build jobs, which nothing priced",
-            AloneReason::CallerStated if self.group.is_some() => {
-                "it is a lane in an isolated companion-group batch"
-            }
             AloneReason::CallerStated => "its caller requested exclusive admission",
             AloneReason::IdleMemoryFallback => {
                 "it was admitted to this idle machine past its available memory"
@@ -17282,7 +17221,7 @@ impl AloneHold {
             "request {} runs alone: {}; {}",
             self.request_id,
             self.cause(),
-            self.reason.consequence(self.group)
+            self.reason.consequence()
         )
     }
 }
@@ -19048,15 +18987,6 @@ pub struct PersistentCellState {
     pub observed_head: Option<ObservedCellHead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeded_from: Option<CellSeed>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sticky_until_unix_ms: Option<u64>,
-}
-
-impl PersistentCellState {
-    pub fn is_sticky(&self, now_unix_ms: u64) -> bool {
-        self.sticky_until_unix_ms
-            .is_some_and(|until| now_unix_ms < until)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -32511,7 +32441,6 @@ mod tests {
                 clone_source: None,
             },
             seeded_from: None,
-            sticky_until_unix_ms: None,
         };
         let branched = dev_instance_cell(
             "slot-2",
@@ -36681,7 +36610,6 @@ mod stated_admission_tests {
             class: Some(CellCommandClass::ReleaseBuild),
             memory_bytes: Some(18 << 30),
             exclusive: true,
-            companion_group: None,
         };
         assert_eq!(
             item(Some(release)).command_class(),
@@ -36725,7 +36653,6 @@ mod stated_admission_tests {
                 class,
                 memory_bytes: gib.map(|gib| gib * GIB),
                 exclusive,
-                companion_group: None,
             })
         };
         assert_eq!(StatedAdmission::with_call(None, None), None);
@@ -36782,25 +36709,43 @@ mod stated_admission_tests {
     }
 
     #[test]
+    fn older_optional_admission_fields_do_not_change_caller_exclusivity() {
+        let json = serde_json::json!({
+            "floorBytes": 1024,
+            "exclusive": true,
+            "companionGroup": 7,
+        });
+        let stated: StatedReservation = serde_json::from_value(json).unwrap();
+        assert!(stated.exclusive);
+        assert_eq!(stated.floor_bytes, Some(1024));
+        assert_eq!(
+            serde_json::to_value(stated).unwrap(),
+            serde_json::json!({"floorBytes": 1024, "exclusive": true})
+        );
+
+        let hold: AloneHold = serde_json::from_value(serde_json::json!({
+            "requestId": "r1",
+            "reason": {"kind": "callerStated"},
+            "group": 7,
+        }))
+        .unwrap();
+        assert_eq!(hold.reason, AloneReason::CallerStated);
+        assert_eq!(
+            serde_json::to_value(hold).unwrap(),
+            serde_json::json!({"requestId": "r1", "reason": {"kind": "callerStated"}})
+        );
+    }
+
+    #[test]
     fn a_caller_stated_hold_says_what_it_holds() {
         use crate::executor_protocol::{AloneHold, AloneReason};
         assert_eq!(
             AloneHold {
                 request_id: "r1".into(),
                 reason: AloneReason::CallerStated,
-                group: None,
             }
             .describe(),
             "request r1 runs alone: its caller requested exclusive admission; compile-class, unclassified, and exclusive work wait until it ends"
-        );
-        assert_eq!(
-            AloneHold {
-                request_id: "r1".into(),
-                reason: AloneReason::CallerStated,
-                group: Some(7),
-            }
-            .describe(),
-            "request r1 runs alone: it is a lane in an isolated companion-group batch; outside compiles, exclusive work, and background unclassified work wait; interactive non-compile work can run when memory fits"
         );
     }
 }

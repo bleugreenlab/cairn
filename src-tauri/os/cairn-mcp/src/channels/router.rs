@@ -1,8 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use cairn_core::channels::{
-    agent_message, ledger, operator_message, submission, ChannelHealth, ChannelProvider,
-    ChannelSendError, InboundEvent, OutboundMessage,
+    agent_message, ledger, submission, ChannelHealth, ChannelProvider, ChannelSendError,
+    InboundEvent, OutboundMessage,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::routes::RouteFact;
@@ -15,8 +15,6 @@ const RETRY_BASE: Duration = Duration::from_secs(5);
 const RETRY_CAP: Duration = Duration::from_secs(5 * 60);
 const DELIVERY_BATCH: i64 = 100;
 const DELIVERY_POLL: Duration = Duration::from_secs(60);
-const RECEIPT_POLL: Duration = Duration::from_secs(120);
-const RECEIPT_WINDOW_MS: i64 = 72 * 60 * 60 * 1000;
 
 fn channel_sender_name(provider_id: &str) -> String {
     format!("operator via {provider_id}")
@@ -58,24 +56,15 @@ impl ChannelRouter {
 
     async fn deliver_message(&self, record: ledger::OutboundRecord) -> Result<(), String> {
         let now = chrono::Utc::now().timestamp_millis();
-        let sender_home = if record.kind == operator_message::KIND {
-            let message = match operator_message::message_id(&record.binding_ref) {
-                Some(id) => cairn_core::operator::messages::get(self.ledger(), id).await?,
-                None => None,
-            };
-            let Some(message) = message else {
-                ledger::expire_undeliverable(
-                    self.ledger(),
-                    &record.id,
-                    "operator message has no sender to attribute",
-                    now,
-                )
-                .await?;
-                return Ok(());
-            };
-            Some(message.sender_home)
-        } else {
-            agent_message::sender_home(&record.binding_ref).map(str::to_string)
+        let Some(sender) = agent_message::outbound_sender(self.ledger(), &record).await? else {
+            ledger::expire_undeliverable(
+                self.ledger(),
+                &record.id,
+                "message has no sender to attribute",
+                now,
+            )
+            .await?;
+            return Ok(());
         };
         let claimed = match record.status.as_str() {
             "pending" => ledger::begin_delivery(self.ledger(), &record.id, now).await?,
@@ -93,10 +82,7 @@ impl ChannelRouter {
             .send(&OutboundMessage {
                 conversation: record.conversation,
                 text: record.rendered_text,
-                context_header: sender_home
-                    .as_deref()
-                    .map(agent_message::context_header)
-                    .unwrap_or_else(|| "[Cairn]".into()),
+                context_header: agent_message::context_header(&sender.home),
                 reply_to: record.reply_to_guid,
             })
             .await;
@@ -148,22 +134,6 @@ impl ChannelRouter {
         }))
     }
 
-    async fn poll_receipts(&self) -> Result<(), String> {
-        let since = chrono::Utc::now().timestamp_millis() - RECEIPT_WINDOW_MS;
-        let unread = ledger::unread_operator_sends(self.ledger(), self.provider_id, since).await?;
-        if unread.is_empty() {
-            return Ok(());
-        }
-        let guids = unread
-            .iter()
-            .map(|(_, guid)| guid.clone())
-            .collect::<Vec<_>>();
-        let receipts = self.provider.read_receipts(&guids).await?;
-        super::imessage_receipts::apply(&self.orch, self.provider_id, &unread, &receipts)
-            .await
-            .map(|_| ())
-    }
-
     async fn append_to_thread(
         &self,
         db: &LocalDb,
@@ -184,7 +154,7 @@ impl ChannelRouter {
         .await
         .map(|_| ())
     }
-    async fn admit_message(&self, message: AdmittedMessage<'_>) -> Option<String> {
+    async fn admit_message(&self, message: AdmittedMessage<'_>) {
         let conversation = canonical_inbound_conversation(message.conversation);
         let message = AdmittedMessage {
             conversation: &conversation,
@@ -220,7 +190,7 @@ impl ChannelRouter {
                 self.provider_id,
                 message.conversation
             );
-            return None;
+            return;
         }
         let _ = self.orch.services.emitter.emit(
             "db-change",
@@ -232,7 +202,6 @@ impl ChannelRouter {
                 message.conversation
             );
         }
-        Some(id)
     }
 
     async fn mint_channel_message(
@@ -438,9 +407,22 @@ impl ChannelRouter {
         text: &str,
         addressed_by: ledger::InboundAddress,
     ) -> Result<(), String> {
-        let result = self
-            .deliver_to_sender(&record, conversation, sender, text, addressed_by)
-            .await;
+        let attribution = agent_message::outbound_sender(self.ledger(), &record).await;
+        let result = match &attribution {
+            Ok(Some(attribution)) => {
+                self.deliver_to_sender(
+                    &record,
+                    attribution,
+                    conversation,
+                    sender,
+                    text,
+                    addressed_by,
+                )
+                .await
+            }
+            Ok(None) => Err(format!("message {} has no sender home", record.id)),
+            Err(error) => Err(error.clone()),
+        };
         if let Err(error) = result {
             log::warn!(
                 "channel reply to outbound {} was not delivered: {error}",
@@ -448,19 +430,13 @@ impl ChannelRouter {
             );
             self.store_rejected(conversation, sender, text, "sender_unreachable")
                 .await?;
-            let home = if record.kind == operator_message::KIND {
-                match operator_message::message_id(&record.binding_ref) {
-                    Some(id) => cairn_core::operator::messages::get(self.ledger(), id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|message| message.sender_home),
-                    None => None,
-                }
-            } else {
-                agent_message::sender_home(&record.binding_ref).map(str::to_string)
-            };
-            let recipient = home.as_deref().unwrap_or("the agent who sent the message");
+            let recipient = attribution
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map_or("the agent who sent the message", |sender| {
+                    sender.home.as_str()
+                });
             self.send_notice(
                 conversation,
                 &format!(
@@ -475,18 +451,13 @@ impl ChannelRouter {
     async fn deliver_to_sender(
         &self,
         record: &ledger::OutboundRecord,
+        attribution: &agent_message::Sender,
         conversation: &str,
         sender: &str,
         text: &str,
         addressed_by: ledger::InboundAddress,
     ) -> Result<(), String> {
-        if record.kind == operator_message::KIND {
-            return self
-                .deliver_operator_reply(record, conversation, sender, text, addressed_by)
-                .await;
-        }
-        let home = agent_message::sender_home(&record.binding_ref)
-            .ok_or_else(|| format!("message {} has no sender home", record.id))?;
+        let home = attribution.home.as_str();
         let resource = parse_uri(home)
             .ok_or_else(|| format!("message {} has an invalid sender home", record.id))?;
         let project_key = resource
@@ -502,7 +473,7 @@ impl ChannelRouter {
                     .ok_or_else(|| format!("sender thread {home} no longer exists"))?;
             self.append_to_thread(&db, &id, text).await?;
         } else {
-            let job_id = record
+            let job_id = attribution
                 .job_id
                 .clone()
                 .ok_or_else(|| format!("message {} has no sender node", record.id))?;
@@ -541,63 +512,6 @@ impl ChannelRouter {
         Ok(())
     }
 
-    async fn deliver_operator_reply(
-        &self,
-        record: &ledger::OutboundRecord,
-        conversation: &str,
-        sender: &str,
-        text: &str,
-        addressed_by: ledger::InboundAddress,
-    ) -> Result<(), String> {
-        let id = operator_message::message_id(&record.binding_ref)
-            .ok_or_else(|| format!("operator reply names no message: {}", record.binding_ref))?
-            .to_string();
-        let message = cairn_core::operator::messages::get(&self.orch.db.local, &id)
-            .await?
-            .ok_or_else(|| format!("operator reply names an unknown message: {id}"))?;
-        let project_key = parse_uri(&message.sender_home)
-            .and_then(|home| home.project().map(cairn_uri::canonical_project))
-            .ok_or_else(|| format!("operator message {id} has no sender to answer"))?;
-        let header = match addressed_by {
-            ledger::InboundAddress::RecentOperatorMessage { .. } => {
-                cairn_core::operator::messages::AnswerHeader::Inferred {
-                    provider: self.provider_id,
-                }
-            }
-            _ => cairn_core::operator::messages::AnswerHeader::Reply,
-        };
-        cairn_core::operator::messages::deliver_answer(
-            &self.orch,
-            &message,
-            &channel_sender_name(self.provider_id),
-            text,
-            header,
-        )
-        .await?;
-        let inbound = self
-            .admit_message(AdmittedMessage {
-                conversation,
-                sender,
-                text,
-                target_uri: message.sender_home.clone(),
-                project_key,
-                reply_of: Some(record.id.clone()),
-                addressed_by: Some(addressed_by),
-            })
-            .await;
-        if let Err(error) = cairn_core::operator::record_answered(
-            &self.orch,
-            &id,
-            cairn_core::operator::AnsweredVia::Reply,
-            inbound.as_deref(),
-            chrono::Utc::now().timestamp(),
-        )
-        .await
-        {
-            log::warn!("channel reply was delivered, but the answer to {id} could not be recorded: {error}");
-        }
-        Ok(())
-    }
     async fn store_rejected(
         &self,
         conversation: &str,
@@ -694,18 +608,7 @@ pub(super) fn spawn(
         }
     });
 
-    let mut tasks = vec![delivery_task, inbound_task];
-    if provider_id == "imessage" {
-        tasks.push(cairn_common::task::spawn(async move {
-            loop {
-                if let Err(error) = router.poll_receipts().await {
-                    log::warn!("channel receipt poll failed: {error}");
-                }
-                tokio::time::sleep(RECEIPT_POLL).await;
-            }
-        }));
-    }
-    tasks
+    vec![delivery_task, inbound_task]
 }
 
 #[cfg(test)]
@@ -789,35 +692,6 @@ mod tests {
         orch
     }
 
-    async fn enqueue_operator(router: &ChannelRouter, id: &str, sender_home: &str, job_id: &str) {
-        use cairn_core::operator::messages::{insert, NewDelivery, NewMessage};
-        insert(
-            router.ledger(),
-            &NewMessage {
-                id: id.into(),
-                project_id: "p".into(),
-                sender_home: sender_home.into(),
-                sender_job_id: job_id.into(),
-                via: match router.provider_id {
-                    "telegram" => cairn_core::operator::Via::Telegram,
-                    _ => cairn_core::operator::Via::IMessage,
-                },
-                content: "Intentional text".into(),
-                default_text: None,
-                headline: None,
-                created_at: 1,
-            },
-            Some(&NewDelivery {
-                channel: router.provider_id,
-                conversation: destination(router.provider_id).into(),
-                rendered_text: "Intentional text".into(),
-                created_at_ms: 1,
-            }),
-        )
-        .await
-        .unwrap();
-    }
-
     fn destination(provider: &str) -> &'static str {
         if provider == "telegram" {
             "telegram:42"
@@ -872,15 +746,18 @@ mod tests {
             provider: provider.clone(),
             provider_id: "imessage",
         };
-        enqueue_operator(
-            &router,
-            "manual",
+        let id = agent_message::enqueue(
+            router.ledger(),
+            &destination(router.provider_id).parse().unwrap(),
             "cairn://p/cairn/42/1/builder",
-            "j-sender",
+            Some("j-sender"),
+            "Intentional text",
+            None,
         )
-        .await;
+        .await
+        .unwrap();
         router.deliver_pending().await.unwrap();
-        let row = ledger::get_by_id(router.ledger(), "manual")
+        let row = ledger::get_by_id(router.ledger(), &id)
             .await
             .unwrap()
             .unwrap();
@@ -908,24 +785,29 @@ mod tests {
             provider: provider.clone(),
             provider_id: "imessage",
         };
-        enqueue_operator(
-            &router,
-            "manual",
+        let id = agent_message::enqueue(
+            router.ledger(),
+            &destination(router.provider_id).parse().unwrap(),
             "cairn://p/cairn/42/1/builder",
-            "j-sender",
+            Some("j-sender"),
+            "Intentional text",
+            Some(ledger::OutboundReply {
+                to: "inbound",
+                guid: Some("original"),
+            }),
         )
-        .await;
+        .await
+        .unwrap();
         router.ledger().execute_script(
             "INSERT INTO channel_outbound
                (id, channel, kind, binding_ref, conversation, rendered_text, rendering, status, created_at)
                VALUES ('q','imessage','question','q','i','question','text','pending',1),
                       ('p','imessage','permission','p','i','permission','text','pending',1),
                       ('r','imessage','review','r','i','review','text','pending',1),
-                      ('route','imessage','route','route','i','route','text','pending',1);
-             UPDATE channel_outbound SET reply_to_guid = 'original' WHERE id = 'manual';",
+                      ('route','imessage','route','route','i','route','text','pending',1);",
         ).await.unwrap();
         router.deliver_pending().await.unwrap();
-        let failed = ledger::get_by_id(router.ledger(), "manual")
+        let failed = ledger::get_by_id(router.ledger(), &id)
             .await
             .unwrap()
             .unwrap();
@@ -936,7 +818,10 @@ mod tests {
         assert_eq!(provider.sends.lock().unwrap().len(), 1);
         router
             .ledger()
-            .execute_script("UPDATE channel_outbound SET next_attempt_at = 1 WHERE id = 'manual';")
+            .execute(
+                "UPDATE channel_outbound SET next_attempt_at = 1 WHERE id = ?1",
+                (id.as_str(),),
+            )
             .await
             .unwrap();
         let restarted = ChannelRouter {
@@ -946,10 +831,11 @@ mod tests {
         };
         restarted.deliver_pending().await.unwrap();
         restarted.deliver_pending().await.unwrap();
-        let row = ledger::get_by_id(restarted.ledger(), "manual")
+        let row = ledger::get_by_id(restarted.ledger(), &id)
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(row.kind, "message");
         assert_eq!(row.status, "sent");
         assert_eq!(row.provider_guid.as_deref(), Some("sent-2"));
         assert_eq!(restarted.ledger().query_one(
@@ -974,14 +860,17 @@ mod tests {
                 provider_id,
             };
             let db = router.ledger();
-            enqueue_operator(
-                &router,
-                "node-send",
+            let node_send = agent_message::enqueue(
+                db,
+                &destination(provider_id).parse().unwrap(),
                 "cairn://p/cairn/42/1/builder",
-                "j-sender",
+                Some("j-sender"),
+                "From the node",
+                None,
             )
-            .await;
-            ledger::mark_sent(db, "node-send", "node-guid", 1)
+            .await
+            .unwrap();
+            ledger::mark_sent(db, &node_send, "node-guid", 1)
                 .await
                 .unwrap();
             let thread_send = agent_message::enqueue(
@@ -1029,12 +918,51 @@ mod tests {
                 .unwrap();
             assert_eq!(queued.len(), 1);
             assert_eq!(queued[0].0, "j-sender");
-            assert!(queued[0].1.contains("[Reply to") && queued[0].1.ends_with(" /help"));
+            assert_eq!(
+                queued[0].1,
+                format!("[Direct message from operator via {provider_id}] /help")
+            );
             assert_eq!(
                 thread_messages(db, "t-last").await,
                 ["Unaddressed", "Legacy reply is text"]
             );
             assert!(thread_messages(db, "t-first").await.is_empty());
+
+            db.execute(
+                "INSERT INTO operator_messages (id, project_id, sender_home, sender_job_id, via, content, created_at)
+                 VALUES ('old', 'p', 'cairn://p/cairn/first', 'j-sender', ?1, 'Historical text', 1)",
+                (provider_id,),
+            ).await.unwrap();
+            db.execute(
+                "INSERT INTO channel_outbound
+                    (id, channel, kind, binding_ref, conversation, job_id, rendered_text, rendering, status, created_at)
+                 VALUES ('old', ?1, 'operator', 'operator:old', ?2, 'j-sender', 'Historical rendered text', 'text', 'pending', 1)",
+                (provider_id, destination(provider_id)),
+            ).await.unwrap();
+            router.deliver_pending().await.unwrap();
+            let row = ledger::get_by_id(db, "old").await.unwrap().unwrap();
+            assert_eq!(row.status, "sent");
+            assert_eq!(row.provider_guid.as_deref(), Some("sent-1"));
+            router
+                .handle_inbound(incoming(
+                    provider_id,
+                    Some("sent-1"),
+                    "Native historical reply",
+                ))
+                .await
+                .unwrap();
+            router
+                .handle_inbound(incoming(provider_id, None, "Unaddressed historical reply"))
+                .await
+                .unwrap();
+            assert_eq!(
+                thread_messages(db, "t-first").await,
+                ["Native historical reply", "Unaddressed historical reply"]
+            );
+            assert_eq!(db.query_one(
+                "SELECT seen_at IS NULL AND answered_at IS NULL FROM operator_messages WHERE id = 'old'",
+                (), |row| row.i64(0),
+            ).await.unwrap(), 1);
         }
     }
 
@@ -1054,10 +982,17 @@ mod tests {
             provider_id: "telegram",
         };
         let db = router.ledger();
-        enqueue_operator(&router, "closed-send", "cairn://p/cairn/closed", "j-sender").await;
-        ledger::mark_sent(db, "closed-send", "closed-guid", 1)
-            .await
-            .unwrap();
+        let id = agent_message::enqueue(
+            db,
+            &destination(router.provider_id).parse().unwrap(),
+            "cairn://p/cairn/closed",
+            None,
+            "From the closed thread",
+            None,
+        )
+        .await
+        .unwrap();
+        ledger::mark_sent(db, &id, "closed-guid", 1).await.unwrap();
         router
             .handle_inbound(incoming("telegram", Some("closed-guid"), "Native reply"))
             .await

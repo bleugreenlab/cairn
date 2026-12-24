@@ -123,7 +123,7 @@ fn announce(fleet: &Fleet, id: &str, room: AnnouncedRoom) {
             entry.room.as_ref().map_or(0, |held| held.seq) + 1,
         )
     };
-    assert!(!fleet.post_placement_room(id, generation, seq, room, |_| {}, || {}));
+    assert!(!fleet.post_placement_room(id, generation, seq, room, |_| {}));
 }
 
 fn machine(
@@ -516,7 +516,7 @@ async fn a_lane_needing_nesting_prefers_a_capable_mac_to_a_floored_one() {
 async fn a_room_frame_repeating_its_figures_offers_work_admit_turned_away() {
     let fleet = Fleet::default().open_admission_for_test();
     let (generation, frames) = attach(&fleet, "x", "linux", |_| {});
-    fleet.dispatcher_attached("x", generation, placement_facts, |_| {}, || {});
+    fleet.dispatcher_attached("x", generation, placement_facts, |_| {});
     announce(&fleet, "x", room(0, 500));
     let mut request = movable("pinned-to-x");
     request.pinned_executor_id = Some("x".into());
@@ -600,7 +600,7 @@ async fn a_machine_attached_while_an_entry_joins_becomes_its_candidate() {
         let fleet = fleet.clone();
         async move {
             let (generation, frames) = attach(&fleet, "b", "linux", |_| {});
-            assert!(!fleet.dispatcher_attached("b", generation, placement_facts, |_| {}, || {}));
+            assert!(!fleet.dispatcher_attached("b", generation, placement_facts, |_| {}));
             announce(&fleet, "b", room(0, 500));
             ignore_offers(frames);
         }
@@ -622,7 +622,7 @@ async fn a_request_re_driven_at_boot_before_any_machine_attaches_lands_when_one_
         Err(outcome) => panic!("refused at boot: {outcome:?}"),
     };
     let (generation, frames) = attach(&fleet, "m", "linux", |_| {});
-    assert!(fleet.dispatcher_attached("m", generation, placement_facts, |_| {}, || {}));
+    assert!(fleet.dispatcher_attached("m", generation, placement_facts, |_| {}));
     fleet
         .refigure(Some("m"), false, false, |_| None, || None, |_| {})
         .await;
@@ -844,7 +844,6 @@ async fn a_stated_floor_no_machine_admits_is_refused_at_once_naming_each_machine
                 class: None,
                 memory_bytes: Some(64 * GIB),
                 exclusive: false,
-                companion_group: None,
             }),
             ..batch_item()
         }],

@@ -58,7 +58,6 @@ fn status_source(kind: K) -> StatusSource {
         K::ThreadDbRow => StatusSource::Provider(StatusProvider::ThreadRow),
         K::ProjectCheckObservation
         | K::ProjectMessage
-        | K::OperatorMessage
         | K::IssueComment
         | K::NodeChatTurn
         | K::NodeChatEvent
@@ -98,6 +97,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::ThreadDb
         | K::ProjectEventFeedback
         | K::Operator
+        | K::OperatorTransport
         | K::Bug
         | K::Help
         | K::JobSearch

@@ -259,7 +259,7 @@ pub(crate) async fn verdict_node_conn(
 ) -> Result<Option<crate::models::RecipeNode>, DbError> {
     // WHY: a launch outside stewardship keeps its PR node between builder and
     // review, which `ends_contribution_round` cannot see past; reading it as a
-    // stewarding launch prunes it lets the merge queue find the same review.
+    // stewarding launch prunes it keeps the verdict attached to the same review.
     let pruned;
     let round = if snapshot
         .recipe
@@ -769,9 +769,9 @@ mod tests {
                 )),
             ),
             (
-                "queue-fix",
+                "inference-generate",
                 bundled(include_str!(
-                    "../../../cairn-domain/tests/fixtures/legacy-recipes/queue-fix.yaml"
+                    "../../../cairn-domain/tests/fixtures/legacy-recipes/inference-generate.yaml"
                 )),
             ),
             ("two-reviews", duplicate(&build, &["Review", "Verdict"])),
@@ -795,7 +795,7 @@ mod tests {
         for (id, expected) in [
             ("chore", RecipeReview::Reviewless),
             ("build", RecipeReview::Reviewed),
-            ("queue-fix", RecipeReview::Reviewed),
+            ("inference-generate", RecipeReview::Reviewless),
             ("two-reviews", RecipeReview::Ambiguous),
             ("missing", RecipeReview::NoSnapshot),
         ] {

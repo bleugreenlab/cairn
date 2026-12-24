@@ -30,10 +30,6 @@ impl PurposeKey {
         &self.0
     }
 
-    pub fn is_merge_queue_lane(&self) -> bool {
-        self.as_str().starts_with(MERGE_QUEUE_LANE_PURPOSE_PREFIX)
-    }
-
     pub fn main_cadence_lane(&self) -> Option<(&str, &str)> {
         let rest = self.0.strip_prefix("main-cadence:")?;
         let (rest, platform) = rest.rsplit_once(':')?;
@@ -293,58 +289,11 @@ pub enum Admission {
 #[derive(Default)]
 pub struct PurposeRegistry {
     items: HashMap<PurposeKey, PurposeState>,
-    regeneration_owners: HashSet<String>,
-    regeneration_warnings: HashMap<String, u64>,
     journal: Option<mpsc::UnboundedSender<DebtChange>>,
     lost_before_reload: Option<HashSet<String>>,
 }
 
-pub struct RegenerationLease {
-    pub owner: String,
-    pub stop: crate::execution_lifetime::PlacementStop,
-}
-
-pub fn is_regeneration_owner(id: &str) -> bool {
-    id.strip_prefix("regen-")
-        .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
-}
-
-const MERGE_QUEUE_LANE_PURPOSE_PREFIX: &str = "merge-queue-lane:";
-
-pub fn merge_queue_lane_purpose(lane_id: &str) -> PurposeKey {
-    PurposeKey::from_persisted(format!("{MERGE_QUEUE_LANE_PURPOSE_PREFIX}{lane_id}"))
-}
-
 impl PurposeRegistry {
-    pub fn add_regeneration_owner(&mut self, owner: &str) -> bool {
-        self.regeneration_owners.insert(owner.to_owned())
-    }
-
-    pub fn remove_regeneration_owner(&mut self, owner: &str) {
-        self.regeneration_owners.remove(owner);
-    }
-
-    pub fn regeneration_warnings(&mut self, owner: &str, now: u64) -> (bool, Vec<PurposeDebtView>) {
-        let active = self.regeneration_owners.contains(owner);
-        let debts = self.debts_for(&merge_queue_lane_purpose(owner));
-        let warnings = if debts.is_empty() {
-            self.regeneration_warnings.remove(owner);
-            Vec::new()
-        } else {
-            let next = self
-                .regeneration_warnings
-                .entry(owner.to_owned())
-                .or_default();
-            if now >= *next {
-                *next = now.saturating_add(300_000);
-                debts
-            } else {
-                Vec::new()
-            }
-        };
-        (active, warnings)
-    }
-
     pub fn expect_reload(&mut self) {
         self.lost_before_reload = Some(HashSet::new());
     }
@@ -353,8 +302,7 @@ impl PurposeRegistry {
         if let Some(lost) = self.lost_before_reload.as_mut() {
             lost.insert(executor_id.to_string());
         }
-        let merge_queue = self.merge_queue_attempts();
-        self.settle_on_machine(executor_id, |key, _| !merge_queue.contains(key))
+        self.settle_on_machine(executor_id, |_, _| true)
     }
 
     pub fn attach_journal(&mut self, journal: mpsc::UnboundedSender<DebtChange>) {
@@ -700,52 +648,6 @@ impl PurposeRegistry {
     }
 
     pub fn finish(&mut self, request: &RequestIdentity) -> bool {
-        if self.merge_queue_placement(request).is_some() {
-            return self.end_unconfirmed(
-                request,
-                UnconfirmedReason::LeaderVanished,
-                unix_time_ms(),
-            );
-        }
-        self.finish_confirmed(request)
-    }
-
-    pub fn merge_queue_attempts(&self) -> HashSet<RequestIdentity> {
-        self.items
-            .iter()
-            .filter(|(key, _)| key.as_str().starts_with(MERGE_QUEUE_LANE_PURPOSE_PREFIX))
-            .flat_map(|(_, state)| {
-                state
-                    .live
-                    .iter()
-                    .map(|item| item.request.clone())
-                    .chain(state.retiring.iter().map(|item| item.request.clone()))
-            })
-            .collect()
-    }
-
-    pub fn merge_queue_placement(&self, request: &RequestIdentity) -> Option<&DebtPlacement> {
-        self.items
-            .iter()
-            .filter(|(key, _)| key.as_str().starts_with(MERGE_QUEUE_LANE_PURPOSE_PREFIX))
-            .find_map(|(_, state)| {
-                state
-                    .live
-                    .iter()
-                    .map(|item| (&item.request, item.placement.as_ref()))
-                    .chain(
-                        state
-                            .retiring
-                            .iter()
-                            .map(|item| (&item.request, item.placement.as_ref())),
-                    )
-                    .find_map(|(active, placement)| {
-                        (active == request).then_some(placement).flatten()
-                    })
-            })
-    }
-
-    pub fn finish_confirmed(&mut self, request: &RequestIdentity) -> bool {
         let was_placed = self.placed(request);
         let mut cleared_keys = Vec::new();
         for (key, state) in &mut self.items {
@@ -953,7 +855,6 @@ impl PurposeRegistry {
                 .placement
                 .as_ref()
                 .is_some_and(|placement| lost.contains(&placement.executor_id))
-                && !key.as_str().starts_with(MERGE_QUEUE_LANE_PURPOSE_PREFIX)
             {
                 self.journal_removed(&key, &item.request);
                 settled.push(item.view(&key));
@@ -1913,25 +1814,6 @@ impl<H> crate::runtime::FleetRuntime<H> {
     }
 }
 
-impl<H> crate::runtime::FleetRuntime<H> {
-    pub fn confirm_merge_queue_attempt(
-        &self,
-        request: &RequestIdentity,
-        executor_id: Option<&str>,
-    ) {
-        let mut registry = self.purposes.lock().unwrap();
-        if registry
-            .merge_queue_placement(request)
-            .is_some_and(|placement| {
-                executor_id.is_none_or(|executor_id| executor_id == placement.executor_id)
-            })
-        {
-            registry.finish_confirmed(request);
-            self.purpose_quiesced.notify_waiters();
-        }
-    }
-}
-
 const RETIREMENT_CONFIRMATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
 // WHY: the main cadence recognises a purpose hold by this text.
@@ -1962,17 +1844,6 @@ impl<H: Send + 'static> Drop for PurposeAdmissionGuard<H> {
         if lock_through_poison(&self.pool.purposes).finish(&self.item) {
             self.pool.purpose_quiesced.notify_waiters();
         }
-    }
-}
-
-pub struct RegenerationOwner {
-    purposes: Arc<std::sync::Mutex<PurposeRegistry>>,
-    owner: String,
-}
-
-impl Drop for RegenerationOwner {
-    fn drop(&mut self) {
-        lock_through_poison(&self.purposes).remove_regeneration_owner(&self.owner);
     }
 }
 
@@ -2054,72 +1925,6 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 self.withdraw_check_purpose(&key, &physical);
             }
         }
-    }
-    pub fn hold_regeneration_owner(&self, owner: &str) -> RegenerationOwner {
-        assert!(is_regeneration_owner(owner));
-        assert!(self.purposes.lock().unwrap().add_regeneration_owner(owner));
-        RegenerationOwner {
-            purposes: self.purposes.clone(),
-            owner: owner.to_owned(),
-        }
-    }
-
-    pub async fn orphaned_regeneration_drained(
-        self: &Arc<Self>,
-        owner: &str,
-    ) -> Result<bool, String> {
-        self.await_restart_adoptions_loaded().await;
-        let (active, warnings) = self
-            .purposes
-            .lock()
-            .unwrap()
-            .regeneration_warnings(owner, unix_time_ms());
-        for debt in warnings {
-            log::warn!(
-                "regeneration pin {owner} still holds request {} attempt {} {} until executor settlement",
-                debt.request.0,
-                debt.request.1,
-                self.purpose_debt_machine(&debt)
-            );
-        }
-        if active {
-            return Ok(false);
-        }
-        self.cancel_and_check_merge_queue_lane(owner)
-    }
-
-    pub fn cancel_and_check_merge_queue_lane(
-        self: &Arc<Self>,
-        lane_id: &str,
-    ) -> Result<bool, String> {
-        if let Some(error) = self.purpose_debt_journal_error() {
-            return Err(error);
-        }
-        let key = merge_queue_lane_purpose(lane_id);
-        let (live, debts) = {
-            let registry = self.purposes.lock().unwrap();
-            let live = registry.live(&key).cloned();
-            (live, registry.debts_for(&key))
-        };
-        if let Some(request) = &live {
-            self.retire_item(request, CancelCause::OperatorRetracted);
-        }
-        for debt in &debts {
-            let Some(placement) = &debt.placement else {
-                continue;
-            };
-            if let Some(generation) = self.link_generation(&placement.executor_id) {
-                let _ = self.send_to(
-                    &placement.executor_id,
-                    generation,
-                    ExecutorMessage::Cancel {
-                        request_id: debt.request.0.clone(),
-                        attempt_id: debt.request.1.clone(),
-                    },
-                );
-            }
-        }
-        Ok(live.is_none() && debts.is_empty())
     }
     pub async fn await_purpose_quiescent(
         &self,
@@ -2350,7 +2155,6 @@ impl<H: Send + 'static> FleetRuntime<H> {
 
 #[cfg(test)]
 mod runtime_tests {
-    use super::testing::{drain, journaled, rows_of};
     use super::*;
     use crate::coalescing::{
         CoalescedSubscriber, CoalescedWaitError, CoalescingKey, PlacementDemand,
@@ -2690,56 +2494,5 @@ mod runtime_tests {
         );
         fleet.settle_leader_purpose(&joined_leader, None);
         assert!(fleet.purpose_debts().is_empty());
-    }
-
-    fn request(id: &str) -> RequestIdentity {
-        (id.to_string(), format!("{id}-attempt"))
-    }
-
-    #[tokio::test]
-    async fn orphaned_regeneration_waits_for_reloaded_grant() {
-        let owner = format!("regen-{}", uuid::Uuid::new_v4());
-        let fleet = Arc::new(FleetRuntime::<()>::default());
-        let hold = fleet.hold_regeneration_owner(&owner);
-        assert!(!fleet.orphaned_regeneration_drained(&owner).await.unwrap());
-        drop(hold);
-        assert!(fleet.orphaned_regeneration_drained(&owner).await.unwrap());
-
-        let key = merge_queue_lane_purpose(&owner);
-        let attempt = request("regeneration");
-        let (mut registry, mut journal) = journaled();
-        registry.admit(key, attempt.clone(), 10);
-        registry.dispatched(&attempt, "machine", 3, 11);
-        fleet.reload_purpose_debts_for_test(rows_of(drain(&mut journal)), 20);
-        fleet.settle_purpose_debts_for_lost_machine("machine", "link removed");
-        assert!(!fleet.orphaned_regeneration_drained(&owner).await.unwrap());
-        fleet.confirm_merge_queue_attempt(&attempt, Some("machine"));
-        assert!(fleet.orphaned_regeneration_drained(&owner).await.unwrap());
-    }
-
-    #[test]
-    fn merge_queue_drain_requires_machine_evidence_after_cancel_and_restart() {
-        let lane = "mq:batch:lane";
-        let key = merge_queue_lane_purpose(lane);
-        let attempt = request("physical");
-        let (mut registry, mut journal) = journaled();
-        registry.admit(key, attempt.clone(), 10);
-        registry.dispatched(&attempt, "machine", 3, 11);
-
-        let fleet = Arc::new(FleetRuntime::<()>::default());
-        let placed = rows_of(drain(&mut journal));
-        *fleet.purposes.lock().unwrap() = registry;
-        assert!(!fleet.cancel_and_check_merge_queue_lane(lane).unwrap());
-        fleet.settle_leader_purpose(&attempt, None);
-        fleet.settle_purpose_debts_for_lost_machine("machine", "link removed");
-        assert!(!fleet.cancel_and_check_merge_queue_lane(lane).unwrap());
-
-        let restarted = Arc::new(FleetRuntime::<()>::default());
-        restarted.reload_purpose_debts_for_test(placed, 20);
-        assert!(!restarted.cancel_and_check_merge_queue_lane(lane).unwrap());
-        restarted.confirm_merge_queue_attempt(&attempt, Some("wrong-machine"));
-        assert!(!restarted.cancel_and_check_merge_queue_lane(lane).unwrap());
-        restarted.confirm_merge_queue_attempt(&attempt, Some("machine"));
-        assert!(restarted.cancel_and_check_merge_queue_lane(lane).unwrap());
     }
 }

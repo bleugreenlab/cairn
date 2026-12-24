@@ -114,7 +114,6 @@ pub(crate) trait DispatchFleetInternal {
         items: Vec<ProcessBatchItem>,
         run_context: Option<cairn_core_base::run_context::RunContext>,
         check_status_board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
-        regeneration: Option<&purpose::RegenerationLease>,
     ) -> impl std::future::Future<Output = ExecutedRequest> + Send;
     fn submit_execution(
         &self,
@@ -707,7 +706,6 @@ impl DispatchFleetInternal for Fleet {
         items: Vec<ProcessBatchItem>,
         run_context: Option<cairn_core_base::run_context::RunContext>,
         check_status_board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
-        regeneration: Option<&purpose::RegenerationLease>,
     ) -> ExecutedRequest {
         if request.mutation_policy != MutationPolicy::AllowDelta {
             return executor_unavailable(
@@ -716,21 +714,6 @@ impl DispatchFleetInternal for Fleet {
             .into();
         }
         let identity = (request.request_id.clone(), request.attempt_id.clone());
-        // WHY: A direct check's result waiter can end while a merge-queue input is still fetchable.
-        let regeneration_stop = regeneration.map(|lease| &lease.stop);
-        let purpose = regeneration.map(|lease| {
-            let purpose = purpose::merge_queue_lane_purpose(&lease.owner);
-            self.purposes
-                .lock()
-                .unwrap()
-                .admit(purpose.clone(), identity.clone(), unix_time_ms());
-            purpose
-        });
-        let mut purpose_guard = purpose.as_ref().map(|_| PurposeAdmissionGuard {
-            pool: self.clone(),
-            item: identity.clone(),
-            armed: true,
-        });
         self.register_direct_check(identity.clone());
         let runner_context_id = uuid::Uuid::new_v4().to_string();
         let output = output_guard::RelayedOutput::shared();
@@ -760,53 +743,24 @@ impl DispatchFleetInternal for Fleet {
         let mut request = request;
         let preparing = &mut request;
         let preparing = off_frame(move || self.prepare_execution(orch.residency(), preparing));
-        let prepared = match regeneration_stop {
-            Some(stop) => stop.until(preparing).await,
-            None => Some(preparing.await),
-        };
-        let executed = match prepared {
-            Some(Ok(prepared)) => {
-                let execution = off_frame(|| {
+        let executed = match preparing.await {
+            Ok(prepared) => {
+                off_frame(|| {
                     self.execute_prepared_accounted(
                         orch,
                         request,
                         Some(batch),
                         prepared,
-                        regeneration_stop,
+                        None,
                         None,
                     )
-                });
-                match regeneration_stop {
-                    None => execution.await,
-                    Some(stop) => {
-                        tokio::pin!(execution);
-                        tokio::select! {
-                            biased;
-                            result = &mut execution => result,
-                            () = stop.stopped() => {
-                                self.retire_item(&identity, CancelCause::Unrecorded);
-                                execution.await
-                            }
-                        }
-                    }
-                }
+                })
+                .await
             }
-            Some(Err(outcome)) => outcome.into(),
-            None => CellOutcome::Cancelled {
-                request_id: identity.0.clone(),
-                attempt_id: identity.1.clone(),
-            }
-            .into(),
+            Err(outcome) => outcome.into(),
         };
         output_guard::flush_batch_output(orch, &output, flushed_context.as_ref());
         self.settle_runner_context(&runner_context_id);
-        if let Some(purpose) = purpose {
-            self.settle_leader_purpose(&identity, executed.abandoned_grant.clone());
-            if let Some(guard) = &mut purpose_guard {
-                guard.armed = false;
-            }
-            self.purpose_debt_cleared(&purpose).await;
-        }
         if self.check_claim(&identity).is_none() {
             self.check_leader_completed(&identity);
         }
@@ -1167,7 +1121,6 @@ impl CommandGrantObserver for FleetHooks<'_> {
     }
 
     fn grant_not_delivered(&self, key: &RequestIdentity) {
-        self.confirm_merge_queue_attempt(key, None);
         self.settle_check_claim(
             key,
             "cancelled",
@@ -1196,15 +1149,6 @@ impl CommandGrantObserver for FleetHooks<'_> {
 }
 
 impl CommandExecutionObserver for FleetHooks<'_> {
-    fn record_merge_queue_grant<'a>(
-        &'a self,
-        key: &'a RequestIdentity,
-        selected: &'a super::SelectedExecutor,
-        at: u64,
-    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
-        Box::pin(self.as_ref().record_merge_queue_grant(key, selected, at))
-    }
-
     fn claim_check_at_grant<'a>(
         &'a self,
         key: &'a RequestIdentity,
@@ -1214,7 +1158,6 @@ impl CommandExecutionObserver for FleetHooks<'_> {
         Box::pin(self.as_ref().claim_check_at_grant(key, selected, at))
     }
     fn grant_retired(&self, key: &RequestIdentity) {
-        self.confirm_merge_queue_attempt(key, None);
         self.settle_check_claim(
             key,
             "cancelled",

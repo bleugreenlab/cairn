@@ -908,7 +908,7 @@ pub(crate) fn alone(
         reason,
         sentence: format!(
             "Runs alone on {machine}: {cause}, so {}.",
-            hold.consequence(None)
+            hold.consequence()
         ),
     })
 }

@@ -2,42 +2,10 @@ use super::types::*;
 use cairn_uri::ResourceKind;
 
 pub(crate) const CONTENT: KeySpec = KeySpec::new("content", KeyType::Str, "");
-pub(crate) const CHANNEL_PROVIDER: KeySpec =
-    KeySpec::new("provider", KeyType::Str, "app | imessage | telegram");
-pub(crate) const CHANNEL_PURPOSE: KeySpec = KeySpec::new(
-    "purpose",
-    KeyType::Str,
-    "one line on what the provider is for; empty clears it",
-);
 pub(crate) const CHANNEL_DEFAULT_PROJECT: KeySpec = KeySpec::new(
     "defaultProject",
     KeyType::Str,
     "the project key whose oldest open thread takes unaddressed phone text; empty clears it to the oldest project",
-);
-pub(crate) const OPERATOR_CONTENT: KeySpec = KeySpec::new(
-    "content",
-    KeyType::Str,
-    "the claim, at most 400 characters and the channel's own limit; refused, never truncated",
-);
-pub(crate) const OPERATOR_VIA: KeySpec = KeySpec::new(
-    "via",
-    KeyType::Str,
-    "cairn://channels/app | cairn://channels/imessage | cairn://channels/telegram; a channel cairn://operator lists with a purpose line. Required, except from a child thread, whose claim goes to its parent and uses no channel",
-);
-pub(crate) const OPERATOR_DEFAULT: KeySpec = KeySpec::new(
-    "default",
-    KeyType::Str,
-    "what you will do, on what assumption, and when, without a reply (at most 400 characters); makes the message wait on him",
-);
-pub(crate) const OPERATOR_HEADLINE: KeySpec = KeySpec::new(
-    "headline",
-    KeyType::Any,
-    "your thread's headline row URI (cairn://p/{project}/{thread}/db/headlines/{id}), or {line, ref, until} to write one (counts against the 10 live)",
-);
-pub(crate) const OPERATOR_SEEN: KeySpec = KeySpec::new(
-    "seen",
-    KeyType::Bool,
-    "true; a message is marked seen, never unseen",
 );
 pub(crate) const CHANNEL_MESSAGE_CONTENT: KeySpec = KeySpec::new(
     "content",

@@ -2934,14 +2934,7 @@ fn render_pool_slots(executor: &ExecutorInspection) -> String {
             out.push_str(&format!("  - Seeded: {}\n", seed.describe()));
         }
         if let Some(key) = &cell.last_affinity_key {
-            let pin = match cell.sticky_until_unix_ms {
-                Some(until) if until > executor.captured_at_unix_ms => {
-                    format!(", sticky for {}", age(until - executor.captured_at_unix_ms))
-                }
-                Some(_) => ", sticky (expired)".to_string(),
-                None => String::new(),
-            };
-            out.push_str(&format!("  - Affinity: {key}{pin}\n"));
+            out.push_str(&format!("  - Affinity: {key}\n"));
         }
         if let Some(budget) = &executor.health.disk.cell_target_budget {
             if let Some(usage) = budget
@@ -4912,6 +4905,7 @@ pub(crate) struct JournaledPlacement {
 #[derive(Debug)]
 pub(crate) struct JournaledDecision {
     pub(crate) decision: PlacementDecision,
+    retired_role_rejections: Vec<usize>,
     pub(crate) entry_id: String,
     pub(crate) sequence: i64,
     pub(crate) recorded_at_unix_ms: u64,
@@ -4921,9 +4915,43 @@ pub(crate) struct JournaledDecision {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JournaledScoring {
-    placement_decision: PlacementDecision,
+    placement_decision: serde_json::Value,
     #[serde(default)]
     unchanged_evaluations: u64,
+}
+
+impl JournaledScoring {
+    fn decode(self) -> serde_json::Result<(PlacementDecision, Vec<usize>)> {
+        let mut decision = self.placement_decision;
+        if decision
+            .pointer("/policy/workClass")
+            .and_then(serde_json::Value::as_str)
+            == Some("mergeQueue")
+        {
+            decision["policy"] = serde_json::Value::Null;
+        }
+        let mut retired_role_rejections = Vec::new();
+        if let Some(rejections) = decision
+            .get_mut("rejected")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for (index, rejection) in rejections.iter_mut().enumerate() {
+                if rejection
+                    .pointer("/reason/kind")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("roleExcluded")
+                    && rejection
+                        .pointer("/reason/workClass")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("mergeQueue")
+                {
+                    rejection["reason"]["workClass"] = serde_json::json!("reviewChecks");
+                    retired_role_rejections.push(index);
+                }
+            }
+        }
+        Ok((serde_json::from_value(decision)?, retired_role_rejections))
+    }
 }
 
 pub(crate) async fn read_placement(
@@ -5045,15 +5073,19 @@ async fn journaled_placement(
         };
         let exhausted = (page.len() as i64) < JOURNAL_PLACEMENT_PAGE;
         for (entry_id, sequence, created_at, scoring) in page {
-            match serde_json::from_str::<JournaledScoring>(&scoring) {
-                Ok(JournaledScoring {
-                    placement_decision: decision,
-                    unchanged_evaluations,
-                }) if decision.request_id == request_id
-                    && decision.mentions_executor(executor_id) =>
+            let decoded = serde_json::from_str::<JournaledScoring>(&scoring).and_then(|row| {
+                let unchanged_evaluations = row.unchanged_evaluations;
+                row.decode()
+                    .map(|(decision, retired)| (decision, retired, unchanged_evaluations))
+            });
+            match decoded {
+                Ok((decision, retired_role_rejections, unchanged_evaluations))
+                    if decision.request_id == request_id
+                        && decision.mentions_executor(executor_id) =>
                 {
                     journal.found = Some(JournaledDecision {
                         decision,
+                        retired_role_rejections,
                         entry_id,
                         sequence,
                         recorded_at_unix_ms: u64::try_from(created_at).unwrap_or(0),
@@ -5113,7 +5145,11 @@ pub(crate) fn render_placement(
         "- Attempt `{}` of request `{}`\n",
         decision.attempt_id, decision.request_id
     ));
-    render_placement_detail(&mut out, decision);
+    let retired_role_rejections = match (recent, journaled) {
+        (None, Some(journaled)) => journaled.retired_role_rejections.as_slice(),
+        _ => &[],
+    };
+    render_placement_detail(&mut out, decision, retired_role_rejections);
     out.push_str(&run_batch_line(&decision.request_id));
     out
 }
@@ -5184,7 +5220,11 @@ fn placement_ask(decision: &PlacementDecision) -> String {
     }
 }
 
-fn render_placement_detail(out: &mut String, decision: &PlacementDecision) {
+fn render_placement_detail(
+    out: &mut String,
+    decision: &PlacementDecision,
+    retired_role_rejections: &[usize],
+) {
     let asked = placement_ask(decision);
     out.push_str(&format!(
         "- Request `{}` ({}, asked for {asked})\n",
@@ -5364,11 +5404,15 @@ fn render_placement_detail(out: &mut String, decision: &PlacementDecision) {
             out.push_str(&line);
         }
     }
-    for rejection in &decision.rejected {
+    for (index, rejection) in decision.rejected.iter().enumerate() {
+        let mut reason = rejection.reason.describe();
+        if retired_role_rejections.contains(&index) {
+            reason = reason.replace("this request is reviewChecks", "this request is mergeQueue");
+        }
         out.push_str(&format!(
             "  - Passed over {}: {}{}\n",
             rejection.executor_name,
-            rejection.reason.describe(),
+            reason,
             rejection
                 .prediction
                 .as_ref()
@@ -12719,7 +12763,7 @@ pub(crate) mod tests {
             },
         );
         let mut out = String::new();
-        render_placement_detail(&mut out, &decision);
+        render_placement_detail(&mut out, &decision, &[]);
         assert!(out.contains("runtime:self_update"), "{out}");
         assert!(
             out.contains("reason: updating (refs: cairn://p/cairn/6226); generation: 4; incarnation: boot1; estimate: unknown"),
@@ -12863,8 +12907,23 @@ pub(crate) mod tests {
         let decision = |decision: &PlacementDecision| {
             serde_json::json!({ "placementDecision": decision }).to_string()
         };
+        let mut historical = serde_json::json!({ "placementDecision": ours });
+        historical["placementDecision"]["policy"] = serde_json::json!({
+            "profileName": "default",
+            "workClass": "mergeQueue",
+            "stance": "any",
+            "maxPreferenceDelaySeconds": 0,
+            "changedEarliestWinner": false,
+            "constrainedByMobility": false
+        });
+        historical["placementDecision"]["rejected"][0]["reason"] = serde_json::json!({"kind": "roleExcluded", "role": "publishOnly", "workClass": "mergeQueue"});
         let rows = [
-            ("entry-1", 3_i64, CAPTURED_AT - 600_000, decision(&ours)),
+            (
+                "entry-1",
+                3_i64,
+                CAPTURED_AT - 600_000,
+                historical.to_string(),
+            ),
             ("entry-2", 4, CAPTURED_AT - 60_000, decision(&elsewhere)),
             (
                 "entry-2",
@@ -12905,6 +12964,14 @@ pub(crate) mod tests {
         assert!(
             rendered.contains("Attempt `attempt-1` of request `req-old`"),
             "the decision that named this machine, not the newer one: {rendered}"
+        );
+        assert!(
+            rendered.contains("Passed over local: publishes only; this request is mergeQueue"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("this request is reviewChecks"),
+            "{rendered}"
         );
     }
 

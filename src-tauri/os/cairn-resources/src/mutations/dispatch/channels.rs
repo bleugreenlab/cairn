@@ -1,7 +1,7 @@
 use super::super::build_failure;
 use super::append_payload;
 use crate::channels::{
-    admit_reached, check_send_length, reach_conversation, set_purpose, ChannelReader,
+    admit_reached, check_send_length, patch_channels, reach_conversation, ChannelReader,
 };
 use cairn_core::channels::{agent_message, provider_notify_fit};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -44,7 +44,7 @@ pub(super) async fn dispatch(
         }
         (CairnResource::Channels, ChangeMode::Patch) => {
             let payload = item.payload.clone().unwrap_or(serde_json::Value::Null);
-            set_purpose(orch, request, &payload, dry_run)
+            patch_channels(orch, request, &payload, dry_run)
                 .await
                 .map(Some)
                 .map_err(|error| build_failure(index, item, error))
@@ -320,78 +320,6 @@ mod tests {
             "a refused send ledgers nothing: {error}"
         );
         error
-    }
-
-    #[tokio::test]
-    async fn only_the_verified_operator_sets_a_providers_purpose() {
-        let orch = orchestrator().await;
-        let patch = |purpose: &str| ChangeItem {
-            target: "cairn://channels".into(),
-            mode: ChangeMode::Patch,
-            payload: Some(serde_json::json!({ "provider": "telegram", "purpose": purpose })),
-        };
-        for run in [Some("r-live"), None] {
-            dispatch_resource_change(&orch, &request(run), 0, &patch("x"), false)
-                .await
-                .unwrap_err();
-        }
-        let mut machine = request(None);
-        machine.tool = "write".into();
-        machine.origin = Some(cairn_common::protocol::DispatchOrigin::UnverifiedLocal);
-        assert!(
-            dispatch_resource_change(&orch, &machine, 0, &patch("x"), false)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            cairn_core::config::settings::load_settings(&orch.config_dir)
-                .channels
-                .telegram
-                .purpose,
-            None
-        );
-
-        cairn_mcp::channels::write_as_operator(
-            &orch,
-            "cairn://channels",
-            "patch",
-            Some(serde_json::json!({ "provider": "telegram", "purpose": "urgent: my phone" })),
-        )
-        .await
-        .unwrap();
-        let settings = cairn_core::config::settings::load_settings(&orch.config_dir).channels;
-        assert_eq!(
-            settings.telegram.purpose.as_deref(),
-            Some("urgent: my phone")
-        );
-        assert!(
-            settings.imessage.enabled,
-            "the rest of the document survives"
-        );
-
-        cairn_mcp::channels::write_as_operator(
-            &orch,
-            "cairn://channels",
-            "patch",
-            Some(serde_json::json!({ "provider": "telegram", "purpose": "" })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            cairn_core::config::settings::load_settings(&orch.config_dir)
-                .channels
-                .telegram
-                .purpose,
-            None
-        );
-        cairn_mcp::channels::write_as_operator(
-            &orch,
-            "cairn://p/prj/general/messages",
-            "append",
-            Some(serde_json::json!({ "content": "x" })),
-        )
-        .await
-        .unwrap_err();
     }
 
     #[tokio::test]

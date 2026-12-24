@@ -531,17 +531,11 @@ async fn a_leads_reviewer_holds_only_confirmed_plan_versions() {
 async fn dual_output_addresses_keep_their_own_contract_before_and_after_writes() {
     use cairn_common::read::ReadBatchEnvelope;
     use cairn_core::internal::callback::types::McpCallbackRequest;
-    use cairn_core::models::{ExecutionSettings, RecipeDefinition, SystemWorker};
+    use cairn_core::models::{ExecutionSettings, RecipeDefinition};
     use cairn_mcp::{dispatch::dispatch_tool, handlers::write::handle_write};
 
-    for (yaml, worker, name) in [
-        (
-            include_str!("../../../../packs/core/recipes/queue-fix.yaml"),
-            Some(SystemWorker::QueueFix),
-            "queue-fix-result",
-        ),
-        (
-            r#"cairnVersion: 1
+    let name = "memo";
+    let yaml = r#"cairnVersion: 1
 name: Dual
 execution:
   plan: false
@@ -557,157 +551,148 @@ execution:
         properties:
           outcome: {type: string}
           reason: {type: string}
-"#,
-            None,
-            "memo",
-        ),
-    ] {
-        let (temp, db) = common::migrated_db().await;
-        let db = Arc::new(db);
-        let (mut snapshot, mut agents) = build_snapshot();
-        let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
-            panic!("expected execution preset");
-        };
-        let settings = ExecutionSettings::default()
-            .resolve(&preset.execution)
-            .unwrap();
-        let recipe = preset.compile(&settings, worker).unwrap();
-        snapshot.recipe.nodes = recipe.nodes;
-        snapshot.recipe.edges = recipe.edges;
-        let builder_id = snapshot
-            .recipe
-            .nodes
-            .iter()
-            .find(|node| {
-                node.agent_config
-                    .as_ref()
-                    .and_then(|config| config.agent_config_id.as_deref())
-                    == Some(if worker.is_some() {
-                        "queue-fix"
-                    } else {
-                        "build"
-                    })
-            })
-            .unwrap()
-            .id
-            .clone();
-        agents.insert("build".to_string(), builder_id);
-        seed_with_snapshot(&db, (snapshot, agents)).await;
-        db.execute(
-            "UPDATE jobs SET branch='feature' WHERE id='job-builder'",
+"#;
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    let (mut snapshot, mut agents) = build_snapshot();
+    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
+        panic!("expected execution preset");
+    };
+    let settings = ExecutionSettings::default()
+        .resolve(&preset.execution)
+        .unwrap();
+    let recipe = preset.compile(&settings, None).unwrap();
+    snapshot.recipe.nodes = recipe.nodes;
+    snapshot.recipe.edges = recipe.edges;
+    let builder_id = snapshot
+        .recipe
+        .nodes
+        .iter()
+        .find(|node| {
+            node.agent_config
+                .as_ref()
+                .and_then(|config| config.agent_config_id.as_deref())
+                == Some("build")
+        })
+        .unwrap()
+        .id
+        .clone();
+    agents.insert("build".to_string(), builder_id);
+    seed_with_snapshot(&db, (snapshot, agents)).await;
+    db.execute(
+        "UPDATE jobs SET branch='feature' WHERE id='job-builder'",
+        (),
+    )
+    .await
+    .unwrap();
+    let orch = orchestrator(&temp, db.clone(), Duration::ZERO);
+    let result = format!("cairn://p/arv/1/1/builder/{name}");
+    let pr = "cairn://p/arv/1/1/builder/create-pr";
+    let result_data = json!({"outcome":"repaired","reason":"Checks fixed"});
+    let pr_data = json!({"title":"Repair","body":"Checks fixed"});
+    let changes = |uri: &str, payload: &serde_json::Value| json!([{"target":uri,"mode":"create","payload":payload}]);
+    let read = |uri: String| {
+        let orch = &orch;
+        async move {
+            let request = McpCallbackRequest {
+                tool: "read_batch".into(),
+                payload: json!({"paths":[uri],"include_bodies":true}),
+                ..Default::default()
+            };
+            let response = dispatch_tool(orch, &request).await.into_inner().content;
+            serde_json::from_str::<ReadBatchEnvelope>(&response)
+                .unwrap_or_else(|error| panic!("{error}: {response}"))
+        }
+    };
+    let count = || async {
+        db.query_opt_i64(
+            "SELECT COUNT(*) FROM artifacts WHERE job_id='job-builder'",
             (),
         )
         .await
-        .unwrap();
-        let orch = orchestrator(&temp, db.clone(), Duration::ZERO);
-        let result = format!("cairn://p/arv/1/1/builder/{name}");
-        let pr = "cairn://p/arv/1/1/builder/create-pr";
-        let result_data = json!({"outcome":"repaired","reason":"Checks fixed"});
-        let pr_data = json!({"title":"Repair","body":"Checks fixed"});
-        let changes = |uri: &str, payload: &serde_json::Value| json!([{"target":uri,"mode":"create","payload":payload}]);
-        let read = |uri: String| {
-            let orch = &orch;
-            async move {
-                let request = McpCallbackRequest {
-                    tool: "read_batch".into(),
-                    payload: json!({"paths":[uri],"include_bodies":true}),
-                    ..Default::default()
-                };
-                let response = dispatch_tool(orch, &request).await.into_inner().content;
-                serde_json::from_str::<ReadBatchEnvelope>(&response)
-                    .unwrap_or_else(|error| panic!("{error}: {response}"))
+        .unwrap()
+        .unwrap()
+    };
+    for (uri, good, bad) in [
+        (result.as_str(), &result_data, &pr_data),
+        (pr, &pr_data, &result_data),
+    ] {
+        let empty = read(uri.to_owned()).await;
+        let body = &empty.bodies.as_ref().unwrap()[0];
+        assert!(
+            body.contains("declared output artifact")
+                && body.contains(name)
+                && body.contains("create-pr"),
+            "{body}"
+        );
+        assert!(!body.contains("It has written"), "{body}");
+        for (payload, preview, accepted) in
+            [(good, true, true), (bad, true, false), (bad, false, false)]
+        {
+            let request = McpCallbackRequest {
+                tool: "write".into(),
+                payload: json!({"changes":changes(uri,payload),"preview":preview}),
+                ..Default::default()
+            };
+            let response = handle_write(&orch, &request).await;
+            if accepted {
+                assert!(response.contains("Would create"), "{response}");
+            } else {
+                assert!(
+                    response.contains("this artifact has no field"),
+                    "{response}"
+                );
             }
-        };
-        let count = || async {
-            db.query_opt_i64(
-                "SELECT COUNT(*) FROM artifacts WHERE job_id='job-builder'",
-                (),
-            )
-            .await
-            .unwrap()
-            .unwrap()
-        };
-        for (uri, good, bad) in [
-            (result.as_str(), &result_data, &pr_data),
-            (pr, &pr_data, &result_data),
-        ] {
-            let empty = read(uri.to_owned()).await;
-            let body = &empty.bodies.as_ref().unwrap()[0];
+            assert_eq!(count().await, 0, "{response}");
+        }
+    }
+    for stage in 0..=2 {
+        if stage == 1 {
+            let response = write(&orch, changes(&result, &result_data)).await;
+            assert_eq!(count().await, 1, "{response}");
+            let missing = read(pr.to_owned()).await;
+            let body = &missing.bodies.as_ref().unwrap()[0];
             assert!(
-                body.contains("declared output artifact")
-                    && body.contains(name)
-                    && body.contains("create-pr"),
+                body.contains(&format!("It has written `{name}`.")),
                 "{body}"
             );
-            assert!(!body.contains("It has written"), "{body}");
-            for (payload, preview, accepted) in
-                [(good, true, true), (bad, true, false), (bad, false, false)]
-            {
-                let request = McpCallbackRequest {
-                    tool: "write".into(),
-                    payload: json!({"changes":changes(uri,payload),"preview":preview}),
-                    ..Default::default()
-                };
-                let response = handle_write(&orch, &request).await;
-                if accepted {
-                    assert!(response.contains("Would create"), "{response}");
-                } else {
-                    assert!(
-                        response.contains("this artifact has no field"),
-                        "{response}"
-                    );
-                }
-                assert_eq!(count().await, 0, "{response}");
-            }
         }
-        for stage in 0..=2 {
-            if stage == 1 {
-                let response = write(&orch, changes(&result, &result_data)).await;
-                assert_eq!(count().await, 1, "{response}");
-                let missing = read(pr.to_owned()).await;
-                let body = &missing.bodies.as_ref().unwrap()[0];
-                assert!(
-                    body.contains(&format!("It has written `{name}`.")),
-                    "{body}"
-                );
-            }
-            if stage == 2 {
-                let response = write(&orch, changes(pr, &pr_data)).await;
-                assert_eq!(count().await, 2, "{response}");
-            }
-            for (uri, required, stored) in [
-                (
-                    result.as_str(),
-                    ["outcome", "reason"],
-                    (stage >= 1).then_some(&result_data),
-                ),
-                (pr, ["title", "body"], (stage == 2).then_some(&pr_data)),
-            ] {
-                let envelope = read(format!("{uri}?affordance=full")).await;
-                let spec = envelope.affordances[0].spec.as_ref().unwrap();
-                let create = spec
-                    .actions
+        if stage == 2 {
+            let response = write(&orch, changes(pr, &pr_data)).await;
+            assert_eq!(count().await, 2, "{response}");
+        }
+        for (uri, required, stored) in [
+            (
+                result.as_str(),
+                ["outcome", "reason"],
+                (stage >= 1).then_some(&result_data),
+            ),
+            (pr, ["title", "body"], (stage == 2).then_some(&pr_data)),
+        ] {
+            let envelope = read(format!("{uri}?affordance=full")).await;
+            let spec = envelope.affordances[0].spec.as_ref().unwrap();
+            let create = spec
+                .actions
+                .iter()
+                .find(|action| action.mode == "create")
+                .unwrap();
+            assert_eq!(
+                create
+                    .required
                     .iter()
-                    .find(|action| action.mode == "create")
-                    .unwrap();
+                    .map(|key| key.key.as_str())
+                    .collect::<Vec<_>>(),
+                required
+            );
+            assert!(create.optional.is_empty() && create.guidance.is_none());
+            if let Some(stored) = stored {
+                let json = read(format!("{uri}?format=json")).await;
+                let body = &json.bodies.as_ref().unwrap()[0];
                 assert_eq!(
-                    create
-                        .required
-                        .iter()
-                        .map(|key| key.key.as_str())
-                        .collect::<Vec<_>>(),
-                    required
+                    &serde_json::from_str::<serde_json::Value>(body)
+                        .unwrap_or_else(|_| panic!("{body}")),
+                    stored
                 );
-                assert!(create.optional.is_empty() && create.guidance.is_none());
-                if let Some(stored) = stored {
-                    let json = read(format!("{uri}?format=json")).await;
-                    let body = &json.bodies.as_ref().unwrap()[0];
-                    assert_eq!(
-                        &serde_json::from_str::<serde_json::Value>(body)
-                            .unwrap_or_else(|_| panic!("{body}")),
-                        stored
-                    );
-                }
             }
         }
     }

@@ -508,7 +508,37 @@ pub fn serialize_wire<S: serde::Serializer>(
 pub fn deserialize_wire<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Metrics, D::Error> {
-    let wire = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    let mut wire = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    for prefix in WORK_CLASS_MAPS {
+        for retired in ["mergeQueue", "MergeQueue"] {
+            let Some(old) = wire.remove(&format!("{prefix}.{retired}")) else {
+                continue;
+            };
+            let review = format!("{prefix}.{}", PlacementWorkClass::ReviewChecks.as_str());
+            let current = wire
+                .get_mut(&review)
+                .ok_or_else(|| serde::de::Error::custom(format!("missing metric {review}")))?;
+            *current = if matches!(
+                prefix,
+                "memory_safety_regression_delta" | "completion_shortfall_delta"
+            ) {
+                current
+                    .as_f64()
+                    .zip(old.as_f64())
+                    .and_then(|(a, b)| serde_json::Number::from_f64(a + b))
+            } else {
+                current
+                    .as_u64()
+                    .zip(old.as_u64())
+                    .and_then(|(a, b)| a.checked_add(b))
+                    .map(serde_json::Number::from)
+            }
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!("invalid legacy metric {prefix}.{retired}"))
+            })?;
+        }
+    }
     if let Some(missing) = flat(&Metrics::default())
         .map_err(serde::de::Error::custom)?
         .into_keys()

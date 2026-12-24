@@ -164,12 +164,15 @@ pub const OLDER_EXECUTORS: &str = "Older executors:";
 
 pub const RAISES_THE_MINIMUM: &str = "raises the minimum to this version, because";
 
+const COMPATIBLE: &str = "compatible after a staged rollout, because";
+
 const GATED_BY: &str = "gated by [`PeerFeature::";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OlderExecutors {
     Gate(String),
     Raise,
+    Compatible,
 }
 
 pub fn older_executor_line(paragraph: &str) -> Result<Option<OlderExecutors>, String> {
@@ -203,9 +206,11 @@ pub fn older_executor_line(paragraph: &str) -> Result<Option<OlderExecutors>, St
         }
     } else if rest.starts_with(RAISES_THE_MINIMUM) {
         return Ok(Some(OlderExecutors::Raise));
+    } else if rest.starts_with(COMPATIBLE) {
+        return Ok(Some(OlderExecutors::Compatible));
     }
     Err(format!(
-        "has an `{OLDER_EXECUTORS}` line that is neither `{GATED_BY}…`]` nor `{RAISES_THE_MINIMUM} …`: \
+        "has an `{OLDER_EXECUTORS}` line that is neither `{GATED_BY}…`]` nor `{RAISES_THE_MINIMUM} …` nor `{COMPATIBLE} …`: \
          {rest}"
     ))
 }
@@ -213,7 +218,7 @@ pub fn older_executor_line(paragraph: &str) -> Result<Option<OlderExecutors>, St
 pub fn missing_older_executor_line(version: &str) -> String {
     format!(
         "Version {version} says what a runner gets wrong but not how it handles that older \
-         executor: name a gate ([`PeerFeature::…`]) or '{RAISES_THE_MINIMUM} …'. A bump that \
+         executor: name a gate ([`PeerFeature::…`]), '{RAISES_THE_MINIMUM} …', or '{COMPATIBLE} …'. A bump that \
          changes what a check verdict means needs one even when no new wire field carries the \
          change."
     )
@@ -558,6 +563,7 @@ mod tests {
                 Ok(None) => None,
                 Ok(Some(OlderExecutors::Gate(_))) => Some("gate"),
                 Ok(Some(OlderExecutors::Raise)) => Some("raise"),
+                Ok(Some(OlderExecutors::Compatible)) => Some("compatible"),
                 Err(_) => Some("refused"),
             };
             assert_eq!(verdict, case.older_executor.as_deref(), "{}", case.name);
@@ -577,6 +583,10 @@ mod tests {
                 "/// Version 9 adds x.\n/// Older executors: raises the minimum to this version, because\n/// none run it."
             ),
             Ok(Some(OlderExecutors::Raise))
+        );
+        assert_eq!(
+            older_executor_line("/// Older executors: compatible after a staged rollout, because the previous runner no longer sends the field."),
+            Ok(Some(OlderExecutors::Compatible))
         );
         assert_eq!(older_executor_line("/// Version 9 adds x."), Ok(None));
         older_executor_line("/// Older executors: are fine.").unwrap_err();

@@ -76,7 +76,10 @@ struct Scoring {
     reservation: cairn_common::executor_protocol::ResourceReservation,
     #[serde(default)]
     affinity_key: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::corpus::deserialize_optional_work_class"
+    )]
     work_class: Option<PlacementWorkClass>,
     #[serde(default)]
     command_class: Option<CellCommandClass>,

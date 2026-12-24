@@ -236,15 +236,14 @@ mod tests {
             },
         ];
         for origin in non_core {
-            for id in ["Queue-Fix", "inference-profiler"] {
-                let error = parse_agent_markdown_in(ordinary, Some(id), &origin).unwrap_err();
-                assert!(error.contains("reserved for the core pack"), "{error}");
-            }
+            let error =
+                parse_agent_markdown_in(ordinary, Some("Inference-Profiler"), &origin).unwrap_err();
+            assert!(error.contains("reserved for the core pack"), "{error}");
             let counterfeit = ordinary.replace("id: harmless", "system: true");
             let error = parse_agent_markdown_in(&counterfeit, Some("custom"), &origin).unwrap_err();
             assert!(error.contains("system: true is reserved"), "{error}");
         }
-        let misleading = ordinary.replace("id: harmless", "id: queue-fix");
+        let misleading = ordinary.replace("id: harmless", "id: inference-profiler");
         let custom =
             parse_agent_markdown_in(&misleading, Some("custom"), &Origin::Workspace).unwrap();
         assert_eq!(custom.id, "custom");

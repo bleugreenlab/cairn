@@ -112,7 +112,7 @@ async fn assert_stored_is_derived(db: &LocalDb, step: &str) {
     let read = read_project(db, db, &holds, "p", NotificationView::All, now, &dismissals)
         .await
         .unwrap();
-    let derived = super::oracle::derive_snapshot(db, db, &holds, "p", now, &dismissals)
+    let derived = super::oracle::derive_snapshot(db, &holds, "p", now, &dismissals)
         .await
         .unwrap();
     let (read, derived) = (shown(read), shown(derived));
@@ -349,7 +349,7 @@ async fn assert_reviews(db: &LocalDb, expected: Option<(&str, Option<Vec<ReviewW
     let now = chrono::Utc::now().timestamp();
     let holds = HoldRegistry::default();
     let dismissals = HashMap::new();
-    let oracle = super::oracle::derive_snapshot(db, db, &holds, "p", now, &dismissals)
+    let oracle = super::oracle::derive_snapshot(db, &holds, "p", now, &dismissals)
         .await
         .unwrap();
     let reviews = |entries: Vec<OperatorNotification>| {

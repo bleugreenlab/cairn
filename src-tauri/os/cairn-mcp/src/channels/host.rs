@@ -330,6 +330,7 @@ async fn spawn_imessage(
         };
     let provider = Arc::new(imessage::IMessageProvider::new(
         executor.clone(),
+        config.to.clone(),
         config.allow_from.clone(),
     ));
     set_admission_state("imessage", None);
@@ -384,10 +385,9 @@ async fn spawn_imessage(
             () = imessage_admission_wake().notified() => true,
             () = tokio::time::sleep(Duration::from_secs(2)) => false,
         };
-        let mut current = cairn_core::config::settings::load_settings(&orch.config_dir)
+        let current = cairn_core::config::settings::load_settings(&orch.config_dir)
             .channels
             .imessage;
-        current.purpose.clone_from(&config.purpose);
         if restart || current != config {
             for task in tasks {
                 task.abort();
@@ -487,8 +487,7 @@ async fn supervise_telegram(orch: cairn_core::internal::orchestrator::Orchestrat
                     break;
                 }
                 () = tokio::time::sleep(ADMISSION_RETRY_INTERVAL) => {
-                    let mut current = cairn_core::config::settings::load_settings(&orch.config_dir).channels.telegram;
-                    current.purpose.clone_from(&config.purpose);
+                    let current = cairn_core::config::settings::load_settings(&orch.config_dir).channels.telegram;
                     if current != config { break; }
                 }
             }

@@ -775,6 +775,71 @@ mod tests {
     }
 
     #[test]
+    fn orphaned_queue_fix_pin_does_not_hide_other_pins_or_reserve_the_name() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let project_dir = temp.path().join("project");
+        let definitions = project_root(&project_dir);
+        let roots = LibraryRoots::workspace(&workspace).with_project(project(
+            &project_dir,
+            "demo",
+            crate::library::ProjectTrust::Trusted,
+        ));
+        write_item(
+            &workspace,
+            LibraryKind::Agent,
+            "other",
+            &agent_body("Other"),
+        );
+        std::fs::write(
+            agent_pins::pins_path(&workspace),
+            "agents:\n  queue-fix: {icon: wrench, tier: lg}\n  other: {icon: beaker}\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_delegate(&roots, "queue-fix").unwrap_err(),
+            "Agent config not found: queue-fix"
+        );
+        assert_eq!(
+            resolve_agent(&roots, "other").unwrap().item.icon.as_deref(),
+            Some("beaker")
+        );
+        assert!(!list_agents(&roots)
+            .unwrap()
+            .iter()
+            .any(|row| matches!(row, ConfigResult::Ok(agent) if agent.id == "queue-fix")));
+
+        for dir in [&workspace, &definitions] {
+            let path = write_item(
+                dir,
+                LibraryKind::Agent,
+                "queue-fix",
+                &agent_body("Custom repair"),
+            );
+            let mut agent = resolve_delegate(&roots, "queue-fix").unwrap();
+            assert_eq!(
+                agent.classification(),
+                cairn_domain::AgentClassification::Custom
+            );
+            if dir == &workspace {
+                assert_eq!(agent.icon.as_deref(), Some("wrench"));
+                assert_eq!(agent.models, vec![AllotmentEntry::Pool("lg".into())]);
+            }
+            agent.prompt = "Edited custom repair prompt.".into();
+            assert_eq!(
+                save_agent(&roots, &agent, None, AgentFenceGate::Unverified).unwrap(),
+                path
+            );
+            assert!(list_agents(&roots)
+                .unwrap()
+                .iter()
+                .any(|row| matches!(row, ConfigResult::Ok(agent)
+                    if agent.id == "queue-fix" && agent.prompt == "Edited custom repair prompt.")));
+        }
+    }
+
+    #[test]
     fn reserved_agent_overrides_can_be_deleted_without_removing_core_pins() {
         let temp = tempdir().unwrap();
         let workspace = temp.path().join("workspace");
@@ -790,7 +855,7 @@ mod tests {
         let project = Origin::Project { key: "demo".into() };
         let mut pins = agent_pins::AgentPins::default();
         for (id, dir, layer) in [
-            ("queue-fix", &workspace, None),
+            ("inference-profiler", &workspace, None),
             ("inference-profiler", &definitions, Some(&project)),
         ] {
             write_item(

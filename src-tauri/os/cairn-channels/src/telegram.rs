@@ -308,6 +308,10 @@ impl ChannelProvider for TelegramProvider {
     }
 
     async fn send(&self, message: &OutboundMessage) -> Result<SentIds, ChannelSendError> {
+        let overflow = notify_overflow(&message.context_header, &message.text);
+        if overflow > 0 {
+            return Err(format!("Telegram's {TELEGRAM_TEXT_LIMIT}-character message limit is exceeded by {overflow} characters").into());
+        }
         let rendered = render_text(&message.context_header, &message.text);
         let chat = self.configured_chat(&message.conversation)?;
         let reply_to = message
@@ -635,7 +639,7 @@ fn compose_text(header: &str, body: &str) -> String {
     }
 }
 
-fn notify_overflow(header: &str, body: &str) -> usize {
+pub fn notify_overflow(header: &str, body: &str) -> usize {
     render_telegram_text(&compose_text(header, body), usize::MAX)
         .plain
         .chars()

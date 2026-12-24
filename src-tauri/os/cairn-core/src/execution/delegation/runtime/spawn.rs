@@ -2038,67 +2038,64 @@ pub mod unstarted_child_tests {
             project_key: "prj".into(),
         };
         let mut payload = explore_payload("Read the code");
-        for (id, name) in [
-            ("queue-fix", "Queue fix"),
-            ("inference-profiler", "Inference Profiler"),
+        let id = "inference-profiler";
+        let name = "Inference Profiler";
+        test_support::write_item(
+            &core,
+            LibraryKind::Agent,
+            id,
+            &format!(
+                "---\nname: {name}\ndescription: System worker\nsystem: true\n---\nCore worker"
+            ),
+        );
+        for reference in [
+            id.into(),
+            name.into(),
+            format!("cairn://packs/core/agents/{id}"),
         ] {
-            test_support::write_item(
-                &core,
-                LibraryKind::Agent,
-                id,
-                &format!(
-                    "---\nname: {name}\ndescription: System worker\nsystem: true\n---\nCore worker"
-                ),
-            );
-            for reference in [
-                id.into(),
-                name.into(),
-                format!("cairn://packs/core/agents/{id}"),
-            ] {
-                payload.subagent_type = reference;
-                let task = resolve_task_agent_config(&orch, &parent, None, &payload)
-                    .await
-                    .map(|_| ());
-                let call = prepare_call_run(
-                    &orch,
-                    CreateCallRunInput {
-                        parent_job_id: parent.job_id.clone(),
-                        execution_id: parent.execution_id.clone(),
-                        subagent_type: payload.subagent_type.clone(),
-                        description: payload.description.clone(),
-                        prompt: payload.prompt.clone(),
-                        models: None,
-                        output_contract:
-                            crate::execution::delegation::resolve_delegated_output_contract(None)
-                                .unwrap(),
-                        branch_policy: Default::default(),
-                        label: None,
-                        phase: None,
-                        parent_tool_use_id: None,
-                        task_index: None,
-                        workflow_journal_link: None,
-                    },
-                )
+            payload.subagent_type = reference;
+            let task = resolve_task_agent_config(&orch, &parent, None, &payload)
+                .await
                 .map(|_| ());
-                let child = crate::execution::jobs::create_child_task(
-                    &orch,
-                    crate::execution::jobs::CreateChildTaskInput {
-                        parent_job_id: parent.job_id.clone(),
-                        subagent_type: payload.subagent_type.clone(),
-                        description: payload.description.clone(),
-                        prompt: payload.prompt.clone(),
-                        models: None,
-                    },
-                )
-                .map(|_| ());
-                for (path, result) in [("task", task), ("call", call), ("cross-node task", child)] {
-                    assert_eq!(
-                        result.unwrap_err(),
-                        format!("Agent '{id}' is a system agent and cannot be delegated to"),
-                        "{path}: {}",
-                        payload.subagent_type
-                    );
-                }
+            let call = prepare_call_run(
+                &orch,
+                CreateCallRunInput {
+                    parent_job_id: parent.job_id.clone(),
+                    execution_id: parent.execution_id.clone(),
+                    subagent_type: payload.subagent_type.clone(),
+                    description: payload.description.clone(),
+                    prompt: payload.prompt.clone(),
+                    models: None,
+                    output_contract:
+                        crate::execution::delegation::resolve_delegated_output_contract(None)
+                            .unwrap(),
+                    branch_policy: Default::default(),
+                    label: None,
+                    phase: None,
+                    parent_tool_use_id: None,
+                    task_index: None,
+                    workflow_journal_link: None,
+                },
+            )
+            .map(|_| ());
+            let child = crate::execution::jobs::create_child_task(
+                &orch,
+                crate::execution::jobs::CreateChildTaskInput {
+                    parent_job_id: parent.job_id.clone(),
+                    subagent_type: payload.subagent_type.clone(),
+                    description: payload.description.clone(),
+                    prompt: payload.prompt.clone(),
+                    models: None,
+                },
+            )
+            .map(|_| ());
+            for (path, result) in [("task", task), ("call", call), ("cross-node task", child)] {
+                assert_eq!(
+                    result.unwrap_err(),
+                    format!("Agent '{id}' is a system agent and cannot be delegated to"),
+                    "{path}: {}",
+                    payload.subagent_type
+                );
             }
         }
         let prompt =
@@ -2111,7 +2108,6 @@ pub mod unstarted_child_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Available Agents"), "{text}");
-        assert!(!text.contains("Queue fix"));
         assert!(!text.contains("Inference Profiler"));
     }
 

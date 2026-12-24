@@ -280,7 +280,7 @@ address given.
 | Wake reasons | `.../NODE/wakes` | Never: Wake records hold scheduling metadata and SQL conditions. |
 | REPL exchanges | `.../NODE/repl/SLUG` | Never: Exchanges hold code and output, while the transcript holds the prose. |
 | Inbound channel text | `cairn://channels/P/C` | Never: External sender text is excluded until channels has a visibility rule. |
-| Operator messages | `cairn://operator/messages/N` | Never: The table is unused. |
+| Operator messages | the operator transport conversation | Never: Historical rows are retained for export and attribution of old sends and replies. |
 | Inference draft rationale | `cairn://inference/...` | Never: Machine-generated rationale has no rendering address. |
 | Attachments and images | `cairn://p/P/N/images/K` | Never: Names and hashes do not describe the images, which are read at their issue address. |
 | Tenet revisions | `cairn://p/P/tenets/N?revision=R` | Never: the revision in force is the tenet's own indexed text, and earlier revisions are its history, read at the tenet. |

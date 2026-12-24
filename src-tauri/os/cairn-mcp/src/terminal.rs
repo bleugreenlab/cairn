@@ -5607,7 +5607,6 @@ mod terminal_finalize_tests {
                 clone_source: None,
             },
             seeded_from: None,
-            sticky_until_unix_ms: None,
         }
     }
 
@@ -10456,7 +10455,6 @@ pub mod terminal_testing {
             }),
             occupancy: CellOccupancy::default(),
             seeded_from: None,
-            sticky_until_unix_ms: None,
         }
     }
     pub fn attach_answering_executor(

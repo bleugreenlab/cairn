@@ -148,31 +148,32 @@ fn parses_and_roundtrips_the_operator() {
     assert_eq!(operator.kind(), ResourceKind::Operator);
     assert_eq!(operator.project(), None);
 
-    let message = CairnResource::OperatorMessage { id: "12".into() };
-    let uri = build_operator_message_uri(12);
-    assert_eq!(uri, "cairn://operator/messages/12");
-    assert_eq!(parse_uri(&uri), Some(message.clone()));
-    assert_eq!(message.to_uri(), uri);
-    assert_eq!(message.kind(), ResourceKind::OperatorMessage);
-    assert_eq!(
-        message.label(&LabelContext::default()),
-        "Message to operator 12"
-    );
-    let legacy = "cairn://operator/messages/0193a5e2-7c1d-7b1e-9f3a-5d2c8e4b6a10";
-    let parsed = parse_uri(legacy).unwrap();
-    assert_eq!(parsed.to_uri(), legacy);
-    assert_eq!(
-        parsed.label(&LabelContext::default()),
-        "Message to operator 0193a5e2"
-    );
-    assert_eq!(parse_uri("cairn://operator/messages"), None);
+    for (provider, label) in [("imessage", "iMessage"), ("telegram", "Telegram")] {
+        let transport = CairnResource::OperatorTransport {
+            provider: provider.into(),
+        };
+        let uri = format!("cairn://operator/{provider}");
+        assert_eq!(parse_uri(&uri), Some(transport.clone()));
+        assert_eq!(transport.to_uri(), uri);
+        assert_eq!(transport.kind(), ResourceKind::OperatorTransport);
+        assert_eq!(transport.project(), None);
+        assert_eq!(
+            transport.label(&LabelContext::default()),
+            format!("Operator · {label}")
+        );
+    }
 
-    assert_eq!(
-        parse_uri("cairn://channels/app"),
-        Some(CairnResource::ChannelsProvider {
-            provider: "app".into()
-        })
-    );
+    for uri in [
+        "cairn://operator/app",
+        "cairn://operator/discord",
+        "cairn://operator/telegram/chat",
+        "cairn://operator/messages",
+        "cairn://operator/messages/12",
+        "cairn://channels/app",
+        "cairn://channels/app/chat",
+    ] {
+        assert_eq!(parse_uri(uri), None, "{uri}");
+    }
 }
 
 #[test]

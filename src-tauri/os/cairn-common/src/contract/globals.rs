@@ -58,28 +58,18 @@ pub(crate) const CHANNELS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::Channels,
     uri_template: "cairn://channels",
     name: "Channels",
-    description: "The channel providers, one row each: the in-app channel (`app`, whose conversations are the operator's own messages at cairn://operator) and the external transports (iMessage, Telegram), each with whether it is enabled, its runtime health and detail, the operator's purpose line for it, operator presence (for iMessage, the presence its local probe reads), when the operator last wrote on it, and a link to its conversations at cairn://channels/{provider}. The purpose is the line an agent reads to decide which provider a message belongs on. An Unaddressed text section says where bare phone text goes (its native reply-to, else the last sender on the transport, else the configured default project's oldest open thread) and shows the fallback when one is available. Only the verified desktop operator may patch {provider, purpose} or {defaultProject}; an agent's or any run-less caller's patch is refused.",
+    description: "iMessage and Telegram configuration and live health, with links to conversations and operator transports. Unaddressed text follows a native reply or goes to the last sender, with the default project used only when no send exists.",
     read_projections: NO_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
-    mutations: &[
-        MutationSpec {
-            mode: ChangeMode::Patch,
-            required: &[CHANNEL_PROVIDER, CHANNEL_PURPOSE],
-            optional: &[],
-            authority: Authority::OperatorOnly,
-            label: "set a provider's purpose",
-            example: "write({changes:[{target:\"cairn://channels\",mode:\"patch\",payload:{provider:\"telegram\",purpose:\"urgent: reaches the operator's phone\"}}]})",
-        },
-        MutationSpec {
-            mode: ChangeMode::Patch,
-            required: &[CHANNEL_DEFAULT_PROJECT],
-            optional: &[],
-            authority: Authority::OperatorOnly,
-            label: "set the default project whose oldest open thread takes unaddressed phone text",
-            example: "write({changes:[{target:\"cairn://channels\",mode:\"patch\",payload:{defaultProject:\"cairn\"}}]})",
-        },
-    ],
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[CHANNEL_DEFAULT_PROJECT],
+        optional: &[],
+        authority: Authority::OperatorOnly,
+        label: "set the default project whose oldest open thread takes unaddressed phone text",
+        example: "write({changes:[{target:\"cairn://channels\",mode:\"patch\",payload:{defaultProject:\"cairn\"}}]})",
+    }],
 };
 
 pub(crate) const CHANNELS_PROVIDER_CONTRACT: ResourceContract = ResourceContract {
@@ -100,7 +90,7 @@ pub(crate) const CHANNELS_CONVERSATION_CONTRACT: ResourceContract = ResourceCont
     kind: ResourceKind::ChannelsConversation,
     uri_template: "cairn://channels/{provider}/{conversation}",
     name: "Channel conversation",
-    description: "One conversation the reader can reach: a header (label, provider address, binding, target, provider health, the send affordance) and then its messages oldest first, inbound and outbound interleaved, each with its Cairn id. An inbound message shows its sender, text, the address it opened with, and what the router did: delivered to a target, logged for routes (with each route firing, its outcome, and the acknowledgement it sent), or rejected with a reason. An outbound message shows its sender (a thread, a route, or Cairn), kind, text, and delivery state: pending, deferred for operator presence, sent, failed with its attempt count and next retry, resolved, or expired. A Telegram conversation is cairn://channels/telegram/CHAT_ID and iMessage's cairn://channels/imessage/HANDLE. Append {content, replyTo?} to send plain text under the sender's attribution; replyTo is a Cairn message id this view shows and sends a native reply where the provider has one (an outbound line then reads `reply to ID`, and `sent plainly` when the provider has none). A reply to the sent message routes back to the sending thread, or to the sending node's issue.",
+    description: "One conversation the reader can reach: a header (label, provider address, binding, target, provider health, the send affordance) and then its messages oldest first, inbound and outbound interleaved, each with its Cairn id. An inbound message shows its sender, text, the address it opened with, and what the router did: delivered to a target, logged for routes (with each route firing, its outcome, and the acknowledgement it sent), or rejected with a reason. An outbound message shows its sender (a thread, a route, or Cairn), kind, text, and delivery state: pending, sent, failed with its attempt count and next retry, resolved, or expired. A Telegram conversation is cairn://channels/telegram/CHAT_ID and iMessage's cairn://channels/imessage/HANDLE. Append {content, replyTo?} to send plain text under the sender's attribution; replyTo is a Cairn message id this view shows and sends a native reply where the provider has one (an outbound line then reads `reply to ID`, and `sent plainly` when the provider has none). A reply to the sent message routes back to the sending thread, or to the sending node's issue.",
     read_projections: &[
         ProjectionSpec { key: "since", values: "epoch seconds; messages at or after" },
         ProjectionSpec { key: "limit", values: "N newest messages (default 50, max 500)" },

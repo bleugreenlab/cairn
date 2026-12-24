@@ -2127,7 +2127,7 @@ async fn finish_lease(
     orch: &Orchestrator,
     batch: PlannedCheckBatchRequest,
 ) -> Result<LeaseRan, String> {
-    let mut outcome = submit_regeneration_lease(orch, batch, None)
+    let mut outcome = submit_regeneration_lease(orch, batch)
         .await
         .map_err(|error| format!("the batch could not be submitted: {error}"))?;
     let mut ending = |index: usize| match outcome.results.remove(&index) {

@@ -120,25 +120,28 @@ impl PlacementProfile {
     }
 }
 
-fn placement_work_classes() -> [PlacementWorkClass; 6] {
+fn placement_work_classes() -> [PlacementWorkClass; 5] {
     PlacementWorkClass::ALL
 }
 
-// WHY: a profile saved before merge-queue lanes existed names no MergeQueue
-// route, so it inherits the ReviewChecks stance those lanes were placed as.
 fn deserialize_routes<'de, D>(
     deserializer: D,
 ) -> Result<BTreeMap<PlacementWorkClass, PlacementStance>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let mut routes = BTreeMap::<PlacementWorkClass, PlacementStance>::deserialize(deserializer)?;
-    if let Some(review) = routes.get(&PlacementWorkClass::ReviewChecks).copied() {
-        routes
-            .entry(PlacementWorkClass::MergeQueue)
-            .or_insert(review);
-    }
-    Ok(routes)
+    use serde::de::{Error, IntoDeserializer};
+
+    let mut routes = BTreeMap::<String, PlacementStance>::deserialize(deserializer)?;
+    routes.remove("mergeQueue");
+    routes
+        .into_iter()
+        .map(|(class, stance)| {
+            PlacementWorkClass::deserialize(class.into_deserializer())
+                .map(|class| (class, stance))
+                .map_err(|error: serde::de::value::Error| D::Error::custom(error))
+        })
+        .collect()
 }
 
 const DEFAULT_PREFERENCE_WINDOW_SECONDS: u64 = 30;
@@ -167,16 +170,15 @@ pub fn built_in_placement_profiles() -> BTreeMap<String, PlacementProfile> {
                 PlacementWorkClass::Services => PlacementStance::LocalFirst,
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
-                | PlacementWorkClass::MergeQueue
                 | PlacementWorkClass::AgentSessions
                 | PlacementWorkClass::DevInstances => PlacementStance::Any,
             }),
         ),
         (INTERACTIVE_PLACEMENT_PROFILE.to_string(), {
             let mut profile = profile_with_routes(30, |class| match class {
-                PlacementWorkClass::ReviewChecks
-                | PlacementWorkClass::WriteChecks
-                | PlacementWorkClass::MergeQueue => PlacementStance::RemoteFirst,
+                PlacementWorkClass::ReviewChecks | PlacementWorkClass::WriteChecks => {
+                    PlacementStance::RemoteFirst
+                }
                 PlacementWorkClass::AgentSessions | PlacementWorkClass::Services => {
                     PlacementStance::LocalFirst
                 }
@@ -201,7 +203,6 @@ pub fn built_in_placement_profiles() -> BTreeMap<String, PlacementProfile> {
                 PlacementWorkClass::Services => PlacementStance::LocalFirst,
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
-                | PlacementWorkClass::MergeQueue
                 | PlacementWorkClass::AgentSessions
                 | PlacementWorkClass::DevInstances => PlacementStance::RemoteFirst,
             }),

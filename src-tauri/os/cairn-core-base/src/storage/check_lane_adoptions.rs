@@ -1,3 +1,5 @@
+pub const RETIRED_CANDIDATE_CADENCE: &str = "merge_queue";
+
 use super::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Row};
 
@@ -211,10 +213,7 @@ impl Waiter {
     }
 
     pub fn is_request_adopter(&self) -> bool {
-        matches!(
-            self.consumer.as_str(),
-            "requested" | "write" | "merge_queue"
-        ) && self.owns_adoption()
+        matches!(self.consumer.as_str(), "requested" | "write") && self.owns_adoption()
     }
 
     fn owns_adoption(&self) -> bool {

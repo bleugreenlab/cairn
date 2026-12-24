@@ -1878,8 +1878,8 @@ edges: []
                 include_str!("../tests/fixtures/legacy-recipes/chore.yaml"),
             ),
             (
-                "queue-fix",
-                include_str!("../tests/fixtures/legacy-recipes/queue-fix.yaml"),
+                "inference-generate",
+                include_str!("../tests/fixtures/legacy-recipes/inference-generate.yaml"),
             ),
             (
                 "coordinator",

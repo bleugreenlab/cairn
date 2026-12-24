@@ -45,17 +45,9 @@ pub struct PlacementDemand {
     selector: Option<ExecutorSelector>,
     pinned_executor_id: Option<String>,
     avoided_executor_ids: BTreeSet<String>,
-    merge_queue_lane: Option<String>,
 }
 
 impl PlacementDemand {
-    pub fn of_merge_queue_attempt(request: &CellRequest) -> Self {
-        Self {
-            merge_queue_lane: Some(request.request_id.clone()),
-            ..Self::of(request)
-        }
-    }
-
     pub fn of(request: &CellRequest) -> Self {
         Self {
             verdict_platforms: request
@@ -70,9 +62,6 @@ impl PlacementDemand {
                 .filter(|selector| !selector.is_empty()),
             pinned_executor_id: request.pinned_executor_id.clone(),
             avoided_executor_ids: request.avoided_executor_ids.iter().cloned().collect(),
-            merge_queue_lane: (request.placement_work_class
-                == cairn_common::executor_protocol::PlacementWorkClass::MergeQueue)
-                .then(|| request.affinity_key.clone().unwrap_or_default()),
         }
     }
 
@@ -90,13 +79,11 @@ impl PlacementDemand {
             (None, Some(_)) => false,
             (Some(held), Some(wanted)) => selector_meets(held, wanted),
         };
-        let merge_queue = self.merge_queue_lane == wanted.merge_queue_lane;
         platforms
             && self.cross_targets.is_subset(&wanted.cross_targets)
             && pinned
             && avoided
             && selector
-            && merge_queue
     }
 }
 

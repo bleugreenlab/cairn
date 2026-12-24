@@ -1150,21 +1150,34 @@ esac
     std::fs::write(ws.join("change.txt"), "repair\n").unwrap();
     jj::seal(&jj::environment(&bin, &config), &ws, "repair", None).unwrap();
     use cairn_core::internal::execution::actions::{complete_action_run, execute_action_node};
-    use cairn_core::models::{
-        ExecutionSettings, ExecutionSnapshot, RecipeDefinition, SystemWorker,
-    };
-    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(include_str!(
-        "../../../../packs/core/recipes/queue-fix.yaml"
-    ))
+    use cairn_core::models::{ExecutionSettings, ExecutionSnapshot, RecipeDefinition};
+    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(
+        r#"cairnVersion: 1
+name: Branch follow-up
+execution:
+  deliver:
+    pr: true
+    artifact:
+      artifact: repair-result
+      confirm: false
+      schema:
+        type: object
+        required: [outcome, reason]
+        properties:
+          outcome: {type: string, enum: [repaired, declined]}
+          reason: {type: string}
+  plan: false
+  review: {rounds: 1}
+  team: false
+"#,
+    )
     .unwrap() else {
-        panic!("queue fix must be an execution preset");
+        panic!("expected an execution preset");
     };
     let settings = ExecutionSettings::default()
         .resolve(&preset.execution)
         .unwrap();
-    let recipe = preset
-        .compile(&settings, Some(SystemWorker::QueueFix))
-        .unwrap();
+    let recipe = preset.compile(&settings, None).unwrap();
     let json = text_column(
         db,
         "SELECT snapshot FROM executions WHERE id = ?1",
@@ -1209,7 +1222,7 @@ esac
     db.execute(
         "INSERT INTO artifacts (id, job_id, artifact_type, output_name, data, version,
                                 confirmed, written_at_commit, created_at, updated_at)
-         VALUES ('repair-result', ?1, 'queue-fix-result', 'queue-fix-result', ?2, 1, 1, ?4, 1, 1),
+         VALUES ('repair-result', ?1, 'repair-result', 'repair-result', ?2, 1, 1, ?4, 1, 1),
                 ('repair-prose', ?1, 'create-pr', 'create-pr', ?3, 1, 1, ?4, 1, 1)",
         params![
             repair.as_str(),

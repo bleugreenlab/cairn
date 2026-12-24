@@ -32,10 +32,6 @@ pub enum HeadOfLine {
         lane: String,
         link: FixLink,
     },
-    QueueFix {
-        entry_id: String,
-        fix_round: i64,
-    },
 }
 
 impl HeadOfLine {
@@ -53,10 +49,6 @@ impl HeadOfLine {
                 };
                 format!("fixes main {what} {incident} ({lane})")
             }
-            Self::QueueFix { fix_round, .. } => format!(
-                "queue-fix repair, round {}, of an ejected merge-queue head",
-                fix_round + 1
-            ),
         }
     }
 
@@ -71,9 +63,8 @@ impl HeadOfLine {
             .flatten()
     }
 
-    fn precedence(&self) -> (u8, u8, i64, String) {
+    fn precedence(&self) -> (u8, i64, String) {
         match self {
-            Self::QueueFix { entry_id, .. } => (0, 0, 0, entry_id.clone()),
             Self::MainBreakFix {
                 incident,
                 class,
@@ -89,7 +80,7 @@ impl HeadOfLine {
                     BreakClass::CompileBreak => 0,
                     BreakClass::NoVerdict => 1,
                 };
-                (1, class, number, lane.clone())
+                (class, number, lane.clone())
             }
         }
     }

@@ -1493,16 +1493,14 @@ impl<H: Send + 'static> crate::runtime::FleetRuntime<H> {
             },
             || self.protected_check_claims(executor_id),
             |key| {
-                self.confirm_merge_queue_attempt(key, Some(executor_id));
                 self.operator_witnessed_absence(executor_id, key);
                 self.account_witnessed_check_absence(executor_id, generation, key);
             },
             |protected, absent| {
                 let mut registry = self.purposes.lock().unwrap();
-                let merge_queue = registry.merge_queue_attempts();
                 let settled = registry.settle_on_machine(executor_id, |key, placement| {
                     placement.generation == generation && !placement.awaiting_post_boot_account
-                        && absent.contains(key) && (!protected.contains(key) || merge_queue.contains(key))
+                        && absent.contains(key) && !protected.contains(key)
                 });
                 self.note_purpose_settlements(&settled, "the machine's ordered same-generation report no longer lists its witnessed grant");
             },

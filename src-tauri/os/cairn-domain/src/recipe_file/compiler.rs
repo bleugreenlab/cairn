@@ -5,16 +5,14 @@ use serde_json::{json, Value};
 #[derive(Clone, Copy)]
 pub enum SystemWorker {
     InferenceProfiler,
-    QueueFix,
 }
 
 impl SystemWorker {
-    pub const ALL: [Self; 2] = [Self::InferenceProfiler, Self::QueueFix];
+    pub const ALL: [Self; 1] = [Self::InferenceProfiler];
 
     pub fn agent_id(self) -> &'static str {
         match self {
             Self::InferenceProfiler => "inference-profiler",
-            Self::QueueFix => "queue-fix",
         }
     }
 }
@@ -32,7 +30,6 @@ impl ExecutionPresetFile {
             Some(worker @ SystemWorker::InferenceProfiler) => {
                 ("profiler-1", "Profiler", worker.agent_id())
             }
-            Some(worker @ SystemWorker::QueueFix) => ("builder-1", "Queue fix", worker.agent_id()),
             None if settings.team => ("lead-1", "Lead", "lead"),
             None => ("builder-1", "Builder", "build"),
         };
@@ -149,7 +146,6 @@ impl ExecutionPresetFile {
         let artifact_id = artifact.map(|artifact| {
             let (id, label) = match system {
                 Some(SystemWorker::InferenceProfiler) => ("profile-1", "Profile"),
-                Some(SystemWorker::QueueFix) => ("result-1", "Queue-fix result"),
                 _ if artifact.artifact == "report" => ("report-1", "Report"),
                 _ => ("delivery-1", "Delivery"),
             };
@@ -367,11 +363,6 @@ mod tests {
                 include_str!("../../../../packs/core/recipes/inference-generate.yaml"),
                 Some(SystemWorker::InferenceProfiler),
                 "inference-profiler",
-            ),
-            (
-                include_str!("../../../../packs/core/recipes/queue-fix.yaml"),
-                Some(SystemWorker::QueueFix),
-                "queue-fix",
             ),
             (
                 include_str!("../../tests/fixtures/autoresearch.yaml"),

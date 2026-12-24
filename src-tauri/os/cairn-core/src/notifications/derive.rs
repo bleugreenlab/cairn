@@ -219,53 +219,6 @@ pub(super) async fn attach_headlines(
     }
 }
 
-pub(super) async fn operator_messages(
-    local: &LocalDb,
-    project: &ProjectRef,
-    since: i64,
-) -> Result<Vec<OperatorNotification>, String> {
-    let mut entries = Vec::new();
-    for message in crate::operator::messages::waiting(local, &project.id, since).await? {
-        let uri = message.uri();
-        let mut entry = entry(
-            project,
-            format!("operator_message:{}", message.id),
-            NotificationKind::OperatorMessage,
-            message.created_at,
-            message.content.clone(),
-            uri.clone(),
-            message.answered_at,
-            Some(NotificationAction::Reply {
-                message: uri,
-                default_text: message.default_text.clone().unwrap_or_default(),
-            }),
-        );
-        entry.headline = linked_headline(local, &message).await;
-        entries.push(entry);
-    }
-    Ok(entries)
-}
-
-async fn linked_headline(
-    db: &LocalDb,
-    message: &crate::operator::Message,
-) -> Option<crate::threads::headlines::HeadlineAbout> {
-    let (uri, thread_id, row_id) = (
-        message.headline.clone()?,
-        message.headline_thread_id.as_deref()?,
-        message.headline_row_id?,
-    );
-    let line = db
-        .query_opt_text(
-            "SELECT line FROM thread_headlines WHERE thread_id = ?1 AND id = ?2",
-            params![thread_id.to_string(), row_id],
-        )
-        .await
-        .ok()
-        .flatten()?;
-    Some(crate::threads::headlines::HeadlineAbout { line, uri })
-}
-
 pub(super) fn first_question(questions: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(questions).ok()?;
     let list = value

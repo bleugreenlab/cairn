@@ -7,7 +7,6 @@ pub enum Numbered {
     CheckRequest,
     CheckObservation,
     Message,
-    OperatorMessage,
     OperatorRequest,
     RunBatch,
 }
@@ -18,7 +17,6 @@ impl Numbered {
             Self::CheckRequest => "check_requests",
             Self::CheckObservation => "check_result_observations",
             Self::Message => "messages",
-            Self::OperatorMessage => "operator_messages",
             Self::OperatorRequest => "requests",
             Self::RunBatch => "run_batch_requests",
         }
@@ -36,7 +34,6 @@ impl Numbered {
             Self::CheckRequest => "check_request",
             Self::CheckObservation => "check_observation",
             Self::Message => "message",
-            Self::OperatorMessage => "operator_message",
             Self::OperatorRequest => "operator_request",
             Self::RunBatch => "run_batch",
         }
@@ -46,7 +43,7 @@ impl Numbered {
         match self {
             Self::CheckRequest | Self::CheckObservation => Some("project_id"),
             Self::RunBatch => Some("job_id"),
-            Self::Message | Self::OperatorMessage | Self::OperatorRequest => None,
+            Self::Message | Self::OperatorRequest => None,
         }
     }
 
@@ -56,7 +53,6 @@ impl Numbered {
             Self::CheckRequest => &steps::CHECK_REQUEST_BY_NUMBER,
             Self::CheckObservation => &steps::CHECK_OBSERVATION_BY_NUMBER,
             Self::Message => &steps::MESSAGE_BY_NUMBER,
-            Self::OperatorMessage => &steps::OPERATOR_MESSAGE_BY_NUMBER,
             Self::OperatorRequest => &steps::OPERATOR_REQUEST_BY_NUMBER,
             Self::RunBatch => &steps::RUN_BATCH_BY_NUMBER,
         }
@@ -67,7 +63,6 @@ impl Numbered {
             Self::CheckRequest => "check request",
             Self::CheckObservation => "check observation",
             Self::Message => "message",
-            Self::OperatorMessage => "operator message",
             Self::OperatorRequest => "operator request",
             Self::RunBatch => "run batch",
         }

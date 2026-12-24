@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-const PROVIDERS: [&str; 3] = ["app", "imessage", "telegram"];
+const PROVIDERS: [&str; 2] = ["imessage", "telegram"];
 const TOKENS: [(&str, &str, &str); 1] = [("telegram", "channel/telegram", "telegramToken")];
 
 fn token_info(provider: &str) -> Result<(&'static str, &'static str), String> {
@@ -72,13 +72,6 @@ fn safe_value(value: &Value) -> Result<(), String> {
     }
 }
 
-pub fn normalize_purpose(purpose: Option<&str>) -> Result<Option<&str>, String> {
-    if let Some(purpose) = purpose {
-        safe_text(purpose)?;
-    }
-    Ok(purpose.map(str::trim).filter(|s| !s.is_empty()))
-}
-
 fn write_provider_fields(
     document: &mut serde_yaml::Mapping,
     provider: &str,
@@ -107,22 +100,6 @@ fn write_provider_fields(
         }
     }
     Ok(())
-}
-
-pub fn set_purpose(
-    orch: &Orchestrator,
-    provider: &str,
-    purpose: Option<&str>,
-) -> Result<(), String> {
-    if !PROVIDERS.contains(&provider) {
-        return Err("Unknown channel provider".into());
-    }
-    let fields = BTreeMap::from([("purpose".into(), json!(normalize_purpose(purpose)?))]);
-    settings::mutate_workspace_settings(
-        &orch.config_dir,
-        &format!("channels: {provider} purpose"),
-        |root| write_provider_fields(root, provider, &fields),
-    )
 }
 
 pub fn restart(provider: &str) {
@@ -226,7 +203,6 @@ enum TokenChange {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ChannelIntent {
-    app: BTreeMap<String, Value>,
     imessage: BTreeMap<String, Value>,
     telegram: BTreeMap<String, Value>,
 }
@@ -249,24 +225,16 @@ pub struct SettingsCandidate {
 
 fn allowed_field(provider: &str, key: &str) -> bool {
     match key {
-        "purpose" => true,
-        "enabled" | "allowFrom" => provider != "app",
+        "enabled" | "allowFrom" => true,
         "to" | "executor" => provider == "imessage",
         "chatId" => provider == "telegram",
         _ => false,
     }
 }
 
-fn normalize_field(key: &str, value: &mut Value) -> Result<(), String> {
+fn validate_field(key: &str, value: &Value) -> Result<(), String> {
     safe_value(value)?;
     let valid = match key {
-        "purpose" => {
-            if !value.is_null() && !value.is_string() {
-                return Err("Channel purpose must be text or null".into());
-            }
-            *value = json!(normalize_purpose(value.as_str())?);
-            true
-        }
         "executor" => value.is_null() || value.is_string(),
         "chatId" | "to" => value.is_string(),
         "enabled" => value.is_boolean(),
@@ -283,7 +251,6 @@ fn normalize_field(key: &str, value: &mut Value) -> Result<(), String> {
 fn widens(key: &str, old: &Value, new: &Value) -> bool {
     match key {
         "enabled" => new == &Value::Bool(true),
-        "purpose" => old.as_str().is_none_or(|s| s.trim().is_empty()) && new.is_string(),
         "allowFrom" => new.as_array().is_some_and(|ids| {
             ids.iter()
                 .any(|id| !old.as_array().is_some_and(|old| old.contains(id)))
@@ -338,7 +305,7 @@ impl SettingsCandidate {
         }
         safe_value(&value)?;
         let intent: ChannelIntent = serde_json::from_value(value)
-            .map_err(|_| "Expected a channel patch keyed by app, imessage or telegram")?;
+            .map_err(|_| "Expected a channel patch keyed by imessage or telegram")?;
         let mut candidate = Self {
             value: json!({}),
             from_digest: digest,
@@ -351,10 +318,9 @@ impl SettingsCandidate {
             next: before.clone(),
             restarts: BTreeSet::new(),
         };
-        for (provider, mut fields) in
-            PROVIDERS
-                .into_iter()
-                .zip([intent.app, intent.imessage, intent.telegram])
+        for (provider, mut fields) in PROVIDERS
+            .into_iter()
+            .zip([intent.imessage, intent.telegram])
         {
             let mut normalized = serde_json::Map::new();
             let mut widens_reach = false;
@@ -390,11 +356,11 @@ impl SettingsCandidate {
                 candidate.tokens.insert(provider, change);
                 candidate.restarts.insert(provider);
             }
-            for (key, mut value) in fields {
+            for (key, value) in fields {
                 if !allowed_field(provider, &key) {
                     return Err(format!("Unknown {provider} channel field: {key}"));
                 }
-                normalize_field(&key, &mut value)?;
+                validate_field(&key, &value)?;
                 normalized.insert(key.clone(), value.clone());
                 let old = &before[provider][&key];
                 if *old == value {
@@ -407,9 +373,7 @@ impl SettingsCandidate {
                     (!value.is_null()).then(|| value.clone()),
                 ));
                 candidate.next[provider][&key] = value.clone();
-                if key != "purpose" {
-                    candidate.restarts.insert(provider);
-                }
+                candidate.restarts.insert(provider);
                 candidate
                     .fields
                     .entry(provider)
@@ -512,7 +476,7 @@ impl SettingsCandidate {
                     let config = if candidate.fields.is_empty() {
                         "No channel settings changed."
                     } else {
-                        "Channel settings (including any purpose changes) were saved."
+                        "Channel settings were saved."
                     };
                     let previous = if settled.is_empty() {
                         "No earlier token operation settled.".into()
@@ -559,7 +523,7 @@ mod tests {
         assert!(SettingsCandidate::build(
             after,
             changed_digest,
-            json!({"telegram":{"purpose":"my phone"}}),
+            json!({"telegram":{"allowFrom":["456"]}}),
             Some(&digest)
         )
         .is_err());
@@ -572,30 +536,30 @@ mod tests {
     #[test]
     fn channel_intent_keeps_secrets_out_and_distinguishes_reach_expansion() {
         let current = json!({
-            "app": {"purpose": "ordinary"},
             "imessage": {"enabled":true},
             "telegram": {"enabled":true,"tokenPresent":true}
         });
         let build = |patch| {
             SettingsCandidate::build(current.clone(), "baseline".into(), patch, Some("baseline"))
         };
-        let reduced = build(
-            json!({"app":{"purpose":"reworded"}, "telegram":{"enabled":false,"token":"delete"}}),
-        )
-        .unwrap();
+        let reduced = build(json!({"telegram":{"enabled":false,"token":"delete"}})).unwrap();
         assert!(!reduced.requires_luv);
         assert!(reduced.secret_slots.is_empty());
         assert!(reduced
             .consequences
             .iter()
             .any(|line| line.contains("offline")));
-        let widened = build(json!({"telegram":{"purpose":"my phone","token":"replace","chatId":"123","allowFrom":["456"]}})).unwrap();
+        let widened =
+            build(json!({"telegram":{"token":"replace","chatId":"123","allowFrom":["456"]}}))
+                .unwrap();
         assert!(widened.requires_luv);
         assert_eq!(widened.secret_slots, ["telegramToken"]);
         assert_eq!(widened.restarts.len(), 1);
         for invalid in [
             json!({"telegram":{"token":"sentinel-secret"}}),
-            json!({"telegram":{"purpose":"\u{202e}spoof"}}),
+            json!({"telegram":{"purpose":"old purpose"}}),
+            json!({"app":{"purpose":"old purpose"}}),
+            json!({"telegram":{"chatId":"\u{202e}spoof"}}),
             json!({"imessage":{"token":"set"}}),
             json!({"relay":{"enabled":true}}),
             json!({"imessage":{"inboundPolicy":"bounded"}}),

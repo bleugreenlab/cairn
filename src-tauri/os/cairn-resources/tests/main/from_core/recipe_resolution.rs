@@ -79,11 +79,109 @@ mod doors {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_unfinished_queue_fix_execution_stays_readable_and_stoppable() {
+        use cairn_core::internal::orchestrator::lifecycle::{operator_stop_job, StopOrigin};
+        use cairn_resources::testing::produce_cairn_resource;
+
+        let env = env("historical-queue-fix.db").await;
+        let snapshot = r#"{
+            "recipe": {
+                "id": "queue-fix", "name": "Queue fix", "trigger": "manual",
+                "nodes": [{
+                    "id": "builder-1", "nodeType": "agent", "name": "Queue fix",
+                    "position": {"x": 0, "y": 0},
+                    "agentConfig": {"agentConfigId": "queue-fix"}
+                }],
+                "edges": []
+            },
+            "agents": {
+                "queue-fix": {
+                    "id": "queue-fix", "name": "Queue fix",
+                    "description": "Repair the existing branch",
+                    "prompt": "Repair the checked-in head."
+                }
+            },
+            "skills": {},
+            "triggerContext": {"issueId": "i1", "projectId": "p", "triggerType": "manual"},
+            "adoptedBranch": "feature",
+            "createdAt": 1
+        }"#;
+        env.db
+            .execute(
+                "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
+                   VALUES('legacy-repair', 'queue-fix', 'i1', 'p', 'running', 1, 1, ?1)",
+                (snapshot,),
+            )
+            .await
+            .unwrap();
+        env.db
+            .execute_script(
+                r#"INSERT INTO jobs(id, execution_id, recipe_node_id, project_id, issue_id,
+                                     node_name, agent_config_id, status, uri_segment, created_at, updated_at)
+                     VALUES('repair-job','legacy-repair','builder-1','p','i1','Queue fix','queue-fix',
+                            'running','builder',1,1);
+                   INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+                     VALUES('repair-session','repair-job','codex','old-session','open',1,1,1);
+                   INSERT INTO runs(id,project_id,issue_id,job_id,status,session_id,created_at,updated_at)
+                     VALUES('repair-run','p','i1','repair-job','complete','repair-session',1,1);
+                   INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,
+                                     created_at,ended_at,updated_at)
+                     VALUES('repair-turn','repair-session','repair-run','repair-job',1,
+                            'complete','initial',1,2,2);
+                   INSERT INTO turns(id,session_id,job_id,sequence,predecessor_id,state,start_reason,
+                                     created_at,updated_at)
+                     VALUES('repair-pending','repair-session','repair-job',2,'repair-turn',
+                            'pending','follow_up',3,3);
+                   INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at,turn_id)
+                     VALUES('repair-event','repair-run','repair-session',1,1,'user',
+                            '{"content":"Repair the ejected head."}',1,'repair-turn');
+                   UPDATE jobs SET current_session_id='repair-session', current_turn_id='repair-pending'
+                     WHERE id='repair-job';"#,
+            )
+            .await
+            .unwrap();
+
+        let request = McpCallbackRequest::default();
+        for (uri, expected) in [
+            (
+                "cairn://p/prj/1/executions/1",
+                "name: Queue fix (queue-fix)",
+            ),
+            (
+                "cairn://p/prj/1/executions/1",
+                "builder-1 [Agent] Queue fix agent=queue-fix",
+            ),
+            ("cairn://p/prj/1/executions/1", "### queue-fix"),
+            ("cairn://p/prj/1/1/builder", "1 turn · 1 run · 1 event"),
+            (
+                "cairn://p/prj/1/1/builder/chat/raw",
+                "Repair the ejected head.",
+            ),
+        ] {
+            let read = produce_cairn_resource(&env.orch, &request, uri).await;
+            assert!(read.content.contains(expected), "{uri}: {}", read.content);
+        }
+
+        operator_stop_job(&env.orch, "repair-job", StopOrigin::StopButton).unwrap();
+        assert_eq!(
+            text(&env, "SELECT state FROM turns WHERE id = 'repair-pending'").await,
+            "cancelled"
+        );
+        let chat =
+            produce_cairn_resource(&env.orch, &request, "cairn://p/prj/1/1/builder/chat/raw").await;
+        assert!(
+            chat.content.contains("Repair the ejected head."),
+            "{}",
+            chat.content
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn declarative_append_routes_freeze_provenance_and_reject_missing_skills_before_filing() {
         let env = env("execution-contract-append.db").await;
         let config = &env.orch.config_dir;
         std::fs::write(
-            config.join("recipes/queue-fix.yaml"),
+            config.join("recipes/inference-generate.yaml"),
             "cairnVersion: 1\nname: Workspace repair\nexecution: {deliver: none}",
         )
         .unwrap();
@@ -92,7 +190,7 @@ mod doors {
                 &env,
                 "cairn://p/prj/issues",
                 "append",
-                json!({"title":"Unauthorized repair","execution":{"recipe":"queue-fix"}}),
+                json!({"title":"Unauthorized repair","execution":{"recipe":"inference-generate"}}),
             )
             .await,
         );

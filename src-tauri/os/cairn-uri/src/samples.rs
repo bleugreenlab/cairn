@@ -634,7 +634,7 @@ resource_samples! {
     } => Parser,
     ProjectEventFeedback { project: "cairn".to_string() } => Parser,
     Operator {} => Parser,
-    OperatorMessage { id: "12".to_string() } => Parser,
+    OperatorTransport { provider: "imessage".to_string() } => Parser,
     Executors {} => Parser,
     Executor { name: "mac-mini".to_string() } => Parser,
     ExecutorLease { name: "mac-mini".to_string() } => Parser,

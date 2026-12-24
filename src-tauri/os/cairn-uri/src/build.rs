@@ -86,10 +86,6 @@ fn message_path(project: &str, segment: impl std::fmt::Display) -> String {
     format!("{}/{segment}", build_project_messages_uri(project))
 }
 
-fn operator_message_path(segment: impl std::fmt::Display) -> String {
-    format!("cairn://operator/messages/{segment}")
-}
-
 fn request_path(segment: impl std::fmt::Display) -> String {
     format!("cairn://requests/{segment}")
 }
@@ -275,10 +271,6 @@ pub fn build_project_messages_uri(project: &str) -> String {
 
 pub fn build_message_uri(project: &str, number: u64) -> String {
     message_path(project, number)
-}
-
-pub fn build_operator_message_uri(number: u64) -> String {
-    operator_message_path(number)
 }
 
 pub fn build_request_uri(number: u64) -> String {
@@ -2095,7 +2087,7 @@ impl CairnResource {
             }
             Self::ProjectEventFeedback { project } => build_project_event_feedback_uri(project),
             Self::Operator => "cairn://operator".to_string(),
-            Self::OperatorMessage { id } => operator_message_path(id),
+            Self::OperatorTransport { provider } => format!("cairn://operator/{provider}"),
             Self::Executors => "cairn://executors".to_string(),
             Self::Requests => "cairn://requests".to_string(),
             Self::Request { id } => request_path(id),

@@ -9,6 +9,30 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+fn work_class<E: serde::de::Error>(class: String) -> Result<PlacementWorkClass, E> {
+    use serde::de::IntoDeserializer;
+
+    match class.as_str() {
+        "mergeQueue" | "MergeQueue" => Ok(PlacementWorkClass::ReviewChecks),
+        _ => PlacementWorkClass::deserialize(class.into_deserializer())
+            .map_err(|error: serde::de::value::Error| E::custom(error)),
+    }
+}
+
+fn deserialize_work_class<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PlacementWorkClass, D::Error> {
+    work_class(String::deserialize(deserializer)?)
+}
+
+pub(super) fn deserialize_optional_work_class<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PlacementWorkClass>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(work_class)
+        .transpose()
+}
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const SEAT_MODEL_CUTOFF_UNIX_MS: u64 = 1_796_623_980_000;
 pub const SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS: u64 = QUEUED_AT_EPOCH_FLOOR_UNIX_MS;
@@ -211,6 +235,7 @@ pub struct Arrival {
     pub reserve_from_ms: u64,
     pub sequence: u64,
     pub priority: CellPriority,
+    #[serde(deserialize_with = "deserialize_work_class")]
     pub work_class: PlacementWorkClass,
     pub command_class: CellCommandClass,
     pub admission_kind: CellAdmissionKind,
@@ -451,6 +476,7 @@ pub struct AdmissionKindEvidence {
 #[serde(deny_unknown_fields)]
 pub struct ServiceEvidence {
     pub machine: String,
+    #[serde(deserialize_with = "deserialize_work_class")]
     pub work_class: PlacementWorkClass,
     pub duration_ms: u64,
     pub warm: Option<bool>,
@@ -948,4 +974,16 @@ pub struct ReleaseArrivals {
 pub struct ReleasePolicy {
     pub new_base_first_journal_unix_ms: Option<u64>,
     pub arrivals: ReleaseArrivals,
+}
+
+#[cfg(test)]
+#[test]
+fn historical_service_evidence_decodes_as_review_work() {
+    for class in ["mergeQueue", "MergeQueue", "reviewChecks"] {
+        let evidence: ServiceEvidence = serde_json::from_value(serde_json::json!({
+            "machine": "m1", "work_class": class, "duration_ms": 10, "warm": true
+        }))
+        .unwrap();
+        assert_eq!(evidence.work_class, PlacementWorkClass::ReviewChecks);
+    }
 }

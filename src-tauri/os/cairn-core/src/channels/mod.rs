@@ -370,7 +370,6 @@ pub mod bindings;
 pub mod default_project;
 pub mod label;
 pub mod ledger;
-pub mod operator_message;
 pub mod settings;
 pub mod submission;
 pub mod titles;

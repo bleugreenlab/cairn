@@ -2700,10 +2700,19 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
                 .unwrap_or_else(|| format!("its lane on {} was cancelled", claim.machine));
             settle(orch, db, &row, CheckRequestAnswer::Cancelled { reason }).await;
         }
-        _ if row.consumer == "merge_queue" => {
+        _ if ![
+            super::CheckConsumer::Requested,
+            super::CheckConsumer::Write,
+            super::CheckConsumer::TurnEnd,
+            super::CheckConsumer::MainCadence,
+        ]
+        .iter()
+        .any(|consumer| consumer.as_str() == row.consumer) =>
+        {
             log::warn!(
-                "check request {} belongs to a retired merge queue; not redispatching it",
-                row.id
+                "check request {} has unsupported consumer {}; not redispatching it",
+                row.id,
+                row.consumer
             );
         }
         _ => spawn_driver(orch, db.clone(), row.id.clone(), None),

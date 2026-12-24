@@ -236,7 +236,7 @@ impl CairnResource {
             | Self::ChannelsConversation { .. }
             | Self::ProjectEventFeedback { .. }
             | Self::Operator
-            | Self::OperatorMessage { .. }
+            | Self::OperatorTransport { .. }
             | Self::Grants
             | Self::Grant { .. }
             | Self::Models

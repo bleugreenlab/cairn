@@ -20,8 +20,6 @@ pub struct TelegramChannelConfig {
     pub chat_id: String,
     #[serde(default)]
     pub allow_from: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<String>,
 }
 
 fn deserialize_optional_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -35,13 +33,6 @@ where
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AppChannelConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_project: Option<String>,
@@ -49,8 +40,6 @@ pub struct ChannelsConfig {
     // once to convert and never written back.
     #[serde(default, rename = "defaultThread", skip_serializing)]
     pub legacy_default_thread: Option<String>,
-    #[serde(default)]
-    pub app: AppChannelConfig,
     #[serde(default)]
     pub imessage: IMessageChannelConfig,
     #[serde(default)]
@@ -68,8 +57,6 @@ pub struct IMessageChannelConfig {
     pub to: String,
     #[serde(default)]
     pub allow_from: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<String>,
 }
 
 pub const SHIPPED_DEFAULT_RECIPE: &str = "build";

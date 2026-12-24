@@ -93,14 +93,11 @@ pub fn adoption_purpose_rows(
                 .into_iter()
                 .flatten()
                 .filter_map(move |waiter| {
-                    let purpose_key =
-                        if waiter.is_request_adopter() && waiter.consumer_ref.starts_with("mq:") {
-                            purpose::merge_queue_lane_purpose(&waiter.consumer_ref)
-                        } else if waiter.is_cadence_adopter() {
-                            purpose::PurposeKey::from_persisted(waiter.consumer_ref.clone())
-                        } else {
-                            return None;
-                        };
+                    let purpose_key = if waiter.is_cadence_adopter() {
+                        purpose::PurposeKey::from_persisted(waiter.consumer_ref.clone())
+                    } else {
+                        return None;
+                    };
                     Some(purpose::PurposeDebtRow {
                         key: purpose_key,
                         request: key.clone(),

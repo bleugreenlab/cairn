@@ -90,7 +90,6 @@ pub mod connection;
 pub mod enrollment;
 pub mod execution_lifetime;
 pub mod health_snapshot;
-mod merge_queue_readiness;
 pub mod model_room;
 pub mod models;
 pub mod node_scratch;

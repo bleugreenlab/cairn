@@ -1669,12 +1669,9 @@ pub enum CairnResource {
     /// Read-only projection of the running app's JSONL log entries
     /// (URI parity with the in-app Logs viewer).
     Logs,
-    /// The external-channel providers: each one's health, purpose, and operator
-    /// presence.
+    /// Configuration and live health for iMessage and Telegram.
     Channels,
-    /// One provider's conversations the reader can reach. `provider` is
-    /// `app`, `imessage`, or `telegram`; `app` has no conversations
-    /// and points at `cairn://operator`.
+    /// One provider's conversations the reader can reach.
     ChannelsProvider {
         provider: String,
     },
@@ -1689,12 +1686,11 @@ pub enum CairnResource {
     ProjectEventFeedback {
         project: String,
     },
-    /// The operator as a recipient: his channels with their purpose lines, his
-    /// presence and last-seen, and the reader's own messages to him.
+    /// The operator's configured transports and recent message activity.
     Operator,
-    /// One message addressed to the operator, by its id.
-    OperatorMessage {
-        id: String,
+    /// The operator's iMessage or Telegram transport.
+    OperatorTransport {
+        provider: String,
     },
     /// Workspace-level fleet collection: every enrolled executor by public name.
     ///
@@ -2040,7 +2036,7 @@ impl CairnResource {
             Self::ChannelsConversation { .. } => ResourceKind::ChannelsConversation,
             Self::ProjectEventFeedback { .. } => ResourceKind::ProjectEventFeedback,
             Self::Operator => ResourceKind::Operator,
-            Self::OperatorMessage { .. } => ResourceKind::OperatorMessage,
+            Self::OperatorTransport { .. } => ResourceKind::OperatorTransport,
             Self::Executors => ResourceKind::Executors,
             Self::Executor { .. } => ResourceKind::Executor,
             Self::ExecutorLease { .. } => ResourceKind::ExecutorLease,

@@ -3486,7 +3486,6 @@ mod process_peak_tests {
                             class: Some(CellCommandClass::ReleaseBuild),
                             memory_bytes: Some(18 * GIB),
                             exclusive: true,
-                            companion_group: None,
                         }),
                         ..BuildJobs::new(20)
                     }),
@@ -8418,7 +8417,6 @@ mod tests {
 pub struct StatedBatchAdmission {
     pub floor_bytes: Option<u64>,
     pub exclusive: bool,
-    pub companion_group: Option<u64>,
     pub stated_class: Option<cairn_common::executor_protocol::CellCommandClass>,
     pub classified: cairn_common::executor_protocol::CellCommandClass,
     pub items: Vec<usize>,
@@ -8449,7 +8447,6 @@ impl StatedBatchAdmission {
         Some(Self {
             floor_bytes,
             exclusive: stated.iter().any(|(_, stated)| stated.exclusive),
-            companion_group: stated.iter().find_map(|(_, stated)| stated.companion_group),
             stated_class: stated
                 .iter()
                 .filter_map(|(_, stated)| stated.class)
@@ -8478,7 +8475,6 @@ impl StatedBatchAdmission {
         resolved.reservation.stated = Some(StatedReservation {
             floor_bytes: self.floor_bytes,
             exclusive: self.exclusive,
-            companion_group: self.companion_group,
         });
         resolved.rationale.stated_admission = Some(StatedAdmissionRationale {
             classified: self.classified,

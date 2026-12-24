@@ -1388,7 +1388,6 @@ fn a_result_names_the_admission_to_state_or_correct() {
     let stated = cairn_fleet::resource_profiles::StatedBatchAdmission {
         floor_bytes: Some(64 * GIB),
         exclusive: true,
-        companion_group: None,
         stated_class: None,
         classified: CellCommandClass::Other,
         items: vec![0],
@@ -9202,7 +9201,6 @@ fn a_fresh_home_hosts_at_least_a_unit_and_is_charged_none() {
         class: None,
         memory_bytes: Some(18 * GIB),
         exclusive: true,
-        companion_group: None,
     };
     let batch = HostedWork::of_batch(CellCommandClass::CargoTest, Some(&stated));
     assert_eq!(batch.command_class, CellCommandClass::CargoTest);

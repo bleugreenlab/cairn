@@ -131,7 +131,4 @@ pub trait ChannelProvider: Send + Sync {
     async fn conversation_title(&self, _conversation: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
-    async fn read_receipts(&self, _guids: &[String]) -> Result<Vec<(String, i64)>, String> {
-        Ok(Vec::new())
-    }
 }

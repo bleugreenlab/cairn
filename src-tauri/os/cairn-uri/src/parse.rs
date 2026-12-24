@@ -58,7 +58,7 @@ pub fn removed_executor_verb_refusal(uri: &str) -> Option<String> {
 }
 
 pub fn is_channel_provider(segment: &str) -> bool {
-    matches!(segment, "app" | "imessage" | "telegram")
+    matches!(segment, "imessage" | "telegram")
 }
 
 pub(crate) fn parse_item_index(segment: &str) -> Option<u32> {
@@ -153,9 +153,11 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         ["logs"] => Some(CairnResource::Logs),
         ["channels"] => Some(CairnResource::Channels),
         ["operator"] => Some(CairnResource::Operator),
-        ["operator", "messages", id] if !id.is_empty() => Some(CairnResource::OperatorMessage {
-            id: (*id).to_string(),
-        }),
+        ["operator", provider] if is_channel_provider(provider) => {
+            Some(CairnResource::OperatorTransport {
+                provider: (*provider).to_string(),
+            })
+        }
         ["channels", provider] if is_channel_provider(provider) => {
             Some(CairnResource::ChannelsProvider {
                 provider: (*provider).to_string(),

@@ -37,6 +37,46 @@ pub fn sent_to_originating_conversation<'a>(
 }
 
 pub const KIND: &str = "message";
+pub(super) const HISTORICAL_KIND: &str = "operator";
+
+pub struct Sender {
+    pub home: String,
+    pub job_id: Option<String>,
+}
+
+pub async fn outbound_sender(
+    db: &LocalDb,
+    record: &ledger::OutboundRecord,
+) -> Result<Option<Sender>, String> {
+    match record.kind.as_str() {
+        KIND => Ok(sender_home(&record.binding_ref).map(|home| Sender {
+            home: home.to_owned(),
+            job_id: record.job_id.clone(),
+        })),
+        HISTORICAL_KIND => {
+            let Some(id) = record
+                .binding_ref
+                .strip_prefix("operator:")
+                .filter(|id| !id.is_empty())
+            else {
+                return Ok(None);
+            };
+            db.query_opt(
+                "SELECT sender_home, sender_job_id FROM operator_messages WHERE id = ?1",
+                (id.to_owned(),),
+                |row| {
+                    Ok(Sender {
+                        home: row.text(0)?,
+                        job_id: Some(row.text(1)?),
+                    })
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }
+        _ => Ok(None),
+    }
+}
 
 const BINDING_PREFIX: &str = "message:";
 

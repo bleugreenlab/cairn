@@ -114,7 +114,6 @@ fn thread(project: &str, home: &ThreadHome, uri: &str) -> String {
 
 fn channel_provider_name(provider: &str) -> &str {
     match provider {
-        "app" => "App",
         "imessage" => "iMessage",
         "telegram" => "Telegram",
         other => other,
@@ -230,8 +229,8 @@ impl CairnResource {
             }
             Self::ProjectEventFeedback { project } => in_project(project, "event feedback"),
             Self::Operator => "Operator".to_string(),
-            Self::OperatorMessage { id } => {
-                format!("Message to operator {}", handle_label(id))
+            Self::OperatorTransport { provider } => {
+                format!("Operator · {}", channel_provider_name(provider))
             }
             Self::Executors => "Executors".to_string(),
             Self::Executor { name } => workspace("Executor", Some(name)),

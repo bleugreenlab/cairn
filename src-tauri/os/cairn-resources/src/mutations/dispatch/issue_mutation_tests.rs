@@ -2511,7 +2511,7 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
         change_item(
             "cairn://operator",
             ChangeMode::Append,
-            Some(serde_json::json!({"content": "Unread line", "via": "cairn://channels/app"})),
+            Some(serde_json::json!({"content": "Unread line"})),
         ),
         change_item(
             "cairn://p/cairn/tenets",
@@ -2540,29 +2540,33 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
         .iter()
         .all(|message| !message.contains("Unread line")));
 
-    let claimed = apply_as_run(
-        &orch,
-        &change_item(
-            "cairn://operator",
-            ChangeMode::Append,
-            Some(serde_json::json!({
-                "content": "p99 regressed 40% on the merge route",
-                "default": "I keep watching it",
-                "via": "cairn://channels/imessage"
-            })),
-        ),
-        "run-latency",
-    )
-    .await
-    .unwrap();
-    assert!(
-        claimed.starts_with("The operator was not told.")
-            && claimed.contains(
-                "went to your parent cairn://p/cairn/execution as cairn://p/cairn/messages/"
-            )
-            && claimed.matches("Adjusted:").count() == 1
-            && claimed.contains("Adjusted: `payload.via` cairn://channels/imessage → not used"),
-        "{claimed}"
+    for target in [
+        "cairn://operator",
+        "cairn://operator/imessage",
+        "cairn://operator/telegram",
+    ] {
+        let claimed = apply_as_run(
+            &orch,
+            &change_item(
+                target,
+                ChangeMode::Append,
+                Some(serde_json::json!({"content": format!("p99 regressed 40% on the merge route ({target})")})),
+            ),
+            "run-latency",
+        )
+        .await
+        .unwrap();
+        assert!(
+            claimed.starts_with("The operator was not told.")
+                && claimed.contains(
+                    "went to your parent cairn://p/cairn/execution as cairn://p/cairn/messages/"
+                ),
+            "{target}: {claimed}"
+        );
+    }
+    assert_eq!(
+        count(&orch, "SELECT COUNT(*) FROM channel_outbound").await,
+        0
     );
     let from_task = apply_as_run(
         &orch,
@@ -2586,7 +2590,7 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
             .await
             .iter()
             .any(|message| message.contains("The probe found a second slow route")),
-        "delivered without via"
+        "delivered to the parent"
     );
     assert_eq!(
         count(&orch, "SELECT COUNT(*) FROM operator_messages").await,
@@ -2596,7 +2600,6 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     assert!(
         delivered.iter().any(
             |message| message.contains("p99 regressed 40% on the merge route")
-                && message.contains("I keep watching it")
                 && message.contains("cairn://p/cairn/execution/latency")
         ),
         "{delivered:?}"
@@ -3233,7 +3236,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::ChannelsConversation => "cairn://channels/telegram/-100123",
         K::ProjectEventFeedback => "cairn://p/cairn/events/feedback",
         K::Operator => "cairn://operator",
-        K::OperatorMessage => "cairn://operator/messages/m-1",
+        K::OperatorTransport => "cairn://operator/imessage",
         K::ProjectThreads => "cairn://p/cairn/threads",
         K::Thread => "cairn://p/cairn/design-review",
         K::ProjectMessages => "cairn://p/cairn/messages",

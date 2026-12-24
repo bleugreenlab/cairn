@@ -1,6 +1,12 @@
 {
-  "description": "One ledger, two readers: src-tauri/os/cairn-common/src/executor_protocol_ledger.rs (build.rs and the landing binder) and scripts/lib/executor-protocol-headings.ts (the authoring check and the publication scripts). `derivation` is what EXECUTOR_PROTOCOL_VERSION derives to from a file's doc block (null: refused). `cases` is the landing rule: the protocol file on the branch, already containing the destination, and at the destination; ok says whether the branch may land, and bindsTo is the version its one authored heading takes (null when it authors none). Both test suites read this table, so the two cannot drift. `min` is the oldest executor protocol the ledger accepts (MIN_SUPPORTED_EXECUTOR_PROTOCOL): the highest version whose paragraph carries `Older executors: raises the minimum to this version, because …`; null when it cannot be derived (no raise, a paragraph above the minimum with no `Older executors:` line, or a gate at or below it). `olderExecutor` is how the one paragraph the branch authors handles an older executor: `gate`, `raise`, or `refused` (no such line, a malformed one, or more than one); null when the branch authors none or the landing is refused.",
+  "description": "One ledger, two readers: src-tauri/os/cairn-common/src/executor_protocol_ledger.rs (build.rs and the landing binder) and scripts/lib/executor-protocol-headings.ts (the authoring check and the publication scripts). `derivation` is what EXECUTOR_PROTOCOL_VERSION derives to from a file's doc block (null: refused). `cases` is the landing rule: the protocol file on the branch, already containing the destination, and at the destination; ok says whether the branch may land, and bindsTo is the version its one authored heading takes (null when it authors none). Both test suites read this table, so the two cannot drift. `min` is the oldest executor protocol the ledger accepts (MIN_SUPPORTED_EXECUTOR_PROTOCOL): the highest version whose paragraph carries `Older executors: raises the minimum to this version, because …`; null when it cannot be derived (no raise, a paragraph above the minimum with no `Older executors:` line, or a gate at or below it). `olderExecutor` is how the one paragraph the branch authors handles an older executor: `gate`, `raise`, `compatible`, or `refused` (no such line, a malformed one, or more than one); null when the branch authors none or the landing is refused.",
   "derivation": [
+    {
+      "name": "a staged compatible bump preserves the floor",
+      "source": "/// Version 219 establishes the floor.\n/// Older executors: raises the minimum to this version, because the remaining fleet supports it.\n///\n/// Version NEXT (cairn/1) removes a vocabulary the previous runner no longer emits.\n/// Older executors: compatible after a staged rollout, because the new runner sends only retained frames.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "version": 220,
+      "min": 219
+    },
     {
       "name": "the highest bound heading",
       "source": "/// Version 140 is main's.\n///\n/// Version 141 adds y.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
@@ -111,6 +117,14 @@
     }
   ],
   "cases": [
+    {
+      "name": "a staged compatible bump still binds a fresh artifact version",
+      "branch": "/// Version 219 establishes the floor.\n/// Older executors: raises the minimum to this version, because the remaining fleet supports it.\n///\n/// Version NEXT (cairn/1) removes a vocabulary the previous runner no longer emits.\n/// Older executors: compatible after a staged rollout, because the new runner sends only retained frames.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "dest": "/// Version 219 establishes the floor.\n/// Older executors: raises the minimum to this version, because the remaining fleet supports it.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",
+      "ok": true,
+      "bindsTo": 220,
+      "olderExecutor": "compatible"
+    },
     {
       "name": "a branch that authors no heading binds nothing",
       "branch": "/// Version 140 is main's.\n///\n/// Version 141 adds main's change.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n",

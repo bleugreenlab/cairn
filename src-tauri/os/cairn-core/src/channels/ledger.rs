@@ -396,20 +396,6 @@ async fn write_intent(
     Ok(inserted)
 }
 
-pub async fn get_by_binding(
-    db: &LocalDb,
-    channel: &str,
-    kind: &str,
-    binding_ref: &str,
-) -> Result<Option<OutboundRecord>, String> {
-    let binding_ref = cairn_uri::canonicalize_uri_identity(binding_ref);
-    db.query_opt(
-        format!("SELECT {OUTBOUND_COLUMNS} FROM channel_outbound WHERE channel = ?1 AND kind = ?2 AND binding_ref = ?3"),
-        params![channel.to_string(), kind.to_string(), binding_ref],
-        OutboundRecord::from_row,
-    ).await.map_err(|error| error.to_string())
-}
-
 pub async fn intentional_send_by_guid(
     db: &LocalDb,
     channel: &str,
@@ -456,7 +442,7 @@ pub async fn next_message_retry_at(
         params![
             channel.to_string(),
             super::agent_message::KIND,
-            super::operator_message::KIND,
+            super::agent_message::HISTORICAL_KIND,
             max_attempts
         ],
     )
@@ -791,6 +777,11 @@ fn bare_alias(conversation: &str) -> &str {
     }
 }
 
+pub enum HistoryScope<'a> {
+    Conversation,
+    Operator { sender_home: Option<&'a str> },
+}
+
 // WHY: Bare destination aliases can overlap across providers.
 pub async fn conversation_messages(
     db: &LocalDb,
@@ -799,7 +790,12 @@ pub async fn conversation_messages(
     since_ms: i64,
     direction: DirectionFilter,
     limit: Option<usize>,
+    scope: HistoryScope<'_>,
 ) -> Result<Vec<ConversationMessage>, String> {
+    let (operator, sender_home) = match scope {
+        HistoryScope::Conversation => (false, None),
+        HistoryScope::Operator { sender_home } => (true, sender_home),
+    };
     let mut rows = db
         .query_all(
             format!(
@@ -813,13 +809,23 @@ pub async fn conversation_messages(
                             NULL AS sent_at, NULL AS resolved_at, NULL AS job_id,
                             NULL AS reply_to, NULL AS reply_to_guid
                        FROM channel_inbound
-                      WHERE channel = ?6 AND conversation = ?1 AND received_at >= ?3
+                      WHERE channel = ?6 AND received_at >= ?3
+                        AND (conversation = ?1 OR (?8 AND target_uri IS NOT NULL
+                             AND (addressed_by LIKE 'reply:%' OR addressed_by LIKE 'recent:%'
+                                  OR addressed_by LIKE 'default:%')))
                         AND ?4 IN ('in', 'all')
+                        AND (?7 IS NULL OR target_uri = ?7)
                      UNION ALL
                      SELECT {OUTBOUND_MESSAGE_COLUMNS}
                        FROM channel_outbound
                       WHERE channel = ?6 AND conversation IN (?1, ?2) AND created_at >= ?3
                         AND ?4 IN ('out', 'all')
+                        AND (?7 IS NULL
+                             OR (kind = 'message' AND substr(binding_ref, instr(binding_ref, 'cairn://')) = ?7)
+                             OR (kind = 'operator' AND EXISTS (
+                                 SELECT 1 FROM operator_messages
+                                  WHERE id = substr(channel_outbound.binding_ref, 10) AND sender_home = ?7
+                             )))
                    )
                   ORDER BY at DESC, id DESC
                   LIMIT ?5"
@@ -830,7 +836,9 @@ pub async fn conversation_messages(
                 since_ms,
                 direction.as_str().to_string(),
                 cairn_core_base::storage::sql_limit(limit),
-                provider.to_string()
+                provider.to_string(),
+                sender_home.map(str::to_string),
+                i64::from(operator)
             ],
             conversation_message,
         )
@@ -908,62 +916,6 @@ pub async fn last_activity(
         .await
         .map_err(|error| error.to_string())?;
     Ok(rows.into_iter().collect())
-}
-
-pub async fn unread_operator_sends(
-    db: &LocalDb,
-    channel: &str,
-    since_ms: i64,
-) -> Result<Vec<(String, String)>, String> {
-    db.query_all(
-        "SELECT binding_ref, provider_guid FROM channel_outbound
-          WHERE channel = ?1 AND kind = 'operator' AND status = 'sent'
-            AND read_at IS NULL AND provider_guid IS NOT NULL AND sent_at >= ?2
-          ORDER BY sent_at",
-        params![channel.to_string(), since_ms],
-        |row| Ok((row.text(0)?, row.text(1)?)),
-    )
-    .await
-    .map_err(|error| error.to_string())
-}
-
-pub async fn mark_read(
-    db: &LocalDb,
-    channel: &str,
-    provider_guid: &str,
-    read_at: i64,
-) -> Result<bool, String> {
-    db.execute(
-        "UPDATE channel_outbound SET read_at = ?3
-          WHERE channel = ?1 AND provider_guid = ?2 AND read_at IS NULL",
-        params![channel.to_string(), provider_guid.to_string(), read_at],
-    )
-    .await
-    .map(|changed| changed == 1)
-    .map_err(|error| error.to_string())
-}
-
-pub async fn read_at(db: &LocalDb, id: &str) -> Result<Option<i64>, String> {
-    db.query_opt(
-        "SELECT read_at FROM channel_outbound WHERE id = ?1",
-        params![id.to_string()],
-        |row| row.opt_i64(0),
-    )
-    .await
-    .map(Option::flatten)
-    .map_err(|error| error.to_string())
-}
-
-pub async fn last_operator_message(db: &LocalDb, provider: &str) -> Result<Option<i64>, String> {
-    db.query_opt(
-        "SELECT MAX(received_at) FROM channel_inbound
-          WHERE channel = ?1 AND target_uri IS NOT NULL",
-        params![provider.to_string()],
-        |row| row.opt_i64(0),
-    )
-    .await
-    .map(Option::flatten)
-    .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

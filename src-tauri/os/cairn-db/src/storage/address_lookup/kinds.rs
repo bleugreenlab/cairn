@@ -84,7 +84,6 @@ pub fn lookup(kind: K) -> Lookup {
         K::ThreadQuestion => thread_then!(THREAD_SESSION_JOB, QUESTION_BY_SEGMENT),
         K::ThreadService => thread_then!(THREAD_SERVICE_HEAD, THREAD_SERVICE_BY_VERSION),
         K::ProjectMessage => rec!(MESSAGE_BY_NUMBER),
-        K::OperatorMessage => rec!(OPERATOR_MESSAGE_BY_NUMBER),
         K::Request => rec!(OPERATOR_REQUEST_BY_NUMBER; OPERATOR_REQUEST_BY_ID),
         K::ProjectCheckRequest => rec!(PROJECT_BY_KEY, CHECK_REQUEST_BY_NUMBER; CHECK_REQUEST_BY_ID),
         K::ProjectCheckObservation => {
@@ -275,7 +274,8 @@ pub fn lookup(kind: K) -> Lookup {
         | K::DevLaunchTicket
         | K::Logs
         | K::ChannelsProvider
-        | K::ChannelsConversation => Lookup::Computed(LIVE),
+        | K::ChannelsConversation
+        | K::OperatorTransport => Lookup::Computed(LIVE),
         K::Models
         | K::ModelsCatalog
         | K::ModelsDecide

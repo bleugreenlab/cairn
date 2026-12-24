@@ -603,18 +603,11 @@ impl<H> FleetRuntime<H> {
         seq: u64,
         room: AnnouncedRoom,
         refused: impl FnOnce(Vec<String>),
-        room_changed: impl FnOnce(),
     ) -> bool {
         let mut refigure = false;
         self.record_room(executor_id, generation, seq, room, |connections, room| {
-            refigure = self.dispatcher_room(
-                connections,
-                executor_id,
-                generation,
-                (seq, room),
-                refused,
-                room_changed,
-            );
+            refigure =
+                self.dispatcher_room(connections, executor_id, generation, (seq, room), refused);
         });
         refigure
     }
@@ -626,7 +619,6 @@ impl<H> FleetRuntime<H> {
         generation: u64,
         announcement: (u64, AnnouncedRoom),
         refused: impl FnOnce(Vec<String>),
-        room_changed: impl FnOnce(),
     ) -> bool {
         let (seq, mut room) = announcement;
         if let Some(machine) = connections.get(executor_id) {
@@ -712,7 +704,6 @@ impl<H> FleetRuntime<H> {
             })
             .collect();
         drop(placing);
-        room_changed();
         self.queue.journal_room_closures(&holds, unix_time_ms());
         needs_refigure
     }
@@ -723,7 +714,6 @@ impl<H> FleetRuntime<H> {
         generation: u64,
         placement_facts: impl FnOnce(&ExecutorConnectionState) -> u64,
         refused: impl FnOnce(Vec<String>),
-        room_changed: impl FnOnce(),
     ) -> bool {
         {
             let connections = self.connections.lock();
@@ -742,7 +732,6 @@ impl<H> FleetRuntime<H> {
                     core.attach_link(executor_id, generation, now, &mut admit)
                 }),
             );
-            room_changed();
             match facts {
                 Some(facts) => placing.facts.insert(executor_id.to_string(), facts),
                 None => placing.facts.remove(executor_id),
@@ -1340,14 +1329,9 @@ impl<H: Send + 'static> FleetRuntime<H> {
         room: AnnouncedRoom,
         after_snapshot: SnapshotCallback<H>,
     ) {
-        if self.post_placement_room(
-            executor_id,
-            generation,
-            seq,
-            room,
-            |machines| self.note_dispatch_room_refusals(machines),
-            || self.note_merge_queue_room_changed(),
-        ) {
+        if self.post_placement_room(executor_id, generation, seq, room, |machines| {
+            self.note_dispatch_room_refusals(machines)
+        }) {
             self.spawn_refigure(Some(executor_id.to_owned()), false, after_snapshot);
         }
     }
@@ -1359,13 +1343,9 @@ impl<H: Send + 'static> FleetRuntime<H> {
         after_snapshot: SnapshotCallback<H>,
     ) {
         self.observe_facts_change(crate::host::FleetFactsChange::Executor(executor_id));
-        if self.dispatcher_attached(
-            executor_id,
-            generation,
-            placement_facts,
-            |rooms| self.note_dispatch_room_refusals(rooms),
-            || self.note_merge_queue_room_changed(),
-        ) {
+        if self.dispatcher_attached(executor_id, generation, placement_facts, |rooms| {
+            self.note_dispatch_room_refusals(rooms)
+        }) {
             self.spawn_refigure(Some(executor_id.to_owned()), false, after_snapshot);
         }
     }
@@ -1382,7 +1362,6 @@ impl<H: Send + 'static> FleetRuntime<H> {
             self.dispatcher_detached(executor_id, generation, released_offers, |rooms| {
                 self.note_dispatch_room_refusals(rooms)
             });
-        self.note_merge_queue_room_changed();
         if dependent {
             self.spawn_refigure(None, true, after_snapshot);
         }
@@ -4622,7 +4601,6 @@ mod room_short_tests {
             needs_build_volume: false,
             provisions: None,
             warm_repository_key: None,
-            companion_group: None,
             admission: Default::default(),
         }
     }
@@ -4668,7 +4646,6 @@ mod room_short_tests {
             hold: AloneHold {
                 request_id: "ab9af0a3".into(),
                 reason: AloneReason::CommandSetsJobs,
-                group: None,
             },
             charge_bytes: 0,
         });
@@ -5070,7 +5047,6 @@ mod parked_tests {
                 hold: AloneHold {
                     request_id: "slot-872".into(),
                     reason: AloneReason::CallerStated,
-                    group: None,
                 },
                 charge_bytes: 31 * GIB,
             }),

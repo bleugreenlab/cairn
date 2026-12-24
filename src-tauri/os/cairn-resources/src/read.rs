@@ -2815,8 +2815,8 @@ async fn render_resource_body(
             )
             .await
         }).await?,
-        CairnResource::OperatorMessage { id } => off_frame(|| async move {
-            crate::operator::render_message(orch, request, &id).await
+        CairnResource::OperatorTransport { provider } => off_frame(|| async move {
+            crate::operator::render_transport(orch, request, &provider, &params, ReadLimits::for_request(request)).await
         }).await?,
         CairnResource::Requests => off_frame(|| async move {
             crate::requests::read_requests(orch, &params, ReadLimits::for_request(request)).await

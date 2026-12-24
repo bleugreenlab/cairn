@@ -4953,12 +4953,6 @@ impl<'runtime, H> EntryDropGuard<'runtime, H> {
 use cairn_common::executor_protocol::ProcessBatch;
 
 pub trait CommandExecutionObserver: CommandGrantObserver + WithdrawalHost {
-    fn record_merge_queue_grant<'a>(
-        &'a self,
-        key: &'a RequestIdentity,
-        selected: &'a SelectedExecutor,
-        at: u64,
-    ) -> futures_util::future::BoxFuture<'a, Result<(), String>>;
     fn claim_check_at_grant<'a>(
         &'a self,
         key: &'a RequestIdentity,
@@ -5126,13 +5120,6 @@ impl<H> FleetRuntime<H> {
         let setup_identity = request.project_requirements.setup_identity.clone();
         let runs_in_home = request.pinned_executor_id.is_some();
         let granted_at_unix_ms = unix_time_ms();
-        if let Err(error) = observer
-            .record_merge_queue_grant(&key, &selected, granted_at_unix_ms)
-            .await
-        {
-            observer.grant_not_delivered(&key);
-            return executor_unavailable(error).into();
-        }
         observer
             .claim_check_at_grant(&key, &selected, granted_at_unix_ms)
             .await;
@@ -5473,22 +5460,14 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 request_id,
                 attempt_id,
                 outcome,
-            } => {
-                if outcome_matches(&outcome, &request_id, &attempt_id) {
-                    self.confirm_merge_queue_attempt(
-                        &(request_id.clone(), attempt_id.clone()),
-                        Some(executor_id),
-                    );
-                }
-                self.receive_execution_result(
-                    |outcome| host.scrub_outcome(outcome),
-                    executor_id,
-                    generation,
-                    request_id,
-                    attempt_id,
-                    outcome,
-                )
-            }
+            } => self.receive_execution_result(
+                |outcome| host.scrub_outcome(outcome),
+                executor_id,
+                generation,
+                request_id,
+                attempt_id,
+                outcome,
+            ),
             ExecutorMessage::ResidentProcessEvent { event } => {
                 if self.resident_event_is_current(executor_id, generation, &event) {
                     self.end_relay_of_exited_process(executor_id, &event);
@@ -5567,14 +5546,9 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 false
             }
             ExecutorMessage::Room { seq, room } => {
-                if self.post_placement_room(
-                    executor_id,
-                    generation,
-                    seq,
-                    room,
-                    |rooms| host.dispatch_room_refusals(rooms),
-                    || self.note_merge_queue_room_changed(),
-                ) {
+                if self.post_placement_room(executor_id, generation, seq, room, |rooms| {
+                    host.dispatch_room_refusals(rooms)
+                }) {
                     host.placement_room_changed(executor_id);
                 }
                 false

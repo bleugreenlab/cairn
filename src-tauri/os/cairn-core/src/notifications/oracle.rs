@@ -12,7 +12,6 @@ fn db_error(error: DbError) -> String {
 
 pub(crate) async fn derive_snapshot(
     db: &LocalDb,
-    local: &LocalDb,
     holds: &super::HoldRegistry,
     project_id: &str,
     now: i64,
@@ -34,7 +33,6 @@ pub(crate) async fn derive_snapshot(
     };
     let since = now - RECENT_WINDOW_SECS;
     let mut entries = Vec::new();
-    entries.extend(super::derive::operator_messages(local, &project, since).await?);
     entries.extend(questions(db, &project, since).await?);
     entries.extend(permissions(db, &project, since).await?);
     entries.extend(tenets(db, &project, since).await?);

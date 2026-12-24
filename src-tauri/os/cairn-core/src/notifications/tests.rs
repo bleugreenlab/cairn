@@ -183,7 +183,6 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
 
     let entries = oracle::derive_snapshot(
         &db,
-        &db,
         &HoldRegistry::default(),
         "p-nh",
         1_000,
@@ -278,7 +277,6 @@ async fn a_job_blocked_on_its_missing_output_is_not_an_entry() {
     let derive = || async {
         oracle::derive_snapshot(
             &db,
-            &db,
             &HoldRegistry::default(),
             "p",
             500 + 30 * 86_400,
@@ -350,7 +348,6 @@ async fn a_threads_non_blocking_question_stays_open_across_turns_and_resolves_ev
     .unwrap();
     let derive = || async {
         oracle::derive_snapshot(
-            &db,
             &db,
             &HoldRegistry::default(),
             "p-tq",

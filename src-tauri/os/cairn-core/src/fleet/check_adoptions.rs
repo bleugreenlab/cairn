@@ -259,7 +259,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_check_adoption_shutdown_guard_preserves_only_adoptable_remote_work() {
-        for consumer in ["main_cadence", "turn_end", "merge_queue"] {
+        for consumer in ["main_cadence", "turn_end"] {
             let preserved = consumer != "turn_end";
             let claim = claim(consumer, "running");
             let (fleet, _db, mut remote) = fixture(claim.clone()).await;

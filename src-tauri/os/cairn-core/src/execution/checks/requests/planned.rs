@@ -79,9 +79,6 @@ impl Snapshot {
             cairn_fleet::seat::CheckSeat::Cadence { .. } => {
                 return Err("a write lane never answers a cadence".into());
             }
-            cairn_fleet::seat::CheckSeat::MergeQueue { .. } => {
-                return Err("a write lane never answers a merge-queue batch".into());
-            }
         };
         if request.on_complete.is_some() || request.publication.is_some() {
             return Err(

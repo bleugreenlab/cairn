@@ -166,13 +166,6 @@ mod tests {
         }
     }
 
-    fn queue_fix() -> HeadOfLine {
-        HeadOfLine::QueueFix {
-            entry_id: "entry".into(),
-            fix_round: 0,
-        }
-    }
-
     fn heads(spec: &[(&str, HeadOfLine)]) -> HashMap<String, HeadOfLine> {
         spec.iter()
             .map(|(id, head)| ((*id).to_string(), head.clone()))
@@ -530,7 +523,7 @@ mod tests {
         let known: HashSet<String> = list.iter().map(|id| (*id).to_string()).collect();
         let mut rows = plan_membership(before.clone(), &facts, &known).rows;
         let mut derived = derived(counts(&[("d", 1)]), HashMap::new());
-        derived.head = heads(&[("h", queue_fix())]);
+        derived.head = heads(&[("h", break_fix(3))]);
         plan_facts(
             &mut rows,
             &before,
@@ -561,10 +554,10 @@ mod tests {
         let mut rows = before.clone();
         let mut derived = derived(counts(&[("m", 1)]), HashMap::new());
         derived.head = heads(&[
-            ("q", queue_fix()),
+            ("q", break_fix(3)),
             ("m", break_fix(1)),
             ("m2", break_fix(2)),
-            ("q2", queue_fix()),
+            ("q2", break_fix(3)),
         ]);
         plan_facts(
             &mut rows,
@@ -604,7 +597,7 @@ mod tests {
     #[test]
     fn parked_unknown_and_pinned_head_entries_keep_their_slots() {
         let mut before = rows(&["a", "pin", "unknown", "park", "b"]);
-        before[2].head_of_line = Some(queue_fix());
+        before[2].head_of_line = Some(break_fix(3));
         before[3].parked = true;
         let facts = live(&["a", "pin", "park", "b"]);
         let mut rows = before.clone();
@@ -622,7 +615,7 @@ mod tests {
         );
         assert_eq!(order(&rows), ["a", "pin", "unknown", "park", "b"]);
         assert_eq!(rows[1].head_of_line, Some(break_fix(1)));
-        assert_eq!(rows[2].head_of_line, Some(queue_fix()));
+        assert_eq!(rows[2].head_of_line, Some(break_fix(3)));
         assert_eq!(rows[3].head_of_line, Some(break_fix(2)));
     }
 }

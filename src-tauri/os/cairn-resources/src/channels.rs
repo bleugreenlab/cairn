@@ -16,7 +16,6 @@ use cairn_core::internal::resource_support::channels::{
 use cairn_core::internal::resource_support::paging::ReadLimits;
 use cairn_mcp::channels::runtime_status;
 use cairn_uri::{parse_uri, CairnResource};
-use serde::Serialize;
 use std::collections::HashMap;
 
 fn message_class_names(bits: i64) -> Vec<&'static str> {
@@ -393,55 +392,14 @@ pub fn check_send_length(
         .map(|limit| format!(" {limit}-character"))
         .unwrap_or_default();
     Err(format!(
-        "payload.content does not fit {provider}'s{limit} message limit once rendered under its attribution line; the provider would cut the last {overflow} characters, so shorten it by at least {overflow} characters"
+        "payload.content exceeds {provider}'s{limit} message limit after sender attribution; shorten it by at least {overflow} characters"
     ))
-}
-
-pub const APP_PROVIDER: &str = "app";
-
-const OPERATOR_URI: &str = "cairn://operator";
-
-fn app_has_no_conversations() -> String {
-    format!(
-        "{}/{APP_PROVIDER} is the in-app channel and has no conversations: messages to the operator, whichever channel carries them, are at {OPERATOR_URI}.",
-        label::CHANNELS_URI
-    )
-}
-
-fn provider_named(provider: &str) -> Result<ConversationProvider, String> {
-    if provider == APP_PROVIDER {
-        return Err(app_has_no_conversations());
-    }
-    provider.parse::<ConversationProvider>().map_err(|_| {
-        format!("Unknown channel provider '{provider}'; expected app, imessage, or telegram")
-    })
 }
 
 pub(crate) fn at_ms(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|at| at.format("%Y-%m-%d %H:%M:%S%.3fZ").to_string())
         .unwrap_or_else(|| ms.to_string())
-}
-
-fn word<T: Serialize + std::fmt::Debug>(value: &T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| format!("{value:?}"))
-}
-
-fn provider_purpose(
-    channels: &cairn_core::models::ChannelsConfig,
-    provider: ConversationProvider,
-) -> (bool, Option<String>) {
-    match provider {
-        ConversationProvider::IMessage => {
-            (channels.imessage.enabled, channels.imessage.purpose.clone())
-        }
-        ConversationProvider::Telegram => {
-            (channels.telegram.enabled, channels.telegram.purpose.clone())
-        }
-    }
 }
 
 fn health_line(state: &str, detail: Option<&str>) -> String {
@@ -451,106 +409,30 @@ fn health_line(state: &str, detail: Option<&str>) -> String {
     }
 }
 
-pub const PURPOSE_HOW: &str =
-    "the operator sets one with patch {provider, purpose} on cairn://channels, from the desktop";
-
-#[derive(Debug, Clone)]
-pub struct ProviderSummary {
-    pub provider: &'static str,
-    pub display_name: &'static str,
-    pub uri: String,
-    pub enabled: bool,
-    pub configured: bool,
-    pub purpose: Option<String>,
-    pub health: String,
-    pub presence: String,
-    pub last_seen_label: &'static str,
-    pub last_seen_ms: Option<i64>,
+pub(crate) fn provider_named(provider: &str) -> Result<ConversationProvider, String> {
+    provider.parse().map_err(|_| {
+        format!("Unknown channel provider '{provider}'; expected imessage or telegram")
+    })
 }
 
-impl ProviderSummary {
-    pub fn last_seen(&self) -> String {
-        format!(
-            "{}: {}",
-            self.last_seen_label,
-            self.last_seen_ms
-                .map(at_ms)
-                .unwrap_or_else(|| "never".to_string())
-        )
+pub(crate) async fn transport_status(
+    orch: &Orchestrator,
+    provider: ConversationProvider,
+    destination: &crate::operator::Destination,
+) -> String {
+    let status = runtime_status(orch, provider.id()).await;
+    let configuration = if !destination.enabled {
+        "disabled"
+    } else if destination.address.is_err() {
+        "no valid operator destination"
+    } else {
+        "operator destination configured"
+    };
+    let health = health_line(status.state, status.detail.as_deref());
+    match status.last_send_error {
+        Some(error) => format!("{configuration}; {health}; last send failed: {error}"),
+        None => format!("{configuration}; {health}"),
     }
-}
-
-async fn last_read_headlines_ms(orch: &Orchestrator) -> Option<i64> {
-    orch.db
-        .local
-        .query_opt(
-            "SELECT MAX(seen_at) FROM headline_read_cursors WHERE reader = ?1",
-            cairn_db::turso::params![cairn_core::threads::headlines::OPERATOR_READER],
-            |row| {
-                use cairn_core_base::storage::RowExt;
-                row.opt_i64(0)
-            },
-        )
-        .await
-        .ok()
-        .flatten()
-        .flatten()
-        .map(|seconds| seconds * 1000)
-}
-
-pub async fn provider_summaries(orch: &Orchestrator) -> Vec<ProviderSummary> {
-    let channels = cairn_core::config::settings::load_settings(&orch.config_dir).channels;
-    let app_presence = cairn_core::channels::operator_presence_status().await;
-    let mut summaries = vec![ProviderSummary {
-        provider: APP_PROVIDER,
-        display_name: "App",
-        uri: format!("{}/{APP_PROVIDER}", label::CHANNELS_URI),
-        enabled: true,
-        configured: true,
-        purpose: channels.app.purpose.clone(),
-        health: "in-app".to_string(),
-        presence: format!(
-            "{} (mode {}); inferred from the desktop",
-            word(&app_presence.presence),
-            word(&app_presence.mode)
-        ),
-        last_seen_label: "last read headlines",
-        last_seen_ms: last_read_headlines_ms(orch).await,
-    }];
-    for provider in ConversationProvider::ALL {
-        let (enabled, purpose) = provider_purpose(&channels, provider);
-        let configured = match provider {
-            ConversationProvider::IMessage => !channels.imessage.to.trim().is_empty(),
-            ConversationProvider::Telegram => !channels.telegram.chat_id.trim().is_empty(),
-        };
-        let status = runtime_status(orch, provider.id()).await;
-        let presence = format!(
-            "{} (mode {})",
-            word(&status.operator_presence),
-            word(&status.presence_mode)
-        );
-        let presence = if provider == ConversationProvider::IMessage {
-            format!("{presence}; read through the local iMessage presence probe when the desktop reports none")
-        } else {
-            presence
-        };
-        summaries.push(ProviderSummary {
-            provider: provider.id(),
-            display_name: provider.display_name(),
-            uri: label::provider_uri(provider),
-            enabled,
-            configured,
-            purpose,
-            health: health_line(status.state, status.detail.as_deref()),
-            presence,
-            last_seen_label: "last operator message",
-            last_seen_ms: ledger::last_operator_message(&orch.db.local, provider.id())
-                .await
-                .ok()
-                .flatten(),
-        });
-    }
-    summaries
 }
 
 pub async fn render_channels(
@@ -567,25 +449,16 @@ pub async fn render_channels(
         ));
     }
     let mut out = String::from(
-        "# Channels\n\nThe channel providers: the in-app channel and the external transports. Each transport lists the conversations you can reach at its link; read a conversation for its messages and its send. The purpose line says which messages to the operator belong on it (cairn://operator).\n",
+        "# Channels\n\nRead a provider for the conversations you can reach. To message the operator directly, choose an operator transport.\n",
     );
-    for summary in provider_summaries(orch).await {
-        let conversations = if summary.provider == APP_PROVIDER {
-            format!("none; messages to the operator are at {OPERATOR_URI}")
-        } else {
-            summary.uri.clone()
-        };
+    for provider in ConversationProvider::ALL {
+        let destination = crate::operator::destination(orch, provider);
+        let status = transport_status(orch, provider, &destination).await;
         out.push_str(&format!(
-            "\n## {}\n\n- conversations: {conversations}\n- enabled: {}\n- health: {}\n- purpose: {}\n- operator presence: {}\n- {}\n",
-            summary.display_name,
-            if summary.enabled { "yes" } else { "no" },
-            summary.health,
-            summary
-                .purpose
-                .clone()
-                .unwrap_or_else(|| format!("none set ({PURPOSE_HOW})")),
-            summary.presence,
-            summary.last_seen(),
+            "\n## {}\n\n- conversations: {}\n- operator: cairn://operator/{}\n- status: {status}\n",
+            provider.display_name(),
+            label::provider_uri(provider),
+            provider.id(),
         ));
     }
     out.push_str(&unaddressed_text_section(orch).await);
@@ -610,67 +483,19 @@ async fn unaddressed_text_section(orch: &Orchestrator) -> String {
     )
 }
 
-async fn render_app_provider(orch: &Orchestrator) -> String {
-    let summaries = provider_summaries(orch).await;
-    let app = summaries
-        .iter()
-        .find(|summary| summary.provider == APP_PROVIDER)
-        .expect("the app channel is always summarized");
-    format!(
-        "# App channel\n\nThe in-app channel: a message to the operator sent through it stays in Cairn and reaches him in the app. It has no conversations; messages to the operator, whichever channel carries them, are at {OPERATOR_URI}.\n\n- purpose: {}\n- operator presence: {}\n- {}\n",
-        app.purpose
-            .clone()
-            .unwrap_or_else(|| format!("none set, so it is not offered ({PURPOSE_HOW})")),
-        app.presence,
-        app.last_seen(),
-    )
-}
-
-pub async fn set_purpose(
+pub async fn patch_channels(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     payload: &serde_json::Value,
     dry_run: bool,
 ) -> Result<String, String> {
     if !request.is_desktop_operator() {
-        return Err("Only the operator may set a channel provider's purpose or the default project, from the desktop; agents read them on cairn://channels.".to_string());
+        return Err("Only the operator may set the default project from the desktop.".into());
     }
-    if let Some(value) = payload.get("defaultProject") {
-        return set_default_project(orch, value, dry_run).await;
-    }
-    let provider = payload
-        .get("provider")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("payload.provider is required: app, imessage, or telegram")?;
-    let (provider_id, display_name) = if provider == APP_PROVIDER {
-        (APP_PROVIDER, "App")
-    } else {
-        let provider = provider_named(provider)?;
-        (provider.id(), provider.display_name())
-    };
-    let purpose = match payload.get("purpose") {
-        Some(serde_json::Value::String(purpose)) => Some(purpose.as_str()),
-        Some(serde_json::Value::Null) => None,
-        _ => {
-            return Err(
-                "payload.purpose is required and must be a string; an empty string clears it"
-                    .into(),
-            )
-        }
-    };
-    let purpose = cairn_core::channels::settings::normalize_purpose(purpose)?;
-    let verb = if purpose.is_some() { "Set" } else { "Cleared" };
-    if dry_run {
-        return Ok(format!(
-            "Would {} {display_name}'s purpose.",
-            verb.to_lowercase()
-        ));
-    }
-    cairn_core::channels::settings::set_purpose(orch, provider_id, purpose)?;
-    Ok(format!(
-        "{verb} {display_name}'s purpose; read {} to see it.",
-        label::CHANNELS_URI
-    ))
+    let value = payload
+        .get("defaultProject")
+        .ok_or("payload.defaultProject is required")?;
+    set_default_project(orch, value, dry_run).await
 }
 
 async fn project_keys(orch: &Orchestrator) -> Result<Vec<String>, String> {
@@ -784,12 +609,12 @@ fn channels_target(target: &str) -> Result<(CairnResource, Vec<QueryParam>), Str
                     | CairnResource::ChannelsConversation { .. }
                     | CairnResource::ProjectEventFeedback { .. }
                     | CairnResource::Operator
-                    | CairnResource::OperatorMessage { .. }
+                    | CairnResource::OperatorTransport { .. }
                     | CairnResource::ExecutorLease { .. }
             )
         })
         .ok_or_else(|| {
-            format!("{target} is not a channels resource; the operator's channels door reads and writes cairn://channels, the conversations under it, project event routing labels, cairn://operator and its messages, and machine leases (which the operator ends)")
+            format!("{target} is not a channels resource; the operator's channels door reads and writes cairn://channels, the conversations under it, project event routing labels, cairn://operator and its transports, and machine leases (which the operator ends)")
         })?;
     Ok((resource, split.params))
 }
@@ -812,8 +637,8 @@ pub async fn operator_read(orch: &Orchestrator, target: &str) -> Result<String, 
         CairnResource::Operator => {
             crate::operator::render_operator(orch, &request, &params, limits).await
         }
-        CairnResource::OperatorMessage { id } => {
-            crate::operator::render_message(orch, &request, &id).await
+        CairnResource::OperatorTransport { provider } => {
+            crate::operator::render_transport(orch, &request, &provider, &params, limits).await
         }
         CairnResource::ExecutorLease { name } => crate::executors::render_lease(orch, &name).await,
         _ => unreachable!("channels_target admits only the channels tree, the operator and leases"),
@@ -890,9 +715,6 @@ async fn provider_listing(
     params: &[QueryParam],
     limits: ReadLimits,
 ) -> Result<String, String> {
-    if provider == APP_PROVIDER {
-        return Ok(render_app_provider(orch).await);
-    }
     let provider = provider_named(provider)?;
     let uri = label::provider_uri(provider);
     if let Some(param) = params
@@ -1091,11 +913,7 @@ async fn outbound_reference(
     let Some(record) = record else {
         return (format!("out {outbound}"), None);
     };
-    let label = (record.kind == cairn_core::channels::operator_message::KIND)
-        .then(|| cairn_core::channels::operator_message::message_id(&record.binding_ref))
-        .flatten()
-        .map(|id| format!("{OPERATOR_URI}/{id}"))
-        .unwrap_or_else(|| format!("out {}", record.id));
+    let label = format!("out {}", record.id);
     let time = record.sent_at.map(|sent| format!("sent {}", at_ms(sent)));
     (label, time)
 }
@@ -1139,7 +957,7 @@ fn quoted(text: &str) -> String {
         .join("\n")
 }
 
-fn outbound_sender(message: &ledger::ConversationMessage) -> String {
+pub(crate) fn outbound_sender(message: &ledger::ConversationMessage) -> String {
     let binding_ref = message.reference.as_deref().unwrap_or_default();
     let sender = if message.sender == cairn_core::channels::agent_message::KIND {
         cairn_core::channels::agent_message::sender_home(binding_ref)
@@ -1156,16 +974,9 @@ fn outbound_sender(message: &ledger::ConversationMessage) -> String {
     label::sender_label(sender)
 }
 
-const ATTENTION_GRACE_MS: i64 = 3 * 60 * 1000;
-const MAX_ATTEMPTS: i64 = 6;
-
-fn delivery_state(message: &ledger::ConversationMessage) -> String {
+pub(crate) fn delivery_state(message: &ledger::ConversationMessage) -> String {
     let attempts = message.attempts.unwrap_or(0);
     match message.state.as_deref().unwrap_or("pending") {
-        "pending" if message.sender == "route" && attempts == 0 => format!(
-            "pending (an undirected route notice may be held for operator presence until {})",
-            at_ms(message.at + ATTENTION_GRACE_MS)
-        ),
         "pending" => "pending".to_string(),
         "sent" => match message.sent_at {
             Some(sent) => format!("sent {}", at_ms(sent)),
@@ -1178,12 +989,16 @@ fn delivery_state(message: &ledger::ConversationMessage) -> String {
         "failed" => {
             let error = message.detail.as_deref().unwrap_or("no error recorded");
             match message.next_attempt_at {
-                Some(next) if attempts < MAX_ATTEMPTS => format!(
-                    "failed (attempt {attempts}/{MAX_ATTEMPTS}): {error}, retry at {}",
+                Some(next) if attempts < ledger::MAX_ATTEMPTS => format!(
+                    "failed (attempt {attempts}/{}): {error}, retry at {}",
+                    ledger::MAX_ATTEMPTS,
                     at_ms(next)
                 ),
                 _ => {
-                    format!("failed (attempt {attempts}/{MAX_ATTEMPTS}): {error}; no further retry")
+                    format!(
+                        "failed (attempt {attempts}/{}): {error}; no further retry",
+                        ledger::MAX_ATTEMPTS
+                    )
                 }
             }
         }
@@ -1284,9 +1099,16 @@ async fn conversation_view(
     let provider = resolved.provider;
     let conversation = resolved.conversation.as_str();
     let db = &orch.db.local;
-    let messages =
-        ledger::conversation_messages(db, provider.id(), conversation, since_ms, direction, limit)
-            .await?;
+    let messages = ledger::conversation_messages(
+        db,
+        provider.id(),
+        conversation,
+        since_ms,
+        direction,
+        limit,
+        ledger::HistoryScope::Conversation,
+    )
+    .await?;
     let inbound_ids = messages
         .iter()
         .filter(|message| message.direction == ledger::MessageDirection::In)
@@ -2010,6 +1832,7 @@ mod tests {
             0,
             ledger::DirectionFilter::All,
             Some(50),
+            ledger::HistoryScope::Conversation,
         )
         .await
         .unwrap()
@@ -2210,13 +2033,14 @@ mod tests {
         let at = chrono::DateTime::parse_from_rfc3339("2026-11-12T05:29:18.189Z")
             .unwrap()
             .timestamp_millis();
-        let operator_ref = cairn_core::channels::operator_message::binding_ref("m-1");
+        let operator_ref =
+            cairn_core::channels::agent_message::binding_ref("out-op", "cairn://p/prj/channels");
         assert!(ledger::insert_intent(
             db,
             &ledger::NewOutbound {
                 id: "out-op",
                 channel: "telegram",
-                kind: cairn_core::channels::operator_message::KIND,
+                kind: cairn_core::channels::agent_message::KIND,
                 binding_ref: &operator_ref,
                 conversation: "telegram:-100109",
                 job_id: None,
@@ -2263,8 +2087,8 @@ mod tests {
 
         let rendered = view(&orch, &["-100109"], &[]).await;
         for expected in [
-            "delivered to cairn://p/prj/channels, as your reply to cairn://operator/m-1 (sent 2026-11-12 05:29:18.189Z)",
-            "delivered to cairn://p/prj/channels: no reply-to, and cairn://p/prj/channels sent you the latest message on telegram (cairn://operator/m-1, sent 2026-11-12 05:29:18.189Z)",
+            "delivered to cairn://p/prj/channels, as your reply to out out-op (sent 2026-11-12 05:29:18.189Z)",
+            "delivered to cairn://p/prj/channels: no reply-to, and cairn://p/prj/channels sent you the latest message on telegram (out out-op, sent 2026-11-12 05:29:18.189Z)",
             "delivered to cairn://p/prj/channels, as your reply to out out-gone\n",
             "rejected: no_default_thread (no default project is set)",
         ] {

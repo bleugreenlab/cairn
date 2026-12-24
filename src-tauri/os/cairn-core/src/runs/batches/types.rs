@@ -87,7 +87,6 @@ impl RunAdmission {
             class: self.class,
             memory_bytes: self.memory,
             exclusive: self.exclusive,
-            companion_group: None,
         }
     }
 }

@@ -480,7 +480,6 @@ pub fn delete_recipe(
 pub(crate) fn reserved_system_worker(id: &str) -> Option<SystemWorker> {
     match id.to_ascii_lowercase().as_str() {
         "inference-generate" => Some(SystemWorker::InferenceProfiler),
-        "queue-fix" => Some(SystemWorker::QueueFix),
         _ => None,
     }
 }
@@ -900,7 +899,7 @@ edges: []
             load_recipe_file(&path, Origin::Workspace),
             ConfigResult::Err { .. }
         ));
-        let reserved = temp.path().join("Queue-Fix.yaml");
+        let reserved = temp.path().join("Inference-Generate.yaml");
         std::fs::write(&reserved, content.replace("system: true\n", "")).unwrap();
         for origin in [
             Origin::Project { key: "test".into() },
@@ -913,6 +912,12 @@ edges: []
                 load_recipe_file(&reserved, origin),
                 ConfigResult::Err { .. }
             ));
+        }
+        let ordinary = temp.path().join("queue-fix.yaml");
+        std::fs::write(&ordinary, content.replace("system: true\n", "")).unwrap();
+        match load_recipe_file(&ordinary, Origin::Workspace) {
+            ConfigResult::Ok(fr) => assert!(!fr.recipe.is_system),
+            ConfigResult::Err { error, .. } => panic!("{error}"),
         }
         match load_recipe_file(&path, Origin::Pack { id: "core".into() }) {
             ConfigResult::Ok(fr) => assert!(fr.recipe.is_system),

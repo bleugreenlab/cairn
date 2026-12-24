@@ -1,3 +1,4 @@
+use cairn_core_base::storage::check_lane_adoptions::RETIRED_CANDIDATE_CADENCE;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -1177,7 +1178,7 @@ async fn red_at_base_elsewhere(
                    FROM check_result_observations
                   WHERE project_id = ?1 AND commit_sha = ?2 AND check_name = ?3
                     AND complete = 1 AND failure_kind IS NULL AND {PER_TEST_WHOLE_SUITE}
-                    AND cadence != 'merge_queue'
+                    AND cadence != '{RETIRED_CANDIDATE_CADENCE}'
                     AND COALESCE(verdict_platform, '') != ''
                     AND LOWER(TRIM(verdict_platform)) != ?4
                   ORDER BY ran_at DESC LIMIT {ELSEWHERE_SCAN}"

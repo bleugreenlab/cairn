@@ -1297,6 +1297,34 @@ mod envelope_tests {
         let directory = temporary.path();
         let limits = BTreeMap::from(metrics::PRIORITIES.map(|p| (p.to_owned(), 10_000)));
         let (raw, baseline) = frozen_fixture(&corpus, &limits);
+        let legacy_raw = String::from_utf8(raw.clone()).unwrap().replace(
+            r#""work_class":"reviewChecks""#,
+            r#""work_class":"mergeQueue""#,
+        );
+        assert_ne!(legacy_raw.as_bytes(), raw.as_slice());
+        let legacy_digest = corpus::sha256(legacy_raw.as_bytes());
+        let mut legacy_baseline = serde_json::to_value(&baseline).unwrap();
+        legacy_baseline["raw_corpus_sha256"] = json!(&legacy_digest);
+        for result in legacy_baseline["results"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            result["corpus_sha256"] = json!(&legacy_digest);
+            result["metrics"]["completed_entries.reviewChecks"] = json!(2);
+            result["metrics"]["completed_entries.mergeQueue"] = json!(3);
+        }
+        let legacy_file = format!("{legacy_raw}{legacy_baseline}\n");
+        let replay = open_frozen(legacy_file.as_bytes(), Split::Tuning).unwrap();
+        assert_eq!(
+            replay.baseline.results[&0]
+                .metrics
+                .completed_entries_by_class["reviewChecks"],
+            5
+        );
+        assert!(replay.corpus.traces[0].arrivals.iter().any(|arrival| {
+            arrival.work_class == cairn_common::executor_protocol::PlacementWorkClass::ReviewChecks
+        }));
         let tuning_disclosure = disclosure(&corpus, &baseline.results).unwrap();
         let (frozen, baseline_sha) = frozen_split(&raw, &baseline).unwrap();
         let frozen_sha = corpus::sha256(&frozen);
