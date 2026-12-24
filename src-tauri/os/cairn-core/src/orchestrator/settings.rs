@@ -4,6 +4,8 @@ use crate::models::{ChannelsConfig, Settings, UpdateSettings};
 
 use super::Orchestrator;
 
+pub(crate) mod provider_enablement;
+
 // WHY: the operator credential is appended unconditionally because a configured
 // `sandboxDenyRead` replaces the default list wholesale, and an entry an operator can
 // remove by editing settings is one an agent could remove with one approved settings
@@ -260,6 +262,17 @@ impl Orchestrator {
     }
 
     pub fn update_settings_under_fence(&self, input: UpdateSettings) -> Result<Settings, String> {
+        self.update_settings_under_fence_with(input, None, |input| {
+            settings::update_settings(&self.config_dir, input, &self.provider_names()).map(Some)
+        })
+    }
+
+    fn update_settings_under_fence_with(
+        &self,
+        input: UpdateSettings,
+        attribution: Option<serde_json::Value>,
+        persist: impl FnOnce(UpdateSettings) -> Result<Option<Settings>, String>,
+    ) -> Result<Settings, String> {
         validate_telegram_channel_update(input.channels.as_ref(), || {
             crate::security::broker::web_provider_key(
                 "channel/telegram",
@@ -270,7 +283,9 @@ impl Orchestrator {
         let before = self.get_settings();
         self.refuse_unserved_model_settings(&input, &before)?;
         let embedding_edit = input.embedding_model.is_some();
-        let current = settings::update_settings(&self.config_dir, input, &self.provider_names())?;
+        let Some(current) = persist(input)? else {
+            return Ok(before);
+        };
         if embedding_edit {
             self.pause_workspace_embeddings();
         }
@@ -326,10 +341,11 @@ impl Orchestrator {
             }
         });
 
-        let _ = self.services.emitter.emit(
-            "config-changed",
-            serde_json::json!({"entity_type": "settings"}),
-        );
+        let mut event = serde_json::json!({"entity_type": "settings"});
+        if let Some(attribution) = attribution {
+            event["attribution"] = attribution;
+        }
+        let _ = self.services.emitter.emit("config-changed", event);
 
         Ok(current)
     }

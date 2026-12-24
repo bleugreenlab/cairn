@@ -682,61 +682,24 @@ pub async fn set_purpose(
         (provider.id(), provider.display_name())
     };
     let purpose = match payload.get("purpose") {
-        Some(serde_json::Value::String(purpose)) => {
-            Some(purpose.trim()).filter(|purpose| !purpose.is_empty())
-        }
+        Some(serde_json::Value::String(purpose)) => Some(purpose.as_str()),
         Some(serde_json::Value::Null) => None,
         _ => {
             return Err(
                 "payload.purpose is required and must be a string; an empty string clears it"
-                    .to_string(),
+                    .into(),
             )
         }
     };
+    let purpose = cairn_core::channels::settings::normalize_purpose(purpose)?;
     let verb = if purpose.is_some() { "Set" } else { "Cleared" };
     if dry_run {
         return Ok(format!(
             "Would {} {display_name}'s purpose.",
-            verb.to_lowercase(),
+            verb.to_lowercase()
         ));
     }
-    let purpose = purpose.map(str::to_string);
-    cairn_core::config::settings::mutate_workspace_settings(
-        &orch.config_dir,
-        &format!("channels: {provider_id} purpose"),
-        |document| {
-            use serde_yaml::{Mapping, Value};
-            let mapping = |value: &mut Value, key: &str| -> Result<(), String> {
-                if value.is_null() {
-                    *value = Value::Mapping(Mapping::new());
-                }
-                value
-                    .is_mapping()
-                    .then_some(())
-                    .ok_or_else(|| format!("settings key {key} is not a mapping"))
-            };
-            let channels = document
-                .entry(Value::from("channels"))
-                .or_insert(Value::Null);
-            mapping(channels, "channels")?;
-            let entry = channels
-                .as_mapping_mut()
-                .expect("checked mapping")
-                .entry(Value::from(provider_id))
-                .or_insert(Value::Null);
-            mapping(entry, provider_id)?;
-            let entry = entry.as_mapping_mut().expect("checked mapping");
-            match purpose {
-                Some(purpose) => {
-                    entry.insert(Value::from("purpose"), Value::from(purpose));
-                }
-                None => {
-                    entry.remove(Value::from("purpose"));
-                }
-            }
-            Ok(())
-        },
-    )?;
+    cairn_core::channels::settings::set_purpose(orch, provider_id, purpose)?;
     Ok(format!(
         "{verb} {display_name}'s purpose; read {} to see it.",
         label::CHANNELS_URI

@@ -1099,8 +1099,8 @@ pub(crate) const SETTINGS_MODELS: KeySpec = KeySpec::new(
 );
 pub(crate) const SETTINGS_ENABLED_PROVIDERS: KeySpec = KeySpec::new(
     "enabledProviders",
-    KeyType::Array(&KeyType::Str),
-    "providers installed in this workspace, e.g. [claude, openrouter]; refused when it would strand call routing",
+    KeyType::Object,
+    "draft {enabledProviders: [claude, openrouter], routeCallsViaOpenRouter?: false}; routing may be disabled in the same intent that removes OpenRouter",
 );
 pub(crate) const SETTINGS_DECISION_MODEL: KeySpec = KeySpec::new(
     "decisionModel",
@@ -1152,7 +1152,7 @@ pub(crate) const SETTINGS_KEYBINDS: KeySpec = KeySpec::new(
 pub(crate) const SETTINGS_BUILD_SERVICES: KeySpec = KeySpec::new(
     "buildServices",
     KeyType::Object,
-    "{upsert[{name,config}], setEnabled[{name,enabled}], remove[names]}",
+    "draft {op: upsert, name, config}, {op: enable, name, enabled}, or {op: delete, name}",
 );
 pub(crate) const SETTINGS_INFERENCE: KeySpec = KeySpec::new(
     "inference",
@@ -1162,7 +1162,7 @@ pub(crate) const SETTINGS_INFERENCE: KeySpec = KeySpec::new(
 pub(crate) const SETTINGS_SERVED_API: KeySpec = KeySpec::new(
     "servedApi",
     KeyType::Object,
-    "{bind?:\"addr:port\", tls?:{certPath,keyPath}, loadWaitSecs?}|null replaces the section; the OpenAI-compatible listener for outside clients (off without bind; the listener starts, stops or rebinds as the section changes, unless the orch's --served-api-listen holds it), and how long a request waits for a local model to load; clients name models by their real names; client keys live at cairn://models/clients",
+    "draft {bind?, tls?, loadWaitSecs?}; null bind turns the listener off, TLS takes certPath/keyPath references; the OpenAI-compatible listener for outside clients (off without bind; the listener starts, stops or rebinds as the section changes, unless the orch's --served-api-listen holds it), and how long a request waits for a local model to load; clients name models by their real names; client keys live at cairn://models/clients",
 );
 pub(crate) const SETTINGS_MAX_THINKING_TOKENS: KeySpec = KeySpec::new(
     "maxThinkingTokens",
@@ -1254,7 +1254,7 @@ pub(crate) const SETTINGS_PRIVATE_DEDICATED_PROCESS_CAPACITY: KeySpec = KeySpec:
 pub(crate) const SETTINGS_CHANNELS: KeySpec = KeySpec::new(
     "channels",
     KeyType::Object,
-    "workspace external delivery policy; replaces the whole object",
+    "draft {app?, imessage?, telegram?, discord?}; token changes use set/replace/delete intents, not token values",
 );
 pub(crate) const SETTINGS_UPDATES: KeySpec = KeySpec::new(
     "updates",

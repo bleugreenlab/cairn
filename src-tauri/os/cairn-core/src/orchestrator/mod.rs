@@ -76,6 +76,7 @@ pub mod model_selection;
 pub mod models;
 mod models_aliases;
 mod object_plane;
+pub mod owned_workspace_settings;
 pub mod parent_wake;
 pub(crate) mod pipe_floor;
 pub mod provider_pool;

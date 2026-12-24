@@ -153,15 +153,21 @@ pub fn canonical(path: &str) -> Result<PathBuf, String> {
 }
 
 pub(crate) async fn live_roots(orch: &Orchestrator) -> Result<Vec<PathBuf>, String> {
+    live_roots_from(orch, &cairn_common::paths::cairn_home()).await
+}
+
+pub(crate) async fn live_roots_from(
+    orch: &Orchestrator,
+    fleet_home: &Path,
+) -> Result<Vec<PathBuf>, String> {
     use cairn_config::settings::{
         get_settings_path, read_archive_strict, read_build_service_templates_strict,
         read_fleet_strict,
     };
 
-    let fleet_home = cairn_common::paths::cairn_home();
     resolve_protected_roots(&[
         get_settings_path(&orch.config_dir),
-        get_settings_path(&fleet_home),
+        get_settings_path(fleet_home),
     ])?;
     let archive = read_archive_strict(&orch.config_dir)?.root(&orch.config_dir);
     let database = orch
@@ -182,7 +188,7 @@ pub(crate) async fn live_roots(orch: &Orchestrator) -> Result<Vec<PathBuf>, Stri
             .join(cairn_common::runtime::BUILD_SLOTS_DIR),
     ];
     roots.extend(
-        read_fleet_strict(&fleet_home)?
+        read_fleet_strict(fleet_home)?
             .colocated_build_root
             .map(|root| root.path),
     );

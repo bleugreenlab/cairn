@@ -189,11 +189,11 @@ impl RouterWake {
 }
 
 pub fn retry_discord_admission() {
-    discord_admission_wake().notify_waiters();
+    discord_admission_wake().notify_one();
 }
 
 pub fn retry_telegram_admission() {
-    telegram_admission_wake().notify_waiters();
+    telegram_admission_wake().notify_one();
 }
 
 pub fn provider_notify_fit(
@@ -379,7 +379,7 @@ pub fn admission_state(provider: &str) -> Option<(&'static str, String)> {
 }
 
 pub fn retry_admission() {
-    imessage_admission_wake().notify_waiters();
+    imessage_admission_wake().notify_one();
 }
 
 fn router_blocker_slot() -> &'static Mutex<HashMap<&'static str, String>> {
@@ -748,6 +748,7 @@ pub mod discord_intent;
 pub mod label;
 pub mod ledger;
 pub mod operator_message;
+pub mod settings;
 pub mod submission;
 #[cfg(any(test, feature = "test-utils"))]
 pub use submission::RouteSubmissionCapture;

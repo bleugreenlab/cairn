@@ -1575,6 +1575,212 @@ async fn a_preference_draft_survives_an_unrelated_save_and_uses_the_desktop_cred
 }
 
 #[tokio::test]
+async fn owned_settings_apply_the_revised_intent_at_its_reviewed_floor() {
+    use cairn_common::identity::VerificationLevel::{LocalUserVerification, OperatorCredential};
+    use cairn_uri::SettingsSection;
+
+    crate::config::secrets::mock_keychain::install();
+    let orch = fixture().await;
+    std::fs::write(
+        cairn_config::settings::get_settings_path(&orch.config_dir),
+        "enabledProviders: [claude, codex, ollama]\n",
+    )
+    .unwrap();
+
+    let rows = [
+        (
+            SettingsSection::EnabledProviders,
+            OperatorCredential,
+            json!({"enabledProviders":["claude","ollama"]}),
+            json!({"enabledProviders":["claude","codex"]}),
+        ),
+        (
+            SettingsSection::Channels,
+            LocalUserVerification,
+            json!({"app":{"purpose":"Initial attention"}}),
+            json!({"app":{"purpose":"Operations alerts"}}),
+        ),
+        (
+            SettingsSection::ServedApi,
+            LocalUserVerification,
+            json!({"bind":"127.0.0.1:45123"}),
+            json!({"bind":"127.0.0.1:45124"}),
+        ),
+        (
+            SettingsSection::GitIdentities,
+            LocalUserVerification,
+            json!({"add":[{"label":"Release", "name":"Release Agent", "email":"release@example.invalid"}]}),
+            json!({"add":[{"label":"Release", "name":"Release Bot", "email":"release@example.invalid"}]}),
+        ),
+        (
+            SettingsSection::BuildServices,
+            LocalUserVerification,
+            json!({"op":"upsert", "name":"review-cache", "config":{"enabled":false, "start":["cache","--scope=old"]}}),
+            json!({"op":"upsert", "name":"review-cache", "config":{"enabled":false, "start":["cache","--scope=release builds"]}}),
+        ),
+        (
+            SettingsSection::Inference,
+            OperatorCredential,
+            json!({"profiles":{"first":{"verbs":["complete"]}}}),
+            json!({"profiles":{"review-model":{"verbs":["complete"]}}}),
+        ),
+    ];
+    for (section, floor, proposed, revised) in rows {
+        let before = settings_change::document_snapshot(&orch, section).unwrap();
+        let card = settings_change::propose(
+            &orch,
+            &callback("run"),
+            section,
+            &json!({"value":proposed,"fromDigest":before.1,"wait":false}),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .request;
+        let original = settings_change::draft(card.target.as_deref()).unwrap();
+        assert!(!original.edited_by_operator);
+        assert!(!original.diff.is_empty(), "{section}");
+        assert_eq!(card.verification_floor, floor, "{section}");
+
+        let updated = settings_change::revise(&orch, &card.id, card.revision, revised)
+            .await
+            .unwrap();
+        let reviewed = settings_change::draft(updated.target.as_deref()).unwrap();
+        assert_eq!(reviewed.proposer, original.proposer, "{section}");
+        assert!(reviewed.edited_by_operator, "{section}");
+        assert_ne!(reviewed.diff, original.diff, "{section}");
+
+        let version = updated.facts.as_ref().unwrap().version;
+        if floor == LocalUserVerification {
+            let (principal, appearance) = operator();
+            assert!(
+                accept(
+                    &orch,
+                    &card.id,
+                    updated.revision,
+                    version,
+                    &principal,
+                    &appearance
+                )
+                .await
+                .is_err(),
+                "{section} did not enforce its verification floor"
+            );
+        }
+        assert_eq!(
+            settings_change::document_snapshot(&orch, section).unwrap(),
+            before
+        );
+        let (principal, appearance) = if floor == LocalUserVerification {
+            local_operator()
+        } else {
+            operator()
+        };
+        let accepted = accepted(
+            accept(
+                &orch,
+                &card.id,
+                updated.revision,
+                version,
+                &principal,
+                &appearance,
+            )
+            .await,
+        )
+        .unwrap();
+        dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
+            .await
+            .unwrap();
+        let done = require_request(&orch, &card.id).await.unwrap();
+        assert_eq!(
+            done.state,
+            RequestState::Done,
+            "{section}: {:?}",
+            done.report
+        );
+        assert_eq!(
+            settings_change::draft(done.target.as_deref()).unwrap(),
+            reviewed
+        );
+        assert_eq!(done.attempts[0].acceptance.appearance, appearance);
+        assert_ne!(
+            settings_change::document_snapshot(&orch, section).unwrap(),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn channel_confirmation_refuses_a_bad_token_without_leaking_it_or_saving_settings() {
+    use sha2::{Digest, Sha256};
+
+    const TOKEN: &str = "123:settings-confirm-disposable-sentinel";
+    crate::config::secrets::mock_keychain::install();
+    let orch = fixture().await;
+    let section = cairn_uri::SettingsSection::Channels;
+    let before = settings_change::document_snapshot(&orch, section).unwrap();
+    let card = settings_change::propose(
+        &orch,
+        &callback("run"),
+        section,
+        &json!({"value":{"telegram":{"chatId":"123","token":"set"}},"wait":false}),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .request;
+    let version = card.facts.as_ref().unwrap().version;
+    let (principal, verified) = local_operator();
+    for invalid in [json!({}), json!({"telegramToken":TOKEN,"extra":TOKEN})] {
+        assert!(confirm_settings_secrets(
+            &orch,
+            &card.id,
+            card.revision,
+            version,
+            &principal,
+            &verified,
+            serde_json::from_value(invalid).unwrap()
+        )
+        .await
+        .is_err());
+    }
+    let outcome = confirm_settings_secrets(
+        &orch,
+        &card.id,
+        card.revision,
+        version,
+        &principal,
+        &verified,
+        serde_json::from_value(json!({"telegramToken": TOKEN})).unwrap(),
+    )
+    .await
+    .unwrap();
+    let AcceptOutcome::Accepted { request } = outcome else {
+        panic!("expected an inline attempt")
+    };
+    assert_eq!(request.state, RequestState::Open);
+    let [attempt] = request.attempts.as_slice() else {
+        panic!("expected one confirmation attempt")
+    };
+    assert_eq!(attempt.outcome, Some(RequestAttemptOutcome::Failed));
+    assert!(attempt
+        .report
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("bot's own ID"));
+    assert_eq!(
+        settings_change::document_snapshot(&orch, section).unwrap(),
+        before
+    );
+    let evidence = serde_json::to_string(&request).unwrap();
+    assert!(!evidence.contains(TOKEN));
+    assert!(!evidence.contains(&format!("{:x}", Sha256::digest(TOKEN.as_bytes()))));
+}
+
+#[tokio::test]
 async fn github_draft_requires_a_current_snapshot_and_bound_browser_return() {
     use cairn_uri::SettingsSection;
 

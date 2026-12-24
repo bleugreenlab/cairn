@@ -1102,6 +1102,15 @@ pub fn settings_revision(root: &serde_yaml::Mapping) -> Result<String, String> {
 }
 
 pub fn load_settings_snapshot(config_dir: &std::path::Path) -> Result<Settings, String> {
+    let (file, revision) = load_settings_file_with_revision(config_dir)?;
+    let mut settings = file.to_settings();
+    settings.revision = revision;
+    Ok(settings)
+}
+
+pub fn load_settings_file_with_revision(
+    config_dir: &std::path::Path,
+) -> Result<(SettingsFile, String), String> {
     let content = match std::fs::read_to_string(get_settings_path(config_dir)) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1122,9 +1131,7 @@ pub fn load_settings_snapshot(config_dir: &std::path::Path) -> Result<Settings, 
         serde_yaml::from_str(&content)
             .map_err(|error| format!("Failed to parse settings file: {error}"))?
     };
-    let mut settings = file.to_settings();
-    settings.revision = settings_revision(&root)?;
-    Ok(settings)
+    Ok((file, settings_revision(&root)?))
 }
 
 pub fn with_settings_revision<T>(
@@ -1184,6 +1191,14 @@ pub fn load_build_services(
         .ok()
         .and_then(|file| file.build_services)
         .unwrap_or_default()
+}
+
+pub fn load_build_services_checked(
+    config_dir: &std::path::Path,
+) -> Result<HashMap<String, crate::build_services::BuildServiceConfig>, String> {
+    load_settings_file(config_dir)
+        .map(|file| file.build_services.unwrap_or_default())
+        .map_err(|_| "Cannot read build service settings".into())
 }
 
 pub fn load_accepted_fence_commands(config_dir: &std::path::Path) -> HashMap<String, Vec<String>> {
@@ -1256,7 +1271,7 @@ pub fn delete_build_service(config_dir: &std::path::Path, name: &str) -> Result<
     })
 }
 
-fn mutate_build_services<T>(
+pub fn mutate_build_services<T>(
     config_dir: &std::path::Path,
     mutate: impl FnOnce(
         &mut HashMap<String, crate::build_services::BuildServiceConfig>,
@@ -1269,7 +1284,11 @@ fn mutate_build_services<T>(
                 .map_err(|error| format!("Failed to parse build services: {error}"))?,
             None | Some(_) => HashMap::new(),
         };
+        let before = map.clone();
         let result = mutate(&mut map)?;
+        if before == map {
+            return Ok(result);
+        }
         root.insert(
             key,
             serde_yaml::to_value(map)
@@ -1593,7 +1612,7 @@ pub fn update_settings(
             serde_yaml::from_value(serde_yaml::Value::Mapping(root.clone()))
                 .map_err(|error| format!("Failed to parse settings file: {error}"))?;
         let embedding_edit = input.embedding_model.is_some();
-        let mut current = validate_settings_update(&file, input, provider_names)?;
+        let mut current = reconcile_settings_update(&file, input, provider_names)?.settings;
         merge_settings_keys(config_dir, root, &current)?;
         if embedding_edit {
             let revision = file
@@ -1614,62 +1633,62 @@ pub fn preview_settings_update(
     provider_names: &ProviderNames,
 ) -> Result<Settings, String> {
     let file = load_settings_file(config_dir)?;
-    validate_settings_update(&file, input, provider_names)
+    Ok(reconcile_settings_update(&file, input, provider_names)?.settings)
 }
 
-fn validate_settings_update(
+pub struct SettingsReconciliation {
+    pub settings: Settings,
+    pub placed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+pub fn reconcile_settings_update(
     file: &SettingsFile,
     input: UpdateSettings,
     provider_names: &ProviderNames,
-) -> Result<Settings, String> {
+) -> Result<SettingsReconciliation, String> {
     let mut current = file.to_settings();
     let enablement_changed = input.enabled_providers.is_some();
     let models_changed = input.models.is_some();
     let default_recipe_changed = input.default_recipe.is_some();
     let enabled_before = current.enabled_providers.clone();
     apply_settings_update(&mut current, input);
-    drop_removed_providers(&mut current, &enabled_before);
-    place_added_providers(&mut current, &enabled_before, &file.legacy_grid());
     validate_enabled_providers(&current, enablement_changed, provider_names)?;
+    let (placed, removed) = reconcile_provider_models(&mut current, &enabled_before, file);
     if default_recipe_changed {
         validate_default_recipe(&current)?;
     }
     if let (true, Some(models)) = (models_changed, &current.models) {
         models.validate()?;
     }
-    Ok(current)
+    Ok(SettingsReconciliation {
+        settings: current,
+        placed,
+        removed,
+    })
 }
 
-fn drop_removed_providers(settings: &mut Settings, enabled_before: &[String]) {
-    let Some(models) = settings.models.as_mut() else {
-        return;
-    };
-    for provider in enabled_before {
-        if !settings.enabled_providers.contains(provider) {
-            let dropped = models.drop_provider(provider);
-            if !dropped.is_empty() {
-                log::info!(
-                    "Removing {provider} took {} off the ladder and out of its pools",
-                    dropped.join(", ")
-                );
+fn reconcile_provider_models(
+    settings: &mut Settings,
+    enabled_before: &[String],
+    file: &SettingsFile,
+) -> (Vec<String>, Vec<String>) {
+    let mut placed = Vec::new();
+    let mut removed = Vec::new();
+    if let Some(models) = settings.models.as_mut() {
+        for provider in enabled_before {
+            if !settings.enabled_providers.contains(provider) {
+                removed.extend(models.drop_provider(provider));
+            }
+        }
+        let grid = file.legacy_grid();
+        for provider in &settings.enabled_providers {
+            if !enabled_before.contains(provider) {
+                placed.extend(models.place_provider(&grid.as_tiers(), provider));
             }
         }
     }
-}
-
-fn place_added_providers(settings: &mut Settings, enabled_before: &[String], grid: &LegacyGrid) {
-    let Some(models) = settings.models.as_mut() else {
-        return;
-    };
-    for provider in &settings.enabled_providers {
-        if enabled_before.contains(provider) {
-            continue;
-        }
-        let placed = models.place_provider(&grid.as_tiers(), provider);
-        if !placed.is_empty() {
-            log::info!("Adding {provider} put {} on the ladder", placed.join(", "));
-        }
-    }
+    (placed, removed)
 }
 
 pub fn convert_settings_tiers(file: &SettingsFile, enabled: &[String]) -> Conversion {

@@ -32,7 +32,6 @@ pub(crate) use models_accounts::{
     parse_models_account_change, ModelAccountChange,
 };
 pub(crate) use projects::project_write_crossing_path;
-pub(crate) use settings::workspace_settings_authority;
 
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;

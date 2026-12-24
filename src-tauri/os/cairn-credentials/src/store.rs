@@ -212,6 +212,19 @@ pub fn load_credential_store(config_dir: &Path) -> Result<Option<CredentialStore
     read_credential_store(config_dir, lease.is_some())
 }
 
+pub fn read_credential_snapshot(config_dir: &Path) -> Result<Option<CredentialStore>, String> {
+    let canonical = config_dir.join(CREDENTIALS_FILENAME);
+    if file_entry_exists(&canonical)? {
+        let (store, needs_write) = decode_store(config_dir, &canonical)?;
+        if !needs_write {
+            return Ok(Some(store));
+        }
+    } else if !file_entry_exists(&config_dir.join(LEGACY_FILENAME))? {
+        return Ok(None);
+    }
+    Err("The credential store must finish migration before use in a settings draft".into())
+}
+
 pub fn read_credential_store_for_export(
     config_dir: &Path,
 ) -> Result<Option<CredentialStore>, String> {
@@ -320,6 +333,29 @@ pub fn update_credential_store<T, E: From<String>>(
     write_credential_store(config_dir, &store)?;
     drop(lease);
     Ok((outcome, store))
+}
+
+pub(crate) fn update_credential_store_if_changed<T>(
+    config_dir: &Path,
+    cached: Option<CredentialStore>,
+    fallback: impl FnOnce() -> CredentialStore,
+    mutate: impl FnOnce(&mut CredentialStore) -> Result<(T, bool), String>,
+) -> Result<(T, Option<CredentialStore>), String> {
+    let _lease = super::lease::acquire_credential_lease(
+        config_dir,
+        CREDENTIAL_STORE_LEASE,
+        super::lease::DEFAULT_LEASE_WAIT,
+    )
+    .map_err(|_| "Cannot lock the credential store".to_string())?;
+    let mut store = read_credential_snapshot(config_dir)
+        .map_err(|_| "Cannot read the current credential store".to_string())?
+        .or(cached)
+        .unwrap_or_else(fallback);
+    let (outcome, changed) = mutate(&mut store)?;
+    if changed {
+        write_credential_store(config_dir, &store)?;
+    }
+    Ok((outcome, changed.then_some(store)))
 }
 
 fn store_lease(config_dir: &Path) -> Option<super::lease::CredentialLease> {

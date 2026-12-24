@@ -28,6 +28,15 @@ fn discord_http(token: &str) -> Http {
         .build()
 }
 
+pub async fn identify_bot(token: &str) -> Result<String, String> {
+    cairn_tls::ready().await;
+    let user = discord_http(token)
+        .get_current_user()
+        .await
+        .map_err(|_| "Discord could not identify the bot")?;
+    Ok(format!("Discord bot ID {}", user.id))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscordRemoteChannel {
     pub channel_id: u64,

@@ -181,10 +181,10 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Abandons a remote GUI provisioning and invalidates its unredeemed grant",
     ),
     fixed(
-        "confirm_accounts_settings_change",
+        "confirm_settings_change",
         OperatorCredential,
         Evidence::Any,
-        "Confirms an Accounts settings draft with its new keys; acceptance enforces the request kind's own floor",
+        "Confirms a desktop settings draft with ephemeral input; acceptance enforces the reviewed draft's floor",
     ),
     fixed(
         "pending_accounts_sign_in",

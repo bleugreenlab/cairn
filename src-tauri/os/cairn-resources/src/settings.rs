@@ -136,71 +136,11 @@ pub(super) async fn read_section(
             false,
             json,
         ),
-        cairn_uri::SettingsSection::Channels => {
-            let status = cairn_mcp::channels::runtime_status(orch, "imessage").await;
-            section_snapshot(
-                "Channels",
-                &serde_json::json!({ "presenceMode": status.presence_mode }),
-                true,
-                json,
-            )
-        }
-        cairn_uri::SettingsSection::GitIdentities => {
-            let identities: Vec<_> = orch
-                .list_git_identities()
-                .into_iter()
-                .map(|identity| {
-                    serde_json::json!({
-                        "id": identity.id, "name": identity.name, "email": identity.email,
-                    })
-                })
-                .collect();
-            section_snapshot("Git identities", &serde_json::json!(identities), true, json)
-        }
-        cairn_uri::SettingsSection::BuildServices => {
-            let config = cairn_core::config::settings::load_build_services(&orch.config_dir);
-            let services: Vec<_> = orch
-                .build_service_statuses_from_config(config)
-                .into_iter()
-                .map(|service| {
-                    serde_json::json!({ "name": service.name, "enabled": service.enabled })
-                })
-                .collect();
-            section_snapshot("Build services", &serde_json::json!(services), true, json)
-        }
-        cairn_uri::SettingsSection::Inference => {
-            let config = cairn_core::config::settings::load_inference(&orch.config_dir);
-            let profiles: std::collections::BTreeMap<_, _> = config
-                .profiles
-                .into_iter()
-                .map(|(name, profile)| {
-                    let verbs = profile
-                        .verbs
-                        .as_ref()
-                        .map(|verbs| verbs.iter().map(|verb| verb.as_str()).collect::<Vec<_>>());
-                    (name, serde_json::json!({ "verbs": verbs }))
-                })
-                .collect();
-            section_snapshot(
-                "Inference",
-                &serde_json::json!({ "profiles": profiles }),
-                true,
-                json,
-            )
-        }
-        cairn_uri::SettingsSection::ServedApi => {
-            let config = cairn_core::config::settings::load_served_api(&orch.config_dir);
-            let value = serde_json::json!({
-                "bind": config.bind.as_ref().map(ToString::to_string),
-                "tls": config.tls.is_some(),
-                "loadWaitSeconds": config.load_wait().as_secs(),
-            });
-            section_snapshot("Served API", &value, true, json)
-        }
         section => {
             let (value, digest) =
                 cairn_core::operator_requests::settings_change::document_snapshot(orch, section)?;
-            let gated = cairn_common::requests::document_settings_draft(section);
+            let gated = cairn_common::requests::document_settings_draft(section)
+                || cairn_common::requests::owned_settings_draft(section);
             let drafts = if gated {
                 use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
                 let address = format!("cairn://settings/{}", section.as_str());
@@ -676,6 +616,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_settings_section_has_a_readable_snapshot() {
+        cairn_core::config::secrets::mock_keychain::install();
         let orch = crate::test_support::test_orchestrator(
             cairn_core_base::storage::migrated_test_db("settings-sections.db").await,
         );
@@ -705,6 +646,61 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(backup.edit.from, backup.edit.to);
+            } else if cairn_common::requests::owned_settings_draft(section) {
+                use cairn_uri::SettingsSection;
+                use serde_json::json;
+                let value = match section {
+                    SettingsSection::EnabledProviders => {
+                        json!({"enabledProviders": snapshot["value"]})
+                    }
+                    SettingsSection::Inference => {
+                        json!({"profiles": snapshot["value"]["profiles"]})
+                    }
+                    SettingsSection::Channels
+                    | SettingsSection::GitIdentities
+                    | SettingsSection::ServedApi => json!({}),
+                    SettingsSection::BuildServices => {
+                        json!({"op": "delete", "name": "absent-test-service"})
+                    }
+                    _ => panic!("Missing no-op intent for {section}"),
+                };
+                let proposer = cairn_common::identity::PrincipalRef::Agent {
+                    node: "cairn://p/cairn/1/1/builder".into(),
+                    run_id: None,
+                };
+                let preview = cairn_core::operator_requests::settings_change::preview_owned_patch(
+                    &orch,
+                    section,
+                    value.clone(),
+                    digest,
+                    proposer.clone(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{section}: {error}"));
+                let stale = "0".repeat(64);
+                let stale_result =
+                    cairn_core::operator_requests::settings_change::preview_owned_patch(
+                        &orch,
+                        section,
+                        value.clone(),
+                        &stale,
+                        proposer.clone(),
+                    )
+                    .await;
+                assert!(stale_result.is_err(), "{section} accepted a stale baseline");
+                let mut hostile = value;
+                hostile
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("spoof\u{202e}".into(), json!("x"));
+                let error = cairn_core::operator_requests::settings_change::preview_owned_patch(
+                    &orch, section, hostile, digest, proposer,
+                )
+                .await
+                .unwrap_err();
+                assert!(error.contains("control characters"), "{section}: {error}");
+                assert!(preview.diff.is_empty(), "{section}: {:?}", preview.diff);
+                assert!(preview.secret_slots.is_empty(), "{section}");
             } else if cairn_common::requests::document_settings_draft(section) {
                 let diff = cairn_core::operator_requests::settings_change::validate_document_patch(
                     &orch,

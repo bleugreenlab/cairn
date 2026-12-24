@@ -186,12 +186,6 @@ impl ResourcePort for ResourcesHost {
             if let Some(outcome) = crate::mutations::rebase_authority(orch, request, item).await {
                 prepared.push(outcome);
             }
-            for request in crate::mutations::workspace_settings_authority(orch, item) {
-                prepared.push(match request {
-                    Ok(request) => Prepared::Authority(request),
-                    Err(error) => Prepared::Invalid(error),
-                });
-            }
             #[cfg(debug_assertions)]
             {
                 let raises = prepared

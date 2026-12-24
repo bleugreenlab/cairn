@@ -1,3 +1,9 @@
+mod candidate;
+
+pub use candidate::{settings_snapshot, SettingsCandidate};
+
+pub const REBIND_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 use std::path::Path;
 use std::sync::{LazyLock, RwLock};
 
@@ -80,10 +86,12 @@ pub fn set_lan_access(
     if enabled && port == 0 {
         return Err("the port must be from 1 to 65535".to_string());
     }
-    let mut settings = cairn_config::settings::load_served_api(config_dir);
-    settings.bind = enabled.then(|| format!("0.0.0.0:{port}"));
-    write_settings(config_dir, &settings)?;
-    Ok(settings)
+    cairn_config::settings::with_settings_revision(config_dir, None, || {
+        let mut settings = cairn_config::settings::load_served_api(config_dir);
+        settings.bind = enabled.then(|| format!("0.0.0.0:{port}"));
+        write_settings(config_dir, &settings)?;
+        Ok(settings)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

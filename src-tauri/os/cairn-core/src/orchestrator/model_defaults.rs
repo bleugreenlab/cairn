@@ -37,7 +37,7 @@ impl ModelSetting {
         }
     }
 
-    fn stored(self, settings: &Settings) -> Option<&str> {
+    pub(super) fn stored(self, settings: &Settings) -> Option<&str> {
         let value = match self {
             Self::Decision => &settings.decision_model,
             Self::Image => &settings.image_model,

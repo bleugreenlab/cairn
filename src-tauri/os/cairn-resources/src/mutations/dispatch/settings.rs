@@ -90,24 +90,11 @@ pub(super) async fn dispatch(
                 .and_then(|payload| payload.get("value"))
                 .ok_or_else(|| build_failure(index, item, "mode=patch requires value"))?;
             let document = serde_json::json!({ (section.as_str()): value });
-            apply_settings_patch(orch, request, &document, dry_run)
+            apply_settings_patch(orch, &document, dry_run)
                 .await
                 .map_err(|error| build_failure(index, item, error))?
         }
-        (CairnResource::SettingsSection { section }, ChangeMode::Patch) => {
-            if let Some((_, owner, issue)) = super::super::settings::SECTION_GAPS
-                .iter()
-                .find(|(key, _, _)| key == section)
-            {
-                return Err(build_failure(
-                    index,
-                    item,
-                    format!(
-                        "{} drafts are pending ({owner}, {issue}); use the workspace settings operation at cairn://settings",
-                        section.as_str()
-                    ),
-                ));
-            }
+        (CairnResource::SettingsSection { .. }, ChangeMode::Patch) => {
             return Err(build_failure(
                 index,
                 item,
@@ -128,6 +115,7 @@ async fn workspace_document(
     use super::super::settings::{expected_revision, whole_document_draft_section};
     use cairn_core::operator_requests::settings_change::{
         accounts_patch_baseline, apply_with_grant, document_snapshot, propose_against,
+        propose_batch,
     };
     use cairn_uri::SettingsSection;
 
@@ -136,6 +124,17 @@ async fn workspace_document(
         .cloned()
         .ok_or("Expected a workspace settings object")?;
     let expected = expected_revision(&remaining)?;
+    let owned_key = |key: &str| {
+        SettingsSection::parse(key).is_some_and(cairn_common::requests::owned_settings_draft)
+    };
+    let owned = remaining.keys().any(|key| owned_key(key));
+    if owned
+        && remaining
+            .keys()
+            .any(|key| key != "expectedRevision" && !owned_key(key))
+    {
+        return Err("Split owned settings drafts from other workspace settings writes".into());
+    }
     let baselines = cairn_config::settings::with_settings_revision(
         &orch.config_dir,
         expected.as_deref(),
@@ -164,40 +163,39 @@ async fn workspace_document(
             continue;
         };
         let draft = if section == SettingsSection::Storage {
-            let mut draft = value
-                .as_object()
-                .cloned()
-                .ok_or("Expected a Backups draft object")?;
-            if draft
-                .get("wait")
-                .is_some_and(|wait| wait != &serde_json::Value::Bool(false))
-            {
-                return Err(
-                    "To wait for a Backups proposal, write only to cairn://settings/storage".into(),
-                );
-            }
-            draft.insert("wait".into(), false.into());
-            serde_json::Value::Object(draft)
+            super::super::settings::workspace_storage_draft(value)?
         } else {
             serde_json::json!({"value": value, "wait": false})
         };
         let digest = &baselines[&section];
-        propose_against(orch, request, section, &draft, true, Some(digest)).await?;
+        if !owned {
+            propose_against(orch, request, section, &draft, true, Some(digest)).await?;
+        }
         proposals.push((section, draft, digest));
+    }
+    if owned {
+        let filed = propose_batch(orch, request, &proposals, dry_run).await?;
+        let uris: Vec<_> = filed.into_iter().map(|draft| draft.request.uri).collect();
+        let summary = if dry_run {
+            format!(
+                "Would file {} settings drafts for confirmation",
+                proposals.len()
+            )
+        } else {
+            format!(
+                "Filed settings drafts for confirmation: {}",
+                uris.join(", ")
+            )
+        };
+        return Ok((summary, uris));
     }
     for (section, _, _) in &proposals {
         remaining.remove(section.as_str());
     }
     let mut summary = Vec::new();
-    if !remaining.is_empty() || proposals.is_empty() {
+    if remaining.keys().any(|key| key != "expectedRevision") || proposals.is_empty() {
         summary.push(
-            apply_settings_patch(
-                orch,
-                request,
-                &serde_json::Value::Object(remaining),
-                dry_run,
-            )
-            .await?,
+            apply_settings_patch(orch, &serde_json::Value::Object(remaining), dry_run).await?,
         );
     }
     let mut filed = Vec::new();
@@ -218,4 +216,167 @@ async fn workspace_document(
         }
     }
     Ok((summary.join("; "), filed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn owned_settings_read_patch_loop_uses_the_same_intents_at_both_addresses() {
+        use super::super::dispatch_resource_change;
+        use super::super::issue_mutation_tests::{change_item, seed_running_node};
+        use cairn_common::requests::{RequestFilter, RequestKind, SettingsChangeFacts};
+        use cairn_uri::SettingsSection;
+
+        cairn_core::config::secrets::mock_keychain::install();
+        let orch = crate::test_support::bare_orchestrator().await;
+        let (_, _, run_id) = seed_running_node(&orch).await;
+        let request = serde_json::from_value(
+            json!({"cwd":"/tmp","tool":"change","run_id":run_id,"payload":{}}),
+        )
+        .unwrap();
+        let listed = || async {
+            cairn_db::storage::requests::list_requests(
+                &orch.db.local,
+                "default",
+                &RequestFilter {
+                    kind: Some(RequestKind::SettingsChange),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+        };
+
+        let mut proposals = serde_json::Map::new();
+        let mut by_section = std::collections::BTreeMap::new();
+        for section in SettingsSection::ALL {
+            if !cairn_common::requests::owned_settings_draft(section) {
+                continue;
+            }
+            let snapshot: serde_json::Value = serde_json::from_str(
+                &crate::settings::read_section(&orch, section, true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let digest = snapshot["digest"].as_str().unwrap();
+            let intent = match section {
+                SettingsSection::EnabledProviders => json!({"enabledProviders": snapshot["value"]}),
+                SettingsSection::Inference => json!({"profiles": snapshot["value"]["profiles"]}),
+                SettingsSection::Channels
+                | SettingsSection::GitIdentities
+                | SettingsSection::ServedApi => json!({}),
+                SettingsSection::BuildServices => {
+                    json!({"op": "delete", "name": "absent-test-service"})
+                }
+                _ => unreachable!(),
+            };
+            let target = format!("cairn://settings/{}", section.as_str());
+            proposals.insert(section.as_str().into(), intent.clone());
+            let item = change_item(
+                &target,
+                ChangeMode::Patch,
+                Some(json!({"value": intent, "fromDigest": digest, "wait":false})),
+            );
+            dispatch_resource_change(&orch, &request, 0, &item, false)
+                .await
+                .unwrap();
+            let saved = listed().await;
+            let filed = saved
+                .iter()
+                .find(|row| row.target_identity == target)
+                .unwrap();
+            let facts: SettingsChangeFacts =
+                serde_json::from_str(filed.target.as_deref().unwrap()).unwrap();
+            assert_eq!(facts.section, section);
+            assert_eq!(facts.from_digest, digest);
+            assert!(facts.diff.is_empty(), "{section}: {:?}", facts.diff);
+            assert!(facts.secret_slots.is_empty());
+            by_section.insert(section, facts);
+        }
+        let before = listed().await.len();
+        let revision = orch.get_settings().revision;
+        proposals.insert("expectedRevision".into(), json!(revision));
+        let payload = serde_json::Value::Object(proposals);
+        let parent = change_item("cairn://settings", ChangeMode::Patch, Some(payload.clone()));
+        dispatch_resource_change(&orch, &request, 0, &parent, true)
+            .await
+            .unwrap();
+        assert_eq!(listed().await.len(), before);
+
+        let mut invalid = payload;
+        invalid["inference"] = json!({"bginf": true});
+        let malformed = change_item("cairn://settings", ChangeMode::Patch, Some(invalid));
+        assert!(
+            dispatch_resource_change(&orch, &request, 0, &malformed, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(listed().await.len(), before);
+
+        dispatch_resource_change(&orch, &request, 0, &parent, false)
+            .await
+            .unwrap();
+        assert_eq!(orch.get_settings().revision, revision);
+        let settled = listed().await;
+        for (section, expected) in by_section {
+            let target = format!("cairn://settings/{}", section.as_str());
+            let filed = settled
+                .iter()
+                .find(|row| {
+                    row.target_identity == target
+                        && row.state == cairn_common::requests::RequestState::Open
+                })
+                .unwrap();
+            let facts: SettingsChangeFacts =
+                serde_json::from_str(filed.target.as_deref().unwrap()).unwrap();
+            assert_eq!(facts, expected, "{section}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn owned_parent_preflight_refuses_mixed_or_stale_writes_before_filing() {
+        let orch = crate::test_support::bare_orchestrator().await;
+        let request =
+            serde_json::from_value(json!({"cwd":"/tmp","tool":"change","payload":{}})).unwrap();
+        let before = orch.get_settings().revision;
+        for (payload, expected) in [
+            (
+                json!({"inference": {}, "accounts": {}}),
+                "Split owned settings drafts",
+            ),
+            (
+                json!({"inference": {}, "bogus": true}),
+                "Split owned settings drafts",
+            ),
+            (
+                json!({"inference": {}, "expectedRevision": "stale"}),
+                "settings revision conflict",
+            ),
+        ] {
+            for dry_run in [true, false] {
+                let error = workspace_document(&orch, &request, &payload, dry_run)
+                    .await
+                    .unwrap_err();
+                assert!(error.contains(expected), "{error}");
+                assert_eq!(orch.get_settings().revision, before);
+                let drafts = cairn_db::storage::requests::list_requests(
+                    &orch.db.local,
+                    "default",
+                    &cairn_common::requests::RequestFilter {
+                        kind: Some(cairn_common::requests::RequestKind::SettingsChange),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(drafts.is_empty(), "a refused write filed a settings draft");
+            }
+        }
+    }
 }

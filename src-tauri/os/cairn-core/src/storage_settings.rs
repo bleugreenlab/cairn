@@ -104,6 +104,8 @@ impl BackupProposal {
             section: cairn_uri::SettingsSection::Storage,
             value,
             diff: vec![],
+            consequences: vec![],
+            secret_slots: vec![],
             from_digest: self.current.digest().to_owned(),
             summary,
             rationale,

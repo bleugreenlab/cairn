@@ -538,6 +538,10 @@ pub struct SettingsChangeFacts {
     pub value: serde_json::Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diff: Vec<SettingsValueChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consequences: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_slots: Vec<String>,
     pub from_digest: String,
     pub summary: String,
     pub rationale: Option<String>,
@@ -570,11 +574,28 @@ pub fn settings_draft_digest(target: &str) -> crate::authorization::ActDigest {
     })
 }
 
-pub fn document_settings_draft(section: cairn_uri::SettingsSection) -> bool {
-    use cairn_uri::SettingsSection::*;
-    matches!(
-        section,
-        BugReports
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SectionAdapter {
+    Storage,
+    Document,
+    Github,
+    Accounts,
+    BuildServices,
+    Channels,
+    ServedApi,
+    GitIdentities,
+    EnabledProviders,
+    Inference,
+    DirectOrReadOnly,
+}
+
+impl From<cairn_uri::SettingsSection> for SectionAdapter {
+    fn from(section: cairn_uri::SettingsSection) -> Self {
+        use cairn_uri::SettingsSection::*;
+
+        match section {
+            Storage => Self::Storage,
+            BugReports
             | ExternalReplies
             | MaxConcurrentExecutions
             | MaxPacedExecutions
@@ -586,8 +607,57 @@ pub fn document_settings_draft(section: cairn_uri::SettingsSection) -> bool {
             | EmbeddingModel
             | Models
             | OpenrouterRouting
-            | RouteCallsViaOpenRouter
-    )
+            | RouteCallsViaOpenRouter => Self::Document,
+            Inference => Self::Inference,
+            GitIdentities => Self::GitIdentities,
+            EnabledProviders => Self::EnabledProviders,
+            ServedApi => Self::ServedApi,
+            Channels => Self::Channels,
+            BuildServices => Self::BuildServices,
+            Accounts => Self::Accounts,
+            Github => Self::Github,
+            MaxThinkingTokens
+            | MergeType
+            | OrphanCleanupDays
+            | RepoTargetSweepDays
+            | ThinkingDisplayMode
+            | TranscriptTextSize
+            | TranscriptDensity
+            | LogLevel
+            | LogRetentionDays
+            | ThreadCompactThreshold
+            | SeedBudgetTokens
+            | SeedEras
+            | PrivateDedicatedProcessCapacity
+            | Keybinds => Self::DirectOrReadOnly,
+        }
+    }
+}
+
+impl SectionAdapter {
+    pub fn files_draft(self) -> bool {
+        !matches!(self, Self::DirectOrReadOnly)
+    }
+
+    pub fn is_owned(self) -> bool {
+        matches!(
+            self,
+            Self::EnabledProviders
+                | Self::Channels
+                | Self::GitIdentities
+                | Self::Inference
+                | Self::ServedApi
+                | Self::BuildServices
+        )
+    }
+}
+
+pub fn owned_settings_draft(section: cairn_uri::SettingsSection) -> bool {
+    SectionAdapter::from(section).is_owned()
+}
+
+pub fn document_settings_draft(section: cairn_uri::SettingsSection) -> bool {
+    SectionAdapter::from(section) == SectionAdapter::Document
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

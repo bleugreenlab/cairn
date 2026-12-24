@@ -64,7 +64,16 @@ pub fn delete_config_value(server: &str, var: &str) -> Result<(), String> {
 }
 
 pub fn set_secret(server: &str, var: &str, value: &str) -> Result<(), String> {
-    mutate_values(server, || {
+    set_secret_locked(&credential_witness::acquire()?, server, var, value)
+}
+
+pub(crate) fn set_secret_locked(
+    guard: &CredentialMutationGuard,
+    server: &str,
+    var: &str,
+    value: &str,
+) -> Result<(), String> {
+    mutate_values_locked(guard, server, || {
         entry(server, var)?
             .set_password(value)
             .map_err(|e| format!("Failed to store secret in keychain: {e}"))
@@ -80,9 +89,19 @@ pub fn has_secret(server: &str, var: &str) -> Result<bool, String> {
 }
 
 pub fn delete_secret(server: &str, var: &str) -> Result<(), String> {
-    mutate_values(server, || match entry(server, var)?.delete_credential() {
-        Ok(()) | Err(Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("Failed to delete secret from keychain: {e}")),
+    delete_secret_locked(&credential_witness::acquire()?, server, var)
+}
+
+pub(crate) fn delete_secret_locked(
+    guard: &CredentialMutationGuard,
+    server: &str,
+    var: &str,
+) -> Result<(), String> {
+    mutate_values_locked(guard, server, || {
+        match entry(server, var)?.delete_credential() {
+            Ok(()) | Err(Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("Failed to delete secret from keychain: {e}")),
+        }
     })
 }
 
@@ -244,7 +263,14 @@ impl Drop for SecretReadMutation<'_> {
 }
 
 fn mutate_values(server: &str, change: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    let guard = credential_witness::acquire()?;
+    mutate_values_locked(&credential_witness::acquire()?, server, change)
+}
+
+fn mutate_values_locked(
+    guard: &CredentialMutationGuard,
+    server: &str,
+    change: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let _cache_change = SecretReadMutation::new(server);
     let base = match read_witness(server) {
         RawWitness::Absent => WitnessRecord {
@@ -273,7 +299,7 @@ fn mutate_values(server: &str, change: impl FnOnce() -> Result<(), String>) -> R
         .ok_or_else(|| exhausted(server))?;
     let stable = updating.checked_add(1).ok_or_else(|| exhausted(server))?;
     write_witness(
-        &guard,
+        guard,
         server,
         &WitnessRecord {
             counter: updating,
@@ -283,7 +309,7 @@ fn mutate_values(server: &str, change: impl FnOnce() -> Result<(), String>) -> R
     )?;
     change()?;
     write_witness(
-        &guard,
+        guard,
         server,
         &WitnessRecord {
             counter: stable,

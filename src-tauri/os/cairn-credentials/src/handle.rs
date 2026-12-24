@@ -91,6 +91,27 @@ impl CredentialStoreHandle {
         Ok(outcome)
     }
 
+    pub fn update_if_changed<T>(
+        &self,
+        fallback: impl FnOnce() -> CredentialStore,
+        mutate: impl FnOnce(&mut CredentialStore) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
+        let (outcome, store) = store::update_credential_store_if_changed(
+            &self.config_dir,
+            self.get(),
+            fallback,
+            mutate,
+        )?;
+        if let Some(mut store) = store {
+            store.config_dir = self.config_dir.clone();
+            if let Ok(mut guard) = self.cached.lock() {
+                *guard = Some(store);
+            }
+            self.changed();
+        }
+        Ok(outcome)
+    }
+
     pub fn durable(&self) -> Option<CredentialStore> {
         let mut guard = self.lock().ok()?;
         match store::load_credential_store(&self.config_dir) {

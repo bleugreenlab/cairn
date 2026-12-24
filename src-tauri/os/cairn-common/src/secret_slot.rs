@@ -6,6 +6,76 @@ use serde_json::{Map, Value};
 
 use crate::adjustment::Adjustment;
 
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct ConfirmationSecrets(
+    #[serde(deserialize_with = "deserialize_confirmation_secrets")]
+    BTreeMap<String, zeroize::Zeroizing<String>>,
+);
+
+fn deserialize_confirmation_secrets<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, zeroize::Zeroizing<String>>, D::Error> {
+    struct Values;
+
+    impl<'de> serde::de::Visitor<'de> for Values {
+        type Value = BTreeMap<String, zeroize::Zeroizing<String>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("named confirmation secrets")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut values = BTreeMap::new();
+            while let Some(name) = map.next_key::<String>()? {
+                let value = zeroize::Zeroizing::new(map.next_value::<String>()?);
+                if values.insert(name, value).is_some() {
+                    return Err(serde::de::Error::custom("Duplicate confirmation slot"));
+                }
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_map(Values)
+}
+
+impl fmt::Debug for ConfirmationSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConfirmationSecrets([redacted])")
+    }
+}
+
+impl Serialize for ConfirmationSecrets {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(slot, value)| (slot, value.as_str())))
+    }
+}
+
+impl ConfirmationSecrets {
+    pub fn bind(&self, slots: &[String]) -> Result<(), String> {
+        if slots.len() != self.0.len()
+            || slots
+                .iter()
+                .any(|slot| self.get(slot).is_none_or(|value| value.trim().is_empty()))
+        {
+            return Err("Supply exactly the required confirmation slots".into());
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, slot: &str) -> Option<&str> {
+        self.0.get(slot).map(|value| value.as_str())
+    }
+
+    pub fn take(&mut self, slot: &str) -> Option<zeroize::Zeroizing<String>> {
+        self.0.remove(slot)
+    }
+}
+
 pub const KIND: &str = "secret_slot";
 
 pub const VALUE_SHAPED_REFUSAL: &str =

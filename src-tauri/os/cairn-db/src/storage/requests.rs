@@ -1048,20 +1048,7 @@ pub async fn file_request_from_issue(
 ) -> DbResult<FiledOperatorRequest> {
     let input_owned = input.clone();
 
-    if !nonblank(&input.workspace_id)
-        || !nonblank(&input.target_identity)
-        || !nonblank(&input.contribution.origin_uri)
-        || !nonblank(&input.contribution.run_id)
-        || !nonblank(&input.contribution.wake_destination)
-        || !nonblank(&input.contribution.owner_uri)
-        || !nonblank(&input.contribution.rationale)
-        || input.contribution.filer_appearance.is_some()
-        || input.contribution.origin_uri == STORAGE_SETTINGS_ORIGIN
-    {
-        return Err(error(
-            "filing requires normalized identity and verified run attribution",
-        ));
-    }
+    validate_run_filing(input)?;
     db.exclusive(move |conn| {
         let input = input_owned.clone();
         Box::pin(async move {
@@ -1094,6 +1081,54 @@ pub async fn file_request_from_issue(
     })
     .await
 }
+fn validate_run_filing(input: &NormalizedRequest) -> DbResult<()> {
+    if !nonblank(&input.workspace_id)
+        || !nonblank(&input.target_identity)
+        || !nonblank(&input.contribution.origin_uri)
+        || !nonblank(&input.contribution.run_id)
+        || !nonblank(&input.contribution.wake_destination)
+        || !nonblank(&input.contribution.owner_uri)
+        || !nonblank(&input.contribution.rationale)
+        || input.contribution.filer_appearance.is_some()
+        || input.contribution.origin_uri == STORAGE_SETTINGS_ORIGIN
+    {
+        return Err(error(
+            "filing requires normalized identity and verified run attribution",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn file_settings_drafts(
+    db: &LocalDb,
+    inputs: Vec<NormalizedRequest>,
+    now: i64,
+) -> DbResult<Vec<FiledOperatorRequest>> {
+    let mut targets = std::collections::BTreeSet::new();
+    for input in &inputs {
+        validate_run_filing(input)?;
+        if input.kind != RequestKind::SettingsChange
+            || input.coalescing_key.is_some()
+            || input.contribution.answered_by_call
+            || !targets.insert((&input.workspace_id, &input.target_identity))
+        {
+            return Err(error("Expected independent, non-waiting settings drafts"));
+        }
+    }
+    db.exclusive(move |conn| {
+        let inputs = inputs.clone();
+        Box::pin(async move {
+            let mut filed = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                replace_settings_drafts(conn, &input, now).await?;
+                filed.push(file_conn(conn, &input, now).await?);
+            }
+            Ok(filed)
+        })
+    })
+    .await
+}
+
 async fn file_conn(
     conn: &TrackedConnection,
     input: &NormalizedRequest,
@@ -6435,6 +6470,7 @@ mod tests {
             [
                 "contributions",
                 "file_request_from_issue",
+                "validate_run_filing",
                 "file_conn",
                 "file_system_request",
                 "file_operator_adopt",

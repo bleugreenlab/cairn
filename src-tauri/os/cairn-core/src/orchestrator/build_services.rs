@@ -212,7 +212,7 @@ const NO_SERVICE_SANDBOX: &str =
 
 const LANDLOCK_CANNOT_CONFINE_A_COMPILE_CACHE: &str = "Linux Landlock cannot confine a compile cache to each managed root's target/ trees, so no daemon runs here and builds compile uncached by design";
 
-fn service_sandbox_unsupported() -> Option<&'static str> {
+pub(super) fn service_sandbox_unsupported() -> Option<&'static str> {
     if !sandbox::is_available() {
         Some(NO_SERVICE_SANDBOX)
     } else if sandbox::glob_write_grants_unenforceable().is_some() {
@@ -5606,6 +5606,90 @@ Max cache size                       50 GiB
         assert_eq!(harness.probe_compiles.load(Ordering::SeqCst), 6);
         harness.reconcile(&harness.cfg);
         assert_eq!(harness.probe_compiles.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn build_draft_refuses_stale_state_and_republishes_without_stopping_the_child() {
+        use crate::operator_requests::settings_change::document_snapshot;
+        use crate::orchestrator::owned_workspace_settings::apply_build;
+        use cairn_uri::SettingsSection;
+
+        let config_dir = tempfile::tempdir().unwrap();
+        write_sccache_settings(config_dir.path(), true);
+        let mut config = crate::config::settings::load_build_services(config_dir.path())
+            .remove("sccache")
+            .unwrap();
+        config
+            .env
+            .insert("AWS_SECRET_ACCESS_KEY".into(), "saved-aws-sentinel".into());
+        config.launch_env.insert(
+            "SCCACHE_WEBDAV_TOKEN".into(),
+            "saved-webdav-sentinel".into(),
+        );
+        config
+            .start
+            .extend(["--token".into(), "saved-argv-sentinel".into()]);
+        config.ready = Some(cairn_config::build_services::ReadyProbe {
+            command: Some(vec![
+                "cache".into(),
+                "redis://:saved-probe-sentinel@host".into(),
+            ]),
+            round_trip: Some(vec!["cache".into(), "saved-positional-sentinel".into()]),
+            ..Default::default()
+        });
+        crate::config::settings::upsert_build_service(config_dir.path(), "sccache", &config)
+            .unwrap();
+        let orch = Arc::new(test_orchestrator(config_dir.path()).await);
+        orch.build_service_children.lock().unwrap().insert(
+            "sccache".into(),
+            Box::new(MockChildProcess::with_stdout(7, vec![])),
+        );
+
+        let snapshot = || document_snapshot(&orch, SettingsSection::BuildServices);
+        let (before, baseline) = snapshot().unwrap();
+        assert_eq!(
+            before["sccache"]["env"],
+            serde_json::json!({"AWS_SECRET_ACCESS_KEY": null})
+        );
+        assert_eq!(
+            before["sccache"]["launchEnv"],
+            serde_json::json!({"SCCACHE_WEBDAV_TOKEN": null})
+        );
+        assert!(!before.to_string().contains("sentinel"));
+
+        config.env.insert(
+            "AWS_SECRET_ACCESS_KEY".into(),
+            "rotated-aws-sentinel".into(),
+        );
+        crate::config::settings::upsert_build_service(config_dir.path(), "sccache", &config)
+            .unwrap();
+        let (after, rotated) = snapshot().unwrap();
+        assert_eq!(before, after);
+        assert_ne!(baseline, rotated);
+        let disable = serde_json::json!({"op":"enable","name":"sccache","enabled":false});
+        assert!(apply_build(&orch, &disable, &baseline).await.is_err());
+        apply_build(&orch, &disable, &rotated).await.unwrap();
+        config.enabled = false;
+        assert_eq!(
+            crate::config::settings::load_build_services(config_dir.path())["sccache"],
+            config
+        );
+        assert_eq!(
+            orch.observed_compile_cache_service()
+                .map(|service| service.enabled),
+            Some(false)
+        );
+
+        let delete = serde_json::json!({"op":"delete","name":"sccache"});
+        assert!(apply_build(&orch, &delete, &baseline).await.is_err());
+        let (_, current) = snapshot().unwrap();
+        apply_build(&orch, &delete, &current).await.unwrap();
+        assert!(orch.observed_compile_cache_service().is_none());
+        assert!(orch
+            .build_service_children
+            .lock()
+            .unwrap()
+            .contains_key("sccache"));
     }
 
     async fn reconcile_after_settings_change(

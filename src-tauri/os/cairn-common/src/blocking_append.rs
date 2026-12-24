@@ -24,19 +24,12 @@ pub fn settings_patch_draft<'a>(
     resource: &CairnResource,
     payload: &'a Value,
 ) -> Option<(cairn_uri::SettingsSection, &'a Value)> {
-    use cairn_uri::SettingsSection;
     match resource {
         CairnResource::SettingsSection { section }
-            if matches!(
-                section,
-                SettingsSection::Storage | SettingsSection::Accounts | SettingsSection::Github
-            ) || crate::requests::document_settings_draft(*section) =>
+            if crate::requests::SectionAdapter::from(*section).files_draft() =>
         {
             Some((*section, payload))
         }
-        CairnResource::Settings if payload.as_object().is_some_and(|doc| doc.len() == 1) => payload
-            .get("storage")
-            .map(|draft| (SettingsSection::Storage, draft)),
         _ => None,
     }
 }
@@ -159,6 +152,25 @@ mod tests {
                     waits
                 );
             }
+        }
+    }
+
+    #[test]
+    fn owned_settings_wait_only_at_the_section_address() {
+        for section in cairn_uri::SettingsSection::ALL
+            .into_iter()
+            .filter(|section| crate::requests::owned_settings_draft(*section))
+        {
+            let target = format!("cairn://settings/{}", section.as_str());
+            assert!(waiting_settings_patch(&target, Some(&json!({"value": {}}))));
+            assert!(!waiting_settings_patch(
+                &target,
+                Some(&json!({"value": {}, "wait": false})),
+            ));
+            assert!(!waiting_settings_patch(
+                "cairn://settings",
+                Some(&json!({(section.as_str()): {"value": {}, "wait": true}})),
+            ));
         }
     }
 

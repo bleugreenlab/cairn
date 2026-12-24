@@ -63,6 +63,30 @@ impl InferenceSettings {
     }
 }
 
+pub fn parse_settings_update(section: &serde_json::Value) -> Result<InferenceSettings, String> {
+    if section.get("bginf").is_some() {
+        return Err(
+            "inference.bginf retired with bginf: the section takes only `profiles`, and writing it without `bginf` drops the link"
+                .into(),
+        );
+    }
+    let inference: InferenceSettings = match section {
+        serde_json::Value::Null => Default::default(),
+        other => serde_json::from_value(other.clone())
+            .map_err(|_| "Invalid inference profile declarations")?,
+    };
+    if inference.profiles.keys().any(|id| {
+        id.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    }) {
+        return Err("Inference profile ids must not contain control characters".into());
+    }
+    inference.validate()?;
+    Ok(inference)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

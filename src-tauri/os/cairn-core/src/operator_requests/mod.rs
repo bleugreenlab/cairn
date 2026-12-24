@@ -1625,7 +1625,8 @@ pub(crate) async fn accept_with(
     .await
 }
 
-pub async fn confirm_accounts_settings_change(
+#[cfg(test)]
+async fn confirm_accounts_settings_change(
     orch: &Orchestrator,
     id: &str,
     revision: i64,
@@ -1633,6 +1634,36 @@ pub async fn confirm_accounts_settings_change(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
     keys: Vec<settings_change::AccountKeyInput>,
+) -> Result<AcceptOutcome, String> {
+    let secrets = keys
+        .into_iter()
+        .map(|key| {
+            (
+                format!("accountKey:{}", key.add_index),
+                json!(key.key.as_str()),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    confirm_settings_secrets(
+        orch,
+        id,
+        revision,
+        facts_version,
+        principal,
+        appearance,
+        serde_json::from_value(Value::Object(secrets)).unwrap(),
+    )
+    .await
+}
+
+pub async fn confirm_settings_secrets(
+    orch: &Orchestrator,
+    id: &str,
+    revision: i64,
+    facts_version: i64,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    secrets: cairn_common::secret_slot::ConfirmationSecrets,
 ) -> Result<AcceptOutcome, String> {
     settings_change::require_desktop(appearance)?;
     accept_inner(
@@ -1643,7 +1674,7 @@ pub async fn confirm_accounts_settings_change(
         principal,
         appearance,
         None,
-        Some(keys),
+        Some(secrets),
     )
     .await
 }
@@ -1657,15 +1688,15 @@ async fn accept_inner(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
     key: Option<&store::KeyProofSettlement>,
-    mut account_keys: Option<Vec<settings_change::AccountKeyInput>>,
+    mut settings_input: Option<cairn_common::secret_slot::ConfirmationSecrets>,
 ) -> Result<AcceptOutcome, String> {
     use cairn_common::requests::materiality::{
         compare, needs_reask, summary, Class, Current, Shown,
     };
     let request = require_request(orch, id).await?;
     validate_operator(principal, appearance)?;
-    if account_keys.is_some() && request.kind != RequestKind::SettingsChange {
-        return Err("Account confirmation requires an Accounts settings draft".into());
+    if settings_input.is_some() && request.kind != RequestKind::SettingsChange {
+        return Err("Settings confirmation requires a settings draft".into());
     }
     if request.kind == RequestKind::SettingsChange {
         settings_change::require_desktop(appearance)?;
@@ -1846,7 +1877,7 @@ async fn accept_inner(
                     .into(),
             ));
         }
-        if let Some(keys) = account_keys.take() {
+        if let Some(secrets) = settings_input.take() {
             let reviewed: SettingsChangeFacts = serde_json::from_value(shown.document.clone())
                 .map_err(|_| "The displayed settings draft is invalid")?;
             let frozen = settings_change::draft(envelope.target.as_deref())?;
@@ -1857,7 +1888,23 @@ async fn accept_inner(
             {
                 return changed(orch, &request, vec![], FACTS_REPLACED.into()).await;
             }
-            let keys = settings_change::bind_account_keys(&frozen, keys)?;
+            enum Bound {
+                Accounts(std::collections::BTreeMap<usize, zeroize::Zeroizing<String>>),
+                Channels(cairn_common::secret_slot::ConfirmationSecrets),
+            }
+
+            let bound = match cairn_common::requests::SectionAdapter::from(frozen.section) {
+                cairn_common::requests::SectionAdapter::Accounts => {
+                    Bound::Accounts(settings_change::bind_account_slots(&frozen, secrets)?)
+                }
+                cairn_common::requests::SectionAdapter::Channels
+                    if !frozen.secret_slots.is_empty() =>
+                {
+                    secrets.bind(&frozen.secret_slots)?;
+                    Bound::Channels(secrets)
+                }
+                _ => return Err("This settings draft does not take confirmation secrets".into()),
+            };
             let runner = orch.clone();
             // WHY: The database may commit the claim after the desktop disconnects.
             // The one-shot effect and its report must share that claim's lifetime.
@@ -1873,11 +1920,22 @@ async fn accept_inner(
                     acceptance: envelope,
                     adapter,
                 };
-                settings_change::dispatch_account_edits(&runner, &context, &frozen, keys).await
+                match bound {
+                    Bound::Accounts(keys) => {
+                        settings_change::dispatch_account_edits(&runner, &context, &frozen, keys)
+                            .await
+                    }
+                    Bound::Channels(secrets) => {
+                        settings_change::dispatch_channel_secrets(
+                            &runner, &context, &frozen, secrets,
+                        )
+                        .await
+                    }
+                }
             })
             .await
             .map_err(|_| {
-                "Accounts confirmation was interrupted. Check Accounts before retrying."
+                "Settings confirmation was interrupted. Check the saved settings before retrying."
             })??;
             return Ok(AcceptOutcome::Accepted {
                 request: require_request(orch, id).await?,

@@ -346,7 +346,8 @@ async fn supervise_discord(orch: cairn_core::internal::orchestrator::Orchestrato
                 () = discord_admission_wake().notified() => break,
                 () = tokio::time::sleep(ADMISSION_RETRY_INTERVAL) => {
                     continuity.observe_running(Instant::now());
-                    let current = cairn_core::config::settings::load_settings(&orch.config_dir).channels.discord;
+                    let mut current = cairn_core::config::settings::load_settings(&orch.config_dir).channels.discord;
+                    current.purpose.clone_from(&config.purpose);
                     if current != config { break; }
                 }
             }
@@ -736,11 +737,15 @@ async fn spawn_imessage(
     ));
 
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let current = cairn_core::config::settings::load_settings(&orch.config_dir)
+        let restart = tokio::select! {
+            () = imessage_admission_wake().notified() => true,
+            () = tokio::time::sleep(Duration::from_secs(2)) => false,
+        };
+        let mut current = cairn_core::config::settings::load_settings(&orch.config_dir)
             .channels
             .imessage;
-        if current != config {
+        current.purpose.clone_from(&config.purpose);
+        if restart || current != config {
             for task in tasks {
                 task.abort();
             }
@@ -851,7 +856,8 @@ async fn supervise_telegram(orch: cairn_core::internal::orchestrator::Orchestrat
                 }
                 () = tokio::time::sleep(ADMISSION_RETRY_INTERVAL) => {
                     continuity.observe_running(Instant::now());
-                    let current = cairn_core::config::settings::load_settings(&orch.config_dir).channels.telegram;
+                    let mut current = cairn_core::config::settings::load_settings(&orch.config_dir).channels.telegram;
+                    current.purpose.clone_from(&config.purpose);
                     if current != config { break; }
                 }
             }

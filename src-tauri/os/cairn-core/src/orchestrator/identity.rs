@@ -1177,6 +1177,26 @@ mod tests {
         test_builder().await.build()
     }
 
+    #[tokio::test]
+    async fn git_signing_draft_refuses_without_persisting_input() {
+        use crate::orchestrator::owned_workspace_settings::{apply_git, git_snapshot, preview_git};
+        let orch = test_orchestrator().await;
+        let (_, baseline) = git_snapshot(&orch).unwrap();
+        let value = serde_json::json!({"update": [{"id": "unused", "signingKeyRef": "sentinel"}]});
+        let error = preview_git(&orch, &value, Some(&baseline)).err().unwrap();
+        assert_eq!(
+            error,
+            "Git identities carry no signing key; signing isn't configurable here."
+        );
+        assert!(!error.contains("sentinel"));
+        assert_eq!(
+            apply_git(&orch, &value, &baseline, serde_json::Value::Null).unwrap_err(),
+            error
+        );
+        assert_eq!(git_snapshot(&orch).unwrap().1, baseline);
+        assert!(!orch.config_dir.join("credentials.yaml").exists());
+    }
+
     async fn test_builder() -> OrchestratorBuilder {
         let root = tempfile::tempdir().unwrap().keep();
         let config_dir = root.join("config");

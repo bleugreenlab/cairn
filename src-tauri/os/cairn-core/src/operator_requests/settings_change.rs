@@ -1,9 +1,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cairn_common::requests::{RequestAcceptance, RequestAttemptOutcome, SettingsChangeFacts};
+use cairn_common::requests::{
+    RequestAcceptance, RequestAttemptOutcome, SectionAdapter, SettingsChangeFacts,
+};
 use cairn_uri::SettingsSection;
 use serde_json::{json, Value};
+
+use crate::orchestrator::served_api::listener;
 
 use super::registry::{ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer};
 use super::AcceptedRequestContext;
@@ -183,8 +187,33 @@ pub fn document_snapshot(
 ) -> Result<(Value, String), String> {
     use sha2::{Digest, Sha256};
 
-    let settings = cairn_config::settings::load_settings_snapshot(&orch.config_dir)?;
-    let value = document_value(settings, section)?;
+    match SectionAdapter::from(section) {
+        SectionAdapter::GitIdentities => {
+            return crate::orchestrator::owned_workspace_settings::git_snapshot(orch);
+        }
+        SectionAdapter::EnabledProviders => return orch.provider_enablement_snapshot(),
+        SectionAdapter::ServedApi => return listener::settings_snapshot(orch),
+        SectionAdapter::Channels => return crate::channels::settings::settings_snapshot(orch),
+        SectionAdapter::BuildServices => {
+            return crate::orchestrator::owned_workspace_settings::build_snapshot(orch);
+        }
+        SectionAdapter::Storage
+        | SectionAdapter::Document
+        | SectionAdapter::DirectOrReadOnly
+        | SectionAdapter::Github
+        | SectionAdapter::Accounts
+        | SectionAdapter::Inference => {}
+    }
+    let value = if SectionAdapter::from(section) == SectionAdapter::Inference {
+        let inference = cairn_config::settings::load_inference(&orch.config_dir);
+        json!({
+            "profiles": inference.profiles,
+            "retiredLinkPresent": inference.retired_bginf_link,
+        })
+    } else {
+        let settings = cairn_config::settings::load_settings_snapshot(&orch.config_dir)?;
+        document_value(settings, section)?
+    };
     let bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
     Ok((value, format!("{:x}", Sha256::digest(bytes))))
 }
@@ -210,7 +239,16 @@ fn document_diff(
     if from == to {
         return;
     }
-    if let (Some(Value::Object(from)), Some(Value::Object(to))) = (from, to) {
+    let empty = serde_json::Map::new();
+    let objects = match (from, to) {
+        (Some(Value::Object(from)), Some(Value::Object(to))) => Some((from, to)),
+        (None | Some(Value::Null), Some(Value::Object(to))) if !to.is_empty() => Some((&empty, to)),
+        (Some(Value::Object(from)), None | Some(Value::Null)) if !from.is_empty() => {
+            Some((from, &empty))
+        }
+        _ => None,
+    };
+    if let Some((from, to)) = objects {
         for key in from
             .keys()
             .chain(to.keys())
@@ -222,7 +260,11 @@ fn document_diff(
         }
         return;
     }
-    if let (Some(Value::Array(from)), Some(Value::Array(to))) = (from, to) {
+    let argv = path.first().is_some_and(|key| key == "buildServices")
+        && path
+            .last()
+            .is_some_and(|key| matches!(key.as_str(), "start" | "command" | "roundTrip"));
+    if let (false, Some(Value::Array(from)), Some(Value::Array(to))) = (argv, from, to) {
         for index in 0..from.len().max(to.len()) {
             let mut child = path.clone();
             child.push((index + 1).to_string());
@@ -257,7 +299,7 @@ impl DocumentProposal {
         value: Value,
         from_digest: Option<&str>,
     ) -> Result<Self, String> {
-        if !cairn_common::requests::document_settings_draft(section) {
+        if SectionAdapter::from(section) != SectionAdapter::Document {
             return Err("This workspace preference does not accept drafts".into());
         }
         if section == SettingsSection::Models
@@ -329,6 +371,8 @@ impl DocumentProposal {
             section: self.section,
             value: self.value,
             diff: self.diff,
+            consequences: vec![],
+            secret_slots: vec![],
             from_digest: self.from_digest,
             summary,
             rationale,
@@ -350,6 +394,30 @@ impl DocumentProposal {
             })
         })
         .await
+    }
+}
+
+fn provider_intent(
+    value: &Value,
+) -> Result<crate::orchestrator::settings::provider_enablement::ProviderEnablementIntent, String> {
+    serde_json::from_value(value.clone()).map_err(|_| "Invalid provider enablement intent".into())
+}
+
+fn safe_display_text(text: &str) -> bool {
+    !text.chars().any(|ch| {
+        ch.is_control()
+            || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
+}
+
+fn safe_intent_text(value: &Value) -> bool {
+    match value {
+        Value::String(text) => safe_display_text(text),
+        Value::Array(items) => items.iter().all(safe_intent_text),
+        Value::Object(fields) => fields
+            .iter()
+            .all(|(key, value)| safe_display_text(key) && safe_intent_text(value)),
+        _ => true,
     }
 }
 
@@ -391,51 +459,39 @@ struct AccountOrder {
     ids: Vec<String>,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AccountKeyInput {
+#[cfg(test)]
+pub(super) struct AccountKeyInput {
     pub add_index: usize,
-    #[serde(deserialize_with = "deserialize_account_key")]
     pub key: zeroize::Zeroizing<String>,
 }
 
-fn deserialize_account_key<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<zeroize::Zeroizing<String>, D::Error> {
-    <String as serde::Deserialize>::deserialize(deserializer).map(zeroize::Zeroizing::new)
-}
-
-pub fn bind_account_keys(
+pub(super) fn bind_account_slots(
     facts: &SettingsChangeFacts,
-    keys: Vec<AccountKeyInput>,
+    mut secrets: cairn_common::secret_slot::ConfirmationSecrets,
 ) -> Result<std::collections::BTreeMap<usize, zeroize::Zeroizing<String>>, String> {
-    if facts.section != SettingsSection::Accounts {
-        return Err("Account keys can only be supplied for an Accounts draft".into());
-    }
     let draft = AccountsDraft::parse(facts.value.clone())?;
-    let invalid = || "Supply exactly one nonempty key for each API-key addition".to_string();
-    let mut bound = std::collections::BTreeMap::new();
-    for input in keys {
-        if input.key.trim().is_empty()
-            || !draft
-                .add
-                .get(input.add_index)
-                .is_some_and(|add| matches!(add.auth, AccountAddAuth::ApiKey))
-            || bound.insert(input.add_index, input.key).is_some()
-        {
-            return Err(invalid());
-        }
-    }
-    if bound.len()
-        != draft
-            .add
+    let required: Vec<_> = draft
+        .add
+        .iter()
+        .enumerate()
+        .filter(|(_, add)| matches!(add.auth, AccountAddAuth::ApiKey))
+        .map(|(index, _)| (index, format!("accountKey:{index}")))
+        .collect();
+    secrets.bind(
+        &required
             .iter()
-            .filter(|add| matches!(add.auth, AccountAddAuth::ApiKey))
-            .count()
-    {
-        return Err(invalid());
-    }
-    Ok(bound)
+            .map(|(_, slot)| slot.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    required
+        .into_iter()
+        .map(|(index, slot)| {
+            secrets
+                .take(&slot)
+                .map(|value| (index, value))
+                .ok_or_else(|| "Required account key was not supplied".into())
+        })
+        .collect()
 }
 
 impl AccountsDraft {
@@ -602,12 +658,14 @@ pub(crate) async fn recover_inline_settings_attempts(orch: &Orchestrator) -> Res
         if attempt.state != RequestState::Acting {
             continue;
         }
-        let message = match draft(attempt.acceptance.target.as_deref()).map(|facts| facts.section) {
-            Ok(SettingsSection::Accounts) => {
-                "Account confirmation was interrupted. Check Accounts before trying again."
-            }
-            Ok(SettingsSection::Github) => {
-                "GitHub connection was interrupted. Check GitHub settings before trying again."
+        let Ok(facts) = draft(attempt.acceptance.target.as_deref()) else {
+            continue;
+        };
+        let message = match SectionAdapter::from(facts.section) {
+            SectionAdapter::Accounts => "Account confirmation was interrupted. Check Accounts before trying again.",
+            SectionAdapter::Github => "GitHub connection was interrupted. Check GitHub settings before trying again.",
+            SectionAdapter::Channels if !facts.secret_slots.is_empty() => {
+                "Settings confirmation was interrupted. Check saved settings and supply fresh input before trying again."
             }
             _ => continue,
         };
@@ -634,6 +692,53 @@ pub(crate) async fn recover_inline_settings_attempts(orch: &Orchestrator) -> Res
             )
             .await?;
     }
+    super::delivery::kick();
+    Ok(())
+}
+
+pub(super) async fn dispatch_channel_secrets(
+    orch: &Orchestrator,
+    context: &AcceptedRequestContext,
+    facts: &SettingsChangeFacts,
+    secrets: cairn_common::secret_slot::ConfirmationSecrets,
+) -> Result<(), String> {
+    let acceptance = context.acceptance();
+    let result = async {
+        context.recheck_claim(orch).await?;
+        validate_facts(orch, facts).await?;
+        crate::channels::settings::SettingsCandidate::load(
+            orch,
+            facts.value.clone(),
+            Some(&facts.from_digest),
+        )?
+        .apply(orch, |slot| secrets.get(slot))
+        .await
+    }
+    .await;
+    drop(secrets);
+    let verification = acceptance.appearance.evidence().verification.method();
+    let (outcome, document) = match result {
+        Ok(detail) => (
+            RequestAttemptOutcome::Done,
+            json!({"applied": true, "channelOutcome": detail, "verificationMethod": verification}),
+        ),
+        Err(error) => (
+            RequestAttemptOutcome::Failed,
+            json!({"error": error, "verificationMethod": verification}),
+        ),
+    };
+    context
+        .report(
+            orch,
+            &format!("settings_change:{}", acceptance.attempt_id),
+            ConsumerReport {
+                outcome,
+                document,
+                settled: true,
+                built_commit: None,
+            },
+        )
+        .await?;
     super::delivery::kick();
     Ok(())
 }
@@ -908,6 +1013,8 @@ fn account_proposed_facts(
         value: serde_json::to_value(&proposal).map_err(|error| error.to_string())?,
         summary: format!("{} changes to provider accounts", diff.len()),
         diff,
+        consequences: vec![],
+        secret_slots: vec![],
         from_digest: digest,
         rationale,
         proposer,
@@ -924,60 +1031,235 @@ async fn proposed_facts(
     from_digest: Option<&str>,
     revision: DraftRevision,
 ) -> Result<SettingsChangeFacts, String> {
-    if section == SettingsSection::Accounts {
-        return account_proposed_facts(&account_draft_rows(orch), value, from_digest, revision);
+    use crate::orchestrator::owned_workspace_settings::{self, WorkspacePreview};
+    use cairn_common::requests::{SettingsValueChange, SettingsValueChangeKind};
+
+    let adapter = SectionAdapter::from(section);
+    if adapter.is_owned()
+        && (!safe_intent_text(&value)
+            || revision
+                .rationale
+                .as_deref()
+                .is_some_and(|text| !safe_display_text(text)))
+    {
+        return Err("Settings drafts must not contain control characters".into());
     }
-    let DraftRevision {
-        proposer,
-        rationale,
-        edited_by_operator,
-        number: revision,
-    } = revision;
-    if section == SettingsSection::Github {
-        if value != json!({"connect": true}) {
-            return Err("A GitHub connection draft requires exactly {connect: true}".into());
-        }
-        let (current, digest) = github_snapshot(orch).await?;
-        if from_digest.is_some_and(|expected| expected != digest) {
-            return Err("GitHub settings changed since this draft was proposed".into());
-        }
-        if current["authorized"] == json!(true) {
-            return Err("The GitHub App is already authorized".into());
-        }
+    let facts = |value,
+                 from_digest,
+                 diff: Vec<SettingsValueChange>,
+                 consequences,
+                 secret_slots,
+                 requires_luv,
+                 summary: &str| SettingsChangeFacts {
+        section,
+        value,
+        from_digest,
+        summary: summary.into(),
+        diff,
+        consequences,
+        secret_slots,
+        rationale: revision.rationale.clone(),
+        proposer: revision.proposer.clone(),
+        edited_by_operator: revision.edited_by_operator,
+        floor: if requires_luv {
+            cairn_common::identity::VerificationLevel::LocalUserVerification
+        } else {
+            cairn_common::identity::VerificationLevel::OperatorCredential
+        },
+        revision: revision.number,
+    };
+    let snapshot_diff = |before: &Value, after: &Value| {
         let mut diff = Vec::new();
         document_diff(
-            vec!["authorized".into()],
-            current.get("authorized"),
-            Some(&json!(true)),
+            vec![section.as_str().into()],
+            Some(before),
+            Some(after),
             &mut diff,
         );
-        return Ok(SettingsChangeFacts {
-            section,
+        diff
+    };
+    let workspace = |value, preview: WorkspacePreview, summary: &str| {
+        facts(
             value,
-            diff,
-            from_digest: digest,
-            summary: "Connect GitHub".into(),
-            rationale,
-            proposer,
-            edited_by_operator,
-            floor: cairn_common::identity::VerificationLevel::OperatorCredential,
-            revision,
-        });
+            preview.from_digest,
+            snapshot_diff(&preview.before, &preview.after),
+            preview.consequences,
+            vec![],
+            preview.requires_luv,
+            summary,
+        )
+    };
+    let rows = |rows: Vec<(Vec<String>, Option<Value>, Option<Value>)>| {
+        rows.into_iter()
+            .map(|(path, from, to)| SettingsValueChange {
+                path,
+                kind: match (&from, &to) {
+                    (None, _) => SettingsValueChangeKind::Added,
+                    (_, None) => SettingsValueChangeKind::Removed,
+                    _ => SettingsValueChangeKind::Changed,
+                },
+                from: from.unwrap_or(Value::Null),
+                to: to.unwrap_or(Value::Null),
+            })
+            .collect()
+    };
+
+    match adapter {
+        SectionAdapter::Accounts => {
+            account_proposed_facts(&account_draft_rows(orch), value, from_digest, revision)
+        }
+        SectionAdapter::Storage => {
+            let storage = cairn_config::storage::load_saved_storage(&orch.config_dir);
+            BackupProposal::load(orch, value, from_digest.unwrap_or(storage.digest()))
+                .await?
+                .facts(
+                    revision.proposer,
+                    revision.rationale,
+                    revision.edited_by_operator,
+                    revision.number,
+                )
+        }
+        SectionAdapter::Document => Ok(DocumentProposal::load(orch, section, value, from_digest)?
+            .facts(
+                revision.proposer,
+                revision.rationale,
+                revision.edited_by_operator,
+                revision.number,
+            )),
+        SectionAdapter::Inference => {
+            let (current, digest) = document_snapshot(orch, section)?;
+            if from_digest.is_some_and(|expected| expected != digest) {
+                return Err("Settings changed; read this section and propose again".into());
+            }
+            let next = cairn_config::inference::parse_settings_update(&value)?;
+            let diff = snapshot_diff(
+                &current,
+                &json!({"profiles": next.profiles, "retiredLinkPresent": false}),
+            );
+            let summary = if diff.is_empty() {
+                "No changes to inference declarations"
+            } else if current["retiredLinkPresent"].as_bool() == Some(true) {
+                "Save inference declarations and remove the retired inference link"
+            } else {
+                "Update inference profile declarations"
+            };
+            Ok(facts(
+                json!({"profiles": next.profiles}),
+                digest,
+                diff,
+                vec![],
+                vec![],
+                false,
+                summary,
+            ))
+        }
+        SectionAdapter::ServedApi => {
+            let candidate = listener::SettingsCandidate::load(orch, value, from_digest).await?;
+            Ok(facts(
+                candidate.value,
+                candidate.from_digest,
+                rows(candidate.diff),
+                candidate.consequences,
+                vec![],
+                candidate.requires_luv,
+                "Change the Served API listener",
+            ))
+        }
+        SectionAdapter::Channels => {
+            let candidate =
+                crate::channels::settings::SettingsCandidate::load(orch, value, from_digest)?;
+            Ok(facts(
+                candidate.value,
+                candidate.from_digest,
+                rows(candidate.diff),
+                candidate.consequences,
+                candidate.secret_slots,
+                candidate.requires_luv,
+                "Update channel settings",
+            ))
+        }
+        SectionAdapter::BuildServices => {
+            let preview = owned_workspace_settings::preview_build(orch, &value, from_digest)?;
+            Ok(workspace(value, preview, "Update build services"))
+        }
+        SectionAdapter::GitIdentities => {
+            let preview = owned_workspace_settings::preview_git(orch, &value, from_digest)?;
+            Ok(workspace(value, preview, "Update Git identities"))
+        }
+        SectionAdapter::EnabledProviders => {
+            let candidate = orch.preview_provider_enablement(&provider_intent(&value)?)?;
+            if from_digest.is_some_and(|expected| expected != candidate.digest) {
+                return Err("Settings changed; read this section and propose again".into());
+            }
+            Ok(workspace(
+                value,
+                WorkspacePreview {
+                    from_digest: candidate.digest,
+                    before: candidate.before,
+                    after: candidate.after,
+                    consequences: candidate.consequences,
+                    requires_luv: false,
+                },
+                "Change enabled providers",
+            ))
+        }
+        SectionAdapter::Github => {
+            if value != json!({"connect": true}) {
+                return Err("A GitHub connection draft requires exactly {connect: true}".into());
+            }
+            let (current, digest) = github_snapshot(orch).await?;
+            if from_digest.is_some_and(|expected| expected != digest) {
+                return Err("GitHub settings changed since this draft was proposed".into());
+            }
+            if current["authorized"] == json!(true) {
+                return Err("The GitHub App is already authorized".into());
+            }
+            let mut diff = Vec::new();
+            document_diff(
+                vec!["authorized".into()],
+                current.get("authorized"),
+                Some(&json!(true)),
+                &mut diff,
+            );
+            Ok(facts(
+                value,
+                digest,
+                diff,
+                vec![],
+                vec![],
+                false,
+                "Connect GitHub",
+            ))
+        }
+        SectionAdapter::DirectOrReadOnly => {
+            Err("This settings section does not accept drafts".into())
+        }
     }
-    if section == SettingsSection::Storage {
-        let storage = cairn_config::storage::load_saved_storage(&orch.config_dir);
-        let proposal =
-            BackupProposal::load(orch, value, from_digest.unwrap_or(storage.digest())).await?;
-        return proposal.facts(proposer, rationale, edited_by_operator, revision);
+}
+
+pub async fn preview_owned_patch(
+    orch: &Orchestrator,
+    section: SettingsSection,
+    value: Value,
+    digest: &str,
+    proposer: cairn_common::identity::PrincipalRef,
+) -> Result<SettingsChangeFacts, String> {
+    if !cairn_common::requests::owned_settings_draft(section) {
+        return Err("This section does not have an owned draft adapter".into());
     }
-    Ok(
-        DocumentProposal::load(orch, section, value, from_digest)?.facts(
+    proposed_facts(
+        orch,
+        section,
+        value,
+        Some(digest),
+        DraftRevision {
             proposer,
-            rationale,
-            edited_by_operator,
-            revision,
-        ),
+            rationale: None,
+            edited_by_operator: false,
+            number: 1,
+        },
     )
+    .await
 }
 
 pub fn validate_document_patch(
@@ -997,7 +1279,7 @@ pub async fn apply_with_grant(
 ) -> Result<bool, String> {
     use crate::authorization::{authorize, normalize, resolve_actor, WORKSPACE_ID};
 
-    if !cairn_common::requests::document_settings_draft(section) {
+    if SectionAdapter::from(section) != SectionAdapter::Document {
         return Ok(false);
     }
     let (value, _, _) = filing_payload(draft)?;
@@ -1053,8 +1335,13 @@ fn filing_payload(payload: &Value) -> Result<(Value, Option<String>, bool), Stri
         .map(|rationale| {
             rationale
                 .as_str()
-                .map(|rationale| super::scrub_text(rationale.to_owned()))
                 .ok_or("Settings draft rationale must be text")
+                .and_then(|text| {
+                    if !safe_display_text(text) {
+                        return Err("Settings draft rationale must not contain control characters");
+                    }
+                    Ok(super::scrub_text(text.to_owned()))
+                })
         })
         .transpose()?;
     let value = object
@@ -1083,6 +1370,26 @@ pub async fn propose_against(
     dry_run: bool,
     from_digest: Option<&str>,
 ) -> Result<Option<cairn_common::requests::FiledOperatorRequest>, String> {
+    let input = prepare_draft(orch, request, section, payload, from_digest).await?;
+    if dry_run {
+        return Ok(None);
+    }
+    let mut filed = cairn_db::storage::requests::file_request(&orch.db.local, &input, super::now())
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::callback::delivery::note_effect_landed(None, None);
+    super::delivery::kick();
+    filed.request = super::require_request(orch, &filed.request.id).await?;
+    Ok(Some(filed))
+}
+
+async fn prepare_draft(
+    orch: &Orchestrator,
+    request: &cairn_common::protocol::CallbackRequest,
+    section: SettingsSection,
+    payload: &Value,
+    from_digest: Option<&str>,
+) -> Result<cairn_db::storage::requests::NormalizedRequest, String> {
     use cairn_common::requests::{RequestContribution, RequestKind, RequestRequirements};
     use cairn_db::storage::requests as store;
 
@@ -1126,9 +1433,6 @@ pub async fn propose_against(
         },
     )
     .await?;
-    if dry_run {
-        return Ok(None);
-    }
     let target = serde_json::to_string(&facts).map_err(|error| error.to_string())?;
     let contribution = RequestContribution {
         id: String::new(),
@@ -1150,24 +1454,43 @@ pub async fn propose_against(
         created_at: 0,
         filer_appearance: None,
     };
-    let mut filed = store::file_request(
-        &orch.db.local,
-        &store::NormalizedRequest {
-            workspace_id: crate::authorization::WORKSPACE_ID.into(),
-            kind: RequestKind::SettingsChange,
-            target: Some(target),
-            target_identity: format!("cairn://settings/{}", section.as_str()),
-            coalescing_key: None,
-            contribution,
-        },
-        super::now(),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    Ok(store::NormalizedRequest {
+        workspace_id: crate::authorization::WORKSPACE_ID.into(),
+        kind: RequestKind::SettingsChange,
+        target: Some(target),
+        target_identity: format!("cairn://settings/{}", section.as_str()),
+        coalescing_key: None,
+        contribution,
+    })
+}
+
+pub async fn propose_batch(
+    orch: &Orchestrator,
+    request: &cairn_common::protocol::CallbackRequest,
+    drafts: &[(SettingsSection, Value, &String)],
+    dry_run: bool,
+) -> Result<Vec<cairn_common::requests::FiledOperatorRequest>, String> {
+    let mut inputs = Vec::with_capacity(drafts.len());
+    for (section, payload, digest) in drafts {
+        let input = prepare_draft(orch, request, *section, payload, Some(digest)).await?;
+        if input.contribution.answered_by_call {
+            return Err("To wait for confirmation, write to the section address".into());
+        }
+        inputs.push(input);
+    }
+    if dry_run || inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut filed =
+        cairn_db::storage::requests::file_settings_drafts(&orch.db.local, inputs, super::now())
+            .await
+            .map_err(|error| error.to_string())?;
     crate::callback::delivery::note_effect_landed(None, None);
     super::delivery::kick();
-    filed.request = super::require_request(orch, &filed.request.id).await?;
-    Ok(Some(filed))
+    for draft in &mut filed {
+        draft.request = super::require_request(orch, &draft.request.id).await?;
+    }
+    Ok(filed)
 }
 
 pub async fn revise(
@@ -1235,7 +1558,7 @@ pub async fn revise(
 }
 
 async fn validate_facts(orch: &Orchestrator, facts: &SettingsChangeFacts) -> Result<(), String> {
-    if facts.section == SettingsSection::Storage {
+    if SectionAdapter::from(facts.section) == SectionAdapter::Storage {
         return BackupProposal::from_facts(orch, facts).await.map(drop);
     }
     let current = proposed_facts(
@@ -1506,6 +1829,9 @@ impl RequestConsumer for SettingsChangeConsumer {
         if draft.section == SettingsSection::Accounts {
             return Err("Accounts drafts require dedicated desktop confirmation".into());
         }
+        if !draft.secret_slots.is_empty() {
+            return Err("Enter the required credentials when confirming this draft".into());
+        }
         validate_facts(orch, &draft).await?;
         super::meets_verification_floor(acceptance.kind, draft.floor, &acceptance.appearance, None)
     }
@@ -1539,55 +1865,131 @@ impl RequestConsumer for SettingsChangeConsumer {
     ) -> Result<(), String> {
         let acceptance = context.acceptance();
         let frozen = draft(acceptance.target.as_deref())?;
-        if frozen.section == SettingsSection::Github {
+        let adapter = SectionAdapter::from(frozen.section);
+        if adapter == SectionAdapter::Github {
             let orch = orch.clone();
             let context = context.clone();
             // WHY: Request delivery is serial; a browser wait must not hold the outbox.
             cairn_common::task::spawn(async move {
                 let result = connect_github(&orch, &context, &frozen).await;
-                if let Err(error) = report_settings_result(&orch, &context, result).await {
+                if let Err(error) = report_settings_result(&orch, &context, result, None).await {
                     tracing::warn!(attempt = %context.acceptance().attempt_id, %error, "GitHub request report failed");
                 }
                 super::delivery::kick();
             });
             return Ok(());
         }
+        let mut channel_outcome = None;
         let result = async {
             context.recheck(orch).await?;
-            if frozen.section != SettingsSection::Storage {
-                validate_facts(orch, &frozen).await?;
-                return DocumentProposal::load(
-                    orch,
-                    frozen.section,
-                    frozen.value,
-                    Some(&frozen.from_digest),
-                )?
-                .apply(orch)
-                .await;
+            let attribution = json!({
+                "requestId": acceptance.request_ids.first(),
+                "attemptId": acceptance.attempt_id,
+                "proposer": frozen.proposer,
+                "editedByOperator": frozen.edited_by_operator,
+            });
+            match adapter {
+                SectionAdapter::BuildServices => {
+                    crate::orchestrator::owned_workspace_settings::apply_build(
+                        orch,
+                        &frozen.value,
+                        &frozen.from_digest,
+                    )
+                    .await
+                }
+                SectionAdapter::Channels => {
+                    if !frozen.secret_slots.is_empty() {
+                        return Err(
+                            "Enter channel credentials through a fresh desktop confirmation".into(),
+                        );
+                    }
+                    channel_outcome = Some(
+                        crate::channels::settings::SettingsCandidate::load(
+                            orch,
+                            frozen.value,
+                            Some(&frozen.from_digest),
+                        )?
+                        .apply(orch, |_| None)
+                        .await?,
+                    );
+                    Ok(())
+                }
+                SectionAdapter::ServedApi => {
+                    listener::SettingsCandidate::load(orch, frozen.value, Some(&frozen.from_digest))
+                        .await?
+                        .apply(orch)
+                        .await
+                }
+                SectionAdapter::GitIdentities => {
+                    crate::orchestrator::owned_workspace_settings::apply_git(
+                        orch,
+                        &frozen.value,
+                        &frozen.from_digest,
+                        attribution,
+                    )
+                }
+                SectionAdapter::EnabledProviders => orch.apply_provider_enablement(
+                    &provider_intent(&frozen.value)?,
+                    &frozen.from_digest,
+                    attribution,
+                ),
+                SectionAdapter::Inference => {
+                    cairn_config::settings::with_settings_revision(&orch.config_dir, None, || {
+                        if document_snapshot(orch, frozen.section)?.1 != frozen.from_digest {
+                            return Err(
+                                "Settings changed; read this section and propose again".into()
+                            );
+                        }
+                        if frozen.diff.is_empty() {
+                            return Ok(());
+                        }
+                        let candidate =
+                            cairn_config::inference::parse_settings_update(&frozen.value)?;
+                        cairn_config::settings::set_inference(&orch.config_dir, &candidate)
+                    })
+                }
+                SectionAdapter::Document => {
+                    DocumentProposal::load(
+                        orch,
+                        frozen.section,
+                        frozen.value,
+                        Some(&frozen.from_digest),
+                    )?
+                    .apply(orch)
+                    .await
+                }
+                SectionAdapter::Storage => {
+                    let proposal = BackupProposal::from_facts(orch, &frozen).await?;
+                    let act_type = proposal.act_type();
+                    storage_settings::apply(
+                        orch,
+                        &proposal.current,
+                        proposal.next,
+                        proposal.destination.as_ref(),
+                        acceptance.appearance.clone(),
+                        act_type,
+                        Some(&frozen),
+                    )
+                    .await
+                }
+                SectionAdapter::Accounts => {
+                    Err("Accounts changes need fresh desktop confirmation".into())
+                }
+                SectionAdapter::Github | SectionAdapter::DirectOrReadOnly => {
+                    Err("This settings section does not accept this dispatch".into())
+                }
             }
-            let facts = draft(acceptance.target.as_deref())?;
-            let proposal = BackupProposal::from_facts(orch, &facts).await?;
-            let act_type = proposal.act_type();
-            storage_settings::apply(
-                orch,
-                &proposal.current,
-                proposal.next,
-                proposal.destination.as_ref(),
-                acceptance.appearance.clone(),
-                act_type,
-                Some(&facts),
-            )
-            .await
         }
         .await;
-        report_settings_result(orch, context, result).await
+        report_settings_result(orch, context, result, channel_outcome).await
     }
 }
 
-pub(super) async fn report_settings_result(
+async fn report_settings_result(
     orch: &Orchestrator,
     context: &AcceptedRequestContext,
     result: Result<(), String>,
+    channel_outcome: Option<String>,
 ) -> Result<(), String> {
     let acceptance = context.acceptance();
     let (outcome, document) = match result {
@@ -1595,10 +1997,17 @@ pub(super) async fn report_settings_result(
             RequestAttemptOutcome::Done,
             json!({
                 "applied": true,
+                "channelOutcome": channel_outcome.filter(|outcome| !outcome.is_empty()),
                 "verificationMethod": acceptance.appearance.evidence().verification.method(),
             }),
         ),
-        Err(error) => (RequestAttemptOutcome::Failed, json!({"error": error})),
+        Err(error) => (
+            RequestAttemptOutcome::Failed,
+            json!({
+                "error": error,
+                "verificationMethod": acceptance.appearance.evidence().verification.method(),
+            }),
+        ),
     };
     context
         .report(
@@ -1612,6 +2021,50 @@ pub(super) async fn report_settings_result(
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_command_is_diffed_as_an_argument_vector() {
+        let path = vec!["buildServices".into(), "cache".into(), "ready".into()];
+        let added = json!({"command": ["probe", "cache, warm", ""]});
+        let mut changes = Vec::new();
+        document_diff(path, Some(&Value::Null), Some(&added), &mut changes);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            changes[0].path,
+            ["buildServices", "cache", "ready", "command"]
+        );
+        assert_eq!(changes[0].to, added["command"]);
+    }
+
+    #[test]
+    fn every_section_has_the_same_draft_disposition_in_runner_and_resources() {
+        for section in SettingsSection::ALL {
+            let adapter = SectionAdapter::from(section);
+            assert_eq!(
+                adapter == SectionAdapter::Document,
+                cairn_common::requests::document_settings_draft(section),
+                "{section}"
+            );
+            assert_eq!(
+                matches!(
+                    adapter,
+                    SectionAdapter::EnabledProviders
+                        | SectionAdapter::Channels
+                        | SectionAdapter::ServedApi
+                        | SectionAdapter::GitIdentities
+                        | SectionAdapter::BuildServices
+                        | SectionAdapter::Inference
+                ),
+                cairn_common::requests::owned_settings_draft(section),
+                "{section}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1708,6 +2161,8 @@ mod accounts_tests {
             value,
             summary: "Add accounts".into(),
             diff: vec![],
+            consequences: vec![],
+            secret_slots: vec![],
             from_digest: "baseline".into(),
             rationale: None,
             proposer: cairn_common::identity::PrincipalRef::Human {
@@ -1719,21 +2174,22 @@ mod accounts_tests {
             revision: 1,
             edited_by_operator: false,
         };
-        let input = |add_index, key: &str| AccountKeyInput {
-            add_index,
-            key: zeroize::Zeroizing::new(key.into()),
-        };
-        let valid = bind_account_keys(&facts, vec![input(1, "synthetic")]).unwrap();
+        let input = |body: &str| serde_json::from_str(body).unwrap();
+        let valid = bind_account_slots(&facts, input(r#"{"accountKey:1":"synthetic"}"#)).unwrap();
         assert_eq!(valid.get(&1).map(|key| key.as_str()), Some("synthetic"));
         for invalid in [
-            vec![],
-            vec![input(0, "synthetic")],
-            vec![input(1, " ")],
-            vec![input(1, "synthetic"), input(1, "synthetic")],
-            vec![input(1, "synthetic"), input(2, "synthetic")],
+            r#"{}"#,
+            r#"{"accountKey:0":"synthetic"}"#,
+            r#"{"accountKey:1":" "}"#,
+            r#"{"accountKey:1":"synthetic","accountKey:2":"synthetic"}"#,
         ] {
-            let error = bind_account_keys(&facts, invalid).unwrap_err();
+            let error = bind_account_slots(&facts, input(invalid)).unwrap_err();
             assert!(!error.contains("synthetic"));
         }
+        let duplicate = serde_json::from_str::<cairn_common::secret_slot::ConfirmationSecrets>(
+            r#"{"accountKey:1":"synthetic","accountKey:1":"synthetic"}"#,
+        )
+        .unwrap_err();
+        assert!(!duplicate.to_string().contains("synthetic"));
     }
 }

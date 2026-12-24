@@ -260,7 +260,7 @@ pub(crate) const SETTINGS_SECTION_CONTRACT: ResourceContract = ResourceContract 
     kind: ResourceKind::SettingsSection,
     uri_template: "cairn://settings/<section>",
     name: "Workspace settings section",
-    description: "Read a workspace settings section and its digest. Patch Backups, Accounts, or GitHub to file a settings proposal, or patch a direct preference to save it.",
+    description: "Read current settings and open drafts. Patch with {value, fromDigest?, rationale?, wait?}. A draftable section can wait for its desktop decision; direct preferences save immediately.",
     read_projections: &[ProjectionSpec {
         key: "format",
         values: "json for the current value, digest, and open draft references",
@@ -286,7 +286,7 @@ pub(crate) const SETTINGS_CONTRACT: ResourceContract =
         kind: ResourceKind::Settings,
         uri_template: "cairn://settings",
         name: "Workspace settings",
-        description: "The workspace-global settings document with every section: app prefs (maxThinkingTokens, mergeType, orphanCleanupDays, repoTargetSweepDays, bugReports, thinkingDisplayMode, externalReplies), backends (enabledProviders, models pools and ladder, plus a read-only model catalog and usage), git identities, provider accounts, keybinds, build services, the inference profile declarations, and read-only GitHub status. patch routes each present key to its existing store; GitHub is read-only and OAuth account-add stays UI-only.",
+        description: "The workspace-global settings document with every section: app prefs (maxThinkingTokens, mergeType, orphanCleanupDays, repoTargetSweepDays, bugReports, thinkingDisplayMode, externalReplies), backends (enabledProviders, models pools and ladder, plus a read-only model catalog and usage), git identities, provider accounts, keybinds, build services, the inference profile declarations, and read-only GitHub status. A patch routes each key to its owner and files settings drafts without waiting. To wait for a decision, patch the section address. GitHub is read-only.",
         read_projections: NO_PROJECTIONS,
         related: NO_RELATED,
         cross_actions: NO_CROSS_ACTIONS,
@@ -329,13 +329,10 @@ pub(crate) const SETTINGS_CONTRACT: ResourceContract =
                 SETTINGS_PRIVATE_DEDICATED_PROCESS_CAPACITY,
                 SETTINGS_CHANNELS,
                 SETTINGS_UPDATES,
-                KeySpec::new("storage", KeyType::Object, "File a Backups draft using {value, rationale?, wait?}. Submit this field on its own to wait."),
+                KeySpec::new("storage", KeyType::Object, "File a Backups draft using {value, fromDigest?, rationale?}. Patch cairn://settings/storage to wait."),
             ],
             label: "patch workspace settings",
-            authority: Authority::OperatorApproval {
-                when: "; a patch touching storage, accounts, enabledProviders, models, decisionModel, imageModel, speechModel, embeddingModel, openrouterRouting, routeCallsViaOpenRouter, defaultRecipe, buildServices, inference, servedApi, channels, externalReplies, gitIdentities, bugReports, maxConcurrentExecutions, maxPacedExecutions, or updates",
-                after: "",
-            },
+            authority: Authority::Anyone,
             example: "write({changes:[{target:\"cairn://settings\",mode:\"patch\",payload:{mergeType:\"squash\",keybinds:{set:[{action:\"issue.create\",key:\"n\",modifiers:[\"meta\"]}]}}}]})",
         }],
     };

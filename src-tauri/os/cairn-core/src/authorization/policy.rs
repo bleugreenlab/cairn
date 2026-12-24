@@ -350,24 +350,27 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_action_names_every_section_that_waits_for_the_operator() {
-        use cairn_common::contract::{mutation_spec, ChangeMode};
-        let spec = mutation_spec(cairn_uri::ResourceKind::Settings, ChangeMode::Patch)
+    fn workspace_settings_patch_drafts_protected_sections_without_a_document_prompt() {
+        use cairn_common::contract::{mutation_spec, Authority, ChangeMode};
+        use cairn_common::requests::SectionAdapter;
+        use cairn_uri::{ResourceKind, SettingsSection};
+
+        let spec = mutation_spec(ResourceKind::Settings, ChangeMode::Patch)
             .expect("cairn://settings takes a patch");
-        let label = spec.full_label();
-        let named: Vec<&str> = label.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        assert!(matches!(spec.authority, Authority::Anyone));
         for key in spec.optional.iter().map(|key| key.key) {
             if key == "expectedRevision" {
                 continue;
             }
-            let waits = matches!(
+            let section = SettingsSection::parse(key).expect("patch key has a section");
+            let protected = matches!(
                 classify(&settings(key), false),
                 AuthorityPolicy::RequiresApproval(_)
             );
             assert_eq!(
-                named.contains(&key),
-                waits,
-                "`{key}`: the settings action must name a section exactly when its patch waits for the operator: {label}"
+                SectionAdapter::from(section).files_draft(),
+                protected,
+                "`{key}`: writable sections requiring approval must file a draft"
             );
         }
     }

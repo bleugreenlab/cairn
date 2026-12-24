@@ -123,6 +123,42 @@ fn telegram_client() -> reqwest::Client {
         .clone()
 }
 
+fn telegram_failure(bot: &Bot, operation: &str, error: teloxide::RequestError) -> String {
+    use teloxide::RequestError;
+
+    let cause = match error {
+        error @ (RequestError::Api(_)
+        | RequestError::RetryAfter(_)
+        | RequestError::MigrateToChatId(_)) => {
+            let cause = error.to_string();
+            if bot.token().is_empty() {
+                cause
+            } else {
+                cause.replace(bot.token(), "[redacted]")
+            }
+        }
+        RequestError::Network(error) if error.is_timeout() => "request timed out".into(),
+        RequestError::Network(error) if error.is_connect() => "connection failed".into(),
+        RequestError::Network(_) => "network request failed".into(),
+        RequestError::InvalidJson { .. } => "invalid API response".into(),
+        _ => "request failed".into(),
+    };
+    format!("{operation}: {cause}")
+}
+
+pub async fn identify_bot(token: &str) -> Result<String, String> {
+    cairn_tls::ready().await;
+    identify_bot_with(Bot::with_client(token, telegram_client())).await
+}
+
+async fn identify_bot_with(bot: Bot) -> Result<String, String> {
+    let me = bot
+        .get_me()
+        .await
+        .map_err(|error| telegram_failure(&bot, "Telegram could not identify the bot", error))?;
+    Ok(format!("Telegram bot ID {}", me.user.id))
+}
+
 impl TelegramProvider {
     pub fn new(
         token: impl Into<String>,
@@ -165,19 +201,41 @@ impl TelegramProvider {
             .set_my_commands(telegram_commands())
             .await
             .map(|_| ())
-            .map_err(|error| format!("could not register Telegram commands: {error}"))
+            .map_err(|error| {
+                telegram_failure(&self.bot, "Could not register Telegram commands", error)
+            })
     }
 
     async fn poll(self: Arc<Self>) -> Result<(), String> {
         self.active.store(true, Ordering::Release);
         self.started_at.store(now(), Ordering::Release);
+        // WHY: Telegram embeds the bot token in request URLs, including the errors the polling builder logs.
+        match self.bot.get_webhook_info().await {
+            Ok(info) if info.url.is_some() => {
+                if let Err(error) = self.bot.delete_webhook().await {
+                    let failure = telegram_failure(
+                        &self.bot,
+                        "Could not remove the Telegram webhook before polling",
+                        error,
+                    );
+                    log::warn!("{failure}");
+                }
+            }
+            Ok(_) => (),
+            Err(error) => {
+                let failure = telegram_failure(
+                    &self.bot,
+                    "Could not check the Telegram webhook before polling",
+                    error,
+                );
+                log::warn!("{failure}");
+            }
+        }
         let mut listener = teloxide::update_listeners::Polling::builder(self.bot.clone())
             .timeout(Duration::from_secs(10))
             .backoff_strategy(|failures| {
                 Duration::from_secs(1u64.checked_shl(failures.min(6)).unwrap_or(60).min(60))
             })
-            .delete_webhook()
-            .await
             .build();
         let stream = listener.as_stream();
         tokio::pin!(stream);
@@ -195,9 +253,12 @@ impl TelegramProvider {
                             if let Err(error) =
                                 self.bot.answer_callback_query(query.id.clone()).await
                             {
-                                log::warn!(
-                                    "could not acknowledge Telegram callback query: {error}"
+                                let failure = telegram_failure(
+                                    &self.bot,
+                                    "Could not acknowledge Telegram callback query",
+                                    error,
                                 );
+                                log::warn!("{failure}");
                             }
                         }
                         if self.tx.send(event).await.is_err() {
@@ -207,13 +268,14 @@ impl TelegramProvider {
                     }
                 }
                 Err(error) => {
-                    self.active.store(false, Ordering::Release);
+                    let failure =
+                        telegram_failure(&self.bot, "Telegram long polling failed", error);
+                    log::warn!("{failure}; retrying with backoff");
                     *self
                         .last_error
                         .lock()
-                        .expect("Telegram health lock poisoned") =
-                        Some(format!("Telegram long polling failed: {error}"));
-                    log::warn!("Telegram long polling failed; retrying with backoff: {error}");
+                        .expect("Telegram health lock poisoned") = Some(failure);
+                    self.active.store(false, Ordering::Release);
                 }
             }
         }
@@ -260,7 +322,7 @@ impl TelegramProvider {
         })
         .await
         .map(|_| ())
-        .map_err(|e| format!("could not edit Telegram message: {e}"))
+        .map_err(|error| telegram_failure(&self.bot, "Could not edit Telegram message", error))
     }
 
     fn configured_chat(&self, conversation: &str) -> Result<ChatId, String> {
@@ -307,7 +369,7 @@ impl ChannelProvider for TelegramProvider {
             .get_chat(chat)
             .await
             .map(|info| chat_title(&info))
-            .map_err(|error| format!("could not read the Telegram chat: {error}"))
+            .map_err(|error| telegram_failure(&self.bot, "Could not read the Telegram chat", error))
     }
 
     async fn send(&self, message: &OutboundMessage) -> Result<SentIds, String> {
@@ -345,7 +407,7 @@ impl ChannelProvider for TelegramProvider {
             }
         })
         .await
-        .map_err(|e| format!("could not send Telegram message: {e}"))?;
+        .map_err(|error| telegram_failure(&self.bot, "Could not send Telegram message", error))?;
         Ok(SentIds {
             primary_guid: scoped_message_id(self.chat_id, sent.id),
             caption_guid: None,
@@ -396,22 +458,25 @@ impl ChannelProvider for TelegramProvider {
                 .await
                 .map(|_| ())
                 .map_err(|error| {
-                    let error = format!("could not delete resolved Telegram ask: {error}");
-                    log::warn!("{error}");
-                    error
+                    telegram_failure(&self.bot, "Could not delete resolved Telegram ask", error)
                 });
         }
-        if let Err(stop_error) = self.bot.stop_poll(chat, message_id).await {
-            log::warn!(
-                "could not stop expired Telegram ask as a native poll; clearing its keyboard instead: {stop_error}"
+        if let Err(error) = self.bot.stop_poll(chat, message_id).await {
+            let failure = telegram_failure(
+                &self.bot,
+                "Could not stop expired Telegram ask as a native poll",
+                error,
             );
+            log::warn!("{failure}; clearing its keyboard instead");
             self.bot
                 .edit_message_reply_markup(chat, message_id)
                 .reply_markup(InlineKeyboardMarkup::default())
                 .await
-                .map_err(|clear_error| {
-                    format!(
-                        "could not stop expired Telegram ask ({stop_error}) or clear its keyboard ({clear_error})"
+                .map_err(|error| {
+                    telegram_failure(
+                        &self.bot,
+                        "Could not clear expired Telegram ask keyboard",
+                        error,
                     )
                 })?;
         }
@@ -419,7 +484,13 @@ impl ChannelProvider for TelegramProvider {
             .send_message(chat, message.receipt.clone())
             .await
             .map(|_| ())
-            .map_err(|error| format!("could not send expired Telegram ask receipt: {error}"))
+            .map_err(|error| {
+                telegram_failure(
+                    &self.bot,
+                    "Could not send expired Telegram ask receipt",
+                    error,
+                )
+            })
     }
 }
 
@@ -667,7 +738,7 @@ where
 {
     match request(true).await {
         Err(error) if is_entity_parse_error(&error) => {
-            log::warn!("Telegram rejected HTML entities; retrying as plain text: {error}");
+            log::warn!("Telegram rejected HTML entities; retrying as plain text");
             request(false).await
         }
         result => result,
@@ -973,7 +1044,7 @@ mod tests {
             let body = if success {
                 r#"{"ok":true,"result":true}"#
             } else {
-                r#"{"ok":false,"error_code":500,"description":"registration failed"}"#
+                r#"{"ok":false,"error_code":500,"description":"request at /bot123:test failed"}"#
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1347,6 +1418,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_bot_identification_preserves_authorization_rejection() {
+        let (bot, _requests) = mock_bot_sequence(vec![
+            r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#,
+        ])
+        .await;
+        let report = identify_bot_with(bot).await.unwrap_err();
+        assert!(report.contains("Invalid bot token"), "{report}");
+    }
+
+    #[tokio::test]
     async fn startup_registers_commands_and_registration_failure_does_not_stop_polling() {
         let commands = telegram_commands();
         assert_eq!(
@@ -1368,6 +1449,15 @@ mod tests {
             assert_eq!(telegram.command, canonical.name);
             assert_eq!(telegram.description, canonical.description);
         }
+
+        let (bot, request) = mock_bot(false).await;
+        let report = identify_bot_with(bot).await.unwrap_err();
+        assert!(
+            report.contains("request at /bot[redacted] failed"),
+            "{report}"
+        );
+        assert!(!report.contains("123:test"), "{report}");
+        assert!(request.await.unwrap().contains("/bot123:test/"));
 
         for success in [true, false] {
             let (bot, request) = mock_bot(success).await;
