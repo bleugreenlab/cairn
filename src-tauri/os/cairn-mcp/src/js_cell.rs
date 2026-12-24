@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use djs_embed::{Error, HostFn, Image, Source};
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError},
+    time::{timeout_at, Instant},
+};
 
 use cairn_common::js_call::MAX_SOURCE_BYTES as SOURCE_LIMIT;
 const ARENA_BYTES: usize = 64 * 1024 * 1024;
@@ -13,6 +16,10 @@ const CELL_FUEL: u64 = 50_000_000;
 pub(super) const ENTRY_MODULE: &str = "cell.ts";
 pub(super) const ENTRY_FUNCTION: &str = "cell";
 const CELL_TIME: Duration = Duration::from_secs(90);
+const LIVE_CELLS: usize = 16;
+const LIVE_WAITERS: usize = 16;
+const CPU_WORKERS: usize = 4;
+const ADMISSION_WAIT: Duration = Duration::from_secs(5);
 
 // WHY: builtin prototype constructors must be writable to be replaced, the
 // replacement cannot be undone, and user code runs outside this script's scope.
@@ -68,29 +75,64 @@ fn build(body: &str, host_functions: Vec<HostFn>) -> Result<Image, Error> {
         .build()
 }
 
-// WHY: the blocking worker holds its own permit reference, so a cancelled caller
-// cannot admit another cell while the compiler still runs.
-pub(super) async fn prepare(
+struct CellPool {
+    live: Arc<Semaphore>,
+    waiters: Semaphore,
+    cpu: Arc<Semaphore>,
+}
+
+impl CellPool {
+    fn new(live: usize, waiters: usize, cpu: usize) -> Self {
+        Self {
+            live: Arc::new(Semaphore::new(live)),
+            waiters: Semaphore::new(waiters),
+            cpu: Arc::new(Semaphore::new(cpu)),
+        }
+    }
+
+    async fn admit(
+        &self,
+        deadline: Instant,
+        wait: Duration,
+    ) -> Result<OwnedSemaphorePermit, Error> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Error::Deadline);
+        }
+        match Arc::clone(&self.live).try_acquire_owned() {
+            Ok(permit) => return Ok(permit),
+            Err(TryAcquireError::NoPermits) => {}
+            Err(TryAcquireError::Closed) => return Err(cell_busy()),
+        }
+        let _waiter = self.waiters.try_acquire().map_err(|_| cell_busy())?;
+        let wait_until = (now + wait).min(deadline);
+        let admission = timeout_at(wait_until, Arc::clone(&self.live).acquire_owned()).await;
+        if Instant::now() >= deadline {
+            return Err(Error::Deadline);
+        }
+        if Instant::now() >= wait_until {
+            return Err(cell_busy());
+        }
+        admission.map_err(|_| cell_busy())?.map_err(|_| cell_busy())
+    }
+}
+
+fn cell_busy() -> Error {
+    Error::Usage("In-process JavaScript cells are busy; retry after another cell finishes.".into())
+}
+
+async fn prepare(
     body: &str,
     deadline: Instant,
-    slots: Arc<Semaphore>,
+    pool: &CellPool,
     host_functions: Vec<HostFn>,
-) -> Result<(Image, Arc<tokio::sync::OwnedSemaphorePermit>), Error> {
+) -> Result<(Image, Arc<OwnedSemaphorePermit>), Error> {
     if body.len() > SOURCE_LIMIT {
         return Err(Error::Usage("JavaScript source exceeds 128 KiB".into()));
     }
-    if Instant::now() >= deadline {
-        return Err(Error::Deadline);
-    }
-    let permit = slots.try_acquire_owned().map_err(|_| {
-        Error::Usage(
-            "All in-process JavaScript cell slots are occupied; retry after another cell finishes."
-                .into(),
-        )
-    })?;
-    let permit = Arc::new(permit);
+    let permit = Arc::new(pool.admit(deadline, ADMISSION_WAIT).await?);
     let body = body.to_owned();
-    let image = on_worker(deadline, Arc::clone(&permit), move || {
+    let image = on_worker(&pool.cpu, deadline, Arc::clone(&permit), move || {
         build(&body, host_functions)
     })
     .await?;
@@ -267,30 +309,42 @@ impl Driver {
 }
 
 async fn on_worker<T: Send + 'static>(
+    cpu: &Arc<Semaphore>,
     deadline: Instant,
-    permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    permit: Arc<OwnedSemaphorePermit>,
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    let worker = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        if Instant::now() >= deadline {
-            return Err(Error::Deadline);
-        }
-        let result = work();
-        if Instant::now() >= deadline {
-            return Err(Error::Deadline);
-        }
-        result
-    });
-    tokio::time::timeout_at(deadline, worker)
+    let cpu = timeout_at(deadline, Arc::clone(cpu).acquire_owned())
         .await
         .map_err(|_| Error::Deadline)?
-        .map_err(|_| Error::Panicked("JavaScript worker failed".into()))?
+        .map_err(|_| Error::Panicked("JavaScript worker pool closed".into()))?;
+    let worker = tokio::task::spawn_blocking(move || {
+        let _cpu = cpu;
+        let result = if Instant::now() >= deadline {
+            drop(work);
+            Err(Error::Deadline)
+        } else {
+            let result = work();
+            if Instant::now() >= deadline {
+                Err(Error::Deadline)
+            } else {
+                result
+            }
+        };
+        // WHY: an abandoned join result can still own the VM after the worker exits.
+        (result, permit)
+    });
+    let (result, _permit) = timeout_at(deadline, worker)
+        .await
+        .map_err(|_| Error::Deadline)?
+        .map_err(|_| Error::Panicked("JavaScript worker failed".into()))?;
+    result
 }
 
-pub(super) async fn drive<F>(
+async fn drive<F>(
     image: Image,
-    permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    permit: Arc<OwnedSemaphorePermit>,
+    pool: &CellPool,
     deadline: Instant,
     mut host: impl FnMut(Invocation) -> F,
     on_end: impl FnOnce(),
@@ -300,7 +354,7 @@ where
 {
     use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
 
-    let mut driver = on_worker(deadline, Arc::clone(&permit), move || {
+    let mut driver = on_worker(&pool.cpu, deadline, Arc::clone(&permit), move || {
         let mut vm = image.instantiate(djs_embed::Limits {
             memory: ARENA_BYTES,
             fuel: CELL_FUEL,
@@ -320,7 +374,7 @@ where
         let mut reply = None;
         loop {
             let count = pending.len();
-            let (next, event) = on_worker(deadline, Arc::clone(&permit), move || {
+            let (next, event) = on_worker(&pool.cpu, deadline, Arc::clone(&permit), move || {
                 let event = driver.step(count, reply)?;
                 Ok((driver, event))
             })
@@ -443,14 +497,27 @@ pub(super) enum BindingResult {
 pub(super) async fn execute<F>(
     body: &str,
     profile: Profile,
+    call: impl FnMut(Binding, Vec<djs_embed::Data>, Instant) -> F,
+    on_end: impl FnOnce(),
+) -> cairn_common::js_call::CellEnvelope
+where
+    F: std::future::Future<Output = Result<BindingResult, String>>,
+{
+    static POOL: std::sync::OnceLock<CellPool> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| CellPool::new(LIVE_CELLS, LIVE_WAITERS, CPU_WORKERS));
+    execute_in(pool, body, profile, call, on_end).await
+}
+
+async fn execute_in<F>(
+    pool: &CellPool,
+    body: &str,
+    profile: Profile,
     mut call: impl FnMut(Binding, Vec<djs_embed::Data>, Instant) -> F,
     on_end: impl FnOnce(),
 ) -> cairn_common::js_call::CellEnvelope
 where
     F: std::future::Future<Output = Result<BindingResult, String>>,
 {
-    static SLOTS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
-    let slots = Arc::clone(SLOTS.get_or_init(|| Arc::new(Semaphore::new(4))));
     let deadline = Instant::now() + CELL_TIME;
     let functions = Binding::allowed(profile)
         .map(|(binding, name)| {
@@ -465,12 +532,13 @@ where
         })
         .collect();
     let output = std::sync::Mutex::new(Output::default());
-    let result = match prepare(body, deadline, slots, functions).await {
+    let result = match prepare(body, deadline, pool, functions).await {
         Err(error) => Err(error),
         Ok((image, permit)) => {
             drive(
                 image,
                 permit,
+                pool,
                 deadline,
                 |request| {
                     let binding = Binding::allowed(profile).find_map(|(binding, _)| {
@@ -657,17 +725,17 @@ mod tests {
 
     #[tokio::test]
     async fn source_budget_and_typed_async_return() {
-        let slots = Arc::new(Semaphore::new(1));
+        let pool = CellPool::new(1, 1, 1);
         let deadline = Instant::now() + CELL_TIME;
         let too_large = " ".repeat(SOURCE_LIMIT + 1);
         assert!(matches!(
-            prepare(&too_large, deadline, Arc::clone(&slots), vec![]).await,
+            prepare(&too_large, deadline, &pool, vec![]).await,
             Err(Error::Usage(_))
         ));
         let (image, permit) = prepare(
             "const n: number = await Promise.resolve(42); return n;",
             deadline,
-            Arc::clone(&slots),
+            &pool,
             vec![],
         )
         .await
@@ -676,9 +744,10 @@ mod tests {
             evaluate(&image, Limits::default()),
             Ok(Data::Number(42.0))
         ));
-        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(pool.live.available_permits(), 0);
+        drop(image);
         drop(permit);
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(pool.live.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -881,11 +950,12 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_host_limit_precedes_admission() {
+        let pool = CellPool::new(1, 1, 1);
         let deadline = Instant::now() + CELL_TIME;
         let (image, permit) = prepare(
             "await Promise.all(Array.from({length: 9}, () => child()));",
             deadline,
-            Arc::new(Semaphore::new(1)),
+            &pool,
             vec![HostFn::asynchronous(3, "child")],
         )
         .await
@@ -893,6 +963,7 @@ mod tests {
         let result = drive(
             image,
             permit,
+            &pool,
             deadline,
             |_| -> std::future::Ready<HostReply> {
                 panic!("host call was admitted after exceeding the in-flight limit");
@@ -905,11 +976,12 @@ mod tests {
 
     #[tokio::test]
     async fn promises_overlap_and_resolve_by_call_id() {
+        let pool = CellPool::new(1, 1, 1);
         let deadline = Instant::now() + CELL_TIME;
         let (image, permit) = prepare(
             "const [a, b] = await Promise.all([child(2), child(5)]); return 10 * a + b;",
             deadline,
-            Arc::new(Semaphore::new(1)),
+            &pool,
             vec![HostFn::asynchronous(3, "child")],
         )
         .await
@@ -920,6 +992,7 @@ mod tests {
         let result = drive(
             image,
             permit,
+            &pool,
             deadline,
             |call| {
                 assert_eq!(call.function, 3);
@@ -947,6 +1020,7 @@ mod tests {
 
     #[tokio::test]
     async fn data_reply_allowance_is_directional_and_shared() {
+        let pool = CellPool::new(1, 1, 1);
         for source in [
             "await other();",
             "await oversizedRun();",
@@ -959,7 +1033,7 @@ mod tests {
             let (image, permit) = prepare(
                 source,
                 deadline,
-                Arc::new(Semaphore::new(1)),
+                &pool,
                 vec![
                     HostFn::asynchronous(Binding::ReadMany as u32, "readMany"),
                     HostFn::asynchronous(Binding::Load as u32, "other"),
@@ -975,6 +1049,7 @@ mod tests {
             let result = drive(
                 image,
                 permit,
+                &pool,
                 deadline,
                 |call| {
                     admitted += 1;
@@ -1032,11 +1107,12 @@ mod tests {
 
     #[tokio::test]
     async fn exit_stops_the_entry_and_throw_rejects() {
+        let pool = CellPool::new(1, 1, 1);
         let deadline = Instant::now() + CELL_TIME;
         let (image, permit) = prepare(
             "try { await child(); } catch (e) { if (String(e).includes('denied')) stop(); } return 1;",
             deadline,
-            Arc::new(Semaphore::new(1)),
+            &pool,
             vec![HostFn::asynchronous(1, "child"), HostFn::sync(2, "stop")],
         )
         .await
@@ -1044,6 +1120,7 @@ mod tests {
         let result = drive(
             image,
             permit,
+            &pool,
             deadline,
             |call| async move {
                 match call.function {
@@ -1060,11 +1137,12 @@ mod tests {
 
     #[tokio::test]
     async fn exit_interrupts_and_drains_in_flight_calls() {
+        let pool = CellPool::new(1, 1, 1);
         let deadline = Instant::now() + CELL_TIME;
         let (image, permit) = prepare(
             "slow(); await fast(); stop();",
             deadline,
-            Arc::new(Semaphore::new(1)),
+            &pool,
             vec![
                 HostFn::asynchronous(1, "slow"),
                 HostFn::asynchronous(2, "fast"),
@@ -1078,6 +1156,7 @@ mod tests {
         let result = drive(
             image,
             permit,
+            &pool,
             deadline,
             |call| {
                 let mut interrupted = interrupted.clone();
@@ -1130,36 +1209,158 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_caller_cannot_free_a_still_running_worker_slot() {
-        let slots = Arc::new(Semaphore::new(1));
-        let permit = Arc::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+    async fn host_waits_leave_workers_free_for_other_cells() {
+        const WAITING: usize = 5;
+        let pool = Arc::new(CellPool::new(LIVE_CELLS, LIVE_WAITERS, CPU_WORKERS));
+        let release = Arc::new(tokio::sync::Barrier::new(WAITING + 1));
+        let (entered, mut ready) = tokio::sync::mpsc::channel(WAITING);
+        let mut cells = Vec::new();
+        for _ in 0..WAITING {
+            let (pool, release, entered) =
+                (Arc::clone(&pool), Arc::clone(&release), entered.clone());
+            cells.push(cairn_common::task::spawn(async move {
+                execute_in(
+                    &pool,
+                    "return await cairn.ask();",
+                    Profile::ReadOnly,
+                    |binding, _, _| {
+                        assert_eq!(binding, Binding::Ask);
+                        let (release, entered) = (Arc::clone(&release), entered.clone());
+                        async move {
+                            entered.send(()).await.unwrap();
+                            release.wait().await;
+                            Ok(BindingResult::Data(Data::Number(7.0)))
+                        }
+                    },
+                    || {},
+                )
+                .await
+            }));
+        }
+        drop(entered);
+        let deadline = Instant::now() + CELL_TIME;
+        for _ in 0..WAITING {
+            assert_eq!(timeout_at(deadline, ready.recv()).await.unwrap(), Some(()));
+        }
+        assert_eq!(pool.live.available_permits(), LIVE_CELLS - WAITING);
+        assert_eq!(pool.cpu.available_permits(), CPU_WORKERS);
+        let light = timeout_at(
+            deadline,
+            execute_in(
+                &pool,
+                "return [1, 2, 3].filter(n => n > 1).length;",
+                Profile::ReadOnly,
+                |_, _, _| std::future::ready(Err("unexpected host call".into())),
+                || {},
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!light.js_failed, "{}", light.text);
+        assert_eq!(light.text, "2");
+        release.wait().await;
+        for cell in cells {
+            let result = cell.await.unwrap();
+            assert!(!result.js_failed, "{}", result.text);
+            assert_eq!(result.text, "7");
+        }
+        assert_eq!(pool.live.available_permits(), LIVE_CELLS);
+    }
+
+    #[tokio::test]
+    async fn live_admission_queues_with_a_waiter_ceiling() {
+        let pool = CellPool::new(1, 1, 1);
+        let deadline = Instant::now() + CELL_TIME;
+        let live = pool.admit(deadline, ADMISSION_WAIT).await.unwrap();
+        let mut queued = Box::pin(pool.admit(deadline, ADMISSION_WAIT));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        assert_eq!(pool.waiters.available_permits(), 0);
+        assert!(matches!(
+            pool.admit(deadline, ADMISSION_WAIT).await,
+            Err(Error::Usage(ref message)) if message.contains("busy")
+        ));
+        drop(queued);
+        assert_eq!(pool.waiters.available_permits(), 1);
+
+        let mut next = Box::pin(pool.admit(deadline, ADMISSION_WAIT));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop(live);
+        let live = next.await.unwrap();
+        assert_eq!(pool.waiters.available_permits(), 1);
+        assert_eq!(pool.live.available_permits(), 0);
+        drop(live);
+        assert_eq!(pool.live.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_admission_distinguishes_wait_budget_from_cell_deadline() {
+        let pool = CellPool::new(1, 1, 1);
+        let deadline = Instant::now() + CELL_TIME;
+        let _live = pool.admit(deadline, ADMISSION_WAIT).await.unwrap();
+        let short_wait = Duration::from_millis(10);
+        assert!(matches!(
+            pool.admit(deadline, short_wait).await,
+            Err(Error::Usage(ref message)) if message.contains("busy")
+        ));
+        assert_eq!(pool.waiters.available_permits(), 1);
+        assert!(matches!(
+            pool.admit(Instant::now() + short_wait, ADMISSION_WAIT)
+                .await,
+            Err(Error::Deadline)
+        ));
+        assert_eq!(pool.waiters.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_capacity_stays_held_until_cancelled_work_finishes() {
+        let pool = CellPool::new(2, 1, 1);
+        let deadline = Instant::now() + CELL_TIME;
+        let permit = Arc::new(pool.admit(deadline, ADMISSION_WAIT).await.unwrap());
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, finish) = std::sync::mpsc::channel();
-        let caller =
-            cairn_common::task::spawn(on_worker(Instant::now() + CELL_TIME, permit, move || {
+        let cpu = Arc::clone(&pool.cpu);
+        let caller = cairn_common::task::spawn(async move {
+            on_worker(&cpu, deadline, permit, move || {
                 started.send(()).unwrap();
                 finish.recv().unwrap();
                 Ok(())
-            }));
-        ready.await.unwrap();
+            })
+            .await
+        });
+        timeout_at(deadline, ready).await.unwrap().unwrap();
+        let next_permit = Arc::new(pool.admit(deadline, ADMISSION_WAIT).await.unwrap());
+        let mut queued = Box::pin(on_worker::<()>(&pool.cpu, deadline, next_permit, || {
+            panic!("worker ran before a CPU permit was available")
+        }));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        drop(queued);
+        assert_eq!(pool.live.available_permits(), 1);
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
-        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(pool.live.available_permits(), 1);
+        assert_eq!(pool.cpu.available_permits(), 0);
+        let next_permit = Arc::new(pool.admit(deadline, ADMISSION_WAIT).await.unwrap());
+        let mut next = Box::pin(on_worker(&pool.cpu, deadline, next_permit, || Ok(42)));
+        assert!(futures_util::poll!(&mut next).is_pending());
         release.send(()).unwrap();
-        let next = tokio::time::timeout(CELL_TIME, slots.acquire()).await;
-        assert!(matches!(next, Ok(Ok(_))));
+        assert_eq!(next.await.unwrap(), 42);
+        let all = timeout_at(deadline, pool.live.acquire_many(2)).await;
+        assert!(matches!(all, Ok(Ok(_))));
+        assert_eq!(pool.cpu.available_permits(), 1);
     }
 
     #[tokio::test]
     async fn worker_unwind_releases_admission_slot() {
-        let slots = Arc::new(Semaphore::new(1));
-        let permit = Arc::new(Arc::clone(&slots).try_acquire_owned().unwrap());
-        let result = on_worker::<()>(Instant::now() + CELL_TIME, permit, || {
+        let pool = CellPool::new(1, 1, 1);
+        let deadline = Instant::now() + CELL_TIME;
+        let permit = Arc::new(pool.admit(deadline, ADMISSION_WAIT).await.unwrap());
+        let result = on_worker::<()>(&pool.cpu, deadline, permit, || {
             panic!("JavaScript worker unwind fixture")
         })
         .await;
         assert!(matches!(result, Err(Error::Panicked(_))));
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(pool.live.available_permits(), 1);
+        assert_eq!(pool.cpu.available_permits(), 1);
     }
 
     #[test]
