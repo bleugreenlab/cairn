@@ -275,6 +275,7 @@ checks:
     - macos
     impact:
     - src-tauri/**/*.rs
+    - bench/cairn-sim/helper/**/*.rs
     # Which workspace member owns a file, and the edition rustfmt formats it under.
     - src-tauri/Cargo.toml
     - src-tauri/**/Cargo.toml
@@ -450,6 +451,35 @@ checks:
     - scripts/check-benchmark-ladder.ts
     - scripts/lib/pinned-tools.ts
     - package.json
+  cairn-sim:
+    mergeQueue: { lane: fast }
+    command: bun run bench:test:cairn-sim
+    executor:
+      requiredToolchains: [bun]
+    when: review
+    policy: advisory
+    verdictPlatforms: [linux]
+    impact:
+    - bench/cairn-sim/**
+    - scripts/lib/spawn-bounded.ts
+    - package.json
+    - bun.lock
+  cairn-sim-integration:
+    command: bun run bench:test:cairn-sim:integration
+    executor:
+      requiredToolchains: [bun, rust]
+    when: review
+    policy: advisory
+    verdictPlatforms: [linux]
+    timeout: 1800
+    scope: rust:cairn-sim-helper
+    impact:
+    - bench/cairn-sim/**
+    - scripts/lib/spawn-bounded.ts
+    - package.json
+    - bun.lock
+    - .cargo/**
+    - rust-toolchain*
   migrations:
     command: bun run check:migrations
     tree: impact
@@ -1435,6 +1465,7 @@ checks:
     # src-tauri; its [env] reaches every build.
     - .cargo/**
     - bench/execution-placement/preregistration.json
+    - bench/cairn-sim/helper/**
     - rust-toolchain*
     - .cairn/config.yaml
     - .cairn/services/echo/**
@@ -1865,6 +1896,7 @@ extraInputs:
   - src-tauri/os/cairn-sandbox/**
   - src-tauri/os/cairn-codec/**
   ts:scripts:
+  - bench/cairn-sim/**/*.ts
   - src-tauri/os/cairn-inference/engine-pins.json
   # Publication conflict grace and the Rust actor share one heartbeat interval.
   - src-tauri/os/cairn-core/src/publications/heartbeat.json
@@ -2069,6 +2101,8 @@ extraInputs:
   - scripts/install-orch.sh
   rust:cairn-sandbox:
   - scripts/lib/fence-violation-stream.sudoers-command
+  rust:cairn-sim-helper:
+  - bench/cairn-sim/helper/**
   rust:cairn-voice:
   # build.rs runs these to prepare the parakeet source.
   - scripts/lib/pinned-sources.ts
