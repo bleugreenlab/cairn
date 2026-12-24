@@ -69,9 +69,15 @@ pub async fn existing_stores(home: &Path) -> std::io::Result<Vec<ExistingStore>>
 }
 
 fn collect_existing_stores(root: &Path) -> std::io::Result<Vec<ExistingStore>> {
-    let invalid = || std::io::Error::other("unexpected thread database file set");
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected thread database file set",
+        )
+    };
     let mut candidates = std::collections::BTreeMap::new();
     let mut sidecars = Vec::new();
+    let mut imported = HashSet::new();
     match root.symlink_metadata() {
         Ok(meta) if meta.is_dir() => {
             for entry in root.read_dir()? {
@@ -83,11 +89,17 @@ fn collect_existing_stores(root: &Path) -> std::io::Result<Vec<ExistingStore>> {
                 if let Some(id) = name.strip_suffix(".db") {
                     validate_thread_id(id).map_err(std::io::Error::other)?;
                     candidates.insert(id.to_owned(), entry.path());
+                } else if let Some(id) = name.strip_suffix(".db.imported") {
+                    if entry.file_type()?.is_file() {
+                        imported.insert(id.to_owned());
+                    }
+                } else if name.ends_with(".db.imported-wal") || name.ends_with(".db.imported-shm") {
+                    continue;
                 } else if let Some((id, kind)) = name.rsplit_once(".db-") {
                     if !matches!(kind, "wal" | "shm" | "log") {
                         return Err(invalid());
                     }
-                    sidecars.push(id.to_owned());
+                    sidecars.push((id.to_owned(), kind == "log"));
                 }
             }
         }
@@ -95,7 +107,13 @@ fn collect_existing_stores(root: &Path) -> std::io::Result<Vec<ExistingStore>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    if sidecars.iter().any(|id| !candidates.contains_key(id)) {
+    if sidecars.iter().any(|(id, logical_log)| {
+        !candidates.contains_key(id)
+            && !(*logical_log
+                && id.strip_suffix(".db").is_some_and(|owner| {
+                    candidates.contains_key(owner) || imported.contains(owner)
+                }))
+    }) {
         return Err(invalid());
     }
     candidates
@@ -489,6 +507,61 @@ pub fn validate_thread_id(thread_id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn existing_stores_accepts_completed_and_interrupted_imports() {
+        let home = tempfile::tempdir().unwrap();
+        let root = cairn_common::paths::thread_db_dir_in(home.path());
+        std::fs::create_dir_all(&root).unwrap();
+        for name in [
+            "completed.db.imported",
+            "completed.db.imported-wal",
+            "completed.db.imported-shm",
+            "completed.db.db-log",
+        ] {
+            std::fs::write(root.join(name), []).unwrap();
+        }
+        assert!(existing_stores(home.path()).await.unwrap().is_empty());
+
+        for name in [
+            "interrupted.db",
+            "interrupted.db.imported-wal",
+            "interrupted.db.db-log",
+            "legacy.db",
+            "legacy.db-wal",
+            "legacy.db-log",
+            "dotted.db.db",
+            "dotted.db.db-log",
+        ] {
+            std::fs::write(root.join(name), []).unwrap();
+        }
+        assert_eq!(
+            existing_stores(home.path()).await.unwrap(),
+            ["dotted.db", "interrupted", "legacy"].map(|id| ExistingStore {
+                thread_id: id.to_owned(),
+                path: root.join(format!("{id}.db")),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_stores_rejects_orphan_active_sidecars_and_unclaimed_imported_logs() {
+        let home = tempfile::tempdir().unwrap();
+        let root = cairn_common::paths::thread_db_dir_in(home.path());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("imported.db.imported"), []).unwrap();
+        for name in [
+            "imported.db-wal",
+            "imported.db-log",
+            "orphan.db-shm",
+            "orphan.db.db-log",
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, []).unwrap();
+            assert!(existing_stores(home.path()).await.is_err(), "{name}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 
     async fn insert_legacy_ruling(db: &LocalDb, slug: &str) {
         db.execute_script(format!(

@@ -14,6 +14,7 @@ use cairn_db::{
 use tokio::sync::mpsc;
 
 use super::{
+    export_failure,
     schema::{inventory, quote, thread_inventory, Disposition, Table},
     scrub::{ExportScrub, ExportScrubSeed},
 };
@@ -53,8 +54,10 @@ impl CapturedDb {
             .conn()
             .execute(begin, ())
             .await
-            .map_err(|_| ExportError::Capture)?;
-        let tables = inventory(source.conn(), main).await?;
+            .map_err(|_| export_failure("begin_snapshot", ExportError::Capture))?;
+        let tables = inventory(source.conn(), main)
+            .await
+            .map_err(|error| export_failure("inventory_database_schema", error))?;
         Ok(Self {
             source: Arc::new(source),
             tables,
@@ -67,7 +70,7 @@ async fn tracked(db: &LocalDb, main: bool) -> Result<CapturedDb, ExportError> {
     let conn = db
         .connect_maintenance(MaintenanceRead::BackupSnapshot)
         .await
-        .map_err(|_| ExportError::Capture)?;
+        .map_err(|_| export_failure("connect_snapshot", ExportError::Capture))?;
     CapturedDb::begin(Source::Tracked(conn), main, db.concurrent_begin()).await
 }
 
@@ -77,11 +80,25 @@ pub(super) async fn capture_main(db: &LocalDb, raw_dir: &Path) -> Result<Capture
         Ok(_) => {
             let snapshot = LocalDb::open(&path)
                 .await
-                .map_err(|_| ExportError::Capture)?;
+                .map_err(|_| export_failure("open_cloned_snapshot", ExportError::Capture))?;
             tracked(&snapshot, true).await
         }
         Err(SnapshotError::Unsupported(_)) => tracked(db, true).await,
-        Err(_) => Err(ExportError::Capture),
+        Err(error) => {
+            let cause = match error {
+                SnapshotError::Unsupported(_) => "unsupported",
+                SnapshotError::DeadlineExceeded { .. } => "deadline_exceeded",
+                SnapshotError::DestinationExists(_) => "destination_exists",
+                SnapshotError::Clone(_) => "clone",
+                SnapshotError::Db(_) => "database",
+            };
+            tracing::warn!(
+                stage = "clone_workspace_snapshot",
+                cause,
+                "workspace export failed"
+            );
+            Err(ExportError::Capture)
+        }
     }
 }
 
@@ -107,17 +124,24 @@ pub(super) async fn collect_stored_jwts(
             (),
         )
         .await
-        .map_err(|_| ExportError::scrub())?;
+        .map_err(|_| export_failure("query_stored_credentials", ExportError::scrub()))?;
+    let read_error = |_| export_failure("read_stored_credentials", ExportError::scrub());
     let mut count = 0;
-    while let Some(row) = rows.next().await.map_err(|_| ExportError::scrub())? {
+    while let Some(row) = rows.next().await.map_err(read_error)? {
         count += 1;
         if count > 4096 {
-            return Err(ExportError::scrub());
+            return Err(export_failure(
+                "stored_credentials_limit",
+                ExportError::scrub(),
+            ));
         }
-        let encrypted: String = row.get(0).map_err(|_| ExportError::scrub())?;
-        let jwt =
-            Zeroizing::new(decrypt_jwt_from_storage(&encrypted).map_err(|_| ExportError::scrub())?);
-        seed.add_credential(&SecretLocator::StoredAccountToken, jwt.as_bytes())?;
+        let encrypted: String = row.get(0).map_err(read_error)?;
+        let jwt = Zeroizing::new(
+            decrypt_jwt_from_storage(&encrypted)
+                .map_err(|_| export_failure("decrypt_stored_credential", ExportError::scrub()))?,
+        );
+        seed.add_credential(&SecretLocator::StoredAccountToken, jwt.as_bytes())
+            .map_err(|error| export_failure("register_stored_credential_for_scrub", error))?;
     }
     Ok(())
 }
@@ -138,15 +162,19 @@ pub(super) async fn capture_threads(
             (),
         )
         .await
-        .map_err(|_| ExportError::Capture)?;
-    while let Some(row) = rows.next().await.map_err(|_| ExportError::Capture)? {
-        let id: String = row.get(0).map_err(|_| ExportError::Capture)?;
-        let key: Option<String> = row.get(1).map_err(|_| ExportError::Capture)?;
-        if row.get::<i64>(2).map_err(|_| ExportError::Capture)? != 0 {
+        .map_err(|_| export_failure("query_registered_threads", ExportError::Capture))?;
+    let read_error = |_| export_failure("read_registered_threads", ExportError::Capture);
+    while let Some(row) = rows.next().await.map_err(read_error)? {
+        let id: String = row.get(0).map_err(read_error)?;
+        let key: Option<String> = row.get(1).map_err(read_error)?;
+        if row.get::<i64>(2).map_err(read_error)? != 0 {
             recorded.push(id.clone());
         }
         if registered.insert(id, key).is_some() {
-            return Err(ExportError::Capture);
+            return Err(export_failure(
+                "duplicate_registered_thread",
+                ExportError::Capture,
+            ));
         }
     }
     drop(rows);
@@ -156,15 +184,18 @@ pub(super) async fn capture_threads(
             project_key: registered.get(thread_id).cloned().flatten(),
             db: CapturedDb {
                 source: Arc::clone(&main.source),
-                tables: thread_inventory(main.source.conn(), thread_id).await?,
+                tables: thread_inventory(main.source.conn(), thread_id)
+                    .await
+                    .map_err(|error| export_failure("inventory_recorded_thread_schema", error))?,
                 main: false,
             },
             thread_id: thread_id.clone(),
         });
     }
-    let existing = store::existing_stores(home)
-        .await
-        .map_err(|_| ExportError::Capture)?;
+    let existing = store::existing_stores(home).await.map_err(|error| {
+        tracing::warn!(stage = "discover_thread_stores", kind = ?error.kind(), "workspace export failed");
+        ExportError::Capture
+    })?;
     // WHY: Turso shares the opened file by identity, so first normal opens
     // must wait for any read-only engine instance to close.
     let gate = Arc::new(store::lock_store_opens().await);
@@ -175,13 +206,18 @@ pub(super) async fn capture_threads(
         let db = if let Some(open) = store::open_cached_path(&store.path).await {
             tracked(&open, false).await?
         } else {
-            let path = store.path.to_str().ok_or(ExportError::Capture)?;
+            let path = store
+                .path
+                .to_str()
+                .ok_or_else(|| export_failure("decode_thread_store_path", ExportError::Capture))?;
             let db = Builder::new_local(path)
                 .read_only(true)
                 .build()
                 .await
-                .map_err(|_| ExportError::Capture)?;
-            let conn = db.connect().map_err(|_| ExportError::Capture)?;
+                .map_err(|_| export_failure("open_legacy_thread_store", ExportError::Capture))?;
+            let conn = db
+                .connect()
+                .map_err(|_| export_failure("connect_legacy_thread_store", ExportError::Capture))?;
             CapturedDb::begin(
                 Source::Existing {
                     conn,

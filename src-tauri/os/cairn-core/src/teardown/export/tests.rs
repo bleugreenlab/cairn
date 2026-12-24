@@ -175,21 +175,43 @@ async fn exports_each_format_and_refuses_an_unclassified_schema_before_publicati
     .await
     .unwrap();
 
-    let stores = state.path().join("state/threads");
-    fs::create_dir_all(&stores).unwrap();
-    for id in ["store-a", "store-b"] {
-        let thread = Connection::open(stores.join(format!("{id}.db"))).unwrap();
-        thread
-            .execute("CREATE TABLE notes (body TEXT)", [])
-            .unwrap();
+    let stores = cairn_common::paths::thread_db_dir_in(state.path());
+    let store = cairn_core_base::threads::store::stage_store_for_test;
+    for (id, marker) in [
+        ("store-a", "Imported legacy journal"),
+        ("store-b", "Unowned legacy journal"),
+    ] {
+        let thread = store(&stores.join(format!("{id}.db")), "0008").await;
         thread
             .execute(
-                "INSERT INTO notes VALUES (?1)",
-                [format!("ordinary note {digest}")],
+                "INSERT INTO journal(kind, note) VALUES ('event', ?1)",
+                (marker,),
             )
+            .await
             .unwrap();
-        thread.close().unwrap();
     }
+
+    db.execute(
+        "INSERT INTO threads (id, project_id, name, created_at, updated_at)
+         VALUES ('store-a', 'project-export', 'legacy', 1, 1)",
+        (),
+    )
+    .await
+    .unwrap();
+    let import = crate::threads::store_import::import_stores(&db, &stores, |_, _| {})
+        .await
+        .unwrap();
+    assert!(import.held.is_empty(), "{:?}", import.held);
+    assert!(import
+        .imported
+        .iter()
+        .any(|item| item.thread_id == "store-a"));
+    assert_eq!(import.unowned, ["store-b"]);
+    assert!(!stores.join("store-a.db").exists());
+    assert!(stores.join("store-a.db.imported").is_file());
+    assert!(stores.join("store-a.db.db-log").is_file());
+    assert!(stores.join("store-b.db").is_file());
+    assert!(stores.join("store-b.db-log").is_file());
 
     db.execute(
         "INSERT INTO threads (id, project_id, name, created_at, updated_at)
@@ -302,6 +324,20 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
         let readable_issues = spec.destination.join("readable/issues");
         assert_eq!(readable_issues.is_dir(), json_markdown);
         if json_markdown {
+            let journals = artifact_files(&spec.destination.join("readable/thread-journal"));
+            for marker in ["Imported legacy journal", "Unowned legacy journal"] {
+                for extension in ["json", "md"] {
+                    assert_eq!(
+                        journals
+                            .iter()
+                            .filter(|path| path.extension().is_some_and(|ext| ext == extension))
+                            .filter(|path| fs::read_to_string(path).unwrap().contains(marker))
+                            .count(),
+                        1,
+                        "{marker} in {extension}"
+                    );
+                }
+            }
             for (family, marker) in [
                 ("messages", "Live fixture message"),
                 ("transcripts", "Live fixture transcript"),
@@ -335,6 +371,30 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
             assert!(readable_issues.join("workspace-000000.md").is_file());
         }
         if sqlite {
+            for (path, marker) in [
+                (
+                    "sqlite/threads/export-fixture/store-a.db",
+                    "Imported legacy journal",
+                ),
+                (
+                    "sqlite/unmatched-threads/by-id/store-b.db",
+                    "Unowned legacy journal",
+                ),
+            ] {
+                let projected = Connection::open_with_flags(
+                    spec.destination.join(path),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                let note: String = projected
+                    .query_row(
+                        "SELECT note FROM journal WHERE note = ?1",
+                        [marker],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(note, marker);
+            }
             let recorded: Vec<(String, String)> = report
                 .sqlite_paths
                 .iter()
@@ -434,6 +494,36 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
     }
 
     let canonical_parent = parent.path().canonicalize().unwrap();
+    let orphan = stores.join("private-fixture-thread.db.db-log");
+    fs::write(&orphan, []).unwrap();
+    let spec = ExportSpec {
+        destination: canonical_parent.join("orphan-sidecar"),
+        sqlite: true,
+        json_markdown: true,
+    };
+    let trace = ExportWarnings::default();
+    {
+        let _subscriber = tracing::subscriber::set_default(trace.clone());
+        assert_eq!(
+            export_workspace_data(&orch, &spec, &[], &NoExportProgress).await,
+            Err(ExportError::Capture)
+        );
+    }
+    assert!(!spec.destination.exists());
+    let warnings = trace.0.lock().unwrap().clone();
+    assert!(warnings.contains("discover_thread_stores"));
+    assert!(warnings.contains("InvalidData"));
+    for private in [
+        "private-fixture-thread",
+        state.path().to_str().unwrap(),
+        secret,
+        anon_jwt,
+        account_jwt,
+    ] {
+        assert!(!warnings.contains(private));
+    }
+    fs::remove_file(orphan).unwrap();
+
     for (case, add, undo) in [
         (
             "unknown-table",
@@ -519,6 +609,39 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
     assert!(!spec.destination.exists());
     assert!(collect_teardown_scrub(&orch, true).await.is_err());
     assert!(collect_teardown_scrub(&orch, false).await.is_ok());
+}
+
+#[derive(Clone, Default)]
+struct ExportWarnings(Arc<std::sync::Mutex<String>>);
+
+impl tracing::field::Visit for ExportWarnings {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        writeln!(self.0.lock().unwrap(), "{}={value:?}", field.name()).unwrap();
+    }
+}
+
+impl tracing::Subscriber for ExportWarnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event()
+            && *metadata.level() == tracing::Level::WARN
+            && metadata
+                .target()
+                .starts_with(module_path!().trim_end_matches("::tests"))
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::Id {
+        unreachable!()
+    }
+
+    fn record(&self, _: &tracing::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::Id, _: &tracing::Id) {}
+    fn enter(&self, _: &tracing::Id) {}
+    fn exit(&self, _: &tracing::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
 }
 
 async fn seed_public_proof_history(db: &LocalDb) {
