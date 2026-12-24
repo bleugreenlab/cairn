@@ -1329,15 +1329,65 @@ stop_server() {{
 fn install_artifact(out: &mut String, native: &Native) {
     let artifact = &native.artifact;
     let file = format!("\"$art\"/{}", quote(artifact.file_name()));
+    out.push_str(
+        r#"cairn_begin 0 runtime
+cached=true
+if [ ! -f "$art/.complete" ]; then
+  artifact_lock="${art%/*}/.${art##*/}.lock"
+  mkdir -p "$artifact_lock"
+  owner_started="$(launched_at "$$")"
+  locked=no
+  generation=0
+  announced_wait=no
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  while [ ! -f "$art/.complete" ]; do
+    claim="$artifact_lock/$generation"
+    if incumbent="$(readlink "$claim")"; then
+      incumbent="${incumbent#/dev/null/}"
+      owner_pid="${incumbent%%:*}"
+      case "$owner_pid" in
+        ''|*[!0-9]*|0) echo "invalid artifact preparation owner in $claim" >&2; exit 1 ;;
+      esac
+      if ! kill -0 "$owner_pid" 2>/dev/null; then
+        generation=$((generation + 1))
+        continue
+      fi
+      incumbent_started="${incumbent#*:}"
+      live_started="$(launched_at "$owner_pid")"
+      if [ -n "$incumbent_started" ] && [ -n "$live_started" ] &&
+         [ "$incumbent_started" != "$live_started" ]; then
+        generation=$((generation + 1))
+        continue
+      fi
+      if [ "$announced_wait" = no ]; then
+        echo "waiting for native artifact preparation at $art (pid $owner_pid)" >&2
+        announced_wait=yes
+      fi
+      sleep 1
+    elif ln -s "/dev/null/$$:$owner_started" "$claim" 2>/dev/null; then
+      locked=yes
+      break
+    elif [ ! -L "$claim" ] && [ ! -f "$art/.complete" ]; then
+      echo "cannot claim native artifact preparation at $claim" >&2
+      exit 1
+    fi
+  done
+  if [ "$locked" = yes ] && [ ! -f "$art/.complete" ]; then
+    rm -rf "$art"
+    mkdir -p "$art"
+"#,
+    );
     let _ = writeln!(
         out,
-        "cairn_begin 0 runtime\nif [ ! -f \"$art/.complete\" ]; then\n  rm -rf \"$art\"\n  mkdir -p \"$art\"\n  curl -fsSL --retry 3 -o {file} {url}\n  echo {sha}\"  \"{file} | sha256sum -c --quiet -",
+        "    curl -fsSL --retry 3 -o {file} {url}\n    echo {sha}\"  \"{file} | sha256sum -c --quiet -",
         url = quote(&artifact.url),
         sha = quote(&artifact.sha256),
     );
     match &artifact.packaging {
         Packaging::Archive => {
-            let _ = writeln!(out, "  tar -xzf {file} -C \"$art\"\n  rm -f {file}");
+            let _ = writeln!(out, "    tar -xzf {file} -C \"$art\"\n    rm -f {file}");
         }
         Packaging::Wheel {
             python,
@@ -1345,14 +1395,21 @@ fn install_artifact(out: &mut String, native: &Native) {
         } => {
             let _ = writeln!(
                 out,
-                "  {UV}\n  \"$uv\" venv -q --python {} \"$art/env\"\n  VIRTUAL_ENV=\"$art/env\" \"$uv\" pip install -q --exclude-newer {} {file}",
+                "    {UV}\n    \"$uv\" venv -q --python {} \"$art/env\"\n    VIRTUAL_ENV=\"$art/env\" \"$uv\" pip install -q --exclude-newer {} {file}",
                 quote(python),
                 quote(resolved_before),
             );
         }
     }
     out.push_str(
-        "  touch \"$art/.complete\"\n  cairn_end 0 runtime false\nelse\n  cairn_end 0 runtime true\nfi\n",
+        r#"    touch "$art/.complete"
+    cached=false
+    rm -rf "$artifact_lock"
+  fi
+  trap - HUP INT TERM
+fi
+cairn_end 0 runtime "$cached"
+"#,
     );
 }
 
@@ -2731,7 +2788,8 @@ exit 2
             start.contains("cairn_fetch 0 'Qwen/Qwen3-Embedding-4B-GGUF@6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf' 1073741824 'https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf'"),
             "the weights are fetched and verified as a container's are"
         );
-        assert!(start.contains("cairn_begin 0 runtime\nif [ ! -f \"$art/.complete\" ]; then"));
+        assert!(start
+            .contains("cairn_begin 0 runtime\ncached=true\nif [ ! -f \"$art/.complete\" ]; then"));
         assert!(
             start
                 .find("cairn_event engineStart 0\n(\n  set +x")
@@ -2819,6 +2877,171 @@ exit 2
             disk_cache_bytes: None,
         });
         profile
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_artifact_preparation_is_shared_and_retryable() {
+        use std::{
+            fs,
+            os::unix::{
+                fs::symlink,
+                process::{CommandExt, ExitStatusExt},
+            },
+            process::{Command, Stdio},
+            thread,
+            time::Duration,
+        };
+
+        for profile in [metal_embedder(), omlx_chat()] {
+            let Engine::Native(native) = &profile.engine else {
+                panic!("expected a native fixture");
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let mut script = String::from("set -euo pipefail\n");
+            native_prelude(&mut script, native, &omlx_deployment());
+            script.push_str(
+                r#"art="$fixture/artifacts/shared"
+CAIRN_HOME="$fixture"
+ps() {
+  if [ "$2" = "$reused_pid" ]; then
+    printf '%s\n' 'current synthetic launch'
+  else
+    command ps "$@"
+  fi
+}
+curl() {
+  touch "$5"
+  printf '%s\n' "$role" >> "$fixture/downloads"
+  case "$role" in
+    failed) return 22 ;;
+    abandoned) while :; do command sleep 1; done ;;
+  esac
+  for ((i=0; i<200; i++)); do
+    if [ -f "$fixture/waiting" ]; then return 0; fi
+    command sleep 0.05
+  done
+  return 1
+}
+sha256sum() { command cat >/dev/null; }
+tar() { touch "$4/installed"; }
+uv() {
+  case "$1" in
+    venv) mkdir "$art/env" ;;
+    pip) [ "$VIRTUAL_ENV" = "$art/env" ]; touch "$VIRTUAL_ENV/installed" ;;
+    *) return 1 ;;
+  esac
+}
+sleep() {
+  touch "$fixture/waiting"
+  (( ++polls < 200 )) || exit 1
+  command sleep 0.05
+}
+polls=0
+"#,
+            );
+            events_prelude(&mut script);
+            install_artifact(&mut script, native);
+            let reused_pid = std::process::id().to_string();
+            let bash = |role| {
+                let mut command = Command::new("bash");
+                command
+                    .args(["-c", &script])
+                    .env_remove("BASH_ENV")
+                    .env("fixture", dir.path())
+                    .env("role", role)
+                    .env("reused_pid", &reused_pid);
+                command
+            };
+            let artifacts = dir.path().join("artifacts");
+            let lock = artifacts.join(".shared.lock");
+            fs::create_dir_all(&lock).unwrap();
+            symlink(
+                format!("/dev/null/{reused_pid}:previous synthetic launch"),
+                lock.join("0"),
+            )
+            .unwrap();
+            let output = bash("failed").output().unwrap();
+            assert_eq!(output.status.code(), Some(22), "{output:?}");
+            assert!(!artifacts.join("shared/.complete").exists());
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("prepareEnd"));
+
+            let mut abandoned = bash("abandoned")
+                .process_group(0)
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let prepared = (0..200).any(|_| {
+                if fs::read_to_string(dir.path().join("downloads"))
+                    .is_ok_and(|downloads| downloads.ends_with("abandoned\n"))
+                {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+                false
+            });
+            let killed = Command::new("bash")
+                .args(["-c", "kill -KILL -- \"-$1\"", "kill-group"])
+                .arg(abandoned.id().to_string())
+                .status()
+                .unwrap();
+            assert!(killed.success());
+            assert_eq!(abandoned.wait().unwrap().signal(), Some(9));
+            assert!(prepared, "killed the writer before it entered preparation");
+            assert!(!artifacts.join("shared/.complete").exists());
+            assert!(lock.join("2").is_symlink());
+
+            let output = Command::new("bash")
+                .args([
+                    "-c",
+                    r#"set -eu
+role=first bash -c "$1" 2>"$fixture/first.log" &
+first=$!
+role=second bash -c "$1" 2>"$fixture/second.log" &
+second=$!
+status=0
+wait "$first" || status=$?
+wait "$second" || status=$?
+exit "$status"
+"#,
+                    "artifact-test",
+                    &script,
+                ])
+                .env_remove("BASH_ENV")
+                .env("fixture", dir.path())
+                .env("reused_pid", &reused_pid)
+                .output()
+                .unwrap();
+            let first = fs::read_to_string(dir.path().join("first.log")).unwrap();
+            let second = fs::read_to_string(dir.path().join("second.log")).unwrap();
+            assert!(output.status.success(), "{output:?}\n{first}\n{second}");
+            let downloads = fs::read_to_string(dir.path().join("downloads")).unwrap();
+            let writer = downloads.strip_prefix("failed\nabandoned\n").unwrap();
+            assert!(matches!(writer, "first\n" | "second\n"), "{downloads}");
+            for (role, events) in [("first", &first), ("second", &second)] {
+                let cached = writer.trim_end() != role;
+                assert_eq!(events.contains("waiting for native artifact"), cached);
+                let events = events
+                    .lines()
+                    .filter(|line| line.starts_with(EVENT_MARKER))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(
+                    events,
+                    format!(
+                        "{EVENT_MARKER}{{\"event\":\"prepareBegin\",\"rank\":0,\"step\":\"runtime\"}}\n\
+                         {EVENT_MARKER}{{\"event\":\"prepareEnd\",\"rank\":0,\"step\":\"runtime\",\"cached\":{cached}}}"
+                    )
+                );
+            }
+            let installed = match native.artifact.packaging {
+                Packaging::Archive => "shared/installed",
+                Packaging::Wheel { .. } => "shared/env/installed",
+            };
+            assert!(artifacts.join(installed).is_file());
+            assert!(artifacts.join("shared/.complete").is_file());
+            assert!(!artifacts.join(".shared.lock").exists());
+        }
     }
 
     fn omlx_deployment() -> Deployment {
