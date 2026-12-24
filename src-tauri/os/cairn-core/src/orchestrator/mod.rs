@@ -705,14 +705,7 @@ impl OrchestratorBuilder {
             self.config_dir.join("build-slot-residency-routes.json"),
         )
         .with_publication_observer(crate::runs::batches::detached::note_publishing)
-        .with_facts_observer(|change| {
-            use crate::operator_requests::republish::{signal, FactsInput};
-            use cairn_fleet::host::FleetFactsChange;
-            signal(match change {
-                FleetFactsChange::Executor(id) => FactsInput::Executor(id.to_owned()),
-                FleetFactsChange::Drains => FactsInput::Drains,
-            });
-        });
+        .with_facts_observer(crate::fleet::republish_run_request_facts);
         // WHY: the runner-event journal attaches first so its `runner_started` row
         // opens the incarnation, where its connection generations begin.
         let runner_incarnation = format!("runner-{}", cairn_fleet::unix_time_ms());

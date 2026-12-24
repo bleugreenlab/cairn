@@ -314,9 +314,19 @@ pub use cairn_fleet::runtime::ExecutorEnrollmentGate;
 
 pub type Fleet = cairn_fleet::Fleet<()>;
 
+pub(crate) fn republish_run_request_facts(change: cairn_fleet::host::FleetFactsChange<'_>) {
+    use crate::operator_requests::republish::{signal, FactsInput};
+    use cairn_fleet::host::FleetFactsChange;
+    signal(match change {
+        FleetFactsChange::Executor(id) => FactsInput::Executor(id.to_owned()),
+        FleetFactsChange::Drains => FactsInput::Drains,
+    });
+}
+
 #[cfg(test)]
 pub(crate) fn open_test_fleet() -> Fleet {
     Arc::new(FleetRuntime::default().open_admission_for_test())
+        .with_facts_observer(republish_run_request_facts)
 }
 
 pub(crate) struct FleetHooks<'a>(pub(crate) &'a Fleet);

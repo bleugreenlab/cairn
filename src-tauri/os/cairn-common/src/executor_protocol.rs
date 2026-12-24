@@ -11888,6 +11888,10 @@ pub struct LearnedResourceEstimate {
 ///
 /// Fleet extension trait imports and obsolete internal adapters are cleaned up
 /// without changing frames, negotiation, or messages sent to older executors.
+///
+/// The test fleet uses the same runner-local request-card observer as production.
+/// Production still emits the same wire messages and expects the same responses
+/// from older executors.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]
