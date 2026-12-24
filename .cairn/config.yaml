@@ -1865,6 +1865,30 @@ checks:
     - bun.lock
     - bunfig.toml
     - tsconfig.json
+  # The page shell in a real WKWebView, which only macOS has. Chromium runs by
+  # hand (`--engine chromium`): not every Linux executor has a browser, and
+  # placement cannot select for one.
+  page-sandbox:
+    command: bun run check:page-sandbox
+    executor:
+      os: macos
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - macos
+    when: review
+    policy: advisory
+    timeout: 300
+    impact:
+    - src-tauri/cairn-transport/src/routes/pages.rs
+    - src-tauri/cairn-transport/src/routes/pages_shell.*
+    - src-tauri/os/cairn-common/src/sandboxed_document.js
+    - src-tauri/os/cairn-core/src/pages/page_imports.js
+    - scripts/check-page-sandbox.ts
+    - scripts/page-sandbox/**
+    - scripts/lib/discovery-host.ts
+    - scripts/lib/screenshot.ts
+    - package.json
   frontend-build:
     mergeQueue: { lane: fast }
     command: bun ./node_modules/.bin/vite build

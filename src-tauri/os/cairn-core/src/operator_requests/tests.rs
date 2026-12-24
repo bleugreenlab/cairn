@@ -2302,7 +2302,7 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
         from: serde_json::Value::Null,
         to: add_google[0].clone(),
     };
-    assert_eq!(narrowed_facts.diff, [add_change.clone()]);
+    assert_eq!(narrowed_facts.diff, std::slice::from_ref(&add_change));
     let [added, removed] = mixed_facts.diff.as_slice() else {
         panic!("Expected one addition and one removal in the mixed draft");
     };
