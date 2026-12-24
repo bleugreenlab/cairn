@@ -558,8 +558,9 @@ pub(super) async fn prepare_session(
     Ok(prepared)
 }
 
-#[cfg(test)]
-pub(crate) async fn prepare_session_for_test(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn prepare_session_for_test(
     db: Arc<LocalDb>,
     job_id: &str,
     now: i32,

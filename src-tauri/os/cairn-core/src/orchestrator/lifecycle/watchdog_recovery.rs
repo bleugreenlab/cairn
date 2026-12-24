@@ -32,27 +32,31 @@ pub enum ProviderWatchdogRecovery {
     },
 }
 
-#[cfg(test)]
-pub(crate) mod test_hooks {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod test_hooks {
     use cairn_core_base::storage::LocalDb;
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub(crate) enum Seam {
+    #[doc(hidden)]
+    pub enum Seam {
         BeforeSuccessorOwnershipCheck,
         BeforeWarmTurnEnd,
         OutcomeRecorded,
         TurnEndTailStep(&'static str),
     }
 
-    pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
+    #[doc(hidden)]
+    pub type Hook = Arc<dyn Fn() + Send + Sync>;
     static HOOKS: Mutex<Vec<(usize, Seam, Hook)>> = Mutex::new(Vec::new());
 
     fn key(db: &Arc<LocalDb>) -> usize {
         Arc::as_ptr(db) as usize
     }
 
-    pub(crate) struct HookGuard(usize, Seam);
+    #[doc(hidden)]
+    pub struct HookGuard(usize, Seam);
 
     impl Drop for HookGuard {
         fn drop(&mut self) {
@@ -63,7 +67,8 @@ pub(crate) mod test_hooks {
         }
     }
 
-    pub(crate) fn set(db: &Arc<LocalDb>, seam: Seam, hook: Hook) -> HookGuard {
+    #[doc(hidden)]
+    pub fn set(db: &Arc<LocalDb>, seam: Seam, hook: Hook) -> HookGuard {
         let key = key(db);
         HOOKS
             .lock()

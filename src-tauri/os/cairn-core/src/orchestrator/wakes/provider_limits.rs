@@ -78,7 +78,8 @@ pub const OUTAGE_SUBJECT_PREFIX: &str = "outage:";
 
 const INTEGRATION_UPDATE_SUBJECT_PREFIX: &str = "integration_update:";
 
-pub(crate) fn integration_update_subject(model_ref: &str) -> String {
+#[doc(hidden)]
+pub fn integration_update_subject(model_ref: &str) -> String {
     format!("{INTEGRATION_UPDATE_SUBJECT_PREFIX}{model_ref}")
 }
 

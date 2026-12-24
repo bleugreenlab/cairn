@@ -6,7 +6,8 @@ pub use cairn_session::backends::codex::pool::*;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
-pub(super) fn pool_host(
+#[doc(hidden)]
+pub fn pool_host(
     orch: &Orchestrator,
     oauth_state: Option<Arc<Mutex<CodexAuthState>>>,
 ) -> Arc<dyn PoolHost> {

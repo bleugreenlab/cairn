@@ -268,7 +268,8 @@ fn refused_lift_cause(claim: &GoalPauseClaim) -> GoalPauseCause {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-pub(crate) fn scripted_owned_goal_stdin_for_test(
+#[doc(hidden)]
+pub fn scripted_owned_goal_stdin_for_test(
     thread_id: &str,
     provider_turn_id: &str,
     replies: Vec<Result<serde_json::Value, String>>,
@@ -357,102 +358,6 @@ pub fn fake_goal_control_for_test(
     let stdin = cairn_models::session::codex::CodexControl::new(
         client,
         "native-thread".to_string(),
-        "/tmp/project".to_string(),
-        None,
-        None,
-        None,
-        current_turn_id.clone(),
-    );
-    (Box::new(stdin), requests, current_turn_id)
-}
-
-#[cfg(test)]
-pub(crate) fn scripted_durable_wait_stdin_for_test(
-    thread_id: &str,
-    provider_turn_id: &str,
-) -> ScriptedStdinFixture {
-    let goal = |status: &str| {
-        serde_json::json!({
-            "result": { "goal": {
-                "threadId": thread_id,
-                "objective": "finish assigned issue",
-                "status": status,
-                "tokenBudget": null,
-                "tokensUsed": 0,
-                "timeUsedSeconds": 0,
-                "createdAt": 1,
-                "updatedAt": 2
-            }}
-        })
-    };
-    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let client = std::sync::Arc::new(
-        cairn_models::codex::app_server::AppServerClient::for_test_scripted(
-            vec![
-                Ok(goal("active")),
-                Ok(goal("paused")),
-                Ok(goal("paused")),
-                Ok(goal("paused")),
-                Ok(serde_json::Value::Null),
-                Ok(goal("paused")),
-                Ok(goal("active")),
-                Ok(serde_json::json!({
-                    "result": { "turn": { "id": "provider-wait-resolved" } }
-                })),
-            ],
-            requests.clone(),
-        ),
-    );
-    let current_turn_id =
-        std::sync::Arc::new(std::sync::Mutex::new(Some(provider_turn_id.to_string())));
-    let stdin = cairn_models::session::codex::CodexControl::new(
-        client,
-        thread_id.to_string(),
-        "/tmp/project".to_string(),
-        None,
-        None,
-        None,
-        current_turn_id.clone(),
-    );
-    (Box::new(stdin), requests, current_turn_id)
-}
-
-#[cfg(test)]
-pub(crate) fn scripted_durable_wait_rollback_stdin_for_test(
-    thread_id: &str,
-    provider_turn_id: &str,
-) -> ScriptedStdinFixture {
-    let goal = |status: &str| {
-        serde_json::json!({
-            "result": { "goal": {
-                "threadId": thread_id,
-                "objective": "finish assigned issue",
-                "status": status,
-                "tokenBudget": null,
-                "tokensUsed": 0,
-                "timeUsedSeconds": 0,
-                "createdAt": 1,
-                "updatedAt": 2
-            }}
-        })
-    };
-    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let client = std::sync::Arc::new(
-        cairn_models::codex::app_server::AppServerClient::for_test_scripted(
-            vec![
-                Ok(goal("active")),
-                Ok(goal("paused")),
-                Ok(goal("paused")),
-                Ok(goal("active")),
-            ],
-            requests.clone(),
-        ),
-    );
-    let current_turn_id =
-        std::sync::Arc::new(std::sync::Mutex::new(Some(provider_turn_id.to_string())));
-    let stdin = cairn_models::session::codex::CodexControl::new(
-        client,
-        thread_id.to_string(),
         "/tmp/project".to_string(),
         None,
         None,

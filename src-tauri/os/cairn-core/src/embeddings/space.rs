@@ -476,6 +476,19 @@ impl SpaceKeeper {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn keeper(
+    db: Arc<LocalDb>,
+    embedder: Arc<super::embedder::stub::StubEmbed>,
+) -> (SpaceKeeper, tokio::sync::mpsc::UnboundedReceiver<EmbedJob>) {
+    let (tx, rx) = EmbedSender::channel();
+    (
+        SpaceKeeper::new(db, embedder, Arc::new(Mutex::new(Some(tx)))),
+        rx.jobs,
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -537,17 +550,6 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-    }
-
-    pub(crate) fn keeper(
-        db: Arc<LocalDb>,
-        embedder: Arc<StubEmbed>,
-    ) -> (SpaceKeeper, tokio::sync::mpsc::UnboundedReceiver<EmbedJob>) {
-        let (tx, rx) = EmbedSender::channel();
-        (
-            SpaceKeeper::new(db, embedder, Arc::new(Mutex::new(Some(tx)))),
-            rx.jobs,
-        )
     }
 
     #[tokio::test(flavor = "current_thread")]

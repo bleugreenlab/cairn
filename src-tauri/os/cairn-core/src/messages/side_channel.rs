@@ -137,9 +137,11 @@ pub struct SideChannelNotice {
     pub(crate) child_uri: String,
     pub(crate) content: String,
     #[serde(default)]
-    pub(crate) origin: SideChannelOrigin,
+    #[doc(hidden)]
+    pub origin: SideChannelOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) late_tool_result: Option<crate::orchestrator::wakes::LateToolResult>,
+    #[doc(hidden)]
+    pub late_tool_result: Option<crate::orchestrator::wakes::LateToolResult>,
     pub(crate) created_at: i64,
     pub(crate) delivered_at: Option<i64>,
     #[serde(skip)]

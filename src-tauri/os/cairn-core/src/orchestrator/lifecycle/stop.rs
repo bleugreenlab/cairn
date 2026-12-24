@@ -687,7 +687,8 @@ fn arm_coalesced_park(
     parked
 }
 
-pub(crate) fn park_owned_turn(
+#[doc(hidden)]
+pub fn park_owned_turn(
     orch: &Orchestrator,
     run_id: &str,
     owner: Option<&ProcessTurnOwner>,
@@ -1909,7 +1910,8 @@ fn replacement_head_matches(
     })
 }
 
-pub(crate) fn stop_session_with_confirmed_call_settlement(
+#[doc(hidden)]
+pub fn stop_session_with_confirmed_call_settlement(
     orch: &Orchestrator,
     run_id: &str,
     expected_turn_id: Option<&str>,
@@ -2249,7 +2251,8 @@ pub fn kill_session(orch: &Orchestrator, run_id: &str) -> Result<(), String> {
 }
 
 pub(crate) const PROVIDER_SILENCE_RECOVERY_EXIT_REASON: &str = "provider_silence_recovery";
-pub(crate) const WATCHDOG_ARM_FAILED_EXIT_REASON: &str = "watchdog_arm_failed";
+#[doc(hidden)]
+pub const WATCHDOG_ARM_FAILED_EXIT_REASON: &str = "watchdog_arm_failed";
 pub(crate) const OPERATOR_COMPACT_EXIT_REASON: &str = "operator_compact";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

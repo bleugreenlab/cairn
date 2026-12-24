@@ -48,7 +48,8 @@ pub struct ReplaceOutcome {
     pub draft: Option<String>,
 }
 
-pub(crate) fn editable_text(source_payload: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn editable_text(source_payload: &str) -> Option<String> {
     serde_json::from_str::<cairn_db::operator_deliveries::OperatorSource>(source_payload)
         .ok()
         .map(|source| source.text)

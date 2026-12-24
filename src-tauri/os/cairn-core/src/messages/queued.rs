@@ -146,7 +146,8 @@ pub fn enqueue(
     run_db_blocking(move || async move { enqueue_async(db, &job_id, &content, delivery).await })
 }
 
-pub(crate) async fn enqueue_async(
+#[doc(hidden)]
+pub async fn enqueue_async(
     db: &LocalDb,
     job_id: &str,
     content: &str,

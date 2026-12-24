@@ -1072,8 +1072,9 @@ fn parse_duration(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(seconds))
 }
 
-#[cfg(test)]
-pub(crate) const FIXTURE_A: &str = r#"name: Pick an issue
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub const FIXTURE_A: &str = r#"name: Pick an issue
 description: Decide which issue should hear about an unaddressed channel message.
 nodes:
   - { id: inbound, type: trigger, position: {x: 0, y: 0}, when: { fact: channel_message, addressed: false } }

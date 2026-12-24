@@ -1,4 +1,5 @@
-pub(crate) mod ask_resolution;
+#[doc(hidden)]
+pub mod ask_resolution;
 pub mod attachment_removal;
 pub mod authority_prompt;
 pub mod buckets;

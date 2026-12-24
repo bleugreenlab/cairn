@@ -65,7 +65,7 @@ pub fn transition_owned_completion_to_warm(
     let turn_id = owner.map(|owner| owner.turn_id());
     let order = TailOrder::settled_now(run_id, job_id.clone(), turn_id);
     let settled_at = order.settled_at;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     super::watchdog_recovery::test_hooks::reach(
         &orch.db.local,
         super::watchdog_recovery::test_hooks::Seam::BeforeWarmTurnEnd,
@@ -84,7 +84,7 @@ pub fn transition_owned_completion_to_warm(
     released.step_us = Some(after_settle.as_micros());
     released.duration_us = Some(entered.elapsed().as_micros());
     released.emit();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     orch.turn_end_tails.record_reader_release(after_settle);
     true
 }

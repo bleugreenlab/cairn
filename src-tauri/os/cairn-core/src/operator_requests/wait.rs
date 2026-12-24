@@ -412,7 +412,8 @@ pub(crate) async fn trigger(
     }
 }
 
-pub(crate) async fn parked_trigger(orch: &Orchestrator, db: &LocalDb, record: &Record) -> String {
+#[doc(hidden)]
+pub async fn parked_trigger(orch: &Orchestrator, db: &LocalDb, record: &Record) -> String {
     let Condition::OperatorRequest {
         request_id,
         contribution_id,
@@ -458,11 +459,8 @@ async fn legacy_parked_contribution(
     candidates.next().is_none().then_some(candidate.id)
 }
 
-pub(crate) async fn resolve_parked(
-    orch: Orchestrator,
-    db: std::sync::Arc<LocalDb>,
-    record: Record,
-) {
+#[doc(hidden)]
+pub async fn resolve_parked(orch: Orchestrator, db: std::sync::Arc<LocalDb>, record: Record) {
     let result = parked_trigger(&orch, &db, &record).await;
     durable_suspend::drive_resolution(&orch, &db, &record, &result, false).await;
 }

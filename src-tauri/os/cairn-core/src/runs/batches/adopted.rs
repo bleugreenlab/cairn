@@ -14,7 +14,8 @@ use cairn_fleet::execution_lifetime::{RequestReport, UnboundResult};
 
 use super::{detached, PersistedSettlement, PlacedOn};
 
-pub(crate) const RELEASE_AFTER: Duration = Duration::from_secs(5 * 60);
+#[doc(hidden)]
+pub const RELEASE_AFTER: Duration = Duration::from_secs(5 * 60);
 
 const REAUTHORIZE_BOUND: Duration = Duration::from_secs(120);
 
@@ -22,7 +23,8 @@ const REAUTHORIZE_BOUND: Duration = Duration::from_secs(120);
 // clock skew between the store's operation log and the database.
 const PUBLICATION_LOOKBACK_MS: i64 = 10 * 60 * 1000;
 
-pub(crate) struct AdoptionState {
+#[doc(hidden)]
+pub struct AdoptionState {
     incarnation: String,
     booted: Mutex<Instant>,
     undecided: Mutex<Vec<UnboundResult>>,
@@ -45,14 +47,16 @@ impl AdoptionState {
         self.booted.lock().unwrap().elapsed()
     }
 
-    #[cfg(test)]
-    pub(crate) fn backdate_for_test(&self, by: Duration) {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn backdate_for_test(&self, by: Duration) {
         let mut booted = self.booted.lock().unwrap();
         *booted = booted.checked_sub(by).unwrap_or(*booted);
     }
 }
 
-pub(crate) fn start(orch: &Orchestrator) {
+#[doc(hidden)]
+pub fn start(orch: &Orchestrator) {
     let (sink, mut results) = tokio::sync::mpsc::unbounded_channel::<UnboundResult>();
     orch.fleet.install_unbound_result_sink(sink);
     let orch = orch.clone();
@@ -1074,7 +1078,8 @@ async fn deliver(
     }
 }
 
-pub(crate) async fn deliver_batch_result(
+#[doc(hidden)]
+pub async fn deliver_batch_result(
     orch: &Orchestrator,
     db: &LocalDb,
     request_id: &str,
@@ -1101,13 +1106,15 @@ pub(crate) async fn deliver_batch_result(
     }
 }
 
-pub(crate) fn host_restart_text(handle: &str) -> String {
+#[doc(hidden)]
+pub fn host_restart_text(handle: &str) -> String {
     format!(
         "Cairn restarted while this batch was running inside Cairn itself, and the batch ended with it. Nothing of it survives; re-run it if the work still matters. Lifecycle: `{handle}`."
     )
 }
 
-pub(crate) fn local_restart_text(handle: &str, commits: bool) -> String {
+#[doc(hidden)]
+pub fn local_restart_text(handle: &str, commits: bool) -> String {
     format!(
         "Cairn restarted while this batch was running on `local`, this machine's own executor, which stops with Cairn. Its result did not survive.{} Lifecycle: `{handle}`.",
         if commits {
@@ -1118,7 +1125,8 @@ pub(crate) fn local_restart_text(handle: &str, commits: bool) -> String {
     )
 }
 
-pub(crate) fn lost_text(handle: &str, placed_on: Option<&PlacedOn>, commits: bool) -> String {
+#[doc(hidden)]
+pub fn lost_text(handle: &str, placed_on: Option<&PlacedOn>, commits: bool) -> String {
     let (who, placed) = match placed_on {
         Some(placed) => (
             "the machine it was placed on has",
@@ -1136,7 +1144,8 @@ pub(crate) fn lost_text(handle: &str, placed_on: Option<&PlacedOn>, commits: boo
     )
 }
 
-pub(crate) fn release_text(handle: &str, machines: &[String], commits: bool) -> String {
+#[doc(hidden)]
+pub fn release_text(handle: &str, machines: &[String], commits: bool) -> String {
     let away = match machines {
         [] => "a machine has not reported".to_string(),
         [one] => format!("{one} has not reported"),
@@ -1234,7 +1243,8 @@ fn heard_here(orch: &Orchestrator, request_id: &str) -> bool {
         || detached::batch_is_live(orch, request_id)
 }
 
-pub(crate) async fn judge_unheard(orch: &Orchestrator) {
+#[doc(hidden)]
+pub async fn judge_unheard(orch: &Orchestrator) {
     let undecided = std::mem::take(&mut *orch.adoption.undecided.lock().unwrap());
     for result in undecided {
         adopt(orch, result).await;

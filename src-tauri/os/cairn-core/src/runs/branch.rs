@@ -985,10 +985,14 @@ pub(crate) struct PreparedCapture {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunCompileCoordinates {
-    pub(crate) project: String,
-    pub(crate) base_ref: String,
-    pub(crate) base: String,
-    pub(crate) head: String,
+    #[doc(hidden)]
+    pub project: String,
+    #[doc(hidden)]
+    pub base_ref: String,
+    #[doc(hidden)]
+    pub base: String,
+    #[doc(hidden)]
+    pub head: String,
 }
 
 pub async fn own_run_compile_coordinates(

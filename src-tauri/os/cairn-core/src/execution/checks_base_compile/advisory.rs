@@ -20,7 +20,8 @@ use super::evaluator::{
 };
 use super::{candidates, policy, Candidate, PLATFORMS};
 
-pub(crate) struct CompileAdvisory {
+#[doc(hidden)]
+pub struct CompileAdvisory {
     pub(crate) incident_uri: String,
     fixes: Vec<String>,
     site: CompileSite,
@@ -29,7 +30,8 @@ pub(crate) struct CompileAdvisory {
 }
 
 impl CompileAdvisory {
-    pub(crate) fn launch_line(&self) -> String {
+    #[doc(hidden)]
+    pub fn launch_line(&self) -> String {
         self.line("Active main compile incident", true)
     }
 
@@ -69,7 +71,8 @@ impl CompileAdvisory {
     }
 }
 
-pub(crate) async fn launch_advisory(
+#[doc(hidden)]
+pub async fn launch_advisory(
     orch: &Orchestrator,
     db: &LocalDb,
     project: &str,

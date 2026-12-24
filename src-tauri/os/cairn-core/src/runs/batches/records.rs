@@ -68,16 +68,19 @@ pub struct PersistedSettlement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) grant: Option<GrantedAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) compile_coordinates: Option<super::super::branch::RunCompileCoordinates>,
+    #[doc(hidden)]
+    pub compile_coordinates: Option<super::super::branch::RunCompileCoordinates>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) compile_attempt: Option<String>,
+    #[doc(hidden)]
+    pub compile_attempt: Option<String>,
     #[serde(default)]
     pub granted_ms: Option<i64>,
     pub request: McpCallbackRequest,
     #[serde(default)]
     pub(crate) commit_msg: Option<String>,
     #[serde(default)]
-    pub(crate) verdict_only: bool,
+    #[doc(hidden)]
+    pub verdict_only: bool,
     #[serde(default)]
     pub(crate) revision_label: Option<String>,
     #[serde(default)]
@@ -101,7 +104,8 @@ pub struct PersistedSettlement {
     #[serde(default)]
     pub(crate) machine_notes: Vec<(usize, String)>,
     #[serde(default)]
-    pub(crate) detached: bool,
+    #[doc(hidden)]
+    pub detached: bool,
     #[serde(default)]
     pub placed_on: Option<PlacedOn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

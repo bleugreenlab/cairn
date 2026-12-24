@@ -1273,7 +1273,8 @@ pub async fn settle_late_set_aside(
     );
 }
 
-pub(crate) fn set_aside_calls_open_at_turn_end(orch: &Orchestrator, run_id: &str, turn_id: &str) {
+#[doc(hidden)]
+pub fn set_aside_calls_open_at_turn_end(orch: &Orchestrator, run_id: &str, turn_id: &str) {
     let registered = orch.steerable_calls.has_open(run_id);
     let mut detaching = std::collections::BTreeMap::new();
     if registered {

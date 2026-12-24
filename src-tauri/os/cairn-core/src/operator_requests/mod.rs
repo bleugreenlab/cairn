@@ -2,7 +2,8 @@ pub(crate) mod carry;
 pub(crate) mod chain;
 pub mod create_bucket;
 pub mod create_thread;
-pub(crate) mod delivery;
+#[doc(hidden)]
+pub mod delivery;
 pub mod fenced_command;
 pub mod grant;
 pub(crate) mod not_started;

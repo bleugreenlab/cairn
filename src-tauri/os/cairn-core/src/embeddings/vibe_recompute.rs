@@ -828,7 +828,7 @@ pub async fn load_stored_axes(db: &LocalDb) -> DbResult<Vec<AxisSet>> {
 mod tests {
     use super::*;
     use crate::embeddings::embedder::stub::StubEmbed;
-    use crate::embeddings::space::tests::{count, keeper};
+    use crate::embeddings::space::{keeper, tests::count};
 
     const BUDGET: Budget = Budget {
         per_class: 8,

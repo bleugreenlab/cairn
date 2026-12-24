@@ -164,10 +164,8 @@ pub(crate) enum AnswerClaim {
     },
 }
 
-pub(crate) async fn load(
-    db: &LocalDb,
-    wait_id: &str,
-) -> Result<Option<McpContinuationState>, String> {
+#[doc(hidden)]
+pub async fn load(db: &LocalDb, wait_id: &str) -> Result<Option<McpContinuationState>, String> {
     let wait_id = wait_id.to_owned();
     db.read(|conn| {
         let wait_id = wait_id.clone();
@@ -193,7 +191,8 @@ pub(crate) async fn load(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn store(
+#[doc(hidden)]
+pub async fn store(
     db: &LocalDb,
     wait_id: &str,
     state: &McpContinuationState,
@@ -376,12 +375,14 @@ fn decode(json: &str) -> Result<McpContinuationState, String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DriveOutcome {
+#[doc(hidden)]
+pub enum DriveOutcome {
     Pending,
     Terminal(String),
 }
 
-pub(crate) async fn drive(
+#[doc(hidden)]
+pub async fn drive(
     orch: crate::orchestrator::Orchestrator,
     db: std::sync::Arc<LocalDb>,
     record: super::durable_suspend::Record,
@@ -431,7 +432,8 @@ async fn render_completion(
     body.into_parts().0
 }
 
-pub(super) fn completed_text(resolution: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn completed_text(resolution: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Completion {
         outcome: String,
@@ -573,7 +575,8 @@ pub(super) const SCHEDULER_SCAN_LIMIT: usize = 64;
 const INITIAL_PARK_HANDOFF_MS: i64 = 1_000;
 pub(crate) const SCHEDULER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-pub(super) const LOAD_RECORD_SQL: &str = "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at FROM agent_waits WHERE id=?1 AND state='pending'";
+#[doc(hidden)]
+pub const LOAD_RECORD_SQL: &str = "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at FROM agent_waits WHERE id=?1 AND state='pending'";
 
 async fn load_record(
     db: &LocalDb,
@@ -609,12 +612,15 @@ async fn load_record(
 // WHY: The partial due index excludes resolved history and keeps condition JSON
 // off the tick path. Probe only the currently awaited prompt to avoid
 // rescheduling on answers the continuation already consumed.
-pub(super) const DUE_SQL: &str = "SELECT id FROM agent_waits WHERE state='pending' AND kind='mcp_continuation' AND created_at<=?1-?2 AND (due_at_ms<=?1 OR (pending_prompt_id IS NOT NULL AND EXISTS (SELECT 1 FROM prompts WHERE prompts.id=agent_waits.pending_prompt_id AND prompts.mcp_wait_id=agent_waits.id AND prompts.response IS NOT NULL))) ORDER BY COALESCE(next_poll_at_ms,deadline_ms,created_at),created_at LIMIT ?3";
+#[doc(hidden)]
+pub const DUE_SQL: &str = "SELECT id FROM agent_waits WHERE state='pending' AND kind='mcp_continuation' AND created_at<=?1-?2 AND (due_at_ms<=?1 OR (pending_prompt_id IS NOT NULL AND EXISTS (SELECT 1 FROM prompts WHERE prompts.id=agent_waits.pending_prompt_id AND prompts.mcp_wait_id=agent_waits.id AND prompts.response IS NOT NULL))) ORDER BY COALESCE(next_poll_at_ms,deadline_ms,created_at),created_at LIMIT ?3";
 
-#[cfg(test)]
-pub(super) const REFERENCE_DUE_SQL: &str = "SELECT id FROM agent_waits WHERE state='pending' AND created_at<=?1-?2 AND json_extract(condition_json,'$.kind')='mcp_continuation' AND (deadline_ms<=?1 OR json_type(condition_json,'$.state.pending_operation') NOT IN ('null') OR (json_type(condition_json,'$.state.pending_input_requests') NOT IN ('null') AND json_type(condition_json,'$.state.pending_prompt_id') IN ('null')) OR EXISTS (SELECT 1 FROM prompts WHERE prompts.mcp_wait_id=agent_waits.id AND prompts.response IS NOT NULL) OR (json_type(condition_json,'$.state.task') NOT IN ('null') AND COALESCE(json_extract(condition_json,'$.state.next_poll_at_ms'),0)<=?1)) ORDER BY COALESCE(json_extract(condition_json,'$.state.next_poll_at_ms'),deadline_ms,created_at),created_at LIMIT ?3";
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub const REFERENCE_DUE_SQL: &str = "SELECT id FROM agent_waits WHERE state='pending' AND created_at<=?1-?2 AND json_extract(condition_json,'$.kind')='mcp_continuation' AND (deadline_ms<=?1 OR json_type(condition_json,'$.state.pending_operation') NOT IN ('null') OR (json_type(condition_json,'$.state.pending_input_requests') NOT IN ('null') AND json_type(condition_json,'$.state.pending_prompt_id') IN ('null')) OR EXISTS (SELECT 1 FROM prompts WHERE prompts.mcp_wait_id=agent_waits.id AND prompts.response IS NOT NULL) OR (json_type(condition_json,'$.state.task') NOT IN ('null') AND COALESCE(json_extract(condition_json,'$.state.next_poll_at_ms'),0)<=?1)) ORDER BY COALESCE(json_extract(condition_json,'$.state.next_poll_at_ms'),deadline_ms,created_at),created_at LIMIT ?3";
 
-pub(super) async fn due_wait_ids(db: &LocalDb, now_ms: i64) -> Result<Vec<String>, String> {
+#[doc(hidden)]
+pub async fn due_wait_ids(db: &LocalDb, now_ms: i64) -> Result<Vec<String>, String> {
     query_due(db, DUE_SQL, now_ms, SCHEDULER_SCAN_LIMIT).await
 }
 
@@ -659,7 +665,8 @@ fn arm(orch: crate::orchestrator::Orchestrator, db: Arc<LocalDb>, wait_id: Strin
     cairn_common::task::spawn(drive_and_resolve(orch, db, wait_id));
 }
 
-pub(crate) async fn scheduler_tick(orch: &crate::orchestrator::Orchestrator) {
+#[doc(hidden)]
+pub async fn scheduler_tick(orch: &crate::orchestrator::Orchestrator) {
     for db in orch.db.all_dbs().await {
         match due_wait_ids(&db, chrono::Utc::now().timestamp_millis()).await {
             Ok(ids) => {

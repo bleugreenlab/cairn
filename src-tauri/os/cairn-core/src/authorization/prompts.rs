@@ -2251,7 +2251,8 @@ async fn announce_queued_answer(
     });
 }
 
-pub(crate) async fn queue_lost_answer(
+#[doc(hidden)]
+pub async fn queue_lost_answer(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
     run_id: &str,

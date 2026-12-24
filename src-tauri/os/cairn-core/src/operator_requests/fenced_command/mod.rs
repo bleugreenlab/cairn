@@ -32,7 +32,8 @@ pub(crate) mod declared;
 pub mod direct_run;
 pub mod offer;
 pub mod read_alternative;
-pub(crate) use offer::offer_for;
+#[doc(hidden)]
+pub use offer::offer_for;
 
 pub(crate) const KIND: &str = "fenced_command";
 pub(crate) const ACTOR: &str = "execution.fenced_command";

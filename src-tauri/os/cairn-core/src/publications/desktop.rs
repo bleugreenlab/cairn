@@ -19,7 +19,8 @@ pub(super) const WINDOWS_BOUND: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub(super) const RELEASE_LAG: Duration = Duration::from_secs(48 * 60 * 60);
 
-pub(super) fn release_lag(
+#[doc(hidden)]
+pub fn release_lag(
     version: &str,
     landed_ms: Option<i64>,
     released: bool,

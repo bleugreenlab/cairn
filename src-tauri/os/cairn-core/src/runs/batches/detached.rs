@@ -77,12 +77,14 @@ impl DetachedBatch {
 #[serde(rename_all = "camelCase")]
 pub struct LateReport {
     pub(crate) verdict: String,
-    pub(crate) machine: String,
+    #[doc(hidden)]
+    pub machine: String,
     pub(crate) received_ms: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) compile_footer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) commit: Option<String>,
+    #[doc(hidden)]
+    pub commit: Option<String>,
 }
 
 const COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report";
@@ -1026,7 +1028,8 @@ pub fn batch_uri_under(home: &str, number: Option<u64>, request_id: &str) -> Str
     }
 }
 
-pub(crate) async fn handle_for(orch: &Orchestrator, request_id: &str) -> String {
+#[doc(hidden)]
+pub async fn handle_for(orch: &Orchestrator, request_id: &str) -> String {
     for db in orch.db.all_dbs().await {
         let row = db
             .query_opt(
@@ -1273,7 +1276,8 @@ pub fn verdict_from_text(text: &str) -> String {
     }
 }
 
-pub(crate) async fn insert_converted(
+#[doc(hidden)]
+pub async fn insert_converted(
     c: &cairn_db::storage::TrackedConnection,
     wait_id: &str,
     job_id: &str,
@@ -2030,7 +2034,8 @@ pub async fn mark_lost(
     end(orch, db, request_id, Finish::Lost { evidence }, true).await
 }
 
-pub(crate) fn lost_text_for_wait(handle: &str, evidence: &str, commits: bool) -> String {
+#[doc(hidden)]
+pub fn lost_text_for_wait(handle: &str, evidence: &str, commits: bool) -> String {
     format!(
         "{}: this run batch was settled lost ({evidence}). It no longer holds its branch, and a result that arrives later is reported to this job and not published.{}\n\nLifecycle: `{handle}`.",
         super::records::RUN_OUTCOME_UNKNOWN,
@@ -2042,7 +2047,8 @@ pub(crate) fn lost_text_for_wait(handle: &str, evidence: &str, commits: bool) ->
     )
 }
 
-pub(crate) fn lost_wait_text(batch: &DetachedBatch) -> String {
+#[doc(hidden)]
+pub fn lost_wait_text(batch: &DetachedBatch) -> String {
     lost_text_for_wait(
         &batch.handle(),
         batch
@@ -2053,7 +2059,8 @@ pub(crate) fn lost_wait_text(batch: &DetachedBatch) -> String {
     )
 }
 
-pub(crate) fn cancel_evidence(by: &str, at: chrono::DateTime<chrono::Utc>) -> String {
+#[doc(hidden)]
+pub fn cancel_evidence(by: &str, at: chrono::DateTime<chrono::Utc>) -> String {
     format!(
         "cancelled by {by} at {}; no runner task or machine held it, so its outcome is unknown",
         at.format("%H:%M UTC")

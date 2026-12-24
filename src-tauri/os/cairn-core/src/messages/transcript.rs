@@ -584,7 +584,8 @@ fn side_channel_raw(notice: &SideChannelNotice) -> serde_json::Value {
     raw
 }
 
-pub(crate) async fn insert_side_channel_event(
+#[doc(hidden)]
+pub async fn insert_side_channel_event(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,
@@ -643,7 +644,8 @@ pub(crate) async fn insert_side_channel_event(
     }
 }
 
-pub(crate) fn insert_side_channel_events_sync(
+#[doc(hidden)]
+pub fn insert_side_channel_events_sync(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,

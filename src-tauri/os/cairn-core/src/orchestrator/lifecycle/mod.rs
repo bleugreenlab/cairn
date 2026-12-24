@@ -22,8 +22,9 @@ pub(crate) use turn_end_tail::TailOrder;
 #[doc(hidden)]
 pub use turn_end_tail::TurnEndTails;
 pub(crate) use turn_end_tail::{emit_step as emit_turn_end_step, replay_owed_turn_end_tails};
-#[cfg(test)]
-pub(crate) use watchdog_recovery::test_hooks;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use watchdog_recovery::test_hooks;
 #[doc(hidden)]
 pub mod unanswered_calls;
 #[doc(hidden)]
@@ -76,18 +77,22 @@ pub(crate) use stop::cancel_open_input_and_live_turns_for_job;
 pub(crate) use stop::displace_at_tool_boundary;
 pub use stop::displace_execution;
 pub use stop::finish_resolution_response;
-#[cfg(test)]
-pub(crate) use stop::park_owned_turn;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use stop::park_owned_turn;
 #[cfg(test)]
 pub(crate) use stop::park_queue_boundary;
 #[cfg(test)]
 pub(crate) use stop::resolution_kill_gate;
+#[doc(hidden)]
+pub use stop::stop_session_with_confirmed_call_settlement;
 pub(crate) use stop::suspend_owned_run_after_handoff_then;
+#[doc(hidden)]
+pub use stop::WATCHDOG_ARM_FAILED_EXIT_REASON;
 pub(crate) use stop::{
     end_processes_of_cancelled_jobs, finalize_job_terminals, find_descendant_job_ids,
-    kill_session_with_reason_launch_locked, settle_live_turn,
-    stop_session_with_confirmed_call_settlement, TurnSettlement, OPERATOR_COMPACT_EXIT_REASON,
-    PROVIDER_SILENCE_RECOVERY_EXIT_REASON, WATCHDOG_ARM_FAILED_EXIT_REASON,
+    kill_session_with_reason_launch_locked, settle_live_turn, TurnSettlement,
+    OPERATOR_COMPACT_EXIT_REASON, PROVIDER_SILENCE_RECOVERY_EXIT_REASON,
 };
 pub(crate) use stop::{
     end_resolution_runs, retain_resolution_responses, revoke_for_resolution, settle_revoked_calls,
@@ -103,9 +108,11 @@ pub use stop::{
     CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON, CODEX_POOLED_RESUME_FAILED_EXIT_REASON,
     RUNNER_SHUTDOWN_EXIT_REASON, SUSPEND_HANDOFF_GRACE,
 };
+#[doc(hidden)]
+pub use unanswered_calls::open_call_names;
 pub use unanswered_calls::settle_late_set_aside;
 pub(crate) use unanswered_calls::{
-    call_order, lost_calls_note, open_call_names, set_aside_calls_open_at_turn_end,
+    call_order, lost_calls_note, set_aside_calls_open_at_turn_end,
     settle_calls_cut_off_by_process_end, settle_unanswered_calls, InterruptCause,
     HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ENDED_REASON,
     USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,

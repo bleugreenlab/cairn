@@ -12,7 +12,7 @@ pub(crate) const SLOW_TAIL_MS: u64 = 10_000;
 
 const OWED_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
-const RETRY_DELAYS: [Duration; 3] = if cfg!(test) {
+const RETRY_DELAYS: [Duration; 3] = if cfg!(any(test, feature = "test-utils")) {
     [Duration::from_millis(150); 3]
 } else {
     [
@@ -132,7 +132,7 @@ impl<'a> TailClock<'a> {
         if !self.pending(name) {
             return None;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         super::watchdog_recovery::test_hooks::reach(
             &orch.db.local,
             super::watchdog_recovery::test_hooks::Seam::TurnEndTailStep(name),
@@ -299,7 +299,7 @@ pub struct TurnEndTails {
     slow_threshold_ms: AtomicU64,
     #[cfg(any(test, feature = "test-utils"))]
     injected_failures: Mutex<HashMap<&'static str, usize>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     reader_releases: Mutex<Vec<Duration>>,
 }
 
@@ -313,7 +313,7 @@ impl Default for TurnEndTails {
             slow_threshold_ms: AtomicU64::new(SLOW_TAIL_MS),
             #[cfg(any(test, feature = "test-utils"))]
             injected_failures: Mutex::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             reader_releases: Mutex::default(),
         }
     }
@@ -335,13 +335,14 @@ impl TurnEndTails {
         self.inline.store(inline, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn record_reader_release(&self, after_settle: Duration) {
         self.reader_releases.lock().unwrap().push(after_settle);
     }
 
-    #[cfg(test)]
-    pub(crate) fn reader_releases(&self) -> Vec<Duration> {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn reader_releases(&self) -> Vec<Duration> {
         self.reader_releases.lock().unwrap().clone()
     }
 
@@ -448,7 +449,8 @@ impl TurnEndTails {
             .and_then(|lane| lane.waited_on_since)
     }
 
-    pub(crate) fn live_jobs(&self) -> HashSet<String> {
+    #[doc(hidden)]
+    pub fn live_jobs(&self) -> HashSet<String> {
         self.state().lanes.keys().cloned().collect()
     }
 
@@ -474,7 +476,8 @@ impl TurnEndTails {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn wait_idle(&self) {
+    #[doc(hidden)]
+    pub fn wait_idle(&self) {
         let mut state = self.state();
         while !state.lanes.is_empty() {
             state = self

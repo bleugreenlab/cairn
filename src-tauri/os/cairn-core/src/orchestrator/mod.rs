@@ -1425,7 +1425,8 @@ pub struct Orchestrator {
     pub quiesce: Arc<crate::teardown::QuiesceGate>,
     #[doc(hidden)]
     pub turn_end_tails: Arc<crate::orchestrator::lifecycle::TurnEndTails>,
-    pub(crate) permission_waiters: Arc<crate::authorization::permission::PermissionWaiters>,
+    #[doc(hidden)]
+    pub permission_waiters: Arc<crate::authorization::permission::PermissionWaiters>,
     pub(crate) steerable_calls: Arc<crate::runs::batches::open_calls::SteerableCalls>,
     #[doc(hidden)]
     pub resolution_responses: Arc<Mutex<HashMap<String, Option<crate::transitions::Resolution>>>>,
@@ -1445,7 +1446,8 @@ pub struct Orchestrator {
     pub(crate) start_attempts: Arc<crate::backends::start_attempt::StartAttempts>,
     restart_resume_boot_pass_over: Arc<std::sync::atomic::AtomicBool>,
 
-    pub(crate) permission_responses: broadcast::Sender<(String, String)>,
+    #[doc(hidden)]
+    pub permission_responses: broadcast::Sender<(String, String)>,
     pub run_completions: broadcast::Sender<String>,
     pub prompt_responses:
         broadcast::Sender<(String, crate::resource_support::values::AnsweredPrompt)>,
@@ -1647,7 +1649,8 @@ pub struct Orchestrator {
 
     pub(crate) suspension_resolvers: Arc<Mutex<HashSet<String>>>,
     pub(crate) wait_triggers: Arc<Mutex<HashSet<String>>>,
-    pub(crate) adoption: Arc<crate::runs::batches::adopted::AdoptionState>,
+    #[doc(hidden)]
+    pub adoption: Arc<crate::runs::batches::adopted::AdoptionState>,
 }
 
 fn resolve_embed_token(account: &AccountManager, anon: &AnonDeviceManager) -> Option<String> {
@@ -1662,7 +1665,8 @@ struct TerminalCompletionOwner {
     turn_id: String,
 }
 
-pub(crate) struct TerminalCompletionGuard {
+#[doc(hidden)]
+pub struct TerminalCompletionGuard {
     claims: Arc<Mutex<HashMap<String, Arc<TerminalCompletionOwner>>>>,
     run_id: String,
     owner: Arc<TerminalCompletionOwner>,
@@ -2206,7 +2210,8 @@ impl Orchestrator {
         shared_keyed_lock(&self.execution_locks, execution_id.to_string())
     }
 
-    pub(crate) fn claim_terminal_completion(
+    #[doc(hidden)]
+    pub fn claim_terminal_completion(
         &self,
         run_id: &str,
         turn_id: &str,

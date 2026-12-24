@@ -167,7 +167,7 @@ mod tests {
     }
 
     async fn seeded() -> Orchestrator {
-        let orch = crate::authorization::permission::tests::test_orchestrator().await;
+        let orch = crate::authorization::permission::testing::test_orchestrator().await;
         let db = &orch.db.local;
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",

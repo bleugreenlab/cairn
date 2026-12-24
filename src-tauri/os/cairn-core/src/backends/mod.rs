@@ -568,7 +568,8 @@ pub(crate) mod tests {
     }
 }
 
-mod transcript_host;
+#[doc(hidden)]
+pub mod transcript_host;
 
 #[cfg(test)]
 pub(crate) fn assert_golden_file(path: &str, rendered: &str) {

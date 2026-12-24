@@ -46,7 +46,8 @@ pub(crate) fn spawn(orch: Orchestrator) {
     });
 }
 
-pub(crate) async fn drain_once(orch: &Orchestrator) -> Result<usize, String> {
+#[doc(hidden)]
+pub async fn drain_once(orch: &Orchestrator) -> Result<usize, String> {
     let now_ms = chrono::Utc::now().timestamp_millis();
     requests::wake_expired_chains(&orch.db.local, now_ms, now_ms / 1000)
         .await

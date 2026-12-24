@@ -1,5 +1,6 @@
 pub mod decision;
-mod definition;
+#[doc(hidden)]
+pub mod definition;
 pub mod dispatcher;
 pub mod feedback;
 pub mod file_changes;

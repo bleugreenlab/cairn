@@ -741,7 +741,7 @@ mod tests {
     use super::*;
     use crate::embeddings::embedder::stub::StubEmbed;
     use crate::embeddings::embedder::Embed;
-    use crate::embeddings::space::tests::{count, keeper};
+    use crate::embeddings::space::{keeper, tests::count};
 
     struct Fixed {
         dbs: Vec<Arc<LocalDb>>,

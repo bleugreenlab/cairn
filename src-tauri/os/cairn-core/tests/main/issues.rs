@@ -1,4 +1,5 @@
 mod endorsement;
+mod status;
 
 use crate::common;
 

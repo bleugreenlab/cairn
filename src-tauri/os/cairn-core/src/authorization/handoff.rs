@@ -70,7 +70,8 @@ fn withdrawn_continuation_notice(cause: WithdrawalCause) -> String {
     )
 }
 
-pub(crate) enum Handoff {
+#[doc(hidden)]
+pub enum Handoff {
     Unwatched,
     Watched(tokio::sync::watch::Receiver<Option<HandoffClosed>>),
 }
@@ -607,7 +608,8 @@ pub async fn ensure_wait_resolved_successor(
     .await
 }
 
-pub(crate) fn answerer_label(
+#[doc(hidden)]
+pub fn answerer_label(
     transport: AppearanceTransport,
     actor: Option<&str>,
     provider: Option<&str>,

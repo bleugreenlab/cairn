@@ -6,12 +6,18 @@ use cairn_session::{
     transcripts::{stream_store::EventInsert, TranscriptHost},
 };
 use std::sync::Arc;
-pub(super) struct SessionTranscriptHost {
-    pub(super) orch: Orchestrator,
-    pub(super) emitter: Arc<dyn cairn_core_base::services::EventEmitter>,
-    pub(super) run_id: String,
-    pub(super) session_id: Option<String>,
-    pub(super) run_db: Arc<LocalDb>,
+#[doc(hidden)]
+pub struct SessionTranscriptHost {
+    #[doc(hidden)]
+    pub orch: Orchestrator,
+    #[doc(hidden)]
+    pub emitter: Arc<dyn cairn_core_base::services::EventEmitter>,
+    #[doc(hidden)]
+    pub run_id: String,
+    #[doc(hidden)]
+    pub session_id: Option<String>,
+    #[doc(hidden)]
+    pub run_db: Arc<LocalDb>,
 }
 // WHY: The provider echoes normalized result text, not Cairn's read envelope.
 // Attach metadata out of band without replacing the replayed result.

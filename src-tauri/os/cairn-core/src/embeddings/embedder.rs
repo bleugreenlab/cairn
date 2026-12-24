@@ -936,16 +936,19 @@ fn span(duration: Duration) -> String {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod stub {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod stub {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
+    #[cfg(test)]
     use cairn_models::types::usage::MeteredUsage;
 
     use super::*;
 
+    #[cfg(test)]
     pub(crate) struct ScriptedSource {
         selection: String,
         pub configured: AtomicBool,
@@ -956,6 +959,7 @@ pub(crate) mod stub {
         sent: Mutex<Vec<EmbedRequest>>,
     }
 
+    #[cfg(test)]
     impl ScriptedSource {
         pub(crate) fn new(selection: &str) -> Arc<Self> {
             Arc::new(Self {
@@ -988,6 +992,7 @@ pub(crate) mod stub {
         }
     }
 
+    #[cfg(test)]
     impl EmbedSource for ScriptedSource {
         fn selection(&self) -> Option<String> {
             Some(self.selection.clone())
@@ -1031,7 +1036,8 @@ pub(crate) mod stub {
     }
 
     #[derive(Debug, Clone, PartialEq)]
-    pub(crate) struct Call {
+    #[doc(hidden)]
+    pub struct Call {
         pub lane: Lane,
         pub corpus: Corpus,
         pub purpose: Purpose,
@@ -1045,7 +1051,8 @@ pub(crate) mod stub {
         dims: u32,
     }
 
-    pub(crate) struct StubEmbed {
+    #[doc(hidden)]
+    pub struct StubEmbed {
         offer: Mutex<Option<StubOffer>>,
         script: Mutex<VecDeque<Option<EmbedFailure>>>,
         calls: Mutex<Vec<Call>>,
@@ -1055,7 +1062,8 @@ pub(crate) mod stub {
     }
 
     impl StubEmbed {
-        pub(crate) fn new(model: &str, dims: u32) -> Self {
+        #[doc(hidden)]
+        pub fn new(model: &str, dims: u32) -> Self {
             Self {
                 offer: Mutex::new(Some(StubOffer {
                     provider: "cairn".to_string(),
@@ -1070,6 +1078,7 @@ pub(crate) mod stub {
             }
         }
 
+        #[cfg(test)]
         pub(crate) fn with_vectors(
             mut self,
             vectors: std::collections::HashMap<String, Vec<f32>>,
@@ -1081,7 +1090,8 @@ pub(crate) mod stub {
             self
         }
 
-        pub(crate) fn set_space(&self, provider: &str, model: &str, dims: u32) {
+        #[doc(hidden)]
+        pub fn set_space(&self, provider: &str, model: &str, dims: u32) {
             *self.offer.lock().unwrap() = Some(StubOffer {
                 provider: provider.to_string(),
                 model: model.to_string(),
@@ -1089,7 +1099,8 @@ pub(crate) mod stub {
             });
         }
 
-        pub(crate) fn set_unresolved(&self) {
+        #[doc(hidden)]
+        pub fn set_unresolved(&self) {
             *self.offer.lock().unwrap() = None;
         }
 
@@ -1101,25 +1112,30 @@ pub(crate) mod stub {
             self.offer.lock().unwrap().clone()
         }
 
-        pub(crate) fn unconfigured() -> Self {
+        #[doc(hidden)]
+        pub fn unconfigured() -> Self {
             let stub = Self::cohere();
             stub.configured.store(false, Ordering::SeqCst);
             stub
         }
 
-        pub(crate) fn cohere() -> Self {
+        #[doc(hidden)]
+        pub fn cohere() -> Self {
             Self::new("cohere-embed-v4", 1536)
         }
 
-        pub(crate) fn script(&self, outcomes: Vec<Option<EmbedFailure>>) {
+        #[doc(hidden)]
+        pub fn script(&self, outcomes: Vec<Option<EmbedFailure>>) {
             self.script.lock().unwrap().extend(outcomes);
         }
 
-        pub(crate) fn set_paused(&self, paused: bool) {
+        #[doc(hidden)]
+        pub fn set_paused(&self, paused: bool) {
             *self.paused.lock().unwrap() = paused;
         }
 
-        pub(crate) fn calls(&self) -> Vec<Call> {
+        #[doc(hidden)]
+        pub fn calls(&self) -> Vec<Call> {
             self.calls.lock().unwrap().clone()
         }
 

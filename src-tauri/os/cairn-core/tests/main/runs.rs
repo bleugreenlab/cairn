@@ -1935,3 +1935,6 @@ mod queries {
 mod publication {
     mod slot_publication_tests;
 }
+
+mod durable_suspend;
+mod settlement;

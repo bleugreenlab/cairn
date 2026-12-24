@@ -130,7 +130,8 @@ pub(crate) enum GoalReconciliation {
 }
 
 impl GoalReactivation {
-    pub(crate) fn operator_message(id: &str) -> Self {
+    #[doc(hidden)]
+    pub fn operator_message(id: &str) -> Self {
         Self::Operator {
             kind: "operator_message",
             id: Some(id.to_string()),
@@ -705,7 +706,8 @@ fn launch_refusal(
     }
 }
 
-pub(crate) async fn current_session_refuses_turns(
+#[doc(hidden)]
+pub async fn current_session_refuses_turns(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) -> bool {

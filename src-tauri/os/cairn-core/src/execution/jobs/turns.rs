@@ -1591,7 +1591,8 @@ fn launch_identity_disagreements(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CodexGoalTurnAdmission {
+#[doc(hidden)]
+pub enum CodexGoalTurnAdmission {
     Admitted(String),
     Deferred {
         predecessor_turn_id: String,
@@ -1729,7 +1730,8 @@ pub(crate) fn goal_start_superseded_by_delivery(
 pub(crate) const CODEX_GOAL_TURN_ON_CLOSED_RUN: &str =
     "Codex provider turn arrived on a closed run";
 
-pub(crate) fn admit_codex_goal_turn(
+#[doc(hidden)]
+pub fn admit_codex_goal_turn(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     run_id: &str,

@@ -288,7 +288,8 @@ pub async fn project_key(orch: &Orchestrator, row: &FactRow) -> Option<String> {
         })
 }
 
-pub(super) async fn project_source(
+#[doc(hidden)]
+pub async fn project_source(
     orch: &Orchestrator,
     project_id: Option<&str>,
 ) -> Result<Option<ProjectSourceContext>, String> {

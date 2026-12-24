@@ -102,7 +102,8 @@ fn load_goal_facts(orch: &Orchestrator, job_id: &str) -> Result<Option<GoalFacts
     })
 }
 
-pub(crate) fn goal_intent_for_job(orch: &Orchestrator, job_id: &str) -> Result<GoalIntent, String> {
+#[doc(hidden)]
+pub fn goal_intent_for_job(orch: &Orchestrator, job_id: &str) -> Result<GoalIntent, String> {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {

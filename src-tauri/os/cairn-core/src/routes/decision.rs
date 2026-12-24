@@ -241,7 +241,8 @@ impl QuestionOutcome {
     }
 }
 
-pub(crate) fn outcomes(
+#[doc(hidden)]
+pub fn outcomes(
     asked: &DecisionNode,
     result: &Result<Decision, DecisionFailure>,
 ) -> Vec<QuestionOutcome> {
@@ -670,7 +671,8 @@ pub async fn refuse_unanswerable_decisions(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct DecisionRun {
+#[doc(hidden)]
+pub struct DecisionRun {
     pub asked: DecisionNode,
     pub result: Result<Decision, DecisionFailure>,
 }

@@ -159,7 +159,7 @@ mod tests {
 
     use super::*;
     use crate::embeddings::embedder::stub::StubEmbed;
-    use crate::embeddings::space::tests::keeper;
+    use crate::embeddings::space::keeper;
     use crate::embeddings::Trigger;
 
     fn space() -> EmbedSpace {

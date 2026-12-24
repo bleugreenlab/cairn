@@ -2,7 +2,8 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-pub(crate) async fn resolution_for_action(
+#[doc(hidden)]
+pub async fn resolution_for_action(
     db: &LocalDb,
     action_ref: &str,
 ) -> Result<Option<AskResolution>, String> {
@@ -55,7 +56,8 @@ impl Orchestrator {
     }
 }
 
-pub(super) async fn recover_claimed_answers(orch: &Orchestrator) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn recover_claimed_answers(orch: &Orchestrator) -> Result<(), String> {
     let db = &orch.db.local;
     for (action_ref, kind) in pending_ask_actions(db, chrono::Utc::now().timestamp_millis()).await?
     {
@@ -135,7 +137,8 @@ async fn answers_for_action(
 
 const ACTION_LEASE_MS: i64 = 60_000;
 
-pub(super) async fn try_lease_ask_action(
+#[doc(hidden)]
+pub async fn try_lease_ask_action(
     db: &LocalDb,
     action_ref: &str,
     now: i64,
@@ -170,18 +173,21 @@ async fn lease_ask_action(
 pub(super) const OPERATOR_PENDING_REFUSAL: &str = "Refused (pending operator):";
 
 // WHY: Resolvers wrap errors before returning them to the ledger.
-pub(super) fn is_operator_pending_refusal(error: &str) -> bool {
+#[doc(hidden)]
+pub fn is_operator_pending_refusal(error: &str) -> bool {
     error.contains(OPERATOR_PENDING_REFUSAL)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AskActionFailure {
+#[doc(hidden)]
+pub enum AskActionFailure {
     Parked,
     Retryable,
     Stale,
 }
 
-pub(super) async fn record_ask_action_failure(
+#[doc(hidden)]
+pub async fn record_ask_action_failure(
     db: &LocalDb,
     lease: &DomainActionLease,
     error: &str,
@@ -245,14 +251,16 @@ async fn park_ask_action(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DomainActionLease {
+#[doc(hidden)]
+pub struct DomainActionLease {
     pub action_ref: String,
     pub kind: String,
     pub token: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AskResolution {
+#[doc(hidden)]
+pub struct AskResolution {
     pub resolution_id: String,
     pub binding_ref: String,
     pub action_ref: String,
@@ -289,13 +297,15 @@ impl AskResolution {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AskClaim {
+#[doc(hidden)]
+pub enum AskClaim {
     Won(AskResolution),
     Existing(AskResolution),
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn claim_ask_resolution(
+#[doc(hidden)]
+pub async fn claim_ask_resolution(
     db: &LocalDb,
     binding_ref: &str,
     answer: &str,

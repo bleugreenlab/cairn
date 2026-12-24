@@ -13,14 +13,16 @@ pub enum HostWaitKind {
 }
 
 impl HostWaitKind {
-    pub(crate) fn start_reason(self) -> TurnStartReason {
+    #[doc(hidden)]
+    pub fn start_reason(self) -> TurnStartReason {
         match self {
             HostWaitKind::Permission => TurnStartReason::PermissionResponse,
             HostWaitKind::Question => TurnStartReason::PromptResponse,
         }
     }
 
-    pub(crate) fn end_reason(self) -> TurnEndReason {
+    #[doc(hidden)]
+    pub fn end_reason(self) -> TurnEndReason {
         match self {
             HostWaitKind::Permission => TurnEndReason::PermissionResumeRefused,
             HostWaitKind::Question => TurnEndReason::QuestionResumeRefused,
@@ -117,7 +119,8 @@ pub(crate) async fn emit_successor_turn_events(
     }
 }
 
-pub(crate) async fn ensure_host_wait_successor_conn(
+#[doc(hidden)]
+pub async fn ensure_host_wait_successor_conn(
     conn: &cairn_db::storage::TrackedConnection,
     run_id: &str,
     predecessor_turn_id: &str,
@@ -243,7 +246,8 @@ async fn start_host_wait_successor(
     .await
 }
 
-pub(crate) async fn start_inline_host_wait_successor(
+#[doc(hidden)]
+pub async fn start_inline_host_wait_successor(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
     run_id: &str,
@@ -751,7 +755,8 @@ async fn cancelled_turn_written(
     Ok(())
 }
 
-pub(crate) async fn record_resume_error(
+#[doc(hidden)]
+pub async fn record_resume_error(
     orch: &Orchestrator,
     owning_db: &LocalDb,
     kind: HostWaitKind,

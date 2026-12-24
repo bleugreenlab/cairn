@@ -63,8 +63,9 @@ pub fn promote_private_lanes_for_test(orch: &Orchestrator) {
 #[cfg(test)]
 pub(crate) mod parked_writes;
 
-#[cfg(test)]
-pub(crate) use persistence::prepare_session_for_test;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use persistence::prepare_session_for_test;
 mod slash_commands;
 mod snapshots;
 mod speech;
@@ -86,8 +87,10 @@ pub use calls::restart_call;
 
 pub(crate) use calls::fail_orphaned_calls_on_startup;
 pub use child_tasks::{create_child_task, create_child_task_attributed};
+#[doc(hidden)]
+pub use goal_intent::goal_intent_for_job;
 pub(crate) use goal_intent::{
-    goal_intent_for_job, goal_intent_for_run, record_goal_intent, record_goal_intent_attributed,
+    goal_intent_for_run, record_goal_intent, record_goal_intent_attributed,
 };
 pub use goal_intent::{job_goal_state, set_job_goal_intent, GoalDisplay, GoalIntent, JobGoalState};
 pub use inputs::find_downstream_artifact_schema_conn;
@@ -104,6 +107,10 @@ pub(crate) use lifecycle::{
     resume_held_continuation, OperatorBoundary, RecoveryContinuation,
 };
 
+#[doc(hidden)]
+pub use lifecycle::current_session_refuses_turns;
+#[doc(hidden)]
+pub use lifecycle::GoalReactivation;
 pub use lifecycle::{
     compose_launch_inputs, continue_job_impl, continue_job_or_enqueue,
     continue_job_or_enqueue_as_operator, continue_job_or_enqueue_as_remote, on_job_complete_impl,
@@ -115,9 +122,9 @@ pub use lifecycle::{
     reconcile_stale_active_turn_for_continue_for_test,
 };
 pub(crate) use lifecycle::{
-    continue_provider_refusal_failover, current_session_refuses_turns,
-    recover_unresolvable_session_from_digest, resume_job_from_digest_attributed,
-    warn_native_thread_compaction, GoalReactivation, GoalReconciliation, JobRunnable,
+    continue_provider_refusal_failover, recover_unresolvable_session_from_digest,
+    resume_job_from_digest_attributed, warn_native_thread_compaction, GoalReconciliation,
+    JobRunnable,
 };
 #[cfg(test)]
 pub(crate) use lifecycle::{select_job_coordinate, CoordinateRequest, ParentCoordinate};
@@ -133,10 +140,9 @@ pub(crate) use snapshots::{
     AttentionDelivery,
 };
 pub use speech::ResumeMessage;
-pub(crate) use turns::{
-    admit_codex_goal_turn, goal_admission_reads_job_status, goal_start_superseded_by_delivery,
-    CodexGoalTurnAdmission,
-};
+#[doc(hidden)]
+pub use turns::{admit_codex_goal_turn, CodexGoalTurnAdmission};
+pub(crate) use turns::{goal_admission_reads_job_status, goal_start_superseded_by_delivery};
 
 pub(crate) use snapshots::{
     ensure_host_agent_snapshot, install_prepared_host_conn, prepare_thread_host,
@@ -164,11 +170,13 @@ pub use workflow::{launch_standalone_workflow, LaunchedWorkflow};
 
 #[cfg(test)]
 pub(crate) use turns::create_followup_turn;
+#[doc(hidden)]
+pub use turns::start_turn;
+pub(crate) use turns::TURN_AWAITS_LAUNCH_SQL;
 pub(crate) use turns::{
     abandon_pending_retry_if_head_matches, claim_retry_successor_if_head_matches,
     claim_retry_turn_start, consecutive_retry_turn_count, consecutive_retry_turn_count_conn,
 };
-pub(crate) use turns::{start_turn, TURN_AWAITS_LAUNCH_SQL};
 
 use config_loading::*;
 use inputs::*;

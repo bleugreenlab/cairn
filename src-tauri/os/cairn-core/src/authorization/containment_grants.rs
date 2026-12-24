@@ -6,13 +6,15 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct CallId {
+#[doc(hidden)]
+pub struct CallId {
     run_id: String,
     tool_use_id: String,
 }
 
 impl CallId {
-    pub(crate) fn of(request: &McpCallbackRequest) -> Option<Self> {
+    #[doc(hidden)]
+    pub fn of(request: &McpCallbackRequest) -> Option<Self> {
         Self::new(request.run_id.as_deref()?, request.tool_use_id.as_deref()?)
     }
 
@@ -129,7 +131,8 @@ impl ContainmentGrants {
             .unwrap_or_default()
     }
 
-    pub(crate) fn admit_once(self: &Arc<Self>, call: CallId, descriptor: &str) -> OnceGrant {
+    #[doc(hidden)]
+    pub fn admit_once(self: &Arc<Self>, call: CallId, descriptor: &str) -> OnceGrant {
         let key = (call, descriptor.to_string());
         *self.state().once.entry(key.clone()).or_default() += 1;
         OnceGrant {
@@ -153,7 +156,8 @@ impl ContainmentGrants {
 }
 
 #[must_use = "a once grant answers its call only while it is held"]
-pub(crate) struct OnceGrant {
+#[doc(hidden)]
+pub struct OnceGrant {
     grants: Arc<ContainmentGrants>,
     key: (CallId, String),
 }
@@ -195,7 +199,8 @@ pub(crate) async fn session_on(db: &LocalDb, run_id: &str) -> Option<String> {
     }
 }
 
-pub(crate) async fn prune_ended_sessions(orch: &Orchestrator) {
+#[doc(hidden)]
+pub async fn prune_ended_sessions(orch: &Orchestrator) {
     let held = orch.containment_grants.sessions();
     if held.is_empty() {
         return;
