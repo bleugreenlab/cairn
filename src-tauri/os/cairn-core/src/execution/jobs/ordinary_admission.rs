@@ -3915,6 +3915,29 @@ mod tests {
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    async fn assert_queued_input_delivered_once(stdin: &Mutex<Vec<u8>>, message: &str) {
+        let input = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                {
+                    let bytes = stdin.lock().unwrap();
+                    if bytes.ends_with(b"\n") {
+                        break String::from_utf8(bytes.clone()).unwrap();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("timed out waiting for a complete provider input line for {message:?}")
+        });
+        assert_eq!(
+            input.matches(message).count(),
+            1,
+            "captured input: {input:?}"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn stop_job_of_a_queued_launch_withdraws_its_row_and_leaves_the_job_steerable() {
         let (orch, _, _) = lifecycle_fixture("ordinary-stop-queued.db").await;
@@ -3987,18 +4010,7 @@ mod tests {
             None,
         )
         .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let input = String::from_utf8(stdin.lock().unwrap().clone()).unwrap();
-                if !input.is_empty() {
-                    assert_eq!(input.matches("keep this queued input").count(), 1);
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the successor opens a provider turn");
+        assert_queued_input_delivered_once(&stdin, "keep this queued input").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5469,18 +5481,7 @@ mod tests {
             },
         );
         assert_held_until_an_account_is_added(&orch, &held).await;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let input = String::from_utf8(stdin.lock().unwrap().clone()).unwrap();
-                if !input.is_empty() {
-                    assert_eq!(input.matches("retain across supply hold").count(), 1);
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the supply release opens a provider turn");
+        assert_queued_input_delivered_once(&stdin, "retain across supply hold").await;
     }
 
     #[tokio::test(flavor = "current_thread")]
