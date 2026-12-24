@@ -734,7 +734,7 @@ mod tests {
 
     #[test]
     fn notify_overflow_is_what_the_renderer_cuts() {
-        let header = "[Cairn · cairn/general]";
+        let header = "[cairn/general]";
         let spent = header.chars().count() + 2;
         let fits = "x".repeat(TELEGRAM_TEXT_LIMIT - spent);
         assert_eq!(notify_overflow(header, &fits), 0);

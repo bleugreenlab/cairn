@@ -118,7 +118,7 @@ pub fn context_header(sender_home: &str) -> String {
             _ => return "[Cairn]".to_string(),
         },
     };
-    format!("[Cairn · {speaker}]")
+    format!("[{speaker}]")
 }
 
 pub async fn enqueue(
@@ -176,17 +176,15 @@ mod tests {
 
     #[test]
     fn context_header_names_the_speaker() {
-        assert_eq!(
-            context_header("cairn://p/cairn/general"),
-            "[Cairn · cairn/general]"
-        );
+        assert_eq!(context_header("cairn://p/cairn/general"), "[cairn/general]");
         assert_eq!(
             context_header("cairn://p/cairn/4881/1/planner"),
-            "[Cairn · cairn/4881 planner]"
+            "[cairn/4881 planner]"
         );
         assert_eq!(
             context_header("cairn://p/cairn/4881/1/builder/task/review"),
-            "[Cairn · cairn/4881 builder/review]"
+            "[cairn/4881 builder/review]"
         );
+        assert_eq!(context_header("not a sender URI"), "[Cairn]");
     }
 }

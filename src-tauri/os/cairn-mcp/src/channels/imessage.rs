@@ -264,7 +264,7 @@ impl IMessageExecutor for LocalProcessExecutor {
         tokio::task::spawn_blocking(move || {
             let output = process.run(SpawnConfig::new("imsg").args(&args))?;
             if !output.success {
-                return Err(command_error(&output.stderr).into());
+                return Err(command_error(&output.stdout, &output.stderr).into());
             }
             Ok(CommandResult {
                 stdout: output.stdout,
@@ -315,8 +315,19 @@ fn watch_args(since_rowid: i64) -> Vec<String> {
     ]
 }
 
-fn command_error(stderr: &str) -> String {
-    let detail = stderr.trim();
+fn command_error(stdout: &str, stderr: &str) -> String {
+    let payload = serde_json::from_str::<Value>(stdout).ok();
+    let detail = payload
+        .as_ref()
+        .and_then(|value| {
+            ["error", "message"]
+                .into_iter()
+                .filter_map(|key| value.get(key)?.as_str())
+                .map(str::trim)
+                .find(|detail| !detail.is_empty())
+        })
+        .or_else(|| Some(stderr.trim()).filter(|detail| !detail.is_empty()))
+        .unwrap_or_else(|| stdout.trim());
     if detail.is_empty() {
         "imsg exited unsuccessfully".into()
     } else {
@@ -426,7 +437,7 @@ impl IMessageExecutor for PlacedProcessExecutor {
             let reason = format!(
                 "imsg {command} on {}: {}",
                 self.lease.executor_name(),
-                command_error(&stderr)
+                command_error(&stdout, &stderr)
             );
             return Err(if is_send_command(&command) {
                 ChannelSendError::OutcomeUnknown(reason)
@@ -748,8 +759,7 @@ impl IMessageProvider {
         rendered: &RenderedText,
         reply_to: Option<&str>,
     ) -> Result<SentIds, ChannelSendError> {
-        let wants_rich = !rendered.formats.is_empty() || reply_to.is_some();
-        if wants_rich && self.rich_text_ready.load(Ordering::Acquire) {
+        if self.rich_text_ready.load(Ordering::Acquire) {
             if let Some(chat) = self.resolve_chat(conversation).await {
                 let mut args = vec![
                     "send-rich".into(),
@@ -953,7 +963,7 @@ fn parse_status(stdout: &str) -> ChannelHealth {
     let sip = string_at(&value, &["sip"]).unwrap_or_else(|| "unknown".into());
     if !advanced && bool_at(&value, &["advanced_features"]).unwrap_or(false) {
         return ChannelHealth::Degraded {
-            reason: format!("imsg {version} (SIP {sip}): the IMCore bridge did not answer its status probe; check or relaunch Messages.app on its host"),
+            reason: format!("imsg {version} (SIP {sip}): the IMCore bridge did not answer its status probe; run `imsg launch` on the Messages host"),
         };
     }
     let mut reason =
@@ -1337,7 +1347,14 @@ mod tests {
     async fn bridge_health_does_not_clear_failed_sends() {
         let fake = Arc::new(FakeExecutor::new([
             REAL_STATUS,
+            REAL_CHATS,
+            REAL_CHATS,
+            "",
+            REAL_CHATS,
+            REAL_CHATS,
+            "",
             REAL_STATUS,
+            REAL_CHATS,
             r#"{"guid":"recovered"}"#,
         ]));
         let timeout = placed_command_error(
@@ -1354,20 +1371,8 @@ mod tests {
         assert!(timeout.to_string().contains("check Messages.app"));
         {
             let mut results = fake.results.lock().unwrap();
-            results.insert(1, Err(timeout.clone()));
-            results.insert(
-                2,
-                Ok(CommandResult {
-                    stdout: String::new(),
-                }),
-            );
-            results.insert(3, Err(timeout.clone()));
-            results.insert(
-                4,
-                Ok(CommandResult {
-                    stdout: String::new(),
-                }),
-            );
+            results.insert(2, Err(timeout.clone()));
+            results.insert(6, Err(timeout.clone()));
         }
         let provider = test_provider(fake, vec![]);
         assert!(matches!(
@@ -1450,6 +1455,111 @@ mod tests {
         let calls = fake.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[2][0], "send");
+    }
+
+    #[tokio::test]
+    async fn plain_text_uses_the_bridge_for_an_existing_chat() {
+        let fake = Arc::new(FakeExecutor::new([
+            REAL_STATUS,
+            REAL_CHATS,
+            r#"{"guid":"plain-guid"}"#,
+        ]));
+        let provider = test_provider(fake.clone(), vec![]);
+        assert_eq!(provider.refresh_health().await, ChannelHealth::Ready);
+        let mut message = message();
+        message.context_header.clear();
+        message.text = "plain text".into();
+
+        assert_eq!(
+            provider.send(&message).await.unwrap().primary_guid,
+            "plain-guid"
+        );
+
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1], ["chats", "--json", "--limit", "50"]);
+        assert_eq!(
+            calls[2],
+            [
+                "send-rich",
+                "--json",
+                "--chat",
+                "any;-;+15551234567",
+                "--text",
+                "plain text",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_text_falls_back_without_a_ready_bridge_or_existing_chat() {
+        for ready in [false, true] {
+            let mut outputs = vec![r#"{"guid":"plain-guid"}"#];
+            if ready {
+                outputs.splice(..0, [REAL_STATUS, ""]);
+            }
+            let fake = Arc::new(FakeExecutor::new(outputs));
+            let provider = test_provider(fake.clone(), vec![]);
+            if ready {
+                assert_eq!(provider.refresh_health().await, ChannelHealth::Ready);
+            }
+            let mut message = message();
+            message.context_header.clear();
+            message.text = "plain text".into();
+
+            assert_eq!(
+                provider.send(&message).await.unwrap().primary_guid,
+                "plain-guid"
+            );
+
+            let calls = fake.calls.lock().unwrap();
+            if ready {
+                assert_eq!(calls.len(), 3);
+                assert_eq!(calls[1], ["chats", "--json", "--limit", "50"]);
+            } else {
+                assert_eq!(calls.len(), 1);
+            }
+            assert_eq!(
+                calls.last().unwrap().as_slice(),
+                [
+                    "send",
+                    "--json",
+                    "--to",
+                    "+15551234567",
+                    "--text",
+                    "plain text"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn command_error_prefers_structured_stdout_then_stderr_then_plain_stdout() {
+        for (stdout, stderr, expected) in [
+            (
+                r#"{"error":"bridge unavailable","success":false}"#,
+                "",
+                "imsg exited unsuccessfully: bridge unavailable",
+            ),
+            (
+                r#"{"error":" ","message":"bridge not ready"}"#,
+                "generic stderr",
+                "imsg exited unsuccessfully: bridge not ready",
+            ),
+            (
+                "  plain failure\n",
+                "",
+                "imsg exited unsuccessfully: plain failure",
+            ),
+            (
+                "generic stdout",
+                "  stderr failure\n",
+                "imsg exited unsuccessfully: stderr failure",
+            ),
+            (" ", "\n", "imsg exited unsuccessfully"),
+        ] {
+            assert_eq!(command_error(stdout, stderr), expected);
+        }
     }
 
     #[tokio::test]
@@ -1558,6 +1668,7 @@ mod tests {
             panic!("a stale readiness file cannot prove the bridge is responding");
         };
         assert!(reason.contains("did not answer its status probe"));
+        assert!(reason.contains("run `imsg launch` on the Messages host"));
         assert!(!reason.contains("Connected to Messages.app"));
     }
 
