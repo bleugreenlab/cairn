@@ -126,34 +126,34 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     seed(&db).await;
     let orch = orchestrator(&temp, db.clone());
 
-    let scratch_uri = "cairn://p/csl/1/1/worker/scratch";
+    let working_notes_uri = "cairn://p/csl/1/1/worker/working_notes";
     let summary_uri = "cairn://p/csl/1/1/worker/summary";
 
     crate::callback_fixtures::change_resource(
         &orch,
-        write_to(scratch_uri, "create", json!({"note": "v1"})),
+        write_to(working_notes_uri, "create", json!({"note": "v1"})),
     )
     .await;
     assert_eq!(job_status(&db).await, "blocked");
 
     crate::callback_fixtures::change_resource(
         &orch,
-        write_to(scratch_uri, "patch", json!({"extra": "more"})),
+        write_to(working_notes_uri, "patch", json!({"extra": "more"})),
     )
     .await;
     assert_eq!(job_status(&db).await, "blocked");
 
     crate::callback_fixtures::change_resource(
         &orch,
-        write_to(scratch_uri, "patch", json!({"note": "v3"})),
+        write_to(working_notes_uri, "patch", json!({"note": "v3"})),
     )
     .await;
     assert_eq!(job_status(&db).await, "blocked");
 
-    assert_eq!(versions(&db, "scratch").await, vec![1, 2, 3]);
+    assert_eq!(versions(&db, "working_notes").await, vec![1, 2, 3]);
     assert!(versions(&db, "summary").await.is_empty());
 
-    let rendered = crate::callback_fixtures::read_resource(&orch, scratch_uri).await;
+    let rendered = crate::callback_fixtures::read_resource(&orch, working_notes_uri).await;
     assert!(
         rendered.contains("v3"),
         "latest note in resource: {rendered}"
@@ -176,7 +176,7 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     .await;
     assert_eq!(job_status(&db).await, "complete");
 
-    assert_eq!(versions(&db, "scratch").await, vec![1, 2, 3]);
+    assert_eq!(versions(&db, "working_notes").await, vec![1, 2, 3]);
     assert_eq!(versions(&db, "summary").await, vec![1]);
 
     let (status, via, uri) = resolution_after_drain(&db).await;

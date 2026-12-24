@@ -43,7 +43,10 @@ fn a_lone_agent_with_a_terminal_artifact_is_a_report() {
     let snapshot = snapshot(super::REPORT_RECIPE_YAML);
     let worker = &agent_ids(&snapshot)[0];
     let name = is_report_terminal(&snapshot, worker).expect("report terminal");
-    assert_ne!(name, "scratch", "a living document never ends a recipe");
+    assert_ne!(
+        name, "working_notes",
+        "a living document never ends a recipe"
+    );
     assert!(is_report_recipe(&snapshot));
     assert_eq!(report_terminals(&snapshot).len(), 1);
 }

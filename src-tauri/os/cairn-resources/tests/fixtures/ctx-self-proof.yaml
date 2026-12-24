@@ -3,12 +3,12 @@
 # A single agent owns BOTH of the artifact-bearing context ports:
 #   - context-out -> `summary` ArtifactNode (user-gated): the terminal output.
 #     Writing it ends the turn; it advances the DAG only after user confirm.
-#   - context-self -> `scratch` ArtifactNode (auto): a living working doc the
+#   - context-self -> `working_notes` ArtifactNode (auto): a living working doc the
 #     agent creates and patches across its whole run. It never ends the turn,
 #     never advances the DAG, and keeps its own per-name version chain.
 #
 # This file is the runnable artifact behind the lifecycle test
-# (tests/ctx_self_lifecycle.rs) and the live ctx-self proof: import it as a
+# (tests/main/ctx_self_lifecycle.rs) and the live ctx-self proof: import it as a
 # recipe and run it on a scratch issue to watch an agent write its living doc.
 cairnVersion: 1
 name: Ctx-self proof
@@ -42,12 +42,12 @@ nodes:
         result:
           type: string
           description: The terminal result
-- id: scratch-1
+- id: working-notes-1
   type: artifact
-  name: Scratch
+  name: Working notes
   position: 240@100
   config:
-    artifactType: scratch
+    artifactType: working_notes
     confirmPolicy: auto
     schema:
       type: object
@@ -57,7 +57,7 @@ nodes:
           description: Current working note
         extra:
           type: string
-          description: Additional scratch detail
+          description: Additional working detail
 edges:
 - from: trigger-1@control-out
   to: worker-1@control-in
@@ -69,5 +69,5 @@ edges:
   to: summary-1@context-in
   type: context
 - from: worker-1@context-self
-  to: scratch-1@context-in
+  to: working-notes-1@context-in
   type: context
