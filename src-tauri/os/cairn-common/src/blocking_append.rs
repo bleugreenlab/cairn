@@ -29,7 +29,7 @@ pub fn settings_patch_draft<'a>(
         CairnResource::SettingsSection { section }
             if matches!(
                 section,
-                SettingsSection::Storage | SettingsSection::Accounts
+                SettingsSection::Storage | SettingsSection::Accounts | SettingsSection::Github
             ) || crate::requests::document_settings_draft(*section) =>
         {
             Some((*section, payload))
@@ -144,16 +144,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn backups_patch_waits_by_default_but_not_when_detached() {
-        for (extra, waits) in [(json!({}), true), (json!({"wait": false}), false)] {
-            let mut payload = extra;
-            payload["value"] = json!({});
-            assert_eq!(
-                change_has_blocking_append(&json!({"changes": [{
-                    "target": "cairn://settings/storage", "mode": "patch", "payload": payload
-                }]})),
-                waits
-            );
+    fn settings_draft_patch_waits_by_default_but_not_when_detached() {
+        for (target, value) in [
+            ("cairn://settings/storage", json!({})),
+            ("cairn://settings/github", json!({"connect": true})),
+        ] {
+            for (extra, waits) in [(json!({}), true), (json!({"wait": false}), false)] {
+                let mut payload = extra;
+                payload["value"] = value.clone();
+                assert_eq!(
+                    change_has_blocking_append(&json!({"changes": [{
+                        "target": target, "mode": "patch", "payload": payload
+                    }]})),
+                    waits
+                );
+            }
         }
     }
 

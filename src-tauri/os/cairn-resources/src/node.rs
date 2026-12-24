@@ -1952,7 +1952,8 @@ impl NodeQuestionRow {
     }
 
     fn questions(&self) -> Vec<cairn_core::models::question::Question> {
-        serde_json::from_str(&self.questions_json).unwrap_or_default()
+        cairn_core::models::question::decode_stored_questions(&self.questions_json)
+            .unwrap_or_default()
     }
 
     fn state(&self) -> &'static str {

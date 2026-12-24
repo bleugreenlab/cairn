@@ -111,14 +111,24 @@ pub(super) async fn read_section(
             ))
         }
         cairn_uri::SettingsSection::Github => {
-            let status =
-                cairn_core::github::credentials::get_github_credentials(&orch.db.local).await?;
-            let value = serde_json::json!({
-                "configured": status.app_id.is_some(),
-                "app": status.app_slug,
-                "installation": status.installation_id,
-            });
-            section_snapshot("GitHub", &value, true, json)
+            let (value, digest) =
+                cairn_core::operator_requests::settings_change::github_snapshot(orch).await?;
+            let open_drafts = open_settings_drafts(orch, "cairn://settings/github").await?;
+            let snapshot = serde_json::to_string_pretty(&serde_json::json!({
+                "value": value,
+                "digest": digest,
+                "requiresOperator": true,
+                "openDrafts": open_drafts,
+                "approvalHost": cairn_core::operator_requests::settings_change::approval_host(),
+            }))
+            .map_err(|error| error.to_string())?;
+            if json {
+                return Ok(snapshot);
+            }
+            Ok(format!(
+                "# GitHub\n\nDigest: `{digest}`\n\nChanges require operator confirmation.\n\n```json\n{snapshot}\n```\n\n{}",
+                open_drafts.join("\n")
+            ))
         }
         cairn_uri::SettingsSection::Keybinds => section_snapshot(
             "Keybinds",

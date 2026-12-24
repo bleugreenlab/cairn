@@ -826,6 +826,7 @@ impl OrchestratorBuilder {
             credential_store,
             account_edits: Arc::default(),
             pending_account_sign_ins: Arc::default(),
+            pending_github_connect: Arc::default(),
             subscriptions: self.subscriptions,
             agy_profiles: Arc::default(),
             models_runtime,
@@ -1463,6 +1464,8 @@ pub struct Orchestrator {
     account_edits: Arc<std::sync::Mutex<()>>,
     pub(crate) pending_account_sign_ins:
         crate::operator_requests::settings_change::PendingAccountsSignIns,
+    pub(crate) pending_github_connect:
+        crate::operator_requests::settings_change::PendingGitHubConnections,
     claude_feeds: cairn_models::claude::feeds::ClaudeCredentialFeeds,
 
     subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
@@ -3397,11 +3400,11 @@ impl Orchestrator {
         crate::sessions::log_unconfirmed_launch_sessions_on_startup(self).await;
     }
 
-    pub async fn recover_inline_account_attempts_on_startup(&self) {
+    pub async fn recover_inline_settings_attempts_on_startup(&self) {
         if let Err(error) =
-            crate::operator_requests::settings_change::recover_inline_account_attempts(self).await
+            crate::operator_requests::settings_change::recover_inline_settings_attempts(self).await
         {
-            tracing::warn!(%error, "Could not settle interrupted Accounts confirmations");
+            tracing::warn!(%error, "Could not settle interrupted settings confirmations");
         }
     }
 

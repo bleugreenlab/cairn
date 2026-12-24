@@ -607,7 +607,7 @@ pub(crate) const TASK_DESCRIPTION: KeySpec = KeySpec::new(
 pub(crate) const QUESTIONS: KeySpec = KeySpec::new(
     "questions",
     KeyType::Array(&KeyType::Object),
-    "canonical nested form; a single flat question string with options, multiSelect, header and action is also accepted; string options become {label} with Adjusted. A question may carry `action` instead of options, which the user answers by doing it in the app with one button: {kind:\"add_project\"} opens Add Project and answers `Added project <display name> (cairn://p/<key>)`, {kind:\"choose_folder\"} answers `Chose folder <absolute path>`, {kind:\"connect_github\"} answers `GitHub connected as <login>`, {kind:\"sign_in\", provider:\"claude\"|\"codex\"} installs that provider if needed and answers `Signed in to <provider> as <account>`",
+    "canonical nested form; a single flat question string with options, multiSelect, header and action is also accepted; string options become {label} with Adjusted. A question may carry `action` instead of options, which the user answers by doing it in the app with one button: {kind:\"add_project\"} opens Add Project and answers `Added project <display name> (cairn://p/<key>)`, {kind:\"choose_folder\"} answers `Chose folder <absolute path>`",
 );
 pub(crate) const ANSWER: KeySpec = KeySpec::new(
     "answer",

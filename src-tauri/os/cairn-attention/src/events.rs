@@ -48,6 +48,7 @@ pub struct ExternalMessageReplyContent {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QuestionContent {
+    #[serde(deserialize_with = "cairn_domain::question::deserialize_stored_questions")]
     pub questions: Vec<Question>,
 }
 

@@ -16,6 +16,12 @@ pub struct GitHubCredentials {
     pub relay_last_unmapped_at: Option<String>,
 }
 
+impl GitHubCredentials {
+    pub fn app_authorized(&self) -> bool {
+        self.app_id.is_some() && self.private_key.is_some()
+    }
+}
+
 pub async fn get_github_credentials(db: &LocalDb) -> Result<GitHubCredentials, String> {
     db.read(|conn| {
         Box::pin(async move {
@@ -249,5 +255,26 @@ mod owner_repo_tests {
             "/checkout/that/does/not/exist",
         );
         assert_eq!(resolved.unwrap(), ("cairn-dev".into(), "cairn".into()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GitHubCredentials;
+
+    #[test]
+    fn app_configuration_and_installation_do_not_prove_authorization() {
+        let mut credentials = GitHubCredentials {
+            app_id: Some(1),
+            installation_id: Some(2),
+            ..GitHubCredentials::default()
+        };
+        assert!(!credentials.app_authorized());
+
+        credentials.private_key = Some("test key".into());
+        assert!(credentials.app_authorized());
+
+        credentials.app_id = None;
+        assert!(!credentials.app_authorized());
     }
 }

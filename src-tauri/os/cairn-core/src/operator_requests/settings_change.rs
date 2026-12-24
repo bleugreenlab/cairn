@@ -46,6 +46,21 @@ pub(crate) async fn close_stale_document_drafts(orch: &Orchestrator) -> Result<(
     Ok(())
 }
 
+pub async fn close_stale_github_drafts(orch: &Orchestrator) -> Result<(), String> {
+    let (_, digest) = github_snapshot(orch).await?;
+    cairn_db::storage::requests::stale_settings_drafts(
+        &orch.db.local,
+        crate::authorization::WORKSPACE_ID,
+        "cairn://settings/github",
+        &digest,
+        super::now(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    super::delivery::kick();
+    Ok(())
+}
+
 pub(crate) async fn close_stale_account_drafts(orch: &Orchestrator) -> Result<(), String> {
     use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
     use cairn_db::storage::requests as store;
@@ -143,6 +158,23 @@ pub fn approval_host() -> Option<String> {
         .into_string()
         .ok()
         .filter(|name| !name.is_empty())
+}
+
+pub async fn github_snapshot(orch: &Orchestrator) -> Result<(Value, String), String> {
+    use sha2::{Digest, Sha256};
+
+    let credentials = crate::github::credentials::get_github_credentials(&orch.db.local).await?;
+    let value = serde_json::json!({
+        "configured": credentials.app_id.is_some(),
+        "authorized": credentials.app_authorized(),
+        "app": credentials.app_slug,
+        "installation": credentials.installation_id,
+    });
+    let serialized = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    Ok((
+        value,
+        format!("{:x}", Sha256::digest(serialized.as_bytes())),
+    ))
 }
 
 pub fn document_snapshot(
@@ -559,7 +591,7 @@ impl AccountsDraft {
     }
 }
 
-pub(crate) async fn recover_inline_account_attempts(orch: &Orchestrator) -> Result<(), String> {
+pub(crate) async fn recover_inline_settings_attempts(orch: &Orchestrator) -> Result<(), String> {
     use cairn_common::requests::{RequestKind, RequestState};
     use cairn_db::storage::requests as store;
 
@@ -567,12 +599,14 @@ pub(crate) async fn recover_inline_account_attempts(orch: &Orchestrator) -> Resu
         .await
         .map_err(|error| error.to_string())?;
     for attempt in attempts {
-        if attempt.state != RequestState::Acting
-            || !draft(attempt.acceptance.target.as_deref())
-                .is_ok_and(|facts| facts.section == SettingsSection::Accounts)
-        {
+        if attempt.state != RequestState::Acting {
             continue;
         }
+        let message = match draft(attempt.acceptance.target.as_deref()).map(|facts| facts.section) {
+            Ok(SettingsSection::Accounts) => "Account confirmation was interrupted. Check Accounts before trying again.",
+            Ok(SettingsSection::Github) => "GitHub connection was interrupted. Check GitHub settings before trying again.",
+            _ => continue,
+        };
         let adapter = orch.operator_requests.consumer("settings_change")?;
         let context = super::recover_claimed_request(
             orch,
@@ -588,7 +622,7 @@ pub(crate) async fn recover_inline_account_attempts(orch: &Orchestrator) -> Resu
                 ConsumerReport {
                     outcome: RequestAttemptOutcome::Inconclusive,
                     document: json!({
-                        "error": "Account confirmation was interrupted. Check Accounts before trying again.",
+                        "error": message,
                     }),
                     settled: true,
                     built_commit: None,
@@ -895,6 +929,37 @@ async fn proposed_facts(
         edited_by_operator,
         number: revision,
     } = revision;
+    if section == SettingsSection::Github {
+        if value != json!({"connect": true}) {
+            return Err("A GitHub connection draft requires exactly {connect: true}".into());
+        }
+        let (current, digest) = github_snapshot(orch).await?;
+        if from_digest.is_some_and(|expected| expected != digest) {
+            return Err("GitHub settings changed since this draft was proposed".into());
+        }
+        if current["authorized"] == json!(true) {
+            return Err("The GitHub App is already authorized".into());
+        }
+        let mut diff = Vec::new();
+        document_diff(
+            vec!["authorized".into()],
+            current.get("authorized"),
+            Some(&json!(true)),
+            &mut diff,
+        );
+        return Ok(SettingsChangeFacts {
+            section,
+            value,
+            diff,
+            from_digest: digest,
+            summary: "Connect GitHub".into(),
+            rationale,
+            proposer,
+            edited_by_operator,
+            floor: cairn_common::identity::VerificationLevel::OperatorCredential,
+            revision,
+        });
+    }
     if section == SettingsSection::Storage {
         let storage = cairn_config::storage::load_saved_storage(&orch.config_dir);
         let proposal =
@@ -1188,6 +1253,167 @@ async fn validate_facts(orch: &Orchestrator, facts: &SettingsChangeFacts) -> Res
     Ok(())
 }
 
+pub(crate) type PendingGitHubConnections =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, PendingGitHubConnect>>>;
+
+pub(crate) struct PendingGitHubConnect {
+    request_ids: Vec<String>,
+    url: String,
+    callback: Option<tokio::sync::oneshot::Sender<GitHubBrowserReturn>>,
+}
+
+enum GitHubBrowserReturn {
+    Code {
+        code: String,
+        result: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    Cancel,
+}
+
+struct PublishedGitHubConnect {
+    pending: PendingGitHubConnections,
+    state: String,
+}
+
+impl Drop for PublishedGitHubConnect {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.state);
+        }
+    }
+}
+
+pub fn pending_github_connect(orch: &Orchestrator, request_id: &str) -> Option<String> {
+    orch.pending_github_connect
+        .lock()
+        .ok()?
+        .values()
+        .find(|pending| pending.callback.is_some() && pending.request_ids.iter().any(|id| id == request_id))
+        .map(|pending| pending.url.clone())
+}
+
+pub async fn return_github_connect(
+    orch: &Orchestrator,
+    state: &str,
+    code: String,
+) -> Result<(), String> {
+    let callback = orch
+        .pending_github_connect
+        .lock()
+        .map_err(|_| "Could not read the active GitHub connection")?
+        .get_mut(state)
+        .and_then(|pending| pending.callback.take())
+        .ok_or("This GitHub connection is no longer active")?;
+    let (result, returned) = tokio::sync::oneshot::channel();
+    callback
+        .send(GitHubBrowserReturn::Code { code, result })
+        .map_err(|_| "This GitHub connection is no longer active")?;
+    returned
+        .await
+        .map_err(|_| "GitHub connection was interrupted")?
+}
+
+pub fn cancel_github_connect(orch: &Orchestrator, request_id: &str) -> Result<(), String> {
+    let callback = orch.pending_github_connect.lock()
+        .map_err(|_| "Could not read the active GitHub connection")?
+        .values_mut()
+        .find(|pending| pending.request_ids.iter().any(|id| id == request_id))
+        .and_then(|pending| pending.callback.take())
+        .ok_or("This GitHub connection is no longer waiting for authorization")?;
+    callback.send(GitHubBrowserReturn::Cancel)
+        .map_err(|_| "This GitHub connection is no longer active")
+}
+
+async fn connect_github(
+    orch: &Orchestrator,
+    context: &AcceptedRequestContext,
+    facts: &SettingsChangeFacts,
+) -> Result<(), String> {
+    connect_github_with(
+        orch,
+        context,
+        facts,
+        crate::github::manifest::start_github_connect(orch),
+        |code| async move { crate::github::manifest::complete_manifest_flow(&code).await },
+        std::time::Duration::from_secs(240),
+    ).await
+}
+
+pub(super) async fn connect_github_with<S, E, F>(
+    orch: &Orchestrator,
+    context: &AcceptedRequestContext,
+    facts: &SettingsChangeFacts,
+    setup: S,
+    exchange: E,
+    timeout: std::time::Duration,
+) -> Result<(), String>
+where
+    S: std::future::Future<Output = Result<String, String>>,
+    E: FnOnce(String) -> F,
+    F: std::future::Future<Output = Result<crate::github::manifest::ManifestResponse, String>>,
+{
+    use crate::github::manifest;
+
+    context.recheck_claim(orch).await?;
+    validate_facts(orch, facts).await?;
+    let state = uuid::Uuid::new_v4().to_string();
+    let mut url = url::Url::parse(&setup.await?)
+        .map_err(|error| error.to_string())?;
+    url.query_pairs_mut().append_pair("state", &state);
+    let (callback, mut browser_return) = tokio::sync::oneshot::channel();
+    let publication = PublishedGitHubConnect {
+        pending: orch.pending_github_connect.clone(),
+        state: state.clone(),
+    };
+    {
+        let mut pending = publication
+            .pending
+            .lock()
+            .map_err(|_| "Could not publish the active GitHub connection")?;
+        if !pending.is_empty() {
+            return Err("A GitHub connection is already in progress".into());
+        }
+        pending.insert(
+            state,
+            PendingGitHubConnect {
+                request_ids: context.acceptance().request_ids.clone(),
+                url: url.into(),
+                callback: Some(callback),
+            },
+        );
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let returned = loop {
+        context.recheck_claim(orch).await?;
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => return Err("GitHub connection timed out".into()),
+            returned = &mut browser_return => break returned.map_err(|_| "GitHub connection was interrupted")?,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        }
+    };
+    let GitHubBrowserReturn::Code { code, result: response } = returned else {
+        return Err("GitHub connection was cancelled".into());
+    };
+    let result = async {
+        let credentials =
+            tokio::time::timeout_at(deadline, exchange(code))
+                .await
+                .map_err(|_| "GitHub connection timed out")??;
+        context.recheck_claim(orch).await?;
+        validate_facts(orch, facts).await?;
+        manifest::store_manifest_credentials(orch, credentials).await?;
+        if github_snapshot(orch).await?.0["authorized"] != json!(true) {
+            return Err("The GitHub App is not authorized".into());
+        }
+        Ok(())
+    }
+    .await;
+    let _ = response.send(result.clone());
+    result
+}
+
 struct SettingsChangeConsumer;
 
 pub(crate) fn register(orch: &Orchestrator) -> Result<(), String> {
@@ -1300,9 +1526,22 @@ impl RequestConsumer for SettingsChangeConsumer {
         context: &AcceptedRequestContext,
     ) -> Result<(), String> {
         let acceptance = context.acceptance();
+        let frozen = draft(acceptance.target.as_deref())?;
+        if frozen.section == SettingsSection::Github {
+            let orch = orch.clone();
+            let context = context.clone();
+            // WHY: Request delivery is serial; a browser wait must not hold the outbox.
+            cairn_common::task::spawn(async move {
+                let result = connect_github(&orch, &context, &frozen).await;
+                if let Err(error) = report_settings_result(&orch, &context, result).await {
+                    tracing::warn!(attempt = %context.acceptance().attempt_id, %error, "GitHub request report failed");
+                }
+                super::delivery::kick();
+            });
+            return Ok(());
+        }
         let result = async {
             context.recheck(orch).await?;
-            let frozen = draft(acceptance.target.as_deref())?;
             if frozen.section != SettingsSection::Storage {
                 validate_facts(orch, &frozen).await?;
                 return DocumentProposal::load(
@@ -1329,29 +1568,38 @@ impl RequestConsumer for SettingsChangeConsumer {
             .await
         }
         .await;
-        let (outcome, document) = match result {
-            Ok(()) => (
-                RequestAttemptOutcome::Done,
-                json!({
-                    "applied": true,
-                    "verificationMethod": acceptance.appearance.evidence().verification.method(),
-                }),
-            ),
-            Err(error) => (RequestAttemptOutcome::Failed, json!({"error": error})),
-        };
-        context
-            .report(
-                orch,
-                &format!("settings_change:{}", acceptance.attempt_id),
-                ConsumerReport {
-                    outcome,
-                    document,
-                    settled: true,
-                    built_commit: None,
-                },
-            )
-            .await
+        report_settings_result(orch, context, result).await
     }
+}
+
+pub(super) async fn report_settings_result(
+    orch: &Orchestrator,
+    context: &AcceptedRequestContext,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    let acceptance = context.acceptance();
+    let (outcome, document) = match result {
+        Ok(()) => (
+            RequestAttemptOutcome::Done,
+            json!({
+                "applied": true,
+                "verificationMethod": acceptance.appearance.evidence().verification.method(),
+            }),
+        ),
+        Err(error) => (RequestAttemptOutcome::Failed, json!({"error": error})),
+    };
+    context
+        .report(
+            orch,
+            &format!("settings_change:{}", acceptance.attempt_id),
+            ConsumerReport {
+                outcome,
+                document,
+                settled: true,
+                built_commit: None,
+            },
+        )
+        .await
 }
 
 #[cfg(test)]

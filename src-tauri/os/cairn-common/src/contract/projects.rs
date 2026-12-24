@@ -260,7 +260,7 @@ pub(crate) const SETTINGS_SECTION_CONTRACT: ResourceContract = ResourceContract 
     kind: ResourceKind::SettingsSection,
     uri_template: "cairn://settings/<section>",
     name: "Workspace settings section",
-    description: "Read a workspace settings section and its digest. Patch Backups to file a settings proposal or patch a direct preference to save it.",
+    description: "Read a workspace settings section and its digest. Patch Backups, Accounts, or GitHub to file a settings proposal, or patch a direct preference to save it.",
     read_projections: &[ProjectionSpec {
         key: "format",
         values: "json for the current value, digest, and open draft references",
@@ -269,7 +269,7 @@ pub(crate) const SETTINGS_SECTION_CONTRACT: ResourceContract = ResourceContract 
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[MutationSpec {
         mode: ChangeMode::Patch,
-        required: &[KeySpec::new("value", KeyType::Any, "Proposed section value")],
+        required: &[KeySpec::new("value", KeyType::Any, "Proposed section value; GitHub accepts {connect:true}")],
         optional: &[
             KeySpec::new("fromDigest", KeyType::Str, "Digest from the storage read, required to propose one typed value.destination upsert or value.destinationRemove ID"),
             KeySpec::new("rationale", KeyType::Str, "Why the change is proposed"),

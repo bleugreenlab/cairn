@@ -1190,7 +1190,7 @@ pub fn canonical_prompt_answer_payload(
 }
 
 fn parse_prompt_questions(questions_json: &str) -> Result<Vec<Question>, String> {
-    serde_json::from_str(questions_json)
+    cairn_domain::question::decode_stored_questions(questions_json)
         .map_err(|e| format!("stored prompt questions are invalid: {e}"))
 }
 

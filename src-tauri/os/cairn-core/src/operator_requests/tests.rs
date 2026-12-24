@@ -1574,6 +1574,61 @@ async fn a_preference_draft_survives_an_unrelated_save_and_uses_the_desktop_cred
     .contains("Settings changed"));
 }
 
+#[tokio::test]
+async fn github_draft_requires_a_current_snapshot_and_bound_browser_return() {
+    use cairn_uri::SettingsSection;
+
+    let orch = fixture().await;
+    let origin = callback("run");
+    for value in [
+        json!({"connect": false}),
+        json!({"connect": true, "app": 42}),
+    ] {
+        assert!(settings_change::propose(
+            &orch,
+            &origin,
+            SettingsSection::Github,
+            &json!({"wait": false, "value": value}),
+            false,
+        )
+        .await
+        .is_err());
+    }
+
+    let filed = settings_change::propose(
+        &orch,
+        &origin,
+        SettingsSection::Github,
+        &json!({"wait": false, "value": {"connect": true}}),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .request;
+    assert_eq!(filed.state, RequestState::Open);
+    assert!(settings_change::pending_github_connect(&orch, &filed.id).is_none());
+    assert!(
+        settings_change::return_github_connect(&orch, "unbound", "unused".into())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        settings_change::github_snapshot(&orch).await.unwrap().0["authorized"],
+        false
+    );
+
+    crate::github::credentials::update_github_credentials(&orch.db.local, |credentials| {
+        credentials.app_id = Some(42);
+    })
+    .await
+    .unwrap();
+    assert!(accept_card(&orch, &filed).await.is_err());
+    let current = require_request(&orch, &filed.id).await.unwrap();
+    assert!(current.attempts.is_empty());
+    assert!(settings_change::pending_github_connect(&orch, &filed.id).is_none());
+}
+
 #[derive(Clone, Default)]
 struct AccountsTrace {
     text: Arc<Mutex<String>>,
@@ -1783,10 +1838,10 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
     assert_eq!(acting.state, RequestState::Acting);
     let interrupted_event = &acting.attempts[0].authorization_event_id;
     sql(&orch, "DROP TRIGGER interrupt_account_report").await;
-    settings_change::recover_inline_account_attempts(&orch)
+    settings_change::recover_inline_settings_attempts(&orch)
         .await
         .unwrap();
-    settings_change::recover_inline_account_attempts(&orch)
+    settings_change::recover_inline_settings_attempts(&orch)
         .await
         .unwrap();
     let recovered = store::get_attempt_by_event(&orch.db.local, interrupted_event)

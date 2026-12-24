@@ -94,12 +94,11 @@ pub async fn complete_manifest_flow(code: &str) -> Result<ManifestResponse, Stri
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| format!("Failed to complete manifest flow: {e}"))?;
+        .map_err(|error| format!("Failed to complete manifest flow: {}", error.without_url()))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("GitHub API error: {status} - {body}"));
+        return Err(format!("GitHub could not authorize the App ({status})"));
     }
 
     resp.json::<ManifestResponse>()
@@ -155,4 +154,56 @@ mod tests {
         assert_eq!(m.hook_attributes.url, "https://example.com/hooks/ch123");
         assert_eq!(m.redirect_url, "http://redir");
     }
+}
+
+pub async fn start_github_connect(
+    orch: &crate::internal::orchestrator::Orchestrator,
+) -> Result<String, String> {
+    let relay_url = crate::ingress::relay_url();
+    let channel = crate::ingress::channel::ensure(&orch.db.local, &orch.relay, &relay_url).await?;
+    let channel_id = channel
+        .channel_id
+        .ok_or("the relay channel has no id after registration")?;
+    // WHY: GitHub needs the manifest webhook URL before it reveals the verification secret.
+    let webhook_url = format!("{}/hook/{channel_id}", relay_url.trim_end_matches('/'));
+    let mut setup_url = url::Url::parse(&format!(
+        "http://127.0.0.1:{}/github/setup",
+        orch.mcp_callback_port
+    ))
+    .map_err(|error| error.to_string())?;
+    setup_url
+        .query_pairs_mut()
+        .append_pair("webhook_url", &webhook_url);
+    if let Some(identity) = orch.list_git_identities().first() {
+        if !identity.name.is_empty() {
+            setup_url
+                .query_pairs_mut()
+                .append_pair("name_hint", &identity.name);
+        }
+    }
+    Ok(setup_url.into())
+}
+
+pub async fn complete_github_connect(
+    orch: &crate::internal::orchestrator::Orchestrator,
+    code: &str,
+) -> Result<(), String> {
+    store_manifest_credentials(orch, complete_manifest_flow(code).await?).await
+}
+
+pub(crate) async fn store_manifest_credentials(
+    orch: &crate::internal::orchestrator::Orchestrator,
+    credentials: ManifestResponse,
+) -> Result<(), String> {
+    super::credentials::update_github_credentials(&orch.db.local, |stored| {
+        stored.app_id = Some(credentials.id);
+        stored.app_name = Some(credentials.name);
+        stored.app_slug = Some(credentials.slug);
+        stored.private_key = Some(credentials.pem);
+        stored.webhook_secret = Some(credentials.webhook_secret);
+    })
+    .await?;
+    orch.relay.notify_github_app_changed();
+    crate::operator_requests::settings_change::close_stale_github_drafts(orch).await?;
+    Ok(())
 }

@@ -17,30 +17,17 @@ fn is_false(value: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QuestionAction {
-    ConnectGithub,
     ChooseFolder,
     AddProject(AddProjectAction),
-    SignIn { provider: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AddProjectAction {}
 
-fn sign_in_providers() -> Vec<&'static str> {
-    use cairn_models_types::catalog::{ProviderCategory, PROVIDER_CATALOG};
-    PROVIDER_CATALOG
-        .iter()
-        .filter(|entry| {
-            entry.category == ProviderCategory::Subscription && entry.api_provider.is_some()
-        })
-        .map(|entry| entry.key.as_ref())
-        .collect()
-}
-
 pub fn validate_questions(questions: &[Question]) -> Result<(), String> {
     for (index, question) in questions.iter().enumerate() {
-        if let Some(action) = &question.action {
+        if question.action.is_some() {
             if questions.len() > 1 {
                 return Err(format!(
                     "question index {index} ({}) has an action and shares its prompt with {} other question(s); an action question is answered by its button alone, so ask it in its own append",
@@ -53,16 +40,6 @@ pub fn validate_questions(questions: &[Question]) -> Result<(), String> {
                     "question index {index} ({}) has both an action and options; an action question is answered by its button, so drop options (Handled and Moot still let the user skip it)",
                     question_label(index)
                 ));
-            }
-            if let QuestionAction::SignIn { provider } = action {
-                let known = sign_in_providers();
-                if !known.contains(&provider.as_str()) {
-                    return Err(format!(
-                        "question index {index} ({}) asks to sign in to '{provider}', which has no sign-in Cairn performs; name one of: {} (for any other provider, ask the operator to add its key or host in Settings → Providers)",
-                        question_label(index),
-                        known.join(", ")
-                    ));
-                }
             }
         }
         let recommended = question.options.iter().filter(|o| o.recommended).count();
@@ -87,6 +64,34 @@ pub struct Question {
     pub multi_select: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<QuestionAction>,
+}
+
+pub fn decode_stored_questions(json: &str) -> serde_json::Result<Vec<Question>> {
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    let questions = deserialize_stored_questions(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(questions)
+}
+
+pub fn deserialize_stored_questions<'de, D>(deserializer: D) -> Result<Vec<Question>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut questions = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    for question in &mut questions {
+        let kind = question
+            .pointer("/action/kind")
+            .and_then(serde_json::Value::as_str);
+        if matches!(kind, Some("connect_github" | "sign_in")) {
+            if let Some(fields) = question.as_object_mut() {
+                fields.remove("action");
+            }
+        }
+    }
+    questions
+        .into_iter()
+        .map(|question| serde_json::from_value(question).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -433,20 +438,18 @@ mod tests {
     }
 
     #[test]
-    fn an_action_question_takes_no_options_and_signs_in_only_to_a_shipped_provider() {
-        let parsed: Question = serde_json::from_value(serde_json::json!({
-            "question": "Sign in?",
-            "action": {"kind": "sign_in", "provider": "claude"}
-        }))
-        .unwrap();
-        assert_eq!(
-            parsed.action,
-            Some(QuestionAction::SignIn {
-                provider: "claude".into()
-            })
-        );
-        assert_eq!(validate_questions(std::slice::from_ref(&parsed)), Ok(()));
+    fn retired_actions_are_readable_only_on_stored_questions() {
+        let raw = r#"[{"question":"Connect?","action":{"kind":"connect_github"}},{"question":"Sign in?","action":{"kind":"sign_in","provider":"claude"}},{"question":"Folder?","action":{"kind":"choose_folder"}}]"#;
+        assert!(serde_json::from_str::<Vec<Question>>(raw).is_err());
+        let questions = decode_stored_questions(raw).expect("stored questions");
+        assert_eq!(questions.len(), 3);
+        assert!(questions[0].action.is_none());
+        assert!(questions[1].action.is_none());
+        assert_eq!(questions[2].action, Some(QuestionAction::ChooseFolder));
+    }
 
+    #[test]
+    fn an_action_question_takes_no_options() {
         let add_project: Question = serde_json::from_value(serde_json::json!({
             "question": "Add a project?",
             "action": {"kind": "add_project"}
@@ -476,22 +479,6 @@ mod tests {
         assert!(validate_questions(&[folder])
             .unwrap_err()
             .contains("both an action and options"));
-
-        let mut antigravity = question("Sign in to Antigravity?");
-        antigravity.action = Some(QuestionAction::SignIn {
-            provider: "agy".into(),
-        });
-        assert_eq!(validate_questions(&[antigravity]), Ok(()));
-
-        for provider in ["gemini", "openrouter"] {
-            let mut unknown = question("Sign in?");
-            unknown.action = Some(QuestionAction::SignIn {
-                provider: provider.into(),
-            });
-            let refusal = validate_questions(&[unknown]).unwrap_err();
-            assert!(refusal.contains(&format!("'{provider}'")), "{refusal}");
-            assert!(refusal.contains("claude, codex"), "{refusal}");
-        }
     }
 
     fn option(label: &str, recommended: bool) -> QuestionOption {

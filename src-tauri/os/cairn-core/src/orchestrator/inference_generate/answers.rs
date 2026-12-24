@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::GenerationRow;
 use crate::authorization::permission::{answerer_label, is_operator_transport};
 use crate::channels::ledger::{self, AskResolution};
-use crate::models::question::{PromptAnswers, Question};
+use crate::models::question::PromptAnswers;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 
@@ -88,7 +88,7 @@ pub(crate) async fn operator_answers(
         .map_err(|error| error.to_string())?;
     let mut answers = Vec::new();
     for (prompt_id, questions) in prompts {
-        let Ok(questions) = serde_json::from_str::<Vec<Question>>(&questions) else {
+        let Ok(questions) = cairn_domain::question::decode_stored_questions(&questions) else {
             continue;
         };
         let action = cairn_uri::canonicalize_uri_identity(&prompt_id);
@@ -129,7 +129,7 @@ mod tests {
     use super::*;
     use crate::authorization::prompts::{answer_prompt_payload, ask_questions};
     use crate::callback::types::{AskUserPayload, McpCallbackRequest};
-    use crate::models::question::QuestionOption;
+    use crate::models::question::{Question, QuestionOption};
     use crate::turns::queries::ResolutionProvenance;
 
     const HOME: &str = "cairn://p/prj/7/1/generator";

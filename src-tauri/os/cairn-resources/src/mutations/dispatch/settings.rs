@@ -108,13 +108,11 @@ pub(super) async fn dispatch(
                     ),
                 ));
             }
-            let why = match section {
-                cairn_uri::SettingsSection::Github => {
-                    "GitHub connection drafts are a separate follow-up to cairn://p/cairn/9718"
-                }
-                _ => "This settings section does not accept drafts",
-            };
-            return Err(build_failure(index, item, why));
+            return Err(build_failure(
+                index,
+                item,
+                "This settings section does not accept drafts",
+            ));
         }
         _ => return Ok(None),
     };
