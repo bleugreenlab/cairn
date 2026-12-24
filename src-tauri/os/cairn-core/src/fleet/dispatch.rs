@@ -114,6 +114,7 @@ pub(crate) trait DispatchFleetInternal {
         items: Vec<ProcessBatchItem>,
         run_context: Option<cairn_core_base::run_context::RunContext>,
         check_status_board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
+        stop: Option<&PlacementStop>,
     ) -> impl std::future::Future<Output = ExecutedRequest> + Send;
     fn submit_execution(
         &self,
@@ -711,6 +712,7 @@ impl DispatchFleetInternal for Fleet {
         items: Vec<ProcessBatchItem>,
         run_context: Option<cairn_core_base::run_context::RunContext>,
         check_status_board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
+        stop: Option<&PlacementStop>,
     ) -> ExecutedRequest {
         if request.mutation_policy != MutationPolicy::AllowDelta {
             return executor_unavailable(
@@ -748,21 +750,30 @@ impl DispatchFleetInternal for Fleet {
         let mut request = request;
         let preparing = &mut request;
         let preparing = off_frame(move || self.prepare_execution(orch.residency(), preparing));
-        let executed = match preparing.await {
-            Ok(prepared) => {
+        let prepared = match stop {
+            Some(stop) => stop.until(preparing).await,
+            None => Some(preparing.await),
+        };
+        let executed = match prepared {
+            Some(Ok(prepared)) => {
                 off_frame(|| {
                     self.execute_prepared_accounted(
                         orch,
                         request,
                         Some(batch),
                         prepared,
-                        None,
+                        stop,
                         None,
                     )
                 })
                 .await
             }
-            Err(outcome) => outcome.into(),
+            Some(Err(outcome)) => outcome.into(),
+            None => CellOutcome::Cancelled {
+                request_id: identity.0.clone(),
+                attempt_id: identity.1.clone(),
+            }
+            .into(),
         };
         output_guard::flush_batch_output(orch, &output, flushed_context.as_ref());
         self.settle_runner_context(&runner_context_id);

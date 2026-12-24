@@ -1071,6 +1071,56 @@ async fn a_result_recorded_without_its_lane_identity_still_reaches_its_consumer(
 }
 
 #[tokio::test]
+async fn cancelling_a_granted_fixer_withdraws_its_waiter_before_the_result() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = accepted(&orch, "cancel-granted-fixer", WriteLanePhase::Fixer).await;
+    let lane = running_lane();
+    let consumer = lane_consumer(&lane, &id, "running");
+    cairn_core_base::storage::check_lane_adoptions::insert_grant(
+        &orch.db.local,
+        &lane,
+        &[consumer],
+    )
+    .await
+    .unwrap();
+    orch.db
+        .local
+        .execute(
+            "UPDATE check_requests SET state='running',request_id=?2,attempt_id=?3 WHERE id=?1",
+            (id.clone(), lane.request_id, lane.attempt_id),
+        )
+        .await
+        .unwrap();
+    let driver = cairn_common::task::spawn(std::future::pending::<()>());
+    super::super::DRIVERS.lock().unwrap().insert(
+        id.clone(),
+        super::super::RequestDriver {
+            abort: driver.abort_handle(),
+            stop: Arc::new(super::super::PlacementStop::default()),
+        },
+    );
+    let row = load_request_by_id(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let cancel = super::super::cancel_check_request(&orch, &orch.db.local, &row, "operator").await;
+    super::super::forget_driver_for_test(&id);
+    cancel.unwrap();
+    let row = load_request_by_id(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "cancelled");
+    assert_eq!(consumer_of(&orch, &id).await.state, "cancelled");
+    assert!(context(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .returned
+        .is_none());
+}
+
+#[tokio::test]
 async fn a_refused_delivery_withdraws_its_lane_consumer() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "refused-own-consumer").await;

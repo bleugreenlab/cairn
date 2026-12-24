@@ -1485,6 +1485,89 @@ async fn cancel_settles_queued_before_placement_and_running_as_incomplete() {
     assert_eq!(settled.state, "cancelled");
 }
 #[tokio::test]
+async fn a_named_lane_is_cancelled_before_fleet_registration() {
+    let (_root, orch) = row_fixture().await;
+    let id = insert_request(&orch, "queued", "request_id='not-yet-registered'").await;
+    let stop = Arc::new(PlacementStop::default());
+    let driver = cairn_common::task::spawn(std::future::pending::<()>());
+    DRIVERS.lock().unwrap().insert(
+        id.clone(),
+        RequestDriver {
+            abort: driver.abort_handle(),
+            stop: stop.clone(),
+        },
+    );
+
+    let queued = row(&orch, &id).await;
+    let result = cancel_check_request(&orch, &orch.db.local, &queued, "operator").await;
+    forget_driver_for_test(&id);
+    result.unwrap();
+
+    assert!(stop.is_stopped());
+    let settled = row(&orch, &id).await;
+    assert_eq!(settled.state, "cancelled");
+    assert!(settled.observation_id.is_none());
+}
+
+#[tokio::test]
+async fn a_driver_snapshot_cannot_settle_over_a_durable_cancel() {
+    let (_root, orch) = row_fixture().await;
+    let id = insert_request(&orch, "queued", "observation_id='source'").await;
+    let queued = row(&orch, &id).await;
+    orch.db
+        .local
+        .execute(
+            "UPDATE check_requests SET cancel_requested_by='operator' WHERE id=?1",
+            (id.clone(),),
+        )
+        .await
+        .unwrap();
+    let outcome = super::super::CheckOutcome::base_compile_held(
+        "rust-tests".into(),
+        "base compile held".into(),
+    );
+    let result = super::super::manual::manual_configured_check_result(
+        "rust-tests",
+        "proj",
+        "commit".into(),
+        "tree".into(),
+        "input".into(),
+        None,
+        outcome,
+    );
+    assert!(result.no_verdict.is_some());
+    settle(
+        &orch,
+        &orch.db.local,
+        &queued,
+        CheckRequestAnswer::Complete {
+            result: Box::new(result),
+        },
+    )
+    .await;
+    let cancelling = row(&orch, &id).await;
+    assert!(cancelling.is_open());
+    cancel_check_request(&orch, &orch.db.local, &cancelling, "operator")
+        .await
+        .unwrap();
+    let settled = row(&orch, &id).await;
+    assert_eq!(settled.state, "cancelled");
+    assert!(settled.observation_id.is_none());
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt_text(
+                "SELECT id FROM check_result_observations WHERE id='source'",
+                (),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("source")
+    );
+}
+
+#[tokio::test]
 async fn an_operator_stop_cancels_its_requesters_queued_request() {
     let (_root, orch) = row_fixture().await;
     seed_waiting_node(&orch).await;
@@ -2214,28 +2297,25 @@ async fn resolution_cancels_completed_producers_queued_requests_idempotently() {
     assert_eq!(row(&orch, &unrelated).await, other);
 }
 #[tokio::test]
-async fn resolution_reports_pending_until_the_request_driver_closes_its_lane() {
+async fn resolution_cancels_a_request_without_waiting_for_its_driver() {
     use crate::issues::status::SettlementOutcome;
     use crate::transitions::Resolution;
 
     let (_root, orch) = row_fixture().await;
     let id = insert_request(&orch, "running", "request_id='resolution-lane'").await;
     let driver = cairn_common::task::spawn(std::future::pending::<()>());
-    DRIVERS
-        .lock()
-        .unwrap()
-        .insert(id.clone(), driver.abort_handle());
+    DRIVERS.lock().unwrap().insert(
+        id.clone(),
+        RequestDriver {
+            abort: driver.abort_handle(),
+            stop: Arc::new(PlacementStop::default()),
+        },
+    );
     let jobs = vec!["j".to_string()];
-    let report = settle_requests_for_resolution(&orch, &orch.db.local, &jobs, Resolution::Closed)
-        .await
-        .unwrap();
-    assert_eq!(report.len(), 1);
-    assert_eq!(report[0].outcome, SettlementOutcome::CleanupPending);
-    assert!(row(&orch, &id).await.is_open());
+    let report =
+        settle_requests_for_resolution(&orch, &orch.db.local, &jobs, Resolution::Closed).await;
     forget_driver_for_test(&id);
-    let report = settle_requests_for_resolution(&orch, &orch.db.local, &jobs, Resolution::Closed)
-        .await
-        .unwrap();
+    let report = report.unwrap();
     assert_eq!(report.len(), 1);
     assert_eq!(report[0].outcome, SettlementOutcome::Cancelled);
     assert_eq!(row(&orch, &id).await.state, "cancelled");
@@ -3212,7 +3292,7 @@ async fn check_request_drive_futures_stay_small() {
     assert_state(
         "drive_fresh",
         DRIVE_FRESH_STATE,
-        &drive_fresh(&orch, db, "size-only", None),
+        &drive_fresh(&orch, db, "size-only", None, &PlacementStop::default()),
     );
     assert_state(
         "file_check_request",

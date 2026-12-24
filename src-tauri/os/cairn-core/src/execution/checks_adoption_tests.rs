@@ -2164,7 +2164,7 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
     let mut submission = cairn_common::task::spawn(async move {
         submitting
             .fleet
-            .submit_write_check_batch(&submitting, request, vec![process], None, None)
+            .submit_write_check_batch(&submitting, request, vec![process], None, None, None)
             .await
     });
     let next_frame = |frames: &mut mpsc::UnboundedReceiver<ExecutorMessage>| {

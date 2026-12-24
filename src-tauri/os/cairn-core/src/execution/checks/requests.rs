@@ -1337,7 +1337,23 @@ async fn attach_transport(
     }
 }
 
-static DRIVERS: LazyLock<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
+use cairn_fleet::execution_lifetime::PlacementStop;
+
+struct RequestDriver {
+    #[cfg(test)]
+    abort: tokio::task::AbortHandle,
+    stop: Arc<PlacementStop>,
+}
+
+pub(super) fn request_placement_stop(id: &str) -> Option<Arc<PlacementStop>> {
+    DRIVERS
+        .lock()
+        .unwrap()
+        .get(id)
+        .map(|driver| driver.stop.clone())
+}
+
+static DRIVERS: LazyLock<Mutex<HashMap<String, RequestDriver>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static SETTLED: LazyLock<tokio::sync::watch::Sender<u64>> =
@@ -1354,7 +1370,7 @@ fn driving(id: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn forget_driver_for_test(id: &str) {
     if let Some(driver) = DRIVERS.lock().unwrap().remove(id) {
-        driver.abort();
+        driver.abort.abort();
     }
 }
 
@@ -1387,16 +1403,18 @@ fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive) {
         return;
     }
     let (start, started) = tokio::sync::oneshot::channel::<()>();
+    let stop = Arc::new(PlacementStop::default());
+    let driver_stop = stop.clone();
     let task_orch = orch.clone();
     let task_id = id.clone();
-    let task = cairn_common::task::spawn(async move {
+    let _task = cairn_common::task::spawn(async move {
         let _ = started.await;
         match drive {
             Drive::Planned(live) => {
                 off_frame(|| planned::drive(&task_orch, db, &task_id, live)).await
             }
             Drive::Fresh(revision) => {
-                off_frame(|| drive_fresh(&task_orch, db, &task_id, revision)).await
+                off_frame(|| drive_fresh(&task_orch, db, &task_id, revision, &driver_stop)).await
             }
             Drive::Adopt(claim, item_index) => {
                 off_frame(|| drive_adopted(&task_orch, db, &task_id, *claim, item_index)).await
@@ -1404,7 +1422,14 @@ fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive) {
         }
         DRIVERS.lock().unwrap().remove(&task_id);
     });
-    drivers.insert(id, task.abort_handle());
+    drivers.insert(
+        id,
+        RequestDriver {
+            #[cfg(test)]
+            abort: _task.abort_handle(),
+            stop,
+        },
+    );
     drop(drivers);
     let _ = start.send(());
 }
@@ -1544,6 +1569,7 @@ async fn drive_fresh(
     db: Arc<LocalDb>,
     id: &str,
     revision: Option<ManualCheckRevision>,
+    stop: &PlacementStop,
 ) {
     let Some(row) = load_for_drive(&db, id).await else {
         return;
@@ -1609,26 +1635,35 @@ async fn drive_fresh(
         id.to_string(),
         (row.cadence.as_deref() == Some(PIN_BUMP_CADENCE)).then(|| job_id.clone()),
     );
-    let result = off_frame(|| {
-        super::run_manual_configured_check_with_progress(
-            orch,
-            &job_id,
-            super::ManualCheckRequest {
-                check_name: &row.suite,
-                revision,
-                placement: row.placement(),
-                retry: row.retry,
-                selection: row.selection,
-                check_request: Some(super::ManualCheckRequestRow {
-                    id,
-                    number: row.number,
-                }),
-                seat,
-            },
-            progress,
-        )
+    let result = off_frame(|| async {
+        let execution = off_frame(|| {
+            super::run_manual_configured_check_with_progress(
+                orch,
+                &job_id,
+                super::ManualCheckRequest {
+                    check_name: &row.suite,
+                    revision,
+                    placement: row.placement(),
+                    retry: row.retry,
+                    selection: row.selection,
+                    check_request: Some(super::ManualCheckRequestRow {
+                        id,
+                        number: row.number,
+                    }),
+                    seat,
+                },
+                progress,
+            )
+        });
+        // WHY: A progress update can expose the fleet ID before submission. Dropping execution
+        // prevents a late submission and releases any fleet subscription already acquired.
+        stop.until(execution).await
     })
     .await;
+    let Some(result) = result else {
+        writer.abort();
+        return;
+    };
     let _ = writer.await;
     let answer = match result {
         Ok(result) => CheckRequestAnswer::Complete {
@@ -1987,11 +2022,6 @@ async fn settle_row(
         }
     } else {
         match (&row.cancel_requested_by, &answer) {
-            (Some(_), CheckRequestAnswer::Complete { result })
-                if result.observation_id.is_some() && result.no_verdict.is_none() =>
-            {
-                answer
-            }
             (Some(by), _) => cancelled_answer(row, by),
             _ => match fleet_cancelled(&answer) {
                 Some(cause) => cancelled_answer(row, &format!("Cairn ({cause})")),
@@ -2025,12 +2055,13 @@ async fn settle_row(
                         conn,
                         format!(
                             "UPDATE check_requests SET state=?2,evidence=?3,open_key=NULL,
-                                observation_id=(
+                                observation_id=CASE WHEN ?2='cancelled' THEN NULL ELSE (
                                     SELECT o.id FROM check_result_observations o
                                      WHERE o.project_id=?5 AND o.id=COALESCE(?4,check_requests.observation_id)
-                                       AND o.check_name=check_requests.suite AND o.input_hash=check_requests.input_hash),
+                                       AND o.check_name=check_requests.suite AND o.input_hash=check_requests.input_hash) END,
                                 waiting_to_learn=NULL,state_since_ms=?6,updated_ms=?6
                               WHERE id=?1 AND state IN {OPEN_STATES}
+                                AND (?2='cancelled' OR cancel_requested_by IS NULL)
                                 AND (?4 IS NULL OR EXISTS (
                                     SELECT 1 FROM check_result_observations o
                                      WHERE o.project_id=?5 AND o.id=?4 AND o.check_name=check_requests.suite AND o.input_hash=check_requests.input_hash))"
@@ -2157,7 +2188,7 @@ async fn cancel_row(
             row.evidence.as_deref().unwrap_or(&row.state)
         ));
     }
-    cairn_db::storage::check_request_writes::write_check_request_change(
+    let marked = cairn_db::storage::check_request_writes::write_check_request_change(
         db,
         format!(
             "UPDATE check_requests SET cancel_requested_by=COALESCE(cancel_requested_by,?2),updated_ms=?3
@@ -2176,28 +2207,33 @@ async fn cancel_row(
             current.number
         ));
     }
-    if current.request_id.is_none() {
-        if let Some(driver) = DRIVERS.lock().unwrap().remove(&current.id) {
-            driver.abort();
-        }
-        let current = load_request_by_id(db, &row.id).await?.unwrap_or(current);
-        if current.request_id.is_none() {
-            settle(orch, db, &current, cancelled_answer(&current, by)).await;
-            return Ok(format!(
-                "Cancelled check request `{}` ({}) before placement.",
-                current.id, current.suite
-            ));
-        }
-        withdraw_lane(orch, current.request_id.as_deref().unwrap_or_default());
-        settle(orch, db, &current, cancelled_answer(&current, by)).await;
-        return Ok(format!(
-            "Cancelled check request `{}` ({}); its lane was told to stop.",
-            current.id, current.suite
+    if marked == 0 {
+        return Err(format!(
+            "Nothing was cancelled: check request `{}` already settled ({}).",
+            current.id,
+            current.evidence.as_deref().unwrap_or(&current.state)
         ));
     }
-    withdraw_lane(orch, current.request_id.as_deref().unwrap_or_default());
-    if !driving(&current.id) {
-        settle(orch, db, &current, cancelled_answer(&current, by)).await;
+    if let Some(stop) = request_placement_stop(&current.id) {
+        stop.stop();
+    }
+    let current = load_request_by_id(db, &row.id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(current);
+    if let Some(request_id) = &current.request_id {
+        withdraw_lane(orch, request_id);
+    }
+    settle(orch, db, &current, cancelled_answer(&current, by)).await;
+    if current.consumer == "write" {
+        planned::withdraw_cancelled_write(orch, &current).await?;
+    }
+    if current.request_id.is_none() {
+        return Ok(format!(
+            "Cancelled check request `{}` ({}) before placement.",
+            current.id, current.suite
+        ));
     }
     Ok(format!(
         "Cancelling check request `{}` ({}): its lane was withdrawn or told to stop, and it settles as cancelled, never as a verdict.",

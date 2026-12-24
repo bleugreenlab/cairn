@@ -566,7 +566,8 @@ async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_them() {
-    use crate::execution::checks::requests::pin_bump_requests_at;
+    use crate::execution::checks::requests::{driving_for_test, pin_bump_requests_at};
+    use crate::execution::checks::SUBMISSION_GATES;
     use crate::orchestrator::base_advance::preparation::testing::{harness, BRANCH, JOB};
 
     let Some(bin) = jj_bin() else {
@@ -588,11 +589,19 @@ async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_t
     let _linux = h
         .orch
         .fleet
-        .attach_reported_remote_on_os_for_test("pin-linux", "proj", "linux");
+        .attach_reported_remote_on_os_for_test("pin-linux", "proj-1", "linux");
     let _macos = h
         .orch
         .fleet
-        .attach_reported_remote_on_os_for_test("pin-macos", "proj", "macos");
+        .attach_reported_remote_on_os_for_test("pin-macos", "proj-1", "macos");
+    for executor in ["pin-linux", "pin-macos"] {
+        h.orch.fleet.set_update_hold_for_test(executor, true);
+    }
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    SUBMISSION_GATES
+        .lock()
+        .unwrap()
+        .insert(h.orch.config_dir.clone(), gate.clone());
     let attempt = run_wave(&h.orch, JOB).await;
     let state =
         h.db.query_opt_text(
@@ -606,9 +615,31 @@ async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_t
     let head = h.tip(BRANCH);
     let lanes = pin_bump_requests_at(&h.db, JOB, &head).await.unwrap();
     assert_eq!(lanes.len(), 2);
+    let lanes = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let lanes = pin_bump_requests_at(&h.db, JOB, &head).await.unwrap();
+            for lane in &lanes {
+                assert!(
+                    lane.is_open(),
+                    "lane settled before cancellation: {:?}",
+                    lane.outcome_json
+                );
+            }
+            if lanes.iter().all(|lane| lane.request_id.is_some()) {
+                break lanes;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both held lanes published their fleet request ID");
     let mut platforms = BTreeSet::new();
-    for lane in lanes {
+    for lane in &lanes {
         assert_eq!(lane.suite, "pins");
+        assert!(!h
+            .orch
+            .fleet
+            .is_request_in_flight(lane.request_id.as_deref().unwrap()));
         assert_eq!(
             lane.selection,
             cairn_fleet::check_declaration::RequestedSelection::Full
@@ -633,6 +664,21 @@ async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_t
         crate::execution::checks::BranchAdvance::Commit,
     )
     .await;
+    SUBMISSION_GATES.lock().unwrap().remove(&h.orch.config_dir);
+    gate.add_permits(lanes.len());
+    tokio::time::timeout(DEADLINE, async {
+        while lanes.iter().any(|lane| driving_for_test(&lane.id)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled drivers exited without registering at the fleet");
+    for lane in &lanes {
+        assert!(!h
+            .orch
+            .fleet
+            .is_request_in_flight(lane.request_id.as_deref().unwrap()));
+    }
     let settled = tokio::time::timeout(DEADLINE, async {
         loop {
             let lanes = pin_bump_requests_at(&h.db, JOB, &head).await.unwrap();

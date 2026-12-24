@@ -11964,6 +11964,10 @@ pub struct LearnedResourceEstimate {
 /// streaming for peers that can redeem executor-bound transfer tickets.
 /// Older executors: gated by [`PeerFeature::BucketTransfers`]. Keep the existing
 /// direct presigned and loopback descriptors for peers without this feature.
+///
+/// Runner-side check cancellation stops placement before enqueue or uses the
+/// existing withdrawal path after enqueue. Grant, withdrawal, result and
+/// acknowledgment frames retain the same fields and meanings for older peers.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 221;
 
 #[cfg(test)]

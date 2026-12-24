@@ -57,6 +57,8 @@ mod failure;
 pub mod handoff;
 mod manual;
 mod planning;
+#[cfg(test)]
+pub(crate) use planning::SUBMISSION_GATES;
 mod render;
 pub mod requests;
 mod write_wave;

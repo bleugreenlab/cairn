@@ -975,6 +975,24 @@ async fn claim_for(
     }
 }
 
+pub(super) async fn withdraw_cancelled_write(
+    orch: &Orchestrator,
+    row: &CheckRequestRow,
+) -> Result<(), String> {
+    if let Some(claim) = claim_for(orch, row).await? {
+        orch.fleet
+            .withdraw_check_consumer(
+                &(claim.request_id, claim.attempt_id),
+                &row.suite,
+                "write",
+                &row.id,
+                "write check request was cancelled",
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 static DRIVE_PASSES: LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
     LazyLock::new(Default::default);
@@ -1035,6 +1053,9 @@ async fn drive_inner(
     let row = load_request_by_id(&db, id)
         .await?
         .ok_or("write request vanished")?;
+    if row.state == "cancelled" {
+        return withdraw_cancelled_write(orch, &row).await;
+    }
     let mut c = Box::new(
         context(&db, id)
             .await?
@@ -1156,9 +1177,13 @@ async fn drive_inner(
                     "running on {}; waiting for its retained result or explicit executor death evidence",
                     claim.machine
                 );
-                db.execute("UPDATE check_requests SET state='running',request_id=?2,attempt_id=?3,executor=?4,waiting_to_learn=?5 WHERE id=?1",
+                let advanced = db.execute(
+                    format!("UPDATE check_requests SET state='running',request_id=?2,attempt_id=?3,executor=?4,waiting_to_learn=?5 WHERE id=?1 AND state IN {OPEN_STATES} AND cancel_requested_by IS NULL"),
                     cairn_db::turso::params![id,claim.request_id.as_str(),claim.attempt_id.as_str(),claim.machine.as_str(),waiting])
                     .await.map_err(|e|e.to_string())?;
+                if advanced == 0 {
+                    return withdraw_cancelled_write(orch, &row).await;
+                }
                 let identity = (claim.request_id.clone(), claim.attempt_id.clone());
                 orch.fleet.defer_result_ack(&identity.0).retain();
                 let executed = orch
@@ -1274,6 +1299,11 @@ async fn drive_inner(
         let returned = Returned::capture(&outcome);
         checkpoint(&db, id, "returned", &returned).await?;
         c.returned = Some(returned);
+    }
+    if let Some(current) = load_request_by_id(&db, id).await? {
+        if current.cancel_requested_by.is_some() || current.state == "cancelled" {
+            return withdraw_cancelled_write(orch, &current).await;
+        }
     }
     if c.write_lane.phase != WriteLanePhase::Verifier && c.final_recording.is_none() {
         SETTLED.send_modify(|g| *g += 1);

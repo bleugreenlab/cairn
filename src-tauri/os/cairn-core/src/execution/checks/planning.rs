@@ -993,6 +993,25 @@ pub(crate) async fn submit_regeneration_lease(
     off_frame(|| submit_check_batch(orch, lease)).await
 }
 
+#[cfg(test)]
+pub(crate) type SubmissionGate = Arc<tokio::sync::Semaphore>;
+
+#[cfg(test)]
+pub(crate) static SUBMISSION_GATES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, SubmissionGate>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+async fn pause_before_fleet_submission(config_dir: &std::path::Path) {
+    let gate = SUBMISSION_GATES.lock().unwrap().get(config_dir).cloned();
+    if let Some(gate) = gate {
+        gate.acquire()
+            .await
+            .expect("submission gate remains open")
+            .forget();
+    }
+}
+
 pub(super) async fn submit_admitted_check_batch(
     orch: &Orchestrator,
     batch: PlannedCheckBatchRequest,
@@ -1403,6 +1422,17 @@ async fn submit_single_planned_check_batch(
             Some(wait.description.clone()),
         );
     }
+    #[cfg(test)]
+    pause_before_fleet_submission(&orch.config_dir).await;
+    let placement_stop = if batch.producer.consumer == CheckConsumer::Write {
+        batch
+            .producer
+            .request_id
+            .as_deref()
+            .and_then(super::requests::request_placement_stop)
+    } else {
+        None
+    };
     let submitted_at = std::time::Instant::now();
     let submitted = if mutation_policy == MutationPolicy::PureVerdict {
         let subscriber = cairn_fleet::coalescing::check_subscriber(&request);
@@ -1437,6 +1467,16 @@ async fn submit_single_planned_check_batch(
                     .map(|board| Arc::new(board) as Arc<dyn cairn_fleet::CheckProgress>),
                 batch.seat,
             )
+        });
+        let submission = off_frame(|| async {
+            match placement_stop.as_ref() {
+                Some(stop) => stop.until(submission).await.unwrap_or(Err(
+                    cairn_fleet::coalescing::CoalescedWaitError::Cancelled(
+                        cairn_fleet::execution_lifetime::CancelCause::OperatorRetracted,
+                    ),
+                )),
+                None => submission.await,
+            }
         });
         match board {
             None => submission.await,
@@ -1479,6 +1519,7 @@ async fn submit_single_planned_check_batch(
                 batch
                     .status_board
                     .map(|board| Arc::new(board) as Arc<dyn cairn_fleet::CheckProgress>),
+                placement_stop.as_deref(),
             )
         });
         let executed = match board {
