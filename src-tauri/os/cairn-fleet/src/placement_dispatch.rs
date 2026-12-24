@@ -95,6 +95,8 @@ fn carry_out<H>(
     connections: &HashMap<String, ExecutorConnectionState>,
     placing: &mut PlacementState<H>,
     effects: Effects,
+    journal: &crate::runner_events::RunnerEvents,
+    now_unix_ms: u64,
 ) -> Vec<String> {
     let mut gone = Vec::new();
     for assignment in effects.assigned {
@@ -140,7 +142,14 @@ fn carry_out<H>(
             .core
             .shared_memory
             .release_headroom(&entry_id, &executor_id, generation);
-        release_headroom(connections, &entry_id, &executor_id, Some(generation));
+        release_headroom(
+            connections,
+            &entry_id,
+            &executor_id,
+            generation,
+            journal,
+            now_unix_ms,
+        );
     }
     for release in effects.unpinned {
         let Some(pending) = placing.pending.remove(&release.entry_id) else {
@@ -198,15 +207,31 @@ fn release_headroom(
     connections: &HashMap<String, ExecutorConnectionState>,
     entry_id: &str,
     executor_id: &str,
-    generation: Option<u64>,
+    generation: u64,
+    journal: &crate::runner_events::RunnerEvents,
+    now_unix_ms: u64,
 ) {
-    if let Some(machine) = connections
+    use crate::runner_events::{RunnerEvent, RunnerEventKind};
+
+    if connections
         .get(executor_id)
-        .filter(|machine| generation.is_none_or(|generation| machine.generation == generation))
+        .filter(|machine| machine.generation == generation)
+        .is_some_and(|machine| {
+            machine
+                .sender
+                .send(ExecutorMessage::ReleaseHeadroom {
+                    entry_id: entry_id.to_string(),
+                })
+                .is_ok()
+        })
     {
-        let _ = machine.sender.send(ExecutorMessage::ReleaseHeadroom {
-            entry_id: entry_id.to_string(),
-        });
+        journal.record(
+            RunnerEvent::new(RunnerEventKind::HeadroomReleaseSent)
+                .at(now_unix_ms)
+                .executor(executor_id)
+                .generation(generation)
+                .detail(serde_json::json!({ "entryId": entry_id })),
+        );
     }
 }
 
@@ -248,7 +273,7 @@ impl<H> FleetRuntime<H> {
             act,
         );
         loop {
-            let gone = carry_out(connections, placing, effects);
+            let gone = carry_out(connections, placing, effects, &self.runner_events, now);
             if gone.is_empty() {
                 break;
             }
@@ -1076,6 +1101,7 @@ fn figure_candidate(input: FigureCandidate<'_>) -> FiguredCandidate {
 
 #[derive(Default)]
 pub struct Figured {
+    pub memory_charges: std::collections::BTreeMap<String, u64>,
     pub restart_dependent: bool,
     pub restart: Option<crate::preference_inputs::RestartFigures>,
     pub candidates: HashMap<String, crate::dispatcher::Candidate>,
@@ -1163,6 +1189,13 @@ impl<H> FleetRuntime<H> {
                 }
                 None => None,
             };
+            let charge = resolved
+                .as_ref()
+                .map_or(&request.resource_reservation, |profile| {
+                    &profile.reservation
+                })
+                .memory_charge_bytes();
+            figured.memory_charges.insert(executor_id.clone(), charge);
             match figure_candidate(FigureCandidate {
                 machine,
                 request,
@@ -1708,6 +1741,14 @@ impl<H> FleetRuntime<H> {
                 .into_iter()
                 .filter(|(id, _)| fresh.contains(id)),
         );
+        self.queue.record_memory_charges(
+            entry_id,
+            figured
+                .memory_charges
+                .into_iter()
+                .filter(|(id, _)| fresh.contains(id)),
+            unix_time_ms(),
+        );
         let pin_changed = placing.core.update_compile_pin(entry_id, pin);
         if next == current && !pin_changed {
             return;
@@ -1758,7 +1799,7 @@ impl<H> FleetRuntime<H> {
     fn join_figured(
         &self,
         join: PlacementJoin<'_>,
-        seat: impl FnOnce() -> crate::seat::Seat,
+        seat: impl FnOnce() -> crate::coalescing::SeatSnapshot,
         refused: impl FnOnce(Vec<String>),
     ) -> JoinedPlacement {
         use crate::{dispatcher::Waiting, seat::Seat};
@@ -1779,7 +1820,6 @@ impl<H> FleetRuntime<H> {
             now,
         } = join;
         let horizon = request.wait_horizon_unix_ms;
-        let identity = (request.request_id.clone(), request.attempt_id.clone());
         let pinned_interactive_compile =
             pinned_interactive_compile(request, |name| self.executor_ids_named(name));
         let connections = self.connections.lock();
@@ -1791,6 +1831,8 @@ impl<H> FleetRuntime<H> {
         if !fresh {
             return JoinedPlacement::Stale;
         }
+        self.queue
+            .record_memory_charges(entry_id, figured.memory_charges, unix_time_ms());
         if let Some((outcome, decision)) = refusal {
             return JoinedPlacement::Refused(Box::new(PlacementRefusal { outcome, decision }));
         }
@@ -1822,7 +1864,8 @@ impl<H> FleetRuntime<H> {
             }
         }
         // WHY: Reseating also takes the placement lock, so a new subscriber cannot be lost during join.
-        let seat = seat();
+        let snapshot = seat();
+        let seat = snapshot.seat;
         placing.seat_reads += 1;
         let seat_read = placing.seat_reads;
         let reserve_from = match (seat, seat.entitled_from()) {
@@ -1875,13 +1918,13 @@ impl<H> FleetRuntime<H> {
         };
         refused(
             self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                self.queue.set_seat(entry_id, snapshot, seat_read, now);
                 core.enqueue(waiting, now, &mut admit)
             }),
         );
         let holds = entry_holds(&placing.core, entry_id);
         drop(placing);
         drop(connections);
-        self.queue.set_seat(&identity, seat, seat_read);
         self.queue.journal_room_closures(&holds, unix_time_ms());
         self.placing_deadline.notify_one();
         JoinedPlacement::Joined(receiver)
@@ -2832,12 +2875,13 @@ impl<H> FleetRuntime<H> {
         let executor_name = self
             .executor_public_name(&selected.executor_id)
             .unwrap_or_else(|| selected.executor_id.clone());
-        if !self.queue.offer(
+        if !self.queue.offer_with_charge(
             entry_id,
             &selected.executor_id,
             &executor_name,
             selected.generation,
             unix_time_ms(),
+            Some(attempt_request.resource_reservation.memory_charge_bytes()),
         ) {
             return if matches!(
                 self.queue.state_of(entry_id),
@@ -3536,8 +3580,8 @@ impl<H: Send + 'static> PlacementJoinHost for PlacementJoinScope<'_, H> {
             .colocated_pipe_floor_refuses(crate::eligibility::pipe_floor_work(request), now)
     }
 
-    fn seat(&self, identity: &crate::RequestIdentity) -> crate::seat::Seat {
-        self.fleet.seat_of(identity)
+    fn seat_snapshot(&self, identity: &crate::RequestIdentity) -> crate::coalescing::SeatSnapshot {
+        self.fleet.seat_snapshot(identity)
     }
 
     fn room_refused(&self, rooms: Vec<String>) {
@@ -3554,7 +3598,7 @@ pub trait PlacementJoinHost: Sync {
         request: &CellRequest,
     ) -> cairn_common::executor_protocol::PlacementPolicyEvidence;
     fn pipe_floor_refuses(&self, request: &CellRequest, now: u64) -> bool;
-    fn seat(&self, identity: &crate::RequestIdentity) -> crate::seat::Seat;
+    fn seat_snapshot(&self, identity: &crate::RequestIdentity) -> crate::coalescing::SeatSnapshot;
     fn room_refused(&self, rooms: Vec<String>);
 }
 
@@ -3636,7 +3680,7 @@ impl<H> FleetRuntime<H> {
                     planned_reserve_from,
                     now,
                 },
-                || host.seat(&identity),
+                || host.seat_snapshot(&identity),
                 |rooms| host.room_refused(rooms),
             ) {
                 JoinedPlacement::Stale => {
@@ -4312,6 +4356,7 @@ mod tests {
             let now = unix_time_ms();
             request.wait_horizon_unix_ms = now + 1_000;
             let figured = Figured {
+                memory_charges: Default::default(),
                 restart_dependent: false,
                 restart: None,
                 candidates: HashMap::new(),
@@ -4336,7 +4381,7 @@ mod tests {
                     planned_reserve_from: request.wait_horizon_unix_ms,
                     now,
                 },
-                || crate::seat::Seat::Ordinary,
+                || crate::seat::Seat::Ordinary.into(),
                 |_| {},
             );
             assert!(matches!(joined, JoinedPlacement::Joined(_)));
@@ -4450,7 +4495,8 @@ mod shared_grant_tests {
     use tokio::sync::mpsc;
 
     type Fleet = FleetRuntime<()>;
-    use std::collections::{BTreeMap, BTreeSet};
+    use cairn_common::executor_protocol::ExecutorMessage;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     fn charged_retry() -> (Fleet, u64, u64) {
         let fleet = Fleet::default().open_admission_for_test();
@@ -4528,6 +4574,34 @@ mod shared_grant_tests {
             );
             drop(receiver);
         }
+    }
+
+    #[test]
+    fn headroom_release_journal_only_records_the_generation_sent_to() {
+        use crate::runner_events::{RunnerEventKind, RunnerEvents};
+
+        let (id, mut machine) = crate::testing::fleet_entry_at("m", "linux", 0, &[], 100);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        machine.sender = sender;
+        machine.generation = 2;
+        let connections = HashMap::from([(id, machine)]);
+        let journal = RunnerEvents::default();
+        super::release_headroom(&connections, "entry", "m", 1, &journal, 101);
+        assert!(receiver.try_recv().is_err());
+        assert!(journal.recent().is_empty());
+
+        super::release_headroom(&connections, "entry", "m", 2, &journal, 102);
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            ExecutorMessage::ReleaseHeadroom { entry_id } if entry_id == "entry"
+        ));
+        let events = journal.recent();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, RunnerEventKind::HeadroomReleaseSent);
+        assert_eq!(events[0].executor_id.as_deref(), Some("m"));
+        assert_eq!(events[0].generation, Some(2));
+        assert_eq!(events[0].occurred_at_ms, 102);
+        assert_eq!(events[0].detail["entryId"], "entry");
     }
 
     #[test]

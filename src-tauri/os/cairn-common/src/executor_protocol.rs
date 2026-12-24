@@ -11905,6 +11905,10 @@ pub struct LearnedResourceEstimate {
 /// Older executors: compatible after a staged rollout, because a current
 /// runner never sends the retired class and v219 defaults the omitted fields.
 /// The current runner ignores the retired optional fields in v219 reports.
+///
+/// Placement replay journal fields are runner-local database data. Peers on
+/// older supported versions send and receive the same frames and do not read
+/// or interpret the placement journal.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 220;
 
 #[cfg(test)]

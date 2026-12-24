@@ -360,6 +360,8 @@ mod tests {
                     (
                         a.clone(),
                         CoalescedSubscriber {
+                            check_seat: None,
+                            manual_request_id: None,
                             waiter: a_tx,
                             priority: CellPriority::ReviewCheck,
                             requesting_job_id: None,
@@ -369,6 +371,8 @@ mod tests {
                     (
                         b.clone(),
                         CoalescedSubscriber {
+                            check_seat: None,
+                            manual_request_id: None,
                             waiter: b_tx,
                             priority: CellPriority::ReviewCheck,
                             requesting_job_id: None,

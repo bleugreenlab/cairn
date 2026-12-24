@@ -3694,7 +3694,7 @@ impl<H> FleetRuntime<H> {
         &self,
         request: &cairn_common::executor_protocol::CellRequest,
         batch: Option<&cairn_common::executor_protocol::ProcessBatch>,
-        seat: crate::seat::Seat,
+        snapshot: crate::coalescing::SeatSnapshot,
         wait_horizon: Option<crate::placement_record::WaitHorizon>,
     ) -> Option<(queue::EntryId, oneshot::Receiver<CellOutcome>)> {
         use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
@@ -3707,10 +3707,11 @@ impl<H> FleetRuntime<H> {
                     interactive: request.priority == CellPriority::AgentInteractive,
                     execution_residency: batch.and_then(|batch| batch.execution_residency.clone()),
                     hosted_work: None,
-                    seat,
+                    seat: snapshot.seat,
                 },
                 unix_time_ms(),
                 wait_horizon,
+                snapshot.subscribers,
             )
             .ok()?;
         self.preparing_leaders
@@ -5038,7 +5039,7 @@ impl<H> FleetRuntime<H> {
         let batch_classes: Vec<_> = plan.batch_suites.iter().map(|item| item.class).collect();
         let batch_items_share_the_machine = plan.parallel_width > 1;
         let profile_identity = request.command_resource_identity.clone();
-        let seat = join_host.seat(&key);
+        let seat = join_host.seat_snapshot(&key);
         let Some((entry_id, rx)) =
             self.enqueue_command(&request, batch.as_ref(), seat, wait_horizon)
         else {
@@ -6051,12 +6052,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             .detach_coalesced_subscriber(&subscriber, Some(CancelCause::Superseded))
         {
             crate::coalescing::Detachment::Retired { .. } => true,
-            crate::coalescing::Detachment::Released { .. } => {
-                self.reseat_leader(&leader, |machines| {
-                    self.note_dispatch_room_refusals(machines)
-                });
-                false
-            }
+            crate::coalescing::Detachment::Released { .. } => false,
             crate::coalescing::Detachment::Unknown => !self
                 .in_flight
                 .lock()

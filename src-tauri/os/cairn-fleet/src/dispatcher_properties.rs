@@ -54,8 +54,8 @@ impl PlacementJoinHost for Host {
     fn pipe_floor_refuses(&self, _: &CellRequest, _: u64) -> bool {
         false
     }
-    fn seat(&self, _: &crate::RequestIdentity) -> crate::seat::Seat {
-        crate::seat::Seat::Ordinary
+    fn seat_snapshot(&self, _: &crate::RequestIdentity) -> crate::coalescing::SeatSnapshot {
+        crate::seat::Seat::Ordinary.into()
     }
     fn room_refused(&self, _: Vec<String>) {}
 }
@@ -1132,8 +1132,28 @@ async fn a_cold_compile_waits_for_a_busy_larger_machine_instead_of_taking_deferr
     });
     announce(&pool, "bbs", sized_room(62 * GIB, 0));
     announce(&pool, "bgsrv-ub", sized_room(SMALL, 64));
+    let (sender, mut journal) = mpsc::unbounded_channel();
+    pool.queue.attach_journal(sender);
     let plan = Arc::new(ReservationPlan::new(db, &request, None));
-    let (_joined, mut deliveries) = joined(&pool, &request, plan).await;
+    let ((joined, _waiter), mut deliveries) = joined(&pool, &request, plan).await;
+    let charges = std::iter::from_fn(|| journal.try_recv().ok())
+        .flatten()
+        .map(|row| serde_json::from_str::<serde_json::Value>(&row.scoring_json).unwrap())
+        .find_map(|scoring| scoring.get("memoryChargeBytesByExecutor").cloned())
+        .expect("the committed pricing snapshot is journaled");
+    {
+        let placing = pool.lock_placing();
+        let candidates = placing.core.candidates(&joined.entry_id).unwrap();
+        let resolved = &placing.pending[&joined.entry_id].resolved;
+        let charge = resolved["bbs"].rationale.class_prior.as_ref().unwrap();
+        assert_eq!(charges["bbs"], charge.charged_bytes);
+        for executor in ["bbs", "bgsrv-ub"] {
+            assert_eq!(
+                charges[executor],
+                candidates[executor].need.budget_memory_bytes
+            );
+        }
+    }
     assert_eq!(assigned_within(&mut deliveries).await, None);
     announce(&pool, "bbs", sized_room(62 * GIB, 64));
     assert_eq!(
@@ -2749,6 +2769,7 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
                 },
                 unix_time_ms(),
                 Some(crate::placement_record::WaitHorizon::DeclaredTimeout(3_600)),
+                Vec::new(),
             )
             .unwrap();
         let mut receiver = pool

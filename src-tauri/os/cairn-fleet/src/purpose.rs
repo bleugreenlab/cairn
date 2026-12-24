@@ -14,7 +14,8 @@ use tokio::sync::mpsc;
 
 use crate::{unix_time_ms, RequestIdentity};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
 pub struct PurposeKey(String);
 
 impl PurposeKey {
@@ -2447,6 +2448,8 @@ mod runtime_tests {
             HashMap::from([(
                 subscription.clone(),
                 CoalescedSubscriber {
+                    check_seat: None,
+                    manual_request_id: None,
                     waiter,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,

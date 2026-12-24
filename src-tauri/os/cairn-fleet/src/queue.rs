@@ -116,6 +116,9 @@ pub struct QueueEntry {
     sequence: u64,
     seat: Seat,
     seat_read: u64,
+    seat_subscribers: Vec<crate::coalescing::SeatSubscriber>,
+    memory_charges: std::collections::BTreeMap<String, u64>,
+    bound_memory_charge: Option<(String, u64, u64)>,
     process_evidence_by_executor:
         std::collections::BTreeMap<String, crate::placement_record::PlacementReplayInputs>,
     pub state: EntryState,
@@ -422,7 +425,7 @@ const BINDING_TAIL: usize = 16;
 
 const JOURNALED_SIGNATURES: usize = 8;
 
-const PLACEMENT_REPLAY_SCHEMA_VERSION: u32 = 2;
+const PLACEMENT_REPLAY_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Default)]
 struct SettledBindings {
@@ -625,6 +628,7 @@ impl ExecutionQueue {
             scoring_json: serde_json::json!({
                 "placementDecision": decision,
                 "placement_replay_schema_version": PLACEMENT_REPLAY_SCHEMA_VERSION,
+                "peer_protocol_basis": cairn_common::executor_protocol::EXECUTOR_PROTOCOL_VERSION,
             })
             .to_string(),
             horizon_unix_ms: request.wait_horizon_unix_ms,
@@ -641,7 +645,7 @@ impl ExecutionQueue {
         new: NewEntry,
         now_unix_ms: u64,
     ) -> Result<(EntryId, oneshot::Receiver<CellOutcome>), DuplicateLiveEntry> {
-        self.enqueue_with_horizon(new, now_unix_ms, None)
+        self.enqueue_with_horizon(new, now_unix_ms, None, Vec::new())
     }
 
     pub(crate) fn enqueue_with_horizon(
@@ -649,6 +653,7 @@ impl ExecutionQueue {
         new: NewEntry,
         now_unix_ms: u64,
         wait_horizon: Option<crate::placement_record::WaitHorizon>,
+        seat_subscribers: Vec<crate::coalescing::SeatSubscriber>,
     ) -> Result<(EntryId, oneshot::Receiver<CellOutcome>), DuplicateLiveEntry> {
         let identity = (
             new.request.request_id.clone(),
@@ -673,6 +678,9 @@ impl ExecutionQueue {
             sequence,
             seat: new.seat,
             seat_read: 0,
+            seat_subscribers,
+            memory_charges: Default::default(),
+            bound_memory_charge: None,
             process_evidence_by_executor: Default::default(),
             requesting_job_id: new.request.requesting_job_id.clone(),
             headroom: HeadroomPlan::new(match new.request.waiting_since_unix_ms {
@@ -711,6 +719,42 @@ impl ExecutionQueue {
         drop(state);
         self.journal(vec![row]);
         Ok((id, receiver))
+    }
+
+    pub(crate) fn record_memory_charges(
+        &self,
+        id: &str,
+        charges: impl IntoIterator<Item = (String, u64)>,
+        now_unix_ms: u64,
+    ) {
+        let mut state = self.entries.lock().unwrap();
+        let Some(entry) = state
+            .entries
+            .get_mut(id)
+            .filter(|entry| !matches!(entry.state, EntryState::Claimed { .. }))
+        else {
+            return;
+        };
+        let mut changed = std::collections::BTreeMap::new();
+        for (executor_id, bytes) in charges {
+            if entry.memory_charges.get(&executor_id) != Some(&bytes) {
+                entry.memory_charges.insert(executor_id.clone(), bytes);
+                changed.insert(executor_id, bytes);
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        let mut rows = Vec::new();
+        entry.flush_reoffer(&mut rows);
+        let mut row = current_state_row(entry, now_unix_ms);
+        let mut scoring: serde_json::Value =
+            serde_json::from_str(&row.scoring_json).expect("journal scoring is JSON");
+        scoring["memoryChargeBytesByExecutor"] = serde_json::json!(changed);
+        scoring["journalEvent"] = "memoryChargesResolved".into();
+        row.scoring_json = scoring.to_string();
+        rows.push(row);
+        self.journal(rows);
     }
 
     pub fn record_process_evidence(
@@ -791,17 +835,37 @@ impl ExecutionQueue {
         state.entries.get(id).map(read)
     }
 
-    pub fn set_seat(&self, identity: &RequestIdentity, seat: Seat, read: u64) {
+    pub fn set_seat(
+        &self,
+        id: &str,
+        snapshot: crate::coalescing::SeatSnapshot,
+        read: u64,
+        now_unix_ms: u64,
+    ) {
         let mut state = self.entries.lock().unwrap();
-        let Some(id) = state.by_identity.get(identity).cloned() else {
+        let Some(entry) = state
+            .entries
+            .get_mut(id)
+            .filter(|entry| read > entry.seat_read)
+        else {
             return;
         };
-        if let Some(entry) = state.entries.get_mut(&id) {
-            if read > entry.seat_read {
-                entry.seat = seat;
-                entry.seat_read = read;
-            }
+        entry.seat_read = read;
+        if entry.seat == snapshot.seat && entry.seat_subscribers == snapshot.subscribers {
+            return;
         }
+        let mut rows = Vec::new();
+        entry.flush_reoffer(&mut rows);
+        entry.flush_placement(&mut rows);
+        entry.seat = snapshot.seat;
+        entry.seat_subscribers = snapshot.subscribers;
+        let mut row = current_state_row(entry, now_unix_ms);
+        let mut scoring: serde_json::Value =
+            serde_json::from_str(&row.scoring_json).expect("journal scoring is JSON");
+        scoring["journalEvent"] = "seatChanged".into();
+        row.scoring_json = scoring.to_string();
+        rows.push(row);
+        self.journal(rows);
     }
 
     pub fn headroom_plan(&self, id: &str, now_unix_ms: u64) -> Option<HeadroomPlan> {
@@ -841,6 +905,7 @@ impl ExecutionQueue {
         })
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn offer(
         &self,
         id: &str,
@@ -848,6 +913,25 @@ impl ExecutionQueue {
         executor_name: &str,
         generation: u64,
         now_unix_ms: u64,
+    ) -> bool {
+        self.offer_with_charge(
+            id,
+            executor_id,
+            executor_name,
+            generation,
+            now_unix_ms,
+            None,
+        )
+    }
+
+    pub(crate) fn offer_with_charge(
+        &self,
+        id: &str,
+        executor_id: &str,
+        executor_name: &str,
+        generation: u64,
+        now_unix_ms: u64,
+        memory_charge_bytes: Option<u64>,
     ) -> bool {
         let mut state = self.entries.lock().unwrap();
         let Some(entry) = state.entries.get_mut(id) else {
@@ -860,6 +944,8 @@ impl ExecutionQueue {
             entry.chain.last(),
             Some(BindingEvent::Declined { executor_id: decliner, .. }) if decliner == executor_id
         );
+        entry.bound_memory_charge =
+            memory_charge_bytes.map(|bytes| (executor_id.to_owned(), generation, bytes));
         entry.state = EntryState::Offered {
             executor_id: executor_id.to_string(),
             generation,
@@ -1550,6 +1636,24 @@ pub fn closure_detail(closure: &cairn_common::executor_protocol::RoomClosure) ->
     }
 }
 
+fn current_state_row(entry: &mut QueueEntry, now_unix_ms: u64) -> QueueJournalRow {
+    let phase = entry.state.name();
+    let binding = entry
+        .state
+        .executor_id()
+        .map(str::to_owned)
+        .zip(entry.state.generation());
+    journal_row(
+        entry,
+        phase,
+        binding
+            .as_ref()
+            .map(|(id, generation)| (id.as_str(), *generation)),
+        None,
+        now_unix_ms,
+    )
+}
+
 fn journal_row(
     entry: &mut QueueEntry,
     state: &str,
@@ -1587,10 +1691,18 @@ fn journal_row(
         .to_string(),
         scoring_json: serde_json::json!({
             "placement_replay_schema_version": PLACEMENT_REPLAY_SCHEMA_VERSION,
+            "peer_protocol_basis": cairn_common::executor_protocol::EXECUTOR_PROTOCOL_VERSION,
             "affinityKey": entry.request.affinity_key,
             "priority": entry.request.priority,
             "seat": entry.seat.describe(now_unix_ms),
+            "structuredSeat": entry.seat,
+            "seatSubscribers": entry.seat_subscribers,
             "reservation": entry.request.resource_reservation,
+            "boundMemoryChargeBytes": bound_to.and_then(|(id, generation)| {
+                entry.bound_memory_charge.as_ref()
+                    .filter(|(bound, link, _)| id == bound && generation == *link)
+                    .map(|(_, _, bytes)| *bytes)
+            }),
             "workClass": entry.request.placement_work_class,
             "commandClass": entry.request.command_class,
             "waitingSinceUnixMs": entry.queued_at_unix_ms,
@@ -1622,15 +1734,28 @@ fn placement_row(entry: &mut QueueEntry, decision: &PlacementDecision) -> QueueJ
         None,
         decision.decided_at_unix_ms,
     );
-    let mut scoring = serde_json::json!({
-        "placementDecision": decision,
-        "placement_replay_schema_version": PLACEMENT_REPLAY_SCHEMA_VERSION,
-    });
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DecisionScoring<'a> {
+        placement_decision: &'a PlacementDecision,
+        #[serde(flatten)]
+        entry_scoring: serde_json::Map<String, serde_json::Value>,
+    }
+
+    let mut entry_scoring: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&row.scoring_json).expect("journal scoring is JSON");
     if entry.unchanged_evaluations > 0 {
-        scoring["unchangedEvaluations"] = entry.unchanged_evaluations.into();
+        entry_scoring.insert(
+            "unchangedEvaluations".into(),
+            entry.unchanged_evaluations.into(),
+        );
     }
     entry.unchanged_evaluations = 0;
-    row.scoring_json = scoring.to_string();
+    row.scoring_json = serde_json::to_string(&DecisionScoring {
+        placement_decision: decision,
+        entry_scoring,
+    })
+    .expect("journal scoring is JSON");
     row.detail = Some(match &decision.outcome {
         PlacementOutcome::Refused { diagnostic } | PlacementOutcome::Waiting { diagnostic } => {
             diagnostic.clone()
@@ -2017,7 +2142,11 @@ const EXPIRE_ENTRY: &str = "INSERT OR IGNORE INTO execution_queue(
          live.project_id,
          'expired',
          live.constraints_json,
-         CASE WHEN live.scoring_json LIKE '{\"placementDecision\":%' THEN '{}'
+         CASE WHEN (CASE WHEN json_valid(live.scoring_json)
+                         THEN json_extract(live.scoring_json, '$.placement_replay_schema_version') END) = 3
+              THEN json_remove(live.scoring_json, '$.placementDecision', '$.unchangedEvaluations',
+                               '$.journalEvent', '$.memoryChargeBytesByExecutor', '$.boundMemoryChargeBytes')
+              WHEN live.scoring_json LIKE '{\"placementDecision\":%' THEN '{}'
               ELSE live.scoring_json END,
          live.horizon_unix_ms,
          unixepoch() * 1000,
@@ -2286,7 +2415,7 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn restart_expiry_does_not_copy_the_snapshot() {
+    async fn restart_expiry_keeps_entry_inputs_without_copying_the_decision() {
         let db = cairn_core_base::storage::migrated_test_db("queue_expiry_snapshot.db").await;
         db.execute(
             "INSERT INTO execution_queue(
@@ -2295,13 +2424,15 @@ pub mod tests {
              VALUES ('decided:0', 'decided', 0, 'runner-1', 'request-d', 'attempt', 'p',
                      'queued', '{}', '{\"placementDecision\":{\"requestId\":\"request-d\"}}', 0, 1),
                     ('stated:0', 'stated', 0, 'runner-1', 'request-s', 'attempt', 'p',
-                     'offered', '{}', '{\"priority\":\"reviewCheck\"}', 0, 1)",
+                     'offered', '{}', '{\"priority\":\"reviewCheck\"}', 0, 1),
+                    ('v3:0', 'v3', 0, 'runner-1', 'request-v3', 'attempt', 'p',
+                     'claimed', '{}', '{\"placementDecision\":{},\"placement_replay_schema_version\":3,\"waitingSinceUnixMs\":1,\"structuredSeat\":{\"variant\":\"Ordinary\"}}', 0, 2)",
             (),
         )
         .await
         .unwrap();
         let sweep = expire_previous_incarnations(&db, "runner-2").await.unwrap();
-        assert_eq!(sweep.entries_expired, 2);
+        assert_eq!(sweep.entries_expired, 3);
         let expired = db
             .query_all(
                 "SELECT entry_id, scoring_json FROM execution_queue
@@ -2318,6 +2449,10 @@ pub mod tests {
                 (
                     "stated".to_string(),
                     "{\"priority\":\"reviewCheck\"}".to_string()
+                ),
+                (
+                    "v3".to_string(),
+                    "{\"placement_replay_schema_version\":3,\"waitingSinceUnixMs\":1,\"structuredSeat\":{\"variant\":\"Ordinary\"}}".to_string()
                 ),
             ]
         );
@@ -2419,7 +2554,7 @@ pub mod tests {
         assert_eq!(scoring["learnedEstimate"]["sampleCount"], 7);
         assert_eq!(scoring["learnedEstimate"]["upperDurationMs"], 123);
         assert_eq!(scoring["standing"], true);
-        assert_eq!(scoring["placement_replay_schema_version"], 2);
+        assert_eq!(scoring["placement_replay_schema_version"], 3);
         assert!(scoring.get("processEvidenceByExecutor").is_none());
         assert!(scoring.get("hardKeyFactsByExecutor").is_none());
         let evidence = crate::process_evidence::ProcessEvidence {
@@ -2589,7 +2724,7 @@ pub mod tests {
             assert_eq!(rows[0].attempt_id, "attempt");
             assert_eq!(rows[0].state, "claimed");
             let json: serde_json::Value = serde_json::from_str(&rows[0].scoring_json).unwrap();
-            assert_eq!(json["placement_replay_schema_version"], 2);
+            assert_eq!(json["placement_replay_schema_version"], 3);
             let restored: PlacementDecision =
                 serde_json::from_value(json["placementDecision"].clone()).unwrap();
             assert_eq!(restored, decision);
@@ -3405,6 +3540,41 @@ pub mod tests {
             states.extend(batch.into_iter().map(|row| row.state));
         }
         states
+    }
+
+    #[test]
+    fn repricing_an_offered_retry_journals_the_offer_before_the_new_charge() {
+        let queue = ExecutionQueue::default();
+        let (sender, mut journal) = mpsc::unbounded_channel();
+        queue.attach_journal(sender);
+        let (entry, _waiter) = enqueue(&queue, "r", PlacementMobility::SpillEligible);
+        assert!(queue.offer(&entry, "machine", "machine", 1, 2));
+        queue.decline(&entry, "machine", 1, DeclineReason::Pressure, None, None, 3);
+        assert_eq!(
+            journaled_states(&mut journal),
+            ["queued", "offered", "queued"]
+        );
+
+        assert!(queue.offer_with_charge(&entry, "machine", "machine", 1, 4, Some(50)));
+        assert!(journal.try_recv().is_err());
+        queue.record_memory_charges(&entry, [("machine".into(), 70)], 5);
+        assert_eq!(queue.claim(&entry, "machine", 1, 6), ClaimVerdict::Granted);
+
+        let rows: Vec<_> = std::iter::from_fn(|| journal.try_recv().ok())
+            .flatten()
+            .collect();
+        let phases: Vec<_> = rows
+            .iter()
+            .map(|row| (row.sequence, row.created_at, row.state.as_str()))
+            .collect();
+        assert_eq!(
+            phases,
+            [(3, 4, "offered"), (4, 5, "offered"), (5, 6, "claimed")]
+        );
+        let scoring: serde_json::Value = serde_json::from_str(&rows[1].scoring_json).unwrap();
+        assert_eq!(scoring["memoryChargeBytesByExecutor"]["machine"], 70);
+        let scoring: serde_json::Value = serde_json::from_str(&rows[2].scoring_json).unwrap();
+        assert_eq!(scoring["boundMemoryChargeBytes"], 50);
     }
 
     #[test]

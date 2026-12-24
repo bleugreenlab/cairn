@@ -213,6 +213,8 @@ mod tests {
 }
 
 pub struct CoalescedSubscriber<D> {
+    pub check_seat: Option<seat::CheckSeat>,
+    pub manual_request_id: Option<String>,
     pub waiter: oneshot::Sender<D>,
     pub priority: CellPriority,
     pub requesting_job_id: Option<String>,
@@ -648,13 +650,52 @@ impl CoalescedWaitError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatSubscriber {
+    request_id: String,
+    attempt_id: String,
+    seat: Seat,
+    check_seat: Option<seat::CheckSeat>,
+    manual_request_id: Option<String>,
+}
+
+pub struct SeatSnapshot {
+    pub seat: Seat,
+    pub subscribers: Vec<SeatSubscriber>,
+}
+
+impl From<Seat> for SeatSnapshot {
+    fn from(seat: Seat) -> Self {
+        Self {
+            seat,
+            subscribers: Vec::new(),
+        }
+    }
+}
+
 impl<H> crate::runtime::FleetRuntime<H> {
-    pub fn seat_of(&self, identity: &RequestIdentity) -> Seat {
-        self.in_flight
-            .lock()
-            .unwrap()
-            .leader_seat(identity)
-            .unwrap_or(Seat::Ordinary)
+    pub fn seat_snapshot(&self, identity: &RequestIdentity) -> SeatSnapshot {
+        let registry = self.in_flight.lock().unwrap();
+        let seat = registry.leader_seat(identity).unwrap_or(Seat::Ordinary);
+        let mut subscribers = registry
+            .by_key
+            .iter()
+            .find(|(key, _)| &key.leader == identity)
+            .into_iter()
+            .flat_map(|(_, execution)| &execution.subscribers)
+            .map(|((request_id, attempt_id), subscriber)| SeatSubscriber {
+                request_id: request_id.clone(),
+                attempt_id: attempt_id.clone(),
+                seat: subscriber.seat,
+                check_seat: subscriber.check_seat.clone(),
+                manual_request_id: subscriber.manual_request_id.clone(),
+            })
+            .collect::<Vec<_>>();
+        subscribers.sort_unstable_by(|a, b| {
+            (&a.request_id, &a.attempt_id).cmp(&(&b.request_id, &b.attempt_id))
+        });
+        SeatSnapshot { seat, subscribers }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -678,18 +719,17 @@ impl<H> crate::runtime::FleetRuntime<H> {
         if !placing.core.contains(&entry_id) {
             return;
         }
-        let seat = self.seat_of(leader);
+        let snapshot = self.seat_snapshot(leader);
+        let seat = snapshot.seat;
         placing.seat_reads += 1;
         let read = placing.seat_reads;
         let refusals = self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+            self.queue.set_seat(&entry_id, snapshot, read, now);
             core.set_seat(&entry_id, seat, now, &mut admit)
         });
         if !refusals.is_empty() {
             room_refused(refusals);
         }
-        drop(placing);
-        drop(connections);
-        self.queue.set_seat(leader, seat, read);
     }
 }
 
@@ -721,6 +761,8 @@ mod registry_tests {
             &identity,
             identity.clone(),
             CoalescedSubscriber {
+                check_seat: None,
+                manual_request_id: None,
                 waiter,
                 priority: request.priority,
                 requesting_job_id: request.requesting_job_id.clone(),
@@ -1037,8 +1079,11 @@ impl<H: Send + 'static> FleetRuntime<H> {
         on_behalf: Option<CancelCause>,
     ) -> Detachment {
         drop(self.take_check_consumer_guard(identity));
-        let (remaining, removed, leader_to_cancel) = {
+        let (leader, (remaining, removed, leader_to_cancel)) = {
             let mut registry = self.in_flight.lock().unwrap();
+            let Some(leader) = registry.leader_of(identity) else {
+                return Detachment::Unknown;
+            };
             let Some(detached) = registry.detach(identity, |leader| {
                 self.cancelled_leaders
                     .lock()
@@ -1047,7 +1092,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             }) else {
                 return Detachment::Unknown;
             };
-            detached
+            (leader, detached)
         };
         if let (Some(cause), Some(subscriber)) = (on_behalf.clone(), removed) {
             let _ = subscriber
@@ -1055,6 +1100,9 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 .send(Err(CoalescedWaitError::Cancelled(cause)));
         }
         let Some(leader) = leader_to_cancel else {
+            self.reseat_leader(&leader, |machines| {
+                self.note_dispatch_room_refusals(machines)
+            });
             return Detachment::Released { remaining };
         };
         if self.runner_stop.at().is_some() && self.adoption_owner(&leader).is_some() {
@@ -1381,6 +1429,8 @@ mod leader_completion_tests {
                 HashMap::from([(
                     leader.clone(),
                     CoalescedSubscriber {
+                        check_seat: None,
+                        manual_request_id: None,
                         waiter: tx,
                         priority: CellPriority::ReviewCheck,
                         requesting_job_id: None,
@@ -1429,6 +1479,8 @@ mod leader_completion_tests {
             HashMap::from([(
                 leader.clone(),
                 CoalescedSubscriber {
+                    check_seat: None,
+                    manual_request_id: None,
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
@@ -1478,6 +1530,8 @@ mod leader_completion_tests {
                 HashMap::from([(
                     subscriber_a.clone(),
                     CoalescedSubscriber {
+                        check_seat: None,
+                        manual_request_id: None,
                         waiter: tx_a,
                         priority: CellPriority::ReviewCheck,
                         requesting_job_id: None,
@@ -1513,6 +1567,8 @@ mod leader_completion_tests {
                 HashMap::from([(
                     subscriber_b.clone(),
                     CoalescedSubscriber {
+                        check_seat: None,
+                        manual_request_id: None,
                         waiter: tx_b,
                         priority: CellPriority::ReviewCheck,
                         requesting_job_id: None,

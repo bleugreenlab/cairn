@@ -44,7 +44,11 @@ const EXPIRE_ENTRY: &str = "INSERT OR IGNORE INTO execution_queue(
          live.entry_id || ':expired:restart', live.entry_id, live.sequence + 1, ?1,
          live.request_id, live.attempt_id, live.project_id, 'expired',
          live.constraints_json,
-         CASE WHEN live.scoring_json LIKE '{\"placementDecision\":%' THEN '{}'
+         CASE WHEN (CASE WHEN json_valid(live.scoring_json)
+                         THEN json_extract(live.scoring_json, '$.placement_replay_schema_version') END) = 3
+              THEN json_remove(live.scoring_json, '$.placementDecision', '$.unchangedEvaluations',
+                               '$.journalEvent', '$.memoryChargeBytesByExecutor', '$.boundMemoryChargeBytes')
+              WHEN live.scoring_json LIKE '{\"placementDecision\":%' THEN '{}'
               ELSE live.scoring_json END,
          live.horizon_unix_ms,
          unixepoch() * 1000, 'runner restarted'

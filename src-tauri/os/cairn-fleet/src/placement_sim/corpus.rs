@@ -319,6 +319,7 @@ pub enum IgnoredRunnerEvent {
     IssueResolution,
     ResidentFloor,
     TurnEndTail,
+    HeadroomRelease,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -366,6 +367,7 @@ pub(crate) const fn runner_event_class(kind: RunnerEventKind) -> RunnerEventClas
         K::IssueResolutionSettled => Ignored(I::IssueResolution),
         K::ResidentFloorEpisode => Ignored(I::ResidentFloor),
         K::TurnEndTailSlow => Ignored(I::TurnEndTail),
+        K::HeadroomReleaseSent => Ignored(I::HeadroomRelease),
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +409,9 @@ impl RunnerEventCoverage {
                 .ok_or("runner event kind is missing from the registered vocabulary")?
                 .rows += 1;
         }
+        kinds.retain(|count| {
+            count.rows > 0 || count.kind != RunnerEventKind::HeadroomReleaseSent.as_str()
+        });
         Ok(Self {
             boundary: RunnerEventBoundary::RetainedTraceSpansV1,
             kinds,
@@ -424,14 +429,23 @@ impl RunnerEventCoverage {
         if self.boundary != boundary {
             return Err("runner event coverage has the wrong boundary".into());
         }
-        if self.kinds.len() != RunnerEventKind::ALL.len()
-            || self
-                .kinds
-                .iter()
-                .zip(RunnerEventKind::ALL)
-                .any(|(count, kind)| {
-                    count.kind != kind.as_str() || count.class != runner_event_class(kind)
-                })
+        let mut counts = self.kinds.iter();
+        let legacy = RunnerEventKind::ALL
+            .into_iter()
+            .filter(|kind| *kind != RunnerEventKind::HeadroomReleaseSent);
+        let legacy_matches = legacy.into_iter().all(|kind| {
+            counts.next().is_some_and(|count| {
+                count.kind == kind.as_str() && count.class == runner_event_class(kind)
+            })
+        });
+        let release = RunnerEventKind::HeadroomReleaseSent;
+        if !legacy_matches
+            || counts.next().is_some_and(|count| {
+                count.kind != release.as_str()
+                    || count.class != runner_event_class(release)
+                    || count.rows == 0
+            })
+            || counts.next().is_some()
         {
             return Err("runner event coverage is not the registered vocabulary in order".into());
         }

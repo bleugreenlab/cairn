@@ -7096,11 +7096,14 @@ async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
     use cairn_fleet::seat::{CheckSeat, Seat};
     let temp = tempfile::tempdir().unwrap();
     let orch = test_orchestrator(temp.path()).await;
+    let mut journal = journal_rows(&orch);
     let (sender, mut executor) = mpsc::unbounded_channel();
-    orch.fleet.attach_announced_executor(sender);
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let queued_at = unix_time_ms() - 100;
     let check = |request_id: &str| {
         let mut request = provenance_request();
         request.request_id = request_id.into();
+        request.waiting_since_unix_ms = queued_at;
         request.repository = RepositoryLocator::ScratchOnly {
             owner_id: request.project_id.clone(),
         };
@@ -7131,7 +7134,8 @@ async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
             )
             .await
     });
-    let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
+    let Some(ExecutorMessage::Offer { entry_id, summary }) = next_work_frame(&mut executor).await
+    else {
         panic!("the cadence run is offered");
     };
     let seats = |orch: &crate::orchestrator::Orchestrator| {
@@ -7151,6 +7155,7 @@ async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
 
     let review_orch = orch.clone();
     let (request, item) = check("review");
+    let review_subscriber = cairn_fleet::coalescing::check_subscriber(&request);
     let _review = cairn_common::task::spawn(async move {
         review_orch
             .fleet
@@ -7175,6 +7180,144 @@ async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
     let now = unix_time_ms();
     assert_eq!(shared.tier(now), Seat::Ordinary.tier(now));
     assert!(!shared.yields(now) && shared.stands(ceiling));
+
+    orch.fleet
+        .detach_coalesced_subscriber(&review_subscriber, None);
+    assert_eq!(seats(&orch).0, Some(Seat::cadence(ceiling)));
+    assert_eq!(
+        seats(&orch).1.map(|(seat, _)| seat),
+        Some(Seat::cadence(ceiling))
+    );
+
+    let captured_charge = summary.reservation.memory_charge_bytes();
+    let claim_at = unix_time_ms();
+    assert!(matches!(
+        orch.fleet
+            .queue
+            .claim(&entry_id, COLOCATED_EXECUTOR_ID, generation, claim_at),
+        queue::ClaimVerdict::Granted
+    ));
+
+    orch.db.local.execute_script(
+        "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES('p','default','P','p','/unused',1,1);
+         INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,priority,state,state_since_ms,updated_ms)
+             VALUES('manual-request','p',1,'smoke','requested','test','review_check','queued',1,1);"
+    ).await.unwrap();
+    let (request, mut item) = check("manual");
+    item.manual_request_id = Some("manual-request".into());
+    item.result_identity.input_hash = "manual-only-input".into();
+    let manual_orch = orch.clone();
+    let _manual = cairn_common::task::spawn(async move {
+        manual_orch
+            .fleet
+            .submit_pure_verdict_check(&manual_orch, request, item, None, None, CheckSeat::Deferred)
+            .await
+    });
+
+    let mut rows = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !rows
+            .iter()
+            .any(|row: &queue::QueueJournalRow| row.request_id == "manual")
+        {
+            rows.extend(
+                journal
+                    .recv()
+                    .await
+                    .expect("placement journal remains attached"),
+            );
+        }
+    })
+    .await
+    .expect("deferred manual check is journaled");
+
+    let scoring = |row: &queue::QueueJournalRow| {
+        serde_json::from_str::<serde_json::Value>(&row.scoring_json).unwrap()
+    };
+    let mut cadence = rows
+        .iter()
+        .filter(|row| row.entry_id == entry_id)
+        .collect::<Vec<_>>();
+    cadence.sort_by_key(|row| row.sequence);
+    for (index, row) in cadence.iter().enumerate() {
+        assert_eq!(row.sequence, index as u64);
+        let input = scoring(row);
+        assert_eq!(input["placement_replay_schema_version"], 3);
+        assert_eq!(
+            input["peer_protocol_basis"],
+            cairn_common::executor_protocol::EXECUTOR_PROTOCOL_VERSION
+        );
+        assert_eq!(input["waitingSinceUnixMs"], queued_at);
+    }
+    let initial = scoring(cadence[0]);
+    assert_eq!(
+        initial["structuredSeat"],
+        serde_json::json!(Seat::cadence(ceiling))
+    );
+    assert_eq!(
+        initial["seatSubscribers"][0]["checkSeat"]["purpose"],
+        "main-cadence:p:smoke:linux"
+    );
+    assert_eq!(
+        initial["seatSubscribers"][0]["checkSeat"]["standing_from_unix_ms"],
+        ceiling
+    );
+    let reseat = cadence
+        .iter()
+        .find(|row| scoring(row)["journalEvent"] == "seatChanged")
+        .unwrap();
+    let new = scoring(reseat);
+    assert!(reseat.created_at >= cadence[0].created_at && reseat.created_at <= claim_at);
+    assert_eq!(new["seatSubscribers"][1]["requestId"], "review:check");
+    assert_eq!(
+        new["seatSubscribers"][1]["checkSeat"]["variant"],
+        "Ordinary"
+    );
+    let replayed: Seat = serde_json::from_value(new["structuredSeat"].clone()).unwrap();
+    assert_eq!(replayed, shared);
+    assert!(!replayed.stands(ceiling - 1));
+    assert!(replayed.stands(ceiling));
+    assert_eq!(new["standing"], replayed.stands(reseat.created_at));
+    assert!(cadence.iter().any(|row| {
+        scoring(row)["memoryChargeBytesByExecutor"][COLOCATED_EXECUTOR_ID] == captured_charge
+    }));
+    let drop_row = cadence
+        .iter()
+        .rev()
+        .find(|row| scoring(row)["journalEvent"] == "seatChanged")
+        .unwrap();
+    assert!(reseat.sequence < drop_row.sequence);
+    assert_eq!(
+        scoring(drop_row)["structuredSeat"],
+        serde_json::json!(Seat::cadence(ceiling))
+    );
+    assert_eq!(
+        scoring(drop_row)["seatSubscribers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let claimed = cadence.iter().find(|row| row.state == "claimed").unwrap();
+    assert!(drop_row.sequence < claimed.sequence);
+    assert_eq!(scoring(claimed)["boundMemoryChargeBytes"], captured_charge);
+    let deferred = rows
+        .iter()
+        .find(|row| row.request_id == "manual" && row.sequence == 0)
+        .unwrap();
+    assert_eq!(
+        scoring(deferred)["structuredSeat"],
+        serde_json::json!(Seat::Deferred)
+    );
+    assert_eq!(
+        scoring(deferred)["seatSubscribers"][0]["manualRequestId"],
+        "manual-request"
+    );
+    assert_eq!(
+        scoring(deferred)["seatSubscribers"][0]["checkSeat"]["variant"],
+        "Deferred"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7230,6 +7373,8 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
         registry.by_key.get_mut(&key).unwrap().subscribers.insert(
             (name.to_string(), format!("{name}-attempt")),
             CoalescedSubscriber {
+                check_seat: None,
+                manual_request_id: None,
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
@@ -7284,7 +7429,7 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
     );
     orch.fleet
         .queue
-        .set_seat(&leader, Seat::cadence(ceiling), 0);
+        .set_seat(&entry_id, Seat::cadence(ceiling).into(), 0, unix_time_ms());
     assert_eq!(
         orch.fleet.queue.with_entry(&entry_id, |entry| entry.seat()),
         Some(shared)

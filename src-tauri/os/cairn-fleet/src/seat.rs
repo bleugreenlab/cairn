@@ -1,6 +1,7 @@
 use super::purpose::PurposeKey;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "variant")]
 pub enum Seat {
     Deferred,
     Ordinary,
@@ -117,7 +118,8 @@ impl Seat {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "variant")]
 pub enum CheckSeat {
     #[default]
     Ordinary,

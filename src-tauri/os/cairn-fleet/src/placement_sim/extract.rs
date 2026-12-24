@@ -111,6 +111,22 @@ struct Row {
     source_order: u64,
     attempt: String,
 }
+impl Row {
+    fn binding_transition(&self, state: &str) -> bool {
+        if self.state != state {
+            return false;
+        }
+        let Ok(scoring) = serde_json::from_str::<Json>(&self.scoring) else {
+            return true;
+        };
+        scoring
+            .get("placement_replay_schema_version")
+            .and_then(Json::as_u64)
+            != Some(3)
+            || (scoring.get("placementDecision").is_none() && scoring.get("journalEvent").is_none())
+    }
+}
+
 struct RunnerRow {
     at: u64,
     kind: RunnerEventKind,
@@ -519,7 +535,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         .iter()
         .filter_map(|row| {
             let scoring: Json = serde_json::from_str(&opt_text(&row[9])?).ok()?;
-            (scoring.get("placement_replay_schema_version")?.as_u64()? == 2)
+            (scoring.get("placement_replay_schema_version")?.as_u64()? >= 2)
                 .then(|| int(&row[11]).ok())
                 .flatten()
         })
@@ -690,7 +706,8 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         let admission_kind = entry_admission_kind(&rows)?;
         let initial = rows.iter().find(|r| r.state == "queued" && r.sequence == 0);
         let known_arrival = initial.is_some();
-        let Some(first) = initial.or_else(|| rows.iter().find(|r| r.state == "claimed")) else {
+        let Some(first) = initial.or_else(|| rows.iter().find(|r| r.binding_transition("claimed")))
+        else {
             if let Some(terminal) = rows.iter().find(|r| r.state == "completed") {
                 unknown_residents.push(UnknownResident {
                     start: 0,
@@ -720,7 +737,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             serde_json::from_str(&first.constraints).map_err(|e| format!("constraints: {e}"))?;
         let score: Scoring =
             serde_json::from_str(&first.scoring).map_err(|e| format!("arrival scoring: {e}"))?;
-        let claim = rows.iter().rev().find(|r| r.state == "claimed");
+        let claim = rows.iter().rev().find(|r| r.binding_transition("claimed"));
         let terminal = rows
             .iter()
             .rev()
@@ -1063,7 +1080,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             continue;
         };
         let machine = s.machine(raw);
-        if r.state == "claimed" {
+        if r.binding_transition("claimed") {
             for disk in [false, true] {
                 if closures.remove(&(machine.clone(), disk)) {
                     events.push(MachineEvent {
@@ -1358,10 +1375,10 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             for h in &members {
                 let mut offer = None;
                 for r in &h.rows {
-                    if r.state == "offered" {
+                    if r.binding_transition("offered") {
                         offer = Some(r.at);
                     }
-                    if r.state == "claimed" {
+                    if r.binding_transition("claimed") {
                         if let Some(at) = offer.take() {
                             latency.push(r.at.saturating_sub(at));
                         }
@@ -2165,15 +2182,35 @@ mod tests {
                 } else {
                     format!("raw-attempt-{burst}-{item}")
                 };
-                for (sequence, state, at) in [
+                let mut transitions = vec![
                     (0, "queued", start),
                     (1, "offered", start + 39_990),
                     (2, "claimed", start + 40_000),
                     (3, "completed", start + 50_000),
-                ] {
+                ];
+                if burst == 1 {
+                    transitions = vec![
+                        transitions[0],
+                        transitions[1],
+                        (2, "offered", start + 39_995),
+                        (3, "claimed", start + 40_000),
+                        (4, "claimed", start + 40_005),
+                        (5, "completed", start + 50_000),
+                    ];
+                }
+                for (sequence, state, at) in transitions {
                     let mut row_scoring = scoring.clone();
                     if burst == 1 {
-                        row_scoring["placement_replay_schema_version"] = json!(2);
+                        row_scoring["placement_replay_schema_version"] = json!(3);
+                        if sequence != 4 {
+                            row_scoring
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("placementDecision");
+                        }
+                        if sequence == 2 {
+                            row_scoring["journalEvent"] = json!("seatChanged");
+                        }
                     }
                     if sequence > 0 && item == 0 {
                         let evidence = super::super::super::resource_profiles::ProcessEvidence {
@@ -2368,6 +2405,12 @@ mod tests {
         );
         assert_eq!(result.tuning.traces.len(), 1);
         assert_eq!(result.heldout.traces.len(), 1);
+        let v3_trace = &result.heldout.traces[0];
+        assert_eq!(v3_trace.offer_latency_ms, 10);
+        assert!(v3_trace
+            .arrivals
+            .iter()
+            .all(|arrival| arrival.observed_duration_ms == Some(10_000)));
         for corpus in [&result.tuning, &result.heldout] {
             assert_eq!(corpus.header.seat_model, SeatModel::Pre1502);
             assert!(!corpus.header.flags.contains(&Derivation::SyntheticQueuedAt));
@@ -2598,7 +2641,7 @@ mod tests {
             }
         );
         let observed = |c: &RunnerEventCoverage| {
-            assert_eq!(c.kinds.len(), RunnerEventKind::ALL.len());
+            assert_eq!(c.kinds.len(), RunnerEventKind::ALL.len() - 1);
             c.kinds
                 .iter()
                 .filter(|k| k.rows > 0)
@@ -3048,7 +3091,7 @@ mod tests {
         let empty = serde_json::to_value(RunnerEventCoverage::from_rows([]).unwrap()).unwrap();
         assert_eq!(
             empty["kinds"].as_array().unwrap().len(),
-            RunnerEventKind::ALL.len()
+            RunnerEventKind::ALL.len() - 1
         );
         assert!(empty["kinds"]
             .as_array()

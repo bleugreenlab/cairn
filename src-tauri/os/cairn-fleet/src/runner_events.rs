@@ -69,10 +69,11 @@ pub enum RunnerEventKind {
     FencedCommandRanDirectly,
     TurnEndTailSlow,
     ClaudeTranscriptRetention,
+    HeadroomReleaseSent,
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -111,6 +112,7 @@ impl RunnerEventKind {
         Self::FencedCommandRanDirectly,
         Self::TurnEndTailSlow,
         Self::ClaudeTranscriptRetention,
+        Self::HeadroomReleaseSent,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -153,6 +155,7 @@ impl RunnerEventKind {
             Self::FencedCommandRanDirectly => "fenced_command_ran_directly",
             Self::TurnEndTailSlow => "turn_end_tail_slow",
             Self::ClaudeTranscriptRetention => "claude_transcript_retention",
+            Self::HeadroomReleaseSent => "headroom_release_sent",
         }
     }
 }

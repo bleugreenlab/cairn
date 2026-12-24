@@ -25,6 +25,8 @@ fn dispatched_check(
     let subscriber = || {
         let (waiter, _) = oneshot::channel();
         CoalescedSubscriber {
+            check_seat: None,
+            manual_request_id: None,
             waiter,
             priority: CellPriority::ReviewCheck,
             requesting_job_id: None,
@@ -240,6 +242,8 @@ async fn a_subscriber_waits_out_its_leaders_preparation() {
             HashMap::from([(
                 subscriber.clone(),
                 CoalescedSubscriber {
+                    check_seat: None,
+                    manual_request_id: None,
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
@@ -340,6 +344,8 @@ async fn live_command_process_disables_subscriber_acquisition_deadline() {
             HashMap::from([(
                 subscriber.clone(),
                 CoalescedSubscriber {
+                    check_seat: None,
+                    manual_request_id: None,
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
@@ -389,6 +395,8 @@ fn cancelling_one_subscriber_job_keeps_other_jobs_execution() {
             (
                 first.clone(),
                 CoalescedSubscriber {
+                    check_seat: None,
+                    manual_request_id: None,
                     waiter: first_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job-a".into()),
@@ -398,6 +406,8 @@ fn cancelling_one_subscriber_job_keeps_other_jobs_execution() {
             (
                 second.clone(),
                 CoalescedSubscriber {
+                    check_seat: None,
+                    manual_request_id: None,
                     waiter: second_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job-b".into()),
@@ -455,6 +465,8 @@ async fn session_cut_spares_review_priority_work(cause: CancelCause) {
             registry.by_key.get_mut(&key).unwrap().subscribers.insert(
                 identity,
                 CoalescedSubscriber {
+                    check_seat: None,
+                    manual_request_id: None,
                     waiter,
                     priority,
                     requesting_job_id: Some("job".into()),
@@ -736,6 +748,8 @@ async fn a_follower_joining_a_cancelled_execution_learns_why() {
             .insert(
                 follower.clone(),
                 CoalescedSubscriber {
+                    check_seat: None,
+                    manual_request_id: None,
                     waiter: follower_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("other-job".into()),
@@ -790,6 +804,8 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
             HashMap::from([(
                 leader.clone(),
                 CoalescedSubscriber {
+                    check_seat: None,
+                    manual_request_id: None,
                     waiter: first_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job".into()),
@@ -821,6 +837,8 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
         &resubmitted,
         resubmitted.clone(),
         CoalescedSubscriber {
+            check_seat: None,
+            manual_request_id: None,
             waiter: resubmit_tx,
             priority: CellPriority::ReviewCheck,
             requesting_job_id: Some("job".into()),
@@ -848,6 +866,8 @@ fn register_held_subscriber(
         HashMap::from([(
             identity.clone(),
             CoalescedSubscriber {
+                check_seat: None,
+                manual_request_id: None,
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: Some("job".into()),
@@ -1003,6 +1023,8 @@ fn ownerless_preparing_leader_rewrites_stale_capacity_as_connected_stalled() {
             HashMap::from([(
                 leader.clone(),
                 CoalescedSubscriber {
+                    check_seat: None,
+                    manual_request_id: None,
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job".into()),

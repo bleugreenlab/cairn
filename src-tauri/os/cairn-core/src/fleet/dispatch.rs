@@ -195,6 +195,8 @@ impl DispatchFleetInternal for Fleet {
                 &public_identity,
                 public_identity.clone(),
                 CoalescedSubscriber {
+                    check_seat: Some(super::seat::CheckSeat::Ordinary),
+                    manual_request_id: None,
                     waiter: tx,
                     priority: request.priority,
                     requesting_job_id: request.requesting_job_id.clone(),
@@ -246,6 +248,7 @@ impl DispatchFleetInternal for Fleet {
         }
         if leader_request.is_none() {
             self.select_check_adoption_template(&public_identity, None);
+            self.reseat_leader(&key.leader);
         }
         drop(adoption_admission);
         if let Some(mut request) = leader_request {
@@ -393,6 +396,8 @@ impl DispatchFleetInternal for Fleet {
                 &leader,
                 subscriber.clone(),
                 CoalescedSubscriber {
+                    check_seat: Some(seat.clone()),
+                    manual_request_id: item.manual_request_id.clone(),
                     waiter: tx,
                     priority: request.priority,
                     requesting_job_id: request.requesting_job_id.clone(),

@@ -930,6 +930,8 @@ pub fn register_coalesced<H>(
         waiting.insert(
             identity,
             CoalescedSubscriber {
+                check_seat: None,
+                manual_request_id: None,
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: Some(job.into()),
@@ -1080,6 +1082,8 @@ pub fn colocated_link_with_executing_leader(followers: usize) -> ColocatedLeader
         subscribers.insert(
             identity.clone(),
             CoalescedSubscriber {
+                check_seat: None,
+                manual_request_id: None,
                 waiter: tx,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
