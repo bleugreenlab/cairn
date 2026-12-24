@@ -1897,6 +1897,9 @@ extraInputs:
   - src-tauri/os/cairn-codec/**
   ts:scripts:
   - bench/cairn-sim/**/*.ts
+  # The rustfmt regression test plans both scopes against the real workspace.
+  - src-tauri/**/Cargo.toml
+  - bench/cairn-sim/helper/**/*.rs
   - src-tauri/os/cairn-inference/engine-pins.json
   # Publication conflict grace and the Rust actor share one heartbeat interval.
   - src-tauri/os/cairn-core/src/publications/heartbeat.json
