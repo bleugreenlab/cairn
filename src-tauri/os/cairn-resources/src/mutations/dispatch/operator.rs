@@ -263,13 +263,12 @@ mod tests {
         )
         .await
         .unwrap();
-        for (id, home, text) in [
-            (
-                "incoming-general",
-                "cairn://p/prj/general",
-                "reply to general",
-            ),
-            ("incoming-other", other, "reply to other"),
+        let general = "cairn://p/prj/general";
+        let typed_body = "addressed directly to general";
+        for (id, home, text, addressed_by) in [
+            ("incoming-general", general, "reply to general", "recent:outbound"),
+            ("incoming-other", other, "reply to other", "recent:outbound"),
+            ("incoming-typed", general, typed_body, "@prj/general"),
         ] {
             cairn_core::channels::ledger::insert_inbound(
                 &orch.db.local,
@@ -285,7 +284,7 @@ mod tests {
                     conversation: Some("imessage:apple-id@example.test".into()),
                     target_uri: Some(home.into()),
                     binding_kind: None,
-                    addressed_by: Some("recent:outbound".into()),
+                    addressed_by: Some(addressed_by.into()),
                     message_guid: None,
                 },
             )
@@ -303,19 +302,35 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            history.contains(&content) && history.contains("reply to general"),
+            history.contains(&content)
+                && history.contains("reply to general")
+                && history.contains(typed_body),
             "{history}"
         );
         assert!(
             !history.contains("another agent's text") && !history.contains("reply to other"),
             "{history}"
         );
+        let other_reader = request(Some("r-other"));
+        let other_history = crate::operator::render_transport(
+            &orch,
+            &other_reader,
+            "imessage",
+            &[],
+            cairn_core::internal::resource_support::paging::ReadLimits::for_request(&other_reader),
+        )
+        .await
+        .unwrap();
+        assert!(other_history.contains("reply to other"), "{other_history}");
+        assert!(!other_history.contains(typed_body), "{other_history}");
+
         let desktop_history = crate::channels::operator_read(&orch, "cairn://operator/imessage")
             .await
             .unwrap();
         assert!(
             desktop_history.contains("another agent's text")
-                && desktop_history.contains("reply to other"),
+                && desktop_history.contains("reply to other")
+                && desktop_history.contains(typed_body),
             "{desktop_history}"
         );
         let error = send(&orch, "cairn://operator", "choose a transport")

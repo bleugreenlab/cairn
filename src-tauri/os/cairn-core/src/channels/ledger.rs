@@ -812,7 +812,7 @@ pub async fn conversation_messages(
                       WHERE channel = ?6 AND received_at >= ?3
                         AND (conversation = ?1 OR (?8 AND target_uri IS NOT NULL
                              AND (addressed_by LIKE 'reply:%' OR addressed_by LIKE 'recent:%'
-                                  OR addressed_by LIKE 'default:%')))
+                                  OR addressed_by LIKE 'default:%' OR addressed_by LIKE '@%')))
                         AND ?4 IN ('in', 'all')
                         AND (?7 IS NULL OR target_uri = ?7)
                      UNION ALL

@@ -16,6 +16,17 @@ const RETRY_CAP: Duration = Duration::from_secs(5 * 60);
 const DELIVERY_BATCH: i64 = 100;
 const DELIVERY_POLL: Duration = Duration::from_secs(60);
 
+fn typed_thread_prefix(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let token = &text[..end];
+    if !token.strip_prefix('@')?.contains('/') {
+        return None;
+    }
+    let mention = token.strip_suffix([':', ',']).unwrap_or(token);
+    Some((mention, text[end..].trim_start()))
+}
+
 fn channel_sender_name(provider_id: &str) -> String {
     format!("operator via {provider_id}")
 }
@@ -349,6 +360,11 @@ impl ChannelRouter {
         sender: &str,
         text: &str,
     ) -> Result<(), String> {
+        if let Some((mention, body)) = typed_thread_prefix(text) {
+            return self
+                .deliver_typed_thread(conversation, sender, text, mention, body)
+                .await;
+        }
         let replied_to = match guid {
             Some(guid) => {
                 ledger::intentional_send_by_guid(self.ledger(), self.provider_id, guid).await?
@@ -397,6 +413,94 @@ impl ChannelRouter {
             "No agent has messaged you on this transport yet.",
         )
         .await
+    }
+
+    async fn try_deliver_typed_thread(
+        &self,
+        conversation: &str,
+        sender: &str,
+        mention: &str,
+        body: &str,
+    ) -> Result<bool, String> {
+        let path = &mention[1..];
+        if path.contains('?') {
+            return Ok(false);
+        }
+        let Some((project, home)) = parse_uri(&format!("cairn://p/{path}"))
+            .as_ref()
+            .and_then(cairn_uri::thread_root)
+        else {
+            return Ok(false);
+        };
+        let project = cairn_uri::canonical_project(project);
+        let db = &self.orch.db.local;
+        let Some(project_id) = db
+            .query_opt_text(
+                "SELECT id FROM projects WHERE key = ?1",
+                params![project.clone()],
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        let Some(thread) = cairn_core::threads::active_thread_in_project(db, &project_id, &home)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        self.append_to_thread(db, &thread.thread_id, body).await?;
+        self.admit_message(AdmittedMessage {
+            conversation,
+            sender,
+            text: body,
+            target_uri: cairn_uri::build_thread_uri(&project, &thread.canonical_home),
+            project_key: project,
+            reply_of: None,
+            addressed_by: Some(ledger::InboundAddress::Typed(mention.into())),
+        })
+        .await;
+        Ok(true)
+    }
+
+    async fn deliver_typed_thread(
+        &self,
+        conversation: &str,
+        sender: &str,
+        text: &str,
+        mention: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        let (reason, notice) = if body.is_empty() {
+            (
+                "empty_addressed_message",
+                format!("Include a message after {mention}."),
+            )
+        } else {
+            match self
+                .try_deliver_typed_thread(conversation, sender, mention, body)
+                .await
+            {
+                Ok(true) => return Ok(()),
+                Ok(false) => (
+                    "unknown_target",
+                    format!("No open thread found for {mention}. Your text is saved in Cairn."),
+                ),
+                Err(error) => {
+                    log::warn!("channel message to {mention} was not delivered: {error}");
+                    (
+                        "target_unreachable",
+                        format!(
+                            "I couldn't deliver your message to {mention}. Your text is saved in Cairn."
+                        ),
+                    )
+                }
+            }
+        };
+        self.store_rejected(conversation, sender, text, reason)
+            .await?;
+        self.send_notice(conversation, &notice).await
     }
 
     async fn deliver_reply(
@@ -850,13 +954,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_reply_wins_over_the_last_sender_and_bare_text_does_not_expire() {
+    async fn operator_text_prefers_typed_thread_then_native_reply_then_last_sender() {
         for provider_id in ["imessage", "telegram"] {
             let orch = fixture(&format!("direct-channel-routing-{provider_id}.db")).await;
             let provider = Arc::new(Recorder::default());
             let router = ChannelRouter {
                 orch,
-                provider,
+                provider: provider.clone(),
                 provider_id,
             };
             let db = router.ledger();
@@ -903,7 +1007,7 @@ mod tests {
                 .await
                 .unwrap();
             router
-                .handle_inbound(incoming(provider_id, None, "Unaddressed"))
+                .handle_inbound(incoming(provider_id, None, "@alice hello"))
                 .await
                 .unwrap();
             router
@@ -924,7 +1028,7 @@ mod tests {
             );
             assert_eq!(
                 thread_messages(db, "t-last").await,
-                ["Unaddressed", "Legacy reply is text"]
+                ["@alice hello", "Legacy reply is text"]
             );
             assert!(thread_messages(db, "t-first").await.is_empty());
 
@@ -963,6 +1067,156 @@ mod tests {
                 "SELECT seen_at IS NULL AND answered_at IS NULL FROM operator_messages WHERE id = 'old'",
                 (), |row| row.i64(0),
             ).await.unwrap(), 1);
+
+            db.execute_script(
+                "INSERT INTO threads (id, project_id, name, status, created_at, updated_at)
+                   VALUES ('t-channels', 'p', 'channels', 'active', 4, 4),
+                          ('t-parent', 'p', 'parent', 'active', 5, 5);
+                 INSERT INTO threads
+                   (id, project_id, name, status, created_at, updated_at, parent_thread_id)
+                   VALUES ('t-child', 'p', 'child', 'active', 6, 6, 't-parent');",
+            )
+            .await
+            .unwrap();
+            let admitted = [
+                (
+                    None,
+                    "@cairn/channels hello",
+                    "hello",
+                    "channels",
+                    "@cairn/channels",
+                ),
+                (
+                    Some("node-guid"),
+                    "  @CAIRN/channels: colon",
+                    "colon",
+                    "channels",
+                    "@CAIRN/channels",
+                ),
+                (
+                    None,
+                    "@cairn/channels, comma",
+                    "comma",
+                    "channels",
+                    "@cairn/channels",
+                ),
+                (
+                    None,
+                    "@cairn/parent/child hello",
+                    "hello",
+                    "parent/child",
+                    "@cairn/parent/child",
+                ),
+            ];
+            for (guid, text, ..) in admitted {
+                router
+                    .handle_inbound(incoming(provider_id, guid, text))
+                    .await
+                    .unwrap();
+            }
+            let rejected = [
+                (
+                    None,
+                    "@missing/channels typo",
+                    "unknown_target",
+                    "@missing/channels",
+                ),
+                (
+                    Some("node-guid"),
+                    "@cairn/chanels typo",
+                    "unknown_target",
+                    "@cairn/chanels",
+                ),
+                (
+                    None,
+                    "@cairn/closed hello",
+                    "unknown_target",
+                    "@cairn/closed",
+                ),
+                (
+                    None,
+                    "@cairn/channels:  ",
+                    "empty_addressed_message",
+                    "@cairn/channels",
+                ),
+            ];
+            for (guid, text, ..) in rejected {
+                router
+                    .handle_inbound(incoming(provider_id, guid, text))
+                    .await
+                    .unwrap();
+            }
+
+            assert_eq!(
+                thread_messages(db, "t-channels").await,
+                ["hello", "colon", "comma"]
+            );
+            assert_eq!(thread_messages(db, "t-child").await, ["hello"]);
+            assert!(thread_messages(db, "t-parent").await.is_empty());
+            assert!(thread_messages(db, "t-closed").await.is_empty());
+            assert_eq!(
+                thread_messages(db, "t-first").await,
+                ["Native historical reply", "Unaddressed historical reply"]
+            );
+            assert_eq!(
+                thread_messages(db, "t-last").await,
+                ["@alice hello", "Legacy reply is text"]
+            );
+            assert_eq!(
+                db.query_one("SELECT COUNT(*) FROM queued_messages", (), |row| row.i64(0))
+                    .await
+                    .unwrap(),
+                1
+            );
+            let typed = db
+                .query_all(
+                    "SELECT text, target_uri, addressed_by FROM channel_inbound
+                     WHERE addressed_by LIKE '@%' AND rejection_reason IS NULL ORDER BY rowid",
+                    (),
+                    |row| {
+                        Ok((
+                            row.text(0)?,
+                            row.text(1)?,
+                            ledger::InboundAddress::parse(&row.text(2)?),
+                        ))
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                typed,
+                admitted.map(|(_, _, body, home, mention)| (
+                    body.to_string(),
+                    format!("cairn://p/cairn/{home}"),
+                    ledger::InboundAddress::Typed(mention.into()),
+                ))
+            );
+            let rejections = db
+                .query_all(
+                    "SELECT text, rejection_reason, target_uri FROM channel_inbound
+                     WHERE rejection_reason IS NOT NULL ORDER BY rowid",
+                    (),
+                    |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                rejections,
+                rejected.map(|(_, text, reason, _)| (text.to_string(), reason.to_string(), None))
+            );
+            let sends = provider.sends.lock().unwrap();
+            assert_eq!(sends.len(), 1 + rejected.len());
+            for (send, (_, _, reason, mention)) in sends[1..].iter().zip(rejected) {
+                assert_eq!(send.conversation, destination(provider_id));
+                assert_eq!(
+                    send.text,
+                    if reason == "empty_addressed_message" {
+                        format!("Include a message after {mention}.")
+                    } else {
+                        format!("No open thread found for {mention}. Your text is saved in Cairn.")
+                    }
+                );
+            }
         }
     }
 

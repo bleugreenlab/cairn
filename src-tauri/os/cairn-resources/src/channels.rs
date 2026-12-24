@@ -479,7 +479,7 @@ async fn unaddressed_text_section(orch: &Orchestrator) -> String {
         },
     };
     format!(
-        "\n## Unaddressed text\n\nA native reply goes to the sender of the message it replies to. Other text goes to the last agent that sent a message on that transport. With no send history, it goes to the configured default project's oldest open thread, or the operator gets a notice.\n\n- fallback thread: {fallback}\n- default project: {DEFAULT_PROJECT_HOW}\n"
+        "\n## Inbound text\n\nStart a message with `@project/thread` or `@project/parent/child` to send it directly to an open thread, even when replying. Without a thread address, a native reply goes to the sender of the message it replies to. Other text goes to the last agent that sent a message on that transport. With no send history, it goes to the configured default project's oldest open thread, or the operator gets a notice.\n\n- fallback thread: {fallback}\n- default project: {DEFAULT_PROJECT_HOW}\n"
     )
 }
 
@@ -888,6 +888,9 @@ fn inbound_rejection(reason: &str, default_project: Option<&str>) -> String {
         "allowlist" => "the sender is not on this provider's allowlist".to_string(),
         "policy" => "the retired inbound policy refused it".to_string(),
         "sender_unreachable" => "the original sender could not receive the message".to_string(),
+        "unknown_target" => "no open thread matched the address".to_string(),
+        "empty_addressed_message" => "the thread address had no message after it".to_string(),
+        "target_unreachable" => "the addressed thread could not receive it".to_string(),
         "unmatched" => "it replied to nothing Cairn is waiting on".to_string(),
         "unbound_conversation" => "this channel is bound to no Cairn thread".to_string(),
         "no_default_thread" => match default_project {
@@ -2097,11 +2100,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_root_explains_unaddressed_text_routing() {
+    async fn the_root_explains_inbound_text_routing() {
         let orch = conversation_orchestrator().await;
         let request = operator_request("read_batch");
         let open = render_channels(&orch, &request, &[]).await.unwrap();
-        assert!(open.contains("A native reply goes to the sender"), "{open}");
+        assert!(
+            open.contains("Start a message with `@project/thread` or `@project/parent/child`"),
+            "{open}"
+        );
+        assert!(open.contains("a native reply goes to the sender"), "{open}");
         assert!(
             open.contains("- fallback thread: none; no default project is set"),
             "{open}"
