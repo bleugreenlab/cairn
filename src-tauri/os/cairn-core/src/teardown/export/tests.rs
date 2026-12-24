@@ -380,24 +380,14 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
                 "channel_state_card",
                 "channel_conversation_binding",
             ] {
-                let column = if table == "discord_surface" {
-                    "target_uri"
-                } else {
-                    "conversation"
-                };
-                let expected = if table == "discord_surface" {
-                    "cairn://p/export-fixture/general"
-                } else {
-                    "discord:1/102"
-                };
                 let count: i64 = projected
                     .query_row(
-                        &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"),
-                        [expected],
+                        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+                        [table],
                         |row| row.get(0),
                     )
                     .unwrap();
-                assert_eq!(count, 1, "historical row in {table}");
+                assert_eq!(count, 0, "historical table {table} must be omitted");
             }
             let copied: i64 = projected
                 .query_row(
