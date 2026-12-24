@@ -2005,7 +2005,20 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
     let mixed_facts = settings_change::draft(mixed.target.as_deref()).unwrap();
     let narrowed_facts = settings_change::draft(narrowed.target.as_deref()).unwrap();
     assert_ne!(narrowed_facts.from_digest, mixed_facts.from_digest);
-    assert_eq!(narrowed_facts.diff.len(), 1);
+    use cairn_common::requests::{SettingsValueChange, SettingsValueChangeKind};
+    let add_change = SettingsValueChange {
+        path: vec!["add".into(), "1".into()],
+        kind: SettingsValueChangeKind::Added,
+        from: serde_json::Value::Null,
+        to: add_google[0].clone(),
+    };
+    assert_eq!(narrowed_facts.diff, [add_change.clone()]);
+    let [added, removed] = mixed_facts.diff.as_slice() else {
+        panic!("Expected one addition and one removal in the mixed draft");
+    };
+    assert_eq!(added, &add_change);
+    assert_eq!(removed.path, ["remove", account.id.as_str()]);
+    assert_eq!(removed.kind, SettingsValueChangeKind::Removed);
     assert!(narrowed_facts.edited_by_operator);
 
     let interrupted = settings_change::propose(

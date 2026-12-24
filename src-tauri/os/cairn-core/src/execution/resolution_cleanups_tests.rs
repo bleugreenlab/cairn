@@ -868,11 +868,6 @@ struct Site {
 
 const SITES: &[Site] = &[
     Site {
-        file: "cairn-core/src/previews/seed.rs",
-        function: "seed_settings_draft_chats",
-        noted: Noted::Never("synthetic exited runs belong to preview threads, not issues"),
-    },
-    Site {
         file: "cairn-core/src/execution/checks/requests.rs",
         function: "accept_row",
         noted: Noted::Here,

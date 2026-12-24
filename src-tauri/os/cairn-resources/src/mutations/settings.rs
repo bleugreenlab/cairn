@@ -142,10 +142,6 @@ fn require_str(obj: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("'{key}' is required and must be a non-empty string"))
 }
 
-fn opt_str(obj: &Value, key: &str) -> Option<String> {
-    obj.get(key).and_then(Value::as_str).map(str::to_string)
-}
-
 fn array<'a>(value: &'a Value, key: &str) -> Result<Vec<&'a Value>, String> {
     match value.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),

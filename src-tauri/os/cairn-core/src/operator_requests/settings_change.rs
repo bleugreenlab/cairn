@@ -552,6 +552,7 @@ impl AccountsDraft {
         &self,
         rows: &[AccountDraftRow],
     ) -> Result<(String, Vec<cairn_common::requests::SettingsValueChange>), String> {
+        use cairn_common::requests::{SettingsValueChange, SettingsValueChangeKind};
         use std::collections::{HashMap, HashSet};
 
         let by_id: HashMap<_, _> = rows.iter().map(|row| (row.id.as_str(), row)).collect();
@@ -583,12 +584,12 @@ impl AccountsDraft {
                 );
             }
             touched.insert(add.api_provider);
-            document_diff(
-                vec!["add".into(), (diff.len() + 1).to_string()],
-                None,
-                Some(&json!(add)),
-                &mut diff,
-            );
+            diff.push(SettingsValueChange {
+                path: vec!["add".into(), (diff.len() + 1).to_string()],
+                kind: SettingsValueChangeKind::Added,
+                from: Value::Null,
+                to: json!(add),
+            });
         }
         for update in &self.update {
             let row = by_id.get(update.id.as_str()).ok_or("Unknown account ID")?;
@@ -609,12 +610,12 @@ impl AccountsDraft {
                 return Err("An account cannot be updated or removed more than once".into());
             }
             touched.insert(row.api_provider);
-            document_diff(
-                vec!["remove".into(), row.id.clone()],
-                Some(&json!(row)),
-                None,
-                &mut diff,
-            );
+            diff.push(SettingsValueChange {
+                path: vec!["remove".into(), row.id.clone()],
+                kind: SettingsValueChangeKind::Removed,
+                from: json!(row),
+                to: Value::Null,
+            });
         }
         if let Some(order) = &self.order {
             let before: Vec<_> = rows
