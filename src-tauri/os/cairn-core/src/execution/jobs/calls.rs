@@ -1528,6 +1528,7 @@ mod restart_call_tests {
         .host_memory(Arc::new(
             crate::agent_process::memory::StubMemoryProbe::new(system),
         ))
+        .provider_test_keys()
         .build()
     }
 
@@ -2104,22 +2105,35 @@ mod restart_call_tests {
 
     #[tokio::test]
     async fn a_requeued_live_call_fails_without_sending_and_a_starting_call_sends_once() {
-        let (orch, db) = orch_with_db().await;
-        let (prompts, _, _backend) =
+        let orch = orch_with_db_and_probe(Some(crate::agent_process::memory::SystemMemory {
+            total: 16 << 30,
+            available: 16 << 30,
+        }))
+        .await;
+        let db = orch.db.local.clone();
+        let (prompts, starts, _backend) =
             crate::runs::queries::restart_resume_tests::install_recording_backend(&orch);
         seed_call_project(&db).await;
         seed_call_admission(&db, "interrupted", "live", "queued", None, 1).await;
         seed_call_admission(&db, "fresh", "starting", "queued", None, 2).await;
 
-        let start_next = || {
-            let lease = lease_next_call(&orch, "claude-cli", None).unwrap().unwrap();
-            let prepared = prepared_call_for(&orch, &lease.request_id).unwrap();
-            start_leased_call(&orch, lease, prepared)
-        };
+        let lease = lease_next_call(&orch, "claude-cli", None)
+            .unwrap()
+            .expect("the interrupted call must be leased first");
+        assert_eq!(lease.request_id, "call-admission:interrupted");
+        let prepared = prepared_call_for(&orch, &lease.request_id).unwrap();
+        let started = start_leased_call(&orch, lease, prepared);
+        assert!(
+            starts
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|start| start.session_id() != "s-interrupted"),
+            "the interrupted call must not reach the provider"
+        );
 
         let reason = "call was interrupted by a restart after it was marked live";
-        assert_eq!(start_next().unwrap_err(), reason);
-        assert!(prompts.lock().unwrap().is_empty());
+        assert_eq!(started.unwrap_err(), reason);
         assert_eq!(admission_state(&db, "interrupted").await, "failed");
         assert_eq!(
             run_status_now(&db, "interrupted").await.as_deref(),
@@ -2133,14 +2147,22 @@ mod restart_call_tests {
             Some(format!("call start failed: {reason}").as_str())
         );
 
-        start_next().unwrap();
-        {
-            let prompts = prompts.lock().unwrap();
-            assert_eq!(prompts.len(), 1);
-            assert!(prompts[0].contains("do the thing"));
-        }
-        assert_eq!(admission_state(&db, "fresh").await, "active");
+        let lanes = orch.private_lanes.clone();
+        tokio::task::spawn_blocking(move || lanes.wait_for_passes())
+            .await
+            .unwrap();
+        assert_eq!(
+            admission_state(&db, "fresh").await,
+            "active",
+            "finalizing the interrupted call must promote the fresh call"
+        );
         assert_eq!(run_status_now(&db, "fresh").await.as_deref(), Some("live"));
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1, "only the fresh call should send a prompt");
+        assert!(prompts[0].contains("do the thing"));
+        let starts = starts.lock().unwrap();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].session_id(), "s-fresh");
     }
 
     #[tokio::test]
