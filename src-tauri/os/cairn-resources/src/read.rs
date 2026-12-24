@@ -5741,12 +5741,6 @@ mod tests {
         ];
         let content_diagnostics = [
             (
-                "channels.rs",
-                "unaddressed_text_section",
-                2,
-                "optional default-project and general-thread lookup section",
-            ),
-            (
                 "pack_items.rs",
                 "resolution_line",
                 1,

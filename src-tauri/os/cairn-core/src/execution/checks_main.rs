@@ -2691,9 +2691,9 @@ async fn lane_cooling_down(
     now: i64,
     interval: i64,
 ) -> cairn_core_base::storage::DbResult<bool> {
-    let whole_suite = match lane.verdict {
-        LaneVerdict::PerTest => PER_TEST_WHOLE_SUITE,
-        LaneVerdict::Exit => EXIT_WHOLE_SUITE,
+    let (whole_suite, recovery_passes) = match lane.verdict {
+        LaneVerdict::PerTest => (PER_TEST_WHOLE_SUITE, 2i64),
+        LaneVerdict::Exit => (EXIT_WHOLE_SUITE, 1),
     };
     let open = crate::execution::main_incidents_store::OPEN_INCIDENT_ISSUE_SQL;
     let pass = db
@@ -2709,12 +2709,12 @@ async fn lane_cooling_down(
                  )
                  SELECT commit_sha FROM latest WHERE verdict = 'passed' AND whole_suite
                    AND NOT EXISTS (
-                     SELECT 1 FROM main_incident_sources s INDEXED BY idx_main_incident_sources_pending
+                     SELECT 1 FROM main_incident_sources s INDEXED BY idx_main_incident_sources_lane_pending
                      LEFT JOIN check_result_observations o ON o.id = s.observation_id
                      WHERE s.project_id = ?1 AND s.check_name = ?2 AND s.platform = ?3
                        AND s.processed_at IS NULL
                        AND (o.verdict IS NOT 'passed' OR o.complete IS NOT 1)
-                   ) AND NOT EXISTS (
+                   ) AND CASE WHEN EXISTS (
                      SELECT 1 FROM main_incidents m
                      JOIN issues i ON i.id = m.issue_id AND +i.project_id = m.project_id
                      WHERE m.project_id = ?1 AND m.class != 'infrastructure' AND {open}
@@ -2728,7 +2728,23 @@ async fn lane_cooling_down(
                              AND (e.issue_id = m.issue_id OR e.filed_at IS NULL)
                              AND s.check_name = ?2 AND s.platform = ?3
                        ))
-                   )"
+                   ) THEN (
+                     SELECT COUNT(*) FROM (
+                         SELECT ran_at, (verdict = 'passed' AND complete = 1 AND failure_kind IS NULL
+                                        AND COALESCE(({whole_suite}), 0)) AS healthy
+                         FROM check_result_observations INDEXED BY idx_check_observations_main_recovery
+                         WHERE project_id = ?1 AND check_name = ?2 AND verdict_platform = ?3
+                           AND cadence = 'main' AND ran_at <= ?5
+                         ORDER BY ran_at DESC, (verdict = 'passed') ASC, id DESC LIMIT ?6
+                     ) recent
+                     WHERE healthy AND ran_at / 1000 > COALESCE((
+                         SELECT created_at
+                         FROM main_incident_sources INDEXED BY idx_main_incident_sources_rowless_failure
+                         WHERE project_id = ?1 AND check_name = ?2 AND platform = ?3
+                           AND observation_id IS NULL AND cause_class = 'no-verdict'
+                         ORDER BY created_at DESC LIMIT 1
+                     ), -1)
+                   ) = ?6 ELSE 1 END"
             ),
             (
                 context.project_id.to_string(),
@@ -2736,6 +2752,7 @@ async fn lane_cooling_down(
                 lane.platform.clone(),
                 now.saturating_sub(interval),
                 now,
+                recovery_passes,
             ),
         )
         .await?;
@@ -11715,7 +11732,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn main_cadence_cooldown_requires_a_fresh_pass_and_no_recovery() {
+    async fn main_cadence_cooldown_requires_recovery_by_verdict_kind() {
         let root = tempfile::tempdir().unwrap();
         let db = cadence_db(&root).await;
         let lane = CadenceLane {
@@ -11726,7 +11743,12 @@ mod tests {
         let context = tip.context(Trigger::Heartbeat);
         let chain = MainChain::from_log("tip\nprevious\n");
         keyed_row(&db, "green", "previous", "main", "full").await;
+        let exit_lane = CadenceLane {
+            verdict: LaneVerdict::Exit,
+            ..lane.clone()
+        };
         let cooling_down = |at| lane_cooling_down(&db, &context, &lane, &chain, at, 100);
+        let exit_cooling_down = |at| lane_cooling_down(&db, &context, &exit_lane, &chain, at, 100);
         assert!(cooling_down(109).await.unwrap());
         assert!(!cooling_down(110).await.unwrap());
         assert_eq!(
@@ -11741,32 +11763,22 @@ mod tests {
             "INSERT INTO issues(id,project_id,number,title,description,status,created_at,updated_at)
                 VALUES('incident','p',1,'incident','','active',1,1);
              INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
-                VALUES('p','fingerprint',1,'rust-tests:windows','signature','infrastructure','incident',1);"
+                VALUES('p','fingerprint',1,'rust-tests:windows','signature','infrastructure','incident',1);
+             INSERT INTO check_result_observations
+               (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+                duration_ms,job_id,cadence,output_tail,executor_id,verdict_platform,public_handle,
+                selection,failure_kind)
+             VALUES('death','p','previous','tree','rust-tests','inputs','env',
+                    1,'failed',0,0,1,1,11,5,'main:p','main','','win','windows','h-death','full','infrastructure');
+             UPDATE main_incident_sources SET processed_at=1 WHERE event_key='observation:death';"
         ).await.unwrap();
         assert!(cooling_down(109).await.unwrap());
+        assert!(exit_cooling_down(109).await.unwrap());
         db.execute_script(
             "INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
                 VALUES('p','lane-failure',1,'rust-tests:windows','signature','lane-failure','incident',1);"
         ).await.unwrap();
-        assert!(!cooling_down(109).await.unwrap());
-        db.execute("UPDATE issues SET closed_at=1 WHERE id='incident'", ())
-            .await
-            .unwrap();
-        assert!(cooling_down(109).await.unwrap());
-
-        db.execute_script(
-            "INSERT INTO main_incident_sources(project_id,event_key,check_name,platform,cause,created_at)
-              VALUES('p','pending','rust-tests','windows','recovery pending',1);"
-        ).await.unwrap();
-        assert!(!cooling_down(109).await.unwrap());
-        db.execute(
-            "UPDATE main_incident_sources SET processed_at=1 WHERE event_key='pending'",
-            (),
-        )
-        .await
-        .unwrap();
-        assert!(cooling_down(109).await.unwrap());
-
         db.execute_script(
             "INSERT INTO check_result_observations
              (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
@@ -11777,6 +11789,79 @@ mod tests {
              UPDATE main_incident_sources SET processed_at=1 WHERE event_key='observation:red';"
         ).await.unwrap();
         assert!(!cooling_down(109).await.unwrap());
+        assert!(!exit_cooling_down(109).await.unwrap());
+
+        let insert_pass = |id, ran_at, complete| {
+            db.execute(
+                "INSERT INTO check_result_observations
+                   (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                    exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+                    duration_ms,job_id,cadence,output_tail,executor_id,verdict_platform,public_handle,
+                    selection,deferred_count)
+                 SELECT ?1,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                        exit_code,verdict,?3,0,parser_version,result_schema_version,?2,
+                        duration_ms,job_id,cadence,output_tail,executor_id,verdict_platform,'h-' || ?1,
+                        selection,deferred_count
+                 FROM check_result_observations WHERE id='green'",
+                (id, ran_at, complete),
+            )
+        };
+        for (id, ran_at) in [("recovery", 12_i64), ("confirmation", 20)] {
+            insert_pass(id, ran_at, 1_i64).await.unwrap();
+            assert!(exit_cooling_down(109).await.unwrap());
+            assert_eq!(cooling_down(109).await.unwrap(), id == "confirmation");
+        }
+        assert!(cooling_down(119).await.unwrap());
+        assert!(!cooling_down(120).await.unwrap());
+
+        db.execute_script(
+            "INSERT INTO main_incident_sources(project_id,event_key,check_name,platform,cause,created_at)
+              VALUES('p','pending','rust-tests','windows','recovery pending',0);"
+        ).await.unwrap();
+        assert!(!cooling_down(119).await.unwrap());
+        assert!(!exit_cooling_down(119).await.unwrap());
+        db.execute(
+            "UPDATE main_incident_sources SET processed_at=1 WHERE event_key='pending'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(cooling_down(119).await.unwrap());
+        let unrelated_chain = MainChain::from_log("tip\nunrelated\n");
+        assert!(
+            !lane_cooling_down(&db, &context, &lane, &unrelated_chain, 119, 100)
+                .await
+                .unwrap()
+        );
+
+        insert_pass("incomplete", 21, 0).await.unwrap();
+        insert_pass("after-incomplete", 22, 1).await.unwrap();
+        assert!(!exit_cooling_down(119).await.unwrap());
+        db.execute(
+            "UPDATE main_incident_sources SET processed_at=1 WHERE event_key='observation:incomplete'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(!cooling_down(119).await.unwrap());
+        assert!(exit_cooling_down(119).await.unwrap());
+
+        insert_pass("second-after-incomplete", 23, 1).await.unwrap();
+        assert!(cooling_down(119).await.unwrap());
+        db.execute_script(
+            "INSERT INTO main_incident_sources
+               (project_id,event_key,check_name,platform,cause_class,cause,created_at,processed_at)
+             VALUES('p','attempt:rowless','rust-tests','windows','no-verdict','no observation',0,0);"
+        )
+        .await
+        .unwrap();
+        assert!(!cooling_down(119).await.unwrap());
+        assert!(!exit_cooling_down(119).await.unwrap());
+        insert_pass("after-rowless", 1000, 1).await.unwrap();
+        assert!(!cooling_down(1001).await.unwrap());
+        assert!(exit_cooling_down(1001).await.unwrap());
+        insert_pass("second-after-rowless", 1001, 1).await.unwrap();
+        assert!(cooling_down(1002).await.unwrap());
     }
 
     #[tokio::test]

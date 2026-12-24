@@ -488,11 +488,6 @@ fn job_wait_readers_share_the_permission_predicate() {
             "{JOB_PENDING_PERMISSION_SQL}",
         ),
         (
-            include_str!("../../../../cairn-mcp/src/channels/router.rs"),
-            "const PERMISSION_GATES_SQL",
-            "cairn_db::pending_permission_card_sql!()",
-        ),
-        (
             include_str!("../../notifications/oracle.rs"),
             "FROM permission_requests pr",
             "cairn_db::pending_permission_card_sql!()",
