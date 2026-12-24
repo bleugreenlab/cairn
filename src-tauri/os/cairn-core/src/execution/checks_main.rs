@@ -5049,25 +5049,22 @@ async fn candidate_row(
     let adopted = filter.adopted_observations.unwrap_or_default();
     let query = CandidateRead::new(project_id, lane, &filter);
     let scan = query.scan;
-    let read = |predicate: &str, bound: Vec<SqlValue>| {
-        let sql = query.sql(predicate);
-        async move {
-            db.query_all(sql, bound, |row| {
-                Ok(Found {
-                    id: row.text(0)?,
-                    commit: row.text(1)?,
-                    cadence: row.text(2)?,
-                    ran_at: row.i64(3)?,
-                })
+    let read = |sql: String, bound: Vec<SqlValue>| async move {
+        db.query_all(sql, bound, |row| {
+            Ok(Found {
+                id: row.text(0)?,
+                commit: row.text(1)?,
+                cadence: row.text(2)?,
+                ran_at: row.i64(3)?,
             })
-            .await
-            .map_err(|error| error.to_string())
-        }
+        })
+        .await
+        .map_err(|error| error.to_string())
     };
     let mut found = Vec::new();
     let mut saturated = false;
     if !filter.chain_only {
-        let rows = read("cadence = 'main'", query.params.clone()).await?;
+        let rows = read(query.main_sql(), query.params.clone()).await?;
         saturated |= rows.len() as i64 >= scan;
         found.extend(rows);
     }
@@ -5112,7 +5109,8 @@ async fn candidate_row(
     if filter.workspace_project.is_some() && !adopted.is_empty() && !filter.chain_only {
         let mut bound = query.params.clone();
         bound.extend(adopted.iter().cloned().map(SqlValue::Text));
-        found.extend(read(&format!("id IN ({})", placeholders(adopted.len())), bound).await?);
+        let sql = query.sql(&format!("id IN ({})", placeholders(adopted.len())));
+        found.extend(read(sql, bound).await?);
     }
     let mut seen = HashSet::new();
     type Ranked = (String, (usize, std::cmp::Reverse<i64>));
@@ -5269,6 +5267,15 @@ impl CandidateRead {
 
     fn sql(&self, predicate: &str) -> String {
         self.select("check_result_observations", predicate)
+    }
+
+    // WHY: without statistics, Turso prefers the main recovery index, which
+    // includes incomplete and infrastructure-failure observations.
+    fn main_sql(&self) -> String {
+        self.select(
+            "check_result_observations INDEXED BY idx_check_observations_main_candidates",
+            "cadence = 'main'",
+        )
     }
 
     // WHY: planning without statistics, Turso prefers the cadence index's lane
@@ -11584,7 +11591,7 @@ mod tests {
                 for (seek, sql, params) in [
                     (
                         "idx_check_observations_main_candidates (project_id=? AND check_name=? AND verdict_platform=? AND cadence=?)",
-                        query.sql("cadence = 'main'"),
+                        query.main_sql(),
                         query.params.clone(),
                     ),
                     (
