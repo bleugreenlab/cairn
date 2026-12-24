@@ -110,6 +110,8 @@ fn rank(graph: &ImpactGraph, seeds: &[&str], branch: Option<BranchChange<'_>>) -
     let seeds: Vec<String> = seeds.iter().map(ToString::to_string).collect();
     graph
         .query(&ImpactRequest {
+            changed_symbols: &[],
+            symbols: &[],
             seeds: &seeds,
             branch,
             limit: 100,
@@ -406,6 +408,8 @@ fn unknown_seeds_are_named_and_hidden_paths_never_appear() {
     let seeds = ["no/such.rs".to_string(), "a/src/util.rs".to_string()];
     let visible = |path: &str| path != "a/src/engine.rs";
     let request = |limit| ImpactRequest {
+        changed_symbols: &[],
+        symbols: &[],
         seeds: &seeds,
         branch: None,
         limit,
@@ -503,6 +507,8 @@ fn a_hidden_file_is_absent_from_every_answer_that_passed_through_it() {
             let ask = |visible: &dyn Fn(&str) -> bool| {
                 graph
                     .query(&ImpactRequest {
+                        changed_symbols: &[],
+                        symbols: &[],
                         seeds: &seeds,
                         branch: None,
                         limit: 100,
@@ -511,7 +517,7 @@ fn a_hidden_file_is_absent_from_every_answer_that_passed_through_it() {
                     .unwrap()
             };
             for reason in ask(&everything).files.iter().flat_map(|file| &file.reasons) {
-                as_seed += usize::from(&reason.from == hidden);
+                as_seed += usize::from(reason.from.as_deref() == Some(hidden.as_str()));
             }
             let text = serde_json::to_string(&ask(&|path| path != hidden)).unwrap();
             assert!(!text.contains(&format!("\"{hidden}\"")), "{hidden}: {text}");
@@ -520,6 +526,8 @@ fn a_hidden_file_is_absent_from_every_answer_that_passed_through_it() {
             let ask = |visible: &dyn Fn(&str) -> bool| {
                 graph
                     .query(&ImpactRequest {
+                        changed_symbols: &[],
+                        symbols: &[],
                         seeds: &seeds,
                         branch: None,
                         limit: 100,
@@ -528,7 +536,7 @@ fn a_hidden_file_is_absent_from_every_answer_that_passed_through_it() {
                     .unwrap()
             };
             for reason in ask(&everything).files.iter().flat_map(|file| &file.reasons) {
-                as_step += usize::from(reason.via.as_ref() == Some(hidden));
+                as_step += usize::from(reason.via.as_deref() == Some(hidden.as_str()));
             }
             let text = serde_json::to_string(&ask(&|path| path != hidden)).unwrap();
             assert!(!text.contains(&format!("\"{hidden}\"")), "{hidden}: {text}");
@@ -614,7 +622,7 @@ fn a_deleted_seed_ranks_its_former_importers_but_resolves_nothing() {
         .expect("the former importer ranks");
     let reason = Reason {
         kind: ReasonKind::Import,
-        from: deleted.to_string(),
+        from: Some(deleted.to_string()),
         via: None,
     };
     assert!(importer.reasons.contains(&reason), "{importer:?}");
@@ -676,4 +684,335 @@ fn shadow_mount_keeps_bloom_neighbors_and_prioritizes_latest_touched_chunks() {
     assert!(prompt.starts_with("SUBJECT: focal (compile-fails/1)\nDIFF (large.ts:"));
     assert!(prompt.contains("-    return local;\n+    return local + 1;"));
     assert_eq!(prompt.matches("const local = dep;").count(), 1);
+}
+
+fn changed_symbol_rank(
+    graph: &ImpactGraph,
+    seeds: &[String],
+    symbols: &[ChangedSymbol],
+    branch: Option<BranchChange<'_>>,
+    visible: &dyn Fn(&str) -> bool,
+) -> Impact {
+    graph
+        .query(&ImpactRequest {
+            seeds,
+            symbols: &[],
+            changed_symbols: symbols,
+            branch,
+            limit: 40,
+            visible,
+        })
+        .unwrap()
+}
+
+fn symbol_rank(
+    graph: &ImpactGraph,
+    paths: &[String],
+    symbols: &[String],
+    branch: Option<BranchChange<'_>>,
+    visible: &dyn Fn(&str) -> bool,
+) -> Impact {
+    graph
+        .query(&ImpactRequest {
+            changed_symbols: &[],
+            seeds: paths,
+            symbols,
+            branch,
+            limit: 40,
+            visible,
+        })
+        .unwrap()
+}
+
+#[test]
+fn variant_edit_ranks_two_exact_callers_above_hub_neighbors_and_mounts_them() {
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "pub mod decision;\n").write(
+        "src/decision.rs",
+        "pub enum DecisionAnswer {\n    Choice(u32),\n    Other,\n}\n",
+    );
+    for i in 0..24 {
+        let use_case = if i >= 22 {
+            "DecisionAnswer::Choice(7)"
+        } else {
+            "DecisionAnswer::Other"
+        };
+        repo.write(
+            &format!("src/neighbor{i:02}.rs"),
+            &format!("use crate::decision::DecisionAnswer;\nfn neighbor() -> DecisionAnswer {{ {use_case} }}\n"),
+        );
+    }
+    repo.commit("hub and importers");
+    repo.write("src/decision.rs", "pub enum DecisionAnswer {\n    Choice(u32),\n    Other,\n}\n// hub\n")
+        .write("src/neighbor00.rs", "use crate::decision::DecisionAnswer;\nfn neighbor() -> DecisionAnswer { DecisionAnswer::Other }\n// cochange\n");
+    let base = repo.commit("co-change with a non-caller");
+    let graph = ImpactGraph::build(repo.path(), &base).unwrap();
+    let tip = repo
+        .write(
+            "src/decision.rs",
+            "pub enum DecisionAnswer {\n    Choice(u64),\n    Other,\n}\n// hub\n",
+        )
+        .commit("change Choice");
+    let objects = store(&repo);
+    let branch = BranchChange {
+        store: &objects,
+        fork: &base,
+        tip: &tip,
+    };
+    let edited = ["src/decision.rs".into()];
+    let limits = crate::facts::limits();
+    let changes = objects.name_status(&base, &tip, &limits).unwrap();
+    let symbols = changed_symbols(
+        &objects,
+        changes
+            .into_iter()
+            .filter(|edit| edited.contains(&edit.path)),
+        &limits,
+    );
+    assert!(
+        symbols.iter().any(|name| name.name == "Choice"),
+        "{symbols:?}"
+    );
+    assert!(
+        !symbols.iter().any(|name| name.name == "Other"),
+        "{symbols:?}"
+    );
+    let ordinary = rank(&graph, &["src/decision.rs"], Some(branch));
+    assert!(ordinary.files.len() >= 24);
+    let ranked = changed_symbol_rank(&graph, &edited, &symbols, Some(branch), &everything);
+    assert_eq!(
+        paths(&ranked)[..2],
+        ["src/neighbor22.rs", "src/neighbor23.rs"]
+    );
+    for file in &ranked.files[..2] {
+        assert!(file
+            .reasons
+            .iter()
+            .any(|reason| reason.kind == ReasonKind::SymbolRef
+                && reason.via.as_deref() == Some("Choice")));
+    }
+    let mounted = shadow_context(
+        &graph,
+        branch,
+        &base,
+        &everything,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(mounted.segments[0].path, "src/neighbor22.rs");
+    assert!(mounted
+        .segments
+        .iter()
+        .any(|segment| segment.path == "src/neighbor23.rs"));
+}
+
+#[test]
+fn symbol_postings_follow_overlay_main_and_cache() {
+    let repo = Repo::new();
+    let caller = "export const answer = lookupWidget();\n";
+    let base = repo
+        .write("old.ts", caller)
+        .write("gone.ts", caller)
+        .commit("old callers");
+    let graph = ImpactGraph::build(repo.path(), &base).unwrap();
+    let symbols = ["lookupWidget".into()];
+    let rank = |graph: &ImpactGraph, branch| symbol_rank(graph, &[], &symbols, branch, &everything);
+    assert_eq!(paths(&rank(&graph, None)), ["gone.ts", "old.ts"]);
+    let tip = repo
+        .remove("gone.ts")
+        .write("old.ts", "export const answer = 1;\n")
+        .write("added.ts", caller)
+        .commit("move callers");
+    let objects = store(&repo);
+    let branch = BranchChange {
+        store: &objects,
+        fork: &base,
+        tip: &tip,
+    };
+    assert_eq!(paths(&rank(&graph, Some(branch))), ["added.ts"]);
+    assert_eq!(paths(&rank(&graph, None)), ["gone.ts", "old.ts"]);
+    let advanced = graph.update(repo.path(), &tip).unwrap();
+    assert_eq!(paths(&rank(&advanced, None)), ["added.ts"]);
+    let fresh = ImpactGraph::build(repo.path(), &tip).unwrap();
+    assert_same_ranking(
+        &rank(&advanced, None),
+        &rank(&fresh, None),
+        "incremental postings",
+    );
+    let cache = repo.path().join("impact.zst");
+    advanced.save(&cache).unwrap();
+    assert_eq!(
+        paths(&rank(&ImpactGraph::load(&cache).unwrap(), None)),
+        ["added.ts"]
+    );
+    std::fs::write(
+        &cache,
+        zstd::encode_all(&b"{\"format\":1,\"history_days\":365}\n"[..], 1).unwrap(),
+    )
+    .unwrap();
+    assert!(ImpactGraph::load(&cache)
+        .err()
+        .unwrap()
+        .contains("not format 2"));
+}
+
+#[test]
+fn hunk_calls_find_definitions_behind_barrels_and_ignore_hidden_paths() {
+    let repo = Repo::new();
+    let base = repo
+        .write(
+            "lib/lookup.ts",
+            "export function lookupWidget() { return 1; }\n",
+        )
+        .write("lib/index.ts", "export { lookupWidget } from './lookup';\n")
+        .write(
+            "app.ts",
+            "import { lookupWidget } from './lib';\nexport const answer = 1;\n",
+        )
+        .write("hidden.ts", "export const hidden = 0;\n")
+        .commit("barrel");
+    let graph = ImpactGraph::build(repo.path(), &base).unwrap();
+    let tip = repo
+        .write(
+            "app.ts",
+            "import { lookupWidget } from './lib';\nexport const answer = lookupWidget();\n",
+        )
+        .write("hidden.ts", "export const hidden = sensitiveLookup();\n")
+        .commit("invoke");
+    let objects = store(&repo);
+    let branch = BranchChange {
+        store: &objects,
+        fork: &base,
+        tip: &tip,
+    };
+    let edited = ["app.ts".into()];
+    let limits = crate::facts::limits();
+    let changes = objects.name_status(&base, &tip, &limits).unwrap();
+    let symbols = changed_symbols(
+        &objects,
+        changes
+            .into_iter()
+            .filter(|edit| edited.contains(&edit.path)),
+        &limits,
+    );
+    assert!(symbols.iter().any(|name| name.name == "lookupWidget"));
+    assert!(!symbols.iter().any(|name| name.name == "sensitiveLookup"));
+    let impact = changed_symbol_rank(&graph, &edited, &symbols, Some(branch), &|path| {
+        path != "lib/index.ts"
+    });
+    assert_eq!(paths(&impact).first(), Some(&"lib/lookup.ts"));
+    let with_barrel = changed_symbol_rank(&graph, &edited, &symbols, Some(branch), &everything);
+    assert_eq!(paths(&with_barrel).first(), Some(&"lib/lookup.ts"));
+    assert_eq!(
+        impact.files[0].reasons[0].via.as_deref(),
+        Some("lookupWidget")
+    );
+}
+
+#[test]
+fn noisy_identifiers_and_comments_do_not_seed_results() {
+    let repo = Repo::new();
+    for i in 0..70 {
+        repo.write(
+            &format!("{i}.ts"),
+            "export const value = new Factory(id, widespreadLookup);\n// commentOnly\n",
+        );
+    }
+    let base = repo.commit("common vocabulary");
+    let graph = ImpactGraph::build(repo.path(), &base).unwrap();
+    for name in ["value", "new", "id", "widespreadLookup", "commentOnly"] {
+        assert!(
+            symbol_rank(&graph, &[], &[name.into()], None, &everything)
+                .files
+                .is_empty(),
+            "{name}"
+        );
+    }
+    let mut body = (0..1000)
+        .map(|i| format!("lookup{i};\n"))
+        .collect::<String>();
+    body.push_str("lookupWidget();\n");
+    let names = crate::identifiers::source_names("s.ts", body.as_bytes());
+    assert!(names.references.iter().any(|name| name == "lookupWidget"));
+    assert_eq!(names.references.len(), crate::identifiers::MAX_REFERENCES);
+}
+
+#[test]
+fn a_large_edit_leaves_symbol_seed_budget_for_later_files() {
+    let repo = Repo::new();
+    let base = repo
+        .write("a.ts", "")
+        .write("z.ts", "function targetLookup() {\n    return 1;\n}\n")
+        .commit("base");
+    let calls = (0..40)
+        .map(|i| format!("lookup{i}();\n"))
+        .collect::<String>();
+    let tip = repo
+        .write("a.ts", &calls)
+        .write(
+            "z.ts",
+            "function targetLookup() {\n    return collect(normalize(parseInput()));\n}\n",
+        )
+        .commit("change both files");
+    let objects = store(&repo);
+    let limits = crate::facts::limits();
+    let changes = objects.name_status(&base, &tip, &limits).unwrap();
+    let symbols = changed_symbols(&objects, changes, &limits);
+    assert_eq!(symbols.len(), crate::MAX_SEED_SYMBOLS);
+    assert!(symbols.iter().any(|name| name.name == "targetLookup"));
+}
+
+#[test]
+fn inferred_locals_cannot_displace_file_neighbors() {
+    let repo = Repo::new();
+    repo.write(
+        "hub.ts",
+        "export function pickWidget() {\n    return 1;\n}\n",
+    );
+    for index in 0..8 {
+        repo.write(
+            &format!("decoy{index}.ts"),
+            "export function readValue(input: string) { return input.trimStart(); }\n",
+        );
+        repo.write(
+            &format!("caller{index}.ts"),
+            "import { pickWidget } from './hub';\npickWidget();\n",
+        );
+    }
+    let base = repo.commit("hub, callers and unrelated text parsing");
+    let graph = ImpactGraph::build(repo.path(), &base).unwrap();
+    let tip = repo.write("hub.ts", "export function pickWidget() {\n    const input = getText();\n    return input.trimStart();\n}\n").commit("change widget picker body");
+    let store = store(&repo);
+    let limits = crate::facts::limits();
+    let edits = store.name_status(&base, &tip, &limits).unwrap();
+    let symbols = changed_symbols(&store, edits, &limits);
+    assert_eq!(symbols[0].name, "pickWidget");
+    let impact = graph
+        .query(&ImpactRequest {
+            seeds: &["hub.ts".into()],
+            symbols: &[],
+            changed_symbols: &symbols,
+            branch: Some(BranchChange {
+                store: &store,
+                fork: &base,
+                tip: &tip,
+            }),
+            limit: 4,
+            visible: &everything,
+        })
+        .unwrap();
+    assert_eq!(impact.files.len(), 4);
+    assert!(impact
+        .files
+        .iter()
+        .all(|file| file.path.starts_with("caller")));
+    assert_eq!(
+        impact.files[0].reasons[0].via.as_deref(),
+        Some("pickWidget")
+    );
+    assert_eq!(impact.files[0].reasons[0].from.as_deref(), Some("hub.ts"));
+    assert!(impact.files[2..].iter().all(|file| file
+        .reasons
+        .iter()
+        .any(|reason| reason.kind == ReasonKind::Import)));
 }

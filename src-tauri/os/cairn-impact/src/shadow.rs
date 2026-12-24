@@ -6,7 +6,7 @@ use crate::extract::canonical_segments;
 use crate::extract::language::Language;
 use cairn_codec::objects::{ObjectReadError, ObjectReadLimits, ObjectStore};
 
-use crate::{preflight, BranchChange, ImpactGraph, ImpactRequest, Preflight};
+use crate::{changed_symbols, preflight, BranchChange, ImpactGraph, ImpactRequest, Preflight};
 
 const MAX_FILES: usize = 16;
 const MAX_BLOB_BYTES: usize = 128 * 1024;
@@ -54,26 +54,41 @@ pub fn shadow_context(
         .filter(|edit| Language::for_path(&edit.path).is_some())
         .count();
     let edited: BTreeSet<_> = changes
-        .into_iter()
+        .iter()
         .filter(|edit| Language::for_path(&edit.path).is_some() && visible(&edit.path))
-        .map(|edit| edit.path)
+        .map(|edit| edit.path.clone())
         .collect();
     let delta = store
         .commit_parents(tip)
         .ok()
         .and_then(|parents| parents.into_iter().next())
         .and_then(|parent| {
-            store.name_status(&parent, tip, &limits).ok().map(|edits| {
-                let paths: BTreeSet<_> = edits.into_iter().map(|edit| edit.path).collect();
-                (parent, paths)
-            })
+            store
+                .name_status(&parent, tip, &limits)
+                .ok()
+                .map(|edits| (parent, edits))
         });
     let commit_edited: BTreeSet<_> = delta
         .as_ref()
-        .map(|(_, paths)| edited.intersection(paths).cloned().collect())
-        .unwrap_or_default();
+        .into_iter()
+        .flat_map(|(_, edits)| edits)
+        .filter(|edit| edited.contains(&edit.path))
+        .map(|edit| edit.path.clone())
+        .collect();
     let seeds: Vec<_> = edited.iter().cloned().collect();
+    let recent = delta
+        .as_ref()
+        .into_iter()
+        .flat_map(|(_, edits)| edits.iter())
+        .filter(|edit| commit_edited.contains(&edit.path))
+        .cloned();
+    let earlier = changes
+        .into_iter()
+        .filter(|edit| edited.contains(&edit.path) && !commit_edited.contains(&edit.path));
+    let symbols = changed_symbols(store, recent.chain(earlier), &limits);
     let impact = graph.query(&ImpactRequest {
+        changed_symbols: &symbols,
+        symbols: &[],
         seeds: &seeds,
         branch: Some(BranchChange {
             fork: overlay_fork,

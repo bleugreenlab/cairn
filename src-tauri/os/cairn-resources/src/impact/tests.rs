@@ -49,6 +49,12 @@ fn unusable_keys_name_what_to_use_instead() {
     assert!(parse("limit=101", true).unwrap_err().contains("100"));
     assert!(parse("limit=0", true).is_err());
     assert!(parse("files=,", true).is_err());
+    assert!(parse("symbols=Foo::Bar", true).is_err());
+    assert!(parse(
+        &format!("symbols={}tail", "many,".repeat(MAX_SEED_SYMBOLS)),
+        false
+    )
+    .is_err());
     assert!(parse("format=xml", true).is_err());
 }
 
@@ -284,6 +290,13 @@ async fn a_stacked_node_seeds_its_own_change_over_its_parents() {
         "the added file's import resolves in the overlay: {child}"
     );
     assert_eq!(child["preflight"]["findings"], serde_json::json!([]));
+    assert_eq!(child["files"][0]["path"], "web/math.ts");
+    assert_eq!(child["files"][0]["reasons"][0]["kind"], "symbol-ref");
+    assert_eq!(child["files"][0]["reasons"][0]["via"], "sub");
+    assert!(world.text(CHILD).await.contains("symbol reference: `sub`"));
+    let explicit = world.json("cairn://p/prj/impact?symbols=add&limit=2").await;
+    assert_eq!(explicit["files"].as_array().unwrap().len(), 2);
+    assert_eq!(explicit["files"][0]["reasons"][0]["via"], "add");
 
     let narrowed = world.json(&format!("{CHILD}?files=web/math.ts")).await;
     assert_eq!(listed(&narrowed["notInChange"]), ["web/math.ts"]);

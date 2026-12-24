@@ -144,18 +144,11 @@ impl Language {
         let Some(tree) = self.parse(source) else {
             return Vec::new();
         };
-        nodes(tree.root_node())
-            .into_iter()
-            .flat_map(|n| {
-                let declared = match self {
-                    Self::Rust => rust::declared(n, source).into_iter().collect(),
-                    Self::TypeScript | Self::Tsx => typescript::declared(n).into_iter().collect(),
-                    Self::Python => python::declared(n, source),
-                    Self::Cpp => cpp::declared(n, source),
-                    Self::Go => go::declared(n, source),
-                };
-                declared.into_iter().map(move |declared| (n, declared))
-            })
+        self.declarations_in(source, tree.root_node())
+    }
+
+    pub(crate) fn declarations_in(&self, source: &str, root: Node<'_>) -> Vec<Declaration> {
+        self.declaration_nodes(source, root)
             .map(|(n, declared)| {
                 let Declared {
                     name,
@@ -180,6 +173,22 @@ impl Language {
                 }
             })
             .collect()
+    }
+    pub(crate) fn declaration_nodes<'tree, 'source>(
+        self,
+        source: &'source str,
+        root: Node<'tree>,
+    ) -> impl Iterator<Item = (Node<'tree>, Declared<'tree>)> + use<'tree, 'source> {
+        nodes(root).into_iter().flat_map(move |n| {
+            let declared = match self {
+                Self::Rust => rust::declared(n, source).into_iter().collect(),
+                Self::TypeScript | Self::Tsx => typescript::declared(n).into_iter().collect(),
+                Self::Python => python::declared(n, source),
+                Self::Cpp => cpp::declared(n, source),
+                Self::Go => go::declared(n, source),
+            };
+            declared.into_iter().map(move |declared| (n, declared))
+        })
     }
 }
 

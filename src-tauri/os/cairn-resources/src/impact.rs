@@ -10,7 +10,8 @@ use cairn_core::projects::impact::{self, ImpactView};
 use cairn_core_base::run_context::project_id_by_key;
 use cairn_core_base::storage::LocalDb;
 use cairn_impact::{
-    preflight, BranchChange, Finding, Impact, ImpactRequest, ImpactedFile, Preflight,
+    changed_symbols, preflight, BranchChange, Finding, Impact, ImpactRequest, ImpactedFile,
+    Preflight, ReasonKind, MAX_SEED_SYMBOLS,
 };
 use serde::Serialize;
 
@@ -25,6 +26,7 @@ const HISTORY_LIMIT: Duration = Duration::from_secs(30);
 #[derive(Debug, PartialEq, Eq)]
 struct ImpactQuery {
     files: Option<Vec<String>>,
+    symbols: Vec<String>,
     to: Option<String>,
     limit: usize,
     json: bool,
@@ -34,6 +36,7 @@ struct ImpactQuery {
 fn parse_query(params: &[QueryParam], accepts_to: bool) -> Result<ImpactQuery, String> {
     let mut query = ImpactQuery {
         files: None,
+        symbols: Vec::new(),
         to: None,
         limit: DEFAULT_LIMIT,
         json: false,
@@ -56,6 +59,26 @@ fn parse_query(params: &[QueryParam], accepts_to: bool) -> Result<ImpactQuery, S
                     return Err("files= needs at least one repository path".to_string());
                 }
                 query.files = Some(files);
+            }
+            "symbols" => {
+                let names: Vec<_> = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .take(MAX_SEED_SYMBOLS + 1)
+                    .collect();
+                if names.len() > MAX_SEED_SYMBOLS {
+                    return Err(format!(
+                        "symbols= accepts at most {MAX_SEED_SYMBOLS} identifiers"
+                    ));
+                }
+                if names.is_empty() || names.iter().any(|name| {
+                    name.len() > 96 || !name.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
+                        || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                }) {
+                    return Err("symbols= needs comma-separated identifiers".into());
+                }
+                query.symbols = names.into_iter().map(str::to_owned).collect();
             }
             "to" | "branch" if accepts_to => {
                 if value.is_empty() {
@@ -102,9 +125,9 @@ fn parse_query(params: &[QueryParam], accepts_to: bool) -> Result<ImpactQuery, S
             "format" => return Err(format!("Invalid format '{value}'. Expected json.")),
             other => {
                 let accepted = if accepts_to {
-                    "files, to, limit, format"
+                    "files, symbols, to, limit, format"
                 } else {
-                    "files, limit, format"
+                    "files, symbols, limit, format"
                 };
                 return Err(format!(
                     "Unsupported query parameter '{other}' for impact; accepted: {accepted}"
@@ -159,7 +182,7 @@ pub(super) async fn read_project_impact(
 ) -> Result<String, String> {
     let query = parse_query(params, true)?;
     let project_id = project_id_by_key(db, project).await?;
-    let change = if query.to.is_none() && query.files.is_some() {
+    let change = if query.to.is_none() && (query.files.is_some() || !query.symbols.is_empty()) {
         None
     } else {
         Some(project_change(orch, request, project, &project_id, query.to.as_deref()).await?)
@@ -342,17 +365,19 @@ fn rank(
     change: Option<(Change, String)>,
     visible: &dyn Fn(&str) -> bool,
 ) -> Result<Answer, String> {
-    let changed: Option<BTreeSet<String>> = change
+    let limits = ObjectReadLimits::new(Some(128), None, None, HISTORY_LIMIT);
+    let changes = change
         .as_ref()
         .map(|(change, _)| {
-            let limits = ObjectReadLimits::new(Some(128), None, None, HISTORY_LIMIT);
             change
                 .store
                 .name_status(&change.base, &change.tip, &limits)
-                .map(|files| files.into_iter().map(|file| file.path).collect())
                 .map_err(|error| error.to_string())
         })
         .transpose()?;
+    let changed: Option<BTreeSet<&str>> = changes
+        .as_ref()
+        .map(|changes| changes.iter().map(|file| file.path.as_str()).collect());
     let mut unreadable = Vec::new();
     let mut not_in_change = Vec::new();
     let seeds: Vec<String> = match query.files {
@@ -363,7 +388,10 @@ fn rank(
             .filter_map(|path| {
                 if !visible(&path) {
                     unreadable.push(path);
-                } else if changed.as_ref().is_some_and(|files| !files.contains(&path)) {
+                } else if changed
+                    .as_ref()
+                    .is_some_and(|files| !files.contains(path.as_str()))
+                {
                     not_in_change.push(path);
                 } else {
                     return Some(path);
@@ -375,13 +403,28 @@ fn rank(
             .into_iter()
             .flatten()
             .filter(|path| visible(path))
+            .map(str::to_owned)
             .collect(),
+    };
+    let automatic_symbols = if let Some(((change, _), changes)) = change.as_ref().zip(changes) {
+        let named: BTreeSet<_> = seeds.iter().map(String::as_str).collect();
+        changed_symbols(
+            &change.store,
+            changes
+                .into_iter()
+                .filter(|edit| named.contains(edit.path.as_str())),
+            &limits,
+        )
+    } else {
+        Vec::new()
     };
     let Impact {
         files,
         missing,
         truncated,
     } = graph.query(&ImpactRequest {
+        changed_symbols: &automatic_symbols,
+        symbols: &query.symbols,
         seeds: &seeds,
         branch: change.as_ref().map(|(change, fork)| BranchChange {
             store: &change.store,
@@ -501,22 +544,30 @@ fn render(answer: &Answer) -> String {
         );
     }
     out.push_str("\n## Likely affected\n\n");
-    if answer.seeds.is_empty() {
-        out.push_str("Nothing was ranked, because no file was left to rank from.\n");
-    } else if answer.files.is_empty() {
-        out.push_str("The graph links no other file to these.\n");
+    if answer.files.is_empty() {
+        out.push_str("Nothing was ranked: no other file matched the seeds.\n");
     }
     for (index, file) in answer.files.iter().enumerate() {
         let reasons = file
             .reasons
             .iter()
             .map(|reason| {
+                if let (ReasonKind::SymbolRef, Some(symbol)) = (reason.kind, &reason.via) {
+                    return match &reason.from {
+                        Some(path) => format!("{}: `{symbol}` from `{path}`", reason.kind.label()),
+                        None => format!("{}: `{symbol}`", reason.kind.label()),
+                    };
+                }
                 let via = reason
                     .via
                     .as_ref()
                     .map(|via| format!(" via `{via}`"))
                     .unwrap_or_default();
-                format!("{} with `{}`{via}", reason.kind.label(), reason.from)
+                format!(
+                    "{} with `{}`{via}",
+                    reason.kind.label(),
+                    reason.from.as_deref().unwrap_or_default()
+                )
             })
             .collect::<Vec<_>>()
             .join("; ");

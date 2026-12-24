@@ -12,10 +12,11 @@ use crate::facts::{
     MAX_NAMES,
 };
 use crate::history;
+use crate::identifiers::IdentifierIndex;
 use crate::manifests::{is_cargo, is_go, is_manifest, Layout, Manifests};
 use crate::HISTORY_DAYS;
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const COMPRESSION: i32 = 3;
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +55,7 @@ pub struct ImpactGraph {
     pub(crate) stored: Stored,
     pub(crate) base: BaseGraph,
     pub(crate) history: History,
+    pub(crate) identifiers: IdentifierIndex,
     pub(crate) importers: HashMap<String, Vec<String>>,
 }
 
@@ -134,6 +136,7 @@ impl ImpactGraph {
             manifests,
             &targets,
             history::replayed(repo, commit)?,
+            None,
         )
     }
 
@@ -143,12 +146,16 @@ impl ImpactGraph {
             .name_status(&self.stored.commit, commit, &limits())
             .map_err(|error| error.to_string())?;
         let mut files = self.stored.files.clone();
+        let mut identifiers = self.identifiers.clone();
         let mut manifests = self.stored.manifests.clone();
         let mut targets = BTreeMap::new();
         let mut moved = Vec::new();
         let (mut cargo_changed, mut go_changed) = (false, false);
         for change in changes {
             let path = change.path;
+            if let Some(facts) = self.stored.files.get(&path) {
+                identifiers.remove(&path, facts);
+            }
             cargo_changed |= is_cargo(&path);
             go_changed |= is_go(&path);
             let now = change
@@ -204,7 +211,15 @@ impl ImpactGraph {
             &self.stored.commit,
             commit,
         )?;
-        Self::settle(repo, commit, files, manifests, &targets, replay)
+        Self::settle(
+            repo,
+            commit,
+            files,
+            manifests,
+            &targets,
+            replay,
+            Some(identifiers),
+        )
     }
 
     fn settle(
@@ -214,6 +229,7 @@ impl ImpactGraph {
         manifests: Manifests,
         targets: &[(String, Extract)],
         replay: Replay,
+        mut identifiers: Option<IdentifierIndex>,
     ) -> Result<Self, String> {
         let layout = Layout::new(&manifests);
         for extracted in extract(repo, &files, &manifests, &layout, targets)? {
@@ -221,9 +237,13 @@ impl ImpactGraph {
                 .get_mut(&extracted.path)
                 .ok_or_else(|| format!("extracted unknown file {}", extracted.path))?;
             facts.links = extracted.links;
-            if let Some((symbols, exported)) = extracted.symbols {
-                facts.symbols = symbols;
-                facts.exported = exported;
+            if let Some(names) = extracted.names {
+                facts.symbols = names.symbols;
+                facts.exported = names.exported;
+                facts.references = names.references;
+                if let Some(identifiers) = &mut identifiers {
+                    identifiers.insert(&extracted.path, facts);
+                }
             }
         }
         let stored = Stored {
@@ -231,10 +251,19 @@ impl ImpactGraph {
             files,
             manifests,
         };
-        Self::assemble(stored, Arc::new(replay))
+        Self::assemble_with_index(stored, Arc::new(replay), identifiers)
     }
 
+    #[cfg(test)]
     pub(crate) fn assemble(stored: Stored, replay: Arc<Replay>) -> Result<Self, String> {
+        Self::assemble_with_index(stored, replay, None)
+    }
+
+    fn assemble_with_index(
+        stored: Stored,
+        replay: Arc<Replay>,
+        identifiers: Option<IdentifierIndex>,
+    ) -> Result<Self, String> {
         let layout = Layout::new(&stored.manifests);
         let nodes = stored
             .files
@@ -247,12 +276,22 @@ impl ImpactGraph {
         }
         let base = BaseGraph::build(nodes, edges, &replay, Fusion::default())
             .map_err(|error| error.to_string())?;
-        Ok(Self::new(stored, base, History::Ready(replay)))
+        Ok(Self::new(stored, base, History::Ready(replay), identifiers))
     }
 
-    fn new(stored: Stored, base: BaseGraph, history: History) -> Self {
+    fn new(
+        stored: Stored,
+        base: BaseGraph,
+        history: History,
+        identifiers: Option<IdentifierIndex>,
+    ) -> Self {
+        let build_identifiers = identifiers.is_none();
+        let mut identifiers = identifiers.unwrap_or_default();
         let mut importers: HashMap<String, Vec<String>> = HashMap::new();
         for (path, facts) in &stored.files {
+            if build_identifiers {
+                identifiers.insert(path, facts);
+            }
             for link in &facts.links {
                 let into = importers.entry(link.to.clone()).or_default();
                 if into.last() != Some(path) {
@@ -265,6 +304,7 @@ impl ImpactGraph {
             base,
             history,
             importers,
+            identifiers,
         }
     }
 
@@ -330,6 +370,6 @@ impl ImpactGraph {
         let stored: Stored = serde_json::from_slice(part()).map_err(unreadable)?;
         let base: BaseGraph = serde_json::from_slice(part()).map_err(unreadable)?;
         let history = History::Encoded(Arc::new(part().to_vec()));
-        Ok(Self::new(stored, base, history))
+        Ok(Self::new(stored, base, history, None))
     }
 }

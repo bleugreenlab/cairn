@@ -789,6 +789,8 @@ impl Topology for OverlayView<'_> {
                 .filter(|&id| self.has(id, PRESENT))
                 .into_iter()
                 .collect(),
+            #[cfg(not(test))]
+            SeedKind::Symbol => return None,
             #[cfg(test)]
             SeedKind::Crate | SeedKind::Symbol => {
                 let listed = self.files.iter().filter(|(_, n)| match kind {

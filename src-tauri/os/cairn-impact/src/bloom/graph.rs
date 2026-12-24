@@ -66,7 +66,6 @@ pub enum SeedKind {
     File,
     #[cfg(test)]
     Crate,
-    #[cfg(test)]
     Symbol,
 }
 

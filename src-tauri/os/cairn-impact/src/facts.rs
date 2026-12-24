@@ -9,6 +9,7 @@ use crate::extract::{declarations, Snapshot};
 use cairn_codec::objects::{ObjectReadError, ObjectReadLimits, ObjectStore};
 use serde::{Deserialize, Serialize};
 
+use crate::identifiers::{source_names, SourceNames};
 use crate::manifests::{file_name, is_go, join_name, parent, Layout, Manifests};
 
 pub(crate) const MAX_WORKERS: usize = 4;
@@ -22,6 +23,7 @@ pub(crate) struct FileFacts {
     pub oid: String,
     pub symbols: Vec<String>,
     pub exported: Vec<String>,
+    pub references: Vec<String>,
     pub links: Vec<Link>,
 }
 
@@ -55,22 +57,6 @@ pub(crate) fn read_source(store: &ObjectStore, oid: &str) -> Result<Option<Vec<u
         Err(ObjectReadError::BlobLimitExceeded { .. }) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
-}
-
-pub(crate) fn symbols(path: &str, bytes: &[u8]) -> (Vec<String>, Vec<String>) {
-    let declared = declarations(path, bytes);
-    let exported = declared
-        .iter()
-        .filter(|declaration| declaration.exported)
-        .map(|declaration| declaration.name.clone())
-        .collect();
-    (
-        declared
-            .into_iter()
-            .map(|declaration| declaration.name)
-            .collect(),
-        exported,
-    )
 }
 
 pub(crate) fn altered(path: &str, old: &[u8], new: &[u8]) -> BTreeSet<String> {
@@ -219,7 +205,7 @@ pub(crate) enum Extract {
 
 pub(crate) struct Extracted {
     pub path: String,
-    pub symbols: Option<(Vec<String>, Vec<String>)>,
+    pub names: Option<SourceNames>,
     pub links: Vec<Link>,
 }
 
@@ -245,7 +231,7 @@ pub(crate) fn extract(
             for (path, wanted) in *chunk {
                 let bytes = read_source(&store, &files[path].oid)?.unwrap_or_default();
                 let symbols = match wanted {
-                    Extract::Everything => Some(symbols(path, &bytes)),
+                    Extract::Everything => Some(source_names(path, &bytes)),
                     Extract::LinksIf(mentions) if mentions.matches(&bytes) => None,
                     Extract::LinksIf(_) => continue,
                 };
@@ -262,7 +248,7 @@ pub(crate) fn extract(
                 out.push(Extracted {
                     links: found.remove(path).unwrap_or_default(),
                     path: path.clone(),
-                    symbols,
+                    names: symbols,
                 });
             }
         }

@@ -7,10 +7,14 @@ use cairn_codec::objects::ObjectStore;
 use serde::Serialize;
 
 use crate::facts::{
-    is_regular, limits, links, mentions_of, read_source, skeleton, symbols, Family, FileFacts,
-    Link, MAX_WORKERS,
+    is_regular, limits, links, mentions_of, read_source, skeleton, Family, FileFacts, Link,
+    MAX_WORKERS,
 };
 use crate::graph::{crate_edges, has_children, node, ImpactGraph};
+use crate::identifiers::{
+    source_names, useful, ChangedSymbol, IdentifierIndex, SourceNames, MAX_POSTINGS,
+    MAX_SEED_SYMBOLS,
+};
 use crate::manifests::{is_manifest, join_name, parent, Layout};
 
 const MAX_OVERLAY_FILES: usize = 400;
@@ -26,6 +30,8 @@ pub struct BranchChange<'a> {
 
 pub struct ImpactRequest<'a> {
     pub seeds: &'a [String],
+    pub symbols: &'a [String],
+    pub changed_symbols: &'a [ChangedSymbol],
     pub branch: Option<BranchChange<'a>>,
     pub limit: usize,
     pub visible: &'a dyn Fn(&str) -> bool,
@@ -49,7 +55,8 @@ pub struct ImpactedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Reason {
     pub kind: ReasonKind,
-    pub from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
 }
@@ -60,6 +67,7 @@ pub enum ReasonKind {
     CoChange,
     Import,
     NameOrTest,
+    SymbolRef,
 }
 
 impl ReasonKind {
@@ -67,6 +75,7 @@ impl ReasonKind {
         match self {
             Self::CoChange => "co-change",
             Self::Import => "import",
+            Self::SymbolRef => "symbol reference",
             Self::NameOrTest => "name or test link",
         }
     }
@@ -76,6 +85,8 @@ impl ReasonKind {
 pub(crate) struct Overlay {
     pub(crate) changes: BranchOverlay,
     pub(crate) links: HashMap<String, Vec<Link>>,
+    identifiers: IdentifierIndex,
+    replaced: BTreeSet<String>,
     former: BTreeSet<String>,
     added: BTreeSet<String>,
     truncated: bool,
@@ -88,7 +99,7 @@ impl ImpactGraph {
             Some(branch) => self.overlay(branch, &seeds)?,
             None => Overlay::default(),
         };
-        let (known, missing): (Vec<&str>, Vec<&str>) = seeds.into_iter().partition(|path| {
+        let (known, missing): (Vec<&str>, Vec<&str>) = seeds.iter().copied().partition(|path| {
             self.stored.files.contains_key(*path) || overlay.added.contains(*path)
         });
         let known: Vec<Seed> = known
@@ -99,9 +110,38 @@ impl ImpactGraph {
                 weight: 1.0,
             })
             .collect();
+        let symbols = request
+            .symbols
+            .iter()
+            .map(|name| (name, None, true))
+            .chain(
+                request
+                    .changed_symbols
+                    .iter()
+                    .filter(|symbol| (request.visible)(&symbol.path))
+                    .map(|symbol| (&symbol.name, Some(symbol.path.as_str()), symbol.declaration)),
+            )
+            .filter(|(name, _, _)| useful(name))
+            .map(|(name, origin, grounded)| {
+                (
+                    Seed {
+                        kind: SeedKind::Symbol,
+                        value: name.clone(),
+                        weight: 1.0,
+                    },
+                    origin,
+                    grounded,
+                )
+            });
+        // WHY: symbol postings are candidate results, not walk roots. Bloom excludes its roots.
+        let mut symbol_files = self.symbol_matches(&overlay, request, &seeds, symbols);
+        if !known.is_empty() {
+            symbol_files.truncate(request.limit.div_ceil(2));
+        }
         let mut files = Vec::new();
+        let remaining = request.limit.saturating_sub(symbol_files.len());
         let mut top_k = request.limit;
-        while !known.is_empty() {
+        while remaining > 0 && !known.is_empty() {
             let ranking = self
                 .base
                 .query_with_overlay(
@@ -117,24 +157,120 @@ impl ImpactGraph {
             files = ranking
                 .files
                 .into_iter()
-                .filter(|file| (request.visible)(&file.path))
-                .take(request.limit)
+                .filter(|file| {
+                    !symbol_files.iter().any(|hit| hit.path == file.path)
+                        && (request.visible)(&file.path)
+                })
+                .take(remaining)
                 .map(|file| ImpactedFile {
                     reasons: self.reasons(&overlay, &file.path, file.contributions, request),
                     path: file.path,
                     score: file.score,
                 })
                 .collect();
-            if exhausted || files.len() == request.limit {
+            if exhausted || files.len() == remaining {
                 break;
             }
             top_k = top_k.saturating_mul(4);
         }
+        let offset = files.first().map_or(0.0, |file| file.score);
+        for file in &mut symbol_files {
+            file.score += offset;
+        }
+        symbol_files.append(&mut files);
         Ok(Impact {
-            files,
+            files: symbol_files,
             missing: missing.into_iter().map(str::to_string).collect(),
             truncated: overlay.truncated,
         })
+    }
+
+    fn symbol_matches<'a>(
+        &self,
+        overlay: &Overlay,
+        request: &ImpactRequest<'_>,
+        edited: &BTreeSet<&str>,
+        symbols: impl Iterator<Item = (Seed, Option<&'a str>, bool)>,
+    ) -> Vec<ImpactedFile> {
+        let mut matches: HashMap<&str, (f64, Vec<(f64, Reason)>)> = HashMap::new();
+        let mut seen = BTreeSet::new();
+        for (
+            Seed {
+                kind,
+                value: name,
+                weight,
+            },
+            origin,
+            grounded,
+        ) in symbols
+        {
+            debug_assert!(matches!(kind, SeedKind::Symbol));
+            let base = self.identifiers.postings(&name);
+            let branch = overlay.identifiers.postings(&name);
+            if base.is_some_and(|paths| paths.len() > MAX_POSTINGS + overlay.replaced.len()) {
+                continue;
+            }
+            let paths: Vec<(&str, bool)> = base
+                .into_iter()
+                .flatten()
+                .filter(|(path, _)| !overlay.replaced.contains::<str>(path.as_ref()))
+                .chain(branch.into_iter().flatten())
+                .map(|(path, definition)| (path.as_ref(), *definition))
+                .take(MAX_POSTINGS + 1)
+                .collect();
+            if paths.len() > MAX_POSTINGS
+                || (!grounded
+                    && !paths
+                        .iter()
+                        .any(|(path, definition)| *definition && (request.visible)(path)))
+                || !seen.insert(name.clone())
+            {
+                continue;
+            }
+            if seen.len() > MAX_SEED_SYMBOLS {
+                break;
+            }
+            let weight = weight / paths.len().max(1) as f64;
+            for (path, definition) in paths {
+                if edited.contains(path) || !(request.visible)(path) {
+                    continue;
+                }
+                let (score, reasons) = matches.entry(path).or_default();
+                let weight = if definition { weight * 1.5 } else { weight };
+                *score += weight;
+                reasons.push((
+                    weight,
+                    Reason {
+                        kind: ReasonKind::SymbolRef,
+                        from: origin.map(str::to_owned),
+                        via: Some(name.clone()),
+                    },
+                ));
+            }
+        }
+        let mut ranked: Vec<_> = matches
+            .into_iter()
+            .map(|(path, (score, mut reasons))| {
+                reasons
+                    .sort_by(|(a, an), (b, bn)| b.total_cmp(a).then_with(|| an.via.cmp(&bn.via)));
+                ImpactedFile {
+                    path: path.into(),
+                    score,
+                    reasons: reasons
+                        .into_iter()
+                        .take(MAX_REASONS)
+                        .map(|(_, reason)| reason)
+                        .collect(),
+                }
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        ranked.truncate(request.limit);
+        ranked
     }
 
     fn reasons(
@@ -162,7 +298,7 @@ impl ImpactGraph {
             };
             let reason = Reason {
                 kind,
-                from: contribution.seed,
+                from: Some(contribution.seed),
                 via: contribution.via,
             };
             if !out.contains(&reason) {
@@ -317,9 +453,15 @@ impl ImpactGraph {
         for (path, oid) in &listed {
             snapshot.insert(path.clone(), read_source(store, oid)?.unwrap_or_default());
         }
+        let mut identifiers = IdentifierIndex::default();
+        let mut replaced = absent;
         let mut nodes = Vec::with_capacity(listed.len());
         let mut links = HashMap::with_capacity(listed.len());
         for (path, facts) in self.read_listed(&listed, &snapshot, &layout)? {
+            if base.get(path).is_none_or(|old| old.oid != facts.oid) {
+                identifiers.insert(path, &facts);
+                replaced.insert(path.clone());
+            }
             nodes.push(node(path, &facts, &layout));
             links.insert(path.clone(), facts.links);
         }
@@ -365,6 +507,8 @@ impl ImpactGraph {
                 structural,
             },
             links,
+            identifiers,
+            replaced,
             former,
             added,
             truncated,
@@ -387,17 +531,22 @@ impl ImpactGraph {
                     .files
                     .get(*path)
                     .filter(|facts| &facts.oid == *oid);
-                let (symbols, exported) = match known {
-                    Some(facts) => (facts.symbols.clone(), facts.exported.clone()),
-                    None => symbols(path, &snapshot[*path]),
+                let names = match known {
+                    Some(facts) => SourceNames {
+                        symbols: facts.symbols.clone(),
+                        exported: facts.exported.clone(),
+                        references: facts.references.clone(),
+                    },
+                    None => source_names(path, &snapshot[*path]),
                 };
                 let links = links([path.as_str()], snapshot, layout)
                     .remove(*path)
                     .unwrap_or_default();
                 let facts = FileFacts {
                     oid: (*oid).clone(),
-                    symbols,
-                    exported,
+                    symbols: names.symbols,
+                    exported: names.exported,
+                    references: names.references,
                     links,
                 };
                 out.push((*path, facts));

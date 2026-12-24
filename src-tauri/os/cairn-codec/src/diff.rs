@@ -785,6 +785,20 @@ fn ops_from_marks(changed_a: &[bool], changed_b: &[bool]) -> Vec<Op> {
     ops
 }
 
+pub fn changed_source_lines(old: &str, new: &str) -> (Vec<usize>, Vec<usize>) {
+    let (old, _) = split_lines(old);
+    let (new, _) = split_lines(new);
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    for op in align_ops(&old, &new) {
+        match op {
+            Op::Del(line) => before.push(line + 1),
+            Op::Ins(line) => after.push(line + 1),
+            Op::Equal(..) => {}
+        }
+    }
+    (before, after)
+}
+
 fn unified_hunks(old: &[u8], new: &[u8]) -> String {
     let old_text = String::from_utf8_lossy(old);
     let new_text = String::from_utf8_lossy(new);
