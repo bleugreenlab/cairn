@@ -53,6 +53,7 @@ fn collapse_envelope_text_extracts_run_text_and_drops_images() {
         items: Vec::new(),
         batch: None,
         handle: None,
+        timeout_summary: None,
     };
     let json = serde_json::to_string(&envelope).unwrap();
     assert_eq!(collapse_envelope_text(json), "=== look ===\nAX tree");

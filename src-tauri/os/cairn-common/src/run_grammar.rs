@@ -44,6 +44,16 @@ pub const RUN_ITEM_PAYLOAD_KEYS: &[&str] = &["args", "args_json"];
 
 const RETIRED_PLACEMENT_KEY: &str = "constraints";
 
+fn normalize_timeout(map: &mut Map<String, Value>, location: &str, findings: &mut Vec<String>) {
+    if let Some(value) = map.get_mut("timeout") {
+        match crate::duration::timeout_ms::<u32>(value) {
+            Ok(Some(ms)) => *value = Value::from(ms),
+            Ok(None) => {}
+            Err(error) => findings.push(format!("`{location}`: {error}")),
+        }
+    }
+}
+
 pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), String> {
     normalize_run_input_in(raw, ShorthandScope::Provisional)
 }
@@ -66,6 +76,7 @@ pub fn normalize_run_input_in(
     crate::run_admission::gather_admission(call, "", &mut adjustments, &mut findings);
     normalize_keys(call, &all_keys, "", &mut adjustments, &mut findings);
 
+    normalize_timeout(call, "timeout", &mut findings);
     let had_commands = call.get("commands").is_some_and(Value::is_array);
     let rerun = call.contains_key("from");
     if let Some(Value::Array(edits)) = call.get_mut("patch") {
@@ -133,6 +144,7 @@ pub fn normalize_run_input_in(
             .collect();
         crate::run_admission::gather_admission(item, &prefix, &mut adjustments, &mut findings);
         normalize_keys(item, &item_keys, &prefix, &mut adjustments, &mut findings);
+        normalize_timeout(item, &format!("{prefix}timeout"), &mut findings);
         let scoped_tool = item
             .get("target")
             .and_then(Value::as_str)

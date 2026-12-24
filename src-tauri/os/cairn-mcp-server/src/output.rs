@@ -1396,6 +1396,7 @@ mod tests {
             items: Vec::new(),
             batch: None,
             handle: None,
+            timeout_summary: None,
         };
         let serialized = serde_json::to_string(&envelope).unwrap();
         let parsed: RunBatchEnvelope = serde_json::from_str(&serialized).unwrap();

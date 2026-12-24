@@ -4731,7 +4731,9 @@ mod fenced_command_acceptance {
     #[tokio::test]
     async fn a_covered_request_carries_its_read_and_both_replies_name_it() {
         let orch = fixture().await;
-        let (mut request, _) = filed_with(&orch, act()).await;
+        let mut short = act();
+        short.timeout_ms = 900;
+        let (mut request, _) = filed_with(&orch, short).await;
         request.facts.as_mut().unwrap().document = json!({
             "executor": {"name": "studio"},
             "readAlternative": "cairn://logs?process=orch&date=2026-12-11",
@@ -4754,6 +4756,15 @@ mod fenced_command_acceptance {
         assert!(text.ends_with(&line), "{text}");
         let summary = wait::filed_summary(&filed, &[]);
         assert!(summary.ends_with(&line), "{summary}");
+        for reply in [text, summary] {
+            assert!(reply.contains("Timeout: 0.9 s"), "{reply}");
+            assert!(reply.contains("before it starts"), "{reply}");
+        }
+        let mut declined = filed.request;
+        declined.state = RequestState::Declined;
+        let outcome = wait::render_outcome(&declined);
+        assert!(outcome.contains("Timeout: 0.9 s"), "{outcome}");
+        assert!(outcome.contains("nothing ran"), "{outcome}");
     }
 
     async fn authorization_events(orch: &Orchestrator) -> i64 {

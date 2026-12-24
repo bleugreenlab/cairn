@@ -32,7 +32,7 @@ async fn scoped_tool_arguments_are_inert_through_public_and_js_runs_and_replay()
         ChangeMode::Create,
         json!({
             "description": "shell fixture",
-            "defaults": {"pinned_metrics": ["default_probe"]},
+            "defaults": {"pinned_metrics": ["default_probe"], "timeout": "90s"},
             "command": r#"test -z "${CAIRN_PARAM_FILE_ONLY+x}" &&
                           printf '%s\n' '{"phase":"probe","metrics":{"fixture":1}}' > "$CAIRN_BATCH_PROGRESS" &&
                           printf 'ENV<%s>\n' "$CAIRN_PARAM_SAMPLE" &&
@@ -87,6 +87,7 @@ async fn scoped_tool_arguments_are_inert_through_public_and_js_runs_and_replay()
     initial["pinned_metrics"] = json!(["fixture"]);
     let first = call(json!({"commands": [initial]})).await;
     assert_shell(&first);
+    assert!(first.contains("Timeout: 90 s"), "{first}");
     let pins = db
         .query_one(
             "SELECT pinned_metrics_json FROM run_batch_requests WHERE run_id = ?1 AND scoped_tool = 1",
@@ -144,7 +145,9 @@ async fn scoped_tool_arguments_are_inert_through_public_and_js_runs_and_replay()
         fresh.lines().any(|line| line == "changed tool body"),
         "{fresh}"
     );
-    assert_shell(&call(json!({"from": handle})).await);
+    let replay = call(json!({"from": handle, "timeout": "15m"})).await;
+    assert_shell(&replay);
+    assert!(replay.contains("Timeout: 15 min"), "{replay}");
     change(&orch, &caller, &shell, ChangeMode::Delete, json!({}))
         .await
         .unwrap();

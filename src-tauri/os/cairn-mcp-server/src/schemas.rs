@@ -257,8 +257,13 @@ pub struct RunInput {
     /// `interpreter`, or a `target`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<RunItemInput>,
-    /// Only with `from`: the timeout (ms) every re-run item gets.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Only with `from`: the timeout every re-run item gets (e.g. `"15m"`, `"90s"`, or integer milliseconds).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "cairn_common::duration::deserialize_timeout"
+    )]
+    #[schemars(with = "Option<WaitDurationInput>")]
     pub timeout: Option<u32>,
     /// Run items in input order instead of concurrently (default: false = parallel).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -345,7 +350,7 @@ pub struct RunItemInput {
     /// Short description of what this command does (5-10 words).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
-    /// Kill bound in milliseconds for this item, never a bound on the call: it ends there
+    /// Kill bound for this item, as a duration (`"15m"`, `"90s"`) or integer milliseconds. It ends there
     /// and reports what it produced. For a shell, code, or skill-script item the bound
     /// counts from when a machine is granted the batch, so preparing its cell (checkout,
     /// project setup) is charged to it and waiting in the queue is not. A batch's timeouts
@@ -355,7 +360,12 @@ pub struct RunItemInput {
     /// starting if its share is spent first. Omit it to let the item run to completion
     /// under the 6-hour ceiling, which also clamps a larger value. A REPL or decide item is
     /// capped at the 120-second window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "cairn_common::duration::deserialize_timeout"
+    )]
+    #[schemars(with = "Option<WaitDurationInput>")]
     pub timeout: Option<u32>,
     /// A `cairn://skills/<id>/scripts/<name>` target. Mutually exclusive with `command` and `code`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -514,6 +524,31 @@ pub struct RunItemPayloadInput {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_schema_and_typed_input_accept_duration_strings() {
+        let schema = serde_json::to_string(&schemars::schema_for!(super::RawRunInput)).unwrap();
+        assert!(schema.contains("WaitDurationInput"));
+        for (duration, millis) in [("15m", 900_000), ("90s", 90_000), ("900ms", 900)] {
+            let input: super::RunInput = serde_json::from_value(serde_json::json!({
+                "commands":[{"command":"true","timeout":duration}], "timeout":duration
+            }))
+            .unwrap();
+            assert_eq!(input.timeout, Some(millis));
+            assert_eq!(input.commands[0].timeout, Some(millis));
+        }
+        for timeout in [
+            serde_json::json!("90"),
+            serde_json::json!(0.5),
+            serde_json::json!([]),
+            serde_json::json!("50d"),
+        ] {
+            assert!(serde_json::from_value::<super::RunInput>(
+                serde_json::json!({"timeout":timeout})
+            )
+            .is_err());
+        }
+    }
+
     use super::*;
     use crate::test_support::run_input;
 

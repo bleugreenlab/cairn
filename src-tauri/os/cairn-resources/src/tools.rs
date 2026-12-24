@@ -143,20 +143,37 @@ pub(crate) async fn mutate(
         }
         return Ok(format!("Would update {}", address.resource.to_uri()));
     }
-    let verb = match item.mode {
+    let (verb, timeout) = match item.mode {
         ChangeMode::Create => {
-            address.create(&db, caller, fields()?).await?;
-            "Created"
+            let row = address.create(&db, caller, fields()?).await?;
+            (
+                "Created",
+                row.definition
+                    .pointer("/defaults/timeout")
+                    .and_then(Value::as_u64),
+            )
         }
         ChangeMode::Patch => {
-            address.patch(&db, caller, fields()?).await?;
-            "Updated"
+            let row = address.patch(&db, caller, fields()?).await?;
+            (
+                "Updated",
+                row.definition
+                    .pointer("/defaults/timeout")
+                    .and_then(Value::as_u64),
+            )
         }
         ChangeMode::Delete => {
             address.delete(&db, caller).await?;
-            "Deleted"
+            ("Deleted", None)
         }
         _ => return Err("Expected create, patch or delete".into()),
     };
-    Ok(format!("{verb} {}", address.resource.to_uri()))
+    let mut text = format!("{verb} {}", address.resource.to_uri());
+    if let Some(timeout) = timeout {
+        text.push_str(&format!(
+            "\nDefault timeout: {}.",
+            cairn_common::duration::format_timeout_ms(timeout)
+        ));
+    }
+    Ok(text)
 }

@@ -833,10 +833,16 @@ async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Resul
         }
         (None, Some(CairnResource::Issue { project, .. })) => {
             let issue_db = orch.db.for_project(&project).await;
-            let content = format!(
+            let mut content = format!(
                 "Operator request {}. Read the request for its decision and report.",
                 request_uri(orch, intent).await?
             );
+            if let Some(request) = requests::get_request(&orch.db.local, &intent.request_id)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                content = super::wait::with_timeout(content, &request, true);
+            }
             let issue_id = deliver_issue_notice(
                 &issue_db,
                 destination,

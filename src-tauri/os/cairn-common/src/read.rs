@@ -608,6 +608,8 @@ pub struct RunBatchEnvelope {
     pub batch: Option<RunItemStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<BatchHandle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -630,6 +632,14 @@ impl BatchHandle {
     }
 }
 
+pub fn append_run_timeout(text: &mut String, timeout: Option<&str>) {
+    if let Some(timeout) = timeout {
+        text.push_str("\n\n<run-timeout>\n");
+        text.push_str(timeout);
+        text.push_str("\n</run-timeout>");
+    }
+}
+
 impl RunBatchEnvelope {
     pub fn text(text: String) -> Self {
         Self {
@@ -641,15 +651,17 @@ impl RunBatchEnvelope {
             items: Vec::new(),
             batch: None,
             handle: None,
+            timeout_summary: None,
         }
     }
 
     pub fn presented(self) -> (String, Vec<ImageBlock>) {
-        let Some(handle) = self.handle else {
-            return (self.text, self.images);
-        };
-        let mut anchored = AnchoredText::new(self.text, self.images);
-        anchored.prepend(&format!("{}\n", handle.line()));
+        let mut text = self.text;
+        append_run_timeout(&mut text, self.timeout_summary.as_deref());
+        let mut anchored = AnchoredText::new(text, self.images);
+        if let Some(handle) = self.handle {
+            anchored.prepend(&format!("{}\n", handle.line()));
+        }
         anchored.into_parts()
     }
 

@@ -75,6 +75,17 @@ pub fn declared_need(
 // WHY: judged from the raw payload because a procedure invocation expands on the
 // host into a stored batch the client never sees.
 pub fn declared_need_of_payload(payload: &serde_json::Value) -> Option<Duration> {
+    let normalized;
+    let payload = if payload.get("timeout").is_some()
+        || !payload
+            .get("commands")
+            .is_some_and(serde_json::Value::is_array)
+    {
+        normalized = crate::run_grammar::normalize_run_input(payload).ok()?.0;
+        &normalized
+    } else {
+        payload
+    };
     let commands = payload.get("commands")?.as_array()?;
     let sequential = payload
         .get("sequential")
@@ -84,8 +95,10 @@ pub fn declared_need_of_payload(payload: &serde_json::Value) -> Option<Duration>
         .iter()
         .map(|item| {
             let timeout_ms = match item.get("timeout") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(value) => Some(value.as_u64()?),
+                None => None,
+                Some(value) => crate::duration::timeout_ms::<u32>(value)
+                    .ok()?
+                    .map(u64::from),
             };
             Some(DeclaredItem {
                 timeout_ms,
@@ -234,12 +247,7 @@ pub fn validate_run_pins(
     if repl {
         return Err("REPL items do not report batch progress".into());
     }
-    let skill_script = match target.and_then(parse_uri) {
-        Some(CairnResource::Skill { path, .. } | CairnResource::ProjectSkill { path, .. }) => {
-            path.len() >= 2 && path[0] == "scripts"
-        }
-        _ => false,
-    };
+    let skill_script = is_skill_script(target);
     let scoped_tool = target.is_some_and(crate::run_admission::is_scoped_tool_target);
     if !(skill_script || scoped_tool || process && target.is_none()) {
         return Err(
@@ -248,6 +256,15 @@ pub fn validate_run_pins(
         );
     }
     crate::batch_progress::validate_pinned_metrics(pins).map(Some)
+}
+
+pub fn is_skill_script(target: Option<&str>) -> bool {
+    match target.and_then(parse_uri) {
+        Some(CairnResource::Skill { path, .. } | CairnResource::ProjectSkill { path, .. }) => {
+            path.len() >= 2 && path[0] == "scripts"
+        }
+        _ => false,
+    }
 }
 
 pub fn is_host_clamped_item(repl: bool, target: Option<&str>) -> bool {
@@ -261,6 +278,42 @@ pub fn is_host_clamped_item(repl: bool, target: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn duration_spelling_preserves_the_declared_window_and_caps() {
+        for (written, ms) in [
+            ("15m", 900_000),
+            ("90s", 90_000),
+            ("900ms", 900),
+            ("1d", 86_400_000),
+        ] {
+            assert_eq!(
+                need(json!({"commands":[{"command":"true","timeout":written}]})),
+                need(json!({"commands":[{"command":"true","timeout":ms}]}))
+            );
+        }
+        assert_eq!(
+            need(json!({"commands":[{"command":"true"}],"timeout":"15m"})),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(
+            need(
+                json!({"sequential":true,"commands":[{"command":"true","timeout":"900ms"},{"target":"cairn://models/embed","timeout":"15m"}]})
+            ),
+            Some(Duration::from_millis(120_900))
+        );
+        for value in [
+            json!("900"),
+            json!("1.5s"),
+            json!(1.5),
+            json!(true),
+            json!(-1),
+            json!("18446744073709551615d"),
+            json!("50d"),
+        ] {
+            assert!(need(json!({"commands":[{"command":"true","timeout":value}]})).is_none());
+        }
+    }
 
     fn need(payload: serde_json::Value) -> Option<Duration> {
         declared_need_of_payload(&payload)

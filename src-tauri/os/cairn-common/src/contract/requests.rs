@@ -26,7 +26,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
         optional: &[
             KeySpec::new("command", KeyType::Str, "fenced_command: the exact bash command, run once in the operator's shell; its output returns to this call"),
             KeySpec::new("cwd", KeyType::Str, "fenced_command: directory inside your checkout, default its root; a directory elsewhere becomes a leading cd"),
-            KeySpec::new("timeout", KeyType::Int, "fenced_command: ms; default and ceiling are the run batch ceiling"),
+            KeySpec::new("timeout", KeyType::Duration, "fenced_command: duration string (e.g. \"15m\" or \"90s\") or integer milliseconds; default and ceiling are the run batch ceiling"),
             KeySpec::new("executor", KeyType::Str, "fenced_command or grant: executor public name; default the operator's desktop machine"),
             KeySpec::new("sandbox", KeyType::Str, "fenced_command: \"none\" to run with no sandbox, for a tool that refuses inside any sandbox (Apple log, ps, sudo, tccutil). Omitted, Cairn retries once with none if the tool refuses, from the start, so it can take up to twice the timeout"),
             KeySpec::new("declared", KeyType::Str, "fenced_command: a project-declared approved command by name, instead of command"),
@@ -49,7 +49,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
         ],
         authority: Authority::Anyone,
         label: "file or join an operator request",
-        example: r#"write({changes:[{target:"cairn://requests",mode:"append",payload:{kind:"fenced_command",command:"gh auth status",rationale:"Check which account gh is signed in as"}}]})"#,
+        example: r#"write({changes:[{target:"cairn://requests",mode:"append",payload:{kind:"fenced_command",command:"gh auth status",rationale:"Check which account gh is signed in as",timeout:"90s"}}]})"#,
     }],
 };
 

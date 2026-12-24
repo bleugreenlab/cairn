@@ -26,6 +26,10 @@ pub struct ToolDefinition {
 pub struct ToolDefaults {
     pub executor: Option<ExecutorSelector>,
     pub grants: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "cairn_common::duration::deserialize_timeout"
+    )]
     pub timeout: Option<u32>,
     pub admission: Option<RunAdmission>,
     pub pinned_metrics: Option<Vec<String>>,
@@ -163,7 +167,7 @@ mod tests {
         let tool = ToolDefinition::parse(fields(json!({
             "description": "A test tool",
             "command": "true",
-            "defaults": {"timeout": 1000, "grants": [], "admission": {"memory": "1GiB"}}
+            "defaults": {"timeout": "1s", "grants": [], "admission": {"memory": "1GiB"}}
         })))
         .unwrap();
         let revised = tool

@@ -65,12 +65,32 @@ fn all_adjustments(filed: &FiledOperatorRequest, parsed: &[Adjustment]) -> Vec<A
     parsed.iter().chain(&filed.adjustments).cloned().collect()
 }
 
+pub fn fenced_timeout_line(timeout_ms: u64, filing: bool) -> String {
+    let timeout = cairn_common::duration::format_timeout_ms(timeout_ms);
+    let mut line = format!("Timeout: {timeout}.");
+    if filing && timeout_ms < 10_000 {
+        line.push_str(" Cell preparation counts toward this timeout; the command may time out before it starts.");
+    }
+    line
+}
+
+pub(super) fn with_timeout(mut text: String, request: &OperatorRequest, filing: bool) -> String {
+    if request.kind == RequestKind::FencedCommand {
+        if let Ok(act) = super::fenced_command::decode_act(request.target.as_deref()) {
+            text.push('\n');
+            text.push_str(&fenced_timeout_line(act.timeout_ms, filing));
+        }
+    }
+    text
+}
+
 pub fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> String {
     let mut summary = format!(
         "{} operator request {}",
         if filed.created { "Filed" } else { "Joined" },
         filed.request.uri
     );
+    summary = with_timeout(summary, &filed.request, true);
     if let Some(line) = super::fenced_command::read_alternative::reply_line(&filed.request) {
         summary.push('\n');
         summary.push_str(&line);
@@ -126,18 +146,8 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
                         .and_then(|facts| facts.document.pointer("/alone/sentence"))
                         .and_then(Value::as_str)
                         .map(|sentence| {
-                            let limit = super::fenced_command::decode_act(request.target.as_deref())
-                                .map(|act| {
-                                    format!(
-                                        " It can hold it for up to its {} timeout.",
-                                        cairn_core_base::duration::human_duration(
-                                            act.timeout_ms
-                                        )
-                                    )
-                                })
-                                .unwrap_or_default();
                             format!(
-                                ". {sentence}{limit} {}",
+                                ". {sentence} {}",
                                 super::fenced_command::ALONE_WAY_OUT
                                     .trim_end_matches('.')
                             )
@@ -186,7 +196,7 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
         ),
         _ => format!("it has already settled; read {uri} for its outcome."),
     };
-    let mut text = format!("{head}: {body}");
+    let mut text = with_timeout(format!("{head}: {body}"), request, true);
     if let Some(line) = super::fenced_command::read_alternative::reply_line(request) {
         text.push('\n');
         text.push_str(&line);
@@ -554,15 +564,19 @@ async fn not_waiting(
     {
         log::warn!("{uri} could not hand its outcome back to a wake: {error}");
     }
-    super::scrub_text(format!(
-        "Operator request {uri} was filed, but this call could not wait for it ({why}). A withdrawal is reported passively; any other outcome wakes {} when it settles.",
-        filed.wake_destination
+    super::scrub_text(with_timeout(
+        format!(
+            "Operator request {uri} was filed, but this call could not wait for it ({why}). A withdrawal is reported passively; any other outcome wakes {} when it settles.",
+            filed.wake_destination
+        ),
+        &filed.request,
+        true,
     ))
 }
 
 fn scrubbed_outcome(request: &OperatorRequest, contribution_id: Option<&str>) -> String {
     if let Some(withdrawal) = contribution_withdrawal(request, contribution_id) {
-        return render_withdrawal(&request.uri, withdrawal);
+        return with_timeout(render_withdrawal(&request.uri, withdrawal), request, false);
     }
     super::scrub_text(render_outcome(request))
 }
@@ -580,6 +594,10 @@ pub(crate) fn render_withdrawal(uri: &str, withdrawal: &RequestWithdrawal) -> St
 }
 
 pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
+    with_timeout(render_outcome_body(request), request, false)
+}
+
+fn render_outcome_body(request: &OperatorRequest) -> String {
     let uri = &request.uri;
     if let Some(report) = request
         .report

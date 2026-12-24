@@ -1397,6 +1397,7 @@ mod tests {
             items: Vec::new(),
             batch: None,
             handle: None,
+            timeout_summary: None,
         }
     }
 

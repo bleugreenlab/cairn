@@ -206,7 +206,7 @@ fn covers_by_text(command: &str, scope: &ReadScope<'_>) -> Option<ReadAlternativ
 
 pub fn served_reply(uri: &str, content: &str) -> String {
     format!(
-        "Nothing was filed: `{uri}` answers this from Cairn's own records, so the operator was not asked. They list the pull requests Cairn opened or bound for this project, with Cairn's state (merged where GitHub says closed). For a pull request Cairn has no record of, file the request again with --search or another option the listing lacks.\n\n{content}"
+        "Nothing was filed: `{uri}` answers this from Cairn's own records, so the operator was not asked. No command ran and no execution timeout applied. The records list the pull requests Cairn opened or bound for this project, with Cairn's state (merged where GitHub says closed). For a pull request Cairn has no record of, file the request again with --search or another option the listing lacks.\n\n{content}"
     )
 }
 

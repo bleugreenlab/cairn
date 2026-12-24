@@ -27,6 +27,7 @@ pub mod delivery;
 pub mod desktop_protocol;
 pub mod dev_instance_home;
 pub mod dev_instance_protocol;
+pub mod duration;
 pub mod executor_generation;
 pub mod executor_paths;
 pub mod executor_protocol;

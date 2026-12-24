@@ -1,4 +1,4 @@
-pub use cairn_domain::parse_duration_ms;
+pub use cairn_common::duration::parse_duration_ms;
 
 pub fn human_duration(ms: u64) -> String {
     let seconds = ms / 1_000;

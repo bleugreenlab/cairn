@@ -35,7 +35,7 @@ async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
         &orch,
         &cwd,
         run_id,
-        json!({"kind":"fenced_command","command":"echo hi-from-direct-run","rationale":"probe","executor":EXECUTOR}),
+        json!({"kind":"fenced_command","command":"echo hi-from-direct-run","rationale":"probe","executor":EXECUTOR,"timeout":"90s"}),
     )
     .await;
     for said in [
@@ -45,6 +45,7 @@ async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
         "executor:{name:",
         "your fence is `allow`",
         "hi-from-direct-run",
+        "Timeout: 90 s",
     ] {
         assert!(report.contains(said), "{said}: {report}");
     }
@@ -54,7 +55,7 @@ async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
         &orch,
         &cwd,
         run_id,
-        json!({"kind":"fenced_command","command":"echo unreachable","cwd":"no-such-dir","rationale":"probe","executor":EXECUTOR}),
+        json!({"kind":"fenced_command","command":"echo unreachable","cwd":"no-such-dir","rationale":"probe","executor":EXECUTOR,"timeout":"15m"}),
     )
     .await;
     let parsed: Value = serde_json::from_str(&report).unwrap();
@@ -64,6 +65,7 @@ async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
         "{report}"
     );
     assert!(report.contains("Exit code"), "{report}");
+    assert!(report.contains("Timeout: 15 min"), "{report}");
     assert!(!report.contains("\nunreachable"), "{report}");
 
     let report = file(
@@ -84,11 +86,12 @@ async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
 async fn wait_false_answers_with_the_batch_handle_at_once() {
     let run_id = "direct-run-nowait";
     let (_temp, db, orch, cwd) = setup(run_id).await;
+    let mut settlements = cairn_core::internal::runs::batches::detached::subscribe_settlements();
     let report = file(
         &orch,
         &cwd,
         run_id,
-        json!({"kind":"fenced_command","command":"echo later","rationale":"probe","executor":EXECUTOR,"wait":false}),
+        json!({"kind":"fenced_command","command":"echo later","rationale":"probe","executor":EXECUTOR,"wait":false,"timeout":"15m"}),
     )
     .await;
     assert!(report.contains("Ran directly through `run` on"), "{report}");
@@ -101,6 +104,7 @@ async fn wait_false_answers_with_the_batch_handle_at_once() {
     assert_eq!(data["ranBy"], "run", "{report}");
     assert_eq!(data["posture"], "fence_allow", "{report}");
     assert!(data["batch"].is_string(), "{report}");
+    assert!(report.contains("Timeout: 15 min"), "{report}");
     assert_eq!(
         count(
             &db,
@@ -112,6 +116,25 @@ async fn wait_false_answers_with_the_batch_handle_at_once() {
     );
     assert_eq!(count(&db, "SELECT COUNT(*) FROM agent_waits").await, 0);
     assert_eq!(requests_filed(&db).await, 0, "{report}");
+
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if let Some(output) = db
+                .query_text(
+                    "SELECT output FROM run_batch_detached WHERE reason = 'its run request was filed with wait:false' AND settled_ms IS NOT NULL",
+                    (),
+                )
+                .await
+                .unwrap()
+            {
+                break output;
+            }
+            settlements.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the detached fixture settles");
+    assert!(settled.contains("Timeout: 15 min"), "{settled}");
 }
 
 async fn reached_filing(db: &cairn_core_base::storage::LocalDb, report: &str) -> bool {
@@ -129,11 +152,15 @@ async fn a_sandbox_none_declared_or_fenced_filing_is_filed_as_before() {
         &orch,
         &cwd,
         run_id,
-        json!({"kind":"fenced_command","command":"echo hi","sandbox":"none","rationale":"probe","executor":EXECUTOR,"wait":false}),
+        json!({"kind":"fenced_command","command":"echo hi","sandbox":"none","rationale":"probe","executor":EXECUTOR,"wait":false,"timeout":"900ms"}),
     )
     .await;
     assert!(!report.contains("Ran directly"), "{report}");
     assert!(reached_filing(&db, &report).await, "{report}");
+    if requests_filed(&db).await == 1 {
+        assert!(report.contains("Timeout: 0.9 s"), "{report}");
+        assert!(report.contains("before it starts"), "{report}");
+    }
 
     let report = file(
         &orch,

@@ -180,6 +180,7 @@ fn js_run_result(
         "succeeded": succeeded,
         "handle": handle,
         "text": envelope.text,
+        "timeoutSummary": envelope.timeout_summary,
         "items": envelope.items,
         "batch": envelope.batch,
         "data": envelope.data,
@@ -532,6 +533,18 @@ mod tests {
     use super::*;
     use cairn_common::protocol::{CallbackRequest, DispatchOrigin};
     use serde_json::json;
+
+    #[test]
+    fn a_cell_receives_the_timeout_separately_from_run_output() {
+        for detached in [None, Some("cairn:~/batches/5".to_owned())] {
+            let mut envelope = cairn_common::read::RunBatchEnvelope::text("output".into());
+            envelope.timeout_summary = Some("Timeout: 0.9 s.".into());
+            let result = js_run_result(envelope, detached).unwrap();
+            let json = crate::js_cell::to_json(result).unwrap();
+            assert_eq!(json["text"], "output");
+            assert_eq!(json["timeoutSummary"], "Timeout: 0.9 s.");
+        }
+    }
 
     #[test]
     fn child_uses_parent_authority_not_provider_correlation_or_payload_metadata() {

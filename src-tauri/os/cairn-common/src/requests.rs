@@ -258,7 +258,7 @@ pub struct FencedCommandTarget {
     pub command: String,
     #[serde(default)]
     pub cwd: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::duration::deserialize_timeout")]
     pub timeout: Option<u64>,
     #[serde(default)]
     pub sandbox: Option<FencedCommandSandbox>,

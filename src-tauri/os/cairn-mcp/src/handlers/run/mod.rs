@@ -1587,6 +1587,81 @@ fn declared_items(
         })
 }
 
+fn timeout_summary(payload: &RunPayload) -> String {
+    use cairn_common::duration::format_timeout_ms;
+    use cairn_common::run_contract::{declared_need, RUN_GRACE_WINDOW_MS};
+
+    let mut lines = Vec::new();
+    let mut tree_bound = true;
+    let mut short_tree_bound = false;
+    let items = declared_items(payload);
+    for (index, (item, declared)) in payload.commands.iter().zip(items).enumerate() {
+        let is_tree = item.repl.is_none()
+            && (item.command.is_some()
+                || item.code.is_some()
+                || cairn_common::run_contract::is_skill_script(item.target.as_deref()));
+        tree_bound &= is_tree;
+        let Some(requested) = declared
+            .timeout_ms
+            .or_else(|| is_tree.then_some(u64::from(RUN_BATCH_CEILING_MS)))
+        else {
+            continue;
+        };
+        let cap = if declared.host_clamped {
+            RUN_GRACE_WINDOW_MS
+        } else {
+            u64::from(RUN_BATCH_CEILING_MS)
+        };
+        let effective = requested.min(cap);
+        short_tree_bound |= is_tree && effective < 10_000;
+        let label = if payload.commands.len() == 1 {
+            "Timeout".into()
+        } else {
+            format!("Item {} timeout", index + 1)
+        };
+        let effective_text = format_timeout_ms(effective);
+        if effective < requested {
+            lines.push(format!(
+                "{label}: {effective_text} (capped from {}).",
+                format_timeout_ms(requested)
+            ));
+        } else {
+            lines.push(format!("{label}: {effective_text}."));
+        }
+    }
+    if tree_bound && !lines.is_empty() {
+        let queue = declared_need(declared_items(payload), payload.sequential.unwrap_or(false))
+            .map_or(u64::from(RUN_BATCH_CEILING_MS), |need| {
+                need.as_millis() as u64
+            });
+        if payload.commands.len() > 1 || short_tree_bound {
+            lines.push(format!(
+                "Batch queue wait limit: {}.",
+                format_timeout_ms(queue)
+            ));
+        }
+    }
+    if short_tree_bound {
+        lines.push("Cell preparation counts toward the item timeout; the command may time out before it starts.".into());
+    }
+    lines.join("\n")
+}
+
+fn append_timeout_summary(reply: String, summary: &str) -> String {
+    if summary.is_empty() {
+        return reply;
+    }
+    let Ok(mut envelope) = serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&reply)
+    else {
+        return reply;
+    };
+    if is_suspension_marker(&envelope.text) {
+        return reply;
+    }
+    envelope.timeout_summary = Some(summary.to_owned());
+    serde_json::to_string(&envelope).expect("run envelope serializes")
+}
+
 fn batch_ceiling_horizon_unix_ms() -> u64 {
     cairn_fleet::unix_time_ms().saturating_add(RUN_BATCH_CEILING.as_millis() as u64)
 }
@@ -1769,6 +1844,7 @@ fn reply_envelope(reply: String) -> cairn_common::read::RunBatchEnvelope {
         items: Vec::new(),
         batch: None,
         handle: None,
+        timeout_summary: None,
     })
 }
 
@@ -2470,11 +2546,7 @@ async fn handle_normalized_run(
     let inline = nested.and_then(|nested| nested.inline);
     let deadlines = match inline {
         Some(inline) => CallDeadlines::inline_child(arrival, inline.deadline()),
-        None => CallDeadlines::for_batch(
-            arrival,
-            request,
-            expanded.as_ref().unwrap_or(&request.payload),
-        ),
+        None => CallDeadlines::for_batch(arrival, request, expanded.as_ref()),
     };
     // WHY: a cell's child has no transport to retry a lost answer, and a cell that repeats a
     // batch means to.
@@ -2557,6 +2629,8 @@ async fn handle_normalized_run(
     let (task_orch, task_request, task_control) =
         (orch.clone(), execution_request, control.clone());
     let (task_adjustments, task_line) = (adjustments.clone(), line.clone());
+    let summary = timeout_summary(&payload);
+    let resume_summary = summary.clone();
     log::info!(
         "run batch {} starts for run {}",
         control.request_id,
@@ -2590,6 +2664,7 @@ async fn handle_normalized_run(
                 refusal,
             );
         }
+        let envelope = append_timeout_summary(envelope, &resume_summary);
         let mut answer = BatchAnswer::from_envelope(envelope);
         if let Some(call) = &recorded_call {
             call.settle_from(&answer.envelope).await;
@@ -2599,6 +2674,10 @@ async fn handle_normalized_run(
         if !answer.item_suspended {
             answer.resume_text =
                 cairn_common::adjustment::with_summary(answer.resume_text, &task_adjustments);
+            cairn_common::read::append_run_timeout(
+                &mut answer.resume_text,
+                (!resume_summary.is_empty()).then_some(resume_summary.as_str()),
+            );
             answer.handle_line = task_line
                 .as_ref()
                 .map(cairn_common::read::BatchHandle::line);
@@ -2627,7 +2706,7 @@ async fn handle_normalized_run(
             let _ = nested.detached.set(control.handle());
         }
     }
-    reply
+    append_timeout_summary(reply, &summary)
 }
 
 // WHY: a page never runs python through uv, which would add its binary, cache and
@@ -5069,13 +5148,13 @@ pub struct CallDeadlines {
 impl CallDeadlines {
     #[cfg(any(test, feature = "test-utils"))]
     fn for_request(arrival: tokio::time::Instant, request: &McpCallbackRequest) -> Self {
-        Self::for_batch(arrival, request, &request.payload)
+        Self::for_batch(arrival, request, None)
     }
 
     fn for_batch(
         arrival: tokio::time::Instant,
         request: &McpCallbackRequest,
-        runs: &serde_json::Value,
+        expanded: Option<&serde_json::Value>,
     ) -> Self {
         use cairn_common::callback_contract::{
             effective_answer_bound, run_work_window, HostAnswerBound,
@@ -5084,11 +5163,18 @@ impl CallDeadlines {
             HostAnswerBound::Bounded(bound) => bound,
             HostAnswerBound::Unbounded => RUN_BATCH_CEILING,
         };
-        let need = run_work_window(runs);
+        let need = run_work_window(expanded.unwrap_or(&request.payload));
+        let grace = run_grace_window();
+        let reserve = answer_reserve();
+        let bound = if expanded.is_some() && request.is_model_facing() {
+            bound.min(need.max(grace).saturating_add(reserve))
+        } else {
+            bound
+        };
         Self::new(
             arrival,
-            run_grace_window(),
-            answer_reserve(),
+            grace,
+            reserve,
             bound,
             (need > RUN_GRACE_WINDOW).then_some(need),
         )
@@ -7710,6 +7796,86 @@ mod tests {
             room_wait_horizon_unix_ms(Some(std::time::Duration::from_millis(1)), now + 60_000);
         assert!(declared < now + 60_000, "{declared}");
     }
+    #[test]
+    fn short_timeouts_and_host_caps_are_visible_without_changing_the_envelope_verdict() {
+        let shell_payload =
+            payload(serde_json::json!({"commands":[{"command":"true","timeout":900}]}));
+        let summary = timeout_summary(&shell_payload);
+        let failure = RunFailure::NotExecuted("test failure".into()).envelope();
+        let before = reply_envelope(failure.clone());
+        let after = reply_envelope(append_timeout_summary(failure, &summary));
+        assert_eq!(after.is_error(), before.is_error());
+        assert_eq!(after.text, before.text);
+        let (shown, _) = after.presented();
+        assert!(shown.contains("0.9 s"));
+        assert!(shown.contains("before it starts"));
+        let marker = run_envelope(RUN_BATCH_SUSPENDED_MARKER.to_owned(), Vec::new());
+        assert_eq!(append_timeout_summary(marker.clone(), &summary), marker);
+
+        let capped = timeout_summary(&self::payload(
+            serde_json::json!({"commands":[{"target":"cairn://models/embed","timeout":900_000}]}),
+        ));
+        assert!(capped.contains("2 min"));
+        let skill = payload(serde_json::json!({"commands":[{
+            "target":"cairn://p/cairn/skills/demo/scripts/check.sh","timeout":900
+        }]}));
+        let summary = timeout_summary(&skill);
+        assert!(summary.contains("Batch queue wait limit: 0.9 s"));
+        assert!(summary.contains("before it starts"));
+    }
+
+    #[test]
+    fn expanded_calls_size_transport_for_unknown_input_but_bound_the_codex_answer() {
+        use cairn_common::callback_contract::{stated_answer_bound_ms, LONGEST_RUN_ANSWER_BOUND};
+
+        for sent in [
+            serde_json::json!({"from":"cairn:~/batches/1"}),
+            serde_json::json!({"commands":[{"target":"cairn:~/tools/build"}]}),
+        ] {
+            let mut request = McpCallbackRequest {
+                tool: "run".into(),
+                payload: sent,
+                ..Default::default()
+            };
+            cairn_common::protocol::stamp_callback_origin(
+                &mut request.payload,
+                cairn_common::protocol::MODEL_FACING_ORIGIN,
+            );
+            request.answer_bound_ms = stated_answer_bound_ms(&request);
+            assert_eq!(
+                request.answer_bound_ms,
+                Some(LONGEST_RUN_ANSWER_BOUND.as_millis() as u64)
+            );
+            for (timeout, seconds) in [
+                (serde_json::Value::Null, 120),
+                (serde_json::json!(900_000), 900),
+            ] {
+                let expanded =
+                    serde_json::json!({"commands":[{"command":"true","timeout":timeout}]});
+                let arrival = tokio::time::Instant::now();
+                let deadlines = CallDeadlines::for_batch(arrival, &request, Some(&expanded));
+                let work = std::time::Duration::from_secs(seconds);
+                assert_eq!(deadlines.work - arrival, work);
+                assert_eq!(
+                    deadlines.answer - CANCEL_MARGIN - arrival,
+                    work + answer_reserve() - CANCEL_MARGIN
+                );
+            }
+            cairn_common::protocol::stamp_callback_origin(&mut request.payload, "sdk");
+            let expanded = serde_json::json!({"commands":[{"command":"true"}]});
+            for stated in [u64::MAX, 600_000] {
+                request.answer_bound_ms = Some(stated);
+                let arrival = tokio::time::Instant::now();
+                let deadlines = CallDeadlines::for_batch(arrival, &request, Some(&expanded));
+                assert_eq!(deadlines.work - arrival, RUN_GRACE_WINDOW);
+                assert_eq!(
+                    deadlines.answer - arrival,
+                    std::time::Duration::from_millis(stated).min(LONGEST_RUN_ANSWER_BOUND),
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_host_and_the_client_compute_the_same_declared_need() {
         for (raw, sequential) in [

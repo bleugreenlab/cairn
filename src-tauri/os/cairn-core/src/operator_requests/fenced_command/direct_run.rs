@@ -172,12 +172,17 @@ fn conclude(
         &adjustments,
     );
     let envelope = ran.envelope;
+    let mut text = envelope.text;
+    if let Some(timeout) = envelope.timeout_summary {
+        text.push_str("\n\n");
+        text.push_str(&timeout);
+    }
     let refused = envelope.invalid_input || (envelope.items.is_empty() && ran.detached.is_none());
     if refused {
         return Err(format!(
             "Nothing was filed: this run request was carried out through your own `run` on {executor} ({}), and `run` refused it:\n{}",
             reason(posture),
-            envelope.text
+            text
         ));
     }
     let mut data = json!({ "ranBy": "run", "executor": executor, "posture": label });
@@ -186,7 +191,7 @@ fn conclude(
     }
     Ok(RanDirectly {
         summary,
-        text: envelope.text,
+        text,
         data,
         batch: ran.detached,
     })
@@ -229,6 +234,7 @@ mod tests {
                 items: Vec::new(),
                 batch: None,
                 handle: None,
+                timeout_summary: None,
             },
             detached: detached.map(str::to_string),
         }

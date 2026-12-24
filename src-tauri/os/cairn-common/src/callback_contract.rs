@@ -119,10 +119,36 @@ pub fn run_work_window(payload: &serde_json::Value) -> Duration {
         .min(RUN_CEILING)
 }
 
+// WHY: the caller cannot see inherited replay options or a scoped definition's timeout.
+fn run_needs_host_expansion(payload: &serde_json::Value) -> bool {
+    payload
+        .get("from")
+        .is_some_and(serde_json::Value::is_string)
+        || payload
+            .get("commands")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|item| {
+                item.get("timeout").is_none_or(serde_json::Value::is_null)
+                    && item
+                        .get("target")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(crate::run_admission::is_scoped_tool_target)
+            })
+}
+
 pub fn host_answer_bound(request: &CallbackRequest) -> HostAnswerBound {
     let payload = crate::call_shape::shaped(&request.tool, &request.payload);
     match request.tool.as_str() {
-        "run" => HostAnswerBound::Bounded(add(run_work_window(&payload), ANSWER_RESERVE)),
+        "run" => {
+            let window = if run_needs_host_expansion(&payload) {
+                RUN_CEILING
+            } else {
+                run_work_window(&payload)
+            };
+            HostAnswerBound::Bounded(add(window, ANSWER_RESERVE))
+        }
         "write" if change_has_blocking_append(&payload) => HostAnswerBound::Unbounded,
         _ => HostAnswerBound::Bounded(DEFAULT_HOST_BOUND),
     }

@@ -1187,6 +1187,7 @@ mod placed_image_redaction_tests {
             items: Vec::new(),
             batch: None,
             handle: None,
+            timeout_summary: None,
         };
         let mut output = DispatchOutput {
             content: serde_json::to_string(&envelope).unwrap(),
@@ -1241,6 +1242,7 @@ mod placed_image_redaction_tests {
                 items: Vec::new(),
                 batch: None,
                 handle: None,
+                timeout_summary: None,
             })
             .unwrap(),
         ] {

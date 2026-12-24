@@ -295,8 +295,14 @@ const DECLARED_TAKES_NO_SANDBOX: &str =
 
 const NESTED_TARGET: &str =
     "a run request's keys sit beside kind; the nested target is the older spelling of the same filing";
-const TIMEOUT_MS: &str = "a run request's timeout is `timeout`, in milliseconds like a run item's";
+const TIMEOUT_MS: &str = "use `timeout` with a duration such as \"90s\" or integer milliseconds";
 const CWD_ELSEWHERE: &str = "a run request's cwd is inside the checkout; a directory elsewhere is reached with cd, which the operator sees on the card";
+
+fn normalize_filing_timeout(value: &Value, location: &str) -> Result<Value, String> {
+    cairn_common::duration::timeout_ms::<u64>(value)
+        .map(|ms| ms.map_or(Value::Null, Value::from))
+        .map_err(|error| format!("`{location}`: {error}"))
+}
 
 pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String> {
     if payload.get("kind").and_then(Value::as_str) != Some(KIND) {
@@ -306,7 +312,11 @@ pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String
         return Ok(Vec::new());
     };
     let mut adjustments = Vec::new();
+    if let Some(timeout) = filing.get_mut("timeout") {
+        *timeout = normalize_filing_timeout(timeout, "timeout")?;
+    }
     if let Some(timeout) = filing.remove("timeoutMs") {
+        let timeout = normalize_filing_timeout(&timeout, "timeoutMs")?;
         if filing.get("timeout").is_some_and(|given| *given != timeout) {
             return Err(format!(
                 "`timeout` and `timeoutMs` give different timeouts; give `timeout` alone. {FLAT_SHAPE}"
@@ -334,6 +344,11 @@ pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String
                         "`target.{key}` is not a fenced_command key; {FLAT_SHAPE}"
                     ));
                 }
+                let value = if flat == "timeout" {
+                    normalize_filing_timeout(&value, &format!("target.{key}"))?
+                } else {
+                    value
+                };
                 match filing.get(flat) {
                     Some(given) if *given != value => {
                         return Err(format!(
@@ -1328,9 +1343,31 @@ mod tests {
         .0
         .unwrap_err();
         assert!(error.contains("different values"), "{error}");
-        let error = lifted(filing(json!({"command":"ls","timeout":1,"timeoutMs":2})))
-            .0
-            .unwrap_err();
+        let (equal, _) = lifted(filing(
+            json!({"command":"ls","timeout":"900ms","timeoutMs":900}),
+        ));
+        assert!(matches!(
+            equal.unwrap(),
+            FilingTarget::Raw(FencedCommandTarget {
+                timeout: Some(900),
+                ..
+            })
+        ));
+        let (nested, _) = lifted(filing(
+            json!({"timeout":"90s","target":{"command":"ls","timeoutMs":90_000}}),
+        ));
+        assert!(matches!(
+            nested.unwrap(),
+            FilingTarget::Raw(FencedCommandTarget {
+                timeout: Some(90_000),
+                ..
+            })
+        ));
+        let error = lifted(filing(
+            json!({"command":"ls","timeout":"1ms","timeoutMs":2}),
+        ))
+        .0
+        .unwrap_err();
         assert!(error.contains("different timeouts"), "{error}");
         let error = lifted(filing(json!({"target":{"command":"ls","shell":"zsh"}})))
             .0

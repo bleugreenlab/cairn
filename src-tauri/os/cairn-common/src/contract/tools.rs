@@ -18,7 +18,7 @@ const PARAMS: KeySpec = KeySpec::new(
 const DEFAULTS: KeySpec = KeySpec::new(
     "defaults",
     KeyType::Object,
-    "executor, grants, timeout, admission, pinned_metrics; ordinary run options",
+    "executor, grants, timeout, admission, pinned_metrics; timeout accepts a duration string (e.g. \"15m\" or \"90s\") or integer milliseconds",
 );
 
 const CREATE_FIELDS: &[KeySpec] = &[COMMAND, CODE, INTERPRETER, PARAMS, DEFAULTS];
@@ -31,7 +31,7 @@ const MUTATIONS: &[MutationSpec] = &[
         optional: CREATE_FIELDS,
         authority: Authority::Anyone,
         label: "create a tool definition",
-        example: r#"write({changes:[{target:"cairn:~/tools/probe",mode:"create",payload:{description:"Print the current directory",command:"pwd"}}]})"#,
+        example: r#"write({changes:[{target:"cairn:~/tools/probe",mode:"create",payload:{description:"Print the current directory",command:"pwd",defaults:{timeout:"90s"}}}]})"#,
     },
     MutationSpec {
         mode: ChangeMode::Patch,

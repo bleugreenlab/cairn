@@ -1,5 +1,7 @@
 use cairn_common::query::QueryParam;
-use cairn_common::requests::{FencedCommandReport, OperatorRequest, RequestFilter, RequestKind};
+use cairn_common::requests::{
+    FencedCommandReport, OperatorRequest, RequestFilter, RequestKind, RequestState,
+};
 use cairn_core::internal::fleet::OperatorActFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
@@ -113,6 +115,11 @@ fn render_run_request(
             format!(", in {}", act.cwd)
         }
     ));
+    out.push_str(&cairn_core::operator_requests::wait::fenced_timeout_line(
+        act.timeout_ms,
+        request.state == RequestState::Open,
+    ));
+    out.push('\n');
     if let Some((report, outcome)) = latest_run_result(request) {
         out.push('\n');
         out.push_str(&cairn_core::operator_requests::wait::render_fenced_command(
