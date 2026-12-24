@@ -57,7 +57,7 @@ pub struct ChannelsConfig {
     pub telegram: TelegramChannelConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IMessageChannelConfig {
     #[serde(default)]
@@ -70,18 +70,6 @@ pub struct IMessageChannelConfig {
     pub allow_from: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
-}
-
-impl Default for IMessageChannelConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            executor: None,
-            to: String::new(),
-            allow_from: Vec::new(),
-            purpose: None,
-        }
-    }
 }
 
 pub const SHIPPED_DEFAULT_RECIPE: &str = "build";
