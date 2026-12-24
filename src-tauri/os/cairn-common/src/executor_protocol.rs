@@ -11904,6 +11904,10 @@ pub struct LearnedResourceEstimate {
 /// cairn/10828 does not move the number. The runner refuses executors below
 /// v219 at Hello. Every peer that can attach already supports the retired
 /// gates, and no frame or interpretation changes for those peers.
+///
+/// The compile-time span check compares the current version directly with
+/// the floor plus the maximum span. The accepted versions and Hello messages
+/// are unchanged, so older peers see the same handshake behavior.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]
@@ -11959,7 +11963,8 @@ const _: () = assert!(
     "the minimum supported executor protocol cannot exceed the runner's own"
 );
 const _: () = assert!(
-    EXECUTOR_PROTOCOL_VERSION - MIN_SUPPORTED_EXECUTOR_PROTOCOL <= MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN,
+    EXECUTOR_PROTOCOL_VERSION
+        <= MIN_SUPPORTED_EXECUTOR_PROTOCOL + MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN,
     "the supported executor range is wider than MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN: raise the minimum (`Older executors: raises the minimum to this version, because …`) and delete the gates at or below it"
 );
 
