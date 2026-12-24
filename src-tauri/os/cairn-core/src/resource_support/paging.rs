@@ -132,6 +132,8 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::ThreadMetrics
         | K::ProjectImpact
         | K::NodeImpact
+        | K::NodeSymbols
+        | K::ProjectSymbols
         | K::ProjectPublicationLegLog => Paging::Limit,
         K::Logs
         | K::Request

@@ -33,7 +33,7 @@ Resources live under `cairn://p/{project}`: `/issues`, `/threads`, `/messages`, 
 - `cairn:~/search?sql=`, `cairn:@/search?sql=`, `cairn://search?sql=`: read-only SQL over what search indexes, for your thread or issue, the project, or the workspace (`cairn://help?kind=workspace-search`).
 - `cairn:@/vcs/{diff,ancestry,log,blame}`: source-control questions answered from the store with no checkout.
 - `cairn:~/browser`: a live browser tab shared with the user (cairn://skills/browser).
-- `cairn:~/symbols/{name}?op=definition|references|callers|implementations`: structural code navigation (cairn://skills/structural-code-navigation).
+- `cairn:~/symbols/{name}`: one-pass symbol card with definitions, implementations, callers, and references; use `?op=` for a focused list (cairn://skills/structural-code-navigation).
 - `cairn://db?sql=`: read-only SQL over the running app's database (cairn://skills/database-migrations).
 - `cairn://skills`, `cairn://posts`, `cairn://mcp/{server}/{tool}`, and `cairn://bug` for a Cairn failure you hit.
 <!--TIER:AUTHORING-->

@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use ast_grep_language::SupportLang;
@@ -29,6 +31,7 @@ fn with_window_notice(mut rendered: Rendered, window: Option<(usize, usize)>) ->
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolOp {
+    Card,
     Definition,
     References,
     Callers,
@@ -43,7 +46,7 @@ pub fn query_texts(
     proj: &NavProjection,
 ) -> Rendered {
     if name.trim().is_empty() {
-        return Rendered::message("append a symbol name (ops: definition|references|callers|implementations; absent op = overview)");
+        return Rendered::message("append a symbol name (ops: card|definition|references|callers|implementations; default: card)");
     }
     let globset = match glob {
         Some(raw) => match build_globset(raw) {
@@ -72,8 +75,9 @@ pub fn query_texts(
         }
         hits
     };
-    match op {
-        Some(op) => {
+    match op.unwrap_or(SymbolOp::Card) {
+        SymbolOp::Card => render_card(sources.iter().copied(), name, proj),
+        op => {
             let mut hits = collect_texts(op);
             let window = cap_locations(&mut hits, proj.limit);
             let rendered = if proj.before == 0 && proj.after == 0 {
@@ -92,28 +96,13 @@ pub fn query_texts(
             };
             with_window_notice(rendered, window)
         }
-        None => {
-            let defs = collect_texts(SymbolOp::Definition);
-            let refs = collect_texts(SymbolOp::References).len();
-            let body = if defs.is_empty() {
-                format!("no declaration of '{name}' found\n\nreferences: {refs}")
-            } else {
-                format!(
-                    "definition:\n{}\n\nreferences: {refs}",
-                    defs.iter()
-                        .map(|hit| format!("{}:{}:{}", hit.path, hit.line, hit.snippet))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                )
-            };
-            Rendered::message(body)
-        }
     }
 }
 
 impl SymbolOp {
     pub fn as_str(&self) -> &'static str {
         match self {
+            SymbolOp::Card => "card",
             SymbolOp::Definition => "definition",
             SymbolOp::References => "references",
             SymbolOp::Callers => "callers",
@@ -123,6 +112,7 @@ impl SymbolOp {
 
     pub fn from_name(name: &str) -> Option<SymbolOp> {
         Some(match name {
+            "card" => SymbolOp::Card,
             "definition" => SymbolOp::Definition,
             "references" => SymbolOp::References,
             "callers" => SymbolOp::Callers,
@@ -150,7 +140,7 @@ pub fn query(
     if name.trim().is_empty() {
         return Rendered::message(
             "append a symbol name, e.g. `/IssueStatus` with `?op=references` \
-             (ops: definition|references|callers|implementations; absent op = overview)",
+             (ops: card|definition|references|callers|implementations; default: card)",
         );
     }
     let globset = match glob {
@@ -161,8 +151,16 @@ pub fn query(
         None => None,
     };
     let files = source_files(root, dir, globset.as_ref());
-    match op {
-        Some(op) => {
+    match op.unwrap_or(SymbolOp::Card) {
+        SymbolOp::Card => render_card(
+            files.iter().filter_map(|(path, lang)| {
+                let source = std::fs::read_to_string(path).ok()?;
+                Some((relative(root, path).to_string_lossy(), source, *lang))
+            }),
+            name,
+            proj,
+        ),
+        op => {
             let mut hits = collect(root, &files, op, name);
             let window = cap_locations(&mut hits, proj.limit);
             let rendered = if proj.before == 0 && proj.after == 0 {
@@ -172,22 +170,7 @@ pub fn query(
             };
             with_window_notice(rendered, window)
         }
-        None => overview(root, &files, name),
     }
-}
-
-fn overview(root: &Path, files: &[(PathBuf, SupportLang)], name: &str) -> Rendered {
-    let defs = collect(root, files, SymbolOp::Definition, name);
-    let ref_count = collect(root, files, SymbolOp::References, name).len();
-    let mut body = String::new();
-    if defs.is_empty() {
-        body.push_str(&format!("no declaration of '{name}' found"));
-    } else {
-        body.push_str("definition:\n");
-        body.push_str(&render_locations(&defs).body);
-    }
-    body.push_str(&format!("\n\nreferences: {ref_count}"));
-    Rendered::message(body)
 }
 
 fn collect(
@@ -214,45 +197,224 @@ fn collect(
 }
 
 fn lines_for(src: &str, lang: SupportLang, op: SymbolOp, name: &str) -> Vec<usize> {
+    let hits = scan(src, lang, op, name);
+    match op {
+        SymbolOp::Definition => hits.definitions.into_keys().collect(),
+        SymbolOp::References => hits.references.into_iter().collect(),
+        SymbolOp::Callers => hits.callers.into_iter().collect(),
+        SymbolOp::Implementations => hits.implementations.into_iter().collect(),
+        SymbolOp::Card => unreachable!(),
+    }
+}
+
+#[derive(Default)]
+struct FileHits {
+    definitions: BTreeMap<usize, (usize, Option<String>)>,
+    declaration_names: BTreeSet<usize>,
+    references: BTreeSet<usize>,
+    callers: BTreeSet<usize>,
+    implementations: BTreeSet<usize>,
+}
+
+fn scan(src: &str, lang: SupportLang, op: SymbolOp, name: &str) -> FileHits {
     let spec = grammar::spec(lang);
     let ast = parse(src, lang);
-    let root = ast.root();
-    let mut lines: Vec<usize> = Vec::new();
-    for node in root.dfs() {
-        match op {
-            SymbolOp::Definition => {
-                if spec.is_decl(node.kind().as_ref()) {
-                    if let Some(name_node) = node.field("name") {
-                        if name_node.text().as_ref() == name {
-                            lines.push(node.start_pos().line());
-                        }
+    let mut hits = FileHits::default();
+    let wants = |section| op == SymbolOp::Card || op == section;
+    for node in ast.root().dfs() {
+        if wants(SymbolOp::Definition) && spec.is_decl(node.kind().as_ref()) {
+            if let Some(name_node) = node.field("name") {
+                if name_node.text().as_ref() == name {
+                    let excerpt = (op == SymbolOp::Card).then(|| declaration_excerpt(src, &node));
+                    hits.definitions
+                        .insert(node.start_pos().line(), (node.end_pos().line(), excerpt));
+                    if op == SymbolOp::Card {
+                        hits.declaration_names.insert(name_node.start_pos().line());
                     }
-                }
-            }
-            SymbolOp::References => {
-                if node.kind().ends_with("identifier") && node.text().as_ref() == name {
-                    lines.push(node.start_pos().line());
-                }
-            }
-            SymbolOp::Callers => {
-                if spec.is_call(node.kind().as_ref())
-                    && call_callee(&node, spec).as_deref() == Some(name)
-                {
-                    if let Some(line) = enclosing_decl_line(&node, spec) {
-                        lines.push(line);
-                    }
-                }
-            }
-            SymbolOp::Implementations => {
-                if let Some(line) = implementation_line(&node, name) {
-                    lines.push(line);
                 }
             }
         }
+        if wants(SymbolOp::References)
+            && node.kind().ends_with("identifier")
+            && node.text().as_ref() == name
+        {
+            hits.references.insert(node.start_pos().line());
+        }
+        if wants(SymbolOp::Callers)
+            && spec.is_call(node.kind().as_ref())
+            && call_callee(&node, spec).as_deref() == Some(name)
+        {
+            if let Some(line) = enclosing_decl_line(&node, spec) {
+                hits.callers.insert(line);
+            }
+        }
+        if wants(SymbolOp::Implementations) {
+            if let Some(line) = implementation_line(&node, name) {
+                hits.implementations.insert(line);
+            }
+        }
     }
-    lines.sort_unstable();
-    lines.dedup();
-    lines
+    hits
+}
+
+const CARD_DEFAULT_LIMIT: usize = 10;
+const CARD_EXCERPT_CHARS: usize = 160;
+
+#[derive(Default)]
+struct CardSection {
+    rows: Vec<String>,
+    total: usize,
+}
+
+impl CardSection {
+    fn add(
+        &mut self,
+        path: &str,
+        source: &[&str],
+        locations: impl IntoIterator<Item = (usize, usize, Option<String>)>,
+        proj: &NavProjection,
+    ) {
+        let limit = proj.limit.unwrap_or(CARD_DEFAULT_LIMIT);
+        for (start, end, excerpt) in locations {
+            self.total += 1;
+            if self.rows.len() >= limit {
+                continue;
+            }
+            let location = if end > start {
+                format!("{}-{}", start + 1, end + 1)
+            } else {
+                (start + 1).to_string()
+            };
+            let mut row = format!(
+                "{path}:{location}: {}",
+                excerpt.unwrap_or_else(|| card_excerpt(
+                    source
+                        .get(start)
+                        .copied()
+                        .unwrap_or_default()
+                        .trim()
+                        .chars()
+                ))
+            );
+            let context_start = start.saturating_sub(proj.before);
+            let context_end = start
+                .saturating_add(proj.after)
+                .saturating_add(1)
+                .min(source.len());
+            for (line, text) in source
+                .iter()
+                .enumerate()
+                .take(context_end)
+                .skip(context_start)
+            {
+                if line != start {
+                    write!(
+                        row,
+                        "\n  {}- {}",
+                        line + 1,
+                        card_excerpt(text.trim().chars())
+                    )
+                    .unwrap();
+                }
+            }
+            self.rows.push(row);
+        }
+    }
+
+    fn render(self, heading: &str) -> String {
+        let shown = self.rows.len();
+        let mut body = format!("## {heading}\n");
+        if self.total == 0 {
+            body.push_str("No results");
+        } else {
+            body.push_str(&self.rows.join("\n"));
+            if shown < self.total {
+                if shown > 0 {
+                    body.push('\n');
+                }
+                write!(
+                    body,
+                    "[showing {shown} of {} — raise head_limit to see the rest]",
+                    self.total
+                )
+                .unwrap();
+            }
+        }
+        body
+    }
+}
+
+fn declaration_excerpt(src: &str, node: &SymbolNode) -> String {
+    let range = node.range();
+    let start = node
+        .children()
+        .take_while(|child| child.kind().as_ref() == "decorator")
+        .map(|child| child.range().end)
+        .last()
+        .unwrap_or(range.start);
+    let end = node
+        .field("body")
+        .map_or(range.end, |body| body.range().start);
+    let mut words = src.get(start..end).unwrap_or_default().split_whitespace();
+    let first = words.next().into_iter().flat_map(str::chars);
+    card_excerpt(first.chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars()))))
+}
+
+fn card_excerpt(mut chars: impl Iterator<Item = char>) -> String {
+    let mut excerpt: String = chars.by_ref().take(CARD_EXCERPT_CHARS).collect();
+    if chars.next().is_some() {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+fn render_card<P: AsRef<str>, S: AsRef<str>>(
+    sources: impl IntoIterator<Item = (P, S, SupportLang)>,
+    name: &str,
+    proj: &NavProjection,
+) -> Rendered {
+    let [mut definitions, mut implementations, mut callers, mut references] =
+        std::array::from_fn::<_, 4, _>(|_| CardSection::default());
+    for (path, source, lang) in sources {
+        let path = path.as_ref();
+        let source = source.as_ref();
+        let mut hits = scan(source, lang, SymbolOp::Card, name);
+        if hits.definitions.is_empty()
+            && hits.implementations.is_empty()
+            && hits.callers.is_empty()
+            && hits.references.is_empty()
+        {
+            continue;
+        }
+        hits.references.retain(|line| {
+            !hits.definitions.contains_key(line)
+                && !hits.declaration_names.contains(line)
+                && !hits.callers.contains(line)
+        });
+        let lines: Vec<_> = source.lines().collect();
+        let rows = |lines: BTreeSet<usize>| lines.into_iter().map(|line| (line, line, None));
+        definitions.add(
+            path,
+            &lines,
+            hits.definitions
+                .into_iter()
+                .map(|(start, (end, excerpt))| (start, end, excerpt)),
+            proj,
+        );
+        implementations.add(path, &lines, rows(hits.implementations), proj);
+        callers.add(path, &lines, rows(hits.callers), proj);
+        references.add(path, &lines, rows(hits.references), proj);
+    }
+    let mut sections = vec![
+        format!("# Symbol: {name}"),
+        definitions.render("Definitions"),
+    ];
+    if implementations.total > 0 {
+        sections.push(implementations.render("Implementations"));
+    }
+    sections.push(callers.render("Callers"));
+    sections.push(references.render("References"));
+    Rendered::message(sections.join("\n\n"))
 }
 
 fn call_callee(node: &SymbolNode, spec: &LangSpec) -> Option<String> {
@@ -370,24 +532,80 @@ mod tests {
     }
 
     #[test]
-    fn overview_reports_definition_and_ref_count() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("a.rs"),
-            "fn alpha() {}\nfn beta() { alpha(); alpha(); }\n",
-        )
-        .unwrap();
-        let r = query(
-            dir.path(),
-            dir.path(),
-            None,
-            "alpha",
-            None,
-            &NavProjection::default(),
+    fn card_classifies_and_caps_each_section_after_deduplication() {
+        let files = vec![
+            (
+                "a.rs".into(),
+                concat!(
+                    "trait Target {\n",
+                    "}\n",
+                    "impl Target for A {}\n",
+                    "impl Target for B {}\n",
+                    "fn first() { Target(); }\n",
+                    "fn second() { Target(); }\n",
+                    "fn mention() { let _ = Target; }\n",
+                )
+                .into(),
+            ),
+            ("b.rs".into(), "trait Target {}\n".into()),
+        ];
+        let proj = NavProjection {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let bare = query_texts(&files, None, "Target", Some("a.rs"), &proj);
+        let explicit = query_texts(&files, Some(SymbolOp::Card), "Target", Some("a.rs"), &proj);
+        assert_eq!(bare, explicit);
+        assert_eq!(
+            bare.body,
+            concat!(
+                "# Symbol: Target\n\n",
+                "## Definitions\na.rs:1-2: trait Target\n\n",
+                "## Implementations\na.rs:3: impl Target for A {}\n",
+                "[showing 1 of 2 — raise head_limit to see the rest]\n\n",
+                "## Callers\na.rs:5: fn first() { Target(); }\n",
+                "[showing 1 of 2 — raise head_limit to see the rest]\n\n",
+                "## References\na.rs:3: impl Target for A {}\n",
+                "[showing 1 of 3 — raise head_limit to see the rest]",
+            )
         );
-        assert!(r.body.contains("definition:"));
-        assert!(r.body.contains("a.rs\n1:"), "body: {}", r.body);
-        assert!(r.body.contains("references: 2"));
+        let all = query_texts(&files, None, "Target", None, &proj);
+        assert!(all.body.contains("trait Target\n[showing 1 of 2"));
+    }
+
+    #[test]
+    fn card_shows_wrapped_and_decorated_declaration_headers() {
+        let files = [
+            (
+                "a.rs".into(),
+                "pub async fn target(\n    value: usize,\n) -> usize {\n    value\n}\n".into(),
+            ),
+            (
+                "b.ts".into(),
+                "@Dec()\nexport class target extends Base {\n    member = 1;\n}\n".into(),
+            ),
+            (
+                "c.ts".into(),
+                "@Dec()\nclass target extends Base {\n    member = 1;\n}\n".into(),
+            ),
+        ];
+        let card = query_texts(&files, None, "target", None, &NavProjection::default());
+        assert!(
+            card.body
+                .contains("a.rs:1-5: pub async fn target( value: usize, ) -> usize"),
+            "{}",
+            card.body
+        );
+        assert!(
+            card.body.contains("b.ts:2-4: class target extends Base"),
+            "{}",
+            card.body
+        );
+        assert!(
+            card.body.contains("c.ts:1-4: class target extends Base"),
+            "{}",
+            card.body
+        );
     }
 
     #[test]

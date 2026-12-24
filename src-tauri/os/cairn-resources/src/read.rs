@@ -1734,11 +1734,8 @@ pub async fn produce_cairn_resource(
             let caller_pages = renderer_pages
                 && (find_query_value(&split.params, "offset").is_some()
                     || find_query_value(&split.params, "limit").is_some());
-            let grep_keys: Vec<&str> = grep_family_keys()
-                .into_iter()
-                .filter(|key| !renderer_pages || !matches!(*key, "offset" | "limit"))
-                .collect();
-            let mut body_params = strip_params(&split.params, &grep_keys);
+            let mut body_params =
+                materialized_grep_params(&resource, &split.params, renderer_pages);
             if record_collection
                 && !caller_pages
                 && ReadLimits::for_request(request) == ReadLimits::Paged
@@ -1955,16 +1952,17 @@ pub async fn produce_cairn_resource(
         );
     }
 
-    let renderer_owns_params = matches!(
-        resource,
-        CairnResource::Changed { .. }
-            | CairnResource::NodeProgress { .. }
-            | CairnResource::ProjectMetrics { .. }
-            | CairnResource::ThreadMetrics { .. }
-            | CairnResource::ProjectMetric { .. }
-            | CairnResource::ProjectImpact { .. }
-            | CairnResource::NodeImpact { .. }
-    );
+    let renderer_owns_params = is_symbol_resource(&resource)
+        || matches!(
+            resource,
+            CairnResource::Changed { .. }
+                | CairnResource::NodeProgress { .. }
+                | CairnResource::ProjectMetrics { .. }
+                | CairnResource::ThreadMetrics { .. }
+                | CairnResource::ProjectMetric { .. }
+                | CairnResource::ProjectImpact { .. }
+                | CairnResource::NodeImpact { .. }
+        );
 
     let is_browser_resource = matches!(
         resource,
@@ -2048,6 +2046,32 @@ pub async fn produce_cairn_resource(
             view_limit
         },
     )
+}
+
+fn is_symbol_resource(resource: &CairnResource) -> bool {
+    matches!(
+        resource,
+        CairnResource::NodeSymbols { .. } | CairnResource::ProjectSymbols { .. }
+    )
+}
+
+fn materialized_grep_params(
+    resource: &CairnResource,
+    params: &[QueryParam],
+    renderer_pages: bool,
+) -> Vec<QueryParam> {
+    let grep_keys: Vec<&str> = grep_family_keys()
+        .into_iter()
+        .filter(|key| !renderer_pages || !matches!(*key, "offset" | "limit"))
+        .collect();
+    let mut body_params = strip_params(params, &grep_keys);
+    if is_symbol_resource(resource) {
+        body_params.push(QueryParam {
+            key: "head_limit".to_string(),
+            value: usize::MAX.to_string(),
+        });
+    }
+    body_params
 }
 
 fn window_captured_text(
@@ -5463,6 +5487,29 @@ mod tests {
     use cairn_common::query::parse_query_params;
     use cairn_db::turso::Value;
     use std::sync::Arc;
+
+    #[test]
+    fn symbol_card_grep_reaches_rows_after_the_display_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let source: String = (0..12)
+            .map(|i| format!("fn use_{i}() {{ let needle_{i} = target; }}\n"))
+            .collect();
+        std::fs::write(dir.path().join("a.rs"), source).unwrap();
+        let resource = CairnResource::ProjectSymbols {
+            project: "TEST".into(),
+            symbol: Some("target".into()),
+        };
+        let params = parse_query_params("grep=needle_11&head_limit=1").unwrap();
+        let payload = cairn_mcp::handlers::search::body_grep_payload_with(&params, false, false)
+            .unwrap()
+            .unwrap();
+        let render_params = materialized_grep_params(&resource, &params, false);
+        let body =
+            super::super::symbols::dispatch(dir.path(), Some("target"), &render_params).unwrap();
+        let result = cairn_mcp::handlers::search::grep_materialized_body(&body, &payload).unwrap();
+        assert_eq!(result.total_units, 1);
+        assert!(result.body.contains("needle_11"));
+    }
 
     #[test]
     fn repository_rust_channel_parses_toml_and_distinguishes_unavailable() {

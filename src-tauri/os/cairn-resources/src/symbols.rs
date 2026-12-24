@@ -223,12 +223,12 @@ fn parse_query(
     }
     let op = match find_query_value(params, "op") {
         None | Some("") => None,
-        Some(name) => Some(SymbolOp::from_name(name).ok_or_else(|| format!("Unknown symbol op '{name}' (definition|references|callers|implementations; absent op = overview)"))?),
+        Some(name) => Some(SymbolOp::from_name(name).ok_or_else(|| format!("Unknown symbol op '{name}' (card|definition|references|callers|implementations; default: card)"))?),
     };
     Ok((op, glob, build_projection(params)?))
 }
 
-fn dispatch(
+pub(super) fn dispatch(
     worktree: &Path,
     symbol: Option<&str>,
     params: &[QueryParam],
@@ -266,14 +266,12 @@ fn build_projection(params: &[QueryParam]) -> Result<NavProjection, String> {
 }
 
 fn usage() -> String {
-    "Structural symbol navigation. Append a symbol (`/IssueStatus`) with an op \
-     (`?op=references`); ops: definition|references|callers|implementations \
-     (absent op = overview: definition site + signature + reference count). \
+    "Structural symbol navigation. Append a symbol (`/IssueStatus`) for the default card: \
+     definitions, implementations, callers, and references. Pick a focused op with \
+     `?op=definition|references|callers|implementations`. \
      Scope with `?in=<glob>`. Add `-C=N` (or `-A`/`-B`/`context`) for context \
-     lines and `head_limit=N` (alias `limit=N`) to cap rows, with the same \
-     semantics as `?grep=`: the cap counts location rows, context does not \
-     count against it, and a capped list ends with a line naming the true \
-     total. This resource navigates a name you already have \
+     lines and `head_limit=N` (alias `limit=N`) to cap location rows (default 10 per card section). \
+     Context does not count against the cap. Capped sections report their total. This resource navigates a name you already have \
      — to discover one, use `search` with `query`, `pattern` or `ast` first."
         .to_string()
 }
@@ -287,6 +285,50 @@ mod tests {
             key: key.to_string(),
             value: value.to_string(),
         }
+    }
+
+    #[test]
+    fn dispatch_defaults_to_card_and_applies_scope_and_section_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.rs"),
+            "fn target() {}\nfn first() { target(); }\nfn second() { target(); }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("b.rs"), "fn target() {}\n").unwrap();
+        let bare = dispatch(
+            dir.path(),
+            Some("target"),
+            &[qp("in", "a.rs"), qp("limit", "1")],
+        )
+        .unwrap();
+        let explicit = dispatch(
+            dir.path(),
+            Some("target"),
+            &[
+                qp("in", "a.rs"),
+                qp("op", "card"),
+                qp("head_limit", "1"),
+                qp("limit", "0"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(bare, explicit);
+        assert!(bare.contains("## Definitions\na.rs:1: fn target()"));
+        assert!(bare.contains("## Callers\na.rs:2: fn first() { target(); }\n[showing 1 of 2"));
+        assert!(bare.contains("## References\nNo results"));
+        assert!(!bare.contains("## Implementations"));
+        assert!(!bare.contains("b.rs"));
+        let focused = dispatch(
+            dir.path(),
+            Some("target"),
+            &[qp("in", "a.rs"), qp("op", "references")],
+        )
+        .unwrap();
+        assert_eq!(
+            focused,
+            "a.rs\n1:fn target() {}\n2:fn first() { target(); }\n3:fn second() { target(); }"
+        );
     }
 
     #[test]

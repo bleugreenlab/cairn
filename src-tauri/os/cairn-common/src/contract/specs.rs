@@ -972,11 +972,19 @@ pub(crate) const NO_CROSS_ACTIONS: &[CrossActionSpec] = &[];
 pub(crate) const SYMBOLS_PROJECTIONS: &[ProjectionSpec] = &[
     ProjectionSpec {
         key: "op",
-        values: "definition|references|callers|implementations (absent = overview: definition site + signature + reference count)",
+        values: "card|definition|references|callers|implementations (default: card, with up to 10 locations per section; override with head_limit or limit)",
     },
     ProjectionSpec {
         key: "in",
         values: "GLOB — scope navigation to a path subtree",
+    },
+    ProjectionSpec {
+        key: "limit",
+        values: "N — cap location rows (per section for the card); head_limit takes precedence",
+    },
+    ProjectionSpec {
+        key: "head_limit",
+        values: "N — cap location rows (per section for the card)",
     },
 ];
 pub(crate) const RECIPE_CROSS_ACTIONS: &[CrossActionSpec] = &[CrossActionSpec {
