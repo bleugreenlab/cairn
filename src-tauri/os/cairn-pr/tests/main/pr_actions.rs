@@ -1537,7 +1537,7 @@ async fn only_an_agents_merge_reply_names_its_lanes() {
         "{agent_reply}"
     );
     assert!(
-        agent_reply.contains("Merged without verdicts from: slow-lane (tenet 1529"),
+        agent_reply.contains("Merged without verdicts from: slow-lane (tenet 1586"),
         "{agent_reply}"
     );
 
@@ -1548,7 +1548,7 @@ async fn only_an_agents_merge_reply_names_its_lanes() {
         "{operator_reply}"
     );
     assert!(!operator_reply.contains("Branch lanes"), "{operator_reply}");
-    assert!(!operator_reply.contains("tenet 1529"), "{operator_reply}");
+    assert!(!operator_reply.contains("tenet 1586"), "{operator_reply}");
     assert!(notices.is_empty(), "{notices:?}");
 
     for stored in [agent_stored, operator_stored] {

@@ -253,11 +253,11 @@ fn tenet_line(
     let merged = format!("Merged {}", parts.join("; "));
     Some(if repairs_main {
         format!(
-            "{merged}. This issue repairs an open main incident: tenet 1529 lets it merge on targeted evidence, which its merge note should name."
+            "{merged}. This issue repairs an open main incident: tenet 1586 lets it merge on targeted evidence, which its merge note should name."
         )
     } else {
         format!(
-            "{merged} (tenet 1529: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own)."
+            "{merged} (tenet 1586: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own)."
         )
     })
 }
@@ -532,7 +532,7 @@ mod tests {
              - frontend-tests: failed (40 passed, 5 failed) (cairn://p/cairn/check-observations/7); \
              it failed only tests red on main at the base `37b6d7351491` on linux (cairn://p/cairn/check-observations/9)\n\
              Merged over reds from: lint, rust-tests \
-             (tenet 1529: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
+             (tenet 1586: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
              Lane detail: cairn://p/cairn/1/1/builder/checks"
         );
     }
@@ -586,7 +586,7 @@ mod tests {
              - rust-tests: passed (3 passed) (cairn://p/cairn/check-observations/7)\n\
              Judged on `far` (the patch stayed unchanged across 2 recorded carries onto base `new`):\n\
              - lint: passed (3 passed) (cairn://p/cairn/check-observations/7)\n\
-             Merged without verdicts from: typecheck (tenet 1529: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
+             Merged without verdicts from: typecheck (tenet 1586: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
              Lane detail: cairn://p/cairn/1/1/builder/checks"
         );
     }
@@ -604,7 +604,7 @@ mod tests {
             merge_lanes_paragraph(Ok(&lanes), &AGENT),
             "Branch lanes on the merged head `060f1aee6d16`: 1 of 1 that apply to this change had no verdict.\n\
              - typecheck: never ran on this head\n\
-             Merged without verdicts from: typecheck (tenet 1529: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
+             Merged without verdicts from: typecheck (tenet 1586: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
              Whether an earlier head with the same patch answered the remaining lanes could not be read (carry credit read exceeded 10s). The merge is unaffected. Lane detail: cairn://p/cairn/1/1/builder/checks"
         );
     }
@@ -650,7 +650,7 @@ mod tests {
              - lint: unverified — no test ran\n\
              - novel: this build cannot run it\n\
              Merged without verdicts from: rust-tests, frontend-tests, typecheck, lint, novel \
-             (tenet 1529: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
+             (tenet 1586: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
              This merge cancelled review wave `att-1`; main's cadence runs the suites on the new tip. \
              Lane detail: cairn://p/cairn/1/1/builder/checks"
         );
@@ -671,7 +671,7 @@ mod tests {
              - rust-lint: never ran on this head\n\
              - rust-tests: red (3 failed)\n\
              Merged without verdicts from: rust-lint; over reds from: rust-tests \
-             (tenet 1529: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
+             (tenet 1586: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
              Lane detail: cairn://p/cairn/1/1/builder/checks"
         );
         let repair = MergeLaneContext {
@@ -682,7 +682,7 @@ mod tests {
         assert!(
             reply.ends_with(
                 "Merged without verdicts from: rust-lint; over reds from: rust-tests. \
-                 This issue repairs an open main incident: tenet 1529 lets it merge on targeted evidence, which its merge note should name."
+                 This issue repairs an open main incident: tenet 1586 lets it merge on targeted evidence, which its merge note should name."
             ),
             "{reply}"
         );
