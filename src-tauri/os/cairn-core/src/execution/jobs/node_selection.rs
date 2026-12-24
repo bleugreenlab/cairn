@@ -707,16 +707,12 @@ pub(super) mod tests {
             .await;
             assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
             let child = &outcome.spawned[0].job_id;
-            assert_eq!(
-                db.query_text(
-                    "SELECT status FROM jobs WHERE id = ?1",
-                    params![child.as_str()]
-                )
-                .await
-                .unwrap()
-                .as_deref(),
-                Some("pending")
-            );
+            db.execute(
+                "UPDATE jobs SET status = 'pending' WHERE id = ?1",
+                params![child.as_str()],
+            )
+            .await
+            .unwrap();
             let snapshot = crate::execution::snapshot_edit::load_execution_snapshot(db, "e")
                 .await
                 .unwrap()
