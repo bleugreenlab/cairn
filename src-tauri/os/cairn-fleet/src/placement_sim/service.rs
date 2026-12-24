@@ -244,6 +244,7 @@ mod tests {
             arrivals,
             initial_running: vec![],
             events: vec![],
+            seat_changes: None,
             service_evidence: vec![
                 super::super::corpus::ServiceEvidence {
                     machine: "m01".into(),
@@ -266,6 +267,7 @@ mod tests {
                 sizing_era: SizingEra::Pre8490,
                 seat_model: SeatModel::Pre1502,
                 peer_protocol_basis: HISTORICAL_FIXTURE_PEER_PROTOCOL,
+                first_v3_journal_at_ms: None,
                 admission_model: AdmissionModel::AttemptSentinelV1,
                 split: Split::Tuning,
                 flags: vec![Derivation::SyntheticQueuedAt],

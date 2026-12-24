@@ -531,15 +531,23 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
     let mut s = Sanitizer::new(o.salt, version.clone(), schema_sha.clone());
     let mut grouped: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     let source = query(&conn, QUEUE, &[11, 1, 12, 0]).await?;
-    let first_post_base_journal_at_ms = source
-        .iter()
-        .filter_map(|row| {
-            let scoring: Json = serde_json::from_str(&opt_text(&row[9])?).ok()?;
-            (scoring.get("placement_replay_schema_version")?.as_u64()? >= 2)
-                .then(|| int(&row[11]).ok())
-                .flatten()
-        })
-        .min();
+    let mut first_post_base_journal_at_ms = None;
+    let mut first_v3_journal_at_ms = None;
+    for row in &source {
+        let Some(version) = opt_text(&row[9])
+            .and_then(|scoring| serde_json::from_str::<Json>(&scoring).ok())
+            .and_then(|scoring| scoring["placement_replay_schema_version"].as_u64())
+        else {
+            continue;
+        };
+        let at = int(&row[11])?;
+        if version >= 2 {
+            first_post_base_journal_at_ms.get_or_insert(at);
+        }
+        if version == 3 {
+            first_v3_journal_at_ms.get_or_insert(at);
+        }
+    }
     if o.capacity_snapshot.first_post_base_journal_at_ms.is_some()
         && o.capacity_snapshot.first_post_base_journal_at_ms != first_post_base_journal_at_ms
     {
@@ -578,7 +586,9 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         .into_iter()
         .max()
         .ok_or("empty journal")?;
-    validate_capture_window(window_end)?;
+    if first_v3_journal_at_ms.is_none() {
+        validate_capture_window(window_end)?;
+    }
     for (source_order, r) in source.into_iter().enumerate() {
         let machine = opt_text(&r[5]);
         if let Some(id) = &machine {
@@ -702,9 +712,42 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
     let mut cache = CommandCache::default();
     let mut history = Vec::new();
     let mut unknown_residents = Vec::new();
+    let mut never_priced = Vec::new();
+    let mut writer_basis = None;
+    let mut seat_changes_by_entry = BTreeMap::new();
     for rows in grouped.into_values() {
-        let admission_kind = entry_admission_kind(&rows)?;
         let initial = rows.iter().find(|r| r.state == "queued" && r.sequence == 0);
+        if let Some(cutoff) = first_v3_journal_at_ms {
+            if initial.is_none()
+                && rows.iter().all(|row| {
+                    serde_json::from_str::<Json>(&row.scoring).is_ok_and(|scoring| {
+                        scoring.get("placementDecision").is_some()
+                            && scoring.get("waitingSinceUnixMs").is_none()
+                    })
+                })
+            {
+                continue;
+            }
+            let queued_at = initial.and_then(|r| {
+                serde_json::from_str::<Json>(&r.scoring).ok()?["waitingSinceUnixMs"].as_u64()
+            });
+            if initial.is_none_or(|r| r.at < cutoff) || queued_at.is_some_and(|at| at < cutoff) {
+                let end = rows
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        ["completed", "cancelled", "expired"]
+                            .iter()
+                            .any(|state| r.binding_transition(state))
+                    })
+                    .map_or(window_end, |r| r.at);
+                if end > cutoff {
+                    unknown_residents.push(UnknownResident { start: cutoff, end });
+                }
+                continue;
+            }
+        }
+        let admission_kind = entry_admission_kind(&rows)?;
         let known_arrival = initial.is_some();
         let Some(first) = initial.or_else(|| rows.iter().find(|r| r.binding_transition("claimed")))
         else {
@@ -826,7 +869,82 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         if c.required_peer_features.is_empty() {
             flags.push(Derivation::PeerFeatures);
         }
-        let capture = PeerProtocolEra::of(EXECUTOR_PROTOCOL_VERSION)?;
+        let mut seat = None;
+        let mut memory_charge_bytes_by_machine = None;
+        if let Some(cutoff) = first_v3_journal_at_ms {
+            let queued_at = score
+                .waiting_since_unix_ms
+                .filter(|at| *at >= cutoff && *at <= first.at)
+                .ok_or("v3 arrival lacks causal, authoritative waitingSinceUnixMs")?;
+            let mut charges = BTreeMap::new();
+            let mut changes = Vec::new();
+            for row in &rows {
+                let scoring: Json =
+                    serde_json::from_str(&row.scoring).map_err(|e| e.to_string())?;
+                if scoring["placement_replay_schema_version"].as_u64() != Some(3) || row.at < cutoff
+                {
+                    return Err("mixed placement journal versions in v3 arrival".into());
+                }
+                let basis = scoring["peer_protocol_basis"]
+                    .as_u64()
+                    .and_then(|basis| u32::try_from(basis).ok())
+                    .ok_or("v3 placement row lacks writer peer_protocol_basis")?;
+                if *writer_basis.get_or_insert(basis) != basis {
+                    return Err("mixed writer peer protocol bases in v3 capture".into());
+                }
+                if row.sequence == first.sequence || scoring["journalEvent"] == "seatChanged" {
+                    if scoring["waitingSinceUnixMs"].as_u64() != Some(queued_at) {
+                        return Err("v3 seat row changed the authoritative queue time".into());
+                    }
+                    let structured = serde_json::from_value(scoring["structuredSeat"].clone())
+                        .map_err(|e| format!("v3 structuredSeat: {e}"))?;
+                    if row.sequence == first.sequence {
+                        seat = Some(structured);
+                    } else {
+                        changes.push(SeatChange {
+                            at_ms: row.at,
+                            sequence: row.source_order,
+                            entry: s.token(&first.entry),
+                            seat: structured,
+                        });
+                    }
+                }
+                if scoring["journalEvent"] == "memoryChargesResolved" {
+                    let delta: BTreeMap<String, u64> =
+                        serde_json::from_value(scoring["memoryChargeBytesByExecutor"].clone())
+                            .map_err(|e| format!("v3 memoryChargeBytesByExecutor: {e}"))?;
+                    charges.extend(
+                        delta
+                            .into_iter()
+                            .map(|(machine, charge)| (s.machine(&machine), charge)),
+                    );
+                }
+            }
+            if rows
+                .iter()
+                .filter(|row| {
+                    row.binding_transition("offered") || row.binding_transition("claimed")
+                })
+                .any(|row| {
+                    row.machine
+                        .as_deref()
+                        .is_none_or(|machine| !charges.contains_key(&s.machine(machine)))
+                })
+            {
+                return Err("v3 arrival lacks final machine charges".into());
+            }
+            if charges.is_empty() {
+                let id = s.token(&first.entry);
+                for row in &rows {
+                    s.source(&id, "execution_queue", &row.event, QUEUE);
+                }
+                never_priced.push(queued_at);
+                continue;
+            }
+            seat_changes_by_entry.insert(s.token(&first.entry), changes);
+            memory_charge_bytes_by_machine = Some(charges);
+        }
+        let capture = PeerProtocolEra::of(writer_basis.unwrap_or(EXECUTOR_PROTOCOL_VERSION))?;
         capture.requirements(&c.required_peer_features)?;
         let id = s.token(&first.entry);
         for row in &rows {
@@ -884,6 +1002,10 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
                 }
             }
         }
+        if let Some(charges) = &memory_charge_bytes_by_machine {
+            process_evidence_by_machine.retain(|machine, _| charges.contains_key(machine));
+            hard_key_facts_by_machine.retain(|machine, _| charges.contains_key(machine));
+        }
         let mut selection = None;
         if let Some(joined) = requests.get(&first.request) {
             for request in joined {
@@ -896,7 +1018,11 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         let arrival = Arrival {
             id,
             at_ms: first.at,
-            queued_at_unix_ms: first.at,
+            queued_at_unix_ms: if first_v3_journal_at_ms.is_some() {
+                waiting_since
+            } else {
+                first.at
+            },
             request_origin: RequestOrigin::of_joined(
                 requests
                     .get(&first.request)
@@ -908,7 +1034,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             horizon_ms: first.horizon,
             reserve_from_ms: if score.priority == CellPriority::AgentInteractive {
                 first.horizon
-            } else if score.standing {
+            } else if first_v3_journal_at_ms.is_none() && score.standing {
                 first.at
             } else {
                 super::super::queue::HeadroomPlan::new(waiting_since).reserve_from_unix_ms
@@ -925,6 +1051,8 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             process_evidence_by_machine,
             hard_key_facts_by_machine,
             standing: score.standing,
+            seat,
+            memory_charge_bytes_by_machine,
             project: s.token(&first.project),
             repository: s.token(&c.repository),
             affinity: score.affinity_key.as_deref().map(|v| s.token(v)),
@@ -952,7 +1080,11 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         history.push(Historical {
             known_arrival,
             arrival,
-            queued: first.at,
+            queued: if first_v3_journal_at_ms.is_some() {
+                waiting_since
+            } else {
+                first.at
+            },
             claim: claim.map(|r| r.at),
             end,
             rows,
@@ -1163,7 +1295,13 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         .copied()
         .filter(|(start, _)| *start >= boundary)
         .collect();
-    let window_start = history.first().ok_or("no arrivals")?.queued;
+    let window_start =
+        first_v3_journal_at_ms.unwrap_or(history.first().ok_or("no arrivals")?.queued);
+    if let Some(cutoff) = first_v3_journal_at_ms {
+        s.provenance
+            .time_origins
+            .insert("first_v3_journal_at_ms".into(), cutoff);
+    }
     s.provenance
         .time_origins
         .insert("extraction_start_unix_ms".into(), window_start);
@@ -1224,6 +1362,19 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         let mut traces = Vec::new();
         let mut coverage = Coverage::default();
         let mut exclusions = Exclusions::default();
+        let dropped_unpriced = never_priced
+            .iter()
+            .filter(|&&at| (at < boundary) == (split == Split::Tuning))
+            .count() as u64;
+        if dropped_unpriced > 0 {
+            exclusions.excluded_arrivals = dropped_unpriced;
+            exclusions.by_reason.push(ExclusionCount {
+                reason: ExclusionReason::NeverPriced,
+                arrivals: dropped_unpriced,
+                regions: 0,
+                span_ms: 0,
+            });
+        }
         for (start, wait_end) in windows {
             let members: Vec<_> = history
                 .iter()
@@ -1282,13 +1433,22 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
                 }
                 arrivals.push(rebase(h.arrival.clone(), *start));
             }
-            let initial_running = history
+            let initial_running: Vec<_> = history
                 .iter()
                 .filter_map(|h| {
-                    seeded_machine(h, *start).map(|machine| InitialRunning {
-                        arrival: rebase(h.arrival.clone(), *start),
-                        machine: machine.to_owned(),
-                        remaining_ms: h.end - *start,
+                    seeded_machine(h, *start).map(|machine| {
+                        let mut arrival = rebase(h.arrival.clone(), *start);
+                        if let Some(changes) = seat_changes_by_entry.get(&arrival.id) {
+                            let i = changes.partition_point(|change| change.at_ms < *start);
+                            if let Some(change) = i.checked_sub(1).map(|i| &changes[i]) {
+                                arrival.seat = Some(change.seat);
+                            }
+                        }
+                        InitialRunning {
+                            arrival,
+                            machine: machine.to_owned(),
+                            remaining_ms: h.end - *start,
+                        }
                     })
                 })
                 .collect();
@@ -1387,6 +1547,23 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             }
             latency.sort_unstable();
             let latency = latency.get(latency.len() / 2).copied().unwrap_or(0);
+            let seat_changes = first_v3_journal_at_ms.map(|_| {
+                let mut changes: Vec<_> = arrivals
+                    .iter()
+                    .chain(initial_running.iter().map(|r| &r.arrival))
+                    .flat_map(|a| {
+                        let changes = &seat_changes_by_entry[&a.id];
+                        &changes[time_range(changes, |change| change.at_ms, *start, *end)]
+                    })
+                    .cloned()
+                    .map(|mut change| {
+                        change.at_ms -= *start;
+                        change
+                    })
+                    .collect();
+                changes.sort_by_key(|change| (change.at_ms, change.sequence));
+                changes
+            });
             traces.push(Trace {
                 id: s.token(&format!("trace:{start}:{end}")),
                 split,
@@ -1398,6 +1575,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
                 initial_running,
                 events: trace_events,
                 service_evidence: evidence,
+                seat_changes,
             });
         }
         exclusions.excluded_fraction = exclusions.excluded_share();
@@ -1486,10 +1664,23 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         Ok(Corpus {
             header: CorpusHeader {
                 corpus_id: corpus_id.clone(),
-                schema_version: SCHEMA_VERSION,
-                sizing_era: SizingEra::Pre8490,
-                seat_model: SeatModel::Pre1502,
-                peer_protocol_basis: EXECUTOR_PROTOCOL_VERSION,
+                schema_version: if first_v3_journal_at_ms.is_some() {
+                    SCHEMA_VERSION
+                } else {
+                    HISTORICAL_SCHEMA_VERSION
+                },
+                sizing_era: if first_v3_journal_at_ms.is_some() {
+                    SizingEra::JournaledV1
+                } else {
+                    SizingEra::Pre8490
+                },
+                seat_model: if first_v3_journal_at_ms.is_some() {
+                    SeatModel::JournaledV1
+                } else {
+                    SeatModel::Pre1502
+                },
+                peer_protocol_basis: writer_basis.unwrap_or(EXECUTOR_PROTOCOL_VERSION),
+                first_v3_journal_at_ms,
                 admission_model: AdmissionModel::AttemptSentinelV1,
                 split,
                 flags,
@@ -1508,6 +1699,10 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
     let tuning = build(Split::Tuning, &tw)?;
     let heldout = build(Split::Heldout, &hw)?;
     split_separation(&tuning, &heldout)?;
+    if first_v3_journal_at_ms.is_some() {
+        tuning.header.exclusions.require_freeze_coverage()?;
+        heldout.header.exclusions.require_freeze_coverage()?;
+    }
     let retained = retained_spans(tuning.traces.iter().chain(&heldout.traces), window_start)?;
     let inside: BTreeSet<usize> = covered_runner_rows(&runner_rows, &retained)
         .into_iter()
@@ -1587,10 +1782,17 @@ fn waiting_intervals(h: &Historical) -> Vec<(u64, u64)> {
     let mut intervals = Vec::new();
     let mut waiting = None;
     for row in &h.rows {
+        if !row.binding_transition(&row.state) {
+            continue;
+        }
         match row.state.as_str() {
             "queued" => {
                 if waiting.is_none() {
-                    waiting = Some(row.at);
+                    waiting = Some(if h.arrival.seat.is_some() && row.sequence == 0 {
+                        h.queued
+                    } else {
+                        row.at
+                    });
                 }
             }
             "claimed" | "completed" | "cancelled" | "expired" => {
@@ -2160,6 +2362,233 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn journaled_extraction_quarantines_old_context_and_replays_the_v3_rows() {
+        let db = cairn_core_base::storage::migrated_test_db("journaled-placement-extraction").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES('p','w','P','P','/repo',1,1);",
+        )
+        .await
+        .unwrap();
+        let epoch = SEAT_MODEL_CUTOFF_UNIX_MS + 1_000;
+        let constraints = json!({"repository":"fixture","mobility":"spillEligible"});
+        let original = json!({"priority":"reviewCheck","reservation":{"memoryBytes":1,"diskGrowthBytes":0,"concurrencyUnits":1}});
+        let insert = |entry: &'static str,
+                      sequence: i64,
+                      state: &'static str,
+                      at: u64,
+                      score: Json| {
+            let constraints = constraints.to_string();
+            let db = &db;
+            async move {
+                db.execute(
+                    "INSERT INTO execution_queue(event_id,entry_id,sequence,runner_incarnation,request_id,attempt_id,project_id,state,executor_id,generation,constraints_json,scoring_json,horizon_unix_ms,created_at)
+                     VALUES(?1,?2,?3,'inc',?2,'attempt','p',?4,'secret-host',7,?5,?6,?7,?8)",
+                    cairn_db::turso::params![format!("{entry}-{sequence}"),entry,sequence,state,constraints,score.to_string(),(at + 60_000) as i64,at as i64],
+                ).await.unwrap();
+            }
+        };
+        let mut old = original.clone();
+        old["placement_replay_schema_version"] = json!(2);
+        for (seq, state, at) in [
+            (0, "queued", epoch - 100_000),
+            (1, "claimed", epoch - 50_000),
+            (2, "completed", epoch - 1),
+        ] {
+            insert("old", seq, state, at, old.clone()).await;
+        }
+        for (entry, start) in [("tuning", epoch), ("heldout", epoch + 9_000_000)] {
+            let mut score = original.clone();
+            score["placement_replay_schema_version"] = json!(3);
+            score["peer_protocol_basis"] = json!(EXECUTOR_PROTOCOL_VERSION);
+            score["waitingSinceUnixMs"] = json!(if entry == "tuning" {
+                start
+            } else {
+                start - 200
+            });
+            score["structuredSeat"] = json!({"variant":"Cadence","standing_from_unix_ms":start+30_000,"answers_ordinary":false});
+            let mut stale = score.clone();
+            stale["processEvidenceByExecutor"] =
+                json!({"detached-host": crate::process_evidence::ProcessEvidence::default()});
+            stale["hardKeyFactsByExecutor"] = json!({"detached-host": {
+                "total_bytes": null,
+                "standing_bytes": 0,
+                "memory_budget_bytes": 100,
+                "bound_bytes": null,
+                "context": "detached",
+                "kernel_kills": true,
+                "memory_fit_demand_bytes": 12,
+                "memory_fit_floor_bytes": 0
+            }});
+            let mut first_charge = score.clone();
+            first_charge["journalEvent"] = json!("memoryChargesResolved");
+            first_charge["memoryChargeBytesByExecutor"] =
+                json!({"secret-host":23,"second-host":41});
+            let mut reseat = score.clone();
+            reseat["structuredSeat"]["answers_ordinary"] = json!(true);
+            reseat["journalEvent"] = json!("seatChanged");
+            let mut final_charge = reseat.clone();
+            final_charge["journalEvent"] = json!("memoryChargesResolved");
+            final_charge["memoryChargeBytesByExecutor"] = json!({"secret-host":37});
+            let mut binding = reseat.clone();
+            binding.as_object_mut().unwrap().remove("journalEvent");
+            for (seq, state, at, scoring) in [
+                (0, "queued", start, score),
+                (1, "queued", start + 1, first_charge),
+                (2, "queued", start + 3, reseat),
+                (3, "queued", start + 5, final_charge),
+                (4, "queued", start + 6, stale),
+                (5, "offered", start + 39_990, binding.clone()),
+                (6, "claimed", start + 40_000, binding.clone()),
+                (7, "completed", start + 50_000, binding),
+            ] {
+                insert(entry, seq, state, at, scoring).await;
+            }
+        }
+        for (id, kind, at, detail) in [
+            ("attach", "executor_attached", epoch - 2, json!({})),
+            (
+                "release",
+                "headroom_release_sent",
+                epoch + 10,
+                json!({"entryId":"tuning"}),
+            ),
+        ] {
+            db.execute("INSERT INTO runner_events(id,runner_incarnation,kind,occurred_at_ms,executor_id,generation,detail_json) VALUES(?1,'inc',?2,?3,'secret-host',7,?4)",
+                cairn_db::turso::params![id,kind,at as i64,detail.to_string()]).await.unwrap();
+        }
+        let path = db.path().to_owned();
+        drop(db);
+        let options = ExtractOptions {
+            clone: path.clone(),
+            capacity_snapshot: CaptureSnapshot {
+                machines: vec![
+                    machine(),
+                    Machine {
+                        id: "second-host".into(),
+                        ..machine()
+                    },
+                ],
+                host_memory_groups: BTreeMap::new(),
+                first_post_base_journal_at_ms: Some(epoch - 100_000),
+            },
+            capacity_snapshot_sha256: "snapshot".into(),
+            base_commit: "base".into(),
+            suite_commands: BTreeMap::new(),
+            salt: [17; 32],
+        };
+        let result = extract_with_options(&options).await.unwrap();
+        for corpus in [&result.tuning, &result.heldout] {
+            assert_eq!(corpus.header.schema_version, SCHEMA_VERSION);
+            assert_eq!(corpus.header.sizing_era, SizingEra::JournaledV1);
+            assert_eq!(corpus.header.seat_model, SeatModel::JournaledV1);
+            assert_eq!(
+                corpus.header.release_policy.new_base_first_journal_unix_ms,
+                Some(epoch - 100_000)
+            );
+            let [trace] = corpus.traces.as_slice() else {
+                panic!("one v3 trace per split")
+            };
+            let [arrival] = trace.arrivals.as_slice() else {
+                panic!("one v3 arrival per trace")
+            };
+            assert!(arrival.queued_at_unix_ms >= epoch);
+            assert_eq!(arrival.waiting_since_ms, 0);
+            assert_eq!(
+                arrival.at_ms,
+                if corpus.header.split == Split::Heldout {
+                    200
+                } else {
+                    0
+                }
+            );
+            assert!(trace.initial_running.is_empty());
+            assert!(arrival.process_evidence_by_machine.is_empty());
+            assert!(arrival.hard_key_facts_by_machine.is_empty());
+            assert_eq!(trace.offer_latency_ms, 10);
+            assert_eq!(
+                arrival
+                    .memory_charge_bytes_by_machine
+                    .as_ref()
+                    .unwrap()
+                    .values()
+                    .copied()
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([37, 41])
+            );
+            assert_eq!(
+                trace.seat_changes.as_ref().unwrap()[0].at_ms,
+                arrival.at_ms + 3
+            );
+        }
+        assert!(result.tuning.header.runner_events.kinds.iter().any(|row| {
+            row.kind == RunnerEventKind::HeadroomReleaseSent.as_str()
+                && row.class == RunnerEventClass::Ignored(IgnoredRunnerEvent::HeadroomRelease)
+                && row.rows == 1
+        }));
+        let db = cairn_core_base::storage::LocalDb::open(&path)
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO execution_queue(event_id,entry_id,sequence,runner_incarnation,request_id,attempt_id,project_id,state,executor_id,generation,constraints_json,scoring_json,horizon_unix_ms,created_at)
+             SELECT event_id||'-unpriced', 'unpriced', sequence, runner_incarnation, request_id, attempt_id, project_id,
+                CASE sequence WHEN 0 THEN 'queued' ELSE 'cancelled' END, NULL, NULL, constraints_json, scoring_json, horizon_unix_ms, created_at
+             FROM execution_queue WHERE entry_id='tuning' AND sequence IN (0,7)"
+        ).await.unwrap();
+        drop(db);
+        let error = extract_with_options(&options).await.err().unwrap();
+        assert!(error.contains("more than 10%"), "{error}");
+        let db = cairn_core_base::storage::LocalDb::open(&path)
+            .await
+            .unwrap();
+        db.execute_script(
+            "WITH copies(id) AS (VALUES(1),(2),(3),(4),(5),(6),(7),(8))
+             INSERT INTO execution_queue(event_id,entry_id,sequence,runner_incarnation,request_id,attempt_id,project_id,state,executor_id,generation,constraints_json,scoring_json,horizon_unix_ms,created_at)
+             SELECT event_id||'-copy-'||copies.id, entry_id||'-copy-'||copies.id, sequence, runner_incarnation, request_id, attempt_id, project_id,
+                state, executor_id, generation, constraints_json, scoring_json, horizon_unix_ms, created_at
+             FROM execution_queue CROSS JOIN copies WHERE entry_id='tuning'"
+        ).await.unwrap();
+        drop(db);
+        let with_exclusion = extract_with_options(&options).await.unwrap();
+        let exclusions = &with_exclusion.tuning.header.exclusions;
+        assert_eq!(exclusions.retained_arrivals, 9);
+        assert_eq!(exclusions.excluded_arrivals, 1);
+        assert_eq!(exclusions.by_reason[0].reason, ExclusionReason::NeverPriced);
+        assert_eq!(exclusions.by_reason[0].arrivals, 1);
+        assert_eq!(
+            with_exclusion.heldout.header.exclusions.excluded_arrivals,
+            0
+        );
+        for (suffix, entry, at, scoring, predicate, expected) in [
+            ("crossing", "old", "CASE WHEN sequence=2 THEN created_at+100 ELSE created_at END", "scoring_json", "1", "more than 10%"),
+            ("seatless", "tuning", "created_at", "CASE WHEN sequence=0 THEN json_remove(scoring_json,'$.structuredSeat') ELSE scoring_json END", "1", "structuredSeat"),
+            ("chargeless", "tuning", "created_at", "scoring_json", "sequence NOT IN (1,3)", "lacks final machine charges"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let variant_path = temp.path().join("cairn.db");
+            for (from, to) in cairn_db::storage::db_set_paths(&path)
+                .into_iter().zip(cairn_db::storage::db_set_paths(&variant_path))
+            {
+                if from.exists() {
+                    std::fs::copy(from, to).unwrap();
+                }
+            }
+            let db = cairn_core_base::storage::LocalDb::open(&variant_path).await.unwrap();
+            db.execute_script(format!(
+                "INSERT INTO execution_queue(event_id,entry_id,sequence,runner_incarnation,request_id,attempt_id,project_id,state,executor_id,generation,constraints_json,scoring_json,horizon_unix_ms,created_at)
+                 SELECT event_id||'-{suffix}',entry_id||'-{suffix}',sequence,runner_incarnation,request_id,attempt_id,project_id,state,executor_id,generation,constraints_json,{scoring},horizon_unix_ms,{at}
+                 FROM execution_queue WHERE entry_id='{entry}' AND {predicate}"
+            )).await.unwrap();
+            drop(db);
+            let mut variant = options.clone();
+            variant.clone = variant_path;
+            let error = extract_with_options(&variant).await.err().unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn migrated_extraction_joins_classifies_splits_and_preserves_source() {
         let db = cairn_core_base::storage::migrated_test_db("placement-extraction").await;
         db.execute_script(
@@ -2182,35 +2611,16 @@ mod tests {
                 } else {
                     format!("raw-attempt-{burst}-{item}")
                 };
-                let mut transitions = vec![
+                let transitions = vec![
                     (0, "queued", start),
                     (1, "offered", start + 39_990),
                     (2, "claimed", start + 40_000),
                     (3, "completed", start + 50_000),
                 ];
-                if burst == 1 {
-                    transitions = vec![
-                        transitions[0],
-                        transitions[1],
-                        (2, "offered", start + 39_995),
-                        (3, "claimed", start + 40_000),
-                        (4, "claimed", start + 40_005),
-                        (5, "completed", start + 50_000),
-                    ];
-                }
                 for (sequence, state, at) in transitions {
                     let mut row_scoring = scoring.clone();
                     if burst == 1 {
-                        row_scoring["placement_replay_schema_version"] = json!(3);
-                        if sequence != 4 {
-                            row_scoring
-                                .as_object_mut()
-                                .unwrap()
-                                .remove("placementDecision");
-                        }
-                        if sequence == 2 {
-                            row_scoring["journalEvent"] = json!("seatChanged");
-                        }
+                        row_scoring["placement_replay_schema_version"] = json!(2);
                     }
                     if sequence > 0 && item == 0 {
                         let evidence = super::super::super::resource_profiles::ProcessEvidence {
@@ -2405,9 +2815,9 @@ mod tests {
         );
         assert_eq!(result.tuning.traces.len(), 1);
         assert_eq!(result.heldout.traces.len(), 1);
-        let v3_trace = &result.heldout.traces[0];
-        assert_eq!(v3_trace.offer_latency_ms, 10);
-        assert!(v3_trace
+        let heldout_trace = &result.heldout.traces[0];
+        assert_eq!(heldout_trace.offer_latency_ms, 10);
+        assert!(heldout_trace
             .arrivals
             .iter()
             .all(|arrival| arrival.observed_duration_ms == Some(10_000)));

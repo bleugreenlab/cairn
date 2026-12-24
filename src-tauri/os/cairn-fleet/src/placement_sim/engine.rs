@@ -2,6 +2,7 @@ use super::super::{
     candidate::{assemble_candidate, CandidateInputs},
     dispatcher::{Assignment, Candidate, Dispatcher, Effects, HardKey, Waiting},
     placement_facts::candidate_hard_key,
+    seat::Seat,
 };
 use super::{
     audit,
@@ -17,16 +18,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
-fn pre_1502_seat(model: SeatModel, standing: bool) -> super::super::seat::Seat {
-    use super::super::seat::Seat;
+fn arrival_seat(model: SeatModel, entry: &Arrival) -> Seat {
     match model {
-        SeatModel::Pre1502 => {
-            if standing {
-                Seat::cadence(0)
-            } else {
-                Seat::Ordinary
-            }
-        }
+        SeatModel::Pre1502 => pre_1502_seat(entry.standing),
+        SeatModel::JournaledV1 => entry.seat.expect("validated journaled seat"),
     }
 }
 
@@ -40,9 +35,56 @@ pub(super) fn compile_slots(machine: &Machine) -> CompileSlots {
             .max(1),
     }
 }
-pub(super) fn replayed_reservation(entry: &Arrival, machine: &Machine) -> ResourceReservation {
+fn pre_1502_seat(standing: bool) -> Seat {
+    if standing {
+        Seat::cadence(0)
+    } else {
+        Seat::Ordinary
+    }
+}
+
+fn relative_seat(seat: Seat, origin: u64) -> Seat {
+    match seat {
+        Seat::Cadence {
+            standing_from_unix_ms,
+            answers_ordinary,
+        } => Seat::Cadence {
+            standing_from_unix_ms: standing_from_unix_ms.saturating_sub(origin),
+            answers_ordinary,
+        },
+        other => other,
+    }
+}
+
+pub(super) fn apply_journaled_charge(
+    entry: &Arrival,
+    machine: &Machine,
+    reservation: &mut ResourceReservation,
+) -> Result<bool, String> {
+    let Some(charges) = &entry.memory_charge_bytes_by_machine else {
+        return Ok(false);
+    };
+    reservation.memory_bytes = *charges.get(&machine.id).ok_or_else(|| {
+        format!(
+            "missing journaled memory charge for {} on {}",
+            entry.id, machine.id
+        )
+    })?;
+    reservation.measured_peak_bytes = None;
+    Ok(true)
+}
+
+pub(super) fn replayed_reservation(
+    entry: &Arrival,
+    machine: &Machine,
+) -> Result<ResourceReservation, String> {
     let mut reservation = entry.reservation.clone();
-    if let Some(evidence) = entry.process_evidence_by_machine.get(&machine.id) {
+    let journaled = apply_journaled_charge(entry, machine, &mut reservation)?;
+    if let Some(evidence) = entry
+        .process_evidence_by_machine
+        .get(&machine.id)
+        .filter(|_| !journaled)
+    {
         super::super::resource_profiles::stamp_measured_reservation(
             &mut reservation,
             evidence,
@@ -50,7 +92,7 @@ pub(super) fn replayed_reservation(entry: &Arrival, machine: &Machine) -> Resour
             compile_slots(machine).width,
         );
     }
-    reservation
+    Ok(reservation)
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntryOutcome {
@@ -120,6 +162,7 @@ pub(super) enum PolicyCommand {
     Detach(String, u64),
     Room(String, u64, u64, Box<AnnouncedRoom>),
     Enqueue(Waiting),
+    SetSeat(String, Seat),
     Candidates(String, HashMap<String, Candidate>),
     Decline(Assignment),
     Requeue(String),
@@ -146,6 +189,7 @@ impl PlacementPolicy for DispatcherPolicy {
                 self.0.set_room(&id, generation, seq, *room, now, admit)
             }
             PolicyCommand::Enqueue(waiting) => self.0.enqueue(waiting, now, admit),
+            PolicyCommand::SetSeat(id, seat) => self.0.set_seat(&id, seat, now, admit),
             PolicyCommand::Candidates(id, candidates) => {
                 self.0.set_candidates(&id, candidates, now, admit)
             }
@@ -237,6 +281,7 @@ fn configure_shared(
 #[derive(Clone)]
 enum Event {
     Arrival(String),
+    SetSeat(SeatChange),
     Withdraw(String),
     Finish(String, u64),
     Machine(MachineEvent),
@@ -247,7 +292,7 @@ enum Event {
 impl Event {
     fn class(&self) -> u8 {
         match self {
-            Self::Arrival(_) => 0,
+            Self::Arrival(_) | Self::SetSeat(_) => 0,
             Self::Withdraw(_) => 1,
             Self::Finish(..) => 2,
             Self::Machine(e) => {
@@ -346,6 +391,8 @@ struct HandedCandidate {
 
 struct Engine<'a, P> {
     seat_model: SeatModel,
+    epoch: u64,
+    reserve_from: BTreeMap<String, u64>,
     peer_protocol: PeerProtocolEra,
     #[cfg(test)]
     options: EngineOptions,
@@ -386,9 +433,16 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             EngineOptions::default()
         }
     }
+    fn event_class(&self, event: &Event) -> u8 {
+        if self.seat_model == SeatModel::JournaledV1 && matches!(event, Event::Machine(_)) {
+            return 3;
+        }
+        event.class()
+    }
     fn schedule(&mut self, at: u64, event: Event) {
         self.serial += 1;
-        self.events.insert((at, event.class(), self.serial), event);
+        self.events
+            .insert((at, self.event_class(&event), self.serial), event);
     }
     fn call(&mut self, command: PolicyCommand) -> Result<(), String> {
         let start = Instant::now();
@@ -409,8 +463,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
                 continue;
             }
             for (machine, host) in &self.hosts {
-                if !host.attached
-                    || !audit::hard_violations(era, &self.entries[id], &host.machine).is_empty()
+                if !host.attached || !audit::replay_candidate(era, &self.entries[id], &host.machine)
                 {
                     continue;
                 }
@@ -454,7 +507,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
     ) -> Result<(Candidate, serde_json::Value), String> {
         let id = source.machine.id.as_str();
         let host = &self.hosts[id];
-        let reservation = replayed_reservation(entry, &source.machine);
+        let reservation = replayed_reservation(entry, &source.machine)?;
         let candidate = assemble_candidate(CandidateInputs {
             reservation: &reservation,
             command_class: entry.command_class,
@@ -520,7 +573,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             .hosts
             .iter()
             .filter(|(_, h)| h.attached)
-            .filter(|(_, h)| audit::hard_violations(era, entry, &h.machine).is_empty())
+            .filter(|(_, h)| audit::replay_candidate(era, entry, &h.machine))
             .map(|(id, _)| id.clone())
             .collect();
         let mut candidates = HashMap::new();
@@ -555,6 +608,13 @@ impl<P: PlacementPolicy> Engine<'_, P> {
         self.handed_candidates.insert(entry.id.clone(), handed);
         Ok(candidates)
     }
+    fn effective_reserve_from(&self, entry: &Arrival) -> u64 {
+        self.reserve_from
+            .get(&entry.id)
+            .copied()
+            .unwrap_or(entry.reserve_from_ms)
+    }
+
     fn enqueue(&mut self, id: &str) -> Result<(), String> {
         let e = self.entries[id].clone();
         if self.now >= e.horizon_ms {
@@ -567,14 +627,25 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             out.exit_ms = self.now;
             return self.call(PolicyCommand::Withdraw(id.into()));
         }
+        let seat = relative_seat(arrival_seat(self.seat_model, &e), self.epoch);
+        let reserve_from = if self.seat_model == SeatModel::JournaledV1 {
+            seat.reserve_from(
+                e.priority == CellPriority::AgentInteractive,
+                self.now,
+                e.reserve_from_ms,
+            )
+        } else {
+            e.reserve_from_ms
+        };
+        self.reserve_from.insert(id.into(), reserve_from);
         let waiting = Waiting {
             entry_id: id.into(),
-            seat: pre_1502_seat(self.seat_model, e.standing),
+            seat,
             priority: e.priority,
             queued_at_unix_ms: e.waiting_since_ms,
             sequence: e.sequence,
             horizon_unix_ms: e.horizon_ms,
-            reserve_from_unix_ms: e.reserve_from_ms,
+            reserve_from_unix_ms: reserve_from,
             candidates: self.candidates(&e)?,
             warm_home: None,
             pinned_interactive_compile: None,
@@ -757,26 +828,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             }
         }
         for (entry, machine, generation) in effects.released {
-            let Some(host) = self.hosts.get(&machine) else {
-                audit::record(&mut self.result.violations, "candidate_set");
-                continue;
-            };
-            if host.generation == generation
-                && self
-                    .executor_holds
-                    .get(&entry)
-                    .is_some_and(|(held, _)| held == &machine)
-            {
-                self.executor_holds.remove(&entry);
-                changed.push(machine.clone());
-            }
-            if self
-                .pending
-                .get(&entry)
-                .is_some_and(|p| p.assignment.executor_id == machine && p.assignment.reserve)
-            {
-                let pending = self.pending.remove(&entry).unwrap();
-                self.settle_shared(&entry, pending.assignment.shared_charge_id)?;
+            if self.release_headroom(&entry, &machine, generation)? {
                 changed.push(machine);
             }
         }
@@ -821,6 +873,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
                         host.away,
                         host.drain,
                         self.now,
+                        self.effective_reserve_from(&self.entries[&a.entry_id]),
                         &self.holds(&a.executor_id),
                         &mut audited_violations,
                     );
@@ -996,7 +1049,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             let host = &self.hosts[machine];
             if !host.attached
                 || host.away
-                || !audit::hard_violations(era, entry, &host.machine).is_empty()
+                || !audit::replay_candidate(era, entry, &host.machine)
                 || !audit::strictly_safer(audit::safety_key(entry, machine), chosen_key)
             {
                 continue;
@@ -1007,6 +1060,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
                 &self.room(machine),
                 &need,
                 self.now,
+                self.effective_reserve_from(entry),
                 &self.holds(machine),
             ) && self.audit_shared.can_offer(
                 id,
@@ -1059,23 +1113,14 @@ impl<P: PlacementPolicy> Engine<'_, P> {
         // its protected-headroom branch: admission is evaluated anew at delivery.
         {
             let entry = &self.entries[&id];
-            let passed = room
-                .holds
-                .iter()
-                .find(|hold| hold.protected)
-                .and_then(|hold| {
-                    holds.get(&hold.entry_id).and_then(|(since, need)| {
-                        (hold.entry_id == id
-                            || passes_protected_hold(
-                                p.need.interactive,
-                                self.now >= entry.reserve_from_ms
-                                    && fits(&room.drained(), &p.need).is_ok(),
-                                (entry.waiting_since_ms, &id),
-                                (*since, &hold.entry_id),
-                            ))
-                        .then_some(need)
-                    })
-                });
+            let passed = audit::passed_hold(
+                entry,
+                &room,
+                &p.need,
+                self.now,
+                self.effective_reserve_from(entry),
+                &holds,
+            );
             let delivery = if room.holds.iter().any(|hold| hold.protected) {
                 fits_offer(
                     &room,
@@ -1133,6 +1178,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             h.away,
             h.drain,
             self.now,
+            self.effective_reserve_from(entry),
             &holds,
             &mut claim_violations,
         );
@@ -1179,6 +1225,44 @@ impl<P: PlacementPolicy> Engine<'_, P> {
         self.call(PolicyCommand::Claimed(id, machine.clone()))?;
         self.announce(&machine)
     }
+    fn release_installed_headroom(&mut self, entry: &str, machine: &str) -> bool {
+        if self
+            .executor_holds
+            .get(entry)
+            .is_some_and(|(held, _)| held == machine)
+        {
+            self.executor_holds.remove(entry);
+            return true;
+        }
+        false
+    }
+
+    fn release_headroom(
+        &mut self,
+        entry: &str,
+        machine: &str,
+        generation: u64,
+    ) -> Result<bool, String> {
+        let Some(host) = self.hosts.get(machine) else {
+            audit::record(&mut self.result.violations, "candidate_set");
+            return Ok(false);
+        };
+        if host.generation != generation {
+            return Ok(false);
+        }
+        let mut changed = self.release_installed_headroom(entry, machine);
+        if self.pending.get(entry).is_some_and(|p| {
+            p.assignment.executor_id == machine
+                && p.assignment.generation == generation
+                && p.assignment.reserve
+        }) {
+            let pending = self.pending.remove(entry).unwrap();
+            self.settle_shared(entry, pending.assignment.shared_charge_id)?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     fn machine_event(&mut self, event: MachineEvent) -> Result<(), String> {
         let id = event.machine;
         let kind = event.kind;
@@ -1224,7 +1308,6 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             MachineEventKind::Attach | MachineEventKind::Back => {
                 let h = self.hosts.get_mut(&id).unwrap();
                 h.attached = true;
-                h.away = false;
                 h.generation += 1;
                 h.seq = 0;
                 let generation = h.generation;
@@ -1292,7 +1375,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
                 if o.expired
                     || o.withdrawn
                     || o.completed
-                    || !audit::hard_violations(era, entry, &h.machine).is_empty()
+                    || !audit::replay_candidate(era, entry, &h.machine)
                 {
                     continue;
                 }
@@ -1387,6 +1470,8 @@ fn run_with_options<P: PlacementPolicy>(
     configure_shared(&mut audit_shared, corpus)?;
     let mut engine = Engine {
         seat_model: corpus.header.seat_model,
+        epoch: corpus.journaled_clock_origin(trace)?.unwrap_or(0),
+        reserve_from: BTreeMap::new(),
         peer_protocol,
         #[cfg(test)]
         options: _options,
@@ -1562,6 +1647,14 @@ fn run_with_options<P: PlacementPolicy>(
             ));
         }
     }
+    for change in trace.seat_changes.iter().flatten() {
+        source.push((
+            change.at_ms,
+            change.sequence,
+            change.entry.clone(),
+            Event::SetSeat(change.clone()),
+        ));
+    }
     for event in &trace.events {
         source.push((
             event.at_ms,
@@ -1570,7 +1663,9 @@ fn run_with_options<P: PlacementPolicy>(
             Event::Machine(event.clone()),
         ));
     }
-    source.sort_by(|a, b| (a.0, a.3.class(), a.1, &a.2).cmp(&(b.0, b.3.class(), b.1, &b.2)));
+    source.sort_by(|a, b| {
+        (a.0, engine.event_class(&a.3), a.1, &a.2).cmp(&(b.0, engine.event_class(&b.3), b.1, &b.2))
+    });
     for (at, _, _, event) in source {
         engine.schedule(at, event);
     }
@@ -1601,7 +1696,9 @@ fn run_with_options<P: PlacementPolicy>(
             .into_iter()
             .map(|key| engine.events.remove(&key).unwrap())
             .collect();
-        batch.shuffle(&mut engine.rng);
+        if engine.seat_model == SeatModel::Pre1502 || !matches!(class, 0 | 3) {
+            batch.shuffle(&mut engine.rng);
+        }
         engine.integrate(at);
         for event in batch {
             match event {
@@ -1624,6 +1721,23 @@ fn run_with_options<P: PlacementPolicy>(
                     );
                     engine.enqueue(&id)?;
                     engine.contention()?;
+                }
+                Event::SetSeat(change) => {
+                    let seat = relative_seat(change.seat, engine.epoch);
+                    let entry = engine
+                        .entries
+                        .get_mut(&change.entry)
+                        .expect("validated seat change");
+                    if entry.seat != Some(change.seat) {
+                        entry.seat = Some(change.seat);
+                        if let Some((ceiling, reserve_from)) = seat
+                            .entitled_from()
+                            .zip(engine.reserve_from.get_mut(&change.entry))
+                        {
+                            *reserve_from = (*reserve_from).min(ceiling.max(at));
+                        }
+                    }
+                    engine.call(PolicyCommand::SetSeat(change.entry, seat))?;
                 }
                 Event::Withdraw(id) => {
                     if let Some(out) = engine

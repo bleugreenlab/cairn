@@ -47,6 +47,20 @@ impl Seat {
         }
     }
 
+    pub(crate) fn reserve_from(self, interactive: bool, now: u64, planned: u64) -> u64 {
+        match (self, self.entitled_from()) {
+            (
+                Self::Cadence {
+                    answers_ordinary: true,
+                    ..
+                },
+                Some(ceiling),
+            ) if !interactive => ceiling.max(now).min(planned),
+            (_, Some(ceiling)) if !interactive => ceiling.max(now),
+            _ => planned,
+        }
+    }
+
     pub fn of_all(seats: impl IntoIterator<Item = Seat>) -> Option<Seat> {
         let mut standing_from: Option<u64> = None;
         let mut base: Option<Seat> = None;

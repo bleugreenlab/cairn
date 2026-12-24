@@ -1288,6 +1288,13 @@ impl Dispatcher {
             self.deadlines
                 .insert((waiting.reserve_from_unix_ms, entry_id.clone()));
         }
+        if let Some(ceiling) = waiting
+            .seat
+            .entitled_from()
+            .filter(|at| *at > now_unix_ms && *at < waiting.horizon_unix_ms)
+        {
+            self.deadlines.insert((ceiling, entry_id.clone()));
+        }
         if waiting.entitled(now_unix_ms) {
             self.entitled.insert(entry_id.clone());
         }
@@ -1326,19 +1333,34 @@ impl Dispatcher {
         if entry.waiting.seat == seat {
             return Effects::default();
         }
+        let old_ceiling = entry.waiting.seat.entitled_from();
+        let old_reserve = entry.waiting.reserve_from_unix_ms;
         entry.waiting.seat = seat;
-        if let Some(entitled_from) = seat.entitled_from() {
-            let stands = entitled_from.max(now_unix_ms);
-            if stands < entry.waiting.reserve_from_unix_ms {
-                self.deadlines
-                    .remove(&(entry.waiting.reserve_from_unix_ms, entry_id.to_string()));
-                entry.waiting.reserve_from_unix_ms = stands;
-                if stands > now_unix_ms {
-                    self.deadlines.insert((stands, entry_id.to_string()));
-                } else {
-                    self.entitled.insert(entry_id.to_string());
-                }
+        let ceiling = seat.entitled_from();
+        if let Some(stands) = ceiling
+            .map(|at| at.max(now_unix_ms))
+            .filter(|at| *at < old_reserve)
+        {
+            entry.waiting.reserve_from_unix_ms = stands;
+            if stands > now_unix_ms {
+                self.deadlines.insert((stands, entry_id.to_string()));
+            } else {
+                self.entitled.insert(entry_id.to_string());
             }
+        }
+        for old in old_ceiling.into_iter().chain([old_reserve]) {
+            if old != entry.waiting.horizon_unix_ms
+                && old != entry.prefer_until_unix_ms
+                && old != entry.waiting.reserve_from_unix_ms
+                && Some(old) != ceiling
+            {
+                self.deadlines.remove(&(old, entry_id.to_string()));
+            }
+        }
+        if let Some(at) =
+            ceiling.filter(|at| *at > now_unix_ms && *at < entry.waiting.horizon_unix_ms)
+        {
+            self.deadlines.insert((at, entry_id.to_string()));
         }
         let mut effects = self.release_yielding_holds(entry_id, now_unix_ms, admit);
         effects.absorb(self.place(entry_id, now_unix_ms, admit));
@@ -1935,6 +1957,9 @@ impl Dispatcher {
             .remove(&(entry.waiting.reserve_from_unix_ms, entry_id.to_string()));
         self.deadlines
             .remove(&(entry.prefer_until_unix_ms, entry_id.to_string()));
+        if let Some(ceiling) = entry.waiting.seat.entitled_from() {
+            self.deadlines.remove(&(ceiling, entry_id.to_string()));
+        }
         Some(entry)
     }
 
@@ -1956,8 +1981,9 @@ impl Dispatcher {
                 effects.absorb(self.withdraw(&entry_id, now_unix_ms, admit));
                 effects.expired.push(entry_id);
             } else {
-                let preference_only =
-                    at == entry.prefer_until_unix_ms && at != entry.waiting.reserve_from_unix_ms;
+                let preference_only = at == entry.prefer_until_unix_ms
+                    && at != entry.waiting.reserve_from_unix_ms
+                    && entry.waiting.seat.entitled_from() != Some(at);
                 let may_hold = entry.waiting.entitled(now_unix_ms) && entry.reserved_on.is_none();
                 if preference_only
                     && (entry.standing != Standing::Waiting

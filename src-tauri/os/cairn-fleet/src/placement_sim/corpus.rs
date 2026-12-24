@@ -33,7 +33,8 @@ pub(super) fn deserialize_optional_work_class<'de, D: serde::Deserializer<'de>>(
         .transpose()
 }
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const HISTORICAL_SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const SEAT_MODEL_CUTOFF_UNIX_MS: u64 = 1_796_623_980_000;
 pub const SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS: u64 = QUEUED_AT_EPOCH_FLOOR_UNIX_MS;
 pub const QUEUED_AT_EPOCH_FLOOR_UNIX_MS: u64 = 1_735_689_600_000;
@@ -43,6 +44,8 @@ pub const PURGE_GAP_MS: u64 = 3_600_000;
 pub enum SeatModel {
     #[serde(rename = "pre-1502")]
     Pre1502,
+    #[serde(rename = "journaled-v1")]
+    JournaledV1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +99,8 @@ pub enum Split {
 pub enum SizingEra {
     #[serde(rename = "pre-8490")]
     Pre8490,
+    #[serde(rename = "journaled-v1")]
+    JournaledV1,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionModel {
@@ -111,6 +116,8 @@ pub struct CorpusHeader {
     pub sizing_era: SizingEra,
     pub seat_model: SeatModel,
     pub peer_protocol_basis: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_v3_journal_at_ms: Option<u64>,
     pub admission_model: AdmissionModel,
     pub split: Split,
     pub flags: Vec<Derivation>,
@@ -249,6 +256,10 @@ pub struct Arrival {
     pub(crate) hard_key_facts_by_machine:
         BTreeMap<String, super::super::placement_facts::HardKeyFacts>,
     pub standing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat: Option<super::super::seat::Seat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_charge_bytes_by_machine: Option<BTreeMap<String, u64>>,
     pub project: String,
     pub repository: String,
     pub affinity: Option<String>,
@@ -497,6 +508,15 @@ pub struct ServiceEvidence {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SeatChange {
+    pub at_ms: u64,
+    pub sequence: u64,
+    pub entry: String,
+    pub seat: super::super::seat::Seat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Trace {
     pub id: String,
     pub split: Split,
@@ -508,6 +528,8 @@ pub struct Trace {
     pub initial_running: Vec<InitialRunning>,
     pub events: Vec<MachineEvent>,
     pub service_evidence: Vec<ServiceEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat_changes: Option<Vec<SeatChange>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -564,7 +586,7 @@ impl Corpus {
         let Some(Record::Header(header)) = records.next().transpose()? else {
             return Err("missing corpus header".into());
         };
-        if header.schema_version != SCHEMA_VERSION || header.split != split {
+        if header.split != split {
             return Err("corpus schema or split mismatch".into());
         }
         let Some(Record::Machines(machines)) = records.next().transpose()? else {
@@ -592,9 +614,32 @@ impl Corpus {
 }
 
 impl Corpus {
+    pub(super) fn journaled_clock_origin(&self, trace: &Trace) -> Result<Option<u64>, String> {
+        self.header
+            .first_v3_journal_at_ms
+            .map(|first| {
+                first
+                    .checked_add(trace.source_start_ms)
+                    .ok_or_else(|| "journaled trace clock overflow".to_owned())
+            })
+            .transpose()
+    }
+
     pub fn validate_seat_model(&self) -> Result<(), String> {
-        match self.header.seat_model {
-            SeatModel::Pre1502 => {}
+        let journaled = match (
+            self.header.seat_model,
+            self.header.sizing_era,
+            self.header.schema_version,
+        ) {
+            (SeatModel::Pre1502, SizingEra::Pre8490, HISTORICAL_SCHEMA_VERSION) => false,
+            (SeatModel::JournaledV1, SizingEra::JournaledV1, SCHEMA_VERSION) => true,
+            _ => return Err("mixed placement eras or unsupported corpus schema".into()),
+        };
+        if self.header.first_v3_journal_at_ms.is_some() != journaled {
+            return Err("v3 journal boundary does not match corpus era".into());
+        }
+        if journaled && self.header.flags.contains(&Derivation::SyntheticQueuedAt) {
+            return Err("journaled corpus cannot use synthetic_queued_at".into());
         }
         for arrival in self.traces.iter().flat_map(|trace| {
             trace
@@ -605,14 +650,78 @@ impl Corpus {
             if arrival.queued_at_unix_ms < QUEUED_AT_EPOCH_FLOOR_UNIX_MS {
                 return Err("queued_at_unix_ms is below the absolute epoch floor".into());
             }
-            if arrival.queued_at_unix_ms >= SEAT_MODEL_CUTOFF_UNIX_MS {
+            if !journaled && arrival.queued_at_unix_ms >= SEAT_MODEL_CUTOFF_UNIX_MS {
                 return Err("pre-1502 arrival is at or after seat deployment".into());
             }
-            if arrival.standing && arrival.reserve_from_ms > arrival.at_ms {
+            if !journaled && arrival.standing && arrival.reserve_from_ms > arrival.at_ms {
                 return Err("pre-1502 standing arrival lacks immediate entitlement".into());
+            }
+            if journaled {
+                if self
+                    .header
+                    .first_v3_journal_at_ms
+                    .is_some_and(|start| arrival.queued_at_unix_ms < start)
+                {
+                    return Err("journaled arrival precedes the v3 journal boundary".into());
+                }
+                if arrival.seat.is_none()
+                    || arrival
+                        .memory_charge_bytes_by_machine
+                        .as_ref()
+                        .is_none_or(BTreeMap::is_empty)
+                    || arrival.flags.contains(&Derivation::SyntheticQueuedAt)
+                {
+                    return Err(
+                        "journaled arrival lacks seat, memory charges, or authoritative queue time"
+                            .into(),
+                    );
+                }
+            } else if arrival.seat.is_some() || arrival.memory_charge_bytes_by_machine.is_some() {
+                return Err("historical arrival contains journaled inputs".into());
             }
         }
         for trace in &self.traces {
+            if trace.seat_changes.is_some() != journaled {
+                return Err("seat_changes do not match corpus era".into());
+            }
+            if let Some(changes) = &trace.seat_changes {
+                let arrivals: BTreeMap<_, _> = trace
+                    .arrivals
+                    .iter()
+                    .map(|a| (a.id.as_str(), a.at_ms))
+                    .chain(
+                        trace
+                            .initial_running
+                            .iter()
+                            .map(|r| (r.arrival.id.as_str(), 0)),
+                    )
+                    .collect();
+                let mut seen = BTreeSet::new();
+                for change in changes {
+                    if change.at_ms > trace.duration_ms
+                        || arrivals
+                            .get(change.entry.as_str())
+                            .is_none_or(|at| change.at_ms < *at)
+                        || !seen.insert((change.entry.as_str(), change.sequence))
+                    {
+                        return Err("invalid seat change".into());
+                    }
+                }
+            }
+            if let Some(origin) = self.journaled_clock_origin(trace)? {
+                if trace
+                    .arrivals
+                    .iter()
+                    .any(|a| a.queued_at_unix_ms.checked_sub(origin) != Some(a.waiting_since_ms))
+                    || trace.initial_running.iter().any(|r| {
+                        r.arrival.queued_at_unix_ms.saturating_sub(origin)
+                            != r.arrival.waiting_since_ms
+                    })
+                {
+                    return Err("journaled trace has inconsistent authoritative queue time".into());
+                }
+                continue;
+            }
             let mut origin = None;
             for arrival in &trace.arrivals {
                 let offset = arrival
@@ -663,9 +772,6 @@ impl Corpus {
         use std::collections::BTreeSet;
         self.validate_seat_model()?;
         self.peer_protocol_era()?;
-        if self.header.schema_version != SCHEMA_VERSION {
-            return Err("unsupported corpus schema".into());
-        }
         match self.header.admission_model {
             AdmissionModel::AttemptSentinelV1 => {}
         }
@@ -740,6 +846,14 @@ impl Corpus {
                     return Err("invalid initial running state".into());
                 }
                 validate_arrival(&running.arrival, &machines)?;
+                if running
+                    .arrival
+                    .memory_charge_bytes_by_machine
+                    .as_ref()
+                    .is_some_and(|charges| !charges.contains_key(&running.machine))
+                {
+                    return Err("initial occupant lacks its machine charge".into());
+                }
             }
             for e in &t.events {
                 if e.at_ms > t.duration_ms
@@ -764,10 +878,25 @@ fn validate_arrival(
         .chain(a.historical_machine.iter())
         .chain(a.process_evidence_by_machine.keys())
         .chain(a.hard_key_facts_by_machine.keys())
+        .chain(
+            a.memory_charge_bytes_by_machine
+                .iter()
+                .flat_map(|charges| charges.keys()),
+        )
         .chain(a.selector.iter().filter_map(|s| s.machine.as_ref()))
     {
         if !machines.contains(m.as_str()) {
             return Err("arrival references unknown machine".into());
+        }
+    }
+    if let Some(charges) = &a.memory_charge_bytes_by_machine {
+        if a.historical_machine
+            .iter()
+            .chain(a.hard_key_facts_by_machine.keys())
+            .chain(a.process_evidence_by_machine.keys())
+            .any(|machine| !charges.contains_key(machine))
+        {
+            return Err("journaled arrival lacks a charge for an observed machine pair".into());
         }
     }
     if a.observed_duration_ms.is_some() && a.historical_machine.is_none() {
@@ -800,6 +929,7 @@ pub struct Exclusions {
 pub enum ExclusionReason {
     UnknownInitialRemaining,
     MissingInitialContext,
+    NeverPriced,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -899,6 +1029,19 @@ pub fn split_separation(tuning: &Corpus, heldout: &Corpus) -> Result<SplitSepara
         || tuning.header.corpus_id != heldout.header.corpus_id
     {
         return Err("split separation needs the tuning and heldout splits of one capture".into());
+    }
+    if (
+        tuning.header.seat_model,
+        tuning.header.sizing_era,
+        tuning.header.first_v3_journal_at_ms,
+    ) != (
+        heldout.header.seat_model,
+        heldout.header.sizing_era,
+        heldout.header.first_v3_journal_at_ms,
+    ) || (tuning.header.seat_model == SeatModel::JournaledV1
+        && tuning.header.peer_protocol_basis != heldout.header.peer_protocol_basis)
+    {
+        return Err("split corpus eras or writer bases differ".into());
     }
     let (tuning_reaches, heldout_reaches) = (trace_reaches(tuning)?, trace_reaches(heldout)?);
     let mut offenders = Vec::new();

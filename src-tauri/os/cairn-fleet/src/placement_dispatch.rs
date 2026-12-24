@@ -1802,7 +1802,7 @@ impl<H> FleetRuntime<H> {
         seat: impl FnOnce() -> crate::coalescing::SeatSnapshot,
         refused: impl FnOnce(Vec<String>),
     ) -> JoinedPlacement {
-        use crate::{dispatcher::Waiting, seat::Seat};
+        use crate::dispatcher::Waiting;
         use tokio::sync::mpsc;
         let PlacementJoin {
             entry_id,
@@ -1868,17 +1868,7 @@ impl<H> FleetRuntime<H> {
         let seat = snapshot.seat;
         placing.seat_reads += 1;
         let seat_read = placing.seat_reads;
-        let reserve_from = match (seat, seat.entitled_from()) {
-            (
-                Seat::Cadence {
-                    answers_ordinary: true,
-                    ..
-                },
-                Some(entitled_from),
-            ) if !interactive => entitled_from.max(now).min(planned_reserve_from),
-            (_, Some(entitled_from)) if !interactive => entitled_from.max(now),
-            _ => planned_reserve_from,
-        };
+        let reserve_from = seat.reserve_from(interactive, now, planned_reserve_from);
         let (deliveries, receiver) = mpsc::unbounded_channel();
         let warm_home = release_form(request).and(request.pinned_executor_id.clone());
         placing.pending.insert(

@@ -1526,17 +1526,15 @@ fn pre_1502_adapter_preserves_valid_standing_rank_and_entitlement() {
         entry.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + entry.at_ms;
         corpus.validate_seat_model().unwrap();
         let entry = &corpus.traces[0].arrivals[0];
-        let seat = pre_1502_seat(corpus.header.seat_model, entry.standing);
+        let seat = pre_1502_seat(entry.standing);
         for other_standing in [false, true] {
             for now in [10, 60_000] {
                 let rank = queue_rank(entry.priority, entry.waiting_since_ms, entry.sequence, now);
                 let other_rank = queue_rank(entry.priority, 1, entry.sequence + 1, now);
                 assert_eq!(
                     (standing, rank).cmp(&(other_standing, other_rank)),
-                    (seat.tier(now), rank).cmp(&(
-                        pre_1502_seat(corpus.header.seat_model, other_standing).tier(now),
-                        other_rank,
-                    ))
+                    (seat.tier(now), rank)
+                        .cmp(&(pre_1502_seat(other_standing).tier(now), other_rank,))
                 );
             }
         }
@@ -2299,4 +2297,380 @@ fn a_seed_is_outside_fit_and_waits_but_its_policy_shaped_expiry_counts_once() {
         policy.horizon_expirations_by_class,
         BTreeMap::from([("reviewCheck/spillEligible".to_owned(), 1)])
     );
+}
+
+const JOURNALED_EPOCH: u64 = SEAT_MODEL_CUTOFF_UNIX_MS + 1000;
+
+fn journaled_fixture() -> Corpus {
+    let mut corpus = fixture();
+    corpus.header.schema_version = SCHEMA_VERSION;
+    corpus.header.seat_model = SeatModel::JournaledV1;
+    corpus.header.sizing_era = SizingEra::JournaledV1;
+    corpus.header.first_v3_journal_at_ms = Some(JOURNALED_EPOCH);
+    corpus.header.flags.clear();
+    let trace = &mut corpus.traces[0];
+    trace.seat_changes = Some(vec![]);
+    for entry in &mut trace.arrivals {
+        entry.queued_at_unix_ms = JOURNALED_EPOCH + entry.at_ms;
+        entry.seat = Some(Seat::Ordinary);
+        entry.memory_charge_bytes_by_machine = Some(BTreeMap::from([("m01".into(), 2 << 30)]));
+    }
+    corpus
+}
+
+#[test]
+fn journaled_seat_replay_matches_live_clock_and_pair_charges() {
+    type SeatObservation = (u64, Seat, u64, u8);
+
+    #[derive(Default)]
+    struct ObserveSeats {
+        policy: DispatcherPolicy,
+        log: std::rc::Rc<std::cell::RefCell<Vec<SeatObservation>>>,
+    }
+
+    impl PlacementPolicy for ObserveSeats {
+        fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+            let record = matches!(&command, PolicyCommand::Enqueue(waiting) if waiting.entry_id == "e1")
+                || matches!(&command, PolicyCommand::SetSeat(id, _) if id == "e1")
+                || matches!(&command, PolicyCommand::Deadline);
+            let effects = self.policy.apply(command, now);
+            if let Some((seat, reserve)) = self.policy.0.seat_of("e1").filter(|_| record) {
+                self.log
+                    .borrow_mut()
+                    .push((now, seat, reserve, seat.tier(now)));
+            }
+            effects
+        }
+        fn next_deadline(&self) -> Option<u64> {
+            self.policy.next_deadline()
+        }
+        fn stranded(&self, now: u64) -> usize {
+            self.policy.stranded(now)
+        }
+        fn reserved_on_link(&self, machine: &str, generation: u64) -> Vec<String> {
+            self.policy.reserved_on_link(machine, generation)
+        }
+    }
+    let mut corpus = journaled_fixture();
+    let mut other = corpus.machines[0].clone();
+    other.id = "m02".into();
+    corpus.machines.push(Machine {
+        id: "m03".into(),
+        ..other.clone()
+    });
+    corpus.machines.push(other);
+    let trace = &mut corpus.traces[0];
+    trace.initially_attached.clear();
+    for (sequence, machine) in ["m01", "m02", "m03"].into_iter().enumerate() {
+        trace.events.push(MachineEvent {
+            at_ms: 80,
+            sequence: sequence as u64,
+            machine: machine.into(),
+            kind: MachineEventKind::Attach,
+            capacity: None,
+        });
+    }
+    let mut deferred = trace.arrivals[1].clone();
+    deferred.id = "e3".into();
+    deferred.sequence = 2;
+    deferred.seat = Some(Seat::Deferred);
+    trace.arrivals.push(deferred);
+    for entry in &mut trace.arrivals {
+        entry
+            .memory_charge_bytes_by_machine
+            .as_mut()
+            .unwrap()
+            .insert("m02".into(), 3 << 30);
+    }
+    trace.arrivals[0].seat = Some(Seat::cadence(JOURNALED_EPOCH + 50));
+    trace.arrivals[0].reserve_from_ms = 5;
+    trace.seat_changes = Some(vec![SeatChange {
+        at_ms: 20,
+        sequence: 3,
+        entry: "e1".into(),
+        seat: Seat::Cadence {
+            standing_from_unix_ms: JOURNALED_EPOCH + 50,
+            answers_ordinary: true,
+        },
+    }]);
+    let bytes = corpus.to_jsonl().unwrap();
+    let corpus = Corpus::parse_jsonl(&bytes, Split::Tuning).unwrap();
+    assert_eq!(bytes, corpus.to_jsonl().unwrap());
+    let trace = &corpus.traces[0];
+    let model = ServiceModel::build(&corpus);
+    let observer = ObserveSeats::default();
+    let log = observer.log.clone();
+    let run = run_with_policy(&corpus, trace, &model, 0, 1.25, observer).unwrap();
+    let cadence = Seat::cadence(50);
+    let shared = Seat::Cadence {
+        standing_from_unix_ms: 50,
+        answers_ordinary: true,
+    };
+    let mut direct = Dispatcher::default();
+    let mut admit = |_: &str, _: &str| true;
+    let mut expected = Vec::new();
+    let record = |dispatcher: &Dispatcher, now, expected: &mut Vec<_>| {
+        let (seat, reserve) = dispatcher.seat_of("e1").unwrap();
+        expected.push((now, seat, reserve, seat.tier(now)));
+    };
+    direct.enqueue(
+        Waiting {
+            entry_id: "e1".into(),
+            seat: cadence,
+            priority: CellPriority::ReviewCheck,
+            queued_at_unix_ms: 0,
+            sequence: 0,
+            horizon_unix_ms: 10_000,
+            reserve_from_unix_ms: 50,
+            candidates: HashMap::new(),
+            warm_home: None,
+            pinned_interactive_compile: None,
+            may_spill: true,
+        },
+        0,
+        &mut admit,
+    );
+    record(&direct, 0, &mut expected);
+    direct.set_seat("e1", shared, 20, &mut admit);
+    record(&direct, 20, &mut expected);
+    assert_eq!(direct.next_deadline(), Some(50));
+    direct.deadline_reached(50, &mut admit);
+    record(&direct, 50, &mut expected);
+    assert_eq!(&log.borrow()[..3], expected);
+    assert_eq!(
+        expected,
+        vec![
+            (0, cadence, 50, 1),
+            (20, shared, 50, 2),
+            (50, shared, 50, 3)
+        ]
+    );
+
+    assert_eq!(
+        discrete(run.clone()),
+        discrete(run_trace(&corpus, trace, &model, 0, 1.25).unwrap())
+    );
+    assert!(run.violations.is_empty(), "{:?}", run.violations);
+    assert!(run.entries.iter().all(|e| e.completed));
+    assert!(!run.reservation_table["e1"].contains_key("m03"));
+    for (machine, bytes) in [("m01", 2u64 << 30), ("m02", 3u64 << 30)] {
+        assert_eq!(
+            run.reservation_table["e1"][machine][0]["need"]["budget_memory_bytes"],
+            bytes
+        );
+    }
+    let mut mixed = corpus.clone();
+    mixed.header.sizing_era = SizingEra::Pre8490;
+    assert!(mixed.validate().is_err());
+    let mut missing = corpus.clone();
+    missing.traces[0].arrivals[0].seat = None;
+    assert!(missing.validate().is_err());
+    let mut synthetic = corpus.clone();
+    synthetic.header.flags.push(Derivation::SyntheticQueuedAt);
+    assert!(synthetic.validate().is_err());
+}
+
+#[test]
+fn journaled_release_consumes_only_the_matching_live_hold() {
+    struct ObserveRelease {
+        policy: DispatcherPolicy,
+        generation: u64,
+        release_due: bool,
+        installed: std::rc::Rc<std::cell::Cell<bool>>,
+        consumed: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl PlacementPolicy for ObserveRelease {
+        fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+            if let PolicyCommand::Room(_, _, _, room) = &command {
+                if now < 5 && room.holds.iter().any(|hold| hold.entry_id == "e1") {
+                    self.installed.set(true);
+                }
+                if now == 5 && room.holds.iter().all(|hold| hold.entry_id != "e1") {
+                    self.consumed.set(true);
+                }
+            }
+            let release =
+                now == 5 && matches!(&command, PolicyCommand::Deadline) && self.release_due;
+            let mut effects = self.policy.apply(command, now);
+            if release {
+                self.release_due = false;
+                effects
+                    .released
+                    .push(("e1".into(), "m01".into(), self.generation));
+            }
+            effects
+        }
+        fn next_deadline(&self) -> Option<u64> {
+            self.policy
+                .next_deadline()
+                .into_iter()
+                .chain(self.release_due.then_some(5))
+                .min()
+        }
+        fn stranded(&self, now: u64) -> usize {
+            self.policy.stranded(now)
+        }
+        fn reserved_on_link(&self, machine: &str, generation: u64) -> Vec<String> {
+            self.policy.reserved_on_link(machine, generation)
+        }
+    }
+
+    for (generation, matching) in [(1, true), (2, false)] {
+        let mut corpus = journaled_fixture();
+        let trace = &mut corpus.traces[0];
+        let mut resident = trace.arrivals[0].clone();
+        resident.id = "resident".into();
+        trace.initial_running.push(InitialRunning {
+            arrival: resident,
+            machine: "m01".into(),
+            remaining_ms: 100,
+        });
+        for entry in &mut trace.arrivals {
+            entry.reserve_from_ms = 0;
+        }
+        trace.arrivals[0].seat = Some(Seat::Deferred);
+        trace.arrivals[1].at_ms = 10;
+        trace.arrivals[1].queued_at_unix_ms = JOURNALED_EPOCH + 10;
+        trace.arrivals[1].waiting_since_ms = 10;
+        let observer = ObserveRelease {
+            policy: DispatcherPolicy::default(),
+            generation,
+            release_due: true,
+            installed: Default::default(),
+            consumed: Default::default(),
+        };
+        let (installed, consumed) = (observer.installed.clone(), observer.consumed.clone());
+        let model = ServiceModel::build(&corpus);
+        let run = run_with_policy(&corpus, &corpus.traces[0], &model, 0, 1.25, observer).unwrap();
+        assert!(run.violations.is_empty(), "{:?}", run.violations);
+        assert!(installed.get());
+        assert_eq!(consumed.get(), matching);
+    }
+}
+
+#[test]
+fn capped_shared_cadence_still_wakes_at_its_ceiling() {
+    let mut dispatcher = Dispatcher::default();
+    let mut admit = |_: &str, _: &str| true;
+    let seat = Seat::Cadence {
+        standing_from_unix_ms: 80,
+        answers_ordinary: true,
+    };
+    let reserve = seat.reserve_from(false, 10, 25);
+    assert_eq!(reserve, 25);
+    assert_eq!(Seat::cadence(80).reserve_from(false, 10, 25), 80);
+    assert_eq!(seat.reserve_from(true, 10, 100), 100);
+    assert_eq!(seat.reserve_from(false, 90, 100), 90);
+    dispatcher.enqueue(
+        Waiting {
+            entry_id: "cadence".into(),
+            seat,
+            priority: CellPriority::ReviewCheck,
+            queued_at_unix_ms: 10,
+            sequence: 0,
+            horizon_unix_ms: 200,
+            reserve_from_unix_ms: reserve,
+            candidates: HashMap::new(),
+            warm_home: None,
+            pinned_interactive_compile: None,
+            may_spill: true,
+        },
+        10,
+        &mut admit,
+    );
+    assert_eq!(dispatcher.next_deadline(), Some(25));
+    dispatcher.deadline_reached(25, &mut admit);
+    assert_eq!(dispatcher.next_deadline(), Some(80));
+    dispatcher.deadline_reached(80, &mut admit);
+    assert_eq!(dispatcher.next_deadline(), Some(200));
+}
+
+#[test]
+fn effective_entitlement_is_used_for_the_protected_hold_audit() {
+    let corpus = journaled_fixture();
+    let entry = &corpus.traces[0].arrivals[0];
+    let machine = &corpus.machines[0];
+    let era = corpus.peer_protocol_era().unwrap();
+    let slots = compile_slots(machine);
+    let need = audit::executor_need(era, entry, machine, slots).unwrap();
+    let mut room = AnnouncedRoom {
+        standing: StandingRoom::default(),
+        slots,
+        compiling: 0,
+        test_cores: 0,
+        cores: Allowance {
+            limit: u64::from(machine.concurrency_limit),
+            committed: 0,
+        },
+        memory: None,
+        memory_budget: None,
+        disk: None,
+        disk_budget: None,
+        reclaimable_memory_bytes: 0,
+        alone: None,
+        cell_room: None,
+        provisioning: vec![],
+        holds: vec![],
+        closures: vec![],
+        transient_work: None,
+    };
+    room.charge(&need);
+    room.holds.push(HeadroomRoomHold {
+        entry_id: "younger".into(),
+        request_id: "younger".into(),
+        memory_bytes: need.memory_bytes,
+        cores: need.cores,
+        disk_bytes: need.disk_bytes,
+        protected: true,
+    });
+    let holds = BTreeMap::from([("younger".into(), (1, need.clone()))]);
+    for (reserve_from, admitted) in [(20, true), (entry.reserve_from_ms, false)] {
+        let mut violations = BTreeMap::new();
+        audit::claim(
+            era,
+            entry,
+            machine,
+            &room,
+            &need,
+            true,
+            false,
+            false,
+            20,
+            reserve_from,
+            &holds,
+            &mut violations,
+        );
+        assert_eq!(violations.is_empty(), admitted, "{violations:?}");
+        assert_eq!(
+            audit::room_admits(entry, &room, &need, 20, reserve_from, &holds),
+            admitted
+        );
+    }
+}
+
+#[test]
+fn offering_to_an_unpriced_machine_reports_only_the_registered_candidate_set_gate() {
+    let mut corpus = journaled_fixture();
+    corpus.machines.push(Machine {
+        id: "m02".into(),
+        ..corpus.machines[0].clone()
+    });
+    let trace = &mut corpus.traces[0];
+    trace.initially_attached.push("m02".into());
+    let model = ServiceModel::build(&corpus);
+    let run = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        OutsideCandidateSet::new("m02"),
+    )
+    .unwrap();
+    assert_eq!(
+        run.violations,
+        BTreeMap::from([("admission_violation:candidate_set".into(), 2)])
+    );
+    assert!(run.placements.is_empty());
 }

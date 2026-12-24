@@ -5,6 +5,14 @@ use cairn_common::executor_protocol::{
 };
 use std::collections::BTreeMap;
 
+pub(super) fn replay_candidate(era: PeerProtocolEra, entry: &Arrival, machine: &Machine) -> bool {
+    entry
+        .memory_charge_bytes_by_machine
+        .as_ref()
+        .is_none_or(|charges| charges.contains_key(&machine.id))
+        && hard_violations(era, entry, machine).is_empty()
+}
+
 pub(super) fn hard_violations(
     era: PeerProtocolEra,
     entry: &Arrival,
@@ -74,6 +82,7 @@ pub(super) fn claim(
     away: bool,
     drain: bool,
     now: u64,
+    reserve_from_ms: u64,
     holds: &BTreeMap<String, (u64, Need)>,
     violations: &mut BTreeMap<String, u64>,
 ) {
@@ -89,19 +98,7 @@ pub(super) fn claim(
     if drain {
         record(violations, "drain");
     }
-    let protected = room.holds.iter().find(|hold| hold.protected);
-    let passed = protected.and_then(|hold| {
-        holds.get(&hold.entry_id).and_then(|(since, held_need)| {
-            (hold.entry_id == entry.id
-                || passes_protected_hold(
-                    need.interactive,
-                    now >= entry.reserve_from_ms && fits(&room.drained(), need).is_ok(),
-                    (entry.waiting_since_ms, &entry.id),
-                    (*since, &hold.entry_id),
-                ))
-            .then_some(held_need)
-        })
-    });
+    let passed = passed_hold(entry, room, need, now, reserve_from_ms, holds);
     if let Err(short) = fits_offer(
         room,
         need,
@@ -158,7 +155,12 @@ pub(super) fn executor_need_with_options(
     _options: super::engine::EngineOptions,
 ) -> Result<Need, String> {
     let mut reservation = entry.reservation.clone();
-    if let Some(evidence) = entry.process_evidence_by_machine.get(&machine.id) {
+    let journaled = super::engine::apply_journaled_charge(entry, machine, &mut reservation)?;
+    if let Some(evidence) = entry
+        .process_evidence_by_machine
+        .get(&machine.id)
+        .filter(|_| !journaled)
+    {
         super::super::resource_profiles::stamp_measured_reservation(
             &mut reservation,
             evidence,
@@ -233,15 +235,15 @@ pub(super) fn strictly_safer(
             || capacity == std::cmp::Ordering::Greater)
 }
 
-pub(super) fn room_admits(
+pub(super) fn passed_hold<'a>(
     entry: &Arrival,
     room: &AnnouncedRoom,
     need: &Need,
     now: u64,
-    holds: &BTreeMap<String, (u64, Need)>,
-) -> bool {
-    let passed = room
-        .holds
+    reserve_from_ms: u64,
+    holds: &'a BTreeMap<String, (u64, Need)>,
+) -> Option<&'a Need> {
+    room.holds
         .iter()
         .find(|hold| hold.protected)
         .and_then(|hold| {
@@ -249,13 +251,24 @@ pub(super) fn room_admits(
                 (hold.entry_id == entry.id
                     || passes_protected_hold(
                         need.interactive,
-                        now >= entry.reserve_from_ms && fits(&room.drained(), need).is_ok(),
+                        now >= reserve_from_ms && fits(&room.drained(), need).is_ok(),
                         (entry.waiting_since_ms, &entry.id),
                         (*since, &hold.entry_id),
                     ))
                 .then_some(held_need)
             })
-        });
+        })
+}
+
+pub(super) fn room_admits(
+    entry: &Arrival,
+    room: &AnnouncedRoom,
+    need: &Need,
+    now: u64,
+    reserve_from_ms: u64,
+    holds: &BTreeMap<String, (u64, Need)>,
+) -> bool {
+    let passed = passed_hold(entry, room, need, now, reserve_from_ms, holds);
     fits_offer(
         room,
         need,

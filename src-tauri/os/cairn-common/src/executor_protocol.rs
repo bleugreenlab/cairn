@@ -11972,6 +11972,11 @@ pub struct LearnedResourceEstimate {
 /// Runner-side check cancellation stops placement before enqueue or uses the
 /// existing withdrawal path after enqueue. Grant, withdrawal, result and
 /// acknowledgment frames retain the same fields and meanings for older peers.
+///
+/// Placement replay consumes the runner journal and shares the existing runner
+/// seat calculation. The runner also wakes at cadence ceilings independently of
+/// reservation time. The executor needs no new field or interpretation: it
+/// receives existing offers and releases for the runner's current decision.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 221;
 
 #[cfg(test)]

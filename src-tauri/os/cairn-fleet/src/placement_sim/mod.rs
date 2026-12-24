@@ -810,6 +810,41 @@ fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
         true,
     )
 }
+fn freeze_era(corpus: &Corpus, manifest: &mut Value) -> Result<(), String> {
+    if corpus
+        .header
+        .flags
+        .contains(&corpus::Derivation::SyntheticQueuedAt)
+        || corpus
+            .traces
+            .iter()
+            .flat_map(|trace| {
+                trace
+                    .arrivals
+                    .iter()
+                    .chain(trace.initial_running.iter().map(|running| &running.arrival))
+            })
+            .any(|arrival| {
+                arrival
+                    .flags
+                    .contains(&corpus::Derivation::SyntheticQueuedAt)
+            })
+    {
+        return Err("freeze refuses synthetic_queued_at".into());
+    }
+    for (name, era) in [
+        ("seat_model", json!(corpus.header.seat_model)),
+        ("sizing_era", json!(corpus.header.sizing_era)),
+    ] {
+        let stored = &mut manifest["domain"][name];
+        if !stored.is_null() && *stored != era {
+            return Err(format!("freeze splits disagree on {name}"));
+        }
+        *stored = era;
+    }
+    Ok(())
+}
+
 pub fn freeze(directory: &Path) -> Result<Value, String> {
     let mut manifest = registration()?;
     validate_registration(&manifest)?;
@@ -861,17 +896,13 @@ pub fn freeze(directory: &Path) -> Result<Value, String> {
         .trim()
         .to_string();
     let corpus_id = field(summary, "corpus_id")?.to_owned();
-    let mut frozen_bounds = BTreeMap::new();
-    let mut policy = None;
-    let mut disclosures = Vec::new();
-    let mut cpu = Vec::new();
-    let mut tuning_corpus = None;
+    let mut inputs = Vec::with_capacity(2);
     for split in [Split::Tuning, Split::Heldout] {
         let name = split_name(split);
         let path = directory.join(name).join(format!("{name}.jsonl"));
         let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let raw_sha = corpus::sha256(&raw);
         let corpus = Corpus::parse_jsonl(&raw, split)?;
+        freeze_era(&corpus, &mut manifest)?;
         if corpus.header.corpus_id != corpus_id {
             return Err("split corpus identity differs from extraction provenance".into());
         }
@@ -885,14 +916,20 @@ pub fn freeze(directory: &Path) -> Result<Value, String> {
             .runner_events
             .require_journal_integrity()
             .map_err(|e| format!("{name}: {e}"))?;
-        if split == Split::Heldout {
-            let separation = corpus::split_separation(
-                tuning_corpus.as_ref().ok_or("tuning split is not open")?,
-                &corpus,
-            )?;
-            manifest["domain"]["split_separation"] =
-                serde_json::to_value(&separation).map_err(|e| e.to_string())?;
-        }
+        inputs.push((raw, corpus));
+    }
+    let separation = corpus::split_separation(&inputs[0].1, &inputs[1].1)?;
+    manifest["domain"]["split_separation"] =
+        serde_json::to_value(&separation).map_err(|e| e.to_string())?;
+
+    let mut frozen_bounds = BTreeMap::new();
+    let mut policy = None;
+    let mut disclosures = Vec::new();
+    let mut cpu = Vec::new();
+    for (raw, corpus) in inputs {
+        let split = corpus.header.split;
+        let name = split_name(split);
+        let raw_sha = corpus::sha256(&raw);
         manifest["domain"]["exclusions"]["by_split"][name] =
             serde_json::to_value(&corpus.header.exclusions).map_err(|e| e.to_string())?;
         let mut results = BTreeMap::new();
@@ -922,9 +959,6 @@ pub fn freeze(directory: &Path) -> Result<Value, String> {
             policy = Some(template_policy(&manifest, &frozen_bounds)?);
         }
         disclosures.push(disclosure(&corpus, &results)?);
-        if split == Split::Tuning {
-            tuning_corpus = Some(corpus.clone());
-        }
         let baseline = Baseline {
             schema_version: 1,
             split,
@@ -1229,6 +1263,28 @@ mod envelope_tests {
     }
 
     #[test]
+    fn freeze_records_eras_and_refuses_synthetic_queue_time() {
+        let mut corpus = engine::tests::fixture();
+        let mut manifest = read_json(Path::new(MANIFEST)).unwrap();
+        assert!(freeze_era(&corpus, &mut manifest)
+            .unwrap_err()
+            .contains("synthetic_queued_at"));
+        corpus.header.flags.clear();
+        freeze_era(&corpus, &mut manifest).unwrap();
+        assert_eq!(manifest["domain"]["seat_model"], "pre-1502");
+        assert_eq!(manifest["domain"]["sizing_era"], "pre-8490");
+
+        let mut journaled = read_json(Path::new(MANIFEST)).unwrap();
+        corpus.header.seat_model = corpus::SeatModel::JournaledV1;
+        corpus.header.sizing_era = corpus::SizingEra::JournaledV1;
+        assert!(freeze_era(&corpus, &mut manifest).is_err());
+        freeze_era(&corpus, &mut journaled).unwrap();
+        assert_eq!(journaled["domain"]["seat_model"], "journaled-v1");
+        assert_eq!(journaled["domain"]["sizing_era"], "journaled-v1");
+        assert!(journaled["base_commit"].is_null());
+    }
+
+    #[test]
     fn freeze_input_refuses_post_cutoff_and_missing_queued_at_on_arrivals_and_seeded_occupants() {
         use corpus::{InitialRunning, SEAT_MODEL_CUTOFF_UNIX_MS};
         fn latest_queued_at(mut corpus: Corpus, seeded: bool, queued_at: u64) -> Corpus {
@@ -1485,7 +1541,9 @@ mod envelope_tests {
                 tree_bytes: 32 * GIB,
             });
             assert_eq!(
-                engine::replayed_reservation(&stamped, &exposed.machines[0]).memory_charge_bytes(),
+                engine::replayed_reservation(&stamped, &exposed.machines[0])
+                    .unwrap()
+                    .memory_charge_bytes(),
                 32 * GIB
             );
             assert_eq!(stamped.reservation.memory_charge_bytes(), GIB);
