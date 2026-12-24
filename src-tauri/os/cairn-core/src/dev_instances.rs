@@ -396,11 +396,10 @@ fn issue_instance_fences(
                 .and_then(|owner| owner.job_id.as_deref())
                 .map(|job_id| job_ids.contains(job_id))
                 .unwrap_or_else(|| {
-                    residency.owner_ref.is_none()
-                        && residency
-                            .selector
-                            .as_deref()
-                            .is_some_and(|selector| branches.contains(selector))
+                    residency
+                        .selector
+                        .as_deref()
+                        .is_some_and(|selector| branches.contains(selector))
                 });
             owned.then_some(cairn_common::executor_protocol::ResidencyFence {
                 holder: residency.holder,
@@ -2499,6 +2498,49 @@ mod tests {
                 instance_id: "proj-1:completed".into()
             }
         );
+    }
+
+    #[test]
+    fn issue_teardown_matches_issue_attributed_instances_without_jobs_by_branch() {
+        let make_cell = |branch: &str, issue_number, job_id: Option<&str>| {
+            let mut cell = cell_state(
+                "proj-1",
+                branch,
+                Some(ResidencyHolder::DevInstance {
+                    instance_id: format!("proj-1:{branch}:{}", job_id.unwrap_or("dev")),
+                }),
+            );
+            let residency = cell.residency.as_mut().unwrap();
+            residency.selector = Some(branch.into());
+            residency.owner_ref = Some(CellOwnerRef {
+                project_id: "proj-1".into(),
+                project_key: Some("proj".into()),
+                issue_number: Some(issue_number),
+                job_id: job_id.map(str::to_owned),
+                execution_seq: None,
+                node_kind: Some("builder".into()),
+            });
+            cell
+        };
+        let branch = "agent/proj-1-builder";
+        let matching = make_cell(branch, 1, None);
+        let expected_holder = matching.residency.as_ref().unwrap().holder.clone();
+
+        let fences = issue_instance_fences(
+            cairn_common::executor_protocol::FleetSnapshot {
+                cells: vec![
+                    matching,
+                    make_cell("agent/proj-2-builder", 2, None),
+                    make_cell(branch, 1, Some("active-job")),
+                ],
+                ..Default::default()
+            },
+            "proj-1",
+            &["completed-job".into()],
+            &[branch.into()],
+        );
+        assert_eq!(fences.len(), 1);
+        assert_eq!(fences[0].holder, expected_holder);
     }
 
     #[test]
