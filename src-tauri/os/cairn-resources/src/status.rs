@@ -138,6 +138,8 @@ fn status_source(kind: K) -> StatusSource {
         | K::ThreadQuestions
         | K::ThreadBuckets
         | K::ThreadBucket
+        | K::NodeScratch
+        | K::ThreadScratch
         | K::IssueExecutions
         | K::IssueMessages
         | K::IssueComments

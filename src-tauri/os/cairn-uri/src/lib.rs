@@ -13,6 +13,7 @@ mod refusal;
 mod relative;
 pub mod samples;
 mod scan;
+pub mod scratch;
 mod settings_section;
 mod surface;
 mod task_home;

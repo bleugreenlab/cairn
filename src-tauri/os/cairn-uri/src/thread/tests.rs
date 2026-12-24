@@ -209,6 +209,7 @@ fn a_thread_addresses_every_resource_a_node_does() {
                 ("metrics", _) => crate::ResourceKind::ThreadMetrics,
                 ("questions", "node") => crate::ResourceKind::ThreadQuestions,
                 ("tools", "node") => crate::ResourceKind::ThreadTools,
+                ("scratch", "node") => crate::ResourceKind::ThreadScratch,
                 _ => node.kind(),
             };
             assert_eq!(

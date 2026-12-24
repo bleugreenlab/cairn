@@ -2286,7 +2286,7 @@ pub(crate) fn build_orientation_block(
         // beside the CLI process, so an absolute path here would name one they
         // cannot see.
         out.push_str(
-            "- Scratch: `$TMPDIR` \u{2014} this node's working space for data you produce, shared with its sub-agent tasks, synced to whichever machine runs a batch, terminal, or REPL, and kept until this issue resolves (or this thread closes). It is not a record, so a task's results belong in what it returns. Up to 512 MiB travels unless `.cairn/config.yaml` sets `scratch.ceilingMiB`, never `node_modules`, `.venv`, `target` or nested git repositories, and any other host path is a fact about one machine\n",
+            "- Scratch: `$TMPDIR` \u{2014} this node's working space for data you produce, shared with its sub-agent tasks, synced to whichever machine runs a batch, terminal, or REPL, and kept until this issue resolves (or this thread closes). Read and edit synced files through `cairn:~/scratch` without launching an executor. It is not a record, so a task's results belong in what it returns. Up to 512 MiB travels unless `.cairn/config.yaml` sets `scratch.ceilingMiB`, never `node_modules`, `.venv`, `target` or nested git repositories, and any other host path is a fact about one machine\n",
         );
     }
     out

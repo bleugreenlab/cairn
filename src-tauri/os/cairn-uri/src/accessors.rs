@@ -37,6 +37,7 @@ impl CairnResource {
             | Issue { project, .. }
             | ProjectThreads { project, .. }
             | Thread { project, .. }
+            | ThreadScratch { project, .. }
             | ThreadTools { project, .. }
             | ThreadTool { project, .. }
             | Node { project, .. }
@@ -44,6 +45,7 @@ impl CairnResource {
             | NodeChatRaw { project, .. }
             | NodeChatTurn { project, .. }
             | NodeChatEvent { project, .. }
+            | NodeScratch { project, .. }
             | NodeTools { project, .. }
             | NodeTool { project, .. }
             | NodeArtifact { project, .. }
@@ -209,6 +211,7 @@ impl CairnResource {
             | Self::ThreadService { project, .. }
             | Self::ThreadServiceStatus { project, .. }
             | Self::ThreadServiceLog { project, .. }
+            | Self::ThreadScratch { project, .. }
             | Self::ThreadTools { project, .. }
             | Self::ThreadTool { project, .. }
             | Self::ThreadQuestions { project, .. }
@@ -255,6 +258,7 @@ impl CairnResource {
             | Self::TaskWrite { project, .. }
             | Self::TaskChecks { project, .. }
             | Self::TaskCheckRequests { project, .. }
+            | Self::NodeScratch { project, .. }
             | Self::NodeTools { project, .. }
             | Self::NodeTool { project, .. }
             | Self::NodeQuestions { project, .. }
@@ -490,6 +494,7 @@ impl CairnResource {
             | Self::TaskWrite { number, .. }
             | Self::TaskChecks { number, .. }
             | Self::TaskCheckRequests { number, .. }
+            | Self::NodeScratch { number, .. }
             | Self::NodeTools { number, .. }
             | Self::NodeTool { number, .. }
             | Self::NodeQuestions { number, .. }
@@ -534,6 +539,7 @@ impl CairnResource {
             | Self::ThreadService { .. }
             | Self::ThreadServiceStatus { .. }
             | Self::ThreadServiceLog { .. }
+            | Self::ThreadScratch { .. }
             | Self::ThreadTools { .. }
             | Self::ThreadTool { .. }
             | Self::ThreadQuestions { .. }
@@ -749,6 +755,7 @@ impl CairnResource {
             | Self::HomeFeed { node_id, .. }
             | Self::NodeTasks { node_id, .. }
             | Self::NodeAgentCalls { node_id, .. }
+            | Self::NodeScratch { node_id, .. }
             | Self::NodeTools { node_id, .. }
             | Self::NodeTool { node_id, .. }
             | Self::NodeQuestions { node_id, .. }

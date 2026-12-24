@@ -88,6 +88,7 @@ mod eras;
 pub(crate) mod event_endpoints;
 pub(crate) mod events;
 mod execution_output;
+mod scratch;
 pub use execution_output::patch_pins_as_operator;
 pub(crate) mod executors;
 pub(crate) mod feed;

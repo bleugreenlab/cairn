@@ -142,6 +142,20 @@ pub fn apply_wildcard_edit<S: AsRef<str>>(
     anchors: &[S],
     new_string: &str,
 ) -> Result<(String, String), String> {
+    let span = wildcard_span(content, anchors)?;
+    let new_content = format!(
+        "{}{}{}",
+        &content[..span.start],
+        new_string,
+        &content[span.end..]
+    );
+    Ok((new_content, content[span].to_owned()))
+}
+
+pub(super) fn wildcard_span<S: AsRef<str>>(
+    content: &str,
+    anchors: &[S],
+) -> Result<std::ops::Range<usize>, String> {
     let n = anchors.len();
     assert!(n >= 2, "need at least 2 anchors");
     let is_single_gap = n == 2;
@@ -241,15 +255,7 @@ pub fn apply_wildcard_edit<S: AsRef<str>>(
         cursor = anchor_start + matched_len;
     }
 
-    let replaced = content[head_start..cursor].to_string();
-    let new_content = format!(
-        "{}{}{}",
-        &content[..head_start],
-        new_string,
-        &content[cursor..]
-    );
-
-    Ok((new_content, replaced))
+    Ok(head_start..cursor)
 }
 
 #[cfg(test)]

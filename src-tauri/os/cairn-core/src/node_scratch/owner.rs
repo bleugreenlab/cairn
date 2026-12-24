@@ -116,10 +116,10 @@ pub async fn owner_for_job(db: &LocalDb, job_id: &str) -> Result<Option<ScratchO
 
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn open_for_owner(local: &LocalDb, owner: &ScratchOwner) -> DbResult<NodeScratch> {
-    open_for_generation(local, owner, None).await
+    open_generation(local, owner, None).await
 }
 
-async fn open_for_generation(
+async fn open_generation(
     local: &LocalDb,
     owner: &ScratchOwner,
     generation: Option<i64>,
@@ -130,9 +130,9 @@ async fn open_for_generation(
         local
             .execute(
                 "UPDATE node_scratches
-             SET retired_at=CASE WHEN owner_generation IS NOT NULL
-                                 AND owner_generation<>?2 THEN ?3 ELSE retired_at END,
-                 owner_generation=COALESCE(owner_generation,?2)
+             SET retired_at=CASE WHEN COALESCE(owner_generation,0)<>?2
+                                 THEN ?3 ELSE retired_at END,
+                 owner_generation=COALESCE(owner_generation,0)
              WHERE owner_uri=?1 AND closed_at IS NULL AND retired_at IS NULL
                AND owner_generation IS NOT ?2",
                 params![owner.uri.as_str(), generation, now],
@@ -252,6 +252,7 @@ pub async fn owner_fate(
                 "its issue no longer exists",
                 &[
                     ("merged", "its issue merged"),
+                    ("done", "its issue resolved"),
                     ("closed", "its issue closed"),
                 ],
             ),
@@ -319,14 +320,19 @@ pub struct ResolvedScratch {
     pub owner_job_id: String,
 }
 
-pub async fn writable_issue_generation(db: &LocalDb, issue: &str) -> Result<i64, String> {
+async fn live_issue_generation(db: &LocalDb, issue: &str) -> Result<Option<i64>, String> {
     db.query_opt_i64(
         "SELECT resolution_generation FROM issues WHERE id=?1 AND status NOT IN ('merged','done','closed')",
         (issue.to_owned(),),
     )
     .await
-    .map_err(|error| error.to_string())?
-    .ok_or_else(|| "the node's issue is resolved or unreadable; it cannot open writable scratch".to_string())
+    .map_err(|error| error.to_string())
+}
+
+pub async fn writable_issue_generation(db: &LocalDb, issue: &str) -> Result<i64, String> {
+    live_issue_generation(db, issue).await?.ok_or_else(|| {
+        "the node's issue is resolved or unreadable; it cannot open writable scratch".to_string()
+    })
 }
 
 pub async fn resolve_scratch(
@@ -337,23 +343,101 @@ pub async fn resolve_scratch(
     let Some(owner) = owner_for_job(job_db, job_id).await? else {
         return Ok(None);
     };
-    let (generation, guard) = if let Some(issue) = owner.issue_id.as_deref() {
-        let guard = crate::issues::crud::lock_resolution(job_db, issue).await;
-        let generation = writable_issue_generation(job_db, issue).await?;
-        (Some(generation), Some(guard))
-    } else {
-        (None, None)
-    };
-    let scratch = open_for_generation(&orch.db.local, &owner, generation)
-        .await
-        .map_err(|error| format!("open the node scratch of {}: {error}", owner.uri))?;
-    drop(guard);
+    let scratch = open_addressed(orch, job_db, &owner).await?;
     let ceiling_bytes = ceiling_bytes(orch, &owner.project_id).await;
     Ok(Some(ResolvedScratch {
         scratch,
         ceiling_bytes,
         owner_job_id: owner.job_id,
     }))
+}
+
+fn closed_refusal(owner: &ScratchOwner) -> String {
+    format!(
+        "Scratch at {}/scratch closed with its owner. Use a thread bucket for durable files.",
+        owner.uri
+    )
+}
+
+async fn thread_is_open(db: &LocalDb, thread: &str) -> DbResult<bool> {
+    db.query_opt_i64(
+        "SELECT 1 FROM threads WHERE id=?1 AND status != 'closed'",
+        (thread.to_owned(),),
+    )
+    .await
+    .map(|row| row.is_some())
+}
+
+async fn live_generation(db: &LocalDb, owner: &ScratchOwner) -> Result<Option<i64>, String> {
+    if let Some(issue) = &owner.issue_id {
+        return live_issue_generation(db, issue)
+            .await?
+            .map(Some)
+            .ok_or_else(|| closed_refusal(owner));
+    }
+    if let Some(thread) = &owner.thread_id {
+        if !thread_is_open(db, thread)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Err(closed_refusal(owner));
+        }
+    }
+    Ok(None)
+}
+
+pub async fn synced_head(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    owner: &ScratchOwner,
+) -> Result<Option<NodeScratch>, String> {
+    let generation = live_generation(db, owner).await?;
+    orch.db
+        .local
+        .query_opt(
+            format!(
+                "SELECT {COLUMNS} FROM node_scratches
+             WHERE owner_uri=?1 AND closed_at IS NULL AND retired_at IS NULL
+               AND (owner_generation IS ?2 OR (owner_generation IS NULL AND ?2=0)) LIMIT 1"
+            ),
+            params![owner.uri.as_str(), generation],
+            from_row,
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub async fn open_addressed(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    owner: &ScratchOwner,
+) -> Result<NodeScratch, String> {
+    let _resolution = match owner.issue_id.as_deref() {
+        Some(issue) => Some(crate::issues::crud::lock_resolution(db, issue).await),
+        None => None,
+    };
+    let generation = live_generation(db, owner).await?;
+    let scratch = open_generation(&orch.db.local, owner, generation)
+        .await
+        .map_err(|error| format!("open the node scratch of {}: {error}", owner.uri))?;
+    if let (None, Some(thread)) = (&owner.issue_id, &owner.thread_id) {
+        let status = thread_is_open(db, thread).await;
+        finish_thread_open(orch, owner, &scratch, status).await?;
+    }
+    Ok(scratch)
+}
+
+async fn finish_thread_open(
+    orch: &Orchestrator,
+    owner: &ScratchOwner,
+    scratch: &NodeScratch,
+    status: DbResult<bool>,
+) -> Result<(), String> {
+    if status.map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+    super::lifecycle::close_scratch(orch, scratch).await;
+    Err(closed_refusal(owner))
 }
 
 pub async fn advance_head(
@@ -544,6 +628,62 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scratch_open_reclaims_only_after_the_thread_is_known_closed() {
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::node_scratch::store;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{DbError, SearchIndex};
+        use std::sync::Arc;
+
+        let (temp, db) = db().await;
+        seed(&db).await;
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(
+                Arc::new(db),
+                Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap()),
+            )),
+            Arc::new(TestServicesBuilder::new().build()),
+            temp.path().to_path_buf(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        let db = &orch.db.local;
+        let owner = owner_for_job(db, "session").await.unwrap().unwrap();
+        let scratch = open_addressed(&orch, db, &owner).await.unwrap();
+        let repo = store::open(temp.path(), &scratch.project_id, &scratch.id).unwrap();
+        let oid = store::write_blob(&repo, b"keep me").unwrap();
+
+        let error = finish_thread_open(
+            &orch,
+            &owner,
+            &scratch,
+            Err(DbError::Row("owner status temporarily unavailable".into())),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("owner status temporarily unavailable"));
+        assert_eq!(
+            open_by_uri(db, &owner.uri).await.unwrap().unwrap().id,
+            scratch.id
+        );
+        assert_eq!(
+            repo.run(["cat-file", "blob", &oid], None).unwrap(),
+            b"keep me"
+        );
+
+        db.execute("UPDATE threads SET status='closed' WHERE id='t'", ())
+            .await
+            .unwrap();
+        let status = thread_is_open(db, "t").await;
+        let refusal = finish_thread_open(&orch, &owner, &scratch, status)
+            .await
+            .unwrap_err();
+        assert!(refusal.contains("closed with its owner"));
+        assert!(open_by_uri(db, &owner.uri).await.unwrap().is_none());
+        assert!(!repo.git_dir().exists());
     }
 
     #[tokio::test]

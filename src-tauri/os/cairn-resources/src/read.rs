@@ -1607,6 +1607,27 @@ pub async fn produce_cairn_resource(
         None => None,
     };
 
+    let materialized_body = if matches!(
+        resource,
+        CairnResource::NodeScratch { .. } | CairnResource::ThreadScratch { .. }
+    ) {
+        match off_frame(|| super::scratch::read(orch, request, &resource)).await {
+            Ok(super::scratch::Body::Text(text)) => Some(text),
+            Ok(super::scratch::Body::Image { bytes, media_type }) => {
+                if let Some(error) = reject_query_params("scratch image", &split.params) {
+                    return RenderedResource::failed(error, affordance);
+                }
+                return rendered_image(
+                    bytes, media_type, resource.to_uri(), affordance,
+                    "Scratch is ephemeral. Use a thread bucket or project image for a durable reference.",
+                );
+            }
+            Err(error) => return RenderedResource::failed(error, affordance),
+        }
+    } else {
+        materialized_body
+    };
+
     if let CairnResource::ProjectImage { project, reference } = &resource {
         if let Some(error) = reject_query_params("project image", &split.params) {
             return RenderedResource::failed(error, affordance);
@@ -2362,11 +2383,21 @@ fn image_resource(
     uri: String,
     affordance: Option<Affordance>,
 ) -> RenderedResource {
+    rendered_image(fetched.bytes, fetched.media_type, uri, affordance, "")
+}
+
+fn rendered_image(
+    bytes: Vec<u8>,
+    media_type: String,
+    uri: String,
+    affordance: Option<Affordance>,
+    note: &str,
+) -> RenderedResource {
     let mut rendered =
-        RenderedResource::line(BodyFormat::Image, String::new(), affordance, None, None);
+        RenderedResource::line(BodyFormat::Image, note.to_owned(), affordance, None, None);
     rendered.images.push(ImageBlock::stored(
-        fetched.media_type,
-        base64::engine::general_purpose::STANDARD.encode(fetched.bytes),
+        media_type,
+        base64::engine::general_purpose::STANDARD.encode(bytes),
         uri,
     ));
     rendered
@@ -4469,6 +4500,9 @@ async fn render_resource_body(
             )
             .await
         }).await?,
+        CairnResource::NodeScratch { .. } | CairnResource::ThreadScratch { .. } => {
+            unreachable!("scratch is materialized before text rendering")
+        }
         resource @ (CairnResource::ThreadTools { .. } | CairnResource::ThreadTool { .. }
         | CairnResource::NodeTools { .. } | CairnResource::NodeTool { .. }) => {
             off_frame(|| crate::tools::read(orch, request, resource)).await?

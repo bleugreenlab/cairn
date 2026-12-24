@@ -1250,6 +1250,35 @@ pub fn build_thread_metrics_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/metrics", build_thread_uri(project, home))
 }
 
+pub fn build_thread_scratch_uri(project: &str, home: &ThreadHome, path: &[String]) -> String {
+    build_scratch_uri(build_thread_uri(project, home), path)
+}
+
+pub fn build_node_scratch_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    path: &[String],
+) -> String {
+    build_scratch_uri(
+        format!("{}/{exec_seq}/{node_id}", build_issue_uri(project, number)),
+        path,
+    )
+}
+
+fn build_scratch_uri(owner: String, path: &[String]) -> String {
+    append_uri_path(format!("{owner}/scratch"), path)
+}
+
+fn append_uri_path(mut uri: String, path: &[String]) -> String {
+    if !path.is_empty() {
+        uri.push('/');
+        uri.push_str(&crate::bucket::encoded_path(path));
+    }
+    uri
+}
+
 pub fn build_thread_buckets_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/buckets", build_thread_uri(project, home))
 }
@@ -1260,16 +1289,14 @@ pub fn build_thread_bucket_uri(
     bucket: &str,
     path: &[String],
 ) -> String {
-    let mut uri = format!(
-        "{}/{}",
-        build_thread_buckets_uri(project, home),
-        encode_path_segment(bucket)
-    );
-    if !path.is_empty() {
-        uri.push('/');
-        uri.push_str(&crate::bucket::encoded_path(path));
-    }
-    uri
+    append_uri_path(
+        format!(
+            "{}/{}",
+            build_thread_buckets_uri(project, home),
+            encode_path_segment(bucket)
+        ),
+        path,
+    )
 }
 
 fn build_thread_questions_uri(project: &str, home: &ThreadHome) -> String {
@@ -1538,6 +1565,11 @@ impl CairnResource {
                 home,
                 segment,
             } => format!("{}/{segment}", build_thread_questions_uri(project, home)),
+            Self::ThreadScratch {
+                project,
+                home,
+                path,
+            } => build_thread_scratch_uri(project, home, path),
             Self::ThreadBuckets { project, home } => build_thread_buckets_uri(project, home),
             Self::ThreadBucket {
                 project,
@@ -1879,6 +1911,13 @@ impl CairnResource {
                 node_id,
                 task_name,
             } => build_task_check_requests_uri(project, *number, *exec_seq, node_id, task_name),
+            Self::NodeScratch {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                path,
+            } => build_node_scratch_uri(project, *number, *exec_seq, node_id, path),
             Self::NodeTools {
                 project,
                 number,

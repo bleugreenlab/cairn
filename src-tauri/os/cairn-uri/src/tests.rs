@@ -2844,3 +2844,59 @@ fn a_call_is_addressed_by_a_positive_number_only() {
         }
     }
 }
+
+#[test]
+fn scratch_addresses_round_trip_only_at_their_owner() {
+    for (owner, kind) in [
+        ("cairn://p/cairn/harness", ResourceKind::ThreadScratch),
+        (
+            "cairn://p/cairn/harness/child-x",
+            ResourceKind::ThreadScratch,
+        ),
+        ("cairn://p/cairn/42/1/builder", ResourceKind::NodeScratch),
+    ] {
+        let resolve = |suffix: &str| {
+            parse_uri(&format!("{owner}/{suffix}")).and_then(|r| delegate_thread_descendant(r).ok())
+        };
+        for (suffix, canonical, label) in [
+            ("scratch", "scratch", " / scratch"),
+            (
+                "scratch/%6cogs/%252e%252e/%E2%98%83%3F%23.txt?limit=5",
+                "scratch/logs/%252e%252e/%E2%98%83%3F%23.txt",
+                " / scratch/logs/%2e%2e/☃?#.txt",
+            ),
+        ] {
+            let resource = resolve(suffix).unwrap();
+            let uri = format!("{owner}/{canonical}");
+            assert_eq!(resource.kind(), kind);
+            assert_eq!(resource.to_uri(), uri);
+            assert_eq!(resolve(canonical), Some(resource.clone()));
+            assert_eq!(resource.surface(), Surface::Read { uri });
+            assert!(resource.label(&LabelContext::default()).ends_with(label));
+        }
+        for invalid in [
+            "", ".", "%2e%2e", "x//y", "x/", "%2f", "%5c", "%00", "%FF", "x#y", "%",
+        ] {
+            assert!(
+                resolve(&format!("scratch/{invalid}")).is_none(),
+                "{owner}: {invalid}"
+            );
+        }
+        assert!(resolve(&format!("scratch/{}x", "x/".repeat(63))).is_some());
+        assert!(resolve(&format!("scratch/{}x", "x/".repeat(64))).is_none());
+        assert!(resolve(&format!("scratch/{}", "x".repeat(1024))).is_some());
+        assert!(resolve(&format!("scratch/{}", "é".repeat(171))).is_none());
+
+        for suffix in ["scratch", "scratch/logs/%252e"] {
+            let task_uri = format!("{owner}/task/probe/task/inner/{suffix}");
+            let refusal = match parse_uri(&task_uri) {
+                None => task_home_refusal(&task_uri).unwrap(),
+                Some(resource) => delegate_thread_descendant(resource).unwrap_err(),
+            };
+            assert!(refusal.contains(&format!("{owner}/{suffix}")), "{refusal}");
+        }
+    }
+
+    assert!(crate::thread_name::validate_child_thread_name("scratch").is_err());
+    assert!(crate::thread_name::validate_thread_name("scratch").is_ok());
+}

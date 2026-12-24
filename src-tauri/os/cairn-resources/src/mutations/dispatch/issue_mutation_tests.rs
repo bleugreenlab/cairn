@@ -3368,6 +3368,8 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::ThreadQuestion => "cairn://p/cairn/harness/questions/q-1",
         K::ThreadBuckets => "cairn://p/cairn/harness/buckets",
         K::ThreadBucket => "cairn://p/cairn/harness/buckets/data/runs/a.json",
+        K::NodeScratch => "cairn://p/cairn/1/1/builder/scratch/log.txt",
+        K::ThreadScratch => "cairn://p/cairn/harness/child-x/scratch/log.txt",
         other => {
             panic!("sample_resource: {other:?} carries a mutation but has no sample URI; add one")
         }
@@ -5714,4 +5716,309 @@ async fn fixed_by_is_a_standalone_operator_or_owner_patch() {
         .await
         .unwrap();
     assert_eq!(active, 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn scratch_resource_reads_synced_bytes_without_opening_or_scheduling() {
+    use cairn_common::executor_protocol::ScratchBlob;
+    use cairn_common::read::BodyFormat;
+    use cairn_core::internal::node_scratch::owner;
+    use cairn_core_base::node_scratch::{merge::Tree, store};
+    use serde_json::json;
+
+    let orch = seeded_orch().await;
+    let (number, job_id, run_id) = seed_running_node(&orch).await;
+    let db = &orch.db.local;
+    let scratch_owner = owner::owner_for_job(db, &job_id).await.unwrap().unwrap();
+    let issue_id = scratch_owner.issue_id.as_deref().unwrap();
+    let (_, _, peer_run) =
+        seed_thread_session_run(&orch, &scratch_owner.project_id, "reader").await;
+    let root = format!("cairn://p/cairn/{number}/1/builder/scratch");
+    let read_as = |uri: String, run: String| {
+        let orch = &orch;
+        async move {
+            let mut request = request();
+            request.run_id = Some(run);
+            request.origin = None;
+            crate::read::produce_cairn_resource(orch, &request, &uri).await
+        }
+    };
+    let initial = read_as(root.clone(), run_id.clone()).await.content;
+    assert!(
+        initial.contains("No scratch has been opened yet"),
+        "{initial}"
+    );
+    assert!(initial.contains("0 B /"), "{initial}");
+    assert!(initial.contains("last synced head"), "{initial}");
+    assert!(owner::open_by_uri(db, &scratch_owner.uri)
+        .await
+        .unwrap()
+        .is_none());
+    let missing = read_as(format!("{root}/missing"), run_id.clone())
+        .await
+        .content;
+    assert!(
+        missing.contains("not found") && missing.contains("until it syncs"),
+        "{missing}"
+    );
+
+    let scratch = owner::open_addressed(&orch, db, &scratch_owner)
+        .await
+        .unwrap();
+    let empty = read_as(root.clone(), peer_run.clone()).await.content;
+    assert!(empty.contains("Scratch is open and empty"), "{empty}");
+
+    let repo = store::open(&orch.config_dir, &scratch.project_id, &scratch.id).unwrap();
+    let mut tree = Tree::new();
+    let text = b"first\nneedle-one\nneedle-two\nlast\n";
+    let fixture: [(&[u8], &[u8], u32, bool); 6] = [
+        (b"dir/raw-\xff", b"raw", 0o100644, false),
+        (b"dir/log.txt", text, 0o100755, false),
+        (b"secret", b"do not disclose", 0o100644, true),
+        (b"link", b"../../outside", 0o120000, false),
+        (b"binary", b"\0\xff", 0o100644, false),
+        (b"image.png", b"\x89PNG\r\n\x1a\n", 0o100644, false),
+    ];
+    for (path, bytes, mode, private) in fixture {
+        tree.insert(
+            path.to_vec(),
+            ScratchBlob {
+                oid: store::write_blob(&repo, bytes).unwrap(),
+                mode,
+                size: bytes.len() as u64,
+                private,
+            },
+        );
+    }
+    let size: u64 = tree.values().map(|entry| entry.size).sum();
+    let head = store::commit(&repo, &tree).unwrap();
+    assert!(
+        owner::advance_head(db, &scratch.id, None, &head, size, size, "test")
+            .await
+            .unwrap()
+    );
+
+    let listing = read_as(root.clone(), peer_run.clone()).await.content;
+    assert!(
+        listing.contains("private (0600)") && listing.contains("symlink"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("reachable only through `$TMPDIR`"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains(&format!("{size} B /")) && listing.contains("head sequence 1"),
+        "{listing}"
+    );
+    let subdir = read_as(format!("{root}/dir"), peer_run.clone())
+        .await
+        .content;
+    assert!(
+        subdir.contains("raw-") && !subdir.contains("secret"),
+        "{subdir}"
+    );
+    let secret = read_as(format!("{root}/secret"), peer_run.clone())
+        .await
+        .content;
+    assert!(
+        secret.contains("access refused") && !secret.contains("do not disclose"),
+        "{secret}"
+    );
+    assert_eq!(
+        read_as(format!("{root}/secret"), run_id.clone())
+            .await
+            .content,
+        "do not disclose"
+    );
+    let mut operator = request();
+    operator.origin = Some(cairn_common::protocol::DispatchOrigin::DesktopOperator);
+    let private_uri = format!("{root}/secret");
+    assert_eq!(
+        crate::read::produce_cairn_resource(&orch, &operator, &private_uri)
+            .await
+            .content,
+        "do not disclose"
+    );
+    let unauthenticated =
+        crate::read::produce_cairn_resource(&orch, &request(), &private_uri).await;
+    assert!(unauthenticated.failed && !unauthenticated.content.contains("do not disclose"));
+    let link = read_as(format!("{root}/link"), peer_run.clone())
+        .await
+        .content;
+    assert!(
+        link.contains("../../outside") && link.contains("not followed"),
+        "{link}"
+    );
+    let binary = read_as(format!("{root}/binary"), peer_run.clone())
+        .await
+        .content;
+    assert!(
+        binary.contains("2 B")
+            && binary.contains("application/octet-stream")
+            && binary.contains("digest"),
+        "{binary}"
+    );
+    let image = read_as(format!("{root}/image.png"), peer_run.clone()).await;
+    assert_eq!(image.body_format, BodyFormat::Image);
+    assert_eq!(image.images.len(), 1);
+    let window = read_as(
+        format!("{root}/dir/log.txt?offset=1&limit=1"),
+        peer_run.clone(),
+    )
+    .await;
+    assert_eq!(window.offset, Some(1));
+    assert_eq!(window.limit, Some(1));
+    let grep = read_as(format!("{root}/dir/log.txt?grep=needle"), peer_run.clone())
+        .await
+        .content;
+    assert!(
+        grep.contains("needle-one") && grep.contains("needle-two") && !grep.contains("first"),
+        "{grep}"
+    );
+
+    let edit = change_item(
+        &format!("{root}/secret"),
+        ChangeMode::Append,
+        Some(json!({"content":"!"})),
+    );
+    let denial = apply_as_run(&orch, &edit, &peer_run).await.unwrap_err();
+    assert!(format!("{denial:?}").contains("Scratch write refused"));
+    apply_as_run(&orch, &edit, &run_id).await.unwrap();
+    assert_eq!(
+        read_as(format!("{root}/secret"), run_id.clone())
+            .await
+            .content,
+        "do not disclose!"
+    );
+    let secret = read_as(format!("{root}/secret"), peer_run.clone())
+        .await
+        .content;
+    assert!(secret.contains("access refused"), "{secret}");
+
+    let thread_file = "cairn://p/cairn/reader/scratch/notes/log";
+    let thread_create = change_item(
+        thread_file,
+        ChangeMode::Create,
+        Some(json!({"content":"QQ==","encoding":"base64"})),
+    );
+    apply_as_run(&orch, &thread_create, &peer_run)
+        .await
+        .unwrap();
+    let a = change_item(
+        thread_file,
+        ChangeMode::Append,
+        Some(json!({"content":"b"})),
+    );
+    let b = change_item(
+        thread_file,
+        ChangeMode::Append,
+        Some(json!({"content":"c"})),
+    );
+    let (a, b) = tokio::join!(
+        apply_as_run(&orch, &a, &peer_run),
+        apply_as_run(&orch, &b, &peer_run)
+    );
+    a.unwrap();
+    b.unwrap();
+    let appended = read_as(thread_file.into(), run_id.clone()).await.content;
+    assert!(matches!(appended.as_str(), "Abc" | "Acb"), "{appended}");
+    for (mode, payload) in [
+        (ChangeMode::Replace, json!({"content":"before before"})),
+        (
+            ChangeMode::Patch,
+            json!({"old_string":"before","new_string":"after","replace_all":true}),
+        ),
+    ] {
+        apply_as_run(
+            &orch,
+            &change_item(thread_file, mode, Some(payload)),
+            &peer_run,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        read_as(thread_file.into(), run_id.clone()).await.content,
+        "after after"
+    );
+    for path in [
+        "cairn://p/cairn/reader/scratch",
+        "cairn://p/cairn/reader/scratch/notes",
+    ] {
+        apply_as_run(
+            &orch,
+            &change_item(path, ChangeMode::Delete, None),
+            &peer_run,
+        )
+        .await
+        .unwrap_err();
+    }
+    apply_as_run(
+        &orch,
+        &change_item(thread_file, ChangeMode::Delete, None),
+        &peer_run,
+    )
+    .await
+    .unwrap();
+    assert!(read_as(thread_file.into(), peer_run.clone())
+        .await
+        .content
+        .contains("not found"));
+
+    db.execute_script(
+        "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+         VALUES ('other-p','default','Other','other','/tmp/other-repo',1,1);
+         INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
+         VALUES ('other-t','other-p','thread','active','none',1,1);",
+    )
+    .await
+    .unwrap();
+    let other = read_as("cairn://p/other/thread/scratch".into(), peer_run.clone())
+        .await
+        .content;
+    assert!(
+        other.contains("refused") && other.contains("across projects"),
+        "{other}"
+    );
+    db.execute(
+        "UPDATE threads SET status='closed' WHERE project_id=?1 AND name='reader'",
+        (scratch_owner.project_id.as_str(),),
+    )
+    .await
+    .unwrap();
+    let thread_closed = read_as(thread_file.into(), run_id.clone()).await.content;
+    assert!(
+        thread_closed.contains("closed with its owner"),
+        "{thread_closed}"
+    );
+    let denied = apply_as_run(&orch, &thread_create, &peer_run)
+        .await
+        .unwrap_err();
+    assert!(format!("{denied:?}").contains("closed with its owner"));
+
+    db.execute("UPDATE issues SET status='closed' WHERE id=?1", (issue_id,))
+        .await
+        .unwrap();
+    let closed = read_as(root.clone(), run_id.clone()).await.content;
+    assert!(closed.contains("closed with its owner"), "{closed}");
+    let closed_file = read_as(format!("{root}/secret"), run_id.clone())
+        .await
+        .content;
+    assert!(
+        closed_file.contains("closed with its owner"),
+        "{closed_file}"
+    );
+    let denial = apply_as_run(&orch, &edit, &run_id).await.unwrap_err();
+    assert!(format!("{denial:?}").contains("closed with its owner"));
+    db.execute(
+        "UPDATE issues SET status='active',resolution_generation=resolution_generation+1 WHERE id=?1",
+        (issue_id,),
+    ).await.unwrap();
+    let reopened = read_as(root, run_id).await.content;
+    assert!(
+        reopened.contains("No scratch has been opened yet") && !reopened.contains("secret"),
+        "{reopened}"
+    );
 }

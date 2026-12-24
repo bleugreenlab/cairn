@@ -18,6 +18,7 @@ mod registry;
 mod requests;
 mod responses;
 mod routes;
+mod scratch;
 mod search;
 mod services;
 mod specs;
@@ -301,6 +302,8 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     services::THREAD_SERVICE_LOG_CONTRACT,
     buckets::THREAD_BUCKETS_CONTRACT,
     buckets::THREAD_BUCKET_CONTRACT,
+    scratch::NODE_SCRATCH_CONTRACT,
+    scratch::THREAD_SCRATCH_CONTRACT,
     routes::ROUTES_CONTRACT,
     routes::ROUTE_CONTRACT,
     routes::ROUTE_HISTORY_CONTRACT,

@@ -12,6 +12,7 @@ pub const TASK_ABSENT_SEGMENTS: &[&str] = &[
     "impact",
     "rebase",
     "preview",
+    "scratch",
     "tools",
 ];
 
@@ -35,6 +36,9 @@ pub fn task_absent_refusal(owner: &str, task: &str, segment: &str, rest: &str) -
         "eras" => format!(
             "Eras summarize a thread session's compacted history, and a sub-agent task has none. \
              Your own transcript is at {task}/chat."
+        ),
+        "scratch" => format!(
+            "A sub-agent task shares its owner's scratch. Use {owner}/scratch{rest} (cairn:~/scratch already resolves there)."
         ),
         "tools" => format!(
             "A sub-agent task owns no tools. Use {owner}/tools{rest} (cairn:~/tools already resolves there)."

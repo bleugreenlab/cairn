@@ -5,6 +5,7 @@ pub mod placement;
 pub mod plane;
 pub mod put;
 pub mod report;
+pub mod snapshot;
 
 #[cfg(test)]
 mod sync_tests;

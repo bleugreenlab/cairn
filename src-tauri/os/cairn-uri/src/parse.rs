@@ -1130,6 +1130,15 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 write_id: (*write_id).to_string(),
             })
         }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "scratch", rest @ ..] => {
+            Some(CairnResource::NodeScratch {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                path: crate::scratch::parse_segments(rest).ok()?,
+            })
+        }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "tools"] => {
             Some(CairnResource::NodeTools {
                 project: canonical_project(project),

@@ -495,6 +495,13 @@ impl CairnResource {
                 home,
                 tool,
             } => format!("{}/{} / tools / {tool}", key(project), home.path()),
+            Self::ThreadScratch {
+                project,
+                home,
+                path,
+            } => {
+                format!("{}/{} / {}", key(project), home.path(), scratch_leaf(path))
+            }
             Self::ThreadBuckets { project, home } => {
                 format!("{}/{} / buckets", key(project), home.path())
             }
@@ -727,6 +734,20 @@ impl CairnResource {
                 ctx,
                 Job::node(project, *number, *exec_seq, node_id),
                 Some(format!("write {}", handle_label(write_id))),
+            ),
+            Self::NodeScratch {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                path,
+            } => self.node_leaf(
+                ctx,
+                project,
+                *number,
+                *exec_seq,
+                node_id,
+                &scratch_leaf(path),
             ),
             Self::NodeTools {
                 project,
@@ -1154,3 +1175,11 @@ impl CairnResource {
 
 #[cfg(test)]
 mod tests;
+
+fn scratch_leaf(path: &[String]) -> String {
+    if path.is_empty() {
+        "scratch".to_string()
+    } else {
+        format!("scratch/{}", path.join("/"))
+    }
+}

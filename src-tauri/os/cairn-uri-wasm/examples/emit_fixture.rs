@@ -12,6 +12,11 @@ const UNRESOLVED: &[&str] = &[
     "cairn://p/cairn/design-review/task/probe/tools",
     "cairn://p/cairn/design-review/child-x/task/probe/tools/probe",
     "cairn://p/cairn/42/2/builder/task/probe/tools/probe",
+    "cairn://p/cairn/42/2/builder/task/probe/scratch",
+    "cairn://p/cairn/design-review/task/probe/scratch",
+    "cairn://p/cairn/design-review/child-x/task/probe/task/inner/scratch/log.txt",
+    "cairn://p/cairn/42/2/builder/scratch/%2f",
+    "cairn://p/cairn/design-review/child-x/scratch/%FF",
     "cairn://p/cairn/t/design-review",
     "cairn://packs/core/addons",
     "cairn://nope",
@@ -27,6 +32,11 @@ fn main() {
         .chain(execution_output_variants())
         .map(|sample| sample.resource)
         .chain([
+            CairnResource::ThreadScratch {
+                project: "cairn".into(),
+                home: ThreadHome::nested("design-review", "child-x"),
+                path: vec!["logs".into(), "%2e%2e".into(), "run #1.txt".into()],
+            },
             CairnResource::ThreadTools {
                 project: "cairn".into(),
                 home: ThreadHome::nested("design-review", "child-x"),

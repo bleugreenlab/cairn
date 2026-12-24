@@ -13447,7 +13447,7 @@ async fn ordinary_scratch_grant_waits_for_resolution_and_refuses_a_resolved_issu
     let error = crate::node_scratch::grant_for_job(&orch, db, "job")
         .await
         .unwrap_err();
-    assert!(error.contains("cannot open writable scratch"), "{error}");
+    assert!(error.contains("closed with its owner"), "{error}");
 }
 
 fn invoke_appearance(

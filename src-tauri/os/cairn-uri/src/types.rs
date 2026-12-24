@@ -43,6 +43,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "pages",
     "services",
     "tools",
+    "scratch",
     "buckets",
 ];
 
@@ -670,6 +671,11 @@ pub enum CairnResource {
         table: String,
         pk: String,
     },
+    ThreadScratch {
+        project: String,
+        home: ThreadHome,
+        path: Vec<String>,
+    },
     ThreadTools {
         project: String,
         home: ThreadHome,
@@ -1083,6 +1089,13 @@ pub enum CairnResource {
         exec_seq: i32,
         node_id: String,
         task_name: String,
+    },
+    NodeScratch {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        path: Vec<String>,
     },
     NodeTools {
         project: String,
@@ -1948,6 +1961,7 @@ impl CairnResource {
             Self::ThreadService { .. } => ResourceKind::ThreadService,
             Self::ThreadServiceStatus { .. } => ResourceKind::ThreadServiceStatus,
             Self::ThreadServiceLog { .. } => ResourceKind::ThreadServiceLog,
+            Self::ThreadScratch { .. } => ResourceKind::ThreadScratch,
             Self::ThreadTools { .. } => ResourceKind::ThreadTools,
             Self::ThreadTool { .. } => ResourceKind::ThreadTool,
             Self::ThreadQuestions { .. } => ResourceKind::ThreadQuestions,
@@ -2006,6 +2020,7 @@ impl CairnResource {
             Self::TaskWrite { .. } => ResourceKind::TaskWrite,
             Self::TaskChecks { .. } => ResourceKind::TaskChecks,
             Self::TaskCheckRequests { .. } => ResourceKind::TaskCheckRequests,
+            Self::NodeScratch { .. } => ResourceKind::NodeScratch,
             Self::NodeTools { .. } => ResourceKind::NodeTools,
             Self::NodeTool { .. } => ResourceKind::NodeTool,
             Self::NodeQuestions { .. } => ResourceKind::NodeQuestions,

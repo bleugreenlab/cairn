@@ -1,18 +1,17 @@
-use super::file_mutations::FileChangePayload;
 use super::types::{mode_name, AppliedChange, TargetHash};
 use cairn_common::executor_paths::parse_node_scratch_target;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::node_scratch::{
     owner::{self, NodeScratch},
-    put::{put_checked, CheckedPutFile, PutBatch, PutMode, PutOptions},
+    put::{
+        decode_mutation, put_checked, CheckedPutFile, PutBatch, PutOptions, UNSUPPORTED_MUTATION,
+    },
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::git::diff::parse_patch_envelope;
 use std::collections::BTreeMap;
 
 pub(super) const HASH_KIND: &str = "node-scratch-head";
-const UNSUPPORTED: &str =
-    "Owned node scratch supports only write create and replace. Use run under $TMPDIR for other file operations.";
 
 #[derive(Default)]
 pub(super) struct Plan {
@@ -65,7 +64,7 @@ impl Plan {
                             let path = section.path();
                             let path = path.strip_prefix("file:").unwrap_or(path);
                             if !matches!(parse_node_scratch_target(path, &scratch.id), Ok(None)) {
-                                return Err((index, UNSUPPORTED.into()));
+                                return Err((index, UNSUPPORTED_MUTATION.into()));
                             }
                         }
                     }
@@ -76,23 +75,17 @@ impl Plan {
             else {
                 continue;
             };
-            let mode = match item.mode {
-                ChangeMode::Create => PutMode::Create,
-                ChangeMode::Replace => PutMode::Replace,
-                _ => return Err((index, UNSUPPORTED.into())),
-            };
-            let payload: FileChangePayload = item
-                .payload
-                .clone()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|error| (index, format!("Invalid file payload: {error}")))?
-                .unwrap_or_default();
-            let bytes = payload
-                .content
-                .ok_or_else(|| (index, "Expected content".into()))?
-                .into_bytes();
-            items.insert(index, CheckedPutFile { path, bytes, mode });
+            let file = decode_mutation(path, item.mode, item.payload.as_ref())
+                .map_err(|error| (index, error))?;
+            items.insert(index, file);
+        }
+        if let Some(index) = items.keys().next().copied() {
+            let current = owner::synced_head(orch, &db, &owner)
+                .await
+                .map_err(|error| (index, error))?;
+            if current.is_none_or(|row| row.id != scratch.id) {
+                return Err((index, "This $TMPDIR belongs to an earlier scratch generation. Start a fresh run to write the current scratch.".into()));
+            }
         }
         Ok(Self {
             items,
@@ -130,14 +123,7 @@ impl Plan {
             .expect("scratch plan with items has an owner");
         let files = indices
             .iter()
-            .map(|index| {
-                let file = &self.items[index];
-                CheckedPutFile {
-                    path: file.path.clone(),
-                    bytes: file.bytes.clone(),
-                    mode: file.mode,
-                }
-            })
+            .map(|index| self.items[index].clone())
             .collect();
         put_checked(orch, &scratch.id, files, "write", options).await
     }
@@ -151,6 +137,8 @@ pub(super) fn report(index: usize, item: &ChangeItem, preview: bool) -> AppliedC
         kind: "file".into(),
         summary: if preview {
             format!("Would {} node scratch file", mode_name(item.mode))
+        } else if item.mode == ChangeMode::Delete {
+            "Deleted node scratch file (visible at the next scratch sync)".into()
         } else {
             "Wrote node scratch file (visible at the next scratch sync)".into()
         },

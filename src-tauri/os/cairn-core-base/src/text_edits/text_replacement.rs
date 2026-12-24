@@ -121,20 +121,36 @@ impl<'a> TextReplacement<'a> {
 
     pub fn occurs_in(&self, current: &str) -> bool {
         match wildcard::parse_wildcard(self.old) {
-            Some(anchors) => wildcard::apply_wildcard_edit(current, &anchors, self.new).is_ok(),
+            Some(anchors) => wildcard::wildcard_span(current, &anchors).is_ok(),
             None => current.contains(wildcard::unescape_literal(self.old).as_str()),
         }
     }
 
     pub fn apply(&self, current: &str) -> Result<String, String> {
+        self.apply_checked(current, |_| Ok(()))
+    }
+
+    pub fn apply_checked(
+        &self,
+        current: &str,
+        check_size: impl FnOnce(usize) -> Result<(), String>,
+    ) -> Result<String, String> {
         if let Some(anchors) = wildcard::parse_wildcard(self.old) {
-            return wildcard::apply_wildcard_edit(current, &anchors, self.new)
-                .map(|(result, _)| result)
-                .map_err(|e| format!("Wildcard edit failed: {e}"));
+            let span = wildcard::wildcard_span(current, &anchors)
+                .map_err(|e| format!("Wildcard edit failed: {e}"))?;
+            let size = (current.len() - span.len()).saturating_add(self.new.len());
+            check_size(size)?;
+            return Ok(format!(
+                "{}{}{}",
+                &current[..span.start],
+                self.new,
+                &current[span.end..]
+            ));
         }
 
         let literal_old = wildcard::unescape_literal(self.old);
-        if !current.contains(literal_old.as_str()) {
+        let matches = current.matches(literal_old.as_str()).count();
+        if matches == 0 {
             return Err(text_match::not_found(
                 &literal_old,
                 self.new,
@@ -142,18 +158,24 @@ impl<'a> TextReplacement<'a> {
             ));
         }
 
-        let matches = current.matches(literal_old.as_str()).count();
         if matches > 1 && !self.replace_all {
             return Err(format!(
                 "old_string matched {matches} times; use replace_all:true or make old_string more specific"
             ));
         }
 
-        if self.replace_all {
-            Ok(current.replace(literal_old.as_str(), self.new))
-        } else {
-            Ok(current.replacen(literal_old.as_str(), self.new, 1))
+        let size = (current.len() - literal_old.len() * matches)
+            .saturating_add(self.new.len().saturating_mul(matches));
+        check_size(size)?;
+        let mut result = String::with_capacity(size);
+        let mut end = 0;
+        for (start, matched) in current.match_indices(literal_old.as_str()) {
+            result.push_str(&current[end..start]);
+            result.push_str(self.new);
+            end = start + matched.len();
         }
+        result.push_str(&current[end..]);
+        Ok(result)
     }
 
     fn replaced_count(&self, current: &str) -> usize {
@@ -264,7 +286,7 @@ impl<'a> TextReplacement<'a> {
                     .filter_map(|(name, text)| Some((*name, (*text)?)))
                     .filter(|(_, text)| text.contains(head))
                     .filter_map(|(name, text)| {
-                        let error = wildcard::apply_wildcard_edit(text, &anchors, self.new).err()?;
+                        let error = wildcard::wildcard_span(text, &anchors).err()?;
                         Some(format!(
                             "\nIn `{name}` the head anchor was found, but the edit did not resolve: {error}"
                         ))

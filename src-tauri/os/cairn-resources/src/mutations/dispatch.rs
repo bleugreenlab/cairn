@@ -665,6 +665,13 @@ pub async fn dispatch_resource_change_under_store(
         off_frame(|| terminals::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
+    } else if matches!(
+        resource,
+        CairnResource::NodeScratch { .. } | CairnResource::ThreadScratch { .. }
+    ) {
+        off_frame(|| crate::scratch::mutate(orch, request, &resource, item, dry_run))
+            .await
+            .map_err(|error| build_failure(index, item, error))?
     } else if let Some(address) =
         cairn_core::tools::store::ToolAddress::from_resource(resource.clone())
     {

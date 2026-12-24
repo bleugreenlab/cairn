@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+use base64::Engine;
+use cairn_common::contract::ChangeMode;
 
 use cairn_codec::scratch_tree::ScratchRepo;
 use cairn_common::executor_paths::is_portable_node_scratch_path;
@@ -6,10 +9,12 @@ use cairn_common::executor_protocol::{
     ScratchBlob, ScratchChange, ScratchPath, ScratchRefusal, NODE_SCRATCH_MAX_FILE_BYTES,
 };
 use cairn_db::turso::params;
+use serde_json::Value;
 
 use super::{owner, report};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::node_scratch::{merge, store};
+use cairn_core_base::text_edits::text_replacement::TextReplacement;
 
 const FILE_MODE: u32 = 0o100644;
 
@@ -155,16 +160,111 @@ async fn publish(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PutMode {
-    Create,
-    Replace,
+#[derive(Clone, Debug)]
+enum Mutation {
+    Create(Vec<u8>),
+    Replace(Vec<u8>),
+    Append(Vec<u8>),
+    Patch {
+        old: String,
+        new: String,
+        replace_all: bool,
+    },
+    Delete,
 }
 
+#[derive(Clone, Debug)]
 pub struct CheckedPutFile {
-    pub path: String,
-    pub bytes: Vec<u8>,
-    pub mode: PutMode,
+    path: String,
+    mutation: Mutation,
+}
+
+const INLINE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const INLINE_LIMIT: &str =
+    "Inline scratch writes are limited to 8 MiB. Write larger content under $TMPDIR in run.";
+pub const UNSUPPORTED_MUTATION: &str =
+    "Node scratch supports write create, replace, append, patch, and delete. Use run under $TMPDIR for other file operations.";
+
+pub fn decode_mutation(
+    path: String,
+    mode: ChangeMode,
+    payload: Option<&Value>,
+) -> Result<CheckedPutFile, String> {
+    if path.is_empty() {
+        return Err("Scratch writes require a file path, not the scratch root".into());
+    }
+    if !is_portable_node_scratch_path(&path) {
+        return Err(format!("unacceptable scratch path {path:?}"));
+    }
+
+    let string = |name| {
+        payload
+            .and_then(|value| value.get(name))
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("Expected payload.{name} to be a string"))
+    };
+    let mutation = match mode {
+        ChangeMode::Create | ChangeMode::Replace | ChangeMode::Append => {
+            let content = string("content")?;
+            let encoding = payload.and_then(|value| value.get("encoding"));
+            let encoding = match encoding {
+                None | Some(Value::Null) => Some("utf8"),
+                Some(value) => value.as_str(),
+            };
+            let bytes = match encoding {
+                Some("utf8") => {
+                    check_inline_size(content.len())?;
+                    content.as_bytes().to_vec()
+                }
+                Some("base64") => {
+                    if content.len() > INLINE_MAX_BYTES.div_ceil(3) * 4 {
+                        return Err(INLINE_LIMIT.into());
+                    }
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(content)
+                        .map_err(|error| format!("Invalid base64 scratch content: {error}"))?;
+                    check_inline_size(bytes.len())?;
+                    bytes
+                }
+                _ => return Err("Expected payload.encoding to be utf8 or base64".into()),
+            };
+            match mode {
+                ChangeMode::Create => Mutation::Create(bytes),
+                ChangeMode::Replace => Mutation::Replace(bytes),
+                _ => Mutation::Append(bytes),
+            }
+        }
+        ChangeMode::Patch => {
+            let edit = payload
+                .map(TextReplacement::from_payload)
+                .transpose()?
+                .flatten()
+                .ok_or("Scratch patch requires payload.old_string and payload.new_string")?;
+            check_inline_size(edit.old.len().saturating_add(edit.new.len()))?;
+            Mutation::Patch {
+                old: edit.old.into(),
+                new: edit.new.into(),
+                replace_all: edit.replace_all,
+            }
+        }
+        ChangeMode::Delete => {
+            if payload.is_some_and(|value| {
+                !value.is_null() && !value.as_object().is_some_and(serde_json::Map::is_empty)
+            }) {
+                return Err("Scratch delete takes no payload".into());
+            }
+            Mutation::Delete
+        }
+        _ => return Err(UNSUPPORTED_MUTATION.into()),
+    };
+    Ok(CheckedPutFile { path, mutation })
+}
+
+fn check_inline_size(size: usize) -> Result<(), String> {
+    if size > INLINE_MAX_BYTES {
+        return Err(INLINE_LIMIT.into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -219,6 +319,7 @@ pub async fn put_checked(
                 &owner_uri,
                 files,
                 options.atomic,
+                |oid| repo.run(["cat-file", "blob", oid], None),
             );
             Ok::<_, String>((repo, head, staged, results))
         })
@@ -240,13 +341,18 @@ pub async fn put_checked(
                 let changes = staged
                     .into_iter()
                     .map(|(path, file)| {
+                        let new = file
+                            .map(|file| {
+                                Ok::<_, String>(ScratchBlob {
+                                    oid: store::write_blob(&repo, &file.bytes)?,
+                                    mode: file.mode,
+                                    size: file.bytes.len() as u64,
+                                    private: file.private,
+                                })
+                            })
+                            .transpose()?;
                         Ok(ScratchChange {
-                            new: Some(ScratchBlob {
-                                oid: store::write_blob(&repo, &file.bytes)?,
-                                mode: file.mode,
-                                size: file.bytes.len() as u64,
-                                private: file.private,
-                            }),
+                            new,
                             base: head.get(&path).cloned(),
                             path: ScratchPath(path),
                         })
@@ -277,7 +383,7 @@ struct StagedFile {
     private: bool,
 }
 
-type StagedFiles = BTreeMap<Vec<u8>, StagedFile>;
+type StagedFiles = BTreeMap<Vec<u8>, Option<StagedFile>>;
 
 fn stage(
     head: &merge::Tree,
@@ -286,11 +392,15 @@ fn stage(
     owner_uri: &str,
     files: Vec<CheckedPutFile>,
     atomic: bool,
+    load_blob: impl Fn(&str) -> Result<Vec<u8>, String>,
 ) -> (StagedFiles, Vec<Result<(), String>>) {
     let mut staged = StagedFiles::new();
     let mut results = Vec::with_capacity(files.len());
     let mut size = head_bytes;
-    let mut paths: BTreeSet<Vec<u8>> = head.keys().map(|path| portable_key(path)).collect();
+    let mut paths = BTreeMap::new();
+    for path in head.keys() {
+        *paths.entry(portable_key(path)).or_default() += 1;
+    }
     let over_ceiling = |size, before| size > ceiling && size > before;
     let ceiling_error = |size| {
         format!(
@@ -313,45 +423,107 @@ fn stage(
             let key = check_path(&file.path, &paths)?;
             let existing = head.get(path);
             let prior = staged.get(path);
-            if file.mode == PutMode::Create && (prior.is_some() || existing.is_some()) {
+            let (present, old_size, mode, private) = match prior {
+                Some(Some(file)) => (true, file.bytes.len() as u64, file.mode, file.private),
+                Some(None) => (false, 0, FILE_MODE, false),
+                None => existing.map_or((false, 0, FILE_MODE, false), |entry| {
+                    (true, entry.size, entry.mode, entry.private)
+                }),
+            };
+            if matches!(file.mutation, Mutation::Create(_)) && present {
                 return Err(format!(
                     "cannot create {:?}: target already exists; use mode=replace",
                     file.path
                 ));
             }
-            if paths.contains(&key) && prior.is_none() && existing.is_none() {
+            if paths.contains_key(&key) && !present {
                 return Err(format!("{:?} aliases an existing scratch file", file.path));
             }
-
-            let mode = existing.map_or(FILE_MODE, |entry| entry.mode);
             if !matches!(mode, FILE_MODE | 0o100755) {
                 return Err(format!("{:?} is not a regular scratch file", file.path));
             }
-            let new_size = file.bytes.len() as u64;
-            if new_size > NODE_SCRATCH_MAX_FILE_BYTES {
-                return Err(format!(
-                    "{:?} is larger than one transfer can carry, which no ceiling admits",
-                    file.path
-                ));
-            }
-            let old_size = prior
-                .map(|entry| entry.bytes.len() as u64)
-                .or_else(|| existing.map(|entry| entry.size))
-                .unwrap_or_default();
+
+            let current = || match prior {
+                Some(Some(file)) => Ok(std::borrow::Cow::Borrowed(file.bytes.as_slice())),
+                Some(None) => Ok(std::borrow::Cow::Borrowed(&[][..])),
+                None => match existing {
+                    Some(entry) => load_blob(&entry.oid).map(std::borrow::Cow::Owned),
+                    None => Ok(std::borrow::Cow::Borrowed(&[][..])),
+                },
+            };
+            let missing = || format!("scratch file {:?} does not exist", file.path);
+            let bytes = match file.mutation {
+                Mutation::Create(bytes) | Mutation::Replace(bytes) => Some(bytes),
+                Mutation::Append(bytes) => {
+                    check_file_size(&file.path, old_size.saturating_add(bytes.len() as u64))?;
+                    let mut current = current()?.into_owned();
+                    current.extend(bytes);
+                    Some(current)
+                }
+                Mutation::Patch {
+                    old,
+                    new,
+                    replace_all,
+                } => {
+                    if !present {
+                        return Err(missing());
+                    }
+                    let bytes = current()?;
+                    let current = std::str::from_utf8(&bytes).map_err(|_| {
+                        format!("{:?} is not UTF-8; scratch patch requires text", file.path)
+                    })?;
+                    let edit = TextReplacement {
+                        old: &old,
+                        new: &new,
+                        replace_all,
+                    };
+                    Some(
+                        edit.apply_checked(current, |size| {
+                            check_file_size(&file.path, size as u64)
+                        })?
+                        .into_bytes(),
+                    )
+                }
+                Mutation::Delete => {
+                    if !present {
+                        return Err(missing());
+                    }
+                    None
+                }
+            };
+            let new_size = bytes.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            check_file_size(&file.path, new_size)?;
             let next = size - old_size + new_size;
             if !atomic && over_ceiling(next, size) {
                 return Err(ceiling_error(next));
             }
 
-            staged.insert(
-                path.to_vec(),
-                StagedFile {
-                    bytes: file.bytes,
-                    mode,
-                    private: existing.is_some_and(|entry| entry.private),
-                },
-            );
-            paths.insert(key);
+            match (&bytes, present) {
+                (Some(_), false) => *paths.entry(key).or_default() += 1,
+                (None, true) => {
+                    if let std::collections::btree_map::Entry::Occupied(mut path) = paths.entry(key)
+                    {
+                        if *path.get() == 1 {
+                            path.remove();
+                        } else {
+                            *path.get_mut() -= 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if bytes.is_none() && existing.is_none() {
+                staged.remove(path);
+            } else {
+                staged.insert(
+                    path.to_vec(),
+                    bytes.map(|bytes| StagedFile {
+                        bytes,
+                        mode,
+                        private,
+                    }),
+                );
+            }
             size = next;
             Ok(())
         })();
@@ -378,6 +550,15 @@ fn stage(
     (staged, results)
 }
 
+fn check_file_size(path: &str, size: u64) -> Result<(), String> {
+    if size > NODE_SCRATCH_MAX_FILE_BYTES {
+        return Err(format!(
+            "{path:?} is larger than one transfer can carry, which no ceiling admits"
+        ));
+    }
+    Ok(())
+}
+
 // WHY: Replicas can use case-insensitive filesystems even when the authority does not.
 fn portable_key(path: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(path.len());
@@ -394,14 +575,14 @@ fn portable_key(path: &[u8]) -> Vec<u8> {
     key
 }
 
-fn check_path(path: &str, paths: &BTreeSet<Vec<u8>>) -> Result<Vec<u8>, String> {
+fn check_path(path: &str, paths: &BTreeMap<Vec<u8>, usize>) -> Result<Vec<u8>, String> {
     if !is_portable_node_scratch_path(path) {
         return Err(format!("unacceptable scratch path {path:?}"));
     }
 
     let mut key = portable_key(path.as_bytes());
     for (index, byte) in key.iter().enumerate() {
-        if *byte == b'/' && paths.contains(&key[..index]) {
+        if *byte == b'/' && paths.contains_key(&key[..index]) {
             return Err(format!(
                 "a parent of {path:?} is a scratch file, not a directory"
             ));
@@ -411,7 +592,7 @@ fn check_path(path: &str, paths: &BTreeSet<Vec<u8>>) -> Result<Vec<u8>, String> 
     if paths
         .range(key.clone()..)
         .next()
-        .is_some_and(|child| child.starts_with(&key))
+        .is_some_and(|(child, _)| child.starts_with(&key))
     {
         return Err(format!(
             "{path:?} is a scratch directory, not a regular file"
@@ -444,17 +625,16 @@ fn refusal_text(refusal: &ScratchRefusal) -> String {
 mod tests {
     use super::*;
 
-    fn file(path: &str, size: usize, mode: PutMode) -> CheckedPutFile {
+    fn file(path: &str, size: usize, mode: fn(Vec<u8>) -> Mutation) -> CheckedPutFile {
         CheckedPutFile {
             path: path.into(),
-            bytes: vec![0; size],
-            mode,
+            mutation: mode(vec![0; size]),
         }
     }
 
     #[test]
     fn staged_writes_are_ordered_and_atomic_failure_discards_prior_items() {
-        use PutMode::{Create, Replace};
+        use Mutation::{Create, Replace};
         let head = merge::Tree::from([
             (
                 b"exec".to_vec(),
@@ -495,16 +675,20 @@ mod tests {
                 file("missing", 2, Replace),
             ],
             false,
+            |_| unreachable!(),
         );
         assert_eq!(
             results.iter().map(Result::is_ok).collect::<Vec<_>>(),
             [true, true, false, false, false, false, false, false, false, false, true, true]
         );
         assert_eq!(files.len(), 3);
-        let exec = &files[b"exec".as_slice()];
+        let exec = files[b"exec".as_slice()].as_ref().unwrap();
         assert_eq!(exec.mode, 0o100755);
         assert!(exec.private);
-        assert_eq!(files[b"scripts/x".as_slice()].bytes.len(), 3);
+        assert_eq!(
+            files[b"scripts/x".as_slice()].as_ref().unwrap().bytes.len(),
+            3
+        );
 
         let (files, results) = stage(
             &head,
@@ -517,6 +701,7 @@ mod tests {
                 file("after", 1, Create),
             ],
             true,
+            |_| unreachable!(),
         );
         assert!(files.is_empty());
         assert!(results[0].as_ref().unwrap_err().contains("rolled back"));
@@ -530,9 +715,13 @@ mod tests {
             "node",
             vec![file("scripts/x", 6, Create), file("scripts/x", 4, Replace)],
             true,
+            |_| unreachable!(),
         );
         assert!(results.iter().all(Result::is_ok));
-        assert_eq!(files[b"scripts/x".as_slice()].bytes.len(), 4);
+        assert_eq!(
+            files[b"scripts/x".as_slice()].as_ref().unwrap().bytes.len(),
+            4
+        );
 
         let (files, results) = stage(
             &head,
@@ -541,9 +730,167 @@ mod tests {
             "node",
             vec![file("scripts/x", 1, Create), file("scripts/y", 4, Create)],
             true,
+            |_| unreachable!(),
         );
         assert!(files.is_empty());
         assert!(results[0].as_ref().unwrap_err().contains("rolled back"));
         assert!(results[1].as_ref().unwrap_err().contains("ceiling"));
+    }
+    #[test]
+    fn scratch_decoder_checks_encoding_and_decoded_limit() {
+        use serde_json::json;
+        let decode = |mode, value| decode_mutation("file".into(), mode, Some(&value));
+        let decoded = decode(
+            ChangeMode::Append,
+            json!({"content": "AP8=", "encoding": "base64"}),
+        )
+        .unwrap();
+        assert!(matches!(decoded.mutation, Mutation::Append(bytes) if bytes == [0, 255]));
+        let oversized =
+            base64::engine::general_purpose::STANDARD.encode(vec![0; INLINE_MAX_BYTES + 1]);
+        assert_eq!(
+            decode(
+                ChangeMode::Replace,
+                json!({"content": oversized, "encoding": "base64"})
+            )
+            .unwrap_err(),
+            INLINE_LIMIT,
+        );
+        assert!(decode(
+            ChangeMode::Append,
+            json!({"content": "a", "encoding": "hex"})
+        )
+        .is_err());
+        assert!(matches!(
+            decode(ChangeMode::Delete, json!({})).unwrap().mutation,
+            Mutation::Delete
+        ));
+        assert!(decode(ChangeMode::Delete, json!({"content": "a"})).is_err());
+        assert!(decode(
+            ChangeMode::Patch,
+            json!({"old_string": "a", "new_string": "x", "replace_all": "yes"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn staged_patches_share_gap_and_escaped_marker_semantics_and_bound_expansion() {
+        use serde_json::json;
+
+        let decode =
+            |mode, payload: Value| decode_mutation("file".into(), mode, Some(&payload)).unwrap();
+        let (staged, results) = stage(
+            &merge::Tree::new(),
+            0,
+            1024,
+            "node",
+            vec![
+                decode(
+                    ChangeMode::Create,
+                    json!({"content": format!("fn a() {{ {{nested}} }} ~~*~~ {}", "x".repeat(600))}),
+                ),
+                decode(
+                    ChangeMode::Patch,
+                    json!({"old_string": "fn a() {~~*~~}", "new_string": "done"}),
+                ),
+                decode(
+                    ChangeMode::Patch,
+                    json!({"old_string": r"\~~*~~", "new_string": "literal"}),
+                ),
+                decode(
+                    ChangeMode::Patch,
+                    json!({"old_string": "x", "new_string": "y".repeat(1024 * 1024), "replace_all": true}),
+                ),
+            ],
+            false,
+            |_| unreachable!(),
+        );
+        assert!(results[..3].iter().all(Result::is_ok), "{results:?}");
+        assert!(results[3]
+            .as_ref()
+            .unwrap_err()
+            .contains("larger than one transfer"));
+        assert_eq!(
+            staged[b"file".as_slice()].as_ref().unwrap().bytes,
+            format!("done literal {}", "x".repeat(600)).into_bytes(),
+        );
+    }
+
+    #[test]
+    fn staged_edits_preserve_metadata_and_delete_releases_only_the_exact_path() {
+        use serde_json::json;
+        let head = merge::Tree::from([(
+            b"exec".to_vec(),
+            ScratchBlob {
+                oid: "original".into(),
+                mode: 0o100755,
+                size: 3,
+                private: true,
+            },
+        )]);
+        let decode = |path: &str, mode, payload: Option<Value>| {
+            decode_mutation(path.into(), mode, payload.as_ref()).unwrap()
+        };
+        let read = |oid: &str| {
+            assert_eq!(oid, "original");
+            Ok(b"A A".to_vec())
+        };
+        let (staged, results) = stage(
+            &head,
+            3,
+            10,
+            "node",
+            vec![
+                decode("exec", ChangeMode::Append, Some(json!({"content": "!"}))),
+                decode(
+                    "exec",
+                    ChangeMode::Patch,
+                    Some(json!({"old_string": "A", "new_string": "B"})),
+                ),
+                decode(
+                    "exec",
+                    ChangeMode::Patch,
+                    Some(json!({"old_string": "A", "new_string": "B", "replace_all": true})),
+                ),
+                decode("EXEC", ChangeMode::Delete, None),
+            ],
+            false,
+            read,
+        );
+        assert_eq!(
+            results.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [true, false, true, false]
+        );
+        let file = staged[b"exec".as_slice()].as_ref().unwrap();
+        assert_eq!(file.bytes, b"B B!");
+        assert_eq!(file.mode, 0o100755);
+        assert!(file.private);
+
+        let (staged, results) = stage(
+            &head,
+            3,
+            10,
+            "node",
+            vec![
+                decode("exec", ChangeMode::Delete, None),
+                decode(
+                    "exec/child",
+                    ChangeMode::Append,
+                    Some(json!({"content": "new"})),
+                ),
+                decode("exec", ChangeMode::Delete, None),
+            ],
+            false,
+            read,
+        );
+        assert_eq!(
+            results.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        assert!(staged[b"exec".as_slice()].is_none());
+        assert_eq!(
+            staged[b"exec/child".as_slice()].as_ref().unwrap().bytes,
+            b"new"
+        );
     }
 }

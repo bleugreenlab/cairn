@@ -304,6 +304,9 @@ pub fn lookup(kind: K) -> Lookup {
         K::ThreadTool | K::NodeTool => Lookup::Computed(
             "the scoped tool definition by durable owner identity and tool name",
         ),
+        K::NodeScratch | K::ThreadScratch => Lookup::Computed(
+            "the owner's last synced scratch head, listed or read at the decoded path",
+        ),
         K::ThreadBucket => Lookup::Computed(
             "the thread's live bucket by name (`buckets`, one live name per thread), then the head of the path's binding chain (`bucket_objects`, one head per path), or the live paths beneath it when nothing is bound there",
         ),

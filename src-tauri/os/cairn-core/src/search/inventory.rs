@@ -83,6 +83,9 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::Route => Indexed(T::Route),
 
         ResourceKind::ThreadBuckets | ResourceKind::ThreadBucket => NotIndexed(BUCKET),
+        ResourceKind::NodeScratch | ResourceKind::ThreadScratch => {
+            NotIndexed("Ephemeral scratch, including private files; read at its own address.")
+        }
 
         ResourceKind::Thread => Indexed(T::Thread),
         ResourceKind::ThreadQuestion

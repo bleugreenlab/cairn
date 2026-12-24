@@ -49,7 +49,7 @@ pub async fn resolve_home_relative_resource_uri(
 pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] =
     &["diff", "impact", "rebase", "symbols", "preview"];
 
-pub const OWNER_SCOPED_HOME_SUFFIXES: &[&str] = &["buckets", "tools"];
+pub const OWNER_SCOPED_HOME_SUFFIXES: &[&str] = &["buckets", "tools", "scratch"];
 
 pub const SCOPE_ANCHORED_HOME_SUFFIXES: &[&str] = &["attachments"];
 
@@ -133,6 +133,23 @@ mod tests {
                         delegate_thread_descendant(parse_uri(&resolved).unwrap()).unwrap();
                     assert_eq!(resource.kind(), kind);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tasks_scratch_resolves_to_its_owner() {
+        for owner in [
+            "cairn://p/cairn/42/1/builder",
+            "cairn://p/cairn/harness",
+            "cairn://p/cairn/harness/child-x",
+        ] {
+            let home = format!("{owner}/task/probe/task/inner");
+            for suffix in ["scratch", "scratch?limit=5", "scratch/logs/run%201.txt"] {
+                assert_eq!(
+                    resolve_home_relative_against(&home, &format!("cairn:~/{suffix}")),
+                    Some(format!("{owner}/{suffix}"))
+                );
             }
         }
     }

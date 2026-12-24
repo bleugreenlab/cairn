@@ -29,13 +29,17 @@ describe("cairn-uri-wasm parity with the native grammar", () => {
   test("the fixture covers each kind and all execution output address shapes", () => {
     const output = fixture.samples.filter((sample) => sample.kind === "execution-output");
     const sections = fixture.samples.filter((sample) => sample.kind === "settings-section");
+    const childScratch = fixture.samples.find(
+      (sample) => sample.uri === "cairn://p/cairn/design-review/child-x/scratch/logs/%252e%252e/run%20%231.txt",
+    );
+    expect(childScratch?.kind).toBe("thread-scratch");
     const childToolRoutes = [
       "cairn://p/cairn/design-review/child-x/tools",
       "cairn://p/cairn/design-review/child-x/tools/probe",
     ];
     const childTools = fixture.samples.filter((sample) => childToolRoutes.includes(sample.uri));
     const other = fixture.samples.filter(
-      (sample) => !output.includes(sample) && !sections.includes(sample) && !childTools.includes(sample),
+      (sample) => !output.includes(sample) && !sections.includes(sample) && !childTools.includes(sample) && sample !== childScratch,
     );
     expect(childTools.map((sample) => sample.kind)).toEqual(["thread-tools", "thread-tool"]);
     expect(sections.map((sample) => sample.uri)).toContain("cairn://settings/storage");

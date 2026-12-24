@@ -261,20 +261,35 @@ async fn an_absolute_write_callback_publishes_owned_scratch_without_a_checkout()
     assert_eq!(world.scratch().await.head_seq, 2);
     assert!(!prefix.exists());
 
-    let unsupported = send(submit(
+    let mutations = send(submit(
         "task-run",
-        "append",
-        json!([change(&alias, "append", "not written")]),
-        false,
+        "mutations",
+        json!([
+            {"target": alias, "mode": "append", "payload": {"content": "IQ==", "encoding":"base64"}},
+            {"target": alias, "mode": "patch", "payload": {"old_string": "second!", "new_string": "patched"}},
+            {"target": windows, "mode": "delete"}
+        ]),
+        true,
     ))
     .await;
-    assert!(
-        unsupported["failures"][0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("$TMPDIR"),
-        "{unsupported}"
-    );
+    assert!(mutations["failures"].is_null(), "{mutations}");
+    assert_eq!(mutations["applied"].as_array().unwrap().len(), 3);
+    assert_eq!(world.scratch().await.head_seq, 3);
+
+    for (id, path) in [
+        ("root", format!("file:/tmp/{replica}/tree")),
+        ("directory", format!("file:/tmp/{replica}/tree/tools")),
+    ] {
+        let refusal = send(submit(
+            "task-run",
+            id,
+            json!([{"target": path, "mode":"delete"}]),
+            false,
+        ))
+        .await;
+        assert!(!refusal["failures"].is_null(), "{refusal}");
+        assert_eq!(world.scratch().await.head_seq, 3);
+    }
 
     let traversal = format!("file:/tmp/{replica}/tree/tools/../escaped");
     let invalid = send(submit(
@@ -321,7 +336,7 @@ async fn an_absolute_write_callback_publishes_owned_scratch_without_a_checkout()
             .contains("publication stores"),
         "{mixed}"
     );
-    assert_eq!(world.scratch().await.head_seq, 2);
+    assert_eq!(world.scratch().await.head_seq, 3);
 
     let path = format!("file:/home/bleu/.cairn-exec/tmp/{replica}/tree/previewed");
     for (seq, stale) in [(1i64, false), (3, true)] {
@@ -385,6 +400,25 @@ async fn an_absolute_write_callback_publishes_owned_scratch_without_a_checkout()
         }
     }
 
+    let head = world.scratch().await.head_seq;
+    let (first, second) = tokio::join!(
+        send(submit(
+            "task-run",
+            "append-first",
+            json!([change(&alias, "append", "X")]),
+            false,
+        )),
+        send(submit(
+            "node-run",
+            "append-second",
+            json!([change(&alias, "append", "Y")]),
+            false,
+        )),
+    );
+    assert!(first["failures"].is_null(), "{first}");
+    assert!(second["failures"].is_null(), "{second}");
+    assert_eq!(world.scratch().await.head_seq, head + 2);
+
     let report = world.a.finish(live).await;
     assert!(
         matches!(applied(&report), ScratchWriteBackOutcome::Applied { conflicts, .. } if conflicts.is_empty()),
@@ -392,14 +426,12 @@ async fn an_absolute_write_callback_publishes_owned_scratch_without_a_checkout()
     );
     for machine in [&world.a, &world.b] {
         let next = machine.prepare(&world.grant().await).await;
-        assert_eq!(
-            read(&next.tree, "tools/helper.txt").as_deref(),
-            Some("second")
+        let helper = read(&next.tree, "tools/helper.txt");
+        assert!(
+            matches!(helper.as_deref(), Some("patchedXY" | "patchedYX")),
+            "{helper:?}"
         );
-        assert_eq!(
-            read(&next.tree, "tools/ordered.txt").as_deref(),
-            Some("final")
-        );
+        assert!(read(&next.tree, "tools/ordered.txt").is_none());
         assert_eq!(read(&next.tree, "from-batch").as_deref(), Some("peer\n"));
         machine.finish(next).await;
     }

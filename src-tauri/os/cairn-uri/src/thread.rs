@@ -297,6 +297,13 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             });
         }
 
+        ["scratch", rest @ ..] => {
+            return Ok(CairnResource::ThreadScratch {
+                project,
+                home,
+                path: crate::scratch::parse_segments(rest)?,
+            });
+        }
         ["buckets"] => return Ok(CairnResource::ThreadBuckets { project, home }),
         ["buckets", name, rest @ ..] => {
             let (bucket, path) =

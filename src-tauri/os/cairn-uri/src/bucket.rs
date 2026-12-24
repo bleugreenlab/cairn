@@ -4,14 +4,18 @@ pub const MAX_SEGMENTS: usize = 64;
 pub const MAX_ENCODED_BYTES: usize = 1024;
 
 pub fn validate_segment(segment: &str, raw: &str) -> Result<(), String> {
+    validate_segment_for("bucket", segment, raw)
+}
+
+fn validate_segment_for(noun: &str, segment: &str, raw: &str) -> Result<(), String> {
     if segment.is_empty() {
         return Err(format!(
-            "bucket path '{raw}' has an empty segment; a path may not contain '//'"
+            "{noun} path '{raw}' has an empty segment; a path may not contain '//'"
         ));
     }
     if segment == "." || segment == ".." {
         return Err(format!(
-            "bucket path '{raw}' has a '{segment}' segment; a path names its folders literally"
+            "{noun} path '{raw}' has a '{segment}' segment; a path names its folders literally"
         ));
     }
     if let Some(bad) = segment
@@ -19,7 +23,7 @@ pub fn validate_segment(segment: &str, raw: &str) -> Result<(), String> {
         .find(|c| matches!(c, '/' | '\\') || c.is_control())
     {
         return Err(format!(
-            "bucket path '{raw}' has a segment containing {bad:?}, which no path segment may hold"
+            "{noun} path '{raw}' has a segment containing {bad:?}, which no path segment may hold"
         ));
     }
     Ok(())
@@ -28,45 +32,57 @@ pub fn validate_segment(segment: &str, raw: &str) -> Result<(), String> {
 // WHY: each segment is decoded exactly once, so `%252e%252e` stays `%2e%2e` and
 // never becomes `..`; the index and the authority key both parse paths here.
 pub fn canonical_segments(raw_path: &str) -> Result<Vec<String>, String> {
-    if raw_path.contains(['?', '#']) {
-        return Err(format!(
-            "bucket path '{raw_path}' contains '?' or '#'; encode them as %3F and %23"
-        ));
-    }
     let trimmed = raw_path.strip_suffix('/').unwrap_or(raw_path);
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
+    decode_segments("bucket", trimmed.split('/'), raw_path)
+}
+
+pub(crate) fn decode_segments<'a>(
+    noun: &str,
+    parts: impl IntoIterator<Item = &'a str>,
+    raw_path: &str,
+) -> Result<Vec<String>, String> {
+    if raw_path.contains(['?', '#']) {
+        return Err(format!(
+            "{noun} path '{raw_path}' contains '?' or '#'; encode them as %3F and %23"
+        ));
+    }
     let mut segments = Vec::new();
-    for raw in trimmed.split('/') {
+    for raw in parts {
         let segment = decode_component(raw)
-            .map_err(|_| format!("bucket path '{raw_path}' has a malformed percent escape"))?;
-        validate_segment(&segment, raw_path)?;
+            .map_err(|_| format!("{noun} path '{raw_path}' has a malformed percent escape"))?;
+        validate_segment_for(noun, &segment, raw_path)?;
         segments.push(segment);
     }
-    check_bounds(&segments, raw_path)?;
+    check_bounds(noun, &segments, raw_path)?;
     Ok(segments)
 }
 
 pub fn validate_segments(segments: &[String]) -> Result<(), String> {
-    let joined = segments.join("/");
-    for segment in segments {
-        validate_segment(segment, &joined)?;
-    }
-    check_bounds(segments, &joined)
+    validate_segments_for("bucket", segments)
 }
 
-fn check_bounds(segments: &[String], raw: &str) -> Result<(), String> {
+pub(crate) fn validate_segments_for(noun: &str, segments: &[String]) -> Result<(), String> {
+    let joined = segments.join("/");
+    for segment in segments {
+        validate_segment_for(noun, segment, &joined)?;
+    }
+    check_bounds(noun, segments, &joined)
+}
+
+fn check_bounds(noun: &str, segments: &[String], raw: &str) -> Result<(), String> {
     if segments.len() > MAX_SEGMENTS {
         return Err(format!(
-            "bucket path '{raw}' has {} segments; at most {MAX_SEGMENTS} are allowed",
+            "{noun} path '{raw}' has {} segments; at most {MAX_SEGMENTS} are allowed",
             segments.len()
         ));
     }
     let encoded = encoded_path(segments).len();
     if encoded > MAX_ENCODED_BYTES {
         return Err(format!(
-            "bucket path '{raw}' is {encoded} bytes encoded; at most {MAX_ENCODED_BYTES} are allowed"
+            "{noun} path '{raw}' is {encoded} bytes encoded; at most {MAX_ENCODED_BYTES} are allowed"
         ));
     }
     Ok(())
