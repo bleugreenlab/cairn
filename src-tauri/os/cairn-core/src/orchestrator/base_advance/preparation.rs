@@ -5890,7 +5890,8 @@ const DEPENDENT_DEPTH_CAP: usize = 32;
 const DEPENDENT_COUNT_CAP: usize = 512;
 const DEPENDENT_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
 
-pub(super) const DEPENDENT_BRANCHES_SQL: &str = "SELECT DISTINCT TRIM(j.branch) FROM jobs j
+#[doc(hidden)]
+pub const DEPENDENT_BRANCHES_SQL: &str = "SELECT DISTINCT TRIM(j.branch) FROM jobs j
       WHERE j.project_id = ?1 AND j.base_branch = ?2
         AND TRIM(COALESCE(j.branch, '')) <> ''
       LIMIT ?3";
@@ -5963,7 +5964,8 @@ struct Owner {
     branchless: bool,
 }
 
-pub(super) fn live_owners_on_branch_sql() -> String {
+#[doc(hidden)]
+pub fn live_owners_on_branch_sql() -> String {
     format!(
         "SELECT j.id, j.base_branch, 0 FROM jobs j {DELEGATOR_ON_BRANCH_JOIN}
           WHERE j.project_id = ?1 AND j.branch = ?2

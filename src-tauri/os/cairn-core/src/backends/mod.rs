@@ -133,10 +133,13 @@ pub struct SessionConfig {
     pub(crate) prompt: String,
     pub(crate) goal_objective: Option<String>,
     pub(crate) clear_native_goal: bool,
-    pub(crate) message_content: crate::agent_process::stdin::MessageContent,
+    #[doc(hidden)]
+    pub message_content: crate::agent_process::stdin::MessageContent,
     pub(crate) opening_author: cairn_models::interface::session::InputAuthor,
-    pub(crate) system_prompt_content: Option<String>,
-    pub(crate) system_prompt_dynamic_tail: Option<String>,
+    #[doc(hidden)]
+    pub system_prompt_content: Option<String>,
+    #[doc(hidden)]
+    pub system_prompt_dynamic_tail: Option<String>,
     // WHY: The process directory is a scratch residence, not the checkout for this run's coordinate.
     pub(crate) project_instructions: Option<String>,
     pub(crate) model: Option<Model>,
@@ -149,10 +152,12 @@ pub struct SessionConfig {
     pub(crate) service_tier: Option<String>,
     pub(crate) permissions: AgentPermissions,
     pub(crate) bidirectional: bool,
-    pub(crate) identity: Option<cairn_core_base::identity::UserIdentity>,
+    #[doc(hidden)]
+    pub identity: Option<cairn_core_base::identity::UserIdentity>,
     pub(crate) account_id: Option<String>,
     pub(crate) output_schema: Option<serde_json::Value>,
-    pub(crate) prompt_profile: crate::system_prompt::PromptProfile,
+    #[doc(hidden)]
+    pub prompt_profile: crate::system_prompt::PromptProfile,
     // WHY: A caller setting this flag must own the pooled thread's lifecycle.
     pub(crate) is_ephemeral_call: bool,
     pub(crate) held_at_gate: bool,

@@ -1004,7 +1004,8 @@ fn machine_list(deployment: &Deployment) -> String {
         .join(", ")
 }
 
-pub(crate) async fn request(
+#[doc(hidden)]
+pub async fn request(
     db: &LocalDb,
     heads: &dyn Heads,
     id: &str,
@@ -1619,7 +1620,8 @@ pub(crate) async fn refuse(
 // WHY: this is the one place a container start leaves Cairn, so a generated profile's
 // promotion gate is checked here, against the inventory snapshot the start is rendered
 // from.
-pub(crate) async fn launch(
+#[doc(hidden)]
+pub async fn launch(
     db: &LocalDb,
     heads: &dyn Heads,
     id: &DeploymentId,

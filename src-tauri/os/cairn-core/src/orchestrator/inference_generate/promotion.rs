@@ -785,6 +785,53 @@ fn backfill_rows(gate: &Gate, inventory: &Inventory) -> Vec<Owned> {
         .collect()
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn owned(profile: &InferenceProfile, revision: i64) -> Owned {
+    Owned {
+        profile: profile.id.to_string(),
+        generation: "g".into(),
+        revision,
+        profile_digest: digest(profile),
+        surface_digest: surface_of(profile),
+        promoted: None,
+        active: true,
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn generation(owned: &Owned, claim: Option<&str>) -> GenerationRow {
+    GenerationRow {
+        id: "g".into(),
+        project_id: "p".into(),
+        issue_id: None,
+        job_id: "job".into(),
+        mode: "agent".into(),
+        execution_id: Some("exec".into()),
+        attempts: 1,
+        draft_revision: owned.revision,
+        draft_digest: Some(owned.profile_digest.clone()),
+        verification_id: claim.map(str::to_string),
+        cleanup_pending: false,
+        node_uri: "cairn://p/x/1/1/agent".into(),
+        model: "chat/Model".into(),
+        pool: "box".into(),
+        state: super::RUNNING.into(),
+        draft_profile: Some(owned.profile.clone()),
+        draft_written_at: Some(1),
+        profile_artifact_id: claim.map(|_| "artifact".into()),
+        profile_revision: claim.map(|_| owned.revision),
+        profile_surface_digest: claim.map(|_| owned.surface_digest.clone()),
+        profile_verification_id: claim.map(str::to_string),
+        profile_confirmed_at: claim.map(|_| 3),
+        hardware: BTreeMap::new(),
+        outcome: None,
+        started_at: 0,
+        finished_at: None,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -836,49 +883,6 @@ requirements: {{machines: 1}}
             inventory.insert_deployment(deployment.clone());
         }
         inventory
-    }
-
-    pub(crate) fn owned(profile: &InferenceProfile, revision: i64) -> Owned {
-        Owned {
-            profile: profile.id.to_string(),
-            generation: "g".into(),
-            revision,
-            profile_digest: digest(profile),
-            surface_digest: surface_of(profile),
-            promoted: None,
-            active: true,
-        }
-    }
-
-    pub(crate) fn generation(owned: &Owned, claim: Option<&str>) -> GenerationRow {
-        GenerationRow {
-            id: "g".into(),
-            project_id: "p".into(),
-            issue_id: None,
-            job_id: "job".into(),
-            mode: "agent".into(),
-            execution_id: Some("exec".into()),
-            attempts: 1,
-            draft_revision: owned.revision,
-            draft_digest: Some(owned.profile_digest.clone()),
-            verification_id: claim.map(str::to_string),
-            cleanup_pending: false,
-            node_uri: "cairn://p/x/1/1/agent".into(),
-            model: "chat/Model".into(),
-            pool: "box".into(),
-            state: super::super::RUNNING.into(),
-            draft_profile: Some(owned.profile.clone()),
-            draft_written_at: Some(1),
-            profile_artifact_id: claim.map(|_| "artifact".into()),
-            profile_revision: claim.map(|_| owned.revision),
-            profile_surface_digest: claim.map(|_| owned.surface_digest.clone()),
-            profile_verification_id: claim.map(str::to_string),
-            profile_confirmed_at: claim.map(|_| 3),
-            hardware: BTreeMap::new(),
-            outcome: None,
-            started_at: 0,
-            finished_at: None,
-        }
     }
 
     fn verification(id: &str, profile: &InferenceProfile, outcome: &str) -> VerificationRow {

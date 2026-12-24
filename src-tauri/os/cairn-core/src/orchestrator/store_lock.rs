@@ -45,7 +45,8 @@ fn store_busy_message(status: Option<&StoreLockStatus>) -> String {
 pub(super) const JJ_STORE_LOCK_WARN_AFTER: Duration = Duration::from_secs(5);
 pub(super) const JJ_STORE_LOCK_SAMPLE_CAPACITY: usize = 256;
 
-const HOLD_LEDGER_CAPACITY: usize = 64;
+#[doc(hidden)]
+pub const HOLD_LEDGER_CAPACITY: usize = 64;
 
 // WHY: a future driven by `block_on` has no task id but never leaves its thread, so
 // keying on the thread there still catches a holder about to wait on itself.
@@ -64,36 +65,53 @@ pub(super) fn current_holder() -> Holder {
 
 #[derive(Default)]
 pub struct JjStoreLockMetrics {
-    waiters: Vec<WaiterEntry>,
-    current_operation: Option<String>,
+    #[doc(hidden)]
+    pub waiters: Vec<WaiterEntry>,
+    #[doc(hidden)]
+    pub current_operation: Option<String>,
     current_task: Option<Holder>,
-    held_since: Option<Instant>,
+    #[doc(hidden)]
+    pub held_since: Option<Instant>,
     pub(super) waits_ms: VecDeque<u64>,
     pub(super) holds_ms: VecDeque<u64>,
     pub(super) phase_ms: HashMap<String, VecDeque<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HoldPhase {
-    pub(super) name: Arc<str>,
-    pub(super) start: Duration,
-    pub(super) duration: Option<Duration>,
-    pub(super) packed_refs: Duration,
+#[doc(hidden)]
+pub struct HoldPhase {
+    #[doc(hidden)]
+    pub name: Arc<str>,
+    #[doc(hidden)]
+    pub start: Duration,
+    #[doc(hidden)]
+    pub duration: Option<Duration>,
+    #[doc(hidden)]
+    pub packed_refs: Duration,
 }
 
-struct HoldLedger {
-    acquired_at: Instant,
-    released: bool,
-    phases: Vec<HoldPhase>,
+#[doc(hidden)]
+pub struct HoldLedger {
+    #[doc(hidden)]
+    pub acquired_at: Instant,
+    #[doc(hidden)]
+    pub released: bool,
+    #[doc(hidden)]
+    pub phases: Vec<HoldPhase>,
 }
 
 #[derive(Clone)]
 pub struct JjStoreOperationTrace {
-    operation: Arc<str>,
-    store: Arc<str>,
-    pub(super) correlation_id: Arc<str>,
-    metrics: Arc<Mutex<HashMap<String, JjStoreLockMetrics>>>,
-    hold: Arc<Mutex<HoldLedger>>,
+    #[doc(hidden)]
+    pub operation: Arc<str>,
+    #[doc(hidden)]
+    pub store: Arc<str>,
+    #[doc(hidden)]
+    pub correlation_id: Arc<str>,
+    #[doc(hidden)]
+    pub metrics: Arc<Mutex<HashMap<String, JjStoreLockMetrics>>>,
+    #[doc(hidden)]
+    pub hold: Arc<Mutex<HoldLedger>>,
 }
 
 pub struct JjStorePhaseTimer {
@@ -136,11 +154,8 @@ impl JjStoreOperationTrace {
 
     // WHY: the `packed-refs.lock` patience accumulator is per thread, so this runs
     // inside the `spawn_blocking` closure, not around it.
-    pub(crate) fn blocking_phase<T>(
-        &self,
-        phase: impl Into<Arc<str>>,
-        work: impl FnOnce() -> T,
-    ) -> T {
+    #[doc(hidden)]
+    pub fn blocking_phase<T>(&self, phase: impl Into<Arc<str>>, work: impl FnOnce() -> T) -> T {
         let mut timer = self.phase(phase);
         let _ = cairn_vcs::jj::take_packed_refs_waited();
         let output = work();
@@ -148,7 +163,8 @@ impl JjStoreOperationTrace {
         output
     }
 
-    pub(crate) fn record_phase(
+    #[doc(hidden)]
+    pub fn record_phase(
         &self,
         phase: impl Into<Arc<str>>,
         started_at: Instant,
@@ -327,7 +343,8 @@ fn service_rank(class: StoreLockClass, since: Instant, now: Instant) -> (u8, Ins
     (u8::from(!promoted), since)
 }
 
-fn next_in_service(
+#[doc(hidden)]
+pub fn next_in_service(
     waiters: impl Iterator<Item = (StoreLockClass, Instant)>,
     now: Instant,
 ) -> Option<usize> {
@@ -337,18 +354,24 @@ fn next_in_service(
         .map(|(index, _)| index)
 }
 
-pub(super) struct PriorityLock {
-    state: Mutex<PriorityState>,
+#[doc(hidden)]
+pub struct PriorityLock {
+    #[doc(hidden)]
+    pub state: Mutex<PriorityState>,
 }
 
 #[derive(Default)]
-struct PriorityState {
-    owner: Option<u64>,
+#[doc(hidden)]
+pub struct PriorityState {
+    #[doc(hidden)]
+    pub owner: Option<u64>,
     next_ticket: u64,
-    queue: Vec<QueuedTicket>,
+    #[doc(hidden)]
+    pub queue: Vec<QueuedTicket>,
 }
 
-struct QueuedTicket {
+#[doc(hidden)]
+pub struct QueuedTicket {
     ticket: u64,
     class: StoreLockClass,
     since: Instant,
@@ -369,7 +392,8 @@ impl Drop for PendingTicket {
     }
 }
 
-pub(super) struct PriorityGuard {
+#[doc(hidden)]
+pub struct PriorityGuard {
     lock: Arc<PriorityLock>,
     ticket: u64,
 }
@@ -381,13 +405,15 @@ impl Drop for PriorityGuard {
 }
 
 impl PriorityLock {
-    pub(super) fn new() -> Arc<Self> {
+    #[doc(hidden)]
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(PriorityState::default()),
         })
     }
 
-    pub(super) async fn acquire(self: Arc<Self>, class: StoreLockClass) -> PriorityGuard {
+    #[doc(hidden)]
+    pub async fn acquire(self: Arc<Self>, class: StoreLockClass) -> PriorityGuard {
         let (ticket, wake) = {
             let mut state = self.state.lock().unwrap();
             let ticket = state.next_ticket;
@@ -460,17 +486,25 @@ impl PriorityLock {
     }
 }
 
-struct WaiterEntry {
-    id: u64,
-    operation: String,
-    class: StoreLockClass,
-    since: Instant,
-    since_unix_ms: i64,
+#[doc(hidden)]
+pub struct WaiterEntry {
+    #[doc(hidden)]
+    pub id: u64,
+    #[doc(hidden)]
+    pub operation: String,
+    #[doc(hidden)]
+    pub class: StoreLockClass,
+    #[doc(hidden)]
+    pub since: Instant,
+    #[doc(hidden)]
+    pub since_unix_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StoreLockWaiter {
-    pub(crate) operation: String,
+#[doc(hidden)]
+pub struct StoreLockWaiter {
+    #[doc(hidden)]
+    pub operation: String,
     pub(crate) class: StoreLockClass,
     pub(crate) waited: Duration,
     pub(crate) since_unix_ms: i64,
@@ -479,7 +513,8 @@ pub(crate) struct StoreLockWaiter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreLockStatus {
     pub holder: Option<(String, Duration)>,
-    pub(crate) waiters: Vec<StoreLockWaiter>,
+    #[doc(hidden)]
+    pub waiters: Vec<StoreLockWaiter>,
 }
 
 impl StoreLockStatus {
@@ -909,7 +944,8 @@ impl JjStoreLockMetrics {
         self.waiters.len()
     }
 
-    fn status(&self, now: Instant) -> StoreLockStatus {
+    #[doc(hidden)]
+    pub fn status(&self, now: Instant) -> StoreLockStatus {
         let mut waiters: Vec<&WaiterEntry> = self.waiters.iter().collect();
         waiters.sort_by_key(|waiter| service_rank(waiter.class, waiter.since, now));
         StoreLockStatus {
@@ -933,294 +969,6 @@ impl JjStoreLockMetrics {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn orch_with_config(db_name: &str, config_dir: std::path::PathBuf) -> Orchestrator {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
-        let db = cairn_core_base::storage::migrated_test_db(db_name).await;
-        let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
-        let db_state = Arc::new(DbState::new(Arc::new(db), search));
-        let services = Arc::new(TestServicesBuilder::new().build());
-        crate::orchestrator::Orchestrator::builder(
-            db_state,
-            services,
-            config_dir,
-            crate::surface_testing::surface_ports(),
-        )
-        .build()
-    }
-
-    #[tokio::test]
-    async fn store_lock_timeout_names_current_holder() {
-        let root = tempfile::TempDir::new().unwrap();
-        let orch = orch_with_config("store_lock_holder", root.path().to_path_buf()).await;
-        let store = root.path().join("store");
-        let _holder = orch
-            .hold_jj_store_lock_on_another_task(
-                &store,
-                StoreLockClass::Foreground,
-                "sibling reconcile (external advance on main)",
-            )
-            .await;
-
-        let error = acquire_store_lock(
-            &orch,
-            Some(&store),
-            StoreLockClass::Foreground,
-            "test waiter",
-            Duration::from_millis(10),
-        )
-        .await
-        .err()
-        .expect("waiter times out");
-
-        assert!(
-            error.contains("sibling reconcile (external advance on main)"),
-            "{error}"
-        );
-    }
-
-    pub fn trace() -> JjStoreOperationTrace {
-        JjStoreOperationTrace {
-            operation: Arc::from("op"),
-            store: Arc::from("store"),
-            correlation_id: Arc::from("id"),
-            metrics: Arc::default(),
-            hold: Arc::new(Mutex::new(HoldLedger {
-                acquired_at: Instant::now(),
-                released: false,
-                phases: Vec::new(),
-            })),
-        }
-    }
-
-    #[test]
-    fn the_ledger_records_phases_begun_inside_the_hold_only() {
-        let trace = trace();
-        drop(trace.phase("inside"));
-        let open = trace.phase("spans release");
-        trace.hold.lock().unwrap().released = true;
-        drop(trace.phase("after release"));
-        drop(open);
-
-        let phases = trace.hold.lock().unwrap().phases.clone();
-        let names: Vec<_> = phases.iter().map(|phase| phase.name.as_ref()).collect();
-        assert_eq!(names, ["inside", "spans release"]);
-        assert!(phases.iter().all(|phase| phase.duration.is_some()));
-    }
-
-    #[test]
-    fn a_blocking_phase_carries_the_packed_refs_patience_spent_inside_it() {
-        let trace = trace();
-        let temp = tempfile::tempdir().unwrap();
-        trace.blocking_phase("export", || {
-            let mut attempts = 0;
-            cairn_vcs::jj::with_packed_refs_patience(
-                cairn_vcs::jj::PackedRefs::Checkout(temp.path()),
-                "unit test",
-                || {
-                    attempts += 1;
-                    if attempts < 2 {
-                        return Err(
-                            "The lock for the packed-ref file could not be obtained".to_string()
-                        );
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
-        });
-        let phases = trace.hold.lock().unwrap().phases.clone();
-        assert_eq!(phases.len(), 1);
-        assert!(
-            phases[0].packed_refs >= Duration::from_millis(200),
-            "one lost attempt sleeps a retry delay: {:?}",
-            phases[0].packed_refs
-        );
-        assert!(cairn_vcs::jj::take_packed_refs_waited().is_zero());
-    }
-
-    #[test]
-    fn a_phase_measured_elsewhere_is_entered_at_its_own_offset() {
-        let trace = trace();
-        let acquired_at = trace.hold.lock().unwrap().acquired_at;
-        trace.record_phase(
-            "export",
-            acquired_at + Duration::from_millis(300),
-            Duration::from_millis(1_200),
-            Duration::from_millis(400),
-        );
-        let phases = trace.hold.lock().unwrap().phases.clone();
-        assert_eq!(
-            phases,
-            [HoldPhase {
-                name: Arc::from("export"),
-                start: Duration::from_millis(300),
-                duration: Some(Duration::from_millis(1_200)),
-                packed_refs: Duration::from_millis(400),
-            }]
-        );
-    }
-
-    fn ago(seconds: u64) -> Instant {
-        Instant::now()
-            .checked_sub(Duration::from_secs(seconds))
-            .unwrap()
-    }
-
-    #[test]
-    fn foreground_is_served_before_an_older_background_waiter() {
-        let now = Instant::now();
-        let queue = [
-            (StoreLockClass::Background, ago(10)),
-            (StoreLockClass::Foreground, ago(2)),
-            (StoreLockClass::Foreground, ago(1)),
-        ];
-        assert_eq!(next_in_service(queue.into_iter(), now), Some(1));
-    }
-
-    #[test]
-    fn a_background_waiter_queued_past_the_bound_competes_as_foreground_by_age() {
-        let now = Instant::now();
-        let queue = [
-            (StoreLockClass::Foreground, ago(5)),
-            (StoreLockClass::Background, ago(31)),
-        ];
-        assert_eq!(
-            next_in_service(queue.into_iter(), now),
-            Some(1),
-            "aged upkeep is older than the foreground waiter, so it goes first"
-        );
-        let queue = [
-            (StoreLockClass::Background, ago(40)),
-            (StoreLockClass::Foreground, ago(60)),
-        ];
-        assert_eq!(next_in_service(queue.into_iter(), now), Some(1));
-        assert_eq!(next_in_service(std::iter::empty(), now), None);
-    }
-
-    async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
-        tokio::time::timeout(Duration::ZERO, future).await.ok()
-    }
-
-    #[tokio::test]
-    async fn release_hands_the_lock_to_foreground_ahead_of_queued_background() {
-        let lock = PriorityLock::new();
-        let holder = lock.clone().acquire(StoreLockClass::Background).await;
-        let mut background = Box::pin(lock.clone().acquire(StoreLockClass::Background));
-        assert!(poll_once(&mut background).await.is_none());
-        let mut foreground = Box::pin(lock.clone().acquire(StoreLockClass::Foreground));
-        assert!(poll_once(&mut foreground).await.is_none());
-
-        drop(holder);
-        let foreground_guard = poll_once(&mut foreground)
-            .await
-            .expect("foreground was handed the lock");
-        assert!(
-            poll_once(&mut background).await.is_none(),
-            "background still waits"
-        );
-        drop(foreground_guard);
-        assert!(poll_once(&mut background).await.is_some());
-    }
-
-    #[tokio::test]
-    async fn a_waiter_dropped_after_its_handoff_passes_the_lock_on() {
-        let lock = PriorityLock::new();
-        let holder = lock.clone().acquire(StoreLockClass::Foreground).await;
-        let mut first = Box::pin(lock.clone().acquire(StoreLockClass::Foreground));
-        assert!(poll_once(&mut first).await.is_none());
-        let mut second = Box::pin(lock.clone().acquire(StoreLockClass::Foreground));
-        assert!(poll_once(&mut second).await.is_none());
-
-        drop(holder);
-        drop(first);
-        assert!(
-            poll_once(&mut second).await.is_some(),
-            "the dropped owner's handoff reaches the next waiter"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_waiter_dropped_while_queued_is_never_handed_the_lock() {
-        let lock = PriorityLock::new();
-        let holder = lock.clone().acquire(StoreLockClass::Foreground).await;
-        let mut cancelled = Box::pin(lock.clone().acquire(StoreLockClass::Foreground));
-        assert!(poll_once(&mut cancelled).await.is_none());
-        drop(cancelled);
-        assert!(lock.state.lock().unwrap().queue.is_empty());
-        drop(holder);
-        assert!(lock.state.lock().unwrap().owner.is_none());
-        assert!(poll_once(&mut Box::pin(
-            lock.clone().acquire(StoreLockClass::Background)
-        ))
-        .await
-        .is_some());
-    }
-
-    #[test]
-    fn status_lists_waiters_in_service_order_and_names_the_holder() {
-        let now = Instant::now();
-        let entry = |id, operation: &str, class, seconds| WaiterEntry {
-            id,
-            operation: operation.to_string(),
-            class,
-            since: now.checked_sub(Duration::from_secs(seconds)).unwrap(),
-            since_unix_ms: 0,
-        };
-        let metrics = JjStoreLockMetrics {
-            waiters: vec![
-                entry(1, "sibling reconcile", StoreLockClass::Background, 20),
-                entry(
-                    2,
-                    "branch preparation for job j",
-                    StoreLockClass::Foreground,
-                    3,
-                ),
-                entry(
-                    3,
-                    "logical write transaction",
-                    StoreLockClass::Foreground,
-                    8,
-                ),
-            ],
-            current_operation: Some("run commit barrier publication".to_string()),
-            held_since: now.checked_sub(Duration::from_secs(12)),
-            ..JjStoreLockMetrics::default()
-        };
-        let status = metrics.status(now);
-        let order: Vec<_> = status
-            .waiters
-            .iter()
-            .map(|waiter| waiter.operation.as_str())
-            .collect();
-        assert_eq!(
-            order,
-            [
-                "logical write transaction",
-                "branch preparation for job j",
-                "sibling reconcile"
-            ]
-        );
-    }
-
-    #[test]
-    fn the_ledger_is_bounded() {
-        let trace = trace();
-        for _ in 0..(HOLD_LEDGER_CAPACITY + 10) {
-            drop(trace.phase("loop"));
-        }
-        assert_eq!(
-            trace.hold.lock().unwrap().phases.len(),
-            HOLD_LEDGER_CAPACITY
-        );
-    }
-}
-
 // WHY: lock order is reservations, then the store lock, then a short database
 // transaction. A reservation is never awaited while the same task holds the store lock,
 // and never re-acquired by the task that holds it.
@@ -1237,8 +985,10 @@ pub(crate) const LANDED_HOLDER_PATIENCE: Duration = Duration::from_secs(60);
 const RESERVATION_RECHECK: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
-struct ReservationProgress {
-    landed: Option<(String, Instant)>,
+#[doc(hidden)]
+pub struct ReservationProgress {
+    #[doc(hidden)]
+    pub landed: Option<(String, Instant)>,
     step: Option<String>,
 }
 
@@ -1302,7 +1052,8 @@ pub struct BranchReservation {
     store: String,
     names: Vec<String>,
     purpose: String,
-    progress: Arc<Mutex<ReservationProgress>>,
+    #[doc(hidden)]
+    pub progress: Arc<Mutex<ReservationProgress>>,
     _held: Vec<HeldSlot>,
 }
 
@@ -1338,12 +1089,14 @@ impl std::fmt::Debug for BranchReservation {
 }
 
 #[derive(Default)]
-pub(crate) struct BranchReservations {
+#[doc(hidden)]
+pub struct BranchReservations {
     slots: Mutex<HashMap<(String, String), Arc<ReservationSlot>>>,
 }
 
 impl BranchReservations {
-    pub(crate) async fn reserve(
+    #[doc(hidden)]
+    pub async fn reserve(
         &self,
         store: &Path,
         names: &[&str],
@@ -1433,7 +1186,12 @@ impl BranchReservations {
 }
 
 impl BranchReservations {
-    fn foreign(&self, store: &Path, owned: Option<&BranchReservation>) -> Vec<(String, String)> {
+    #[doc(hidden)]
+    pub fn foreign(
+        &self,
+        store: &Path,
+        owned: Option<&BranchReservation>,
+    ) -> Vec<(String, String)> {
         let key = canonical_store_key(store);
         let slots = self.slots.lock().unwrap();
         let mut foreign: Vec<(String, String)> = slots
@@ -2048,251 +1806,5 @@ impl Orchestrator {
         })
         .await
         .map_err(|error| format!("the bracketed store mutation did not complete: {error}"))?
-    }
-}
-
-#[cfg(test)]
-mod branch_reservation_tests {
-    use super::*;
-
-    const WAIT: Duration = Duration::from_millis(200);
-
-    #[test]
-    fn a_holder_outside_any_task_is_refused_at_once_too() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let registry = BranchReservations::default();
-        let store = tempfile::tempdir().unwrap();
-        runtime.block_on(async {
-            assert!(
-                tokio::task::try_id().is_none(),
-                "the fixture runs outside a task"
-            );
-            let held = registry
-                .reserve(store.path(), &["main"], "landing", WAIT)
-                .await
-                .unwrap();
-            let refused = registry
-                .reserve(store.path(), &["main"], "nested", Duration::from_secs(30))
-                .await
-                .unwrap_err();
-            assert!(refused.contains("not reentrant"), "{refused}");
-            assert!(held.covers(store.path(), "main"));
-        });
-    }
-
-    #[tokio::test]
-    async fn distinct_branches_reserve_independently() {
-        let registry = BranchReservations::default();
-        let store = tempfile::tempdir().unwrap();
-        let landing = registry
-            .reserve(store.path(), &["agent/a", "main"], "landing a", WAIT)
-            .await
-            .unwrap();
-        let other = registry
-            .reserve(store.path(), &["agent/b"], "write b", WAIT)
-            .await
-            .expect("an unrelated branch is never held up by a landing");
-        assert!(landing.covers(store.path(), "main"));
-        assert!(landing.covers(store.path(), "agent/a"));
-        assert!(!landing.covers(store.path(), "agent/b"));
-        assert!(other.covers(store.path(), "agent/b"));
-    }
-
-    #[tokio::test]
-    async fn a_reserved_branch_refuses_naming_its_holder_and_frees_on_drop() {
-        let registry = Arc::new(BranchReservations::default());
-        let store = tempfile::tempdir().unwrap();
-        let landing = registry
-            .reserve(store.path(), &["agent/a", "main"], "landing a", WAIT)
-            .await
-            .unwrap();
-        let (registry2, path) = (registry.clone(), store.path().to_path_buf());
-        let refused = cairn_common::task::spawn(async move {
-            registry2
-                .reserve(&path, &["agent/a"], "owner write", WAIT)
-                .await
-                .map(|_| ())
-        })
-        .await
-        .unwrap()
-        .unwrap_err();
-        assert!(refused.contains("landing a"), "{refused}");
-        drop(landing);
-        registry
-            .reserve(store.path(), &["agent/a"], "owner write", WAIT)
-            .await
-            .expect("released on drop");
-    }
-
-    #[tokio::test]
-    async fn a_partial_reservation_is_released_when_a_later_name_times_out() {
-        let registry = Arc::new(BranchReservations::default());
-        let store = tempfile::tempdir().unwrap();
-        let (registry2, path) = (registry.clone(), store.path().to_path_buf());
-        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let holder = cairn_common::task::spawn(async move {
-            let main = registry2
-                .reserve(&path, &["main"], "import main", WAIT)
-                .await
-                .unwrap();
-            held_tx.send(()).unwrap();
-            let _ = release_rx.await;
-            drop(main);
-        });
-        held_rx.await.unwrap();
-        let refused = registry
-            .reserve(store.path(), &["agent/a", "main"], "landing a", WAIT)
-            .await
-            .unwrap_err();
-        assert!(refused.contains("import main"), "{refused}");
-        registry
-            .reserve(store.path(), &["agent/a"], "owner write", WAIT)
-            .await
-            .expect("`agent/a` was released with the failed reservation");
-        release_tx.send(()).unwrap();
-        holder.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_landed_holder_is_named_with_its_age_and_step_and_not_waited_out() {
-        let registry = Arc::new(BranchReservations::default());
-        let store = tempfile::tempdir().unwrap();
-        let landing = registry
-            .reserve(
-                store.path(),
-                &["agent/a", "main"],
-                "landing agent/a on main",
-                WAIT,
-            )
-            .await
-            .unwrap();
-        landing.landed("89867af926b0828d");
-        landing.step("settling issue cairn/8439");
-        landing.progress.lock().unwrap().landed.as_mut().unwrap().1 = Instant::now()
-            .checked_sub(Duration::from_secs(14 * 60))
-            .unwrap();
-
-        let (registry2, path) = (registry.clone(), store.path().to_path_buf());
-        let started = Instant::now();
-        let refused = cairn_common::task::spawn(async move {
-            registry2
-                .reserve(&path, &["main"], "landing b", Duration::from_secs(600))
-                .await
-                .map(|_| ())
-        })
-        .await
-        .unwrap()
-        .unwrap_err();
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "refused at the first recheck, not after the timeout"
-        );
-        assert!(
-            refused.contains(
-                "landing agent/a on main, whose commit 89867af9 landed 14 min ago; it is still \
-                 settling issue cairn/8439"
-            ),
-            "{refused}"
-        );
-    }
-
-    #[tokio::test]
-    async fn two_spellings_of_one_store_reserve_the_same_branch() {
-        let registry = Arc::new(BranchReservations::default());
-        let store = tempfile::tempdir().unwrap();
-        std::fs::create_dir(store.path().join("inner")).unwrap();
-        let plain = store.path().join("inner");
-        let dotted = store.path().join("inner").join("..").join("inner");
-        let held = registry
-            .reserve(&plain, &["main"], "landing", WAIT)
-            .await
-            .unwrap();
-        assert!(held.covers(&dotted, "main"));
-        let (registry2, dotted2) = (registry.clone(), dotted.clone());
-        let refused = cairn_common::task::spawn(async move {
-            registry2
-                .reserve(&dotted2, &["main"], "import", WAIT)
-                .await
-                .map(|_| ())
-        })
-        .await
-        .unwrap();
-        assert!(refused.is_err(), "the alias reserves the same slot");
-    }
-
-    #[tokio::test]
-    async fn foreign_reservations_list_only_reserved_names_not_owned_ones() {
-        let registry = BranchReservations::default();
-        let store = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        assert!(registry.foreign(store.path(), None).is_empty());
-        let landing = registry
-            .reserve(store.path(), &["agent/a", "main"], "landing a", WAIT)
-            .await
-            .unwrap();
-        let elsewhere = registry
-            .reserve(other.path(), &["main"], "landing elsewhere", WAIT)
-            .await
-            .unwrap();
-        assert_eq!(
-            registry.foreign(store.path(), None),
-            vec![
-                ("agent/a".to_string(), "landing a".to_string()),
-                ("main".to_string(), "landing a".to_string())
-            ],
-            "only this store's reserved names"
-        );
-        assert!(
-            registry.foreign(store.path(), Some(&landing)).is_empty(),
-            "the owner's own reservation is not foreign"
-        );
-        assert_eq!(registry.foreign(store.path(), Some(&elsewhere)).len(), 2);
-        drop(landing);
-        assert!(
-            registry.foreign(store.path(), None).is_empty(),
-            "a released slot is no longer reserved"
-        );
-    }
-
-    #[tokio::test]
-    async fn reserving_a_branch_this_task_holds_is_refused_at_once_and_keeps_the_hold() {
-        let registry = Arc::new(BranchReservations::default());
-        let store = tempfile::tempdir().unwrap();
-        let held = registry
-            .reserve(store.path(), &["main"], "landing", WAIT)
-            .await
-            .unwrap();
-        let refused = registry
-            .reserve(
-                store.path(),
-                &["agent/a", "main"],
-                "nested",
-                Duration::from_secs(30),
-            )
-            .await
-            .unwrap_err();
-        assert!(refused.contains("not reentrant"), "{refused}");
-        assert!(
-            held.covers(store.path(), "main"),
-            "the existing hold is intact"
-        );
-        let (registry2, path) = (registry.clone(), store.path().to_path_buf());
-        let still_reserved = cairn_common::task::spawn(async move {
-            registry2
-                .reserve(&path, &["main"], "other", WAIT)
-                .await
-                .is_err()
-        })
-        .await
-        .unwrap();
-        assert!(still_reserved, "`main` is still held by the landing");
-        registry
-            .reserve(store.path(), &["agent/a"], "later", WAIT)
-            .await
-            .expect("the refused attempt released `agent/a`");
     }
 }

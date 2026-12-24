@@ -837,7 +837,8 @@ impl Orchestrator {
             .transpose()
     }
 
-    pub(crate) fn job_selection(&self, job_id: &str) -> Result<Option<SelectionRecord>, String> {
+    #[doc(hidden)]
+    pub fn job_selection(&self, job_id: &str) -> Result<Option<SelectionRecord>, String> {
         let dbs = self.db.clone();
         let job_id = job_id.to_string();
         let stored = run_db_blocking(move || async move {
@@ -923,7 +924,8 @@ impl Orchestrator {
         })
     }
 
-    pub(crate) fn store_job_selection(
+    #[doc(hidden)]
+    pub fn store_job_selection(
         &self,
         job_id: &str,
         record: &SelectionRecord,

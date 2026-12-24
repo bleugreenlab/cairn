@@ -47,7 +47,8 @@ pub use cairn_session::backends::claude::{
     dispatch_claude_result, log_claude_call_admission, ClaudeResultContext, CLAUDE_CALL_CONCURRENCY,
 };
 
-pub(crate) const NO_CLAUDE_CREDENTIAL: &str = "No Claude account is configured. Sign in to a Claude account, or add an Anthropic API key, in Settings → Providers.";
+#[doc(hidden)]
+pub const NO_CLAUDE_CREDENTIAL: &str = "No Claude account is configured. Sign in to a Claude account, or add an Anthropic API key, in Settings → Providers.";
 
 #[derive(Debug)]
 pub(crate) struct ClaudeLaunchCredential {

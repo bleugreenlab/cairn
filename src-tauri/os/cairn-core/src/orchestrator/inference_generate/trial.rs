@@ -642,8 +642,8 @@ fn answer(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::orchestrator::inference_generate::promotion::tests::{generation, owned};
     use crate::orchestrator::inference_generate::promotion::Owned;
+    use crate::orchestrator::inference_generate::promotion::{generation, owned};
     use crate::orchestrator::inference_verify::digest;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

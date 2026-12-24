@@ -638,7 +638,8 @@ pub(crate) async fn claim_tool_boundary_by_id_async(
     .map_err(|error| format!("Failed to claim queued message: {error}"))
 }
 
-pub(crate) async fn claim_all_for_job_async(
+#[doc(hidden)]
+pub async fn claim_all_for_job_async(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Vec<QueuedMessage>, String> {

@@ -17,14 +17,26 @@ ctor::declarative::ctor! {
     }
 }
 
+mod attention_delivery;
 mod base_advance;
+mod base_advance_tests;
 mod base_branch_sync_tests;
+mod branch_reservation_tests;
+mod build_services;
 mod detach_tests;
+mod inference_verify;
 mod lifecycle;
 mod metrics_tests;
 mod notice_tests;
 mod project_write_guard_tests;
+mod provider_limits;
 mod publication_tests;
+mod real_store_collision_tests;
 mod replay_cost_tests;
 mod retirement_tests;
+mod session_declarative_owner_prompt_tests;
+mod session_recorded_prompt_tests;
+mod session_skill_catalog_prompt_tests;
+mod session_tests;
+mod store_lock;
 mod upstream_merge_tests;

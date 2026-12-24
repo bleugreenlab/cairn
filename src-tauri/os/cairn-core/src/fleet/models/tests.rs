@@ -139,8 +139,8 @@ async fn a_cached_catalog_reads_live_placement_and_phase_changes() {
 fn a_trial_resident_stays_reserved_after_its_admission_is_withdrawn() {
     use super::requests::choose_deployment;
     use super::rules::{catalog as catalog_of, Resident};
-    use crate::orchestrator::inference_generate::promotion::tests::{generation, owned};
     use crate::orchestrator::inference_generate::promotion::Gate;
+    use crate::orchestrator::inference_generate::promotion::{generation, owned};
     use crate::orchestrator::inference_generate::trial::tests::verification;
     use cairn_inference::{Deployment, InferenceProfile, Inventory};
 

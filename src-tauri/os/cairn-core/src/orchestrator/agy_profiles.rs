@@ -213,10 +213,8 @@ impl Orchestrator {
         Ok(guard)
     }
 
-    pub(super) async fn drain_agy_profile(
-        &self,
-        id: &str,
-    ) -> Result<OwnedRwLockWriteGuard<()>, String> {
+    #[doc(hidden)]
+    pub async fn drain_agy_profile(&self, id: &str) -> Result<OwnedRwLockWriteGuard<()>, String> {
         let writer = self.agy_profiles.lease(id).write_owned();
         tokio::pin!(writer);
         tokio::time::timeout(DRAIN_TIMEOUT, async {
@@ -664,7 +662,8 @@ impl Orchestrator {
         Ok("remove_logout".to_string())
     }
 
-    pub(crate) async fn recover_agy_profiles(&self) -> Result<(), String> {
+    #[doc(hidden)]
+    pub async fn recover_agy_profiles(&self) -> Result<(), String> {
         self.recover_agy_profiles_with(&IsolatedCli).await
     }
 

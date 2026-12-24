@@ -8,7 +8,8 @@ pub mod grant;
 pub(crate) mod not_started;
 pub mod operator_origin;
 pub mod registry;
-pub(crate) mod republish;
+#[doc(hidden)]
+pub mod republish;
 pub(crate) mod resolution;
 pub mod search_upgrade;
 pub mod secret_slot;

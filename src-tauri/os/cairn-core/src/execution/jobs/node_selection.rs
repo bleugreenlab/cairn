@@ -32,12 +32,14 @@ enum Choice {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct LaunchProbe {
+#[doc(hidden)]
+pub struct LaunchProbe {
     pub backend: Option<String>,
     pub supply: Option<CapacityRefusal>,
 }
 
-pub(crate) fn probe_launch(orch: &Orchestrator, job_id: &str) -> Result<LaunchProbe, String> {
+#[doc(hidden)]
+pub fn probe_launch(orch: &Orchestrator, job_id: &str) -> Result<LaunchProbe, String> {
     let owning_db = run_db({
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();

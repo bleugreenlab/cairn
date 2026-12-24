@@ -8,7 +8,8 @@ const AUTHORING_MARKER: &str = "<!--TIER:AUTHORING-->\n";
 const AUTHORING_SECTIONS: &str = include_str!("agent_process/authoring.md");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PromptProfile {
+#[doc(hidden)]
+pub enum PromptProfile {
     #[default]
     Authoring,
     Reading,
@@ -201,7 +202,8 @@ pub fn cairn_help() -> String {
     )
 }
 
-pub(crate) fn cairn_system_prompt(profile: PromptProfile) -> String {
+#[doc(hidden)]
+pub fn cairn_system_prompt(profile: PromptProfile) -> String {
     let sections = match profile {
         PromptProfile::Authoring => AUTHORING_SECTIONS,
         PromptProfile::Reading => "",
@@ -209,7 +211,7 @@ pub(crate) fn cairn_system_prompt(profile: PromptProfile) -> String {
     CAIRN_SYSTEM_PROMPT.replace(AUTHORING_MARKER, sections)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) const SUBSTRATE_VOCABULARY: &[&str] = &[
     "cell",
     "cells",
@@ -228,7 +230,7 @@ pub(crate) const SUBSTRATE_VOCABULARY: &[&str] = &[
     "residencies",
 ];
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn contains_substrate_word(haystack: &str, word: &str) -> bool {
     let haystack = haystack.to_lowercase();
     let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
@@ -238,8 +240,9 @@ pub(crate) fn contains_substrate_word(haystack: &str, word: &str) -> bool {
     })
 }
 
-#[cfg(test)]
-pub(crate) fn assert_no_substrate_vocabulary(label: &str, text: &str) {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn assert_no_substrate_vocabulary(label: &str, text: &str) {
     // WHY: this skill address names the JavaScript tool form, not an executor cell.
     let prose = text.replace("(cairn://skills/js-cells)", "");
     for word in SUBSTRATE_VOCABULARY {

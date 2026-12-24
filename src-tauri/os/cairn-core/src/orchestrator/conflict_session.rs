@@ -171,7 +171,8 @@ pub struct IncomingIdentity {
 pub struct SessionFile {
     pub path: String,
     pub status: String,
-    pub(crate) classification: String,
+    #[doc(hidden)]
+    pub classification: String,
     pub marker_disposition: Option<String>,
 }
 
@@ -568,8 +569,10 @@ pub struct TipAssessment {
     pub(crate) deletions: BTreeMap<String, DeletionStanding>,
     pub(crate) uncovered_deletions: usize,
     pub(crate) additions: BTreeMap<String, AdditionStanding>,
-    pub(crate) attested: BTreeMap<String, ResolvedSide>,
-    pub(crate) newly_attested: Vec<String>,
+    #[doc(hidden)]
+    pub attested: BTreeMap<String, ResolvedSide>,
+    #[doc(hidden)]
+    pub newly_attested: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -759,13 +762,15 @@ pub fn assess_session_tip(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum RestoreProof {
+#[doc(hidden)]
+pub enum RestoreProof {
     NothingToProve,
     Assessed(Box<TipAssessment>),
     Unavailable(String),
 }
 
-pub(crate) fn assess_session_tip_exhaustively(
+#[doc(hidden)]
+pub fn assess_session_tip_exhaustively(
     jj: &JjEnv,
     store: &Path,
     session: &ConflictSession,
@@ -993,13 +998,15 @@ fn deletion_standings(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReplayDecision {
+#[doc(hidden)]
+pub enum ReplayDecision {
     Proceed,
     Refuse(String),
     ProceedOnStatedReason(String),
 }
 
-pub(crate) fn decide_replay(proof: &RestoreProof, stated_reason: Option<&str>) -> ReplayDecision {
+#[doc(hidden)]
+pub fn decide_replay(proof: &RestoreProof, stated_reason: Option<&str>) -> ReplayDecision {
     let blocker = match proof {
         RestoreProof::NothingToProve => return ReplayDecision::Proceed,
         RestoreProof::Assessed(assessment) if assessment.resolves_nothing() => {
