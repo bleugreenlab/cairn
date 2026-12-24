@@ -1,65 +1,17 @@
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::RowExt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DefaultProjectSource {
-    Setting,
-    Oldest,
-}
-
-impl DefaultProjectSource {
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Setting => "set",
-            Self::Oldest => "oldest project",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DefaultProject {
-    pub key: String,
-    pub source: DefaultProjectSource,
-}
-
-pub async fn resolve(orch: &Orchestrator) -> Result<Option<DefaultProject>, String> {
-    let configured = crate::config::settings::load_settings(&orch.config_dir)
+pub fn configured(orch: &Orchestrator) -> Option<String> {
+    crate::config::settings::load_settings(&orch.config_dir)
         .channels
         .default_project
         .map(|key| cairn_uri::canonical_project(key.trim()))
-        .filter(|key| !key.is_empty());
-    if let Some(key) = configured {
-        return Ok(Some(DefaultProject {
-            key,
-            source: DefaultProjectSource::Setting,
-        }));
-    }
-    let mut oldest: Option<(i64, String)> = None;
-    for db in orch.db.all_dbs().await {
-        let projects = db
-            .query_all("SELECT key, created_at FROM projects", (), |row| {
-                Ok((row.text(0)?, row.i64(1)?))
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        for (key, created_at) in projects {
-            let candidate = (created_at, cairn_uri::canonical_project(&key));
-            if oldest.as_ref().is_none_or(|current| candidate < *current) {
-                oldest = Some(candidate);
-            }
-        }
-    }
-    Ok(oldest.map(|(_, key)| DefaultProject {
-        key,
-        source: DefaultProjectSource::Oldest,
-    }))
+        .filter(|key| !key.is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackThread {
     pub thread_id: String,
     pub uri: String,
-    pub home: cairn_uri::ThreadHome,
 }
 
 pub async fn fallback_thread(
@@ -81,7 +33,6 @@ pub async fn fallback_thread(
     Ok(thread.map(|thread| FallbackThread {
         uri: cairn_uri::build_thread_uri(&project, &thread.home),
         thread_id: thread.thread_id,
-        home: thread.home,
     }))
 }
 
@@ -134,20 +85,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_setting_wins_over_the_oldest_project() {
+    async fn the_fallback_project_must_be_configured() {
         let orch = orchestrator("channels:\n  defaultProject: YOUNG\n").await;
-        assert_eq!(
-            resolve(&orch).await.unwrap(),
-            Some(DefaultProject {
-                key: "young".into(),
-                source: DefaultProjectSource::Setting,
-            })
-        );
+        assert_eq!(configured(&orch).as_deref(), Some("young"));
         let unset = orchestrator("channels: {}\n").await;
-        assert_eq!(
-            resolve(&unset).await.unwrap().map(|project| project.key),
-            Some("old".into())
-        );
+        assert_eq!(configured(&unset), None);
     }
 
     async fn fallback(orch: &Orchestrator, project: &str) -> Option<(String, String)> {

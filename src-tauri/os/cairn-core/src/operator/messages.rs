@@ -198,10 +198,8 @@ pub async fn insert(
     delivery: Option<&NewDelivery>,
 ) -> Result<(), String> {
     let message = message.clone();
+    let channel = delivery.map(|delivery| delivery.channel);
     let delivery = delivery.cloned();
-    let channel = delivery
-        .as_ref()
-        .map(|delivery| delivery.channel.to_string());
     db.write(move |conn| {
         let message = message.clone();
         let delivery = delivery.clone();
@@ -258,7 +256,7 @@ pub async fn insert(
     .await
     .map_err(|error| format!("failed to record the message: {error}"))?;
     if let Some(channel) = channel {
-        crate::channels::announce_outbound(db, &channel);
+        crate::channels::submission::wake(channel);
     }
     Ok(())
 }
@@ -615,7 +613,7 @@ impl AnswerHeader<'_> {
         match self {
             Self::Reply => format!("[Reply to {message_uri}]"),
             Self::Inferred { provider } => format!(
-                "[Unaddressed text from the operator, delivered to you because {message_uri} is the latest message any thread sent him on {provider} in 24 h]"
+                "[Unaddressed text from the operator, delivered to you because {message_uri} is the latest message any thread sent him on {provider}]"
             ),
         }
     }

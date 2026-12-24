@@ -17,8 +17,7 @@ pub use definition::{
     RouteDefinition, RouteEdge, RouteNode, RouteNodeConfig, RouteSink,
 };
 pub use dispatcher::{
-    record_channel_outcome, test_definition, ChannelSubmission, LoggedEvent, RouteContext,
-    RouteTestResult, EVENT_PLACEHOLDER,
+    test_definition, LoggedEvent, RouteContext, RouteTestResult, EVENT_PLACEHOLDER,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use dispatcher::{HANGING_RESPONSE, HANG_AFTER_DELIVERY};

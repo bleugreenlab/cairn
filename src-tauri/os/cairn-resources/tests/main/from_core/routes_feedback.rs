@@ -891,7 +891,6 @@ edges:
             }),
         },
         &routes,
-        &mut Vec::new(),
     )
     .await
     .unwrap();

@@ -19,10 +19,6 @@ pub fn render(content: &str, default: Option<&str>) -> String {
     }
 }
 
-pub fn submit(provider_id: &str, intent_id: &str) {
-    super::submit_agent_message(provider_id, intent_id);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

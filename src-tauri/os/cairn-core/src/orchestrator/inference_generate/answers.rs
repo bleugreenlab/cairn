@@ -3,8 +3,8 @@ use cairn_inference::OperatorAnswer;
 use serde_json::Value;
 
 use super::GenerationRow;
+use crate::authorization::ask_resolution::{self, AskResolution};
 use crate::authorization::permission::{answerer_label, is_operator_transport};
-use crate::channels::ledger::{self, AskResolution};
 use crate::models::question::PromptAnswers;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
@@ -16,7 +16,7 @@ pub enum Answerer {
 }
 
 impl Answerer {
-    pub fn of(winner: &AskResolution) -> Self {
+    fn of(winner: &AskResolution) -> Self {
         let present = |value: &str| (!value.is_empty()).then(|| value.to_string());
         let actor = present(&winner.winner_actor);
         let provider = present(&winner.winner_provider);
@@ -92,7 +92,7 @@ pub(crate) async fn operator_answers(
             continue;
         };
         let action = cairn_uri::canonicalize_uri_identity(&prompt_id);
-        let Some(winner) = ledger::resolution_for_action(&orch.db.local, &action)
+        let Some(winner) = ask_resolution::resolution_for_action(&orch.db.local, &action)
             .await?
             .filter(|winner| {
                 winner.kind == "question"

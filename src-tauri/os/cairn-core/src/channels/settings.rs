@@ -250,7 +250,7 @@ pub struct SettingsCandidate {
 fn allowed_field(provider: &str, key: &str) -> bool {
     match key {
         "purpose" => true,
-        "enabled" | "allowFrom" | "inboundCapabilities" | "route" => provider != "app",
+        "enabled" | "allowFrom" => provider != "app",
         "to" | "executor" => provider == "imessage",
         "chatId" => provider == "telegram",
         _ => false,
@@ -273,19 +273,6 @@ fn normalize_field(key: &str, value: &mut Value) -> Result<(), String> {
         "allowFrom" => value
             .as_array()
             .is_some_and(|v| v.iter().all(Value::is_string)),
-        "route" | "inboundCapabilities" => {
-            let allowed = if key == "route" {
-                ["question", "permission", "notify"]
-            } else {
-                ["permissions", "answers", "freeText"]
-            };
-            value.as_object().is_some_and(|v| {
-                v.len() == allowed.len()
-                    && allowed
-                        .iter()
-                        .all(|k| v.get(*k).is_some_and(Value::is_boolean))
-            })
-        }
         _ => false,
     };
     valid
@@ -297,11 +284,6 @@ fn widens(key: &str, old: &Value, new: &Value) -> bool {
     match key {
         "enabled" => new == &Value::Bool(true),
         "purpose" => old.as_str().is_none_or(|s| s.trim().is_empty()) && new.is_string(),
-        "route" | "inboundCapabilities" => new.as_object().is_some_and(|flags| {
-            flags
-                .iter()
-                .any(|(flag, value)| value == &Value::Bool(true) && old[flag] != *value)
-        }),
         "allowFrom" => new.as_array().is_some_and(|ids| {
             ids.iter()
                 .any(|id| !old.as_array().is_some_and(|old| old.contains(id)))
@@ -616,6 +598,9 @@ mod tests {
             json!({"telegram":{"purpose":"\u{202e}spoof"}}),
             json!({"imessage":{"token":"set"}}),
             json!({"relay":{"enabled":true}}),
+            json!({"imessage":{"inboundPolicy":"bounded"}}),
+            json!({"imessage":{"inboundCapabilities":{"permissions":true,"answers":true,"freeText":false}}}),
+            json!({"telegram":{"route":{"question":true,"permission":true,"notify":false}}}),
             json!({"telegram":{"token":"set"}}),
         ] {
             let error = build(invalid).err().expect("invalid channel patch");

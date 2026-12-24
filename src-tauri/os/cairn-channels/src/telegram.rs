@@ -1,6 +1,5 @@
 use super::{
-    ChannelCapabilities, ChannelHealth, ChannelProvider, InboundEvent, OutboundAsk,
-    OutboundMessage, ResolvedQuestionMessage, SentIds,
+    ChannelCapabilities, ChannelHealth, ChannelProvider, InboundEvent, OutboundMessage, SentIds,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -16,9 +15,7 @@ use std::{
 use teloxide::{
     prelude::*,
     types::{
-        BotCommand, CallbackQuery, ChatFullInfo, InlineKeyboardButton, InlineKeyboardButtonKind,
-        InlineKeyboardMarkup, MaybeInaccessibleMessage, Message, MessageId, ParseMode,
-        ReplyParameters, Update, UpdateKind, UserId,
+        ChatFullInfo, Message, MessageId, ParseMode, ReplyParameters, Update, UpdateKind, UserId,
     },
     update_listeners::AsUpdateStream,
 };
@@ -29,42 +26,6 @@ pub struct TelegramLiveness {
     pub active: bool,
     pub started_at: Option<i64>,
     pub last_update_at: Option<i64>,
-}
-
-const TELEGRAM_DELETE_WINDOW_MS: i64 = 48 * 60 * 60 * 1_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AskCleanupAction {
-    Delete,
-    StopAndReceipt,
-}
-
-fn ask_cleanup_action(sent_at: i64, now: i64) -> AskCleanupAction {
-    if now.saturating_sub(sent_at) <= TELEGRAM_DELETE_WINDOW_MS {
-        AskCleanupAction::Delete
-    } else {
-        AskCleanupAction::StopAndReceipt
-    }
-}
-
-fn telegram_commands() -> Vec<BotCommand> {
-    super::commands::CHANNEL_COMMANDS
-        .iter()
-        .map(|command| BotCommand::new(command.name, command.description))
-        .collect()
-}
-
-async fn start_after_command_registration<R, P, T>(registration: R, polling: P) -> T
-where
-    R: std::future::Future<Output = Result<(), String>>,
-    P: std::future::Future<Output = T>,
-{
-    match tokio::time::timeout(Duration::from_secs(5), registration).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => log::warn!("{error}; Telegram polling will continue"),
-        Err(_) => log::warn!("Telegram command registration timed out; polling will continue"),
-    }
-    polling.await
 }
 
 fn is_supported_telegram_link(destination: &str) -> bool {
@@ -90,13 +51,6 @@ fn take_order(next_order: &mut usize) -> usize {
     let order = *next_order;
     *next_order += 1;
     order
-}
-
-fn button_callback_data(button: &InlineKeyboardButton) -> Option<&str> {
-    match &button.kind {
-        InlineKeyboardButtonKind::CallbackData(data) => Some(data),
-        _ => None,
-    }
 }
 
 pub struct TelegramProvider {
@@ -180,30 +134,22 @@ impl TelegramProvider {
     }
 
     pub fn start(self: &Arc<Self>) -> tokio::task::JoinHandle<Result<(), String>> {
+        let bot = self.bot.clone();
+        let _menu_cleanup = cairn_common::task::spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(5), bot.delete_my_commands()).await {
+                Ok(Ok(_)) => (),
+                Ok(Err(error)) => {
+                    let failure =
+                        telegram_failure(&bot, "Could not clear retired Telegram commands", error);
+                    log::warn!("{failure}");
+                }
+                Err(_) => {
+                    log::warn!("Could not clear retired Telegram commands: request timed out")
+                }
+            }
+        });
         let provider = Arc::clone(self);
-        cairn_common::task::spawn(async move { provider.run().await })
-    }
-
-    async fn run(self: Arc<Self>) -> Result<(), String> {
-        let polling = Arc::clone(&self);
-        self.startup(polling.poll()).await
-    }
-
-    async fn startup<P, T>(&self, polling: P) -> T
-    where
-        P: std::future::Future<Output = T>,
-    {
-        start_after_command_registration(self.register_commands(), polling).await
-    }
-
-    async fn register_commands(&self) -> Result<(), String> {
-        self.bot
-            .set_my_commands(telegram_commands())
-            .await
-            .map(|_| ())
-            .map_err(|error| {
-                telegram_failure(&self.bot, "Could not register Telegram commands", error)
-            })
+        cairn_common::task::spawn(async move { provider.poll().await })
     }
 
     async fn poll(self: Arc<Self>) -> Result<(), String> {
@@ -249,18 +195,6 @@ impl TelegramProvider {
                         .expect("Telegram health lock poisoned") = None;
                     self.last_update_at.store(now(), Ordering::Release);
                     if let Some(event) = map_update(&update, self.chat_id, &self.allowed_users) {
-                        if let UpdateKind::CallbackQuery(query) = &update.kind {
-                            if let Err(error) =
-                                self.bot.answer_callback_query(query.id.clone()).await
-                            {
-                                let failure = telegram_failure(
-                                    &self.bot,
-                                    "Could not acknowledge Telegram callback query",
-                                    error,
-                                );
-                                log::warn!("{failure}");
-                            }
-                        }
                         if self.tx.send(event).await.is_err() {
                             self.active.store(false, Ordering::Release);
                             return Err("Telegram inbound subscriber was dropped".into());
@@ -293,38 +227,6 @@ impl TelegramProvider {
         }
     }
 
-    pub async fn edit_message(
-        &self,
-        conversation: &str,
-        guid: &str,
-        text: impl Into<String>,
-    ) -> Result<(), String> {
-        let chat = self.configured_chat(conversation)?;
-        let message = parse_message(guid, self.chat_id)?;
-        let rendered = render_telegram_text(&text.into(), 4096);
-        retry_on_entity_parse_error(|formatted| {
-            let request = self.bot.edit_message_text(
-                chat,
-                message,
-                if formatted {
-                    rendered.html.clone()
-                } else {
-                    rendered.plain.clone()
-                },
-            );
-            async move {
-                if formatted {
-                    request.parse_mode(ParseMode::Html).await
-                } else {
-                    request.await
-                }
-            }
-        })
-        .await
-        .map(|_| ())
-        .map_err(|error| telegram_failure(&self.bot, "Could not edit Telegram message", error))
-    }
-
     fn configured_chat(&self, conversation: &str) -> Result<ChatId, String> {
         let requested = if conversation.contains(':') {
             let address = conversation
@@ -352,9 +254,6 @@ impl TelegramProvider {
 impl ChannelProvider for TelegramProvider {
     fn capabilities(&self) -> ChannelCapabilities {
         ChannelCapabilities {
-            structured_asks: true,
-            open_options: true,
-            edit_in_place: true,
             max_text_len: Some(TELEGRAM_TEXT_LIMIT),
             native_reply: true,
         }
@@ -372,7 +271,7 @@ impl ChannelProvider for TelegramProvider {
     }
 
     async fn send(&self, message: &OutboundMessage) -> Result<SentIds, String> {
-        let rendered = render_ask(&message.context_header, &message.ask);
+        let rendered = render_text(&message.context_header, &message.text);
         let chat = self.configured_chat(&message.conversation)?;
         let reply_to = message
             .reply_to
@@ -380,17 +279,14 @@ impl ChannelProvider for TelegramProvider {
             .map(|guid| parse_message(guid, self.chat_id))
             .transpose()?;
         let sent = retry_on_entity_parse_error(|formatted| {
-            let request = self
-                .bot
-                .send_message(
-                    chat,
-                    if formatted {
-                        rendered.text.html.clone()
-                    } else {
-                        rendered.text.plain.clone()
-                    },
-                )
-                .reply_markup(rendered.keyboard.clone());
+            let request = self.bot.send_message(
+                chat,
+                if formatted {
+                    rendered.html.clone()
+                } else {
+                    rendered.plain.clone()
+                },
+            );
             let request = match reply_to {
                 Some(id) => {
                     request.reply_parameters(ReplyParameters::new(id).allow_sending_without_reply())
@@ -409,7 +305,6 @@ impl ChannelProvider for TelegramProvider {
         .map_err(|error| telegram_failure(&self.bot, "Could not send Telegram message", error))?;
         Ok(SentIds {
             primary_guid: scoped_message_id(self.chat_id, sent.id),
-            caption_guid: None,
         })
     }
     fn subscribe(&self) -> mpsc::Receiver<InboundEvent> {
@@ -442,62 +337,7 @@ impl ChannelProvider for TelegramProvider {
             }
         }
     }
-    async fn cleanup_question(&self, message: &ResolvedQuestionMessage) -> Result<(), String> {
-        if message.multi_select {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        }
-        let chat = self.configured_chat(&message.conversation)?;
-        let message_id = parse_message(&message.provider_guid, self.chat_id)?;
-        if ask_cleanup_action(message.sent_at, chrono::Utc::now().timestamp_millis())
-            == AskCleanupAction::Delete
-        {
-            return self
-                .bot
-                .delete_message(chat, message_id)
-                .await
-                .map(|_| ())
-                .map_err(|error| {
-                    telegram_failure(&self.bot, "Could not delete resolved Telegram ask", error)
-                });
-        }
-        if let Err(error) = self.bot.stop_poll(chat, message_id).await {
-            let failure = telegram_failure(
-                &self.bot,
-                "Could not stop expired Telegram ask as a native poll",
-                error,
-            );
-            log::warn!("{failure}; clearing its keyboard instead");
-            self.bot
-                .edit_message_reply_markup(chat, message_id)
-                .reply_markup(InlineKeyboardMarkup::default())
-                .await
-                .map_err(|error| {
-                    telegram_failure(
-                        &self.bot,
-                        "Could not clear expired Telegram ask keyboard",
-                        error,
-                    )
-                })?;
-        }
-        self.bot
-            .send_message(chat, message.receipt.clone())
-            .await
-            .map(|_| ())
-            .map_err(|error| {
-                telegram_failure(
-                    &self.bot,
-                    "Could not send expired Telegram ask receipt",
-                    error,
-                )
-            })
-    }
 }
-
-struct RenderedAsk {
-    text: TelegramText,
-    keyboard: InlineKeyboardMarkup,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TelegramText {
     html: String,
@@ -746,61 +586,29 @@ where
 
 pub const TELEGRAM_TEXT_LIMIT: usize = 4096;
 
-fn compose_text(header: &str, body: String) -> String {
+fn render_text(header: &str, body: &str) -> TelegramText {
+    render_telegram_text(&compose_text(header, body), TELEGRAM_TEXT_LIMIT)
+}
+
+fn compose_text(header: &str, body: &str) -> String {
     if header.trim().is_empty() {
-        body
+        body.to_owned()
     } else {
         format!("{header}\n\n{body}")
     }
 }
 
 fn notify_overflow(header: &str, body: &str) -> usize {
-    render_telegram_text(&compose_text(header, body.to_string()), usize::MAX)
+    render_telegram_text(&compose_text(header, body), usize::MAX)
         .plain
         .chars()
         .count()
         .saturating_sub(TELEGRAM_TEXT_LIMIT)
 }
 
-fn render_ask(header: &str, ask: &OutboundAsk) -> RenderedAsk {
-    let (body, rows) = match ask {
-        OutboundAsk::Question {
-            question_index,
-            text,
-            options,
-            ..
-        } => (
-            text.clone(),
-            options
-                .iter()
-                .enumerate()
-                .map(|(i, o)| {
-                    vec![InlineKeyboardButton::callback(
-                        o.label.clone(),
-                        format!("q:{question_index}:{i}"),
-                    )]
-                })
-                .collect(),
-        ),
-        OutboundAsk::Permission { summary, .. } => (
-            summary.clone(),
-            vec![vec![
-                InlineKeyboardButton::callback("Approve", "p:approve"),
-                InlineKeyboardButton::callback("Deny", "p:deny"),
-            ]],
-        ),
-        OutboundAsk::Notify { text } => (text.clone(), Vec::new()),
-    };
-    RenderedAsk {
-        text: render_telegram_text(&compose_text(header, body), TELEGRAM_TEXT_LIMIT),
-        keyboard: InlineKeyboardMarkup::new(rows),
-    }
-}
-
 fn map_update(update: &Update, chat_id: ChatId, allowed: &HashSet<UserId>) -> Option<InboundEvent> {
     match &update.kind {
         UpdateKind::Message(m) => map_message(m, chat_id, allowed),
-        UpdateKind::CallbackQuery(q) => map_callback(q, chat_id, allowed),
         _ => None,
     }
 }
@@ -834,53 +642,6 @@ fn map_message(
             message_guid,
         }),
     }
-}
-fn map_callback(
-    query: &CallbackQuery,
-    chat_id: ChatId,
-    allowed: &HashSet<UserId>,
-) -> Option<InboundEvent> {
-    if !allowed.contains(&query.from.id) {
-        return None;
-    }
-    let message = query.message.as_ref()?;
-    if message.chat().id != chat_id {
-        return None;
-    }
-    let (option_id, option_text) = callback_option(query.data.as_deref()?, message)?;
-    Some(InboundEvent::Selection {
-        conversation: format!("telegram:{chat_id}"),
-        bound_guid: scoped_message_id(chat_id, message.id()),
-        sender: query.from.id.0.to_string(),
-        option_id,
-        option_text,
-        selected: true,
-    })
-}
-fn callback_option(data: &str, message: &MaybeInaccessibleMessage) -> Option<(String, String)> {
-    if let Some(value) = data.strip_prefix("p:") {
-        return match value {
-            "approve" => Some(("approve".into(), "Approve".into())),
-            "deny" => Some(("deny".into(), "Deny".into())),
-            _ => None,
-        };
-    }
-    let index = data
-        .strip_prefix("q:")?
-        .rsplit(':')
-        .next()?
-        .parse::<usize>()
-        .ok()?;
-    let MaybeInaccessibleMessage::Regular(message) = message else {
-        return None;
-    };
-    let button = message
-        .reply_markup()?
-        .inline_keyboard
-        .iter()
-        .flatten()
-        .find(|b| button_callback_data(b) == Some(data))?;
-    Some((index.to_string(), button.text.clone()))
 }
 fn parse_chat(value: &str) -> Result<ChatId, String> {
     value
@@ -928,24 +689,20 @@ fn now() -> i64 {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn notify_overflow_is_what_the_renderer_cuts() {
         let header = "[Cairn · cairn/general]";
         let spent = header.chars().count() + 2;
-        let notify = |body: &str| OutboundAsk::Notify {
-            text: body.to_string(),
-        };
-
         let fits = "x".repeat(TELEGRAM_TEXT_LIMIT - spent);
         assert_eq!(notify_overflow(header, &fits), 0);
-        let rendered = render_ask(header, &notify(&fits)).text.plain;
+        let rendered = render_text(header, &fits).plain;
         assert!(rendered.ends_with(&fits), "a fitting body arrives whole");
 
         let over = "x".repeat(TELEGRAM_TEXT_LIMIT);
         assert_eq!(notify_overflow(header, &over), spent);
-        let rendered = render_ask(header, &notify(&over)).text.plain;
+        let rendered = render_text(header, &over).plain;
         assert_eq!(rendered.chars().count(), TELEGRAM_TEXT_LIMIT);
         assert_eq!(
             rendered.chars().filter(|ch| *ch == 'x').count(),
@@ -990,71 +747,6 @@ mod tests {
             Some(InboundEvent::Bare { .. } | InboundEvent::Reply { .. })
         ));
     }
-    #[test]
-    fn resolved_ask_cleanup_falls_back_after_telegram_delete_window() {
-        let now = 200_000_000;
-        assert_eq!(
-            ask_cleanup_action(now - TELEGRAM_DELETE_WINDOW_MS, now),
-            AskCleanupAction::Delete
-        );
-        assert_eq!(
-            ask_cleanup_action(now - TELEGRAM_DELETE_WINDOW_MS - 1, now),
-            AskCleanupAction::StopAndReceipt
-        );
-    }
-
-    async fn mock_bot(success: bool) -> (Bot, tokio::sync::oneshot::Receiver<String>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            loop {
-                let count = socket.read(&mut chunk).await.unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-                if let Some(header_end) = request
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .map(|position| position + 4)
-                {
-                    let headers = String::from_utf8_lossy(&request[..header_end]);
-                    let content_length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    if request.len() >= header_end + content_length {
-                        break;
-                    }
-                }
-            }
-            let _ = request_tx.send(String::from_utf8_lossy(&request).into_owned());
-            let body = if success {
-                r#"{"ok":true,"result":true}"#
-            } else {
-                r#"{"ok":false,"error_code":500,"description":"request at /bot123:test failed"}"#
-            };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        });
-        let url = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
-        (Bot::new("123:test").set_api_url(url), request_rx)
-    }
-
     async fn mock_bot_sequence(
         bodies: Vec<&'static str>,
     ) -> (Bot, tokio::sync::oneshot::Receiver<Vec<String>>) {
@@ -1127,10 +819,8 @@ mod tests {
         let (bot, requests) = mock_bot_sequence(vec![sent]).await;
         let provider = provider_on(bot, 42);
         let message = |reply_to: &str| OutboundMessage {
-            intent_id: "o-1".into(),
             conversation: "telegram:42".into(),
-            initiated_by: super::super::OutboundInitiator::Agent,
-            ask: OutboundAsk::Notify { text: "hi".into() },
+            text: "hi".into(),
             context_header: String::new(),
             reply_to: Some(reply_to.into()),
         };
@@ -1140,6 +830,7 @@ mod tests {
         let body = requests[0].split("\r\n\r\n").nth(1).unwrap();
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["reply_parameters"]["message_id"], 15, "{body}");
+        assert!(body.get("reply_markup").is_none(), "{body}");
         assert_eq!(
             body["reply_parameters"]["allow_sending_without_reply"], true,
             "{body}"
@@ -1189,52 +880,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn expired_inline_ask_clears_keyboard_and_sends_receipt_when_stop_poll_fails() {
-        let telegram_message = r#"{"message_id":15,"date":1,"chat":{"id":42,"type":"private"}}"#;
-        let (bot, requests) = mock_bot_sequence(vec![
-            r#"{"ok":false,"error_code":400,"description":"message is not a poll"}"#,
-            Box::leak(format!(r#"{{"ok":true,"result":{telegram_message}}}"#).into_boxed_str()),
-            Box::leak(format!(r#"{{"ok":true,"result":{telegram_message}}}"#).into_boxed_str()),
-        ])
-        .await;
-        let (tx, rx) = mpsc::channel(1);
-        let provider = TelegramProvider {
-            bot,
-            chat_id: ChatId(42),
-            allowed_users: HashSet::new(),
-            tx,
-            rx: Mutex::new(Some(rx)),
-            active: AtomicBool::new(false),
-            started_at: AtomicI64::new(0),
-            last_update_at: AtomicI64::new(0),
-            last_error: Mutex::new(None),
-        };
-
-        provider
-            .cleanup_question(&ResolvedQuestionMessage {
-                conversation: "telegram:42".into(),
-                provider_guid: "42:15".into(),
-                caption_guid: None,
-                sent_at: 1,
-                original_text: "Choose".into(),
-                answer: Some("One".into()),
-                answering_surface: Some("app".into()),
-                multi_select: false,
-                receipt: "Expired receipt".into(),
-            })
-            .await
-            .unwrap();
-
-        let requests = requests.await.unwrap();
-        assert!(requests[0].to_ascii_lowercase().contains("/stoppoll"));
-        assert!(requests[1]
-            .to_ascii_lowercase()
-            .contains("/editmessagereplymarkup"));
-        assert!(requests[1].contains(r#""inline_keyboard":[]"#));
-        assert!(requests[2].to_ascii_lowercase().contains("/sendmessage"));
-        assert!(requests[2].contains("Expired receipt"));
-    }
     fn update(mut value: serde_json::Value) -> Update {
         let object = value.as_object_mut().unwrap();
         let id = object.remove("update_id").unwrap().as_u64().unwrap() as u32;
@@ -1252,46 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_asks_with_inline_keyboards() {
-        let q = render_ask(
-            "Context",
-            &OutboundAsk::Question {
-                prompt_id: "p".into(),
-                question_index: 2,
-                text: "Choose".into(),
-                options: vec![
-                    super::super::AskOption {
-                        label: "One".into(),
-                        description: None,
-                    },
-                    super::super::AskOption {
-                        label: "Two".into(),
-                        description: None,
-                    },
-                ],
-            },
-        );
-        assert_eq!(q.text.plain, "Context\n\nChoose");
-        assert_eq!(
-            button_callback_data(&q.keyboard.inline_keyboard[1][0]),
-            Some("q:2:1")
-        );
-        let p = render_ask(
-            "",
-            &OutboundAsk::Permission {
-                request_id: "r".into(),
-                summary: "Run?".into(),
-            },
-        );
-        assert_eq!(p.keyboard.inline_keyboard[0][0].text, "Approve");
-        assert_eq!(
-            button_callback_data(&p.keyboard.inline_keyboard[0][1]),
-            Some("p:deny")
-        );
-    }
-
-    #[test]
-    fn maps_allowlisted_messages_and_callbacks() {
+    fn maps_allowlisted_text_and_ignores_callbacks() {
         let allowed = HashSet::from([UserId(7)]);
         let bare = update(
             json!({"update_id":1,"message":{"message_id":10,"date":1,"chat":{"id":99,"type":"private"},"from":{"id":7,"is_bot":false,"first_name":"Op"},"text":"hello"}}),
@@ -1325,47 +931,8 @@ mod tests {
         let callback = update(
             json!({"update_id":3,"callback_query":{"id":"c","chat_instance":"i","from":{"id":7,"is_bot":false,"first_name":"Op"},"data":"p:approve","message":{"message_id":15,"date":1,"chat":{"id":99,"type":"private"}}}}),
         );
-        assert_eq!(
-            map_update(&callback, ChatId(99), &allowed),
-            Some(InboundEvent::Selection {
-                conversation: "telegram:99".into(),
-                bound_guid: "99:15".into(),
-                sender: "7".into(),
-                option_id: "approve".into(),
-                option_text: "Approve".into(),
-                selected: true
-            })
-        );
-        let deny_callback = update(
-            json!({"update_id":4,"callback_query":{"id":"d","chat_instance":"i","from":{"id":7,"is_bot":false,"first_name":"Op"},"data":"p:deny","message":{"message_id":15,"date":1,"chat":{"id":99,"type":"private"}}}}),
-        );
-        assert_eq!(
-            map_update(&deny_callback, ChatId(99), &allowed),
-            Some(InboundEvent::Selection {
-                conversation: "telegram:99".into(),
-                bound_guid: "99:15".into(),
-                sender: "7".into(),
-                option_id: "deny".into(),
-                option_text: "Deny".into(),
-                selected: true
-            })
-        );
+        assert_eq!(map_update(&callback, ChatId(99), &allowed), None);
         assert_eq!(map_update(&bare, ChatId(100), &allowed), None);
-        assert_eq!(map_update(&callback, ChatId(100), &allowed), None);
-    }
-
-    #[test]
-    fn truncates_actionable_messages_without_dropping_the_keyboard() {
-        let rendered = render_ask(
-            &"h".repeat(4090),
-            &OutboundAsk::Permission {
-                request_id: "r".into(),
-                summary: "approve this".into(),
-            },
-        );
-        assert_eq!(rendered.text.plain.chars().count(), 4096);
-        assert_eq!(rendered.text.html.chars().count(), 4096);
-        assert_eq!(rendered.keyboard.inline_keyboard[0][0].text, "Approve");
     }
 
     #[test]
@@ -1424,65 +991,5 @@ mod tests {
         .await;
         let report = identify_bot_with(bot).await.unwrap_err();
         assert!(report.contains("Invalid bot token"), "{report}");
-    }
-
-    #[tokio::test]
-    async fn startup_registers_commands_and_registration_failure_does_not_stop_polling() {
-        let commands = telegram_commands();
-        assert_eq!(
-            commands.len(),
-            super::super::commands::CHANNEL_COMMANDS.len()
-        );
-        assert_eq!(
-            commands
-                .iter()
-                .map(|command| command.command.as_str())
-                .collect::<Vec<_>>(),
-            ["help"],
-            "the menu is republished from the registry on every start, so a retired command leaves it at the next start"
-        );
-        for (telegram, canonical) in commands
-            .iter()
-            .zip(super::super::commands::CHANNEL_COMMANDS)
-        {
-            assert_eq!(telegram.command, canonical.name);
-            assert_eq!(telegram.description, canonical.description);
-        }
-
-        let (bot, request) = mock_bot(false).await;
-        let report = identify_bot_with(bot).await.unwrap_err();
-        assert!(
-            report.contains("request at /bot[redacted] failed"),
-            "{report}"
-        );
-        assert!(!report.contains("123:test"), "{report}");
-        assert!(request.await.unwrap().contains("/bot123:test/"));
-
-        for success in [true, false] {
-            let (bot, request) = mock_bot(success).await;
-            let (tx, rx) = mpsc::channel(1);
-            let provider = TelegramProvider {
-                bot,
-                chat_id: ChatId(42),
-                allowed_users: HashSet::new(),
-                tx,
-                rx: Mutex::new(Some(rx)),
-                active: AtomicBool::new(false),
-                started_at: AtomicI64::new(0),
-                last_update_at: AtomicI64::new(0),
-                last_error: Mutex::new(None),
-            };
-            let polled = AtomicBool::new(false);
-            provider
-                .startup(async {
-                    polled.store(true, Ordering::SeqCst);
-                })
-                .await;
-
-            let request = request.await.unwrap();
-            let request_line = request.lines().next().unwrap().to_ascii_lowercase();
-            assert_eq!(request_line, "post /bot123:test/setmycommands http/1.1");
-            assert!(polled.load(Ordering::SeqCst));
-        }
     }
 }

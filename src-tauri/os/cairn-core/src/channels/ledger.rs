@@ -44,74 +44,6 @@ pub async fn begin_retry_delivery(
     .map_err(|error| error.to_string())
 }
 
-// WHY: Only complete answers belong in the canonical resolution table; partial choices are transport-local.
-pub async fn staged_answers_for_prompt(
-    db: &LocalDb,
-    channel: &str,
-    conversation: &str,
-    prompt_id: &str,
-) -> Result<Vec<(usize, String)>, String> {
-    let prefix = format!("{prompt_id}:%");
-    db.read(|conn| {
-        let channel = channel.to_string();
-        let conversation = conversation.to_string();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT binding_ref, json_extract(options_json, '$.answer')
-                       FROM channel_outbound
-                      WHERE channel = ?1 AND conversation = ?2
-                        AND binding_ref LIKE ?3 AND kind = 'question'
-                        AND status = 'resolved'
-                        AND json_extract(options_json, '$.answer') IS NOT NULL
-                   ORDER BY binding_ref",
-                    params![channel, conversation, prefix],
-                )
-                .await?;
-            let mut answers = Vec::new();
-            while let Some(row) = rows.next().await? {
-                let binding = row.text(0)?;
-                let index = binding
-                    .rsplit_once(':')
-                    .and_then(|(_, value)| value.parse().ok())
-                    .ok_or_else(|| {
-                        cairn_core_base::storage::DbError::Row(format!(
-                            "invalid question binding: {binding}"
-                        ))
-                    })?;
-                answers.push((index, row.text(1)?));
-            }
-            Ok(answers)
-        })
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
-pub async fn resolution_for_action(
-    db: &LocalDb,
-    action_ref: &str,
-) -> Result<Option<AskResolution>, String> {
-    db.query_opt(
-        "SELECT resolution_id, binding_ref, action_ref, kind, answer, winner_provider, winner_conversation, winner_surface, winner_actor, domain_resolved_at IS NOT NULL FROM channel_ask_resolution WHERE action_ref = ?1 ORDER BY binding_ref LIMIT 1",
-        (action_ref.to_string(),),
-        |row| Ok(AskResolution {
-            resolution_id: row.text(0)?,
-            binding_ref: row.text(1)?,
-            action_ref: row.text(2)?,
-            kind: row.text(3)?,
-            answer: row.text(4)?,
-            winner_provider: row.text(5)?,
-            winner_conversation: row.text(6)?,
-            winner_surface: row.text(7)?,
-            winner_actor: row.text(8)?,
-            domain_resolved: row.i64(9)? != 0,
-        }),
-    )
-    .await
-    .map_err(|error| error.to_string())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveBinding {
     pub provider: String,
@@ -161,150 +93,6 @@ pub async fn bindings_for_conversation(
     .map_err(|error| error.to_string())
 }
 
-pub async fn record_cleanup_failure(db: &LocalDb, id: &str, error: &str) -> Result<bool, String> {
-    db.execute(
-        "UPDATE channel_outbound SET last_error = ?2 WHERE id = ?1 AND status = 'cleanup_pending'",
-        params![id.to_string(), error.to_string()],
-    )
-    .await
-    .map(|n| n == 1)
-    .map_err(|error| error.to_string())
-}
-
-pub async fn pending_ask_actions(db: &LocalDb) -> Result<Vec<(String, String)>, String> {
-    db.query_all(
-        "SELECT action_ref, kind FROM channel_ask_action WHERE domain_resolved_at IS NULL AND parked_at IS NULL ORDER BY action_ref",
-        (),
-        |row| Ok((row.text(0)?, row.text(1)?)),
-    ).await.map_err(|error| error.to_string())
-}
-
-pub async fn ask_action_lease_until(db: &LocalDb, action_ref: &str) -> Result<Option<i64>, String> {
-    db.query_opt_i64(
-        "SELECT lease_until FROM channel_ask_action WHERE action_ref = ?1",
-        (action_ref.to_string(),),
-    )
-    .await
-    .map_err(|error| error.to_string())
-}
-
-pub async fn answers_for_action(
-    db: &LocalDb,
-    action_ref: &str,
-) -> Result<Vec<(String, String)>, String> {
-    db.query_all(
-        "SELECT binding_ref, answer FROM channel_ask_resolution WHERE action_ref = ?1 ORDER BY binding_ref",
-        (action_ref.to_string(),),
-        |row| Ok((row.text(0)?, row.text(1)?)),
-    ).await.map_err(|error| error.to_string())
-}
-
-pub async fn try_lease_ask_action(
-    db: &LocalDb,
-    action_ref: &str,
-    now: i64,
-    lease_ms: i64,
-) -> Result<Option<DomainActionLease>, String> {
-    let token = uuid::Uuid::new_v4().to_string();
-    let changed = db.execute(
-        "UPDATE channel_ask_action SET lease_token = ?2, lease_until = ?3, attempt_count = attempt_count + 1, last_error = NULL WHERE action_ref = ?1 AND domain_resolved_at IS NULL AND parked_at IS NULL AND (lease_until IS NULL OR lease_until <= ?4)",
-        params![action_ref.to_string(), token.clone(), now + lease_ms, now],
-    ).await.map_err(|error| error.to_string())?;
-    if changed == 0 {
-        return Ok(None);
-    }
-
-    db.query_opt(
-        "SELECT action_ref, kind FROM channel_ask_action WHERE action_ref = ?1 AND lease_token = ?2",
-        params![action_ref.to_string(), token.clone()],
-        move |row| Ok(DomainActionLease { action_ref: row.text(0)?, kind: row.text(1)?, token: token.clone() }),
-    ).await.map_err(|error| error.to_string())
-}
-
-pub const OPERATOR_PENDING_REFUSAL: &str = "Refused (pending operator):";
-
-// WHY: Resolvers wrap errors before returning them to the ledger.
-pub fn is_operator_pending_refusal(error: &str) -> bool {
-    error.contains(OPERATOR_PENDING_REFUSAL)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AskActionFailure {
-    Parked,
-    Retryable,
-    Stale,
-}
-
-pub async fn record_ask_action_failure(
-    db: &LocalDb,
-    lease: &DomainActionLease,
-    error: &str,
-    now: i64,
-) -> Result<AskActionFailure, String> {
-    if is_operator_pending_refusal(error) {
-        return Ok(if park_ask_action(db, lease, error, now).await? {
-            AskActionFailure::Parked
-        } else {
-            AskActionFailure::Stale
-        });
-    }
-    Ok(if release_ask_action(db, lease, error).await? {
-        AskActionFailure::Retryable
-    } else {
-        AskActionFailure::Stale
-    })
-}
-
-async fn release_ask_action(
-    db: &LocalDb,
-    lease: &DomainActionLease,
-    error: &str,
-) -> Result<bool, String> {
-    db.execute(
-        "UPDATE channel_ask_action SET lease_token = NULL, lease_until = NULL, last_error = ?3 WHERE action_ref = ?1 AND lease_token = ?2 AND domain_resolved_at IS NULL",
-        params![lease.action_ref.clone(), lease.token.clone(), error.to_string()],
-    ).await.map(|n| n == 1).map_err(|error| error.to_string())
-}
-
-async fn park_ask_action(
-    db: &LocalDb,
-    lease: &DomainActionLease,
-    reason: &str,
-    parked_at: i64,
-) -> Result<bool, String> {
-    let action_ref = lease.action_ref.clone();
-    let token = lease.token.clone();
-    let reason = reason.to_string();
-    db.write(move |conn| {
-        let action_ref = action_ref.clone();
-        let token = token.clone();
-        let reason = reason.clone();
-        Box::pin(async move {
-            let parked = conn.execute(
-                "UPDATE channel_ask_action SET lease_token = NULL, lease_until = NULL, parked_at = ?3, parked_reason = ?4, last_error = ?4 WHERE action_ref = ?1 AND lease_token = ?2 AND domain_resolved_at IS NULL",
-                params![action_ref.clone(), token, parked_at, reason],
-            ).await?;
-            if parked == 1 {
-                conn.execute(
-                    "DELETE FROM channel_ask_resolution WHERE action_ref = ?1 AND domain_resolved_at IS NULL",
-                    params![action_ref],
-                ).await?;
-            }
-            Ok(parked)
-        })
-    })
-    .await
-    .map(|parked| parked == 1)
-    .map_err(|error| error.to_string())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DomainActionLease {
-    pub action_ref: String,
-    pub kind: String,
-    pub token: String,
-}
-
 // WHY: Other writers may change unrelated grant bits between a read and write.
 pub async fn set_message_class(
     db: &LocalDb,
@@ -352,9 +140,6 @@ pub async fn set_message_class(
         .await
         .map_err(|error| error.to_string())?
         == 1;
-    if changed {
-        super::announce_binding_change(db);
-    }
     Ok(changed)
 }
 
@@ -399,7 +184,7 @@ const FAILED_AT: &str = "COALESCE(last_attempt_at, next_attempt_at, created_at)"
 
 fn current_failure() -> String {
     format!(
-        "status = 'failed' AND {FAILED_AT} > COALESCE((SELECT MAX(sent.sent_at) FROM channel_outbound sent WHERE sent.channel = ?1), -1)"
+        "status = 'failed' AND {FAILED_AT} > COALESCE((SELECT MAX(sent.sent_at) FROM channel_outbound sent WHERE sent.channel = ?1 AND sent.kind IN ('operator','message')), -1)"
     )
 }
 
@@ -417,7 +202,7 @@ pub async fn outbound_status(
 pub async fn latest_send_error(db: &LocalDb, channel: &str) -> Result<Option<String>, String> {
     db.query_opt(
         format!(
-            "SELECT last_error FROM channel_outbound WHERE channel = ?1 AND last_error IS NOT NULL AND {} ORDER BY {FAILED_AT} DESC, rowid DESC LIMIT 1",
+            "SELECT last_error FROM channel_outbound WHERE channel = ?1 AND kind IN ('operator','message') AND last_error IS NOT NULL AND {} ORDER BY {FAILED_AT} DESC, rowid DESC LIMIT 1",
             current_failure()
         ),
         (channel.to_string(),),
@@ -435,75 +220,6 @@ pub async fn begin_delivery(db: &LocalDb, id: &str, now: i64) -> Result<bool, St
     )
     .await
     .map(|changed| changed == 1)
-    .map_err(|error| error.to_string())
-}
-
-pub async fn set_pending_route_submission(
-    db: &LocalDb,
-    channel: &str,
-    id: &str,
-    submission_json: &str,
-) -> Result<bool, String> {
-    let changed = db
-        .execute(
-            "UPDATE channel_outbound SET options_json = ?2 WHERE id = ?1 AND kind = 'route' AND status = 'pending'",
-            params![id.to_string(), submission_json.to_string()],
-        )
-        .await
-        .map_err(|error| error.to_string())?
-        == 1;
-    if changed {
-        super::announce_outbound(db, channel);
-    }
-    Ok(changed)
-}
-
-pub async fn is_bound(
-    db: &LocalDb,
-    provider: &str,
-    conversation: &str,
-    uri: &str,
-    binding_kind: &str,
-) -> Result<bool, String> {
-    let conversation = super::bindings::canonical_conversation(provider, conversation)?;
-    let uri = canonical_persisted_target(uri)?;
-    db.query_opt_i64(
-        "SELECT 1 FROM channel_conversation_binding
-          WHERE provider = ?1 AND conversation = ?2 AND target_uri = ?3 AND binding_kind = ?4",
-        params![
-            provider.to_string(),
-            conversation,
-            uri,
-            binding_kind.to_string()
-        ],
-    )
-    .await
-    .map(|value| value.is_some())
-    .map_err(|error| error.to_string())
-}
-
-pub async fn claim_outbound_cleanup(
-    db: &LocalDb,
-    id: &str,
-    resolved_at: i64,
-) -> Result<bool, String> {
-    db.execute(
-        "UPDATE channel_outbound SET status = 'resolved', resolved_at = ?2, last_error = NULL WHERE id = ?1 AND status = 'sent'",
-        params![id.to_string(), resolved_at],
-    ).await.map(|changed| changed == 1).map_err(|error| error.to_string())
-}
-
-pub async fn bound_conversation_targets(
-    db: &LocalDb,
-    provider: &str,
-) -> Result<std::collections::HashSet<(String, String)>, String> {
-    db.query_all(
-        "SELECT conversation, target_uri FROM channel_conversation_binding WHERE provider = ?1",
-        (provider.to_string(),),
-        |row| Ok((row.text(0)?, row.text(1)?)),
-    )
-    .await
-    .map(|rows| rows.into_iter().collect())
     .map_err(|error| error.to_string())
 }
 
@@ -535,9 +251,6 @@ pub async fn bind_target(
         .await
         .map_err(|error| error.to_string())?
         == 1;
-    if inserted {
-        super::announce_binding_change(db);
-    }
     Ok(inserted)
 }
 
@@ -565,150 +278,7 @@ pub async fn unbind_target(
         .await
         .map_err(|error| error.to_string())?
         == 1;
-    if removed {
-        super::announce_binding_change(db);
-    }
     Ok(removed)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EligibleBinding {
-    pub conversation: String,
-    pub target_uri: String,
-    pub binding_kind: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct IndexedBinding {
-    conversation: String,
-    binding_kind: String,
-    message_classes: i64,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct BindingIndex {
-    by_target: std::collections::HashMap<String, Vec<IndexedBinding>>,
-}
-
-impl BindingIndex {
-    pub fn eligible(
-        &self,
-        target_uri: &str,
-        message_class: i64,
-    ) -> Result<Vec<EligibleBinding>, String> {
-        let target_uri = canonical_persisted_target(target_uri)?;
-        if message_class <= 0 || message_class & !super::bindings::MESSAGE_CLASSES_ALL != 0 {
-            return Err(format!(
-                "invalid channel message class bit: {message_class}"
-            ));
-        }
-        Ok(self
-            .by_target
-            .get(&target_uri)
-            .into_iter()
-            .flatten()
-            .filter(|binding| binding.message_classes & message_class != 0)
-            .map(|binding| EligibleBinding {
-                conversation: binding.conversation.clone(),
-                target_uri: target_uri.clone(),
-                binding_kind: binding.binding_kind.clone(),
-            })
-            .collect())
-    }
-}
-
-pub async fn binding_index(db: &LocalDb, provider: &str) -> Result<BindingIndex, String> {
-    let rows = db
-        .query_all(
-            "SELECT target_uri, conversation, binding_kind, message_classes
-               FROM channel_conversation_binding
-              WHERE provider = ?1
-              ORDER BY target_uri, conversation, binding_kind",
-            (provider.to_string(),),
-            |row| {
-                Ok((
-                    row.text(0)?,
-                    IndexedBinding {
-                        conversation: row.text(1)?,
-                        binding_kind: row.text(2)?,
-                        message_classes: row.i64(3)?,
-                    },
-                ))
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut index = BindingIndex::default();
-    for (target, binding) in rows {
-        index.by_target.entry(target).or_default().push(binding);
-    }
-    Ok(index)
-}
-
-pub async fn claim_question_answer(
-    db: &LocalDb,
-    id: &str,
-    answer: &str,
-    resolved_at: i64,
-) -> Result<bool, String> {
-    let answer_json = serde_json::json!({ "answer": answer }).to_string();
-    db.execute(
-        "UPDATE channel_outbound SET status = 'resolved', options_json = ?2, resolved_at = ?3, last_error = NULL WHERE id = ?1 AND kind = 'question' AND status = 'sent'",
-        params![id.to_string(), answer_json, resolved_at],
-    ).await.map(|changed| changed == 1).map_err(|error| error.to_string())
-}
-
-pub async fn record_answer_after_cleanup_claim(
-    db: &LocalDb,
-    id: &str,
-    answer: &str,
-) -> Result<bool, String> {
-    let answer_json = serde_json::json!({ "answer": answer }).to_string();
-    db.execute(
-        "UPDATE channel_outbound SET options_json = ?2 WHERE id = ?1 AND kind = 'question' AND status = 'resolved' AND json_extract(options_json, '$.answer') IS NULL",
-        params![id.to_string(), answer_json],
-    )
-    .await
-    .map(|changed| changed == 1)
-    .map_err(|error| error.to_string())
-}
-
-pub async fn claim_question_cleanup(
-    db: &LocalDb,
-    id: &str,
-    resolved_at: i64,
-) -> Result<bool, String> {
-    db.execute(
-        "UPDATE channel_outbound SET status = 'resolved', resolved_at = ?2, last_error = NULL WHERE id = ?1 AND kind = 'question' AND status = 'sent'",
-        params![id.to_string(), resolved_at],
-    )
-    .await
-    .map(|changed| changed == 1)
-    .map_err(|error| error.to_string())
-}
-
-pub async fn adopt_pending_conversation(
-    db: &LocalDb,
-    id: &str,
-    conversation: &str,
-) -> Result<bool, String> {
-    db.execute(
-        "UPDATE channel_outbound SET conversation = ?2 WHERE id = ?1 AND status = 'pending'",
-        params![id.to_string(), conversation.to_string()],
-    )
-    .await
-    .map(|changed| changed == 1)
-    .map_err(|error| error.to_string())
-}
-
-pub async fn mark_expired(db: &LocalDb, id: &str, expired_at: i64) -> Result<bool, String> {
-    db.execute(
-        "UPDATE channel_outbound SET status = 'expired', resolved_at = ?2 WHERE id = ?1 AND status = 'pending'",
-        params![id.to_string(), expired_at],
-    )
-    .await
-    .map(|changed| changed == 1)
-    .map_err(|error| error.to_string())
 }
 
 pub async fn expire_undeliverable(
@@ -782,7 +352,7 @@ impl OutboundRecord {
 }
 
 pub async fn insert_intent(db: &LocalDb, intent: &NewOutbound<'_>) -> Result<bool, String> {
-    insert_intent_with_status(db, intent, "pending").await
+    write_intent(db, intent, None).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,28 +366,14 @@ pub async fn insert_reply_intent(
     intent: &NewOutbound<'_>,
     reply: OutboundReply<'_>,
 ) -> Result<bool, String> {
-    write_intent(db, intent, "pending", Some(reply)).await
-}
-
-pub async fn insert_intent_with_status(
-    db: &LocalDb,
-    intent: &NewOutbound<'_>,
-    status: &str,
-) -> Result<bool, String> {
-    write_intent(db, intent, status, None).await
+    write_intent(db, intent, Some(reply)).await
 }
 
 async fn write_intent(
     db: &LocalDb,
     intent: &NewOutbound<'_>,
-    status: &str,
     reply: Option<OutboundReply<'_>>,
 ) -> Result<bool, String> {
-    if !matches!(status, "pending" | "expired") {
-        return Err(format!(
-            "outbound intent insert status must be pending or expired, got {status:?}"
-        ));
-    }
     let binding_ref = cairn_uri::canonicalize_uri_identity(intent.binding_ref);
     let intent = NewOutbound {
         id: intent.id,
@@ -831,38 +387,13 @@ async fn write_intent(
         created_at: intent.created_at,
     };
     let inserted = db.execute(
-        "INSERT OR IGNORE INTO channel_outbound (id, channel, kind, binding_ref, conversation, job_id, rendered_text, rendering, status, created_at, resolved_at, reply_to, reply_to_guid) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?9 = 'expired' THEN ?10 END, ?11, ?12)",
-        params![intent.id, intent.channel, intent.kind, binding_ref, intent.conversation, intent.job_id, intent.rendered_text, intent.rendering, status, intent.created_at, reply.map(|reply| reply.to), reply.and_then(|reply| reply.guid)],
+        "INSERT OR IGNORE INTO channel_outbound (id, channel, kind, binding_ref, conversation, job_id, rendered_text, rendering, status, created_at, reply_to, reply_to_guid) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?11)",
+        params![intent.id, intent.channel, intent.kind, binding_ref, intent.conversation, intent.job_id, intent.rendered_text, intent.rendering, intent.created_at, reply.map(|reply| reply.to), reply.and_then(|reply| reply.guid)],
     )
     .await
     .map(|changed| changed == 1)
     .map_err(|error| error.to_string())?;
-    if inserted && status == "pending" && is_swept_message_kind(intent.kind) {
-        super::announce_outbound(db, intent.channel);
-    }
     Ok(inserted)
-}
-
-fn is_swept_message_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        super::agent_message::KIND | super::operator_message::KIND
-    )
-}
-
-pub async fn get_by_conversation_binding(
-    db: &LocalDb,
-    channel: &str,
-    conversation: &str,
-    kind: &str,
-    action_ref: &str,
-) -> Result<Option<OutboundRecord>, String> {
-    let action_ref = cairn_uri::canonicalize_uri_identity(action_ref);
-    db.query_opt(
-        format!("SELECT {OUTBOUND_COLUMNS} FROM channel_outbound WHERE channel = ?1 AND conversation = ?2 AND kind = ?3 AND binding_ref = ?4"),
-        params![channel.to_string(), conversation.to_string(), kind.to_string(), action_ref],
-        OutboundRecord::from_row,
-    ).await.map_err(|error| error.to_string())
 }
 
 pub async fn get_by_binding(
@@ -879,35 +410,34 @@ pub async fn get_by_binding(
     ).await.map_err(|error| error.to_string())
 }
 
-pub async fn get_by_provider_guid(
+pub async fn intentional_send_by_guid(
     db: &LocalDb,
     channel: &str,
     guid: &str,
 ) -> Result<Option<OutboundRecord>, String> {
     db.query_opt(
-        format!("SELECT {OUTBOUND_COLUMNS} FROM channel_outbound WHERE channel = ?1 AND (provider_guid = ?2 OR caption_guid = ?2)"),
+        format!("SELECT {OUTBOUND_COLUMNS} FROM channel_outbound WHERE channel = ?1 AND provider_guid = ?2 AND kind IN ('operator','message')"),
         params![channel.to_string(), guid.to_string()],
         OutboundRecord::from_row,
     ).await.map_err(|error| error.to_string())
 }
 
-pub async fn list_due_deliveries(
+pub async fn list_due_messages(
     db: &LocalDb,
     channel: &str,
-    kind: &str,
     now: i64,
-    max_attempts: i64,
+    limit: i64,
 ) -> Result<Vec<OutboundRecord>, String> {
     db.query_all(
         format!(
             "SELECT {OUTBOUND_COLUMNS} FROM channel_outbound
-              WHERE channel = ?1 AND kind = ?2
+              WHERE channel = ?1 AND kind IN ('operator','message')
                 AND (status = 'pending'
-                     OR (status = 'failed' AND attempts < ?4
-                         AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?3))
-              ORDER BY created_at"
+                     OR (status = 'failed' AND attempts < ?3
+                         AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?2))
+              ORDER BY created_at, rowid LIMIT ?4"
         ),
-        params![channel.to_string(), kind.to_string(), now, max_attempts],
+        params![channel.to_string(), now, MAX_ATTEMPTS, limit],
         OutboundRecord::from_row,
     )
     .await
@@ -934,29 +464,8 @@ pub async fn next_message_retry_at(
     .map_err(|error| error.to_string())
 }
 
-pub async fn list_pending_routes(
-    db: &LocalDb,
-    channel: &str,
-) -> Result<Vec<OutboundRecord>, String> {
-    db.query_all(
-        format!("SELECT {OUTBOUND_COLUMNS} FROM channel_outbound WHERE channel = ?1 AND kind = 'route' AND status = 'pending' ORDER BY created_at"),
-        params![channel.to_string()],
-        OutboundRecord::from_row,
-    ).await.map_err(|error| error.to_string())
-}
-
-pub async fn list_sent_questions(
-    db: &LocalDb,
-    channel: &str,
-) -> Result<Vec<OutboundRecord>, String> {
-    db.query_all(
-        format!("SELECT {OUTBOUND_COLUMNS} FROM channel_outbound WHERE channel = ?1 AND kind = 'question' AND status = 'sent' ORDER BY created_at"),
-        params![channel.to_string()],
-        OutboundRecord::from_row,
-    ).await.map_err(|error| error.to_string())
-}
-
-pub async fn list_unresolved(db: &LocalDb, channel: &str) -> Result<Vec<OutboundRecord>, String> {
+#[cfg(test)]
+async fn list_unresolved(db: &LocalDb, channel: &str) -> Result<Vec<OutboundRecord>, String> {
     db.query_all(
         format!("SELECT {OUTBOUND_COLUMNS} FROM channel_outbound WHERE channel = ?1 AND status IN ('pending', 'sent', 'failed') ORDER BY created_at"),
         params![channel.to_string()],
@@ -968,250 +477,16 @@ pub async fn mark_sent(
     db: &LocalDb,
     id: &str,
     provider_guid: &str,
-    caption_guid: Option<&str>,
-    options_json: Option<&str>,
     sent_at: i64,
 ) -> Result<bool, String> {
     db.execute(
-        "UPDATE channel_outbound SET status = 'sent', provider_guid = ?2, caption_guid = ?3, options_json = ?4, sent_at = ?5, last_error = NULL WHERE id = ?1 AND status IN ('pending', 'failed')",
-        params![id.to_string(), provider_guid.to_string(), caption_guid.map(str::to_string), options_json.map(str::to_string), sent_at],
+        "UPDATE channel_outbound SET status = 'sent', provider_guid = ?2, sent_at = ?3, last_error = NULL WHERE id = ?1 AND status IN ('pending', 'failed')",
+        params![id.to_string(), provider_guid.to_string(), sent_at],
     ).await.map(|changed| changed == 1).map_err(|error| error.to_string())
 }
 
-pub async fn update_options(db: &LocalDb, id: &str, options_json: &str) -> Result<bool, String> {
-    db.execute(
-        "UPDATE channel_outbound SET options_json = ?2 WHERE id = ?1 AND status = 'sent'",
-        params![id.to_string(), options_json.to_string()],
-    )
-    .await
-    .map(|changed| changed == 1)
-    .map_err(|error| error.to_string())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AskResolution {
-    pub resolution_id: String,
-    pub binding_ref: String,
-    pub action_ref: String,
-    pub kind: String,
-    pub answer: String,
-    pub winner_provider: String,
-    pub winner_conversation: String,
-    pub winner_surface: String,
-    pub winner_actor: String,
-    pub domain_resolved: bool,
-}
-
-impl AskResolution {
-    pub fn resolution_provenance(
-        &self,
-    ) -> Result<crate::turns::queries::ResolutionProvenance, String> {
-        let surface =
-            serde_json::from_value(serde_json::Value::String(self.winner_surface.clone()))
-                .map_err(|error| {
-                    format!(
-                        "invalid stored ask winner surface {:?}: {error}",
-                        self.winner_surface
-                    )
-                })?;
-        let present = |value: &str| (!value.is_empty()).then(|| value.to_string());
-        Ok(crate::turns::queries::ResolutionProvenance {
-            id: self.resolution_id.clone(),
-            surface,
-            provider: present(&self.winner_provider),
-            conversation: present(&self.winner_conversation),
-            actor: present(&self.winner_actor),
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AskClaim {
-    Won(AskResolution),
-    Existing(AskResolution),
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn claim_ask_resolution(
-    db: &LocalDb,
-    binding_ref: &str,
-    answer: &str,
-    transport: cairn_common::identity::AppearanceTransport,
-    provider: Option<&str>,
-    conversation: Option<&str>,
-    actor: Option<&str>,
-    kind: &str,
-    action_ref: &str,
-    resolved_at: i64,
-) -> Result<AskClaim, String> {
-    let surface = serde_json::to_string(&transport)
-        .map_err(|error| error.to_string())?
-        .trim_matches('"')
-        .to_string();
-    if matches!(
-        transport,
-        cairn_common::identity::AppearanceTransport::ChannelReply
-            | cairn_common::identity::AppearanceTransport::ResourcePatch
-    ) && actor.is_none_or(|actor| actor.trim().is_empty())
-    {
-        return Err(format!(
-            "{surface} resolution requires an authenticated actor"
-        ));
-    }
-    let binding_ref = cairn_uri::canonicalize_uri_identity(binding_ref);
-    let action_ref = cairn_uri::canonicalize_uri_identity(action_ref);
-    let binding_for_insert = binding_ref.clone();
-    let inserted = db.write(move |conn| {
-        let binding_ref = binding_for_insert.clone();
-        let action_ref = action_ref.clone();
-        let answer = answer.to_string();
-        let provider = provider.unwrap_or_default().to_string();
-        let conversation = conversation.unwrap_or_default().to_string();
-        let actor = actor.unwrap_or_default().to_string();
-        let surface = surface.clone();
-        let resolution_id = uuid::Uuid::new_v4().to_string();
-        let kind = kind.to_string();
-        Box::pin(async move {
-            conn.execute("INSERT OR IGNORE INTO channel_ask_action (action_ref, kind) VALUES (?1, ?2)", params![action_ref.clone(), kind.clone()]).await?;
-            let inserted = conn.execute(
-                "INSERT OR IGNORE INTO channel_ask_resolution (binding_ref, action_ref, kind, answer, winner_provider, winner_conversation, resolved_at, resolution_id, winner_surface, winner_actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![binding_ref, action_ref.clone(), kind, answer, provider, conversation, resolved_at, resolution_id, surface, actor],
-            ).await?;
-            if inserted == 1 {
-                conn.execute(
-                    "UPDATE channel_ask_action SET parked_at = NULL, parked_reason = NULL, last_error = NULL WHERE action_ref = ?1 AND domain_resolved_at IS NULL",
-                    params![action_ref],
-                ).await?;
-            }
-            Ok(inserted)
-        })
-    }).await.map_err(|error| error.to_string())? == 1;
-    if inserted {
-        super::announce_ask_action(db);
-    }
-    let resolution = db.query_opt(
-        "SELECT resolution_id, binding_ref, action_ref, kind, answer, winner_provider, winner_conversation, winner_surface, winner_actor, domain_resolved_at IS NOT NULL FROM channel_ask_resolution WHERE binding_ref = ?1",
-        (binding_ref,),
-        |row| Ok(AskResolution {
-            resolution_id: row.text(0)?,
-            binding_ref: row.text(1)?,
-            action_ref: row.text(2)?,
-            kind: row.text(3)?,
-            answer: row.text(4)?,
-            winner_provider: row.text(5)?,
-            winner_conversation: row.text(6)?,
-            winner_surface: row.text(7)?,
-            winner_actor: row.text(8)?,
-            domain_resolved: row.i64(9)? != 0,
-        }),
-    ).await.map_err(|error| error.to_string())?
-        .ok_or_else(|| "ask resolution claim disappeared".to_string())?;
-    Ok(if inserted {
-        AskClaim::Won(resolution)
-    } else {
-        AskClaim::Existing(resolution)
-    })
-}
-
-pub async fn finalize_ask_resolution(
-    db: &LocalDb,
-    action_ref: &str,
-    receipt: &str,
-    resolved_at: i64,
-) -> Result<u64, String> {
-    let action_ref = cairn_uri::canonicalize_uri_identity(action_ref);
-    let options = serde_json::json!({ "receipt": receipt }).to_string();
-    let cleanup = db.write(move |conn| {
-        let action_ref = action_ref.clone();
-        let options = options.clone();
-        Box::pin(async move {
-            conn.execute(
-                "UPDATE channel_ask_action SET domain_resolved_at = COALESCE(domain_resolved_at, ?2), lease_token = NULL, lease_until = NULL, last_error = NULL, parked_at = NULL, parked_reason = NULL WHERE action_ref = ?1",
-                params![action_ref.clone(), resolved_at],
-            ).await?;
-            conn.execute("UPDATE channel_ask_resolution SET domain_resolved_at = COALESCE(domain_resolved_at, ?2) WHERE action_ref = ?1", params![action_ref.clone(), resolved_at]).await?;
-            let changed = conn.execute(
-                "UPDATE channel_outbound SET status = 'cleanup_pending', options_json = ?2, resolved_at = ?3, last_error = NULL WHERE EXISTS (SELECT 1 FROM channel_ask_resolution resolution WHERE resolution.action_ref = ?1 AND (channel_outbound.binding_ref = resolution.binding_ref OR (resolution.kind = 'question' AND channel_outbound.binding_ref LIKE resolution.action_ref || ':%'))) AND status = 'sent'",
-                params![action_ref.clone(), options, resolved_at],
-            ).await?;
-            conn.execute(
-                "UPDATE channel_outbound SET status = 'resolved', resolved_at = ?2, last_error = NULL WHERE EXISTS (SELECT 1 FROM channel_ask_resolution resolution WHERE resolution.action_ref = ?1 AND (channel_outbound.binding_ref = resolution.binding_ref OR (resolution.kind = 'question' AND channel_outbound.binding_ref LIKE resolution.action_ref || ':%'))) AND status IN ('pending', 'failed')",
-                params![action_ref, resolved_at],
-            ).await?;
-            Ok(changed)
-        })
-    }).await.map_err(|error| error.to_string())?;
-    if cleanup > 0 {
-        super::announce_outbound_all(db);
-    }
-    Ok(cleanup)
-}
-
-pub async fn list_cleanup_pending(
-    db: &LocalDb,
-    channel: &str,
-) -> Result<Vec<OutboundRecord>, String> {
-    db.query_all(
-        format!("SELECT {OUTBOUND_COLUMNS} FROM channel_outbound WHERE channel = ?1 AND status = 'cleanup_pending' ORDER BY created_at"),
-        (channel.to_string(),),
-        OutboundRecord::from_row,
-    ).await.map_err(|error| error.to_string())
-}
-
-pub async fn acknowledge_cleanup(db: &LocalDb, id: &str) -> Result<bool, String> {
-    db.execute(
-        "UPDATE channel_outbound SET status = 'resolved', last_error = NULL WHERE id = ?1 AND status = 'cleanup_pending'",
-        (id.to_string(),),
-    ).await.map(|changed| changed == 1).map_err(|error| error.to_string())
-}
-
-pub async fn answered_for_prompt(
-    db: &LocalDb,
-    _channel: &str,
-    prompt_id: &str,
-) -> Result<Vec<(usize, String)>, String> {
-    let prefix = format!("{prompt_id}:%");
-    db.read(|conn| {
-        let prefix = prefix.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT binding_ref, answer FROM (
-                   SELECT binding_ref, answer FROM channel_ask_resolution WHERE binding_ref LIKE ?1
-                   UNION
-                   SELECT binding_ref, json_extract(options_json, '$.answer') AS answer
-                     FROM channel_outbound
-                    WHERE binding_ref LIKE ?1 AND kind = 'question' AND status = 'resolved'
-                      AND json_extract(options_json, '$.answer') IS NOT NULL
-                      AND NOT EXISTS (
-                        SELECT 1 FROM channel_ask_resolution resolution
-                         WHERE resolution.binding_ref = channel_outbound.binding_ref
-                      )
-                 ) ORDER BY binding_ref",
-                    (prefix,),
-                )
-                .await?;
-            let mut answers = Vec::new();
-            while let Some(row) = rows.next().await? {
-                let binding = row.text(0)?;
-                let index = binding
-                    .rsplit_once(':')
-                    .and_then(|(_, value)| value.parse().ok())
-                    .ok_or_else(|| {
-                        cairn_core_base::storage::DbError::Row(format!(
-                            "invalid question binding: {binding}"
-                        ))
-                    })?;
-                answers.push((index, row.text(1)?));
-            }
-            Ok(answers)
-        })
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
-pub async fn mark_resolved(db: &LocalDb, id: &str, resolved_at: i64) -> Result<bool, String> {
+#[cfg(test)]
+async fn mark_resolved(db: &LocalDb, id: &str, resolved_at: i64) -> Result<bool, String> {
     db.execute("UPDATE channel_outbound SET status = 'resolved', resolved_at = ?2, last_error = NULL WHERE id = ?1 AND status != 'resolved'", params![id.to_string(), resolved_at])
         .await.map(|changed| changed == 1).map_err(|error| error.to_string())
 }
@@ -1236,7 +511,7 @@ pub struct UndeliveredCounts {
 pub async fn undelivered_counts(db: &LocalDb, channel: &str) -> Result<UndeliveredCounts, String> {
     db.query_one(
         format!(
-            "SELECT COUNT(*) FILTER (WHERE status = 'pending'), COUNT(*) FILTER (WHERE {}) FROM channel_outbound WHERE channel = ?1 AND status IN ('pending', 'failed')",
+            "SELECT COUNT(*) FILTER (WHERE status = 'pending'), COUNT(*) FILTER (WHERE {}) FROM channel_outbound WHERE channel = ?1 AND kind IN ('operator','message') AND status IN ('pending', 'failed')",
             current_failure()
         ),
         (channel.to_string(),),
@@ -1326,43 +601,21 @@ impl InboundAddress {
     }
 }
 
-pub const UNADDRESSED_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
-
-// WHY: A group chat's destination identifies the conversation, not the sender who typed into it.
-pub async fn latest_operator_send(
+pub async fn latest_intentional_send(
     db: &LocalDb,
     channel: &str,
-    conversation: &str,
-    since_ms: i64,
 ) -> Result<Option<OutboundRecord>, String> {
-    let conversation = conversation_key(channel, conversation);
-    let sent = db
-        .query_all(
-            format!(
-                "SELECT {OUTBOUND_COLUMNS} FROM channel_outbound
-                  WHERE kind = ?1 AND channel = ?2 AND sent_at IS NOT NULL AND sent_at > ?3
-                  ORDER BY sent_at DESC, rowid DESC"
-            ),
-            params![super::operator_message::KIND, channel.to_string(), since_ms],
-            OutboundRecord::from_row,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(sent
-        .into_iter()
-        .find(|record| conversation_key(channel, &record.conversation) == conversation))
-}
-
-fn conversation_key(channel: &str, conversation: &str) -> String {
-    let qualified = if conversation.starts_with(&format!("{channel}:")) {
-        conversation.to_string()
-    } else {
-        format!("{channel}:{conversation}")
-    };
-    qualified
-        .parse::<super::ConversationAddress>()
-        .map(|address| address.to_string())
-        .unwrap_or_else(|_| conversation.to_string())
+    db.query_opt(
+        format!(
+            "SELECT {OUTBOUND_COLUMNS} FROM channel_outbound
+              WHERE channel = ?1 AND kind IN ('operator','message') AND sent_at IS NOT NULL
+              ORDER BY sent_at DESC, rowid DESC LIMIT 1"
+        ),
+        (channel.to_string(),),
+        OutboundRecord::from_row,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 impl InboundRecord {
@@ -1764,7 +1017,8 @@ pub async fn firings_for_inbound(
     Ok(firings)
 }
 
-pub async fn mark_inbound_acknowledged(
+#[cfg(test)]
+async fn mark_inbound_acknowledged(
     db: &LocalDb,
     id: &str,
     acknowledged_at: i64,
@@ -1782,65 +1036,6 @@ pub async fn mark_inbound_acknowledged(
 mod tests {
     use super::*;
     use cairn_core_base::storage::migrated_test_db;
-
-    fn stored_winner(
-        surface: &str,
-        provider: &str,
-        conversation: &str,
-        actor: &str,
-    ) -> AskResolution {
-        AskResolution {
-            resolution_id: "winner-resolution".to_string(),
-            binding_ref: "prompt:0".to_string(),
-            action_ref: "prompt".to_string(),
-            kind: "question".to_string(),
-            answer: "Winner".to_string(),
-            winner_provider: provider.to_string(),
-            winner_conversation: conversation.to_string(),
-            winner_surface: surface.to_string(),
-            winner_actor: actor.to_string(),
-            domain_resolved: false,
-        }
-    }
-
-    #[test]
-    fn direct_lease_winner_executes_with_stored_claim_winner_provenance() {
-        let provenance = stored_winner(
-            "channel_reply",
-            "telegram",
-            "chat:winning",
-            "sender:winning",
-        )
-        .resolution_provenance()
-        .unwrap();
-
-        assert_eq!(provenance.id, "winner-resolution");
-        assert_eq!(
-            provenance.surface,
-            cairn_common::identity::AppearanceTransport::ChannelReply
-        );
-        assert_eq!(provenance.provider.as_deref(), Some("telegram"));
-        assert_eq!(provenance.conversation.as_deref(), Some("chat:winning"));
-        assert_eq!(provenance.actor.as_deref(), Some("sender:winning"));
-    }
-
-    #[test]
-    fn recovery_lease_winner_preserves_stored_non_channel_provenance() {
-        let provenance = stored_winner("resource_patch", "", "", "cairn://p/CAIRN/1/1/builder")
-            .resolution_provenance()
-            .unwrap();
-
-        assert_eq!(
-            provenance.surface,
-            cairn_common::identity::AppearanceTransport::ResourcePatch
-        );
-        assert_eq!(provenance.provider, None);
-        assert_eq!(provenance.conversation, None);
-        assert_eq!(
-            provenance.actor.as_deref(),
-            Some("cairn://p/CAIRN/1/1/builder")
-        );
-    }
 
     #[tokio::test]
     async fn active_bindings_are_carrying_rows_in_canonical_order() {
@@ -1913,8 +1108,7 @@ mod tests {
     #[tokio::test]
     async fn ambient_bindings_name_a_project_and_never_carry_attention() {
         use super::super::bindings::{
-            BindingKind, MESSAGE_CLASSES_ALL, MESSAGE_CLASS_AGENT_TEXT, MESSAGE_CLASS_NOTIFY,
-            MESSAGE_CLASS_PERMISSION, MESSAGE_CLASS_QUESTION,
+            BindingKind, MESSAGE_CLASSES_ALL, MESSAGE_CLASS_AGENT_TEXT, MESSAGE_CLASS_QUESTION,
         };
         let db = migrated_test_db("channel-ledger-ambient.db").await;
         assert!(bind_target(
@@ -1963,22 +1157,6 @@ mod tests {
         .await
         .unwrap());
 
-        for class in [
-            MESSAGE_CLASS_QUESTION,
-            MESSAGE_CLASS_PERMISSION,
-            MESSAGE_CLASS_NOTIFY,
-        ] {
-            let index = binding_index(&db, "telegram").await.unwrap();
-            assert!(index.eligible("cairn://p/cairn", class).is_err());
-            assert!(
-                index
-                    .eligible("cairn://p/cairn/general", class)
-                    .unwrap()
-                    .iter()
-                    .all(|binding| binding.binding_kind != "ambient"),
-                "class {class}"
-            );
-        }
         assert!(list_active_bindings(&db)
             .await
             .unwrap()
@@ -2031,7 +1209,7 @@ mod tests {
         NewOutbound {
             id,
             channel: "imessage",
-            kind: "question",
+            kind: crate::channels::agent_message::KIND,
             binding_ref: "prompt-1:0",
             conversation: "+15551234567",
             job_id: Some("job-1"),
@@ -2071,9 +1249,7 @@ mod tests {
         assert_eq!(latest_send_error(&db, "telegram").await.unwrap(), None);
 
         insert_at(&db, "sent", "prompt-2:0", 20).await;
-        assert!(mark_sent(&db, "sent", "guid", None, None, 21)
-            .await
-            .unwrap());
+        assert!(mark_sent(&db, "sent", "guid", 21).await.unwrap());
         assert_eq!(
             status(&db).await,
             (None, 0),
@@ -2146,9 +1322,7 @@ mod tests {
         .await
         .unwrap();
         insert_at(&db, "sent", "prompt-3:0", 30).await;
-        assert!(mark_sent(&db, "sent", "guid", None, None, 40)
-            .await
-            .unwrap());
+        assert!(mark_sent(&db, "sent", "guid", 40).await.unwrap());
         assert_eq!(
             status(&db).await,
             (Some("offline".to_string()), 1),
@@ -2169,640 +1343,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_one_resolver_can_claim_question_cleanup() {
-        let db = migrated_test_db("channel-ledger-cleanup-claim.db").await;
-        assert!(insert_intent(&db, &intent("question")).await.unwrap());
-        assert!(mark_sent(&db, "question", "guid", None, None, 11)
-            .await
-            .unwrap());
-
-        let (first, second) = tokio::join!(
-            claim_question_cleanup(&db, "question", 12),
-            claim_question_cleanup(&db, "question", 12),
-        );
-
-        assert_ne!(first.unwrap(), second.unwrap());
-    }
-
-    #[tokio::test]
-    async fn prompt_answers_ignore_cleanup_only_resolved_siblings() {
-        let db = migrated_test_db("channel-ledger-mixed-question-resolution.db").await;
-        let mut answered = intent("answered");
-        answered.binding_ref = "prompt-1:0";
-        let mut cleanup_only = intent("cleanup-only");
-        cleanup_only.binding_ref = "prompt-1:1";
-        assert!(insert_intent(&db, &answered).await.unwrap());
-        assert!(insert_intent(&db, &cleanup_only).await.unwrap());
-        assert!(mark_sent(&db, "answered", "guid-a", None, None, 11)
-            .await
-            .unwrap());
-        assert!(mark_sent(&db, "cleanup-only", "guid-b", None, None, 11)
-            .await
-            .unwrap());
-        assert!(claim_question_answer(&db, "answered", "Ship it", 12)
-            .await
-            .unwrap());
-        assert!(claim_question_cleanup(&db, "cleanup-only", 12)
-            .await
-            .unwrap());
-
-        assert_eq!(
-            answered_for_prompt(&db, "imessage", "prompt-1")
-                .await
-                .unwrap(),
-            vec![(0, "Ship it".into())]
-        );
-    }
-
-    #[tokio::test]
-    async fn first_answer_is_immutable_and_only_one_worker_holds_the_domain_lease() {
-        let db = migrated_test_db("channel-ledger-domain-lease.db").await;
-        let first = claim_ask_resolution(
-            &db,
-            "prompt:0",
-            "First",
-            cairn_common::identity::AppearanceTransport::ChannelReply,
-            Some("imessage"),
-            Some("phone"),
-            Some("sender:first"),
-            "question",
-            "prompt",
-            10,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(first, AskClaim::Won(_)));
-        let second = claim_ask_resolution(
-            &db,
-            "prompt:0",
-            "Second",
-            cairn_common::identity::AppearanceTransport::ChannelReply,
-            Some("telegram"),
-            Some("room"),
-            Some("sender:second"),
-            "question",
-            "prompt",
-            11,
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(second, AskClaim::Existing(AskResolution { answer, .. }) if answer == "First")
-        );
-
-        let (a, b) = tokio::join!(
-            try_lease_ask_action(&db, "prompt", 12, 100),
-            try_lease_ask_action(&db, "prompt", 12, 100),
-        );
-        let leases = [a.unwrap(), b.unwrap()];
-        assert_eq!(leases.iter().filter(|lease| lease.is_some()).count(), 1);
-    }
-
-    #[test]
-    fn concurrent_transports_share_one_winner_and_one_domain_lease() {
-        let runtime = cairn_core_base::storage::race_runtime();
-        let db = runtime.block_on(migrated_test_db("all-surface-ask-race.db"));
-        for round in 0..20 {
-            let action = format!("prompt-{round}");
-            let binding = format!("{action}:0");
-            let (rt, db, action, binding) = (&runtime, &db, action.as_str(), binding.as_str());
-            let claims = cairn_core_base::storage::race_on_threads(
-                [
-                    (
-                        "Desktop",
-                        cairn_common::identity::AppearanceTransport::AuthenticatedDesktop,
-                        None,
-                    ),
-                    (
-                        "Resource",
-                        cairn_common::identity::AppearanceTransport::ResourcePatch,
-                        Some("cairn://p/CAIRN/1/1/builder"),
-                    ),
-                ]
-                .map(|(answer, transport, actor)| {
-                    move || {
-                        rt.block_on(claim_ask_resolution(
-                            db, binding, answer, transport, None, None, actor, "question", action,
-                            10,
-                        ))
-                        .unwrap()
-                    }
-                }),
-            );
-            assert_eq!(
-                claims
-                    .iter()
-                    .filter(|claim| matches!(claim, AskClaim::Won(_)))
-                    .count(),
-                1,
-                "round {round}"
-            );
-            let answers = claims
-                .iter()
-                .map(|claim| match claim {
-                    AskClaim::Won(value) | AskClaim::Existing(value) => value.answer.as_str(),
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(answers[0], answers[1]);
-
-            let leases = cairn_core_base::storage::race_on_threads((0..2).map(|_| {
-                move || {
-                    rt.block_on(try_lease_ask_action(db, action, 11, 100))
-                        .unwrap()
-                }
-            }));
-            assert_eq!(leases.iter().flatten().count(), 1, "round {round}");
-        }
-    }
-
-    #[tokio::test]
-    async fn concurrent_multi_question_submissions_share_one_complete_winner() {
-        let db = migrated_test_db("multi-question-answer-race.db").await;
-        let desktop_response = &stored_answers("Desktop A", "Desktop B");
-        let resource_response = &stored_answers("Resource A", "Resource B");
-
-        let (desktop, resource) = tokio::join!(
-            claim_ask_resolution(
-                &db,
-                "prompt",
-                desktop_response,
-                cairn_common::identity::AppearanceTransport::AuthenticatedDesktop,
-                None,
-                None,
-                None,
-                "question",
-                "prompt",
-                10,
-            ),
-            claim_ask_resolution(
-                &db,
-                "prompt",
-                resource_response,
-                cairn_common::identity::AppearanceTransport::ResourcePatch,
-                None,
-                None,
-                Some("cairn://p/CAIRN/1/1/builder"),
-                "question",
-                "prompt",
-                10,
-            ),
-        );
-        let claims = [desktop.unwrap(), resource.unwrap()];
-        let winners = claims
-            .iter()
-            .map(|claim| match claim {
-                AskClaim::Won(winner) | AskClaim::Existing(winner) => winner,
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(winners[0].answer, winners[1].answer);
-        assert!(&winners[0].answer == desktop_response || &winners[0].answer == resource_response);
-        assert_eq!(winners[0].resolution_id, winners[1].resolution_id);
-        assert_eq!(winners[0].winner_surface, winners[1].winner_surface);
-        assert!(matches!(
-            winners[0].winner_surface.as_str(),
-            "authenticated_desktop" | "resource_patch"
-        ));
-        assert_eq!(winners[0].winner_actor, winners[1].winner_actor);
-    }
-
-    #[tokio::test]
-    async fn desktop_and_channel_share_one_complete_prompt_winner() {
-        let db = migrated_test_db("desktop-channel-prompt-race.db").await;
-        let desktop = &stored_answers("Desktop A", "Desktop B");
-        let channel = &stored_answers("Channel A", "Channel B");
-
-        let (desktop_claim, channel_claim) = tokio::join!(
-            claim_ask_resolution(
-                &db,
-                "prompt",
-                desktop,
-                cairn_common::identity::AppearanceTransport::AuthenticatedDesktop,
-                None,
-                None,
-                None,
-                "question",
-                "prompt",
-                10,
-            ),
-            claim_ask_resolution(
-                &db,
-                "prompt",
-                channel,
-                cairn_common::identity::AppearanceTransport::ChannelReply,
-                Some("imessage"),
-                Some("phone"),
-                Some("sender:channel"),
-                "question",
-                "prompt",
-                10,
-            ),
-        );
-        let claims = [desktop_claim.unwrap(), channel_claim.unwrap()];
-        let winners = claims.map(|claim| match claim {
-            AskClaim::Won(winner) | AskClaim::Existing(winner) => winner,
-        });
-
-        assert_eq!(winners[0].resolution_id, winners[1].resolution_id);
-        assert_eq!(winners[0].answer, winners[1].answer);
-        assert!(&winners[0].answer == desktop || &winners[0].answer == channel);
-    }
-
-    fn stored_answers(first: &str, second: &str) -> String {
-        crate::models::question::PromptAnswers::new(
-            2,
-            [first, second]
-                .into_iter()
-                .enumerate()
-                .map(|(index, answer)| crate::models::question::QuestionAnswer {
-                    index,
-                    answer: answer.to_string(),
-                    selections: Vec::new(),
-                })
-                .collect(),
-        )
-        .unwrap()
-        .to_stored()
-    }
-
-    #[tokio::test]
-    async fn two_channels_cannot_form_a_hybrid_multi_question_winner() {
-        let db = migrated_test_db("two-channel-prompt-race.db").await;
-        let imessage = &stored_answers("iMessage A", "iMessage B");
-        let telegram = &stored_answers("Telegram A", "Telegram B");
-
-        let (imessage_claim, telegram_claim) = tokio::join!(
-            claim_ask_resolution(
-                &db,
-                "prompt",
-                imessage,
-                cairn_common::identity::AppearanceTransport::ChannelReply,
-                Some("imessage"),
-                Some("phone"),
-                Some("sender:imessage"),
-                "question",
-                "prompt",
-                10,
-            ),
-            claim_ask_resolution(
-                &db,
-                "prompt",
-                telegram,
-                cairn_common::identity::AppearanceTransport::ChannelReply,
-                Some("telegram"),
-                Some("room"),
-                Some("sender:telegram"),
-                "question",
-                "prompt",
-                10,
-            ),
-        );
-        let claims = [imessage_claim.unwrap(), telegram_claim.unwrap()];
-        let winners = claims.map(|claim| match claim {
-            AskClaim::Won(winner) | AskClaim::Existing(winner) => winner,
-        });
-
-        assert_eq!(winners[0].resolution_id, winners[1].resolution_id);
-        assert_eq!(winners[0].answer, winners[1].answer);
-        assert!(&winners[0].answer == imessage || &winners[0].answer == telegram);
-    }
-
-    #[tokio::test]
-    async fn late_transport_returns_stored_winner_without_reopening_domain_action() {
-        let db = migrated_test_db("all-surface-ask-late.db").await;
-        claim_ask_resolution(
-            &db,
-            "permission",
-            "allow",
-            cairn_common::identity::AppearanceTransport::LocalInvoke,
-            None,
-            None,
-            None,
-            "permission",
-            "permission",
-            10,
-        )
-        .await
-        .unwrap();
-        finalize_ask_resolution(&db, "permission", "answered", 11)
-            .await
-            .unwrap();
-
-        let late = claim_ask_resolution(
-            &db,
-            "permission",
-            "deny",
-            cairn_common::identity::AppearanceTransport::AuthenticatedOperator,
-            None,
-            None,
-            Some("operator:late"),
-            "permission",
-            "permission",
-            12,
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(late, AskClaim::Existing(AskResolution { answer, domain_resolved: true, .. }) if answer == "allow")
-        );
-        assert!(try_lease_ask_action(&db, "permission", 13, 100)
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    fn operator_pending() -> String {
-        format!("{OPERATOR_PENDING_REFUSAL} only an operator can approve that")
-    }
-
-    #[tokio::test]
-    async fn a_parked_domain_action_leaves_both_the_sweep_and_the_gate() {
-        let db = migrated_test_db("channel-ledger-domain-park.db").await;
-        claim_ask_resolution(
-            &db,
-            "permission",
-            "allow",
-            cairn_common::identity::AppearanceTransport::ChannelReply,
-            Some("imessage"),
-            Some("phone"),
-            Some("sender:first"),
-            "permission",
-            "permission",
-            10,
-        )
-        .await
-        .unwrap();
-        let lease = try_lease_ask_action(&db, "permission", 11, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            record_ask_action_failure(&db, &lease, &operator_pending(), 12)
-                .await
-                .unwrap(),
-            AskActionFailure::Parked
-        );
-
-        assert!(
-            pending_ask_actions(&db).await.unwrap().is_empty(),
-            "a cadence sweep never sees a parked action"
-        );
-        assert!(
-            answers_for_action(&db, "permission")
-                .await
-                .unwrap()
-                .is_empty(),
-            "an answer the domain refused does not go on holding the gate"
-        );
-
-        let claim = claim_ask_resolution(
-            &db,
-            "permission",
-            "deny",
-            cairn_common::identity::AppearanceTransport::AuthenticatedOperator,
-            None,
-            None,
-            Some("operator:desk"),
-            "permission",
-            "permission",
-            13,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(claim, AskClaim::Won(_)));
-        assert!(try_lease_ask_action(&db, "permission", 14, 100)
-            .await
-            .unwrap()
-            .is_some());
-        assert_eq!(
-            pending_ask_actions(&db).await.unwrap(),
-            vec![("permission".to_string(), "permission".to_string())]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_stale_sweep_cannot_resurrect_a_parked_domain_action() {
-        let db = migrated_test_db("channel-ledger-domain-park-race.db").await;
-        claim_ask_resolution(
-            &db,
-            "permission",
-            "allow",
-            cairn_common::identity::AppearanceTransport::ChannelReply,
-            Some("imessage"),
-            Some("phone"),
-            Some("sender:first"),
-            "permission",
-            "permission",
-            10,
-        )
-        .await
-        .unwrap();
-
-        let first = pending_ask_actions(&db).await.unwrap();
-        let second = pending_ask_actions(&db).await.unwrap();
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 1);
-
-        let lease = try_lease_ask_action(&db, "permission", 11, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            record_ask_action_failure(&db, &lease, &operator_pending(), 12)
-                .await
-                .unwrap(),
-            AskActionFailure::Parked
-        );
-
-        for now in [13, 200] {
-            assert!(
-                try_lease_ask_action(&db, "permission", now, 100)
-                    .await
-                    .unwrap()
-                    .is_none(),
-                "a parked action is unleasable, however stale the caller's view"
-            );
-        }
-        assert_eq!(
-            db.query_one(
-                "SELECT attempt_count FROM channel_ask_action WHERE action_ref = 'permission'",
-                (),
-                |row| row.i64(0)
-            )
-            .await
-            .unwrap(),
-            1,
-            "the refusal was attempted once and stayed attempted once"
-        );
-        assert_eq!(
-            db.query_one(
-                "SELECT parked_at IS NOT NULL FROM channel_ask_action WHERE action_ref = 'permission'",
-                (),
-                |row| row.i64(0)
-            )
-            .await
-            .unwrap(),
-            1,
-            "no sweep may clear a park it did not earn"
-        );
-
-        assert!(matches!(
-            claim_ask_resolution(
-                &db,
-                "permission",
-                "deny",
-                cairn_common::identity::AppearanceTransport::AuthenticatedOperator,
-                None,
-                None,
-                Some("operator:desk"),
-                "permission",
-                "permission",
-                201,
-            )
-            .await
-            .unwrap(),
-            AskClaim::Won(_)
-        ));
-        assert!(try_lease_ask_action(&db, "permission", 202, 100)
-            .await
-            .unwrap()
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn failed_or_abandoned_domain_lease_is_recoverable_after_restart() {
-        let db = migrated_test_db("channel-ledger-domain-retry.db").await;
-        claim_ask_resolution(
-            &db,
-            "permission",
-            "Approve",
-            cairn_common::identity::AppearanceTransport::ChannelReply,
-            Some("imessage"),
-            Some("phone"),
-            Some("sender:first"),
-            "permission",
-            "permission",
-            10,
-        )
-        .await
-        .unwrap();
-        let lease = try_lease_ask_action(&db, "permission", 11, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            record_ask_action_failure(&db, &lease, "tempdir: no storage space", 11)
-                .await
-                .unwrap(),
-            AskActionFailure::Retryable,
-            "a failure time can change stays in the retry loop"
-        );
-        assert!(try_lease_ask_action(&db, "permission", 12, 100)
-            .await
-            .unwrap()
-            .is_some());
-
-        let db = migrated_test_db("channel-ledger-domain-expiry.db").await;
-        claim_ask_resolution(
-            &db,
-            "prompt:0",
-            "Ship",
-            cairn_common::identity::AppearanceTransport::ChannelReply,
-            Some("telegram"),
-            Some("room"),
-            Some("sender:first"),
-            "question",
-            "prompt",
-            10,
-        )
-        .await
-        .unwrap();
-        assert!(try_lease_ask_action(&db, "prompt", 11, 10)
-            .await
-            .unwrap()
-            .is_some());
-        assert!(try_lease_ask_action(&db, "prompt", 22, 10)
-            .await
-            .unwrap()
-            .is_some());
-        assert_eq!(
-            pending_ask_actions(&db).await.unwrap(),
-            vec![("prompt".into(), "question".into())]
-        );
-    }
-
-    #[tokio::test]
-    async fn finalization_cleans_sent_renderings_and_retires_unsent_renderings() {
-        let db = migrated_test_db("channel-ledger-offline-finalization.db").await;
-        claim_ask_resolution(
-            &db,
-            "prompt:0",
-            "Ship",
-            cairn_common::identity::AppearanceTransport::ChannelReply,
-            Some("telegram"),
-            Some("room"),
-            Some("sender:first"),
-            "question",
-            "prompt",
-            10,
-        )
-        .await
-        .unwrap();
-
-        let mut sent = intent("sent-rendering");
-        sent.channel = "telegram";
-        sent.conversation = "telegram:110";
-        sent.binding_ref = "prompt:0";
-        let mut pending = intent("pending-rendering");
-        pending.channel = "imessage";
-        pending.conversation = "imessage:+15551234567";
-        pending.binding_ref = "prompt:0";
-        let mut failed = intent("failed-rendering");
-        failed.channel = "telegram";
-        failed.conversation = "telegram:42";
-        failed.binding_ref = "prompt:0";
-        assert!(insert_intent(&db, &sent).await.unwrap());
-        assert!(insert_intent(&db, &pending).await.unwrap());
-        assert!(insert_intent(&db, &failed).await.unwrap());
-        assert!(mark_sent(&db, sent.id, "message", None, None, 11)
-            .await
-            .unwrap());
-        assert!(begin_delivery(&db, failed.id, 19).await.unwrap());
-        assert!(mark_failed(&db, failed.id, "offline", 20, Some(25))
-            .await
-            .unwrap());
-
-        assert_eq!(
-            finalize_ask_resolution(&db, "prompt", "✓ answered: Ship", 12)
-                .await
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            list_cleanup_pending(&db, "telegram").await.unwrap().len(),
-            1
-        );
-        assert!(list_unresolved(&db, "imessage").await.unwrap().is_empty());
-        assert!(list_unresolved(&db, "telegram").await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
     async fn intent_fence_and_lifecycle_are_durable() {
         let db = migrated_test_db("channel-ledger-lifecycle.db").await;
         assert!(insert_intent(&db, &intent("first")).await.unwrap());
         assert!(!insert_intent(&db, &intent("duplicate")).await.unwrap());
-        assert!(mark_sent(
-            &db,
-            "first",
-            "poll-guid",
-            Some("caption-guid"),
-            Some("{}"),
-            11
-        )
-        .await
-        .unwrap());
+        assert!(mark_sent(&db, "first", "message-guid", 11).await.unwrap());
         assert_eq!(
-            get_by_provider_guid(&db, "imessage", "caption-guid")
+            intentional_send_by_guid(&db, "imessage", "message-guid")
                 .await
                 .unwrap()
                 .unwrap()
@@ -2811,22 +1358,6 @@ mod tests {
         );
         assert!(mark_resolved(&db, "first", 12).await.unwrap());
         assert!(list_unresolved(&db, "imessage").await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn sealed_intent_is_expired_at_insert_without_an_error() {
-        let db = migrated_test_db("channel-ledger-sealed-intent.db").await;
-        assert!(insert_intent_with_status(&db, &intent("sealed"), "expired")
-            .await
-            .unwrap());
-
-        let sealed = get_by_id(&db, "sealed").await.unwrap().unwrap();
-        assert_eq!(sealed.status, "expired");
-        assert_eq!(sealed.resolved_at, Some(10));
-        assert_eq!(sealed.last_error, None);
-        assert_eq!(sealed.attempts, 0);
-        assert_eq!(sealed.next_attempt_at, None);
-        assert!(!insert_intent(&db, &intent("duplicate")).await.unwrap());
     }
 
     #[tokio::test]
@@ -2967,9 +1498,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_text_is_a_binding_grant_and_never_operator_attention() {
-        use super::super::bindings::{
-            BindingKind, MESSAGE_CLASS_AGENT_TEXT, MESSAGE_CLASS_QUESTION,
-        };
+        use super::super::bindings::{BindingKind, MESSAGE_CLASS_AGENT_TEXT};
         let db = migrated_test_db("channel-ledger-agent-text.db").await;
         assert!(bind_target(
             &db,
@@ -2992,14 +1521,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["cairn://p/cairn/2"]
         );
-        let index = binding_index(&db, "telegram").await.unwrap();
-        assert!(index
-            .eligible("cairn://p/cairn/2", MESSAGE_CLASS_QUESTION)
-            .unwrap()
-            .is_empty());
-        assert!(index
-            .eligible("cairn://p/cairn/2", MESSAGE_CLASS_AGENT_TEXT)
-            .is_err());
     }
 
     #[tokio::test]
@@ -3076,71 +1597,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eligible_bindings_filter_by_target_and_effective_message_class() {
-        let db = migrated_test_db("channel-ledger-eligible-bindings.db").await;
-        let target = "cairn://p/cairn/4006";
-        for (conversation, classes) in [
-            ("telegram:427", super::super::bindings::MESSAGE_CLASSES_ALL),
-            ("telegram:428", super::super::bindings::MESSAGE_CLASS_NOTIFY),
-        ] {
-            assert!(bind_target(
-                &db,
-                "telegram",
-                conversation,
-                target,
-                super::super::bindings::BindingKind::Structural,
-                classes,
-                10,
-            )
-            .await
-            .unwrap());
-        }
-        assert!(bind_target(
-            &db,
-            "telegram",
-            "telegram:429",
-            "cairn://p/cairn/4007",
-            super::super::bindings::BindingKind::Structural,
-            super::super::bindings::MESSAGE_CLASSES_ALL,
-            10,
-        )
-        .await
-        .unwrap());
-
-        let index = binding_index(&db, "telegram").await.unwrap();
-        assert_eq!(
-            index
-                .eligible(target, super::super::bindings::MESSAGE_CLASS_QUESTION)
-                .unwrap()
-                .into_iter()
-                .map(|binding| binding.conversation)
-                .collect::<Vec<_>>(),
-            vec!["telegram:427"]
-        );
-        assert_eq!(
-            index
-                .eligible(target, super::super::bindings::MESSAGE_CLASS_NOTIFY)
-                .unwrap()
-                .into_iter()
-                .map(|binding| binding.conversation)
-                .collect::<Vec<_>>(),
-            vec!["telegram:427", "telegram:428"]
-        );
-        assert!(index
-            .eligible(
-                "cairn://p/cairn/4008",
-                super::super::bindings::MESSAGE_CLASS_NOTIFY
-            )
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            binding_index(&db, "telegram").await.unwrap(),
-            index,
-            "an unchanged table reloads to an equal index, so a router keeps its routing"
-        );
-    }
-
-    #[tokio::test]
     async fn provider_ledgers_isolate_cursors_bindings_and_message_ids() {
         let db = migrated_test_db("channel-ledger-provider-isolation.db").await;
         assert_eq!(advance_cursor(&db, "imessage", 42).await.unwrap(), 42);
@@ -3152,21 +1608,17 @@ mod tests {
         telegram.channel = "telegram";
         assert!(insert_intent(&db, &imessage).await.unwrap());
         assert!(insert_intent(&db, &telegram).await.unwrap());
-        assert!(
-            mark_sent(&db, "imessage-intent", "shared-id", None, None, 10)
-                .await
-                .unwrap()
-        );
-        assert!(
-            mark_sent(&db, "telegram-intent", "shared-id", None, None, 11)
-                .await
-                .unwrap()
-        );
+        assert!(mark_sent(&db, "imessage-intent", "shared-id", 10)
+            .await
+            .unwrap());
+        assert!(mark_sent(&db, "telegram-intent", "shared-id", 11)
+            .await
+            .unwrap());
 
         assert_eq!(get_cursor(&db, "imessage").await.unwrap(), Some(42));
         assert_eq!(get_cursor(&db, "telegram").await.unwrap(), Some(7));
         assert_eq!(
-            get_by_provider_guid(&db, "imessage", "shared-id")
+            intentional_send_by_guid(&db, "imessage", "shared-id")
                 .await
                 .unwrap()
                 .unwrap()
@@ -3174,7 +1626,7 @@ mod tests {
             "imessage-intent"
         );
         assert_eq!(
-            get_by_provider_guid(&db, "telegram", "shared-id")
+            intentional_send_by_guid(&db, "telegram", "shared-id")
                 .await
                 .unwrap()
                 .unwrap()

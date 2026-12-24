@@ -376,62 +376,6 @@ async fn message_targets_for_fact(
     checked
 }
 
-async fn bound_conversation(
-    orch: &Orchestrator,
-    bindings: &Bindings<'_>,
-    binding: &ArgumentBinding,
-) -> Result<crate::channels::ConversationAddress, SinkDrop> {
-    let described = describe_binding(binding);
-    let value = match bindings.value(binding) {
-        Value::String(value) if !value.trim().is_empty() => value,
-        Value::Array(_) => {
-            return Err(SinkDrop::new(
-                "unbound_target",
-                None,
-                format!(
-                "a channel destination takes one conversation, and {described} resolved to a list"
-            ),
-            ))
-        }
-        Value::Null | Value::String(_) => {
-            return Err(SinkDrop::new(
-                "unbound_target",
-                None,
-                format!("{described} resolved to nothing"),
-            ))
-        }
-        other => {
-            return Err(SinkDrop::new(
-                "unbound_target",
-                None,
-                format!("{described} resolved to {other}, which is not a conversation address"),
-            ))
-        }
-    };
-    let address: crate::channels::ConversationAddress = value.parse().map_err(|error| {
-        SinkDrop::new(
-            "undeliverable",
-            Some(value.clone()),
-            format!("'{value}' is not a conversation address: {error}"),
-        )
-    })?;
-    let rendered = address.to_string();
-    let configured = orch.resources().configured_conversations(orch).await;
-    match configured.iter().find(|row| row.address == rendered) {
-        None => Err(SinkDrop::new(
-            "undeliverable",
-            Some(rendered.clone()),
-            format!("{rendered} is not a configured conversation"),
-        )),
-        Some(row) if !row.capabilities.append_to_conversation => Err(SinkDrop::new(
-            "undeliverable",
-            Some(rendered),
-            format!("{} does not support append_to_conversation", row.provider),
-        )),
-        Some(_) => Ok(address),
-    }
-}
-
 type ResponseFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 type RunResponse<'f> = &'f (dyn Fn(&str, Value) -> ResponseFuture + Sync);
 
@@ -441,7 +385,6 @@ type RunDecision<'f> = &'f (dyn Fn(&DecisionNode, String) -> DecisionFuture + Sy
 struct Delivery<'a> {
     node_id: &'a str,
     sink: &'a RouteSink,
-    position: usize,
     fields: BTreeMap<String, Value>,
     transforms: Vec<Value>,
 }
@@ -602,11 +545,6 @@ async fn walk<'a>(
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     let mut unrouted = Vec::new();
-    let positions: HashMap<usize, usize> = graph
-        .sinks()
-        .enumerate()
-        .map(|(position, index)| (index, position))
-        .collect();
 
     for &index in graph.order() {
         let node = graph.node(index);
@@ -728,7 +666,6 @@ async fn walk<'a>(
                             deliveries.push(Delivery {
                                 node_id: &node.id,
                                 sink,
-                                position: positions[&index],
                                 fields,
                                 transforms: history,
                             });
@@ -812,7 +749,7 @@ fn prepare_sink_text(
     fields: &BTreeMap<String, Value>,
 ) -> Result<PreparedText, cairn_core_base::text_template::UnboundName> {
     let body = match sink {
-        RouteSink::Message { body, .. } | RouteSink::Channel { body, .. } => body.as_deref(),
+        RouteSink::Message { body, .. } => body.as_deref(),
         _ => None,
     };
     match body {
@@ -833,12 +770,9 @@ fn prepare_sink_text(
 }
 
 fn body_names_event(sink: &RouteSink) -> bool {
-    let (RouteSink::Message {
+    let RouteSink::Message {
         body: Some(body), ..
-    }
-    | RouteSink::Channel {
-        body: Some(body), ..
-    }) = sink
+    } = sink
     else {
         return false;
     };
@@ -846,6 +780,8 @@ fn body_names_event(sink: &RouteSink) -> bool {
         matches!(token, cairn_core_base::text_template::Token::Placeholder { name, .. } if *name == super::EVENT_FIELD)
     })
 }
+
+const RETIRED_CHANNEL_SINK: &str = "channel_sink_retired";
 
 async fn sink_preview(
     orch: &Orchestrator,
@@ -855,39 +791,17 @@ async fn sink_preview(
 ) -> Value {
     let fields = &delivery.fields;
     let node_id = delivery.node_id;
+    if matches!(delivery.sink, RouteSink::Channel { .. }) {
+        return serde_json::json!({"nodeId": node_id, "kind": "channel", "dropped": RETIRED_CHANNEL_SINK});
+    }
     let prepared = match prepare_sink_text(delivery.sink, fields) {
         Ok(prepared) => prepared,
         Err(error) => {
-            let kind = match delivery.sink {
-                RouteSink::Channel { .. } => "channel",
-                _ => "message",
-            };
-            return serde_json::json!({"nodeId": node_id, "kind": kind, "dropped": "unbound_template", "error": error.name});
+            return serde_json::json!({"nodeId": node_id, "kind": "message", "dropped": "unbound_template", "error": error.name});
         }
     };
     match delivery.sink {
-        RouteSink::Channel {
-            destination,
-            initiated_by,
-            ..
-        } => {
-            let mut preview = serde_json::json!({"nodeId":node_id,"kind":"channel","initiatedBy":initiated_by,"text":prepared.text,"context":fields.get("context").and_then(Value::as_str).unwrap_or("[Cairn]"),"jobId":fields.get("jobId").cloned()});
-            match destination {
-                Bindable::Fixed(destination) => {
-                    preview["destination"] = serde_json::json!(destination)
-                }
-                Bindable::Bound(binding) => match bound_conversation(orch, bindings, binding).await
-                {
-                    Ok(address) => preview["destination"] = Value::String(address.to_string()),
-                    Err(drop) => {
-                        preview["destination"] = serde_json::json!(drop.sink_ref);
-                        preview["dropped"] = Value::String(drop.reason.into());
-                        preview["error"] = Value::String(drop.error);
-                    }
-                },
-            }
-            preview
-        }
+        RouteSink::Channel { .. } => unreachable!(),
         RouteSink::Message {
             target, urgency, ..
         } => {
@@ -1120,38 +1034,17 @@ async fn fire_label_sink(
     Ok(canonical)
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelSubmission {
-    pub route_id: String,
-    pub scope_key: String,
-    pub project_id: Option<String>,
-    pub fact: RouteFact,
-    pub transforms_json: Option<String>,
-    pub created_at: i64,
-    pub binding_ref: String,
-    pub text: String,
-    pub context: String,
-    pub job_id: Option<String>,
-    pub initiated_by: Option<String>,
-    #[serde(default)]
-    pub destination: Option<crate::channels::ConversationAddress>,
-    #[serde(default)]
-    pub fact_log_id: Option<i64>,
-}
-
 pub async fn dispatch_row(
     orch: &Orchestrator,
     fact: &RouteFact,
     presence: Presence,
     context: RouteContext<'_>,
     routes: &super::index::RouteSet,
-    submissions: &mut Vec<ChannelSubmission>,
 ) -> Result<(), String> {
     if fact.is_route_generated() {
         return Ok(());
     }
-    dispatch_into(orch, fact, presence, context, routes, submissions).await
+    dispatch_into(orch, fact, presence, context, routes).await
 }
 
 async fn dispatch_into(
@@ -1160,7 +1053,6 @@ async fn dispatch_into(
     presence: Presence,
     context: RouteContext<'_>,
     routes: &super::index::RouteSet,
-    submissions: &mut Vec<ChannelSubmission>,
 ) -> Result<(), String> {
     let fact_log_id = context.event.map(|event| event.id);
     let event = context.event.map(|event| event.uri);
@@ -1286,6 +1178,16 @@ async fn dispatch_into(
                 fact_log_id,
             };
             let transforms_json = serde_json::to_string(&delivery.transforms).ok();
+            if matches!(delivery.sink, RouteSink::Channel { .. }) {
+                record(
+                    orch,
+                    firing,
+                    transforms_json,
+                    Outcome::dropped(RETIRED_CHANNEL_SINK),
+                )
+                .await?;
+                continue;
+            }
             let fields = &delivery.fields;
             let bindings = Bindings {
                 graph: &graph,
@@ -1309,62 +1211,7 @@ async fn dispatch_into(
                 }
             };
             match delivery.sink {
-                RouteSink::Channel {
-                    destination,
-                    initiated_by,
-                    ..
-                } => {
-                    let destination = match destination {
-                        Bindable::Fixed(ChannelDestination::Subscriptions) => None,
-                        Bindable::Fixed(ChannelDestination::Conversation(address)) => {
-                            Some(address.clone())
-                        }
-                        Bindable::Bound(binding) => {
-                            match bound_conversation(orch, &bindings, binding).await {
-                                Ok(address) => Some(address),
-                                Err(drop) => {
-                                    record(
-                                        orch,
-                                        firing,
-                                        transforms_json,
-                                        Outcome::sink_drop(drop, prepared.payload.clone()),
-                                    )
-                                    .await?;
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-                    submissions.push(ChannelSubmission {
-                        // WHY: Position zero uses the persisted ledger key so previously
-                        // delivered facts are not sent again.
-                        binding_ref: match delivery.position {
-                            0 => format!("route:{}:{}", route.id, fact.identity),
-                            position => {
-                                format!("route:{}:{}:{position}", route.id, fact.identity)
-                            }
-                        },
-                        route_id: route.id.clone(),
-                        scope_key: scope_key.clone(),
-                        project_id: context.project_id.map(str::to_owned),
-                        fact: fact.clone(),
-                        transforms_json,
-                        created_at: now,
-                        text: prepared.text,
-                        context: fields
-                            .get("context")
-                            .and_then(Value::as_str)
-                            .unwrap_or("[Cairn]")
-                            .to_string(),
-                        job_id: fields
-                            .get("jobId")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        initiated_by: initiated_by.clone(),
-                        destination,
-                        fact_log_id,
-                    });
-                }
+                RouteSink::Channel { .. } => unreachable!(),
                 RouteSink::Message {
                     target, urgency, ..
                 } => {
@@ -1460,44 +1307,6 @@ async fn dispatch_into(
         }
     }
     Ok(())
-}
-
-pub async fn record_channel_outcome(
-    orch: &Orchestrator,
-    submission: &ChannelSubmission,
-    result: Result<String, String>,
-) -> Result<(), String> {
-    let sink = submission_sink(submission);
-    record(
-        orch,
-        Firing {
-            route_id: &submission.route_id,
-            scope_key: &submission.scope_key,
-            project_id: submission.project_id.as_deref(),
-            fact: &submission.fact,
-            sink: FiringSink::Route(&sink),
-            created_at: submission.created_at,
-            fact_log_id: submission.fact_log_id,
-        },
-        submission.transforms_json.clone(),
-        Outcome::delivery(
-            result,
-            cairn_core_base::storage::firing_snapshot(&submission.text),
-        ),
-    )
-    .await?;
-    Ok(())
-}
-
-fn submission_sink(submission: &ChannelSubmission) -> RouteSink {
-    RouteSink::Channel {
-        destination: Bindable::Fixed(submission.destination.clone().map_or(
-            ChannelDestination::Subscriptions,
-            ChannelDestination::Conversation,
-        )),
-        initiated_by: submission.initiated_by.clone(),
-        body: None,
-    }
 }
 
 async fn begin(
@@ -1601,17 +1410,14 @@ pub mod testing {
         fact: RouteFact,
         presence: Presence,
         context: RouteContext<'_>,
-    ) -> Result<Vec<ChannelSubmission>, String> {
+    ) -> Result<(), String> {
         let source = crate::routes::worker::project_source(orch, context.project_id).await?;
         let routes = orch.fact_log.index.routes(
             &orch.config_dir,
             source.as_ref(),
             orch.services.clock.now(),
         )?;
-        let mut submissions = Vec::new();
-        dispatch_row(orch, &fact, presence, context, &routes, &mut submissions)
-            .await
-            .map(|()| submissions)
+        dispatch_row(orch, &fact, presence, context, &routes).await
     }
 
     pub fn channel_fact(text: &str) -> RouteFact {
@@ -2071,19 +1877,19 @@ mod tests {
         )
         .await;
 
-        let content = |position: usize| {
+        let content = |node_id: &str| {
             let delivery = walked
                 .deliveries
                 .iter()
-                .find(|delivery| delivery.position == position)
+                .find(|delivery| delivery.node_id == node_id)
                 .expect("sink was delivered to");
             (
                 text_of(&delivery.fields).to_owned(),
                 delivery.transforms.len(),
             )
         };
-        assert_eq!(content(0), ("condensed".to_string(), 1));
-        assert_eq!(content(1), ("the whole long message".to_string(), 0));
+        assert_eq!(content("phone"), ("condensed".to_string(), 1));
+        assert_eq!(content("stream"), ("the whole long message".to_string(), 0));
     }
 
     #[tokio::test]
@@ -2183,7 +1989,6 @@ mod tests {
         )
         .await;
         assert_eq!(walked.deliveries.len(), 1);
-        assert_eq!(walked.deliveries[0].position, 0);
     }
 
     async fn orchestrator(
@@ -2403,7 +2208,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let route = "name: loop\ndescription: guard\nnodes:\n  - id: attention\n    type: trigger\n    when: { fact: attention }\n  - id: out\n    type: sink\n    sink: { kind: message, target: 'cairn://p/cairn' }\nedges:\n  - { from: attention, to: out }\n";
         let (orch, db) = orchestrator(temp.path(), &[("loop", route)]).await;
-        let submissions = dispatch(
+        dispatch(
             &orch,
             RouteFact {
                 source: "attention".into(),
@@ -2422,7 +2227,6 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(submissions.is_empty());
         assert_eq!(
             db.query_opt_i64("SELECT COUNT(*) FROM route_firings", ())
                 .await
@@ -2431,12 +2235,8 @@ mod tests {
         );
     }
 
-    fn body_route(kind: &str, body: Option<&str>) -> String {
-        let sink = match kind {
-            "message" => "kind: message, target: 'cairn://p/cairn/42'",
-            "channel" => "kind: channel, destination: 'telegram:42'",
-            _ => unreachable!(),
-        };
+    fn body_route(body: Option<&str>) -> String {
+        let sink = "kind: message, target: 'cairn://p/cairn/42'";
         let body = body
             .map(|body| format!(", body: {}", serde_json::to_string(body).unwrap()))
             .unwrap_or_default();
@@ -2445,167 +2245,140 @@ mod tests {
 
     #[tokio::test]
     async fn sink_body_templates_live_preview_and_journal_agree() {
-        for kind in ["message", "channel"] {
+        let temp = tempfile::tempdir().unwrap();
+        let route = body_route(Some("Via {{text}}."));
+        let (orch, db) = orchestrator(temp.path(), &[("body", &route)]).await;
+        db.execute_batch(PROJECT_FIXTURE).await.unwrap();
+        let preview = test_definition(
+            &orch,
+            &definition(&route),
+            attention_fact("hello {{literal}}"),
+            Presence::Away,
+            in_project(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.sink_previews[0]["text"], "Via hello {{literal}}.");
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM route_firings", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM messages", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        dispatch(
+            &orch,
+            attention_fact("hello {{literal}}"),
+            Presence::Away,
+            in_project(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            issue_messages(&orch, 42).await.as_deref(),
+            Some("route:body:Via hello {{literal}}.")
+        );
+        let firings = cairn_core_base::storage::list_route_firings(&db, "workspace", "body", 10)
+            .await
+            .unwrap();
+        assert_eq!(firings.len(), 1);
+        assert_eq!(firings[0].status, "fired");
+        assert_eq!(
+            firings[0].payload_text.as_deref(),
+            Some("Via hello {{literal}}.")
+        );
+    }
+
+    #[tokio::test]
+    async fn sink_body_templates_unbound_drop_before_delivery_and_preview_has_no_payload() {
+        for empty_list in [false, true] {
             let temp = tempfile::tempdir().unwrap();
-            let route = body_route(kind, Some("Via {{text}}."));
+            let route = body_route(Some("Before {{text}} after"));
             let (orch, db) = orchestrator(temp.path(), &[("body", &route)]).await;
             db.execute_batch(PROJECT_FIXTURE).await.unwrap();
+            let mut fact = attention_fact("upstream must never leak");
+            if empty_list {
+                fact.fields.insert("text".into(), serde_json::json!([]));
+            } else {
+                fact.fields.remove("text");
+            }
             let preview = test_definition(
                 &orch,
                 &definition(&route),
-                attention_fact("hello {{literal}}"),
+                fact.clone(),
                 Presence::Away,
                 in_project(),
             )
             .await
             .unwrap();
-            assert_eq!(preview.sink_previews[0]["text"], "Via hello {{literal}}.");
+            assert_eq!(preview.sink_previews[0]["dropped"], "unbound_template");
+            assert_eq!(preview.sink_previews[0]["error"], "text");
+            assert!(preview.sink_previews[0].get("text").is_none());
             assert_eq!(
                 db.query_opt_i64("SELECT COUNT(*) FROM route_firings", ())
                     .await
                     .unwrap(),
                 Some(0)
             );
+            dispatch(&orch, fact, Presence::Away, in_project())
+                .await
+                .unwrap();
             assert_eq!(
                 db.query_opt_i64("SELECT COUNT(*) FROM messages", ())
                     .await
                     .unwrap(),
-                Some(0)
+                Some(0),
+                "no message delivery"
             );
-            let submissions = dispatch(
-                &orch,
-                attention_fact("hello {{literal}}"),
-                Presence::Away,
-                in_project(),
-            )
-            .await
-            .unwrap();
-            if kind == "channel" {
-                assert_eq!(submissions.len(), 1);
-                assert_eq!(submissions[0].text, "Via hello {{literal}}.");
-                assert_eq!(submissions[0].binding_ref, "route:body:event:1");
-                record_channel_outcome(&orch, &submissions[0], Ok("telegram:42".into()))
-                    .await
-                    .unwrap();
-            } else {
-                assert!(submissions.is_empty());
-                assert_eq!(
-                    issue_messages(&orch, 42).await.as_deref(),
-                    Some("route:body:Via hello {{literal}}.")
-                );
-            }
             let firings =
                 cairn_core_base::storage::list_route_firings(&db, "workspace", "body", 10)
                     .await
                     .unwrap();
             assert_eq!(firings.len(), 1);
-            assert_eq!(firings[0].status, "fired");
-            assert_eq!(
-                firings[0].payload_text.as_deref(),
-                Some("Via hello {{literal}}.")
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn sink_body_templates_unbound_drop_before_delivery_and_preview_has_no_payload() {
-        for kind in ["message", "channel"] {
-            for empty_list in [false, true] {
-                let temp = tempfile::tempdir().unwrap();
-                let route = body_route(kind, Some("Before {{text}} after"));
-                let (orch, db) = orchestrator(temp.path(), &[("body", &route)]).await;
-                db.execute_batch(PROJECT_FIXTURE).await.unwrap();
-                let mut fact = attention_fact("upstream must never leak");
-                if empty_list {
-                    fact.fields.insert("text".into(), serde_json::json!([]));
-                } else {
-                    fact.fields.remove("text");
-                }
-                let preview = test_definition(
-                    &orch,
-                    &definition(&route),
-                    fact.clone(),
-                    Presence::Away,
-                    in_project(),
-                )
-                .await
-                .unwrap();
-                assert_eq!(preview.sink_previews[0]["dropped"], "unbound_template");
-                assert_eq!(preview.sink_previews[0]["error"], "text");
-                assert!(preview.sink_previews[0].get("text").is_none());
-                assert_eq!(
-                    db.query_opt_i64("SELECT COUNT(*) FROM route_firings", ())
-                        .await
-                        .unwrap(),
-                    Some(0)
-                );
-                let submissions = dispatch(&orch, fact, Presence::Away, in_project())
-                    .await
-                    .unwrap();
-                assert!(submissions.is_empty(), "no external channel delivery");
-                assert_eq!(
-                    db.query_opt_i64("SELECT COUNT(*) FROM messages", ())
-                        .await
-                        .unwrap(),
-                    Some(0),
-                    "no message delivery"
-                );
-                let firings =
-                    cairn_core_base::storage::list_route_firings(&db, "workspace", "body", 10)
-                        .await
-                        .unwrap();
-                assert_eq!(firings.len(), 1);
-                assert_eq!(firings[0].status, "dropped");
-                assert_eq!(firings[0].drop_reason.as_deref(), Some("unbound_template"));
-                assert_eq!(firings[0].error.as_deref(), Some("text"));
-                assert_eq!(firings[0].payload_text, None);
-            }
+            assert_eq!(firings[0].status, "dropped");
+            assert_eq!(firings[0].drop_reason.as_deref(), Some("unbound_template"));
+            assert_eq!(firings[0].error.as_deref(), Some("text"));
+            assert_eq!(firings[0].payload_text, None);
         }
     }
 
     #[tokio::test]
     async fn sink_body_templates_name_the_fact_log_row_they_deliver_for() {
-        for kind in ["message", "channel"] {
-            let temp = tempfile::tempdir().unwrap();
-            let route = body_route(kind, Some("Re {{event}}"));
-            let (orch, db) = orchestrator(temp.path(), &[("body", &route)]).await;
-            db.execute_batch(PROJECT_FIXTURE).await.unwrap();
-            let fact = attention_fact("hello");
-            let (id, uri) = logged(&orch, &fact, Some("p")).await;
-            assert_eq!(uri, format!("cairn://p/cairn/events/{id}"));
-            let expected = format!("Re {uri}");
+        let temp = tempfile::tempdir().unwrap();
+        let route = body_route(Some("Re {{event}}"));
+        let (orch, db) = orchestrator(temp.path(), &[("body", &route)]).await;
+        db.execute_batch(PROJECT_FIXTURE).await.unwrap();
+        let fact = attention_fact("hello");
+        let (id, uri) = logged(&orch, &fact, Some("p")).await;
+        assert_eq!(uri, format!("cairn://p/cairn/events/{id}"));
+        let expected = format!("Re {uri}");
 
-            let submissions = dispatch(&orch, fact, Presence::Away, at_event(Some("p"), id, &uri))
-                .await
-                .unwrap();
-            if kind == "channel" {
-                assert_eq!(submissions.len(), 1);
-                assert_eq!(submissions[0].text, expected);
-                assert_eq!(submissions[0].fact_log_id, Some(id));
-                record_channel_outcome(&orch, &submissions[0], Ok("telegram:42".into()))
-                    .await
-                    .unwrap();
-            } else {
-                assert_eq!(
-                    issue_messages(&orch, 42).await,
-                    Some(format!("route:body:{expected}"))
-                );
-            }
-            let firings = cairn_core_base::storage::list_firings_for_fact(&db, id)
-                .await
-                .unwrap();
-            let [firing] = firings.as_slice() else {
-                panic!("one firing joins the row: {firings:?}");
-            };
-            assert_eq!(firing.status, "fired");
-            assert_eq!(firing.payload_text.as_deref(), Some(expected.as_str()));
-        }
+        dispatch(&orch, fact, Presence::Away, at_event(Some("p"), id, &uri))
+            .await
+            .unwrap();
+        assert_eq!(
+            issue_messages(&orch, 42).await,
+            Some(format!("route:body:{expected}"))
+        );
+        let firings = cairn_core_base::storage::list_firings_for_fact(&db, id)
+            .await
+            .unwrap();
+        let [firing] = firings.as_slice() else {
+            panic!("one firing joins the row: {firings:?}");
+        };
+        assert_eq!(firing.status, "fired");
+        assert_eq!(firing.payload_text.as_deref(), Some(expected.as_str()));
     }
 
     #[tokio::test]
     async fn a_project_less_row_is_named_by_its_workspace_uri() {
         let temp = tempfile::tempdir().unwrap();
-        let route = body_route("message", Some("Re {{event}}"));
+        let route = body_route(Some("Re {{event}}"));
         let (orch, db) = orchestrator(temp.path(), &[("body", &route)]).await;
         db.execute_batch(PROJECT_FIXTURE).await.unwrap();
         let fact = attention_fact("hello");
@@ -2623,7 +2396,7 @@ mod tests {
     #[tokio::test]
     async fn the_dry_run_binds_the_sample_row_or_a_marked_placeholder() {
         let temp = tempfile::tempdir().unwrap();
-        let route = body_route("message", Some("Re {{event}}"));
+        let route = body_route(Some("Re {{event}}"));
         let (orch, db) = orchestrator(temp.path(), &[]).await;
         db.execute_batch(PROJECT_FIXTURE).await.unwrap();
         let fact = attention_fact("hello");
@@ -2670,46 +2443,34 @@ mod tests {
 
     #[tokio::test]
     async fn sink_body_templates_rendered_empty_keeps_legacy_empty_content_path() {
-        for kind in ["message", "channel"] {
-            let temp = tempfile::tempdir().unwrap();
-            let upstream = body_route(kind, None);
-            let template = body_route(kind, Some("{{text}}"));
-            let (orch, db) = orchestrator(
-                temp.path(),
-                &[("upstream", &upstream), ("template", &template)],
-            )
-            .await;
-            db.execute_batch(PROJECT_FIXTURE).await.unwrap();
-            let submissions = dispatch(&orch, attention_fact(""), Presence::Away, in_project())
+        let temp = tempfile::tempdir().unwrap();
+        let upstream = body_route(None);
+        let template = body_route(Some("{{text}}"));
+        let (orch, db) = orchestrator(
+            temp.path(),
+            &[("upstream", &upstream), ("template", &template)],
+        )
+        .await;
+        db.execute_batch(PROJECT_FIXTURE).await.unwrap();
+        dispatch(&orch, attention_fact(""), Presence::Away, in_project())
+            .await
+            .unwrap();
+        let legacy = cairn_core_base::storage::list_route_firings(&db, "workspace", "upstream", 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let rendered =
+            cairn_core_base::storage::list_route_firings(&db, "workspace", "template", 1)
                 .await
+                .unwrap()
+                .pop()
                 .unwrap();
-            if kind == "channel" {
-                assert_eq!(submissions.len(), 2);
-                for submission in &submissions {
-                    assert_eq!(submission.text, "");
-                    record_channel_outcome(&orch, submission, Ok("telegram:42".into()))
-                        .await
-                        .unwrap();
-                }
-            }
-            let legacy =
-                cairn_core_base::storage::list_route_firings(&db, "workspace", "upstream", 1)
-                    .await
-                    .unwrap()
-                    .pop()
-                    .unwrap();
-            let rendered =
-                cairn_core_base::storage::list_route_firings(&db, "workspace", "template", 1)
-                    .await
-                    .unwrap()
-                    .pop()
-                    .unwrap();
-            assert_eq!(rendered.status, legacy.status);
-            assert_eq!(rendered.drop_reason, legacy.drop_reason);
-            assert_eq!(rendered.error, legacy.error);
-            assert_eq!(rendered.payload_text, legacy.payload_text);
-            assert_ne!(rendered.drop_reason.as_deref(), Some("unbound_template"));
-        }
+        assert_eq!(rendered.status, legacy.status);
+        assert_eq!(rendered.drop_reason, legacy.drop_reason);
+        assert_eq!(rendered.error, legacy.error);
+        assert_eq!(rendered.payload_text, legacy.payload_text);
+        assert_ne!(rendered.drop_reason.as_deref(), Some("unbound_template"));
     }
 
     #[tokio::test]
@@ -2717,8 +2478,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (orch, _) = orchestrator(temp.path(), &[]).await;
         let template = "Routed to {{answers.thread.citations}}.\nVia {{conversationLabel}} from {{senderLabel}}. If this isn't yours, say so.\n{{text}}";
-        let route = body_route("message", Some(template));
-        let definition = definition(&body_route("message", None));
+        let route = body_route(Some(template));
+        let definition = definition(&body_route(None));
         let graph = RouteGraph::new(&definition).unwrap();
         let sink: RouteSink = serde_json::from_value(
             serde_json::json!({"kind":"message","target":"cairn://p/cairn/42","body":template}),
@@ -2753,7 +2514,6 @@ mod tests {
             sink: &sink,
             fields: fields.clone(),
             transforms: Vec::new(),
-            position: 0,
         };
         let fact = RouteFact {
             source: "channel_message".into(),
@@ -2884,7 +2644,7 @@ mod tests {
 
     #[tokio::test]
     async fn sink_body_templates_use_response_output_instead_of_original_fact_text() {
-        let route = body_route("message", Some("Via {{text}}."))
+        let route = body_route(Some("Via {{text}}."))
             .replace(
                 "  - { id: out,",
                 "  - { id: transform, type: response, response: conveyor }\n  - { id: out,",
@@ -2912,58 +2672,41 @@ mod tests {
 
     #[tokio::test]
     async fn sink_body_templates_keep_prepared_payload_on_address_drops() {
-        for kind in ["message", "channel"] {
-            let temp = tempfile::tempdir().unwrap();
-            let route = body_route(kind, Some("Prepared {{text}}"))
-                .replace(
-                    "target: 'cairn://p/cairn/42'",
-                    "target: { field: detailUri }",
-                )
-                .replace(
-                    "destination: 'telegram:42'",
-                    "destination: { field: conversation }",
-                );
-            let route = if kind == "channel" {
-                route.replace("fact: attention", "fact: channel_message")
-            } else {
-                route
-            };
-            let (orch, db) = orchestrator(temp.path(), &[("body", &route)]).await;
-            db.execute_batch(PROJECT_FIXTURE).await.unwrap();
-            let mut fact = attention_fact("content");
-            if kind == "channel" {
-                fact.source = "channel_message".into();
-            }
-            let previews = test_definition(
-                &orch,
-                &definition(&route),
-                fact.clone(),
-                Presence::Away,
-                in_project(),
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let route = body_route(Some("Prepared {{text}}")).replace(
+            "target: 'cairn://p/cairn/42'",
+            "target: { field: detailUri }",
+        );
+        let (orch, db) = orchestrator(temp.path(), &[("body", &route)]).await;
+        db.execute_batch(PROJECT_FIXTURE).await.unwrap();
+        let fact = attention_fact("content");
+        let previews = test_definition(
+            &orch,
+            &definition(&route),
+            fact.clone(),
+            Presence::Away,
+            in_project(),
+        )
+        .await
+        .unwrap()
+        .sink_previews;
+        assert_eq!(previews[0]["text"], "Prepared content");
+        dispatch(&orch, fact, Presence::Away, in_project())
             .await
-            .unwrap()
-            .sink_previews;
-            assert_eq!(previews[0]["text"], "Prepared content");
-            let submissions = dispatch(&orch, fact, Presence::Away, in_project())
-                .await
-                .unwrap();
-            assert!(submissions.is_empty());
-            let firings =
-                cairn_core_base::storage::list_route_firings(&db, "workspace", "body", 10)
-                    .await
-                    .unwrap();
-            assert_eq!(firings.len(), 1);
-            assert_eq!(firings[0].status, "dropped");
-            assert_eq!(firings[0].drop_reason.as_deref(), Some("unbound_target"));
-            assert_eq!(firings[0].payload_text.as_deref(), Some("Prepared content"));
-        }
+            .unwrap();
+        let firings = cairn_core_base::storage::list_route_firings(&db, "workspace", "body", 10)
+            .await
+            .unwrap();
+        assert_eq!(firings.len(), 1);
+        assert_eq!(firings[0].status, "dropped");
+        assert_eq!(firings[0].drop_reason.as_deref(), Some("unbound_target"));
+        assert_eq!(firings[0].payload_text.as_deref(), Some("Prepared content"));
     }
 
     #[tokio::test]
     async fn sink_body_templates_message_fanout_delivers_one_prepared_body_per_target() {
         let temp = tempfile::tempdir().unwrap();
-        let route = body_route("message", Some("Prepared {{text}}")).replace(
+        let route = body_route(Some("Prepared {{text}}")).replace(
             "target: 'cairn://p/cairn/42'",
             "target: { field: detailUri }",
         );
@@ -2997,10 +2740,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn sink_body_templates_sourced_probability_absent_drops_both_sink_kinds() {
-        let route = crate::routes::definition::FIXTURE_B
-            .replace("kind: message, target:", "kind: message, body: 'Probability {{answers.thread.probability.devops}}', target:")
-            .replace("kind: channel, destination:", "kind: channel, body: 'Probability {{answers.thread.probability.devops}}', destination:");
+    async fn sink_body_templates_sourced_probability_absent_drops_message_sink() {
+        let route = crate::routes::definition::FIXTURE_B.replace(
+            "kind: message, target:",
+            "kind: message, body: 'Probability {{answers.thread.probability.devops}}', target:",
+        );
         let (orch, server) = deciding_workspace(
             vec![choice_reply("thread", "docs", &[("docs", 1.0)])],
             &[("body", &route)],
@@ -3009,11 +2753,10 @@ mod tests {
         orch.db.local.execute_batch("INSERT INTO threads(id, project_id, name, jurisdiction, status, attention, created_at, updated_at) VALUES
             ('t-devops', 'p', 'devops', 'Builds.', 'active', 'none', 1, 1),
             ('t-docs', 'p', 'docs', 'Documentation.', 'active', 'none', 1, 1);").await.unwrap();
-        let submissions = dispatch(&orch, channel_fact("content"), Presence::Away, in_project())
+        dispatch(&orch, channel_fact("content"), Presence::Away, in_project())
             .await
             .unwrap();
         assert_eq!(server.calls(), 1);
-        assert!(submissions.is_empty());
         assert_eq!(
             orch.db
                 .local
@@ -3031,6 +2774,10 @@ mod tests {
         assert!(firings.iter().any(|f| f.sink_kind == "channel"));
         for firing in firings {
             assert_eq!(firing.status, "dropped");
+            if firing.sink_kind == "channel" {
+                assert_eq!(firing.drop_reason.as_deref(), Some(RETIRED_CHANNEL_SINK));
+                continue;
+            }
             assert_eq!(firing.drop_reason.as_deref(), Some("unbound_template"));
             assert_eq!(
                 firing.error.as_deref(),
@@ -3041,7 +2788,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn sink_body_templates_below_threshold_journals_unbound_citations_for_both_kinds() {
+    async fn sink_body_templates_below_threshold_journals_unbound_message_citations() {
         let route = crate::routes::definition::FIXTURE_B
             .replace(
                 "    input: { field: text }",
@@ -3050,10 +2797,6 @@ mod tests {
             .replace(
                 "kind: message, target:",
                 "kind: message, body: 'Routed to {{answers.thread.citations}}.', target:",
-            )
-            .replace(
-                "kind: channel, destination:",
-                "kind: channel, body: 'Routed to {{answers.thread.citations}}.', destination:",
             )
             .replace(
                 "from: pick, to: deliver, when: { answers.thread.outcome: admitted }",
@@ -3071,11 +2814,10 @@ mod tests {
         orch.db.local.execute_batch("INSERT INTO threads(id, project_id, name, jurisdiction, status, attention, created_at, updated_at) VALUES
             ('t-devops', 'p', 'devops', 'Builds.', 'active', 'none', 1, 1),
             ('t-docs', 'p', 'docs', 'Documentation.', 'active', 'none', 1, 1);").await.unwrap();
-        let submissions = dispatch(&orch, channel_fact("content"), Presence::Away, in_project())
+        dispatch(&orch, channel_fact("content"), Presence::Away, in_project())
             .await
             .unwrap();
         assert_eq!(server.calls(), 1);
-        assert!(submissions.is_empty());
         assert_eq!(
             orch.db
                 .local
@@ -3093,6 +2835,10 @@ mod tests {
         assert!(firings.iter().any(|f| f.sink_kind == "channel"));
         for firing in firings {
             assert_eq!(firing.status, "dropped");
+            if firing.sink_kind == "channel" {
+                assert_eq!(firing.drop_reason.as_deref(), Some(RETIRED_CHANNEL_SINK));
+                continue;
+            }
             assert_eq!(firing.drop_reason.as_deref(), Some("unbound_template"));
             assert_eq!(firing.error.as_deref(), Some("answers.thread.citations"));
             assert_eq!(firing.payload_text, None);

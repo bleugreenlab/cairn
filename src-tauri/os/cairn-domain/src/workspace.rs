@@ -11,75 +11,6 @@ pub enum ExternalReplyMode {
     Disabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelInboundCapabilities {
-    pub permissions: bool,
-    pub answers: bool,
-    pub free_text: bool,
-}
-
-impl Default for ChannelInboundCapabilities {
-    fn default() -> Self {
-        Self {
-            permissions: true,
-            answers: true,
-            free_text: false,
-        }
-    }
-}
-
-fn legacy_open_capabilities() -> ChannelInboundCapabilities {
-    ChannelInboundCapabilities {
-        permissions: true,
-        answers: true,
-        free_text: true,
-    }
-}
-
-impl<'de> Deserialize<'de> for ChannelInboundCapabilities {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Capabilities {
-            permissions: bool,
-            answers: bool,
-            free_text: bool,
-        }
-
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Persisted {
-            Legacy(String),
-            Capabilities(Capabilities),
-        }
-
-        match Persisted::deserialize(deserializer)? {
-            Persisted::Legacy(value) => match value.as_str() {
-                "open" => Ok(legacy_open_capabilities()),
-                "bounded" => Ok(Self::default()),
-                "outbound_only" => Ok(Self {
-                    permissions: false,
-                    answers: false,
-                    free_text: false,
-                }),
-                _ => Err(serde::de::Error::unknown_variant(
-                    &value,
-                    &["open", "bounded", "outbound_only"],
-                )),
-            },
-            Persisted::Capabilities(value) => Ok(Self {
-                permissions: value.permissions,
-                answers: value.answers,
-                free_text: value.free_text,
-            }),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelegramChannelConfig {
@@ -89,10 +20,6 @@ pub struct TelegramChannelConfig {
     pub chat_id: String,
     #[serde(default)]
     pub allow_from: Vec<String>,
-    #[serde(default = "legacy_open_capabilities", alias = "inboundPolicy")]
-    pub inbound_capabilities: ChannelInboundCapabilities,
-    #[serde(default)]
-    pub route: MessageClassPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
 }
@@ -141,10 +68,6 @@ pub struct IMessageChannelConfig {
     pub to: String,
     #[serde(default)]
     pub allow_from: Vec<String>,
-    #[serde(default = "legacy_open_capabilities", alias = "inboundPolicy")]
-    pub inbound_capabilities: ChannelInboundCapabilities,
-    #[serde(default)]
-    pub route: MessageClassPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
 }
@@ -156,26 +79,9 @@ impl Default for IMessageChannelConfig {
             executor: None,
             to: String::new(),
             allow_from: Vec::new(),
-            inbound_capabilities: ChannelInboundCapabilities::default(),
-            route: MessageClassPolicy {
-                question: true,
-                permission: true,
-                notify: false,
-            },
             purpose: None,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MessageClassPolicy {
-    #[serde(default = "default_true")]
-    pub question: bool,
-    #[serde(default = "default_true")]
-    pub permission: bool,
-    #[serde(default = "default_true")]
-    pub notify: bool,
 }
 
 pub const SHIPPED_DEFAULT_RECIPE: &str = "build";
@@ -186,20 +92,6 @@ impl Settings {
             .as_deref()
             .unwrap_or(SHIPPED_DEFAULT_RECIPE)
     }
-}
-
-impl Default for MessageClassPolicy {
-    fn default() -> Self {
-        Self {
-            question: true,
-            permission: true,
-            notify: true,
-        }
-    }
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

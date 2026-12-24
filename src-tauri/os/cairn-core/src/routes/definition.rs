@@ -654,17 +654,9 @@ fn validate_sink(
                     return Err("unknown channel initiatedBy value".into());
                 }
             }
-            Bindable::Fixed(ChannelDestination::Conversation(address)) => {
+            Bindable::Fixed(ChannelDestination::Conversation(_)) => {
                 if initiated_by.is_some() {
                     return Err("a conversation channel sink is always Cairn-initiated and cannot declare initiatedBy".into());
-                }
-                if !crate::channels::conversation_capabilities(address.provider())
-                    .append_to_conversation
-                {
-                    return Err(format!(
-                        "{} does not support append_to_conversation",
-                        address.provider()
-                    ));
                 }
             }
             Bindable::Bound(binding) => {

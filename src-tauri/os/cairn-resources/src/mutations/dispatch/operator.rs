@@ -457,9 +457,6 @@ async fn send(
         created_at_ms: now.timestamp_millis(),
     });
     messages::insert(&orch.db.local, &message, delivery.as_ref()).await?;
-    if via.is_phone() {
-        operator_message::submit(via.as_str(), &id);
-    }
     let _ = orch.services.emitter.emit(
         "db-change",
         serde_json::json!({"table": "operator_messages", "action": "insert"}),

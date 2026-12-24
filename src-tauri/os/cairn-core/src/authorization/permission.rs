@@ -29,7 +29,7 @@ use crate::runs::host_wait_successor::{
     start_inline_host_wait_successor, HostWaitAnswer, HostWaitKind, HostWaitSuccessor,
 };
 
-use crate::channels::ledger::OPERATOR_PENDING_REFUSAL;
+use crate::authorization::ask_resolution::OPERATOR_PENDING_REFUSAL;
 
 pub(crate) enum PermissionWait {
     Decided(String),
@@ -61,9 +61,9 @@ pub(crate) mod test_hooks {
     }
 }
 
-pub fn recovered_permission_answer(
+fn recovered_permission_answer(
     decision: PermissionDecision,
-    provenance: &crate::channels::ledger::AskResolution,
+    provenance: &crate::authorization::ask_resolution::AskResolution,
 ) -> Result<PermissionAnswer, String> {
     let transport =
         serde_json::from_value(serde_json::Value::String(provenance.winner_surface.clone()))
@@ -91,6 +91,29 @@ pub fn recovered_permission_answer(
         );
     }
     Ok(answer)
+}
+
+fn stored_permission_choice(answer: &str) -> Result<(PermissionDecision, PermissionScope), String> {
+    match answer {
+        "allow" => Ok((PermissionDecision::Allow, PermissionScope::Once)),
+        "allow_session" => Ok((PermissionDecision::Allow, PermissionScope::Session)),
+        "deny" => Ok((PermissionDecision::Deny, PermissionScope::Once)),
+        value => Err(format!("invalid stored permission winner answer {value:?}")),
+    }
+}
+
+pub(super) fn recover_permission_winner(
+    winner: &super::ask_resolution::AskResolution,
+) -> Result<Option<PermissionAnswer>, String> {
+    // WHY: operator permission decisions require fresh verified approval. The
+    // claim stores attribution, not the evidence that conveys operator authority.
+    if stored_winner_transport(winner).is_some_and(is_operator_transport) {
+        return Ok(None);
+    }
+    let (decision, scope) = stored_permission_choice(&winner.answer)?;
+    Ok(Some(
+        recovered_permission_answer(decision, winner)?.with_containment_scope(scope),
+    ))
 }
 
 struct InlinePermissionAnswer {
@@ -1439,7 +1462,7 @@ pub struct PriorAnswer {
 }
 
 impl PriorAnswer {
-    fn from_winner(winner: &crate::channels::ledger::AskResolution) -> Self {
+    fn from_winner(winner: &crate::authorization::ask_resolution::AskResolution) -> Self {
         let answered_by = match stored_winner_transport(winner) {
             Some(transport) => answerer_label(
                 transport,
@@ -1479,7 +1502,7 @@ fn non_empty(value: &str) -> Option<&str> {
 }
 
 fn stored_winner_transport(
-    winner: &crate::channels::ledger::AskResolution,
+    winner: &crate::authorization::ask_resolution::AskResolution,
 ) -> Option<AppearanceTransport> {
     serde_json::from_value(serde_json::Value::String(winner.winner_surface.clone())).ok()
 }
@@ -1493,7 +1516,9 @@ pub(crate) fn is_operator_transport(transport: AppearanceTransport) -> bool {
     )
 }
 
-fn winner_settled_for_a_later_answer(winner: &crate::channels::ledger::AskResolution) -> bool {
+fn winner_settled_for_a_later_answer(
+    winner: &crate::authorization::ask_resolution::AskResolution,
+) -> bool {
     winner.domain_resolved || stored_winner_transport(winner).is_some_and(is_operator_transport)
 }
 
@@ -1875,7 +1900,7 @@ pub async fn resolve_permission_request(
     resolve_permission_request_impl(orch, request_id, answer, true).await
 }
 
-pub async fn resolve_permission_request_domain(
+pub(super) async fn resolve_permission_request_domain(
     orch: &Orchestrator,
     request_id: &str,
     answer: PermissionAnswer,
@@ -2005,7 +2030,7 @@ async fn resolve_permission_request_impl(
     };
 
     if use_gate {
-        let claim = crate::channels::ledger::claim_ask_resolution(
+        let claim = crate::authorization::ask_resolution::claim_ask_resolution(
             &owning_db,
             request_id,
             behavior,
@@ -2019,8 +2044,8 @@ async fn resolve_permission_request_impl(
         )
         .await?;
         let (won, winner) = match claim {
-            crate::channels::ledger::AskClaim::Won(winner) => (true, winner),
-            crate::channels::ledger::AskClaim::Existing(winner) => (false, winner),
+            crate::authorization::ask_resolution::AskClaim::Won(winner) => (true, winner),
+            crate::authorization::ask_resolution::AskClaim::Existing(winner) => (false, winner),
         };
         let answered_by_this_caller = won
             || (winner.winner_surface == resolution_surface
@@ -2036,12 +2061,7 @@ async fn resolve_permission_request_impl(
         let prior = (!answered_by_this_caller || winner.answer != behavior)
             .then(|| PriorAnswer::from_winner(&winner));
         let caller_note = answer.note.clone();
-        let (winning_decision, winning_scope) = match winner.answer.as_str() {
-            "allow" => (PermissionDecision::Allow, PermissionScope::Once),
-            "allow_session" => (PermissionDecision::Allow, PermissionScope::Session),
-            "deny" => (PermissionDecision::Deny, PermissionScope::Once),
-            value => return Err(format!("invalid stored permission winner answer {value:?}")),
-        };
+        let (winning_decision, winning_scope) = stored_permission_choice(&winner.answer)?;
         let mut winning_answer = match recovered_permission_answer(winning_decision, &winner) {
             Ok(answer) => answer.with_containment_scope(winning_scope),
             Err(_error)
@@ -2065,9 +2085,10 @@ async fn resolve_permission_request_impl(
             None
         };
         let now = chrono::Utc::now().timestamp_millis();
-        let Some(lease) =
-            crate::channels::ledger::try_lease_ask_action(&owning_db, request_id, now, 60_000)
-                .await?
+        let Some(lease) = crate::authorization::ask_resolution::try_lease_ask_action(
+            &owning_db, request_id, now, 60_000,
+        )
+        .await?
         else {
             return Ok(ResolveOutcome {
                 duplicate: true,
@@ -2085,14 +2106,9 @@ async fn resolve_permission_request_impl(
         .await;
         return match result {
             Ok(outcome) => {
-                let receipt = outcome
-                    .withdrawn
-                    .clone()
-                    .unwrap_or_else(|| format!("✓ answered: {behavior}"));
-                crate::channels::ledger::finalize_ask_resolution(
+                crate::authorization::ask_resolution::finalize_ask_resolution(
                     &owning_db,
                     request_id,
-                    &receipt,
                     chrono::Utc::now().timestamp_millis(),
                 )
                 .await?;
@@ -2103,7 +2119,7 @@ async fn resolve_permission_request_impl(
                 Ok(ResolveOutcome { prior, ..outcome })
             }
             Err(error) => {
-                crate::channels::ledger::record_ask_action_failure(
+                crate::authorization::ask_resolution::record_ask_action_failure(
                     &owning_db,
                     &lease,
                     &error,
@@ -5089,7 +5105,7 @@ pub(crate) mod tests {
     async fn unknown_stored_channel_winner_fails_closed() {
         let orch = test_orchestrator().await;
         seed_allow_all_permission(&orch).await;
-        crate::channels::ledger::claim_ask_resolution(
+        crate::authorization::ask_resolution::claim_ask_resolution(
             &orch.db.local,
             "perm-request-1",
             "unknown",
@@ -5137,7 +5153,7 @@ pub(crate) mod tests {
                 .0,
         )
         .unwrap();
-        crate::channels::ledger::claim_ask_resolution(
+        crate::authorization::ask_resolution::claim_ask_resolution(
             &orch.db.local,
             "perm-request-1",
             "allow_session",
@@ -5208,12 +5224,75 @@ pub(crate) mod tests {
         );
     }
     #[tokio::test]
+    async fn claimed_permission_recovery_waits_for_lease_expiry() {
+        use crate::authorization::ask_resolution as ledger;
+
+        let orch = test_orchestrator().await;
+        seed_allow_all_permission(&orch).await;
+        let db = &orch.db.local;
+        let actor = serde_json::to_string(
+            agent_resource_answer(PermissionDecision::Deny)
+                .decision_attribution()
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        let request_id = "perm-request-1";
+        ledger::claim_ask_resolution(
+            db,
+            request_id,
+            "deny",
+            AppearanceTransport::ResourcePatch,
+            None,
+            None,
+            Some(&actor),
+            "permission",
+            request_id,
+            10,
+        )
+        .await
+        .unwrap();
+        ledger::try_lease_ask_action(
+            db,
+            request_id,
+            chrono::Utc::now().timestamp_millis(),
+            60_000,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ledger::recover_claimed_answers(&orch).await.unwrap();
+        assert_eq!(perm_status(&orch).await.as_deref(), Some("pending"));
+
+        db.execute("UPDATE channel_ask_action SET lease_until = 10", ())
+            .await
+            .unwrap();
+        ledger::recover_claimed_answers(&orch).await.unwrap();
+        let winner = ledger::resolution_for_action(db, request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(winner.domain_resolved);
+        assert_eq!(perm_status(&orch).await.as_deref(), Some("denied"));
+        assert_eq!(
+            db.query_one(
+                "SELECT resolution_id, resolution_actor FROM permission_requests WHERE id = ?1",
+                (request_id,),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap(),
+            (winner.resolution_id, actor),
+        );
+    }
+
+    #[tokio::test]
     async fn persisted_authenticated_claim_accepts_only_matching_fresh_proof() {
         let orch = test_orchestrator().await;
         seed_allow_all_permission(&orch).await;
         let approval = desktop_approval();
         let winner_actor = serde_json::to_string(approval.actor()).unwrap();
-        crate::channels::ledger::claim_ask_resolution(
+        crate::authorization::ask_resolution::claim_ask_resolution(
             &orch.db.local,
             "perm-request-1",
             "allow",
@@ -5228,6 +5307,12 @@ pub(crate) mod tests {
         .await
         .unwrap();
 
+        for _ in 0..2 {
+            crate::authorization::ask_resolution::recover_claimed_answers(&orch)
+                .await
+                .unwrap();
+        }
+        assert_eq!(perm_status(&orch).await.as_deref(), Some("pending"));
         let retry = || {
             resolve_permission_request(
                 &orch,
@@ -5285,7 +5370,7 @@ pub(crate) mod tests {
         ] {
             let orch = test_orchestrator().await;
             seed_allow_all_permission(&orch).await;
-            crate::channels::ledger::claim_ask_resolution(
+            crate::authorization::ask_resolution::claim_ask_resolution(
                 &orch.db.local,
                 "perm-request-1",
                 "allow",
@@ -5392,7 +5477,7 @@ pub(crate) mod tests {
         )
         .await;
 
-        crate::channels::ledger::claim_ask_resolution(
+        crate::authorization::ask_resolution::claim_ask_resolution(
             &orch.db.local,
             "perm-request-1",
             "allow",
@@ -5406,12 +5491,14 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let winner =
-            crate::channels::ledger::resolution_for_action(&orch.db.local, "perm-request-1")
-                .await
-                .unwrap()
-                .unwrap();
-        let lease = crate::channels::ledger::try_lease_ask_action(
+        let winner = crate::authorization::ask_resolution::resolution_for_action(
+            &orch.db.local,
+            "perm-request-1",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let lease = crate::authorization::ask_resolution::try_lease_ask_action(
             &orch.db.local,
             "perm-request-1",
             11,
@@ -5429,11 +5516,11 @@ pub(crate) mod tests {
         .await
         .expect_err("a channel reply cannot allow a prompt that names no path");
         assert!(
-            crate::channels::ledger::is_operator_pending_refusal(&refusal),
+            crate::authorization::ask_resolution::is_operator_pending_refusal(&refusal),
             "the refusal has to say it is waiting on a person: {refusal}"
         );
         assert_eq!(
-            crate::channels::ledger::record_ask_action_failure(
+            crate::authorization::ask_resolution::record_ask_action_failure(
                 &orch.db.local,
                 &lease,
                 &refusal,
@@ -5441,7 +5528,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap(),
-            crate::channels::ledger::AskActionFailure::Parked,
+            crate::authorization::ask_resolution::AskActionFailure::Parked,
             "the ledger recognizes this refusal without being told"
         );
 
@@ -5744,7 +5831,7 @@ pub(crate) mod tests {
                 );
                 assert!(orch.containment_grants.is_empty(), "{case}");
                 assert!(
-                    crate::channels::ledger::resolution_for_action(
+                    crate::authorization::ask_resolution::resolution_for_action(
                         &orch.db.local,
                         "perm-request-1"
                     )
@@ -5788,7 +5875,7 @@ pub(crate) mod tests {
                 Some("pending"),
                 "{backend}"
             );
-            assert!(crate::channels::ledger::resolution_for_action(
+            assert!(crate::authorization::ask_resolution::resolution_for_action(
                 &orch.db.local,
                 "perm-request-1",
             )
@@ -6074,7 +6161,7 @@ pub(crate) mod tests {
         seed_allow_all_permission(&orch).await;
         store_crossing(&orch, stored_escape()).await;
         let operator = serde_json::to_string(desktop_approval().actor()).unwrap();
-        crate::channels::ledger::claim_ask_resolution(
+        crate::authorization::ask_resolution::claim_ask_resolution(
             &orch.db.local,
             "perm-request-1",
             "allow",
@@ -6103,11 +6190,13 @@ pub(crate) mod tests {
             .expect("the winner is reported")
             .receipt("perm-1");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("pending"));
-        let winner =
-            crate::channels::ledger::resolution_for_action(&orch.db.local, "perm-request-1")
-                .await
-                .unwrap()
-                .unwrap();
+        let winner = crate::authorization::ask_resolution::resolution_for_action(
+            &orch.db.local,
+            "perm-request-1",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             (
                 winner.answer.as_str(),

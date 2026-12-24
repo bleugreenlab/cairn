@@ -1571,7 +1571,6 @@ async fn run_route_row(
         Ok(routes) => routes,
         Err(error) => return (route_state::FAILED, Some(format!("routes: {error}"))),
     };
-    let mut submissions = Vec::new();
     let event = event_uri(orch, &row).await;
     let result = tokio::time::timeout(
         timeout,
@@ -1588,7 +1587,6 @@ async fn run_route_row(
                 }),
             },
             &routes,
-            &mut submissions,
         ),
     )
     .await
@@ -1609,28 +1607,10 @@ async fn run_route_row(
             log::warn!("route firings of fact {} stay delivering: {error}", row.id);
         }
     }
-    let handover = hand_over(orch, submissions).await;
-    match (result, handover) {
-        (Ok(()), Ok(())) => (route_state::DONE, None),
-        (Err(error), _) | (Ok(()), Err(error)) => (route_state::FAILED, Some(error)),
+    match result {
+        Ok(()) => (route_state::DONE, None),
+        Err(error) => (route_state::FAILED, Some(error)),
     }
-}
-
-async fn hand_over(
-    orch: &Orchestrator,
-    submissions: Vec<super::ChannelSubmission>,
-) -> Result<(), String> {
-    for submission in submissions {
-        if let Err(submission) = crate::channels::submit_route(submission) {
-            super::record_channel_outcome(
-                orch,
-                &submission,
-                Err("channel runtime is unavailable".into()),
-            )
-            .await?;
-        }
-    }
-    Ok(())
 }
 
 async fn prune_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<(), String> {

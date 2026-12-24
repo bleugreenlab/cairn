@@ -42,147 +42,6 @@ const STORED_ROW_ANNOUNCEMENTS: &[(&str, &str)] = &[
     ),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GateKind {
-    Question,
-    Permission,
-    Review,
-}
-
-impl GateKind {
-    pub(crate) const ALL: [GateKind; 3] = [Self::Question, Self::Permission, Self::Review];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Question => "question",
-            Self::Permission => "permission",
-            Self::Review => "review",
-        }
-    }
-
-    fn input_tables(self) -> &'static [&'static str] {
-        match self {
-            Self::Question => QUESTION_GATE_INPUT_TABLES,
-            Self::Permission => PERMISSION_GATE_INPUT_TABLES,
-            Self::Review => REVIEW_GATE_INPUT_TABLES,
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Self::Question => 0,
-            Self::Permission => 1,
-            Self::Review => 2,
-        }
-    }
-}
-
-const QUESTION_GATE_INPUT_TABLES: &[&str] = &[
-    "prompts",
-    "runs",
-    "jobs",
-    "issues",
-    "projects",
-    "executions",
-    "threads",
-    "attention_pushes",
-    "wake_subscriptions",
-];
-
-const PERMISSION_GATE_INPUT_TABLES: &[&str] = &[
-    "permission_requests",
-    "runs",
-    "jobs",
-    "issues",
-    "projects",
-    "executions",
-    "threads",
-    "attention_pushes",
-    "wake_subscriptions",
-];
-
-const REVIEW_GATE_INPUT_TABLES: &[&str] = &[
-    "attention_pushes",
-    "issues",
-    "projects",
-    "merge_requests",
-    "jobs",
-    "artifacts",
-    "threads",
-    "wake_subscriptions",
-];
-
-pub struct GateInputGenerations {
-    generations: [AtomicU64; 3],
-    advanced: tokio::sync::watch::Sender<()>,
-    tally: Mutex<GateInputTally>,
-}
-
-struct GateInputTally {
-    started: Instant,
-    counts: std::collections::BTreeMap<(String, &'static str), u64>,
-}
-
-const GATE_INPUT_TALLY_INTERVAL: Duration = Duration::from_secs(60);
-
-impl Default for GateInputGenerations {
-    fn default() -> Self {
-        Self {
-            generations: Default::default(),
-            advanced: tokio::sync::watch::channel(()).0,
-            tally: Mutex::new(GateInputTally {
-                started: Instant::now(),
-                counts: Default::default(),
-            }),
-        }
-    }
-}
-
-impl GateInputGenerations {
-    pub fn generation(&self, kind: GateKind) -> u64 {
-        self.generations[kind.index()].load(Ordering::Acquire)
-    }
-
-    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
-        self.advanced.subscribe()
-    }
-
-    pub fn note_table(&self, table: &str) {
-        let mut moved = false;
-        for kind in GateKind::ALL {
-            if kind.input_tables().contains(&table) {
-                self.advance(table, kind);
-                moved = true;
-            }
-        }
-        if moved {
-            self.advanced.send_replace(());
-        }
-    }
-
-    fn advance(&self, table: &str, kind: GateKind) {
-        self.generations[kind.index()].fetch_add(1, Ordering::AcqRel);
-        let Ok(mut tally) = self.tally.lock() else {
-            return;
-        };
-        *tally
-            .counts
-            .entry((table.to_string(), kind.as_str()))
-            .or_default() += 1;
-        if tally.started.elapsed() >= GATE_INPUT_TALLY_INTERVAL {
-            let summary = tally
-                .counts
-                .iter()
-                .map(|((table, kind), count)| format!("{table}:{kind}={count}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            log::info!("channel gate input advances {summary}");
-            tally.counts.clear();
-            tally.started = Instant::now();
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) const WORKSPACE_PROJECTION_INPUT_TABLES: &[&str] =
     &["labels", "projects", "executor_enrollments", "requests"];
@@ -201,7 +60,6 @@ pub(crate) fn every_projection_input_table() -> Vec<&'static str> {
 pub(crate) struct ProjectionInvalidatingEmitter {
     inner: Arc<dyn EventEmitter>,
     pending_deliveries: Arc<PendingDeliveriesCache>,
-    gate_inputs: Arc<GateInputGenerations>,
     context_lists: Arc<super::config_resource::ContextListCache>,
 }
 
@@ -209,13 +67,11 @@ impl ProjectionInvalidatingEmitter {
     pub(crate) fn new(
         inner: Arc<dyn EventEmitter>,
         pending_deliveries: Arc<PendingDeliveriesCache>,
-        gate_inputs: Arc<GateInputGenerations>,
         context_lists: Arc<super::config_resource::ContextListCache>,
     ) -> Self {
         Self {
             inner,
             pending_deliveries,
-            gate_inputs,
             context_lists,
         }
     }
@@ -224,7 +80,6 @@ impl ProjectionInvalidatingEmitter {
         let Some(table) = payload.get("table").and_then(Value::as_str) else {
             return;
         };
-        self.gate_inputs.note_table(table);
         if table == "projects" {
             self.context_lists.forget_project_sources();
         }
@@ -2235,7 +2090,6 @@ mod tests {
         emitter: ProjectionInvalidatingEmitter,
         frames: Arc<CapturingEmitter>,
         pending: Arc<PendingDeliveriesCache>,
-        gate_inputs: Arc<GateInputGenerations>,
     }
 
     fn sidebar(floor: Duration) -> Sidebar {
@@ -2246,19 +2100,13 @@ mod tests {
             rebuild_with(|_key| async { Ok(Arc::default()) }),
             recording(&announced, "pending_deliveries"),
         );
-        let gate_inputs = Arc::new(GateInputGenerations::default());
         let frames = Arc::new(CapturingEmitter::new());
-        let emitter = ProjectionInvalidatingEmitter::new(
-            frames.clone(),
-            pending.clone(),
-            gate_inputs.clone(),
-            Arc::default(),
-        );
+        let emitter =
+            ProjectionInvalidatingEmitter::new(frames.clone(), pending.clone(), Arc::default());
         Sidebar {
             emitter,
             frames,
             pending,
-            gate_inputs,
         }
     }
 
@@ -2392,60 +2240,5 @@ mod tests {
                 .all(|frame| frame == "issue_status:proj"),
             "an announcement is passed on, not answered with another"
         );
-    }
-
-    #[test]
-    fn each_gate_kind_advances_on_its_own_inputs_only() {
-        let advances = |frame: Value| {
-            let s = sidebar(STATUS_ROLLUP_FLOOR);
-            let before = GateKind::ALL.map(|kind| s.gate_inputs.generation(kind));
-            s.emit(frame);
-            let after = GateKind::ALL.map(|kind| s.gate_inputs.generation(kind));
-            (
-                after[0] > before[0],
-                after[1] > before[1],
-                after[2] > before[2],
-            )
-        };
-        let expected = [
-            ("prompts", (true, false, false)),
-            ("permission_requests", (false, true, false)),
-            ("runs", (true, true, false)),
-            ("executions", (true, true, false)),
-            ("merge_requests", (false, false, true)),
-            ("artifacts", (false, false, true)),
-            ("attention_pushes", (true, true, true)),
-            ("issues", (true, true, true)),
-            ("jobs", (true, true, true)),
-            ("threads", (true, true, true)),
-            ("wake_subscriptions", (true, true, true)),
-            ("events", (false, false, false)),
-            ("turns", (false, false, false)),
-            ("sessions", (false, false, false)),
-            ("executor_enrollments", (false, false, false)),
-            ("channel_outbound", (false, false, false)),
-        ];
-        for (table, want) in expected {
-            assert_eq!(
-                advances(serde_json::json!({"table": table, "projectId": "proj"})),
-                want,
-                "{table}: (question, permission, review)"
-            );
-            assert_eq!(
-                advances(serde_json::json!({"table": table})),
-                want,
-                "{table} unscoped: (question, permission, review)"
-            );
-        }
-    }
-
-    #[test]
-    fn a_gate_input_advance_wakes_its_subscribers() {
-        let inputs = GateInputGenerations::default();
-        let woken = inputs.subscribe();
-        inputs.note_table("events");
-        assert!(!woken.has_changed().unwrap());
-        inputs.note_table("prompts");
-        assert!(woken.has_changed().unwrap());
     }
 }

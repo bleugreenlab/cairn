@@ -2,8 +2,7 @@
 use super::*;
 use crate::channels::bindings::{BindingKind, MESSAGE_CLASS_AGENT_TEXT};
 use crate::channels::ledger::InboundRecord;
-use crate::channels::RouteSubmissionCapture;
-use crate::routes::{ChannelSubmission, Mint, Presence, RouteFact};
+use crate::routes::{Mint, Presence, RouteFact};
 use cairn_core_base::storage::RowExt;
 use cairn_uri::{build_project_uri, CairnResource};
 use serde_json::json;
@@ -185,10 +184,8 @@ pub async fn seed(orch: &Orchestrator, inbound: &Inbound<'_>) -> i64 {
 }
 pub struct Routed {
     pub row: FactRow,
-    pub acknowledgements: Vec<ChannelSubmission>,
 }
 pub async fn route(orch: &Orchestrator, inbound: &Inbound<'_>) -> Routed {
-    let mut capture = RouteSubmissionCapture::new("telegram").await;
     let id = seed(orch, inbound).await;
     let stored = cairn_core_base::storage::get_fact(&orch.db.local, id)
         .await
@@ -201,11 +198,6 @@ pub async fn route(orch: &Orchestrator, inbound: &Inbound<'_>) -> Routed {
         stored.fields_json
     );
     drain_fact_log(orch).await;
-    let acknowledgements = capture
-        .take()
-        .into_iter()
-        .filter(|submission| submission.route_id == ROUTE)
-        .collect();
     let row = cairn_core_base::storage::get_fact(&orch.db.local, id)
         .await
         .unwrap()
@@ -215,10 +207,7 @@ pub async fn route(orch: &Orchestrator, inbound: &Inbound<'_>) -> Routed {
         (route_state::DONE, None),
         "the row settles cleanly"
     );
-    Routed {
-        row,
-        acknowledgements,
-    }
+    Routed { row }
 }
 pub async fn thread_messages(orch: &Orchestrator) -> Vec<(String, String, String)> {
     orch.db
@@ -258,15 +247,17 @@ pub async fn assert_nothing_delivered(orch: &Orchestrator) {
     assert!(thread_messages(orch).await.is_empty());
     let firings = firings(orch).await;
     assert!(
-        firings.is_empty(),
-        "no delivery, and no dropped or unrouted firing: {firings:#?}"
+        firings.iter().all(|row| {
+            row.sink_kind == "channel"
+                && row.status == "dropped"
+                && row.drop_reason.as_deref() == Some("channel_sink_retired")
+        }),
+        "only retired sink firings are allowed: {firings:#?}"
     );
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn messages_outside_unaddressed_ambient_telegram_do_not_fire_the_route() {
     let (orch, server) = ambient_workspace(vec![], &[&chartered()]).await;
-    let mut primary = RouteSubmissionCapture::new("telegram").await;
-    let mut imessage = RouteSubmissionCapture::new("imessage").await;
     let addressed = Inbound {
         addressed: true,
         ..Inbound::ambient("in-9", FIRST, "ada", "@devops is the build red?")
@@ -295,14 +286,7 @@ async fn messages_outside_unaddressed_ambient_telegram_do_not_fire_the_route() {
             "no route's trigger matched, so the route lane never claimed it"
         );
     }
-    let mut submitted = primary.take();
-    submitted.extend(imessage.take());
-    assert!(
-        submitted
-            .iter()
-            .all(|submission| submission.route_id != ROUTE),
-        "{submitted:#?}"
-    );
     assert_eq!(server.calls(), 0);
+    assert!(firings(&orch).await.is_empty());
     assert_nothing_delivered(&orch).await;
 }

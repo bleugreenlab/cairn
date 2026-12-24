@@ -1,17 +1,16 @@
 use super::{imessage, router};
 use cairn_channels::{telegram, ChannelHealth, ChannelLiveness, ChannelProvider, OperatorPresence};
 use cairn_core::channels::{
-    admission_state, clear_admission_state, held_asks, imessage_admission_wake, install_runtime,
-    ledger, operator_presence, operator_presence_mode, remove_runtime, router_blocker,
-    running_runtime, set_admission_state, set_router_blocker, submission, supervise_admission,
-    telegram_admission_wake, telegram_identity_error, OperatorPresenceMode,
+    admission_state, clear_admission_state, imessage_admission_wake, install_runtime, ledger,
+    operator_presence, operator_presence_mode, remove_runtime, running_runtime,
+    set_admission_state, submission, supervise_admission, telegram_admission_wake,
+    telegram_identity_error, OperatorPresenceMode,
 };
 use serde::Serialize;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const ADMISSION_RETRY_INTERVAL: Duration = Duration::from_secs(2);
-const SESSION_RESUME_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 fn channel_token_error(
     channel: &str,
@@ -34,51 +33,6 @@ fn channel_token_validation_preserves_unavailability() {
         channel_token_error("Telegram", &Err(error.clone())),
         Some(error)
     );
-}
-
-#[derive(Default)]
-struct SessionContinuity {
-    config: Option<Vec<u8>>,
-    downtime_started: Option<Instant>,
-    running_since: Option<Instant>,
-}
-
-impl SessionContinuity {
-    fn boundary<T: Serialize>(&mut self, config: &T, now: Instant) -> router::SessionBoundary {
-        let config = serde_json::to_vec(config).expect("channel config serializes");
-        let boundary = match (&self.config, self.downtime_started) {
-            (Some(previous), Some(started))
-                if previous == &config && now.duration_since(started) <= SESSION_RESUME_WINDOW =>
-            {
-                router::SessionBoundary::Resumed
-            }
-            _ => router::SessionBoundary::Fresh,
-        };
-        if self.config.as_ref() != Some(&config) {
-            self.config = Some(config);
-            self.downtime_started = None;
-        }
-        self.running_since = Some(now);
-        boundary
-    }
-
-    fn stopped(&mut self, now: Instant) {
-        self.downtime_started.get_or_insert(now);
-        self.running_since = None;
-    }
-
-    fn observe_running(&mut self, now: Instant) {
-        if self
-            .running_since
-            .is_some_and(|started| now.duration_since(started) > SESSION_RESUME_WINDOW)
-        {
-            self.downtime_started = None;
-        }
-    }
-
-    fn disabled(&mut self) {
-        *self = Self::default();
-    }
 }
 
 pub async fn configured_conversations_json(
@@ -161,8 +115,6 @@ pub struct ChannelRuntimeStatus {
     pub last_send_error: Option<String>,
     pub pending_count: i64,
     pub failed_count: i64,
-    pub held_by_agent_count: i64,
-    pub oldest_held_ask_age_seconds: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,24 +126,15 @@ pub struct ChannelInboundSummary {
     pub received_at: i64,
 }
 
-fn classify_runtime_health(
-    health: Option<ChannelHealth>,
-    router_blocker: Option<String>,
-) -> (&'static str, Option<String>) {
-    match router_blocker {
-        Some(error) => (
-            "dead",
-            Some(format!("blocked: backlog seal failed: {error}")),
-        ),
-        None => match health {
-            Some(ChannelHealth::Ready) => ("bridgeUp", None),
-            Some(ChannelHealth::Degraded { reason }) => ("degraded", Some(reason)),
-            Some(ChannelHealth::Unavailable { reason }) if reason.contains("offline") => {
-                ("executorOffline", Some(reason))
-            }
-            Some(ChannelHealth::Unavailable { reason }) => ("dead", Some(reason)),
-            None => ("dead", Some("channel is not running".into())),
-        },
+fn classify_runtime_health(health: Option<ChannelHealth>) -> (&'static str, Option<String>) {
+    match health {
+        Some(ChannelHealth::Ready) => ("bridgeUp", None),
+        Some(ChannelHealth::Degraded { reason }) => ("degraded", Some(reason)),
+        Some(ChannelHealth::Unavailable { reason }) if reason.contains("offline") => {
+            ("executorOffline", Some(reason))
+        }
+        Some(ChannelHealth::Unavailable { reason }) => ("dead", Some(reason)),
+        None => ("dead", Some("channel is not running".into())),
     }
 }
 
@@ -209,14 +152,13 @@ pub async fn runtime_status(
     )
     .await;
     let presence_mode = operator_presence_mode();
-    let router_blocker = router_blocker(provider_id);
     let admission = admission_state(provider_id);
     let (state, detail) = if runtime.is_none() {
         admission
             .map(|(state, detail)| (state, Some(detail)))
-            .unwrap_or_else(|| classify_runtime_health(health, router_blocker))
+            .unwrap_or_else(|| classify_runtime_health(health))
     } else {
-        classify_runtime_health(health, router_blocker)
+        classify_runtime_health(health)
     };
     let unsolicited_inbound = ledger::list_inbound(&orch.db.local, provider_id, 50)
         .await
@@ -230,7 +172,6 @@ pub async fn runtime_status(
         })
         .collect();
     let (last_send_error, undelivered) = ledger::outbound_status(&orch.db.local, provider_id).await;
-    let held = held_asks(provider_id);
     let now = chrono::Utc::now().timestamp();
     ChannelRuntimeStatus {
         provider: provider_id,
@@ -246,10 +187,6 @@ pub async fn runtime_status(
         last_send_error,
         pending_count: undelivered.pending,
         failed_count: undelivered.failed,
-        held_by_agent_count: held.count,
-        oldest_held_ask_age_seconds: held
-            .oldest_held_at
-            .map(|raised| now.saturating_sub(raised).max(0)),
     }
 }
 
@@ -396,7 +333,6 @@ async fn spawn_imessage(
         config.allow_from.clone(),
     ));
     set_admission_state("imessage", None);
-    set_router_blocker("imessage", None);
     install_runtime("imessage", provider.clone());
     let health_task = provider.spawn_health_monitor();
     let watch_provider = provider.clone();
@@ -441,15 +377,7 @@ async fn spawn_imessage(
         }
     });
     let mut tasks = vec![health_task, watch_task];
-    tasks.extend(router::spawn(
-        orch.clone(),
-        provider.clone(),
-        "imessage",
-        config.to.clone(),
-        config.route.clone(),
-        config.inbound_capabilities,
-        router::SessionBoundary::Fresh,
-    ));
+    tasks.extend(router::spawn(orch.clone(), provider.clone(), "imessage"));
 
     loop {
         let restart = tokio::select! {
@@ -466,21 +394,19 @@ async fn spawn_imessage(
             }
             executor.shutdown().await;
             remove_runtime("imessage");
-            set_router_blocker("imessage", None);
+            submission::unregister("imessage");
             return Ok(());
         }
     }
 }
 
 async fn supervise_telegram(orch: cairn_core::internal::orchestrator::Orchestrator) {
-    let mut continuity = SessionContinuity::default();
     loop {
         park_if_sealed(&orch, "telegram").await;
         let config = cairn_core::config::settings::load_settings(&orch.config_dir)
             .channels
             .telegram;
         if !config.enabled {
-            continuity.disabled();
             clear_admission_state("telegram");
             tokio::select! {
                 () = telegram_admission_wake().notified() => {},
@@ -547,16 +473,7 @@ async fn supervise_telegram(orch: cairn_core::internal::orchestrator::Orchestrat
         );
         install_runtime("telegram", provider.clone());
         clear_admission_state("telegram");
-        set_router_blocker("telegram", None);
-        let mut tasks = router::spawn(
-            orch.clone(),
-            provider.clone(),
-            "telegram",
-            config.chat_id.clone(),
-            config.route.clone(),
-            config.inbound_capabilities,
-            continuity.boundary(&config, Instant::now()),
-        );
+        let mut tasks = router::spawn(orch.clone(), provider.clone(), "telegram");
         let mut polling = provider.start();
         let mut polling_finished = false;
         loop {
@@ -570,7 +487,6 @@ async fn supervise_telegram(orch: cairn_core::internal::orchestrator::Orchestrat
                     break;
                 }
                 () = tokio::time::sleep(ADMISSION_RETRY_INTERVAL) => {
-                    continuity.observe_running(Instant::now());
                     let mut current = cairn_core::config::settings::load_settings(&orch.config_dir).channels.telegram;
                     current.purpose.clone_from(&config.purpose);
                     if current != config { break; }
@@ -586,93 +502,12 @@ async fn supervise_telegram(orch: cairn_core::internal::orchestrator::Orchestrat
         }
         remove_runtime("telegram");
         submission::unregister("telegram");
-        set_router_blocker("telegram", None);
-        continuity.stopped(Instant::now());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn session_continuity_resumes_only_an_identical_short_interruption() {
-        let start = Instant::now();
-        let mut continuity = SessionContinuity::default();
-        let config = serde_json::json!({"enabled": true, "destination": "one"});
-
-        assert_eq!(
-            continuity.boundary(&config, start),
-            router::SessionBoundary::Fresh
-        );
-        continuity.stopped(start + Duration::from_secs(10));
-        assert_eq!(
-            continuity.boundary(&config, start + Duration::from_secs(20)),
-            router::SessionBoundary::Resumed
-        );
-
-        continuity.stopped(start + Duration::from_secs(30));
-        assert_eq!(
-            continuity.boundary(
-                &config,
-                start + SESSION_RESUME_WINDOW + Duration::from_secs(11)
-            ),
-            router::SessionBoundary::Fresh
-        );
-    }
-
-    #[test]
-    fn session_continuity_keeps_downtime_across_failed_starts() {
-        let start = Instant::now();
-        let mut continuity = SessionContinuity::default();
-        let config = serde_json::json!({"enabled": true});
-        continuity.boundary(&config, start);
-        continuity.stopped(start + Duration::from_secs(1));
-
-        assert_eq!(
-            continuity.boundary(&config, start + Duration::from_secs(2)),
-            router::SessionBoundary::Resumed
-        );
-        continuity.stopped(start + Duration::from_secs(3));
-        assert_eq!(
-            continuity.boundary(
-                &config,
-                start + SESSION_RESUME_WINDOW + Duration::from_secs(2)
-            ),
-            router::SessionBoundary::Fresh
-        );
-    }
-
-    #[test]
-    fn config_change_and_reenable_start_fresh_sessions() {
-        let start = Instant::now();
-        let mut continuity = SessionContinuity::default();
-        continuity.boundary(&"one", start);
-        continuity.stopped(start + Duration::from_secs(1));
-        assert_eq!(
-            continuity.boundary(&"two", start + Duration::from_secs(2)),
-            router::SessionBoundary::Fresh
-        );
-        continuity.disabled();
-        assert_eq!(
-            continuity.boundary(&"two", start + Duration::from_secs(3)),
-            router::SessionBoundary::Fresh
-        );
-    }
-
-    #[test]
-    fn backlog_seal_failure_overrides_ready_bridge_health() {
-        let (state, detail) = classify_runtime_health(
-            Some(ChannelHealth::Ready),
-            Some("database unavailable".into()),
-        );
-
-        assert_eq!(state, "dead");
-        assert_eq!(
-            detail.as_deref(),
-            Some("blocked: backlog seal failed: database unavailable")
-        );
-    }
 
     #[test]
     fn feed_state_never_promotes_bridge_health_to_receipt_health() {

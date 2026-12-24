@@ -1,7 +1,7 @@
 use cairn_uri::{parse_uri, CairnResource};
 use uuid::Uuid;
 
-use super::{ledger, render_text_floor, ConversationAddress, OutboundAsk};
+use super::{ledger, ConversationAddress};
 use cairn_core_base::storage::{FactRow, LocalDb, RowExt};
 
 pub fn sent_to_originating_conversation<'a>(
@@ -92,9 +92,6 @@ pub async fn enqueue(
     let id = Uuid::new_v4().to_string();
     let binding_ref = binding_ref(&id, sender_home);
     let conversation = address.to_string();
-    let rendered = render_text_floor(&OutboundAsk::Notify {
-        text: content.to_string(),
-    });
     let provider = address.provider().id();
     let intent = ledger::NewOutbound {
         id: &id,
@@ -103,7 +100,7 @@ pub async fn enqueue(
         binding_ref: &binding_ref,
         conversation: &conversation,
         job_id,
-        rendered_text: &rendered,
+        rendered_text: content,
         rendering: "text",
         created_at: chrono::Utc::now().timestamp_millis(),
     };
@@ -116,7 +113,7 @@ pub async fn enqueue(
             "agent message {id} collided with an existing channel_outbound intent"
         ));
     }
-    super::submit_agent_message(provider, &id);
+    super::submission::wake(provider);
     Ok(id)
 }
 

@@ -1457,13 +1457,35 @@ pub async fn resolve_prompt(
     resolve_prompt_impl(orch, prompt_id, resolution, provenance, use_gate).await
 }
 
-pub async fn resolve_prompt_domain(
+pub(super) async fn recover_prompt_winner(
     orch: &Orchestrator,
     prompt_id: &str,
-    resolution: PromptResolution,
-    provenance: crate::turns::queries::ResolutionProvenance,
-) -> Result<PromptAnswerOutcome, String> {
-    resolve_prompt_impl(orch, prompt_id, resolution, Some(provenance), false).await
+    winner: &super::ask_resolution::AskResolution,
+) -> Result<(), String> {
+    let db = cairn_core_base::routing::owning_db_for_prompt(&orch.db, prompt_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let gate = db
+        .read(|conn| {
+            let prompt_id = prompt_id.to_string();
+            Box::pin(async move { prompt_gate_conn(conn, &prompt_id).await })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let Ok(gate) = gate else {
+        return Ok(());
+    };
+    let resolution =
+        PromptAnswers::decode_stored(&winner.answer).into_resolution(gate.questions.len())?;
+    resolve_prompt_impl(
+        orch,
+        prompt_id,
+        resolution,
+        Some(winner.resolution_provenance()?),
+        false,
+    )
+    .await
+    .map(|_| ())
 }
 
 pub(crate) async fn load_prompt_questions_conn(
@@ -1591,7 +1613,7 @@ async fn resolve_prompt_impl(
         }
         let questions = gate.questions;
         check_resolution_fits(&resolution, &questions, gate.mcp_owned)?;
-        let claim = crate::channels::ledger::claim_ask_resolution(
+        let claim = crate::authorization::ask_resolution::claim_ask_resolution(
             &gate_db,
             prompt_id,
             &resolution.to_stored(),
@@ -1605,16 +1627,18 @@ async fn resolve_prompt_impl(
         )
         .await?;
         let (winner, duplicate) = match claim {
-            crate::channels::ledger::AskClaim::Won(winner) => (winner, false),
-            crate::channels::ledger::AskClaim::Existing(winner) => (winner, true),
+            crate::authorization::ask_resolution::AskClaim::Won(winner) => (winner, false),
+            crate::authorization::ask_resolution::AskClaim::Existing(winner) => (winner, true),
         };
         let winning = PromptAnswers::decode_stored(&winner.answer);
         let winning_response = winning.render(&questions);
         let winning_form = winning.form();
         let winning_provenance = winner.resolution_provenance()?;
         let now = chrono::Utc::now().timestamp_millis();
-        let Some(lease) =
-            crate::channels::ledger::try_lease_ask_action(&gate_db, prompt_id, now, 60_000).await?
+        let Some(lease) = crate::authorization::ask_resolution::try_lease_ask_action(
+            &gate_db, prompt_id, now, 60_000,
+        )
+        .await?
         else {
             return Ok(PromptAnswerOutcome {
                 duplicate: true,
@@ -1640,12 +1664,19 @@ async fn resolve_prompt_impl(
             )),
         };
         return match result {
-            Ok(outcome) if outcome.withdrawn.is_some() => Ok(outcome),
-            Ok(mut outcome) if outcome.duplicate => {
-                crate::channels::ledger::finalize_ask_resolution(
+            Ok(outcome) if outcome.withdrawn.is_some() => {
+                crate::authorization::ask_resolution::finalize_ask_resolution(
                     &gate_db,
                     prompt_id,
-                    &format!("✓ {}: {}", outcome.form, outcome.response),
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .await?;
+                Ok(outcome)
+            }
+            Ok(mut outcome) if outcome.duplicate => {
+                crate::authorization::ask_resolution::finalize_ask_resolution(
+                    &gate_db,
+                    prompt_id,
                     chrono::Utc::now().timestamp_millis(),
                 )
                 .await?;
@@ -1653,10 +1684,9 @@ async fn resolve_prompt_impl(
                 Ok(outcome)
             }
             Ok(mut outcome) => {
-                crate::channels::ledger::finalize_ask_resolution(
+                crate::authorization::ask_resolution::finalize_ask_resolution(
                     &gate_db,
                     prompt_id,
-                    &format!("✓ {winning_form}: {winning_response}"),
                     chrono::Utc::now().timestamp_millis(),
                 )
                 .await?;
@@ -1665,7 +1695,7 @@ async fn resolve_prompt_impl(
                 Ok(outcome)
             }
             Err(error) => {
-                crate::channels::ledger::record_ask_action_failure(
+                crate::authorization::ask_resolution::record_ask_action_failure(
                     &gate_db,
                     &lease,
                     &error,

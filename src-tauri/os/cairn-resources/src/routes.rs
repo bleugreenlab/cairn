@@ -22,7 +22,7 @@ async fn scope_key(o: &Orchestrator, p: Option<&str>) -> Result<String, String> 
 }
 fn sink_kind(s: &RouteSink) -> &'static str {
     match s {
-        RouteSink::Channel { .. } => "channel",
+        RouteSink::Channel { .. } => "channel (retired)",
         RouteSink::Message { .. } => "message",
         RouteSink::Issue { .. } => "issue",
         RouteSink::Label { .. } => "label",

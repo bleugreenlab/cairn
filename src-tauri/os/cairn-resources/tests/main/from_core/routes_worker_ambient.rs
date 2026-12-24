@@ -7,18 +7,6 @@ use cairn_uri::build_thread_uri;
 use serde_json::json;
 use serde_json::Value;
 
-const HINT: &str = "Start with @thread or #channel to route it.";
-
-const ACK_ROUTED: usize = 1;
-
-const ACK_BELOW_THRESHOLD: usize = 2;
-
-const ACK_ABSTAINED: usize = 3;
-
-const ACK_UNAVAILABLE: usize = 4;
-
-const ACK_FAILED: usize = 5;
-
 const UNCHARTERED: &str =
     "INSERT INTO threads(id, project_id, name, jurisdiction, status, attention, created_at, updated_at) VALUES
        ('t-old', 'p', 'old', 'Retired.', 'closed', 'none', 1, 1),
@@ -150,105 +138,22 @@ fn event_of(routed: &Routed) -> String {
     fact_row_uri(Some(PROJECT), routed.row.id)
 }
 
-fn one_acknowledgement(
-    routed: &Routed,
-    inbound: &Inbound<'_>,
-    position: usize,
-    text: &str,
-) -> Value {
-    let [ack] = routed.acknowledgements.as_slice() else {
-        panic!(
-            "exactly one acknowledgement: {:#?}",
-            routed
-                .acknowledgements
-                .iter()
-                .map(|ack| (&ack.binding_ref, &ack.text))
-                .collect::<Vec<_>>()
-        );
-    };
-    assert_eq!(
-        ack.binding_ref,
-        format!("route:{ROUTE}:channel-message:{}:{position}", inbound.id)
-    );
-    assert_eq!(
-        ack.destination.as_ref().map(ToString::to_string).as_deref(),
-        Some(inbound.conversation)
-    );
-    assert_eq!(ack.text, text);
-    assert_eq!(ack.fact_log_id, Some(routed.row.id));
-    assert_eq!(
-        ack.fact.fields["text"], inbound.text,
-        "the fact the route saw was hydrated from the inbound record"
-    );
-    decision_record(ack.transforms_json.as_deref())
-}
-
-async fn assert_ack_journal(
-    orch: &Orchestrator,
-    routed: &Routed,
-    inbound: &Inbound<'_>,
-    record: &Value,
-) {
-    let [ack] = routed.acknowledgements.as_slice() else {
-        panic!("one acknowledgement to journal");
-    };
-    let before = firings(orch).await;
-    cairn_core::routes::record_channel_outcome(orch, ack, Ok(inbound.conversation.to_string()))
+async fn retired_sink_decision(orch: &Orchestrator, routed: &Routed) -> Value {
+    let rows = cairn_core_base::storage::list_firings_for_fact(&orch.db.local, routed.row.id)
         .await
         .unwrap();
-    let all = firings(orch).await;
-    assert_eq!(
-        all.len(),
-        before.len() + 1,
-        "the receipt adds exactly one firing: {all:#?}"
-    );
-    let added: Vec<_> = all
+    let channel: Vec<_> = rows
         .iter()
-        .filter(|firing| !before.iter().any(|earlier| earlier.id == firing.id))
+        .filter(|row| row.sink_kind == "channel")
         .collect();
-    let mut kept: Vec<_> = all
-        .iter()
-        .filter(|firing| before.iter().any(|earlier| earlier.id == firing.id))
-        .cloned()
-        .collect();
-    let mut earlier = before.clone();
-    kept.sort_by(|a, b| a.id.cmp(&b.id));
-    earlier.sort_by(|a, b| a.id.cmp(&b.id));
-    assert_eq!(kept, earlier, "every earlier firing is unchanged");
-    let [firing] = added.as_slice() else {
-        panic!("one new firing: {all:#?}");
+    let [row] = channel.as_slice() else {
+        panic!("exactly one retired sink firing: {rows:#?}");
     };
-    assert_eq!(firing.sink_kind, "channel");
-    assert_eq!(
-        firing.fact_identity,
-        format!("channel-message:{}", inbound.id)
-    );
-    assert_eq!(
-        (
-            firing.status.as_str(),
-            firing.sink_ref.as_deref(),
-            firing.payload_text.clone(),
-            firing.trigger_source.as_str(),
-            firing.fact_log_id,
-            firing.project_id.as_deref(),
-        ),
-        (
-            "fired",
-            Some(inbound.conversation),
-            cairn_core_base::storage::firing_snapshot(&ack.text),
-            "channel_message",
-            Some(routed.row.id),
-            Some("p"),
-        )
-    );
-    let journaled = decision_record(firing.transforms_json.as_deref());
-    assert_eq!(&journaled, record, "the firing journals the decision");
-    assert_eq!(journaled["answers"], record["answers"]);
-    assert_eq!(journaled["asked"], record["asked"]);
-    assert!(
-        all.iter().all(|firing| firing.status == "fired"),
-        "no unexpected dropped firing: {all:#?}"
-    );
+    assert_eq!(row.status, "dropped");
+    assert_eq!(row.drop_reason.as_deref(), Some("channel_sink_retired"));
+    assert_eq!(row.sink_ref, None);
+    assert_eq!(row.payload_text, None);
+    decision_record(row.transforms_json.as_deref())
 }
 
 fn assert_route_floors(record: &Value) {
@@ -259,7 +164,7 @@ fn assert_route_floors(record: &Value) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_admitted_thread_hears_the_message_and_the_conversation_hears_where_it_went() {
+async fn one_admitted_thread_receives_the_message() {
     let (orch, server) = ambient_workspace(
         vec![choice_reply("devops", &[("devops", 0.9)])],
         &[&chartered(), UNCHARTERED, DEVOPS_SESSION],
@@ -300,12 +205,7 @@ async fn one_admitted_thread_hears_the_message_and_the_conversation_hears_where_
         "the thread message and its session's wake, nothing else"
     );
 
-    let record = one_acknowledgement(
-        &routed,
-        &inbound,
-        ACK_ROUTED,
-        &format!("Routed to {devops}."),
-    );
+    let record = retired_sink_decision(&orch, &routed).await;
     assert_eq!(asked_options(&record), chartered_options());
     assert_route_floors(&record);
     let answers = &record["answers"]["thread"];
@@ -322,7 +222,11 @@ async fn one_admitted_thread_hears_the_message_and_the_conversation_hears_where_
     assert_eq!(answers["measuredBy"], "native");
     assert!(answers.get("reason").is_none(), "{answers}");
 
-    let firings = firings(&orch).await;
+    let firings: Vec<_> = firings(&orch)
+        .await
+        .into_iter()
+        .filter(|row| row.sink_kind == "message")
+        .collect();
     let [firing] = firings.as_slice() else {
         panic!("one journaled delivery and nothing dropped: {firings:#?}");
     };
@@ -348,13 +252,12 @@ async fn one_admitted_thread_hears_the_message_and_the_conversation_hears_where_
     assert_eq!(
         decision_record(firing.transforms_json.as_deref()),
         record,
-        "the delivery and the acknowledgement journal the same decision"
+        "the message and retired sink journal the same decision"
     );
-    assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in_rank_order() {
+async fn two_admitted_threads_receive_the_message_with_citations_in_rank_order() {
     let (orch, server) = ambient_workspace(
         vec![choice_reply("devops", &[("docs", 0.47), ("devops", 0.48)])],
         &[&chartered(), UNCHARTERED],
@@ -404,12 +307,7 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
     );
     assert_eq!(route_messages(&orch).await, 2);
 
-    let record = one_acknowledgement(
-        &routed,
-        &inbound,
-        ACK_ROUTED,
-        &format!("Routed to {citations}."),
-    );
+    let record = retired_sink_decision(&orch, &routed).await;
     assert_eq!(asked_options(&record), chartered_options());
     assert_route_floors(&record);
     let answers = &record["answers"]["thread"];
@@ -427,6 +325,7 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
     let mut firings: Vec<_> = firings(&orch)
         .await
         .into_iter()
+        .filter(|row| row.sink_kind == "message")
         .map(|firing| {
             assert_eq!(
                 decision_record(firing.transforms_json.as_deref()),
@@ -465,7 +364,6 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
             ),
         ]
     );
-    assert_ack_journal(&orch, &routed, &inbound, &record).await;
 
     let now = orch.services.clock.now();
     let report = cairn_core::routes::feedback::sweep_once(&orch, now)
@@ -512,7 +410,7 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pick_below_threshold_is_acknowledged_with_the_closest_thread_and_delivered_nowhere() {
+async fn a_pick_below_threshold_records_the_closest_thread_without_delivery() {
     let (orch, server) = ambient_workspace(
         vec![choice_reply("devops", &[("devops", 0.4), ("docs", 0.3)])],
         &[&chartered(), UNCHARTERED],
@@ -523,15 +421,7 @@ async fn a_pick_below_threshold_is_acknowledged_with_the_closest_thread_and_deli
 
     assert_eq!(server.calls(), 1);
     assert_nothing_delivered(&orch).await;
-    let record = one_acknowledgement(
-        &routed,
-        &inbound,
-        ACK_BELOW_THRESHOLD,
-        &format!(
-            "No thread claimed this (closest: {}). {HINT}",
-            citation("devops", "0.4", "native")
-        ),
-    );
+    let record = retired_sink_decision(&orch, &routed).await;
     assert_eq!(asked_options(&record), chartered_options());
     assert_route_floors(&record);
     let answers = &record["answers"]["thread"];
@@ -547,11 +437,10 @@ async fn a_pick_below_threshold_is_acknowledged_with_the_closest_thread_and_deli
         answers["reason"],
         "'thread' picked 'devops' with native confidence 0.33, below the native threshold 0.40"
     );
-    assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pick_without_reported_confidence_is_acknowledged_and_delivered_nowhere() {
+async fn a_pick_without_reported_confidence_is_not_delivered() {
     let (orch, server) = ambient_workspace(
         vec![json!({
             "model": "typesafe-ai/jev",
@@ -567,12 +456,7 @@ async fn a_pick_without_reported_confidence_is_acknowledged_and_delivered_nowher
     assert_eq!(server.calls(), 1);
     assert_nothing_delivered(&orch).await;
     let closest = format!("devops (native, rev {})", revision(charter("devops")));
-    let record = one_acknowledgement(
-        &routed,
-        &inbound,
-        ACK_BELOW_THRESHOLD,
-        &format!("No thread claimed this (closest: {closest}). {HINT}"),
-    );
+    let record = retired_sink_decision(&orch, &routed).await;
     assert_eq!(asked_options(&record), chartered_options());
     assert_route_floors(&record);
     let answers = &record["answers"]["thread"];
@@ -583,7 +467,6 @@ async fn a_pick_without_reported_confidence_is_acknowledged_and_delivered_nowher
     assert_eq!(answers["measuredBy"], "native");
     assert!(answers.get("confidence").is_none(), "{answers}");
     assert_eq!(answers["reason"], "'thread' picked 'devops' but reported no confidence, so the native threshold 0.40 cannot be shown to hold");
-    assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -609,15 +492,7 @@ async fn a_logprobs_pick_under_its_own_floor_is_below_threshold_though_it_would_
         "the offer's logprobs probe, then the question"
     );
     assert_nothing_delivered(&orch).await;
-    let record = one_acknowledgement(
-        &routed,
-        &inbound,
-        ACK_BELOW_THRESHOLD,
-        &format!(
-            "No thread claimed this (closest: {}). {HINT}",
-            citation("devops", "0.5", "logprobs")
-        ),
-    );
+    let record = retired_sink_decision(&orch, &routed).await;
     assert_eq!(asked_options(&record), chartered_options());
     assert_route_floors(&record);
     let answers = &record["answers"]["thread"];
@@ -631,11 +506,10 @@ async fn a_logprobs_pick_under_its_own_floor_is_below_threshold_though_it_would_
         answers["reason"],
         "'thread' picked 'devops' with logprobs confidence 0.44, below the logprobs threshold 0.60"
     );
-    assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refusal_is_acknowledged_as_an_abstention_and_delivered_nowhere() {
+async fn a_refusal_is_recorded_without_delivery() {
     let (orch, server) = ambient_workspace(
         vec![json!({
             "model": "typesafe-ai/jev",
@@ -650,12 +524,7 @@ async fn a_refusal_is_acknowledged_as_an_abstention_and_delivered_nowhere() {
 
     assert_eq!(server.calls(), 1);
     assert_nothing_delivered(&orch).await;
-    let record = one_acknowledgement(
-        &routed,
-        &inbound,
-        ACK_ABSTAINED,
-        &format!("The router abstained. {HINT}"),
-    );
+    let record = retired_sink_decision(&orch, &routed).await;
     assert_eq!(asked_options(&record), chartered_options());
     assert_route_floors(&record);
     assert_eq!(record["status"], "ok");
@@ -664,11 +533,10 @@ async fn a_refusal_is_acknowledged_as_an_abstention_and_delivered_nowhere() {
     assert_eq!(answers["measuredBy"], "native");
     assert_eq!(answers["picks"], json!([]));
     assert_eq!(answers["reason"], "the model refused to answer 'thread'");
-    assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unanswerable_decision_is_acknowledged_with_its_reason_and_delivered_nowhere() {
+async fn an_unanswerable_decision_records_its_reason_without_delivery() {
     let (orch, server) = ambient_workspace(vec![], &[UNCHARTERED]).await;
     let inbound = Inbound::ambient("in-5", FIRST, "ada", "Anyone around?");
     let routed = route(&orch, &inbound).await;
@@ -679,12 +547,7 @@ async fn an_unanswerable_decision_is_acknowledged_with_its_reason_and_delivered_
     );
     assert_nothing_delivered(&orch).await;
     let reason = "choice question 'thread' draws its options from chartered_threads, and the project has no active thread with a jurisdiction";
-    let record = one_acknowledgement(
-        &routed,
-        &inbound,
-        ACK_UNAVAILABLE,
-        &format!("Routing is unavailable: {reason}. {HINT}"),
-    );
+    let record = retired_sink_decision(&orch, &routed).await;
     assert_eq!(record["status"], "failed");
     assert_eq!(record["error"], reason);
     assert_eq!(
@@ -696,7 +559,6 @@ async fn an_unanswerable_decision_is_acknowledged_with_its_reason_and_delivered_
     assert_eq!(answers["outcome"], "unanswerable");
     assert_eq!(answers["reason"], reason);
     assert!(answers.get("measuredBy").is_none(), "{answers}");
-    assert_ack_journal(&orch, &routed, &inbound, &record).await;
 
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     install(&orch, &[&chartered()]).await;
@@ -706,12 +568,7 @@ async fn an_unanswerable_decision_is_acknowledged_with_its_reason_and_delivered_
         "No decision-capable model is configured. {}",
         cairn_models::interface::decide::DECISION_FIXES
     );
-    let record = one_acknowledgement(
-        &routed,
-        &inbound,
-        ACK_UNAVAILABLE,
-        &format!("Routing is unavailable: {reason}. {HINT}"),
-    );
+    let record = retired_sink_decision(&orch, &routed).await;
     assert_eq!(
         asked_options(&record),
         chartered_options(),
@@ -724,11 +581,10 @@ async fn an_unanswerable_decision_is_acknowledged_with_its_reason_and_delivered_
     assert_eq!(answers["outcome"], "unanswerable");
     assert_eq!(answers["reason"], reason);
     assert!(answers.get("measuredBy").is_none(), "{answers}");
-    assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_provider_failure_is_acknowledged_with_its_error_and_delivered_nowhere() {
+async fn a_provider_failure_records_its_error_without_delivery() {
     let (orch, server) = ambient_workspace(
         vec![json!({"upstreamError": "gateway exploded"})],
         &[&chartered(), UNCHARTERED],
@@ -740,12 +596,7 @@ async fn a_provider_failure_is_acknowledged_with_its_error_and_delivered_nowhere
     assert_eq!(server.calls(), 1);
     assert_nothing_delivered(&orch).await;
     let reason = "completion provider failed: gateway exploded";
-    let record = one_acknowledgement(
-        &routed,
-        &inbound,
-        ACK_FAILED,
-        &format!("Routing failed: {reason}. {HINT}"),
-    );
+    let record = retired_sink_decision(&orch, &routed).await;
     assert_eq!(asked_options(&record), chartered_options());
     assert_eq!(record["status"], "failed");
     assert_eq!(record["error"], reason);
@@ -754,11 +605,10 @@ async fn a_provider_failure_is_acknowledged_with_its_error_and_delivered_nowhere
     assert_eq!(answers["reason"], reason);
     assert_route_floors(&record);
     assert!(answers.get("measuredBy").is_none(), "{answers}");
-    assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn each_conversation_hears_about_its_own_message() {
+async fn each_inbound_fact_delivers_only_to_its_selected_thread() {
     let (orch, server) = ambient_workspace(
         vec![
             choice_reply("devops", &[("devops", 0.9)]),
@@ -775,18 +625,10 @@ async fn each_conversation_hears_about_its_own_message() {
 
     let devops = citation("devops", "0.9", "native");
     let docs = citation("docs", "0.9", "native");
-    let record_first = one_acknowledgement(
-        &routed_first,
-        &first,
-        ACK_ROUTED,
-        &format!("Routed to {devops}."),
-    );
-    let record_second = one_acknowledgement(
-        &routed_second,
-        &second,
-        ACK_ROUTED,
-        &format!("Routed to {docs}."),
-    );
+    let record_first = retired_sink_decision(&orch, &routed_first).await;
+    let record_second = retired_sink_decision(&orch, &routed_second).await;
+    assert_eq!(record_first["answers"]["thread"]["citation"], devops);
+    assert_eq!(record_second["answers"]["thread"]["citation"], docs);
     let sender = format!("route:{ROUTE}");
     assert_eq!(
         thread_messages(&orch).await,
@@ -803,12 +645,14 @@ async fn each_conversation_hears_about_its_own_message() {
             ),
         ]
     );
-    let firings = firings(&orch).await;
+    let firings: Vec<_> = firings(&orch)
+        .await
+        .into_iter()
+        .filter(|row| row.sink_kind == "message")
+        .collect();
     assert_eq!(firings.len(), 2);
     assert!(
         firings.iter().all(|firing| firing.status == "fired"),
         "{firings:#?}"
     );
-    assert_ack_journal(&orch, &routed_first, &first, &record_first).await;
-    assert_ack_journal(&orch, &routed_second, &second, &record_second).await;
 }

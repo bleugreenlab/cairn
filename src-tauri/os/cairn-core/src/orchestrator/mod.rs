@@ -196,7 +196,6 @@ pub struct OrchestratorBuilder {
     account_manager: Arc<AccountManager>,
     notifier: Notifier,
     pending_deliveries_cache: Arc<generation_cache::PendingDeliveriesCache>,
-    gate_inputs: Arc<generation_cache::GateInputGenerations>,
     context_lists: Arc<config_resource::ContextListCache>,
     hold_sources: Arc<crate::notifications::HoldRegistry>,
     api_config: ApiConfig,
@@ -380,7 +379,6 @@ impl OrchestratorBuilder {
             },
         );
         let _ = pending_deliveries_cache_slot.set(Arc::downgrade(&pending_deliveries_cache));
-        let gate_inputs = Arc::new(generation_cache::GateInputGenerations::default());
         let context_lists = Arc::new(config_resource::ContextListCache::default());
         stored_status_announcements::install(&db, &services.emitter);
         merge_queue::install_issue_projection();
@@ -391,7 +389,6 @@ impl OrchestratorBuilder {
             emitter: Arc::new(generation_cache::ProjectionInvalidatingEmitter::new(
                 services.emitter.clone(),
                 pending_deliveries_cache.clone(),
-                gate_inputs.clone(),
                 context_lists.clone(),
             )),
             clock: services.clock.clone(),
@@ -434,7 +431,6 @@ impl OrchestratorBuilder {
             account_manager,
             notifier,
             pending_deliveries_cache,
-            gate_inputs,
             context_lists,
             hold_sources,
             api_config: ApiConfig::default(),
@@ -941,7 +937,6 @@ impl OrchestratorBuilder {
                 ),
             ),
             pending_deliveries_cache: self.pending_deliveries_cache,
-            gate_inputs: self.gate_inputs,
             context_lists: self.context_lists,
             hold_sources: self.hold_sources,
             operator_requests: Arc::new(
@@ -1506,7 +1501,6 @@ pub struct Orchestrator {
         >,
     >,
     pub(crate) pending_deliveries_cache: Arc<generation_cache::PendingDeliveriesCache>,
-    pub(crate) gate_inputs: Arc<generation_cache::GateInputGenerations>,
     pub(crate) context_lists: Arc<config_resource::ContextListCache>,
     pub(crate) hold_sources: Arc<crate::notifications::HoldRegistry>,
     pub(crate) operator_requests: Arc<crate::operator_requests::registry::RequestRegistry>,
@@ -2072,10 +2066,6 @@ impl Orchestrator {
 
     pub fn steerable_calls(&self) -> &Arc<crate::runs::batches::open_calls::SteerableCalls> {
         &self.steerable_calls
-    }
-
-    pub fn gate_inputs(&self) -> &Arc<generation_cache::GateInputGenerations> {
-        &self.gate_inputs
     }
 
     pub fn resolution_responses(

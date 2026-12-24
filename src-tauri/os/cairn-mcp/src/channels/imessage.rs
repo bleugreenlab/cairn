@@ -1,4 +1,3 @@
-use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -14,9 +13,8 @@ use cairn_common::executor_protocol::{
 };
 use cairn_core::channels::address::normalize_imessage_handle;
 use cairn_core::channels::{
-    render_text_floor, ChannelCapabilities, ChannelHealth, ChannelProvider, InboundEvent,
-    OperatorPresence, OutboundAsk, OutboundMessage, PollSelectionChange, ResolvedQuestionMessage,
-    SentIds,
+    ChannelCapabilities, ChannelHealth, ChannelProvider, InboundEvent, OperatorPresence,
+    OutboundMessage, SentIds,
 };
 use cairn_core_base::services::{ProcessSpawner, SpawnConfig};
 use cairn_fleet::service_placement::ServiceLease;
@@ -25,28 +23,12 @@ const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 const PLACED_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const PLACED_WATCH_KEY: &str = "imsg-watch";
 const PLACED_WATCH_ROLE: &str = "watch";
-// WHY: Messages clients ignore edits after the fifth.
-const MAX_PROPAGATING_EDITS: u8 = 5;
-const UNSEND_WINDOW: Duration = Duration::from_secs(2 * 60);
-const EDIT_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct TextFormat {
     start: usize,
     length: usize,
     styles: Vec<&'static str>,
-}
-
-fn reports_rich_send(stdout: &str) -> bool {
-    serde_json::from_str::<Value>(stdout)
-        .ok()
-        .and_then(|value| value.get("rpc_methods").cloned())
-        .and_then(|methods| methods.as_array().cloned())
-        .is_some_and(|methods| {
-            methods
-                .iter()
-                .any(|method| method.as_str() == Some("send.rich"))
-        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,12 +149,6 @@ fn ensure_newlines(text: &mut String, count: usize) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PollOption {
-    pub id: String,
-    pub text: String,
-}
-
 fn sender_mismatch_diagnostic(sender: &str, allow_from: &[String]) -> String {
     let sender = if sender.trim().is_empty() {
         "<missing>"
@@ -239,16 +215,9 @@ fn parse_operator_presence(stdout: &str) -> Result<OperatorPresence, String> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PollVote {
-    pub participant: String,
-    pub option_id: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandResult {
     pub stdout: String,
-    pub stderr: String,
 }
 
 // WHY: implementations pass args as argv and yield watch output one JSON line at a time.
@@ -300,7 +269,6 @@ impl IMessageExecutor for LocalProcessExecutor {
             }
             Ok(CommandResult {
                 stdout: output.stdout,
-                stderr: output.stderr,
             })
         })
         .await
@@ -319,7 +287,6 @@ impl IMessageExecutor for LocalProcessExecutor {
             }
             Ok(CommandResult {
                 stdout: output.stdout,
-                stderr: output.stderr,
             })
         })
         .await
@@ -435,7 +402,7 @@ impl IMessageExecutor for PlacedProcessExecutor {
         if output.exit_code != Some(0) {
             return Err(command_error(&stderr));
         }
-        Ok(CommandResult { stdout, stderr })
+        Ok(CommandResult { stdout })
     }
 
     async fn run_shell(&self, args: Vec<String>) -> Result<CommandResult, String> {
@@ -449,7 +416,7 @@ impl IMessageExecutor for PlacedProcessExecutor {
         if output.exit_code != Some(0) {
             return Err(format!("sh exited unsuccessfully: {}", stderr.trim()));
         }
-        Ok(CommandResult { stdout, stderr })
+        Ok(CommandResult { stdout })
     }
 
     async fn watch(
@@ -528,25 +495,16 @@ impl IMessageExecutor for PlacedProcessExecutor {
     }
 }
 
-#[derive(Default)]
-struct WatchState {
-    seen_votes: HashSet<PollVote>,
-    options: HashMap<String, String>,
-    votes_by_poll: HashMap<String, HashSet<PollVote>>,
-}
-
 pub struct IMessageProvider {
     executor: Arc<dyn IMessageExecutor>,
     allow_from: Vec<String>,
     health: Arc<RwLock<ChannelHealth>>,
     inbound_rx: Mutex<Option<mpsc::Receiver<InboundEvent>>>,
     inbound_tx: mpsc::Sender<InboundEvent>,
-    watch_state: Arc<Mutex<WatchState>>,
     watch_active: AtomicBool,
     watch_started_at: AtomicI64,
     last_receipt_at: AtomicI64,
     last_receipt_rowid: AtomicI64,
-    edit_counts: Mutex<HashMap<String, u8>>,
     rich_text_ready: AtomicBool,
 }
 
@@ -569,12 +527,10 @@ impl IMessageProvider {
             })),
             inbound_rx: Mutex::new(Some(inbound_rx)),
             inbound_tx,
-            watch_state: Arc::new(Mutex::new(WatchState::default())),
             watch_active: AtomicBool::new(false),
             watch_started_at: AtomicI64::new(0),
             last_receipt_at: AtomicI64::new(0),
             last_receipt_rowid: AtomicI64::new(0),
-            edit_counts: Mutex::new(HashMap::new()),
             rich_text_ready: AtomicBool::new(false),
         }
     }
@@ -598,13 +554,11 @@ impl IMessageProvider {
             .run(vec!["status".into(), "--json".into()])
             .await
         {
-            Ok(output) => {
-                self.rich_text_ready
-                    .store(reports_rich_send(&output.stdout), Ordering::Release);
-                parse_status(&output.stdout)
-            }
+            Ok(output) => parse_status(&output.stdout),
             Err(error) => ChannelHealth::Unavailable { reason: error },
         };
+        self.rich_text_ready
+            .store(matches!(health, ChannelHealth::Ready), Ordering::Release);
         *self.health.write().expect("iMessage health lock poisoned") = health.clone();
         health
     }
@@ -682,111 +636,18 @@ impl IMessageProvider {
     pub fn ingest_watch_line(&self, line: &str) -> Result<Option<(i64, InboundEvent)>, String> {
         let value: Value = serde_json::from_str(line)
             .map_err(|error| format!("invalid imsg watch JSON: {error}"))?;
-        let sender = string_at(&value, &["sender", "handle", "participant"]).unwrap_or_default();
-        if bool_at(&value, &["is_from_me", "isFromMe"]).unwrap_or(false) {
+        if value.get("poll").is_some_and(|poll| !poll.is_null())
+            || bool_at(&value, &["is_from_me", "isFromMe"]).unwrap_or(false)
+        {
             return Ok(None);
         }
+        let sender = string_at(&value, &["sender", "handle", "participant"]).unwrap_or_default();
         if !is_allowlisted(&sender, &self.allow_from) {
             log_sender_mismatch(&sender, &self.allow_from);
             return Ok(None);
         }
         let rowid = i64_at(&value, &["rowid", "row_id", "id"])
             .ok_or_else(|| "watch event missing rowid".to_string())?;
-
-        if let Some(poll) = value.get("poll") {
-            let original_guid = string_at(poll, &["original_guid", "originalGuid", "guid"])
-                .or_else(|| string_at(&value, &["thread_originator_guid", "threadOriginatorGuid"]));
-            let options = poll
-                .get("options")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| {
-                            Some(PollOption {
-                                id: string_at(item, &["id", "option_id", "optionId"])?,
-                                text: string_at(item, &["text", "label"])?,
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let mut state = self
-                .watch_state
-                .lock()
-                .expect("iMessage watch lock poisoned");
-            merge_poll_options(&mut state.options, &options);
-            if let Some(votes) = poll.get("votes").and_then(Value::as_array) {
-                // WHY: imsg never emits the creation of Cairn's own poll, so the vote's inline
-                // label is the only label source.
-                let labelled = votes
-                    .iter()
-                    .filter_map(|vote| {
-                        Some(PollOption {
-                            id: string_at(vote, &["option_id", "optionId", "id"])?,
-                            text: string_at(vote, &["option_text", "optionText"])?,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                merge_poll_options(&mut state.options, &labelled);
-                let votes = votes.iter().filter_map(|vote| {
-                    Some(PollVote {
-                        participant: string_at(vote, &["participant", "sender", "handle"])?,
-                        option_id: string_at(vote, &["option_id", "optionId", "id"])?,
-                    })
-                });
-                let current = votes.collect::<HashSet<_>>();
-                let changes = original_guid.as_ref().map(|guid| {
-                    let previous = state.votes_by_poll.entry(guid.clone()).or_default();
-                    let mut changes = current
-                        .difference(previous)
-                        .cloned()
-                        .map(|vote| (vote, true))
-                        .collect::<Vec<_>>();
-                    changes.extend(
-                        previous
-                            .difference(&current)
-                            .cloned()
-                            .map(|vote| (vote, false)),
-                    );
-                    *previous = current.clone();
-                    changes
-                });
-                state.seen_votes.extend(current);
-                if let (Some(changes), Some(bound_guid)) = (changes, original_guid) {
-                    let Some(participant) =
-                        changes.first().map(|(vote, _)| vote.participant.clone())
-                    else {
-                        return Ok(None);
-                    };
-                    if !is_allowlisted(&participant, &self.allow_from) {
-                        log_sender_mismatch(&participant, &self.allow_from);
-                        return Ok(None);
-                    }
-                    return Ok(Some((
-                        rowid,
-                        InboundEvent::Selections {
-                            conversation: format!("imessage:{participant}"),
-                            bound_guid,
-                            sender: participant,
-                            changes: changes
-                                .into_iter()
-                                .map(|(vote, selected)| PollSelectionChange {
-                                    option_text: state
-                                        .options
-                                        .get(&vote.option_id)
-                                        .cloned()
-                                        .unwrap_or_else(|| vote.option_id.clone()),
-                                    option_id: vote.option_id,
-                                    selected,
-                                })
-                                .collect(),
-                        },
-                    )));
-                }
-            }
-            return Ok(None);
-        }
 
         let text = string_at(&value, &["text", "body"]).unwrap_or_default();
         if text.is_empty() {
@@ -819,152 +680,6 @@ impl IMessageProvider {
                 },
             },
         )))
-    }
-
-    pub async fn acknowledge(&self, conversation: &str) -> Result<(), String> {
-        self.send_text(
-            conversation,
-            "No active ask — your message is visible in Cairn.",
-        )
-        .await
-        .map(|_| ())
-    }
-
-    pub async fn edit(&self, conversation: &str, guid: &str, text: &str) -> Result<(), String> {
-        {
-            let mut counts = self
-                .edit_counts
-                .lock()
-                .expect("iMessage edit count lock poisoned");
-            let count = counts.entry(guid.to_string()).or_default();
-            if *count >= MAX_PROPAGATING_EDITS {
-                return Err(format!(
-                    "iMessage edit budget exhausted for {guid}; send a fresh status message"
-                ));
-            }
-            *count += 1;
-        }
-
-        let result = match self.resolve_chat(conversation).await {
-            Some(chat) => self
-                .executor
-                .run(vec![
-                    "edit".into(),
-                    "--chat".into(),
-                    chat.guid,
-                    "--message".into(),
-                    guid.into(),
-                    "--new-text".into(),
-                    text.into(),
-                ])
-                .await
-                .map(|_| ()),
-            None => Err(format!("imsg reports no chat for {conversation}")),
-        };
-        if result.is_err() {
-            let mut counts = self
-                .edit_counts
-                .lock()
-                .expect("iMessage edit count lock poisoned");
-            if let Some(count) = counts.get_mut(guid) {
-                *count = count.saturating_sub(1);
-            }
-        }
-        result
-    }
-
-    async fn poll_sent_ids(
-        &self,
-        conversation: &str,
-        caption: &str,
-        send_stdout: &str,
-    ) -> Result<SentIds, String> {
-        let mut ids = parse_sent_ids(send_stdout)
-            .ok_or_else(|| "imsg poll send returned no message guid".to_string())?;
-        // WHY: the poll is already on the wire; a failed caption lookup must not become a send
-        // error.
-        if let Some(chat) = self.resolve_chat(conversation).await {
-            if let Ok(history) = self
-                .executor
-                .run(vec![
-                    "history".into(),
-                    "--json".into(),
-                    "--chat-id".into(),
-                    chat.id.to_string(),
-                    "--limit".into(),
-                    "20".into(),
-                ])
-                .await
-            {
-                ids.caption_guid =
-                    reconcile_history(&history.stdout, caption).map(|caption| caption.primary_guid);
-            }
-        }
-        Ok(ids)
-    }
-
-    async fn cleanup_guid(
-        &self,
-        chat_guid: &str,
-        guid: &str,
-        age: Duration,
-        receipt: &str,
-    ) -> Result<(), String> {
-        if age <= UNSEND_WINDOW
-            && self
-                .executor
-                .run(vec![
-                    "unsend".into(),
-                    "--chat".into(),
-                    chat_guid.into(),
-                    "--message".into(),
-                    guid.into(),
-                ])
-                .await
-                .is_ok()
-        {
-            return Ok(());
-        }
-        if age <= EDIT_WINDOW {
-            return self
-                .executor
-                .run(vec![
-                    "edit".into(),
-                    "--chat".into(),
-                    chat_guid.into(),
-                    "--message".into(),
-                    guid.into(),
-                    "--new-text".into(),
-                    receipt.into(),
-                ])
-                .await
-                .map(|_| ());
-        }
-        Ok(())
-    }
-
-    async fn cleanup_question(&self, message: &ResolvedQuestionMessage) -> Result<(), String> {
-        let Some(chat) = self.resolve_chat(&message.conversation).await else {
-            return Err(format!("imsg reports no chat for {}", message.conversation));
-        };
-        let age_seconds = chrono::Utc::now()
-            .timestamp()
-            .saturating_sub(message.sent_at) as u64;
-        let age = Duration::from_secs(age_seconds);
-        let mut failures = Vec::new();
-        for guid in std::iter::once(&message.provider_guid).chain(message.caption_guid.iter()) {
-            if let Err(error) = self
-                .cleanup_guid(&chat.guid, guid, age, &message.receipt)
-                .await
-            {
-                failures.push(format!("{guid}: {error}"));
-            }
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(failures.join("; "))
-        }
     }
 
     async fn resolve_chat(&self, conversation: &str) -> Option<Chat> {
@@ -1066,18 +781,14 @@ impl IMessageProvider {
 #[async_trait]
 impl ChannelProvider for IMessageProvider {
     fn capabilities(&self) -> ChannelCapabilities {
-        let ready = matches!(self.health(), ChannelHealth::Ready);
         ChannelCapabilities {
-            structured_asks: ready,
-            open_options: ready,
-            edit_in_place: ready,
             max_text_len: None,
             native_reply: self.rich_text_ready.load(Ordering::Acquire),
         }
     }
 
     async fn send(&self, message: &OutboundMessage) -> Result<SentIds, String> {
-        let body = render_channel_text(&render_text_floor(&message.ask));
+        let body = render_channel_text(&message.text);
         let context_header = render_channel_text(&message.context_header);
         let mut rendered = if message.context_header.trim().is_empty() {
             body.clone()
@@ -1090,52 +801,6 @@ impl ChannelProvider for IMessageProvider {
                 formats: Vec::new(),
             });
             rendered.append(body);
-        }
-        if self.capabilities().structured_asks {
-            let poll = match &message.ask {
-                OutboundAsk::Question { text, options, .. } => Some((
-                    text.as_str(),
-                    options
-                        .iter()
-                        .map(|option| option.label.as_str())
-                        .collect::<Vec<_>>(),
-                )),
-                OutboundAsk::Permission { summary, .. } => {
-                    Some((summary.as_str(), vec!["Approve", "Deny"]))
-                }
-                OutboundAsk::Notify { .. } => None,
-            };
-            if let Some((text, options)) = poll {
-                if options.len() >= 2 {
-                    if let Some(chat) = self.resolve_chat(&message.conversation).await {
-                        let mut args = vec![
-                            "poll".into(),
-                            "send".into(),
-                            "--json".into(),
-                            "--chat".into(),
-                            chat.guid,
-                            "--question".into(),
-                            format!(
-                                "{}\n\n{}",
-                                context_header.text,
-                                render_channel_text(text).text
-                            ),
-                        ];
-                        for option in options {
-                            args.extend(["--option".into(), render_channel_text(option).text]);
-                        }
-                        let output = self.executor.run(args).await?;
-                        let caption = format!(
-                            "{}\n\n{}",
-                            context_header.text,
-                            render_channel_text(text).text
-                        );
-                        return self
-                            .poll_sent_ids(&message.conversation, &caption, &output.stdout)
-                            .await;
-                    }
-                }
-            }
         }
         self.send_rendered(
             &message.conversation,
@@ -1179,10 +844,6 @@ impl ChannelProvider for IMessageProvider {
         }
     }
 
-    async fn cleanup_question(&self, message: &ResolvedQuestionMessage) -> Result<(), String> {
-        IMessageProvider::cleanup_question(self, message).await
-    }
-
     async fn read_receipts(&self, guids: &[String]) -> Result<Vec<(String, i64)>, String> {
         let Some(sql) = super::imessage_receipts::receipt_query(guids) else {
             return Ok(Vec::new());
@@ -1203,46 +864,25 @@ fn parse_status(stdout: &str) -> ChannelHealth {
     };
     let advanced = bool_at(&value, &["advanced_features"]).unwrap_or(false)
         || bool_at(&value, &["v2_ready"]).unwrap_or(false);
-    if advanced && reports_poll_support(&value) {
-        return ChannelHealth::Ready;
-    }
-    ChannelHealth::Degraded {
-        reason: degraded_reason(&value, advanced),
-    }
-}
-
-fn reports_poll_support(value: &Value) -> bool {
-    let selector = value
-        .get("selectors")
-        .and_then(|selectors| selectors.get("pollPayloadMessage"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let rpc = value
+    let rich_send = value
         .get("rpc_methods")
         .and_then(Value::as_array)
         .is_some_and(|methods| {
             methods
                 .iter()
-                .filter_map(Value::as_str)
-                .any(|method| method == "poll.send" || method == "messages.poll.send")
+                .any(|method| method.as_str() == Some("send.rich"))
         });
-    selector || rpc
-}
-
-fn degraded_reason(value: &Value, advanced: bool) -> String {
-    let version = string_at(value, &["version"]).unwrap_or_else(|| "unknown version".into());
-    let sip = string_at(value, &["sip"]).unwrap_or_else(|| "unknown".into());
-    let cause = if advanced {
-        "bridge is connected but advertises no poll support"
-    } else {
-        "IMCore advanced features are unavailable"
-    };
+    if advanced && rich_send {
+        return ChannelHealth::Ready;
+    }
+    let version = string_at(&value, &["version"]).unwrap_or_else(|| "unknown version".into());
+    let sip = string_at(&value, &["sip"]).unwrap_or_else(|| "unknown".into());
     let mut reason =
-        format!("imsg {version} (SIP {sip}): {cause}; asks fall back to numbered text");
-    if let Some(message) = string_at(value, &["message"]) {
+        format!("imsg {version} (SIP {sip}): rich text and native replies are unavailable");
+    if let Some(message) = string_at(&value, &["message"]) {
         reason.push_str(&format!(" - imsg reports: {message}"));
     }
-    reason
+    ChannelHealth::Degraded { reason }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1285,61 +925,27 @@ fn find_chat(stdout: &str, conversation: &str) -> Option<Chat> {
 
 fn parse_sent_ids(stdout: &str) -> Option<SentIds> {
     let value: Value = serde_json::from_str(stdout).ok()?;
-    let primary_guid = string_at(
-        &value,
-        &[
-            "poll_guid",
-            "pollGuid",
-            "guid",
-            "message_guid",
-            "messageGuid",
-        ],
-    )?;
-    let caption_guid = string_at(&value, &["caption_guid", "captionGuid"]);
     Some(SentIds {
-        primary_guid,
-        caption_guid,
+        primary_guid: string_at(&value, &["guid", "message_guid", "messageGuid"])?,
     })
 }
 
 fn reconcile_history(stdout: &str, rendered: &str) -> Option<SentIds> {
-    let rows: Vec<Value> = stdout
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let mut primary = None;
-    let mut caption = None;
-    for row in rows.iter().rev() {
-        if !bool_at(row, &["is_from_me", "isFromMe"]).unwrap_or(false) {
-            continue;
+    stdout.lines().rev().find_map(|line| {
+        let row: Value = serde_json::from_str(line).ok()?;
+        if !bool_at(&row, &["is_from_me", "isFromMe"]).unwrap_or(false) {
+            return None;
         }
-        let text = string_at(row, &["text", "body"]).unwrap_or_default();
-        let Some(guid) = string_at(row, &["guid", "message_guid", "messageGuid"]) else {
-            continue;
-        };
-        if text == rendered || rendered.ends_with(&text) || text.ends_with(rendered) {
-            if string_at(
-                row,
-                &[
-                    "thread_originator_guid",
-                    "threadOriginatorGuid",
-                    "reply_to_guid",
-                ],
-            )
-            .is_some()
-            {
-                caption.get_or_insert(guid);
-            } else {
-                primary.get_or_insert(guid);
-            }
+        let text = string_at(&row, &["text", "body"])?;
+        if text.is_empty()
+            || !(text == rendered || rendered.ends_with(&text) || text.ends_with(rendered))
+        {
+            return None;
         }
-    }
-    primary
-        .or_else(|| caption.clone())
-        .map(|primary_guid| SentIds {
-            primary_guid,
-            caption_guid: caption,
+        Some(SentIds {
+            primary_guid: string_at(&row, &["guid", "message_guid", "messageGuid"])?,
         })
+    })
 }
 
 fn string_at(value: &Value, keys: &[&str]) -> Option<String> {
@@ -1360,32 +966,6 @@ pub fn is_allowlisted(sender: &str, allow_from: &[String]) -> bool {
         .any(|allowed| normalize_imessage_handle(allowed) == sender)
 }
 
-pub fn merge_poll_options(options: &mut HashMap<String, String>, mutation: &[PollOption]) {
-    for option in mutation {
-        options.insert(option.id.clone(), option.text.clone());
-    }
-}
-
-pub fn dedupe_cumulative_votes(
-    seen: &mut HashSet<PollVote>,
-    cumulative: impl IntoIterator<Item = PollVote>,
-) -> Vec<PollVote> {
-    cumulative
-        .into_iter()
-        .filter(|vote| seen.insert(vote.clone()))
-        .collect()
-}
-
-pub fn parse_reply_number(reply: &str, option_count: usize) -> Option<usize> {
-    let digits: String = reply
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    let number = digits.parse::<usize>().ok()?;
-    (1..=option_count).contains(&number).then_some(number - 1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1394,7 +974,6 @@ mod tests {
     const REAL_STATUS: &str = include_str!("../../tests/fixtures/imsg-status-0.13.4.json");
 
     const REAL_CHATS: &str = include_str!("../../tests/fixtures/imsg-chats-0.13.4.jsonl");
-    const REAL_POLL_SEND: &str = include_str!("../../tests/fixtures/imsg-poll-send-0.13.4.json");
     const REAL_HISTORY: &str = include_str!("../../tests/fixtures/imsg-history-0.13.4.jsonl");
     const REAL_POLL_VOTE: &str =
         include_str!("../../tests/fixtures/imsg-watch-poll-vote-0.13.4.jsonl");
@@ -1403,10 +982,6 @@ mod tests {
         let mut value: Value = serde_json::from_str(REAL_STATUS).expect("fixture is valid JSON");
         mutate(value.as_object_mut().expect("fixture is a JSON object"));
         value.to_string()
-    }
-
-    fn canonical_message_history() -> String {
-        REAL_HISTORY.replacen("[CAIRN-3373", "[cairn-3373", 1)
     }
 
     struct FakeExecutor {
@@ -1424,7 +999,6 @@ mod tests {
                         .map(|stdout| {
                             Ok(CommandResult {
                                 stdout: stdout.into(),
-                                stderr: String::new(),
                             })
                         })
                         .collect(),
@@ -1536,23 +1110,8 @@ mod tests {
     #[test]
     fn channel_text_keeps_ordered_list_numbering_and_nests_under_a_bullet_list() {
         assert_eq!(
-            render_channel_text(&cairn_core::channels::render_text_floor(&OutboundAsk::Question {
-                prompt_id: "p".into(),
-                question_index: 0,
-                text: "Which path?".into(),
-                options: vec![
-                    cairn_core::channels::AskOption {
-                        label: "Legacy".into(),
-                        description: None
-                    },
-                    cairn_core::channels::AskOption {
-                        label: "New".into(),
-                        description: None
-                    },
-                ],
-            }))
-            .text,
-            "Which path?\n\n1. Legacy\n2. New\n\nReply to this message with a number or your answer."
+            render_channel_text("Next steps\n\n1. Build\n2. Verify").text,
+            "Next steps\n\n1. Build\n2. Verify"
         );
         assert_eq!(
             render_channel_text("- outer\n  1. first\n  2. second\n- after").text,
@@ -1584,28 +1143,11 @@ mod tests {
     }
 
     fn message() -> OutboundMessage {
-        message_with(&["Legacy", "New"])
-    }
-
-    fn message_with(labels: &[&str]) -> OutboundMessage {
         OutboundMessage {
-            intent_id: "intent".into(),
             conversation: "+15551234567".into(),
-            initiated_by: cairn_core::channels::OutboundInitiator::CairnPush,
+            text: "An intentional message".into(),
             context_header: "[cairn-3373 · builder]".into(),
             reply_to: None,
-            ask: OutboundAsk::Question {
-                prompt_id: "p".into(),
-                question_index: 0,
-                text: "Which path?".into(),
-                options: labels
-                    .iter()
-                    .map(|label| cairn_core::channels::AskOption {
-                        label: (*label).into(),
-                        description: None,
-                    })
-                    .collect(),
-            },
         }
     }
 
@@ -1643,7 +1185,7 @@ mod tests {
             bridgeless,
             "{}".into(),
             REAL_CHATS.into(),
-            canonical_message_history(),
+            REAL_HISTORY.into(),
         ]));
         let provider = IMessageProvider::new(fake.clone(), vec!["+15551234567".into()]);
         assert!(matches!(
@@ -1677,9 +1219,7 @@ mod tests {
         provider.refresh_health().await;
         let mut message = message();
         message.context_header.clear();
-        message.ask = OutboundAsk::Notify {
-            text: "**Bold** and `inline_code`\n- [Open](cairn://p/cairn/3550)".into(),
-        };
+        message.text = "**Bold** and `inline_code`\n- [Open](cairn://p/cairn/3550)".into();
 
         provider.send(&message).await.unwrap();
 
@@ -1703,9 +1243,7 @@ mod tests {
         assert!(provider.capabilities().native_reply);
         let mut message = message();
         message.context_header.clear();
-        message.ask = OutboundAsk::Notify {
-            text: "plain text".into(),
-        };
+        message.text = "plain text".into();
         message.reply_to = Some("ORIGINAL-GUID".into());
 
         provider.send(&message).await.unwrap();
@@ -1754,15 +1292,10 @@ mod tests {
             r#"{"guid":"rich-guid"}"#,
         ]));
         let provider = IMessageProvider::new(fake.clone(), vec![]);
-        assert!(matches!(
-            provider.refresh_health().await,
-            ChannelHealth::Degraded { .. }
-        ));
+        assert_eq!(provider.refresh_health().await, ChannelHealth::Ready);
         let mut message = message();
         message.context_header.clear();
-        message.ask = OutboundAsk::Notify {
-            text: "**Bold** and *italic*".into(),
-        };
+        message.text = "**Bold** and *italic*".into();
 
         provider.send(&message).await.unwrap();
 
@@ -1780,97 +1313,6 @@ mod tests {
         assert!(format.contains("\"styles\":[\"italic\"]"));
     }
 
-    #[tokio::test]
-    async fn ready_health_sends_poll_with_argument_boundaries() {
-        let poll_caption = r#"{"guid":"caption-guid","chat_id":2,"is_from_me":true,"text":"[cairn-3373 · builder]\n\nWhich path?"}"#;
-        let fake = Arc::new(FakeExecutor::new([
-            REAL_STATUS,
-            REAL_CHATS,
-            REAL_POLL_SEND,
-            REAL_CHATS,
-            poll_caption,
-        ]));
-        let provider = IMessageProvider::new(fake.clone(), vec!["+15551234567".into()]);
-        assert_eq!(provider.refresh_health().await, ChannelHealth::Ready);
-        let mut markdown_message = message_with(&["**Legacy**", "_New_"]);
-        markdown_message.context_header = "**[cairn-3373 · builder]**".into();
-        if let OutboundAsk::Question { text, .. } = &mut markdown_message.ask {
-            *text = "Which `path`?".into();
-        }
-        let ids = provider.send(&markdown_message).await.unwrap();
-        assert_eq!(ids.primary_guid, "3892DF46-42FE-41FB-960B-292F16EF7FB0");
-        assert_eq!(ids.caption_guid.as_deref(), Some("caption-guid"));
-        let calls = fake.calls.lock().unwrap();
-        assert_eq!(calls[1][0], "chats");
-        assert_eq!(&calls[2][..2], &["poll", "send"]);
-        assert!(calls[2].contains(&"--json".to_string()));
-        assert!(calls[2]
-            .windows(2)
-            .any(|pair| pair == ["--chat", "any;-;+15551234567"]));
-        assert!(calls[2]
-            .windows(2)
-            .any(|pair| pair == ["--option", "Legacy"]));
-        assert!(calls[2].windows(2).any(|pair| pair == ["--option", "New"]));
-        assert!(calls[2]
-            .windows(2)
-            .any(|pair| { pair == ["--question", "[cairn-3373 · builder]\n\nWhich path?"] }));
-    }
-
-    #[tokio::test]
-    async fn ready_health_sends_permission_as_approve_deny_poll() {
-        let poll_caption = r#"{"guid":"caption-guid","chat_id":2,"is_from_me":true,"text":"[cairn-3373 · builder]\n\nReadable permission"}"#;
-        let fake = Arc::new(FakeExecutor::new([
-            REAL_STATUS,
-            REAL_CHATS,
-            REAL_POLL_SEND,
-            REAL_CHATS,
-            poll_caption,
-        ]));
-        let provider = IMessageProvider::new(fake.clone(), vec!["+15551234567".into()]);
-        assert_eq!(provider.refresh_health().await, ChannelHealth::Ready);
-        let mut permission = message();
-        permission.ask = OutboundAsk::Permission {
-            request_id: "permission-request".into(),
-            summary: "Readable permission".into(),
-        };
-
-        provider.send(&permission).await.unwrap();
-
-        let calls = fake.calls.lock().unwrap();
-        assert_eq!(&calls[2][..2], &["poll", "send"]);
-        let options = calls[2]
-            .windows(2)
-            .filter(|pair| pair[0] == "--option")
-            .map(|pair| pair[1].as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(options, vec!["Approve", "Deny"]);
-        assert!(calls[2].windows(2).any(|pair| pair
-            == [
-                "--question",
-                "[cairn-3373 · builder]\n\nReadable permission"
-            ]));
-    }
-
-    #[tokio::test]
-    async fn a_chat_that_does_not_exist_yet_takes_the_text_floor() {
-        let fake = Arc::new(FakeExecutor::new([
-            REAL_STATUS.into(),
-            String::new(),
-            "{}".into(),
-            REAL_CHATS.into(),
-            canonical_message_history(),
-        ]));
-        let provider = IMessageProvider::new(fake.clone(), vec!["+15551234567".into()]);
-        assert_eq!(provider.refresh_health().await, ChannelHealth::Ready);
-
-        let ids = provider.send(&message()).await.unwrap();
-
-        assert_eq!(ids.primary_guid, "63E47F81-B45E-49A5-B241-E94926FAEDEC");
-        let calls = fake.calls.lock().unwrap();
-        assert_eq!(calls[1][0], "chats");
-        assert_eq!(calls[2][0], "send");
-    }
-
     #[test]
     fn chat_lookup_normalizes_handles_and_never_matches_a_group() {
         assert_eq!(
@@ -1884,224 +1326,37 @@ mod tests {
     }
 
     #[test]
-    fn a_real_poll_vote_resolves_to_the_option_label_not_its_uuid() {
-        let provider = IMessageProvider::new(
-            Arc::new(FakeExecutor::new(Vec::<String>::new())),
-            vec!["+15551234567".into()],
-        );
-
-        let event = provider.ingest_watch_line(REAL_POLL_VOTE.trim()).unwrap();
-
-        let Some((
-            75,
-            InboundEvent::Selections {
-                bound_guid,
-                changes,
-                ..
-            },
-        )) = event
-        else {
-            panic!("a real vote must resolve to selections, got {event:?}");
-        };
-        assert_eq!(bound_guid, "3892DF46-42FE-41FB-960B-292F16EF7FB0");
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].option_text, "New");
-        assert!(changes[0].selected);
-    }
-
-    #[tokio::test]
-    async fn single_option_ask_takes_the_text_floor_a_poll_cannot_hold() {
-        let floor = r#"{"guid":"m1","chat_id":2,"is_from_me":true,"text":"[cairn-3373 · builder]\n\nWhich path?\n\n1. New\n\nReply to this message with a number or your answer."}"#;
-        let fake = Arc::new(FakeExecutor::new([REAL_STATUS, "{}", REAL_CHATS, floor]));
-        let provider = IMessageProvider::new(fake.clone(), vec!["+15551234567".into()]);
-        assert_eq!(provider.refresh_health().await, ChannelHealth::Ready);
-
-        let ids = provider.send(&message_with(&["New"])).await.unwrap();
-
-        assert_eq!(ids.primary_guid, "m1");
-        assert_eq!(fake.calls.lock().unwrap()[1][0], "send");
-    }
-
-    #[tokio::test]
-    async fn failed_unsend_falls_back_to_a_resolution_receipt_within_edit_window() {
-        let fake = Arc::new(FakeExecutor {
-            results: Mutex::new(VecDeque::from([
-                Ok(CommandResult {
-                    stdout: REAL_CHATS.into(),
-                    stderr: String::new(),
-                }),
-                Err("unsend window rejected by recipient".into()),
-                Ok(CommandResult {
-                    stdout: "{}".into(),
-                    stderr: String::new(),
-                }),
-            ])),
-            calls: Mutex::new(Vec::new()),
-            watch_lines: Vec::new(),
-        });
-        let provider = IMessageProvider::new(fake.clone(), vec![]);
-        provider
-            .cleanup_question(&ResolvedQuestionMessage {
-                conversation: "+15551234567".into(),
-                provider_guid: "message-guid".into(),
-                caption_guid: None,
-                sent_at: chrono::Utc::now().timestamp() - 30,
-                original_text: "Ship it?".into(),
-                answer: Some("Ship it".into()),
-                answering_surface: None,
-                multi_select: false,
-                receipt: "✓ answered: Ship it".into(),
-            })
-            .await
-            .unwrap();
-        let calls = fake.calls.lock().unwrap();
-        assert_eq!(calls[1][0], "unsend");
-        assert_eq!(calls[2][0], "edit");
-        assert!(calls[2]
-            .windows(2)
-            .any(|pair| pair == ["--new-text", "✓ answered: Ship it"]));
-    }
-
-    #[tokio::test]
-    async fn recent_resolution_unsends_poll_and_caption() {
-        let fake = Arc::new(FakeExecutor::new([REAL_CHATS, "{}", "{}"]));
-        let provider = IMessageProvider::new(fake.clone(), vec![]);
-        provider
-            .cleanup_question(&ResolvedQuestionMessage {
-                conversation: "+15551234567".into(),
-                provider_guid: "poll-guid".into(),
-                caption_guid: Some("caption-guid".into()),
-                sent_at: chrono::Utc::now().timestamp(),
-                original_text: "Ship it?".into(),
-                answer: Some("Ship it".into()),
-                answering_surface: None,
-                multi_select: false,
-                receipt: "✓ answered: Ship it".into(),
-            })
-            .await
-            .unwrap();
-        let calls = fake.calls.lock().unwrap();
-        assert_eq!(
-            calls[1],
-            vec![
-                "unsend",
-                "--chat",
-                "any;-;+15551234567",
-                "--message",
-                "poll-guid"
-            ]
-        );
-        assert_eq!(
-            calls[2],
-            vec![
-                "unsend",
-                "--chat",
-                "any;-;+15551234567",
-                "--message",
-                "caption-guid"
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn edit_budget_stops_before_clients_silently_drop_updates() {
-        let outputs = std::iter::repeat_n([REAL_CHATS, "{}"], MAX_PROPAGATING_EDITS as usize)
-            .flatten()
-            .collect::<Vec<_>>();
-        let fake = Arc::new(FakeExecutor::new(outputs));
-        let provider = IMessageProvider::new(fake.clone(), vec![]);
-        for version in 1..=MAX_PROPAGATING_EDITS {
-            provider
-                .edit("+15551234567", "message-guid", &format!("v{version}"))
-                .await
-                .unwrap();
-        }
-        let error = provider
-            .edit("+15551234567", "message-guid", "v6")
-            .await
-            .unwrap_err();
-        assert!(error.contains("send a fresh status message"));
-        let calls = fake.calls.lock().unwrap();
-        assert_eq!(calls.len(), MAX_PROPAGATING_EDITS as usize * 2);
-        assert_eq!(&calls[1][..2], &["edit", "--chat"]);
-        assert!(calls[1].windows(2).any(|pair| pair == ["--new-text", "v1"]));
-    }
-
-    #[test]
-    fn real_connected_bridge_is_ready_on_either_poll_signal() {
-        assert_eq!(parse_status(REAL_STATUS), ChannelHealth::Ready);
-
-        let selectors_only = status_with(|status| {
-            status.remove("rpc_methods");
-        });
-        assert_eq!(parse_status(&selectors_only), ChannelHealth::Ready);
-
-        let rpc_only = status_with(|status| {
-            status.remove("selectors");
-        });
-        assert_eq!(parse_status(&rpc_only), ChannelHealth::Ready);
-    }
-
-    #[test]
     fn missing_capability_degrades_with_a_reason_that_does_not_assert_availability() {
         let bridgeless = status_with(|status| {
             status.insert("advanced_features".into(), Value::Bool(false));
             status.insert("v2_ready".into(), Value::Bool(false));
             status.insert("sip".into(), Value::String("enabled".into()));
+            status.remove("rpc_methods");
         });
         let ChannelHealth::Degraded { reason } = parse_status(&bridgeless) else {
-            panic!("a bridge without IMCore features cannot send polls");
+            panic!("a bridge without rich text support is degraded");
         };
         assert!(reason.starts_with("imsg 0.13.4 (SIP enabled)"), "{reason}");
         assert!(
-            reason.contains("IMCore advanced features are unavailable"),
+            reason.contains("rich text and native replies are unavailable"),
             "{reason}"
         );
         assert!(
             reason.contains("imsg reports: Connected to Messages.app"),
             "{reason}"
         );
-
-        let pollless = status_with(|status| {
-            status.remove("selectors");
-            status.remove("rpc_methods");
-        });
-        let ChannelHealth::Degraded { reason } = parse_status(&pollless) else {
-            panic!("advanced features alone do not prove polls can be sent");
-        };
-        assert!(reason.contains("advertises no poll support"), "{reason}");
     }
 
     #[test]
-    fn parses_allowlisted_reply_vote_mutations_and_echo_guard() {
+    fn parses_allowlisted_replies_and_ignores_poll_votes_and_echoes() {
         let provider = IMessageProvider::new(
             Arc::new(FakeExecutor::new(Vec::<String>::new())),
-            vec!["+14155550123".into()],
+            vec!["+14155550123".into(), "+15551234567".into()],
         );
-        let mutation = r#"{"rowid":10,"sender":"+14155550123","poll":{"original_guid":"poll","options":[{"id":"a","text":"Alpha"}],"votes":[]}}"#;
-        assert_eq!(provider.ingest_watch_line(mutation).unwrap(), None);
-        let vote = r#"{"rowid":11,"sender":"+14155550123","poll":{"original_guid":"poll","options":[{"id":"a","text":"Alpha"}],"votes":[{"participant":"+14155550123","option_id":"a"}]}}"#;
-        assert!(matches!(
-            provider.ingest_watch_line(vote).unwrap(),
-            Some((
-                11,
-                InboundEvent::Selections { changes, .. }
-            )) if changes.len() == 1
-                && changes[0].option_text == "Alpha"
-                && changes[0].selected
-        ));
-        assert_eq!(provider.ingest_watch_line(vote).unwrap(), None);
-
-        let two_changes = r#"{"rowid":12,"sender":"+14155550123","poll":{"original_guid":"poll","options":[{"id":"a","text":"Alpha"},{"id":"b","text":"Beta"},{"id":"c","text":"Gamma"}],"votes":[{"participant":"+14155550123","option_id":"b"},{"participant":"+14155550123","option_id":"c"}]}}"#;
-        assert!(matches!(
-            provider.ingest_watch_line(two_changes).unwrap(),
-            Some((
-                12,
-                InboundEvent::Selections { changes, .. }
-            )) if changes.len() == 3
-                && changes.iter().filter(|change| change.selected).count() == 2
-                && changes.iter().filter(|change| !change.selected).count() == 1
-        ));
+        assert_eq!(
+            provider.ingest_watch_line(REAL_POLL_VOTE.trim()).unwrap(),
+            None
+        );
         let reply =
             r#"{"rowid":13,"sender":"+14155550123","text":"2","thread_originator_guid":"poll"}"#;
         assert!(matches!(
@@ -2113,13 +1368,11 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_handles_and_parses_reply_numbers() {
+    fn normalizes_allowlisted_handles() {
         let allowlist = vec![" +1 (415) 555-0123 ".into(), "USER@Example.COM".into()];
         assert!(is_allowlisted("+14155550123", &allowlist));
         assert!(is_allowlisted("415-555-0123", &allowlist));
         assert!(is_allowlisted(" user@example.com ", &allowlist));
         assert!(!is_allowlisted("+14155559999", &allowlist));
-        assert_eq!(parse_reply_number(" 2. New", 3), Some(1));
-        assert_eq!(parse_reply_number("4", 3), None);
     }
 }

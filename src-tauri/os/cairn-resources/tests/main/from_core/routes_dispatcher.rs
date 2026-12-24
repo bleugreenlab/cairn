@@ -2,7 +2,7 @@ use cairn_core::routes::dispatcher::testing::*;
 use cairn_core::routes::Presence;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn fixture_b_fans_out_to_each_admitted_thread_and_acknowledges_once() {
+async fn fixture_b_fans_out_to_each_admitted_thread_without_channel_delivery() {
     let (orch, server) = deciding_workspace(
         vec![choice_reply(
             "thread",
@@ -39,7 +39,7 @@ async fn fixture_b_fans_out_to_each_admitted_thread_and_acknowledges_once() {
     .await
     .unwrap());
 
-    let submissions = dispatch(
+    dispatch(
         &orch,
         channel_fact("who owns the release?"),
         Presence::Away,
@@ -48,25 +48,19 @@ async fn fixture_b_fans_out_to_each_admitted_thread_and_acknowledges_once() {
     .await
     .unwrap();
     assert_eq!(server.calls(), 1);
-    let destinations: Vec<String> = submissions
-        .iter()
-        .map(|submission| {
-            submission
-                .destination
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default()
-        })
-        .collect();
-    assert_eq!(
-        destinations,
-        ["telegram:42"],
-        "exactly one acknowledgement, to the bound conversation"
-    );
     let firings =
         cairn_core_base::storage::list_route_firings(&orch.db.local, "workspace", "ambient", 20)
             .await
             .unwrap();
+    let retired: Vec<_> = firings
+        .iter()
+        .filter(|firing| firing.sink_kind == "channel")
+        .collect();
+    let [retired] = retired.as_slice() else {
+        panic!("expected one retired channel sink, got {firings:?}");
+    };
+    assert_eq!(retired.status, "dropped");
+    assert_eq!(retired.drop_reason.as_deref(), Some("channel_sink_retired"));
     let mut delivered: Vec<(&str, &str)> = firings
         .iter()
         .filter(|firing| firing.sink_kind == "message")
@@ -180,13 +174,26 @@ async fn a_fan_out_carries_one_event_to_every_address() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_bound_conversation_that_is_not_configured_is_dropped_as_undeliverable() {
+async fn a_legacy_channel_sink_is_retired_in_preview_and_dispatch() {
     let route = "name: ack\ndescription: acknowledge in the conversation\nnodes:\n  - { id: inbound, type: trigger, when: { fact: channel_message } }\n  - { id: ack, type: sink, sink: { kind: channel, destination: { field: conversation } } }\nedges:\n  - { from: inbound, to: ack }\n";
     let (orch, _) = deciding_workspace(vec![], &[("ack", route)]).await;
-    let submissions = dispatch(&orch, channel_fact("hi"), Presence::Away, in_project())
+    let definition =
+        cairn_core::routes::parse_definition(route, &cairn_core::routes::FactRegistry::default())
+            .unwrap();
+    let preview = cairn_core::routes::test_definition(
+        &orch,
+        &definition,
+        channel_fact("hi"),
+        Presence::Away,
+        in_project(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.sink_previews[0]["dropped"], "channel_sink_retired");
+    assert!(preview.sink_previews[0].get("text").is_none());
+    dispatch(&orch, channel_fact("hi"), Presence::Away, in_project())
         .await
         .unwrap();
-    assert!(submissions.is_empty());
     let firings =
         cairn_core_base::storage::list_route_firings(&orch.db.local, "workspace", "ack", 5)
             .await
@@ -200,11 +207,7 @@ async fn a_bound_conversation_that_is_not_configured_is_dropped_as_undeliverable
             row.drop_reason.as_deref(),
             row.sink_ref.as_deref()
         ),
-        ("dropped", Some("undeliverable"), Some("telegram:42"))
+        ("dropped", Some("channel_sink_retired"), None)
     );
-    assert!(row
-        .error
-        .as_deref()
-        .unwrap()
-        .contains("not a configured conversation"));
+    assert_eq!(row.payload_text, None);
 }

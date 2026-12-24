@@ -2,24 +2,17 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{Arc, Mutex, OnceLock},
 };
 
 static CHANNEL_RUNTIMES: OnceLock<Mutex<HashMap<&'static str, Arc<dyn ChannelProvider>>>> =
     OnceLock::new();
-static ROUTER_BLOCKERS: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
-static HELD_ASKS: OnceLock<Mutex<HashMap<&'static str, HeldAsks>>> = OnceLock::new();
 static ADMISSION_STATES: OnceLock<Mutex<HashMap<&'static str, (&'static str, String)>>> =
     OnceLock::new();
 static IMESSAGE_ADMISSION_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
 static TELEGRAM_ADMISSION_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
 static OPERATOR_PRESENCE_STATE: OnceLock<Mutex<OperatorPresenceState>> = OnceLock::new();
 static DESKTOP_ACTIVITY_STATE: OnceLock<Mutex<DesktopActivityState>> = OnceLock::new();
-static PRESENCE_EPOCH: AtomicU64 = AtomicU64::new(0);
-static LEDGER_SIGNALS: OnceLock<Mutex<HashMap<u64, Arc<LedgerSignals>>>> = OnceLock::new();
 const ADMISSION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const DESKTOP_ACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -29,149 +22,6 @@ pub fn telegram_admission_wake() -> &'static tokio::sync::Notify {
 
 pub fn imessage_admission_wake() -> &'static tokio::sync::Notify {
     IMESSAGE_ADMISSION_WAKE.get_or_init(tokio::sync::Notify::new)
-}
-
-#[derive(Default)]
-struct LedgerSignals {
-    binding: AtomicU64,
-    ask_action: AtomicU64,
-    outbound_all: AtomicU64,
-    outbound: Mutex<HashMap<String, u64>>,
-    routers: Mutex<HashMap<&'static str, Arc<tokio::sync::Notify>>>,
-}
-
-impl LedgerSignals {
-    fn wake_all(&self) {
-        for notify in self
-            .routers
-            .lock()
-            .expect("router wake registry poisoned")
-            .values()
-        {
-            notify.notify_one();
-        }
-    }
-
-    fn wake(&self, provider: &str) {
-        if let Some(notify) = self
-            .routers
-            .lock()
-            .expect("router wake registry poisoned")
-            .get(provider)
-        {
-            notify.notify_one();
-        }
-    }
-}
-
-fn ledger_signals(db: &cairn_core_base::storage::LocalDb) -> Arc<LedgerSignals> {
-    LEDGER_SIGNALS
-        .get_or_init(Mutex::default)
-        .lock()
-        .expect("ledger signal registry poisoned")
-        .entry(db.instance())
-        .or_default()
-        .clone()
-}
-
-pub(crate) fn announce_binding_change(db: &cairn_core_base::storage::LocalDb) {
-    let signals = ledger_signals(db);
-    signals.binding.fetch_add(1, Ordering::AcqRel);
-    signals.wake_all();
-}
-
-pub(crate) fn announce_outbound(db: &cairn_core_base::storage::LocalDb, channel: &str) {
-    let signals = ledger_signals(db);
-    *signals
-        .outbound
-        .lock()
-        .expect("outbound epoch poisoned")
-        .entry(channel.to_string())
-        .or_default() += 1;
-    signals.wake(channel);
-}
-
-pub fn announce_outbound_all(db: &cairn_core_base::storage::LocalDb) {
-    let signals = ledger_signals(db);
-    signals.outbound_all.fetch_add(1, Ordering::AcqRel);
-    signals.wake_all();
-}
-
-pub(crate) fn announce_ask_action(db: &cairn_core_base::storage::LocalDb) {
-    let signals = ledger_signals(db);
-    signals.ask_action.fetch_add(1, Ordering::AcqRel);
-    signals.wake_all();
-}
-
-fn announce_presence_change() {
-    PRESENCE_EPOCH.fetch_add(1, Ordering::AcqRel);
-    let all = LEDGER_SIGNALS
-        .get_or_init(Mutex::default)
-        .lock()
-        .expect("ledger signal registry poisoned")
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
-    for signals in all {
-        signals.wake_all();
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct WakeEpochs {
-    pub presence: u64,
-    pub binding: u64,
-    pub outbound: u64,
-    pub ask_action: u64,
-}
-
-// WHY: Each router needs its own stored wake permit so work arriving mid-sweep is not lost.
-pub struct RouterWake {
-    signals: Arc<LedgerSignals>,
-    provider: &'static str,
-    notify: Arc<tokio::sync::Notify>,
-}
-
-impl RouterWake {
-    pub fn register(db: &cairn_core_base::storage::LocalDb, provider: &'static str) -> Self {
-        let signals = ledger_signals(db);
-        let notify = Arc::new(tokio::sync::Notify::new());
-        signals
-            .routers
-            .lock()
-            .expect("router wake registry poisoned")
-            .insert(provider, notify.clone());
-        Self {
-            signals,
-            provider,
-            notify,
-        }
-    }
-
-    pub fn epochs(&self) -> WakeEpochs {
-        let own = self
-            .signals
-            .outbound
-            .lock()
-            .expect("outbound epoch poisoned")
-            .get(self.provider)
-            .copied()
-            .unwrap_or_default();
-        WakeEpochs {
-            presence: PRESENCE_EPOCH.load(Ordering::Acquire),
-            binding: self.signals.binding.load(Ordering::Acquire),
-            outbound: own.wrapping_add(self.signals.outbound_all.load(Ordering::Acquire)),
-            ask_action: self.signals.ask_action.load(Ordering::Acquire),
-        }
-    }
-
-    pub fn notify(&self) -> Arc<tokio::sync::Notify> {
-        self.notify.clone()
-    }
-
-    pub fn signal(&self) {
-        self.notify.notify_one();
-    }
 }
 
 pub fn retry_telegram_admission() {
@@ -232,65 +82,14 @@ fn desktop_activity_state() -> &'static Mutex<DesktopActivityState> {
 }
 
 pub fn report_desktop_presence(idle_seconds: u64, locked: bool) {
-    let now = PresenceClock::now();
-    let changed = {
-        let mut state = desktop_activity_state()
-            .lock()
-            .expect("desktop activity state lock poisoned");
-        let before = desktop_inferred_presence(state.last_sample, now);
-        state.last_sample = Some(DesktopPresenceSample {
-            sampled_at: now,
-            idle_seconds,
-            locked,
-        });
-        before != desktop_inferred_presence(state.last_sample, now)
-    };
-    if changed {
-        announce_presence_change();
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-pub fn clear_desktop_presence() {
     desktop_activity_state()
         .lock()
-        .expect("desktop activity state lock poisoned")
-        .last_sample = None;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PresenceTransition {
-    Announced,
-    After(Duration),
-    Unannounced,
-}
-
-pub fn presence_transition() -> PresenceTransition {
-    let mode = presence_state()
-        .lock()
         .expect("operator presence state lock poisoned")
-        .mode;
-    let sample = desktop_activity_state()
-        .lock()
-        .expect("desktop activity state lock poisoned")
-        .last_sample;
-    let Some(sample) = sample else {
-        return match mode {
-            OperatorPresenceMode::Auto => PresenceTransition::Unannounced,
-            OperatorPresenceMode::Active | OperatorPresenceMode::Idle => {
-                PresenceTransition::Announced
-            }
-        };
-    };
-    if mode != OperatorPresenceMode::Auto || sample.locked {
-        return PresenceTransition::Announced;
-    }
-    let effective_idle = Duration::from_secs(sample.idle_seconds)
-        .saturating_add(PresenceClock::now().saturating_duration_since(sample.sampled_at));
-    match DESKTOP_ACTIVITY_TIMEOUT.checked_sub(effective_idle) {
-        Some(remaining) if !remaining.is_zero() => PresenceTransition::After(remaining),
-        _ => PresenceTransition::Announced,
-    }
+        .last_sample = Some(DesktopPresenceSample {
+        sampled_at: PresenceClock::now(),
+        idle_seconds,
+        locked,
+    });
 }
 
 fn desktop_inferred_presence(
@@ -362,64 +161,6 @@ pub fn admission_state(provider: &str) -> Option<(&'static str, String)> {
 
 pub fn retry_admission() {
     imessage_admission_wake().notify_one();
-}
-
-fn router_blocker_slot() -> &'static Mutex<HashMap<&'static str, String>> {
-    ROUTER_BLOCKERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HeldAsks {
-    pub count: i64,
-    pub oldest_held_at: Option<i64>,
-}
-
-fn held_asks_slot() -> &'static Mutex<HashMap<&'static str, HeldAsks>> {
-    HELD_ASKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn held_asks(provider: &str) -> HeldAsks {
-    held_asks_slot()
-        .lock()
-        .expect("channel held ask lock poisoned")
-        .get(provider)
-        .copied()
-        .unwrap_or_default()
-}
-
-pub fn set_held_asks(provider: &'static str, count: i64, oldest_held_at: Option<i64>) {
-    held_asks_slot()
-        .lock()
-        .expect("channel held ask lock poisoned")
-        .insert(
-            provider,
-            HeldAsks {
-                count,
-                oldest_held_at,
-            },
-        );
-}
-
-pub fn router_blocker(provider: &str) -> Option<String> {
-    router_blocker_slot()
-        .lock()
-        .expect("channel router blocker lock poisoned")
-        .get(provider)
-        .cloned()
-}
-
-pub fn set_router_blocker(provider: &'static str, error: Option<String>) {
-    let mut blockers = router_blocker_slot()
-        .lock()
-        .expect("channel router blocker lock poisoned");
-    match error {
-        Some(error) => {
-            blockers.insert(provider, error);
-        }
-        None => {
-            blockers.remove(provider);
-        }
-    }
 }
 
 pub async fn supervise_admission<L, C, F, Fut, R, W, WFut>(
@@ -562,8 +303,6 @@ pub fn set_operator_presence_mode(mode: OperatorPresenceMode) {
         .lock()
         .expect("operator presence state lock poisoned");
     state.mode = mode;
-    drop(state);
-    announce_presence_change();
 }
 
 pub async fn operator_presence(provider: Option<&dyn ChannelProvider>) -> OperatorPresence {
@@ -634,95 +373,18 @@ pub mod ledger;
 pub mod operator_message;
 pub mod settings;
 pub mod submission;
-#[cfg(any(test, feature = "test-utils"))]
-pub use submission::RouteSubmissionCapture;
-pub use submission::{submit_agent_message, submit_route};
 pub mod titles;
 
 pub use cairn_channels::{
-    address, commands, conversation_capabilities, render_text_floor, telegram, AskOption,
-    ChannelCapabilities, ChannelHealth, ChannelLiveness, ChannelProvider, ConversationAddress,
-    ConversationAddressError, ConversationCapabilities, ConversationDestination,
-    ConversationProvider, InboundEvent, OperatorPresence, OutboundAsk, OutboundInitiator,
-    OutboundMessage, PollSelectionChange, ResolvedQuestionMessage, SentIds,
+    address, conversation_capabilities, telegram, ChannelCapabilities, ChannelHealth,
+    ChannelLiveness, ChannelProvider, ConversationAddress, ConversationAddressError,
+    ConversationCapabilities, ConversationDestination, ConversationProvider, InboundEvent,
+    OperatorPresence, OutboundMessage, SentIds,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    #[serial_test::serial(operator_presence)]
-    async fn presence_change_is_retained_until_the_router_waits() {
-        let db =
-            cairn_core_base::storage::migrated_test_db("channel-presence-wake-retained.db").await;
-        let wake = RouterWake::register(&db, "imessage");
-        set_operator_presence_mode(OperatorPresenceMode::Idle);
-        tokio::time::timeout(Duration::from_millis(50), wake.notify().notified())
-            .await
-            .expect("a presence change emitted before the wait must retain a wake permit");
-        set_operator_presence_mode(OperatorPresenceMode::Auto);
-        wake.notify().notified().await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(operator_presence)]
-    async fn a_presence_change_reaches_every_router() {
-        let db =
-            cairn_core_base::storage::migrated_test_db("channel-presence-wake-fanout.db").await;
-        let other =
-            cairn_core_base::storage::migrated_test_db("channel-presence-wake-fanout-2.db").await;
-        let routers = [
-            RouterWake::register(&db, "imessage"),
-            RouterWake::register(&db, "telegram"),
-            RouterWake::register(&other, "telegram"),
-        ];
-        let before = routers[0].epochs().presence;
-        set_operator_presence_mode(OperatorPresenceMode::Idle);
-        for router in &routers {
-            tokio::time::timeout(Duration::from_millis(50), router.notify().notified())
-                .await
-                .unwrap_or_else(|_| panic!("{} was not woken", router.provider));
-            assert!(router.epochs().presence > before);
-        }
-        set_operator_presence_mode(OperatorPresenceMode::Auto);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(operator_presence)]
-    async fn ledger_announcements_wake_only_the_routers_that_read_them() {
-        let db = cairn_core_base::storage::migrated_test_db("channel-ledger-wake-scope.db").await;
-        let other =
-            cairn_core_base::storage::migrated_test_db("channel-ledger-wake-scope-2.db").await;
-        let imessage = RouterWake::register(&db, "imessage");
-        let telegram = RouterWake::register(&db, "telegram");
-        let elsewhere = RouterWake::register(&other, "imessage");
-        let woken = |wake: &RouterWake| {
-            let notify = wake.notify();
-            async move {
-                tokio::time::timeout(Duration::from_millis(20), notify.notified())
-                    .await
-                    .is_ok()
-            }
-        };
-
-        let before = (imessage.epochs(), telegram.epochs());
-        announce_outbound(&db, "imessage");
-        assert!(woken(&imessage).await);
-        assert!(!woken(&telegram).await);
-        assert!(!woken(&elsewhere).await);
-        assert_ne!(imessage.epochs().outbound, before.0.outbound);
-        assert_eq!(telegram.epochs().outbound, before.1.outbound);
-
-        announce_binding_change(&db);
-        assert!(woken(&imessage).await && woken(&telegram).await);
-        assert!(!woken(&elsewhere).await);
-        assert_ne!(telegram.epochs().binding, before.1.binding);
-
-        announce_outbound_all(&db);
-        assert!(woken(&imessage).await && woken(&telegram).await);
-        assert_ne!(telegram.epochs().outbound, before.1.outbound);
-    }
 
     #[tokio::test]
     #[serial_test::serial(operator_presence)]

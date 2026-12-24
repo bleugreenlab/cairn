@@ -2781,14 +2781,11 @@ mod tests {
 
     #[test]
     fn channel_settings_yaml_roundtrip_and_defaults() {
-        use crate::models::{
-            ChannelsConfig, IMessageChannelConfig, MessageClassPolicy, TelegramChannelConfig,
-        };
+        use crate::models::{ChannelsConfig, IMessageChannelConfig, TelegramChannelConfig};
 
         let defaults: SettingsFile = serde_yaml::from_str("channels:\n  imessage: {}\n").unwrap();
         let default_channel = defaults.to_settings().channels.imessage;
         assert!(!default_channel.enabled);
-        assert_eq!(default_channel.route, MessageClassPolicy::default());
         assert_eq!(
             defaults.to_settings().channels.telegram,
             TelegramChannelConfig::default()
@@ -2806,28 +2803,12 @@ mod tests {
                 executor: Some("bglab-mac".to_string()),
                 to: "+15551234567".to_string(),
                 allow_from: vec!["+15551234567".to_string()],
-                inbound_capabilities: crate::models::ChannelInboundCapabilities {
-                    permissions: false,
-                    answers: true,
-                    free_text: true,
-                },
-                route: MessageClassPolicy {
-                    question: true,
-                    permission: false,
-                    notify: true,
-                },
                 purpose: Some("urgent asks reach the operator's phone".to_string()),
             },
             telegram: TelegramChannelConfig {
                 enabled: true,
                 chat_id: "-1001234567890".to_string(),
                 allow_from: vec!["123456789".to_string()],
-                inbound_capabilities: crate::models::ChannelInboundCapabilities::default(),
-                route: MessageClassPolicy {
-                    question: true,
-                    permission: true,
-                    notify: false,
-                },
                 purpose: None,
             },
         };
@@ -2839,11 +2820,29 @@ mod tests {
         let yaml = serde_yaml::to_string(&file).unwrap();
         assert!(yaml.contains("allowFrom"));
         assert!(yaml.contains("chatId"));
-        assert!(yaml.contains("inboundCapabilities:"));
-        assert!(yaml.contains("freeText: true"));
         assert!(!yaml.contains("botToken"));
         assert!(!yaml.contains("BOT_TOKEN"));
         assert_eq!(file.to_settings().channels, channels);
+
+        let legacy_yaml = yaml
+            .replace(
+                "  imessage:\n",
+                "  imessage:\n    inboundPolicy: bounded\n    route: { question: true, permission: true, notify: false }\n",
+            )
+            .replace(
+                "  telegram:\n",
+                "  telegram:\n    inboundCapabilities: { permissions: true, answers: true, freeText: false }\n    route: { question: false, permission: false, notify: true }\n",
+            );
+        let legacy_settings = serde_yaml::from_str::<SettingsFile>(&legacy_yaml)
+            .unwrap()
+            .to_settings();
+        assert_eq!(legacy_settings.channels, channels);
+        let saved = serde_yaml::to_string(&SettingsFile::from_settings(&legacy_settings)).unwrap();
+        for key in ["inboundPolicy:", "inboundCapabilities:", "route:"] {
+            assert!(legacy_yaml.contains(key));
+            assert!(!saved.contains(key));
+        }
+
         assert_eq!(
             serde_yaml::from_str::<SettingsFile>(&yaml)
                 .unwrap()
