@@ -261,7 +261,7 @@ export const actionManifest = [
   },
   {
     id: "execution.cycleModel",
-    label: "Cycle through models",
+    label: "Choose launch model",
     category: "actions",
     contexts: ["issueDetail", "dialog"],
     defaultSequence: keySequence(keybind("l", "meta")),
