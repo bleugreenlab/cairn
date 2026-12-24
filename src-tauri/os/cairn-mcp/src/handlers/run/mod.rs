@@ -412,6 +412,11 @@ pub mod slot_publication_testing {
             "header": "edit && sleep 99", "body": "", "succeeded": false, "suspended": false,
             "timedOut": true, "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1
         });
+        let unstarted = serde_json::json!({
+            "header": "missing", "body": "Command could not start: spawn missing: not found",
+            "succeeded": false, "suspended": false,
+            "startedAtUnixMs": 1, "finishedAtUnixMs": 1, "durationMs": 0
+        });
         let cases = [
             (
                 "one item that edits then exits 1",
@@ -428,6 +433,14 @@ pub mod slot_publication_testing {
                 Some(1),
                 "1 of 3 items failed: item 2 exited 1",
                 Some("item 3 did not run"),
+            ),
+            (
+                "an item that could not start beside one that edits",
+                vec![unstarted, item("edit", 0)],
+                2,
+                Some(1),
+                "1 of 2 items failed: item 1 failed.",
+                None,
             ),
             (
                 "one item that edits then times out",

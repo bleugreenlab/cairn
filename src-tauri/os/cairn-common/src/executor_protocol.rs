@@ -12018,6 +12018,16 @@ pub struct LearnedResourceEstimate {
 ///
 /// Version 223 adds authorized read-only bucket projection manifests to process batches.
 /// Older executors: gated by [`PeerFeature::BucketProjections`].
+///
+/// A run item that cannot start, or whose result is lost after it ran, does not
+/// move the number. An executor reports it as an existing failed
+/// [`ProcessBatchItemOutcome`] with no exit code and the reason in its body,
+/// beside its siblings' outcomes in a `Completed` result, and a refusal that
+/// ends a batch after items finished as the existing `FailedAfterExecution`.
+/// Check lanes and operator commands keep `CellUnavailableReason::Spawn`. No
+/// frame, field or variant changes, and a runner already reads each of these, so
+/// a runner talking to an older executor gets that executor's whole-batch
+/// refusal exactly as before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]
