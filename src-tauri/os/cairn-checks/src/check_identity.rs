@@ -1011,14 +1011,13 @@ pub fn executor_wire_policy(
 }
 
 #[cfg(test)]
-const TEST_WIRE_POLICY: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../scripts/executor-wire-paths.json"
-));
-
-#[cfg(test)]
 fn test_wire_policy() -> ExecutorWirePolicy {
-    serde_json::from_str(TEST_WIRE_POLICY).unwrap()
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join(EXECUTOR_WIRE_POLICY_FILE);
+    let policy = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_str(&policy).unwrap()
 }
 
 pub fn executor_base_content_paths(
