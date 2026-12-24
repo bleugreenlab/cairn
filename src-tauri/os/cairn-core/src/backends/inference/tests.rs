@@ -838,6 +838,11 @@ async fn chat_mount_reuses_decision_segments_and_rebuilds_once_on_conflict() {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
+    type MockServerState = (
+        Arc<Mutex<VecDeque<(&'static str, StatusCode, Value)>>>,
+        Arc<Mutex<Vec<(String, Value)>>>,
+    );
+
     let pack = |id| json!({"segment": id, "tokens": 10, "bytes": 40, "built": true});
     let decision = json!({"answers": {"local": {"type": "noul", "noul": 0.93}}});
     let check = json!({"present": ["old"], "missing": [], "hits": 1, "total": 1});
@@ -854,11 +859,7 @@ async fn chat_mount_reuses_decision_segments_and_rebuilds_once_on_conflict() {
     let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let app = axum::Router::new()
         .fallback(
-            |State((replies, requests)): State<(
-                Arc<Mutex<VecDeque<(&'static str, StatusCode, Value)>>>,
-                Arc<Mutex<Vec<(String, Value)>>>,
-            )>,
-             request: Request| async move {
+            |State((replies, requests)): State<MockServerState>, request: Request| async move {
                 let path = request.uri().path().to_string();
                 assert_eq!(request.method(), axum::http::Method::POST);
                 let bytes = axum::body::to_bytes(request.into_body(), 16_384)
