@@ -26,7 +26,7 @@ async fn a_cached_catalog_reads_live_placement_and_phase_changes() {
     discovered.model = "deepseek".into();
     discovered.canonical_slug = None;
     discovered.serves = Some(vec![cairn_models::types::catalog::ServedVerb {
-        verb: cairn_models::types::catalog::Verb::Complete,
+        verb: cairn_models::types::catalog::Verb::Complete(Default::default()),
         wire: cairn_models::types::catalog::Wire::OpenAiChatCompletions,
     }]);
     let cached = ProviderModelCatalog {

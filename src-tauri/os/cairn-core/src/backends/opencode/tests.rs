@@ -491,6 +491,9 @@ fn each_familys_one_shot_usage_journals_as_its_golden() {
             output_schema: None,
             timeout: std::time::Duration::from_secs(5),
             requirements: Default::default(),
+            segments: Vec::new(),
+            segment_codec: None,
+            segment_frame: None,
         }
     }
     fn journal(case: &str, outcome: &CompletionOutcome) -> serde_json::Value {
@@ -602,6 +605,7 @@ fn each_familys_one_shot_usage_journals_as_its_golden() {
             usage,
             latency_ms: 0,
             account_id: None,
+            segment_stats: None,
         },
     ));
 
@@ -671,6 +675,9 @@ fn a_one_shot_maps_the_effort_onto_each_familys_own_knob() {
             output_schema: None,
             timeout: std::time::Duration::from_secs(5),
             requirements: Default::default(),
+            segments: Vec::new(),
+            segment_codec: None,
+            segment_frame: None,
         }
     }
     let started = std::time::Instant::now();

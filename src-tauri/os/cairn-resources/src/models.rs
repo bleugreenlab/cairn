@@ -185,6 +185,14 @@ fn modalities(modalities: &Modalities) -> Option<String> {
     ))
 }
 
+fn listed_or_default(values: &[String]) -> String {
+    if values.is_empty() {
+        "server default".to_string()
+    } else {
+        values.join(", ")
+    }
+}
+
 fn served(serves: &[ServedVerb]) -> Option<String> {
     enum Group<'a> {
         Verbs(Wire, Vec<&'static str>),
@@ -195,7 +203,8 @@ fn served(serves: &[ServedVerb]) -> Option<String> {
         let capable = match &served.verb {
             Verb::Speak(_) | Verb::Image(_) | Verb::Embed(_) => true,
             Verb::Decide(capabilities) => !capabilities.supported_inputs().is_empty(),
-            Verb::Complete | Verb::Session => false,
+            Verb::Complete(capabilities) => capabilities.supports_segments,
+            Verb::Session => false,
         };
         if capable {
             groups.push(Group::Capable(served));
@@ -226,6 +235,12 @@ fn served(serves: &[ServedVerb]) -> Option<String> {
                     Verb::Embed(capabilities) => {
                         format!("embed ({}: {})", served.wire, capabilities.summary())
                     }
+                    Verb::Complete(capabilities) => format!(
+                        "complete ({}: segments; codecs: {}; frames: {})",
+                        served.wire,
+                        listed_or_default(&capabilities.segment_codecs),
+                        listed_or_default(&capabilities.segment_frames),
+                    ),
                     Verb::Decide(capabilities) => format!(
                         "decide ({}: {})",
                         served.wire,
@@ -845,7 +860,7 @@ const COMPLETE_MODELS_NAMED: usize = 5;
 
 pub(crate) fn render_complete(facet: &dyn Models) -> Result<String, String> {
     let mut out = String::from(
-        "# Complete\n\nInvoke with `run`, not `write`: `run({commands:[{target:\"cairn://models/complete\", payload:{args_json:{model, prompt | messages, system?, options?, output?, requirements?}}}]})`. `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the conversation and refuses anything else before it is sent; the reply's `zeroDataRetention` says how it was kept. One tool-free completion, sent and journaled exactly as a named response's is, without writing a definition first. `output` is a JSON Schema the answer must meet; the parsed answer comes back as `structured`. The model is never chosen for you.\n\nThe reply contains `text`, nullable `reasoning`, the selected `model` and `provider`, `usage`, optional `cost` (USD) with `costSource` (`provider`, or `catalog` when it is the list price for the tokens reported), `latencyMs`, and `history` (the response-history URI). `structured` is present only when an output schema was supplied and satisfied. `usage` contains `inputTokens`, `outputTokens`, `cachedInputTokens`, and `reasoningTokens`: each is null when unreported, preserves an explicit zero, and otherwise carries the provider-reported count. Reasoning tokens are a detail of output tokens, not an additional total. `reasoning` contains only visible plain reasoning or summaries, concatenated in provider order up to 16 KiB of UTF-8 in total; absent, empty, or over-limit reasoning is null, never truncated. Opaque signatures, redacted thinking, and encrypted continuation state are excluded. Chat accepts `reasoning` and `reasoning_content`; visible structured details take precedence, otherwise plain text is used. Messages exposes visible thinking, and Responses exposes summary text. Claude and Codex one-shot CLI replies currently return null reasoning. After a schema retry, reply text, reasoning, and usage describe the accepted attempt.\n\n",
+        "# Complete\n\nInvoke with `run`, not `write`: `run({commands:[{target:\"cairn://models/complete\", payload:{args_json:{model, prompt | messages, system?, options?, output?, segments?, segmentCodec?, segmentFrame?, requirements?}}}]})`. `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the conversation and refuses anything else before it is sent; the reply's `zeroDataRetention` says how it was kept. One tool-free completion, sent and journaled exactly as a named response's is, without writing a definition first. `output` is a JSON Schema the answer must meet; the parsed answer comes back as `structured`. The model is never chosen for you.\n\n`segments: [{content, path?}]` mounts shared context in order on offers declaring `supportsSegments`. Choose `segmentCodec` and `segmentFrame` from the offer's `segmentCodecs` and `segmentFrames`, or omit them for server defaults. Cairn reuses cached IDs across complete and decide, and rebuilds evicted segments once.\n\nThe reply contains `text`, nullable `reasoning`, the selected `model` and `provider`, `usage`, optional `cost` (USD) with `costSource` (`provider`, or `catalog` when it is the list price for the tokens reported), `latencyMs`, and `history` (the response-history URI). `structured` is present only when an output schema was supplied and satisfied. `usage` contains `inputTokens`, `outputTokens`, `cachedInputTokens`, and `reasoningTokens`: each is null when unreported, preserves an explicit zero, and otherwise carries the provider-reported count. Reasoning tokens are a detail of output tokens, not an additional total. A mounted completion also returns `segmentStats` with `checkedHits`, `serverHits`, and `built`. `reasoning` contains only visible plain reasoning or summaries, concatenated in provider order up to 16 KiB of UTF-8 in total; absent, empty, or over-limit reasoning is null, never truncated. Opaque signatures, redacted thinking, and encrypted continuation state are excluded. Chat accepts `reasoning` and `reasoning_content`; visible structured details take precedence, otherwise plain text is used. Messages exposes visible thinking, and Responses exposes summary text. Claude and Codex one-shot CLI replies currently return null reasoning. After a schema retry, reply text, reasoning, and usage describe the accepted attempt.\n\n",
     );
     let catalog = match facet.catalog(&ModelScope::workspace()) {
         Ok(catalog) => catalog,

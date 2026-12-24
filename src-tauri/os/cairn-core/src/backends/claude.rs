@@ -2006,6 +2006,7 @@ fn serve_one_shot(
             .with_cost(reply.cost_usd.filter(|_| metered)),
         latency_ms,
         account_id: selection.account_id,
+        segment_stats: None,
     })
 }
 

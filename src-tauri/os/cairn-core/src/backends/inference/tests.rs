@@ -826,6 +826,174 @@ fn disagreeing_decision_deployments_are_unable_without_hiding_conversation() {
     assert!(decision_offer(&model).unwrap().is_ok());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_mount_reuses_decision_segments_and_rebuilds_once_on_conflict() {
+    use axum::extract::{Request, State};
+    use axum::http::StatusCode;
+    use axum::Json;
+    use cairn_models::complete::HttpComplete;
+    use cairn_models::decide::segments::{SegmentIds, SegmentStats};
+    use cairn_models::interface::decide::DecisionCall;
+    use serde_json::Value;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    let pack = |id| json!({"segment": id, "tokens": 10, "bytes": 40, "built": true});
+    let decision = json!({"answers": {"local": {"type": "noul", "noul": 0.93}}});
+    let check = json!({"present": ["old"], "missing": [], "hits": 1, "total": 1});
+    let conflict = json!({"error": {"message": "{'missing': ['old']}"}});
+    let chat = json!({"choices": [{"message": {"role": "assistant", "content": "yes"}}]});
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        ("/v1/segments", StatusCode::OK, pack("old")),
+        ("/v1/systemone", StatusCode::OK, decision),
+        ("/v1/segments/check", StatusCode::OK, check),
+        ("/v1/chat/completions", StatusCode::CONFLICT, conflict),
+        ("/v1/segments", StatusCode::OK, pack("new")),
+        ("/v1/chat/completions", StatusCode::OK, chat),
+    ])));
+    let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let app = axum::Router::new()
+        .fallback(
+            |State((replies, requests)): State<(
+                Arc<Mutex<VecDeque<(&'static str, StatusCode, Value)>>>,
+                Arc<Mutex<Vec<(String, Value)>>>,
+            )>,
+             request: Request| async move {
+                let path = request.uri().path().to_string();
+                assert_eq!(request.method(), axum::http::Method::POST);
+                let bytes = axum::body::to_bytes(request.into_body(), 16_384)
+                    .await
+                    .unwrap();
+                let body = serde_json::from_slice(&bytes).unwrap();
+                requests.lock().unwrap().push((path.clone(), body));
+                let (expected, status, reply) = replies.lock().unwrap().pop_front().unwrap();
+                assert_eq!(path, expected);
+                (status, Json(reply))
+            },
+        )
+        .with_state((replies.clone(), requests.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server =
+        cairn_common::task::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let outcome = tokio::task::spawn_blocking(move || {
+        let route = Route {
+            api_base: format!("http://{address}/v1"),
+            served_name: "muse-glimmer".into(),
+            decide_wire: cairn_inference::profile::DecideWire::SystemOne,
+            ..embedder_ready()
+        };
+        let ids = SegmentIds::default();
+        let request = CompletionRequest {
+            system: None,
+            messages: vec![crate::backends::CompletionMessage {
+                role: crate::backends::CompletionRole::User,
+                content: "Is this local?".into(),
+            }],
+            model: "muse-glimmer-profile".into(),
+            project_id: None,
+            options: Default::default(),
+            output_schema: None,
+            timeout: Duration::from_secs(5),
+            requirements: Default::default(),
+            segments: vec![crate::models::decision::SegmentSource {
+                path: "src/a.rs".into(),
+                content: "fn a() {}".into(),
+            }],
+            segment_codec: Some("rht_lm_k3v2".into()),
+            segment_frame: Some("inkling-file-v1".into()),
+        };
+        let capabilities = DecideCapabilities {
+            supports_segments: true,
+            segment_codecs: vec!["rht_lm_k3v2".into()],
+            segment_frames: vec!["inkling-file-v1".into()],
+            ..DecideCapabilities::measured(route.decide_measured_by)
+        };
+        let target = adapter::decision_route(&route, Some(&capabilities));
+        let questions = serde_json::from_value::<Vec<crate::models::decision::DecisionQuestion>>(
+            json!([{"name": "local", "type": "predicate", "instructions": "Is this local?"}]),
+        )
+        .unwrap();
+        let answer = cairn_models::decide::decide(
+            &HttpComplete,
+            DecisionCall {
+                segments: &request.segments,
+                segment_codec: request.segment_codec.as_deref(),
+                segment_frame: request.segment_frame.as_deref(),
+                segment_ids: Some(&ids),
+                ..DecisionCall::new(
+                    &target,
+                    &route.served_name,
+                    "Is this local?",
+                    &questions,
+                    request.timeout,
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(answer.answers[0].pick(), Some("yes"));
+        adapter::complete(&HttpComplete, &route, request, &ids).unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(replies.lock().unwrap().is_empty());
+    assert_eq!(outcome.text, "yes");
+    assert_eq!(
+        outcome.segment_stats,
+        Some(SegmentStats {
+            checked_hits: 1,
+            server_hits: 0,
+            built: 1
+        })
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[0].1["codec"], "rht_lm_k3v2");
+    assert_eq!(requests[0].1["frame"], "inkling-file-v1");
+    assert_eq!(requests[1].1["state"]["segments"], json!(["old"]));
+    assert_eq!(requests[2].1["segments"], json!(["old"]));
+    assert_eq!(requests[3].1["segments"], json!(["old"]));
+    assert_eq!(requests[3].1["segment_frame"], "inkling-file-v1");
+    assert_eq!(requests[4].1, requests[0].1);
+    assert_eq!(requests[5].1["segments"], json!(["new"]));
+    assert_eq!(requests[5].1["segment_frame"], "inkling-file-v1");
+}
+
+#[test]
+fn completion_segments_are_intersected_across_completion_deployments() {
+    let mut model = served().into_iter().find(|model| model.id == DSV4).unwrap();
+    let first = &mut model.deployments[0];
+    first.decide_supports_segments = true;
+    first.decide_segment_codecs = vec!["rht_lm_k3v2".into(), "affine4_g64".into()];
+    first.decide_segment_frames = vec!["inkling-file-v1".into()];
+    let mut second = first.clone();
+    let offered = |model: &ServedModel| {
+        serves_for(model)
+            .into_iter()
+            .find_map(|served| match served.verb {
+                Verb::Complete(capabilities) => Some(capabilities),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let alone = offered(&model);
+    assert!(alone.supports_segments);
+    assert_eq!(alone.segment_codecs, ["rht_lm_k3v2", "affine4_g64"]);
+    assert_eq!(alone.segment_frames, ["inkling-file-v1"]);
+
+    second.deployment = "second".into();
+    second.decide_segment_codecs = vec!["affine4_g64".into()];
+    second.decide_segment_frames = vec!["other-frame".into()];
+    model.deployments.push(second);
+    let both = offered(&model);
+    assert!(both.supports_segments);
+    assert_eq!(both.segment_codecs, ["affine4_g64"]);
+    assert!(both.segment_frames.is_empty());
+
+    model.deployments[1].decide_supports_segments = false;
+    assert!(!offered(&model).supports_segments);
+}
+
 #[test]
 fn decide_inputs_are_offered_only_when_every_deciding_deployment_takes_them() {
     use cairn_inference::profile::DecideWire;

@@ -126,6 +126,9 @@ mod tests {
             output_schema: Some(json!({"type": "object"})),
             timeout: std::time::Duration::from_secs(5),
             requirements: Default::default(),
+            segments: Vec::new(),
+            segment_codec: None,
+            segment_frame: None,
         };
         let body = completion_body(&request, &family).unwrap();
         assert_eq!(body["reasoning"], json!({"effort": "low"}));

@@ -93,6 +93,7 @@ impl CustomAdapter {
             model: response.model.unwrap_or(requested_model),
             latency_ms: started.elapsed().as_millis() as u64,
             account_id: None,
+            segment_stats: None,
         })
     }
 

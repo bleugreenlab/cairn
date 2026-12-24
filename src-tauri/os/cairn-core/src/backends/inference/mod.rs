@@ -13,7 +13,9 @@ use cairn_models::embed::{families, local_server_limits};
 use cairn_models::interface::decide::DecisionRoute;
 use cairn_models::interface::embed::{EmbedRoute, EMBED_TIMEOUT};
 use cairn_models::interface::{SelectedOffer, Unable};
-use cairn_models::types::catalog::{DiscoveredModel, ServedVerb, Verb, VerbKind, Wire};
+use cairn_models::types::catalog::{
+    DiscoveredModel, SegmentCapabilities, ServedVerb, Verb, VerbKind, Wire,
+};
 use cairn_models::types::decision::DecideCapabilities;
 use cairn_models::types::embedding::EmbeddingCapabilities;
 use cairn_models::types::tokenizers::tokenizer_for;
@@ -81,29 +83,46 @@ fn embedding_offer(served: &ServedModel) -> Option<Result<EmbeddingCapabilities,
     Some(Ok(capabilities))
 }
 
+fn segment_capabilities<'a>(
+    mut deployments: impl Iterator<Item = &'a ServedDeployment>,
+) -> SegmentCapabilities {
+    let Some(first) = deployments.next() else {
+        return SegmentCapabilities::default();
+    };
+    let mut capabilities = SegmentCapabilities {
+        supports_segments: first.decide_supports_segments,
+        segment_codecs: first.decide_segment_codecs.clone(),
+        segment_frames: first.decide_segment_frames.clone(),
+    };
+    for deployment in deployments {
+        capabilities.supports_segments &= deployment.decide_supports_segments;
+        capabilities
+            .segment_codecs
+            .retain(|codec| deployment.decide_segment_codecs.contains(codec));
+        capabilities
+            .segment_frames
+            .retain(|frame| deployment.decide_segment_frames.contains(frame));
+    }
+    capabilities
+}
+
 fn decision_offer(served: &ServedModel) -> Option<Result<ServedVerb, String>> {
     use cairn_inference::profile::DecideWire;
 
     let mut deployments = served.serving(VerbKind::Decide);
     let first = deployments.next()?;
+    let segments = segment_capabilities(served.serving(VerbKind::Decide));
     let mut capabilities = DecideCapabilities {
         measured_by: first.decide_measured_by,
-        supports_segments: first.decide_supports_segments,
+        supports_segments: segments.supports_segments,
         supports_images: first.decide_supports_images,
         supports_post_context_adapters: first.decide_supports_post_context_adapters,
-        segment_codecs: first.decide_segment_codecs.clone(),
-        segment_frames: first.decide_segment_frames.clone(),
+        segment_codecs: segments.segment_codecs,
+        segment_frames: segments.segment_frames,
     };
     for other in deployments {
-        capabilities.supports_segments &= other.decide_supports_segments;
         capabilities.supports_images &= other.decide_supports_images;
         capabilities.supports_post_context_adapters &= other.decide_supports_post_context_adapters;
-        capabilities
-            .segment_codecs
-            .retain(|codec| other.decide_segment_codecs.contains(codec));
-        capabilities
-            .segment_frames
-            .retain(|frame| other.decide_segment_frames.contains(frame));
         if (first.decide_wire, first.decide_measured_by)
             != (other.decide_wire, other.decide_measured_by)
         {
@@ -130,6 +149,12 @@ fn serves_for(served: &ServedModel) -> Vec<ServedVerb> {
         .into_iter()
         .filter(|carried| {
             carried.verb.kind() != VerbKind::Decide && verbs.contains(&carried.verb.kind())
+        })
+        .map(|mut carried| {
+            if let Verb::Complete(capabilities) = &mut carried.verb {
+                *capabilities = segment_capabilities(served.serving(VerbKind::Complete));
+            }
+            carried
         })
         .collect();
     if let Some(Ok(decide)) = decision_offer(served) {
@@ -518,6 +543,7 @@ impl AgentBackend for InferenceBackend {
             orch.models_runtime().complete.as_ref(),
             &route,
             request,
+            &orch.segment_ids,
         )?)
     }
 

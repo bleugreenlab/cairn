@@ -79,6 +79,9 @@ mod tests {
             output_schema: None,
             timeout: Duration::from_secs(secs),
             requirements: Default::default(),
+            segments: Vec::new(),
+            segment_codec: None,
+            segment_frame: None,
         };
         assert_eq!(one_shot_timeout(&request(90)), Duration::from_secs(90));
     }

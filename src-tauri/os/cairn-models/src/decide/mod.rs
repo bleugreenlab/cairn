@@ -20,7 +20,7 @@ use crate::wire::merge_extras;
 use crate::wire::systemone::adapters::{self, AdapterListing, AdapterReload};
 use crate::wire::systemone::http::{build_body as systemone_body, segment_state, SystemOneOptions};
 use crate::wire::systemone::wire::SystemOneUsage;
-use segments::{ensure_segments, SegmentIds, SegmentTarget};
+use segments::{SegmentIds, SegmentMount, SegmentTarget};
 
 const MAX_SEGMENT_REBUILDS: usize = 2;
 
@@ -237,57 +237,46 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 codec: call.segment_codec,
                 frame: call.segment_frame,
             };
-            let mut rebuilds = 0;
             let mut carried: Option<ReplyUsage> = None;
             let timeout = || call.request_timeout();
-            let reply = loop {
-                let state = if call.segments.is_empty() {
-                    call.input.into()
-                } else {
-                    let (built, stats) =
-                        ensure_segments(complete, target, call.segments, ids, &timeout)?;
+            let reply = SegmentMount {
+                target,
+                sources: call.segments,
+                ids,
+                max_rebuilds: MAX_SEGMENT_REBUILDS,
+            }
+            .send(
+                complete,
+                &timeout,
+                |stats| {
                     if let Some(output) = call.segment_stats {
                         let mut total = output.get();
                         total.add(stats);
                         output.set(total);
                     }
-                    segment_state(&built, call.input, target.frame)
-                };
-                let mut body = systemone_body(call.model, state, &questions, &options);
-                merge_extras(&mut body, &endpoint.extras);
-                match complete.complete(CompletionCall::whole(
-                    call.route.completion_wire(),
-                    body,
-                    timeout()?,
-                )) {
-                    Err(CompletionError::SegmentsMissing { missing, usage })
-                        if !call.segments.is_empty() =>
-                    {
-                        if let Some(usage) = usage.as_ref().map(systemone_usage) {
-                            carried = Some(match carried {
-                                Some(before) => before.combine(usage),
-                                None => usage,
-                            });
-                        }
-                        if rebuilds == MAX_SEGMENT_REBUILDS {
-                            let named = if missing.is_empty() {
-                                "every segment".to_string()
-                            } else {
-                                format!("segments {}", missing.join(", "))
-                            };
-                            return Err(DecideError::Completion(CompletionError::Upstream(
-                                format!(
-                                    "{} evicted {named} again after {MAX_SEGMENT_REBUILDS} rebuilds",
-                                    endpoint.provider_name
-                                ),
-                            )));
-                        }
-                        rebuilds += 1;
-                        ids.invalidate(target, call.segments, &missing);
-                    }
-                    result => break result?,
-                }
-            };
+                },
+                |usage| {
+                    let usage = systemone_usage(usage);
+                    carried = Some(match carried.take() {
+                        Some(before) => before.combine(usage),
+                        None => usage,
+                    });
+                },
+                |built| {
+                    let state = if built.is_empty() {
+                        call.input.into()
+                    } else {
+                        segment_state(built, call.input, target.frame)
+                    };
+                    let mut body = systemone_body(call.model, state, &questions, &options);
+                    merge_extras(&mut body, &endpoint.extras);
+                    complete.complete(CompletionCall::whole(
+                        call.route.completion_wire(),
+                        body,
+                        timeout()?,
+                    ))
+                },
+            )?;
             let usage = match carried {
                 Some(before) => before.combine(reply_usage(&reply)),
                 None => reply_usage(&reply),

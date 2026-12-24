@@ -103,6 +103,9 @@ pub struct CompletionRequest {
     pub output_schema: Option<Value>,
     pub timeout: Duration,
     pub requirements: cairn_models::interface::retention::Requirements,
+    pub segments: Vec<cairn_domain::decision::SegmentSource>,
+    pub segment_codec: Option<String>,
+    pub segment_frame: Option<String>,
 }
 
 impl CompletionRequest {
@@ -136,6 +139,7 @@ pub struct CompletionOutcome {
     pub usage: MeteredUsage,
     pub latency_ms: u64,
     pub account_id: Option<String>,
+    pub segment_stats: Option<cairn_models::decide::segments::SegmentStats>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -234,6 +238,9 @@ mod tests {
             project_id: None,
             options: RuntimeExtras::default(),
             requirements: Default::default(),
+            segments: Vec::new(),
+            segment_codec: None,
+            segment_frame: None,
             output_schema: None,
             timeout: Duration::from_secs(1),
         }

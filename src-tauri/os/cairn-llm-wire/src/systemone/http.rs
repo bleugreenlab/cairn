@@ -213,7 +213,7 @@ fn segments_missing(reply: &WholeReply, body: &Value) -> Option<Vec<String>> {
     )
 }
 
-fn missing_ids(parsed: &Value) -> Option<Vec<String>> {
+pub(crate) fn missing_ids(parsed: &Value) -> Option<Vec<String>> {
     let ids = |value: &Value| -> Option<Vec<String>> {
         value
             .get("missing")?
@@ -260,7 +260,7 @@ fn refused_question(reply: &WholeReply, body: &Value) -> Option<(String, String)
         .then(|| (name.to_string(), sentence.clone()))
 }
 
-fn error_usage(text: &str) -> Option<SystemOneUsage> {
+pub(crate) fn error_usage(text: &str) -> Option<SystemOneUsage> {
     let usage = serde_json::from_str::<Value>(text)
         .ok()?
         .get("usage")?

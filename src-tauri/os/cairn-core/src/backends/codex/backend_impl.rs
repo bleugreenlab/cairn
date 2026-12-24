@@ -686,6 +686,7 @@ impl AgentBackend for CodexBackend {
                     .with_cost(None),
                 latency_ms,
                 account_id: selection.account_id,
+                segment_stats: None,
             })
         };
         serve().map_err(CompletionFailure::on_account(account_id))

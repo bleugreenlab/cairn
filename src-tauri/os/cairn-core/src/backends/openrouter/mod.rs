@@ -214,6 +214,7 @@ impl AgentBackend for OpenRouterBackend {
             model: response.model.unwrap_or(request.model),
             latency_ms: started.elapsed().as_millis() as u64,
             account_id: None,
+            segment_stats: None,
         })
     }
 

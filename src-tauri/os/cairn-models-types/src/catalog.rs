@@ -664,10 +664,21 @@ impl fmt::Display for Wire {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentCapabilities {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_segments: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segment_codecs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segment_frames: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "lowercase")]
 pub enum Verb {
-    Complete,
+    Complete(SegmentCapabilities),
     Session,
     Decide(DecideCapabilities),
     Embed(EmbeddingCapabilities),
@@ -678,7 +689,7 @@ pub enum Verb {
 impl Verb {
     pub fn kind(&self) -> VerbKind {
         match self {
-            Self::Complete => VerbKind::Complete,
+            Self::Complete(_) => VerbKind::Complete,
             Self::Session => VerbKind::Session,
             Self::Decide(_) => VerbKind::Decide,
             Self::Embed(_) => VerbKind::Embed,
@@ -757,7 +768,7 @@ impl ServedVerb {
     pub fn conversation(wire: Wire) -> Vec<ServedVerb> {
         vec![
             ServedVerb {
-                verb: Verb::Complete,
+                verb: Verb::Complete(SegmentCapabilities::default()),
                 wire,
             },
             ServedVerb {
@@ -1104,6 +1115,22 @@ mod tests {
             serde_json::from_value::<Vec<ServedVerb>>(json).unwrap(),
             served
         );
+        let mounted = ServedVerb {
+            verb: Verb::Complete(SegmentCapabilities {
+                supports_segments: true,
+                segment_codecs: vec!["rht_lm_k3v2".into()],
+                segment_frames: vec!["inkling-file-v1".into()],
+            }),
+            wire: Wire::OpenAiChatCompletions,
+        };
+        let json = serde_json::to_value(&mounted).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"verb": "complete", "wire": "openai-chat",
+                "supportsSegments": true, "segmentCodecs": ["rht_lm_k3v2"],
+                "segmentFrames": ["inkling-file-v1"]})
+        );
+        assert_eq!(serde_json::from_value::<ServedVerb>(json).unwrap(), mounted);
         let decide = ServedVerb {
             verb: Verb::Decide(DecideCapabilities::measured(MeasuredBy::Logprobs)),
             wire: Wire::SystemOne,

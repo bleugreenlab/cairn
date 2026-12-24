@@ -517,6 +517,7 @@ mod tests {
             history: "cairn://p/test/responses/builtin:models-complete/history/1".into(),
             zero_data_retention: None,
             rejected_usage: None,
+            segment_stats: None,
         }
     }
 

@@ -77,6 +77,7 @@ impl OllamaAdapter {
             model: response.model.unwrap_or(requested_model),
             latency_ms: started.elapsed().as_millis() as u64,
             account_id: None,
+            segment_stats: None,
         })
     }
 
@@ -157,6 +158,9 @@ mod tests {
             output_schema: None,
             timeout: Duration::from_secs(1),
             requirements: Default::default(),
+            segments: Vec::new(),
+            segment_codec: None,
+            segment_frame: None,
         }
     }
 

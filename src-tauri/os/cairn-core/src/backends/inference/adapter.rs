@@ -39,6 +39,20 @@ pub(super) fn endpoint(route: &Route) -> Endpoint {
     }
 }
 
+fn segments_endpoint(route: &Route) -> cairn_models::wire::decisions::http::DecisionsEndpoint {
+    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+    headers.extend(authorization(route));
+    cairn_models::wire::decisions::http::DecisionsEndpoint {
+        provider_name: INFERENCE_BACKEND_NAME.to_string(),
+        backend_key: INFERENCE_BACKEND_KEY.to_string(),
+        url: format!("{}/systemone", route.api_base),
+        headers,
+        context_limits: None,
+        extras: Default::default(),
+        withdrawal: Some(route.withdrawal.clone()),
+    }
+}
+
 pub(super) fn decision_route(
     route: &Route,
     offered: Option<&cairn_models::types::decision::DecideCapabilities>,
@@ -46,31 +60,17 @@ pub(super) fn decision_route(
     use cairn_inference::profile::DecideWire;
     use cairn_models::interface::decide::DecisionRoute;
     use cairn_models::types::decision::DecideCapabilities;
-    use cairn_models::wire::decisions::http::DecisionsEndpoint;
-
     match route.decide_wire {
         DecideWire::OpenAiChat => DecisionRoute::Logprobs(endpoint(route)),
-        DecideWire::SystemOne => {
-            let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
-            headers.extend(authorization(route));
-            DecisionRoute::SystemOne {
-                capabilities: DecideCapabilities {
-                    measured_by: route.decide_measured_by,
-                    ..offered
-                        .cloned()
-                        .unwrap_or_else(|| DecideCapabilities::measured(route.decide_measured_by))
-                },
-                endpoint: DecisionsEndpoint {
-                    provider_name: INFERENCE_BACKEND_NAME.to_string(),
-                    backend_key: INFERENCE_BACKEND_KEY.to_string(),
-                    url: format!("{}/systemone", route.api_base),
-                    headers,
-                    context_limits: None,
-                    extras: Default::default(),
-                    withdrawal: Some(route.withdrawal.clone()),
-                },
-            }
-        }
+        DecideWire::SystemOne => DecisionRoute::SystemOne {
+            capabilities: DecideCapabilities {
+                measured_by: route.decide_measured_by,
+                ..offered
+                    .cloned()
+                    .unwrap_or_else(|| DecideCapabilities::measured(route.decide_measured_by))
+            },
+            endpoint: segments_endpoint(route),
+        },
     }
 }
 
@@ -121,18 +121,57 @@ pub(super) fn complete(
     llm: &dyn Complete,
     route: &Route,
     mut request: CompletionRequest,
+    ids: &cairn_models::decide::segments::SegmentIds,
 ) -> Result<CompletionOutcome, CompletionError> {
     let requested = std::mem::replace(&mut request.model, route.served_name.clone());
     let family = chat_family(route);
     let body = completion_body(&request, &family)?;
     let started = Instant::now();
-    let response = llm
-        .complete(CompletionCall::whole(
-            CompletionWire::Chat(&family.endpoint),
-            body,
-            request.timeout,
-        ))
-        .and_then(CompletionReply::into_chat)?;
+    use cairn_models::decide::segments::{SegmentMount, SegmentTarget};
+    let endpoint = segments_endpoint(route);
+    let timeout = || {
+        request
+            .timeout
+            .checked_sub(started.elapsed())
+            .ok_or(CompletionError::Timeout)
+    };
+    let mut stats = cairn_models::decide::segments::SegmentStats::default();
+    let mut eviction_usage = cairn_models::types::usage::MeteredUsage::default();
+    let response = SegmentMount {
+        target: SegmentTarget {
+            endpoint: &endpoint,
+            model: &request.model,
+            codec: request.segment_codec.as_deref(),
+            frame: request.segment_frame.as_deref(),
+        },
+        sources: &request.segments,
+        ids,
+        max_rebuilds: 1,
+    }
+    .send(
+        llm,
+        &timeout,
+        |attempt| stats.add(attempt),
+        |usage| {
+            eviction_usage = std::mem::take(&mut eviction_usage)
+                .combine(cairn_models::decide::systemone_usage(usage).metered);
+        },
+        |segments| {
+            let mut body = body.clone();
+            if !segments.is_empty() {
+                body["segments"] = json!(segments);
+                if let Some(frame) = &request.segment_frame {
+                    body["segment_frame"] = json!(frame);
+                }
+            }
+            llm.complete(CompletionCall::whole(
+                CompletionWire::Chat(&family.endpoint),
+                body,
+                timeout()?,
+            ))
+        },
+    )
+    .and_then(CompletionReply::into_chat)?;
     let text = response
         .choices
         .first()
@@ -144,15 +183,18 @@ pub(super) fn complete(
         text,
         reasoning: cairn_models::interface::complete::chat_reasoning_text(&response),
         parsed: None,
-        usage: response
-            .usage
-            .as_ref()
-            .map(cairn_models::usage::metered)
-            .unwrap_or_default()
-            .with_cost(None),
+        usage: eviction_usage.combine(
+            response
+                .usage
+                .as_ref()
+                .map(cairn_models::usage::metered)
+                .unwrap_or_default()
+                .with_cost(None),
+        ),
         model: requested,
         latency_ms: started.elapsed().as_millis() as u64,
         account_id: None,
+        segment_stats: (!request.segments.is_empty()).then_some(stats),
     })
 }
 

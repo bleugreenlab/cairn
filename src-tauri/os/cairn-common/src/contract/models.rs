@@ -95,19 +95,19 @@ const MODELS_DECIDE_QUESTIONS: KeySpec = KeySpec::new(
     "[{name, instructions, type, adapter?}] — type choice (with options:[{value, description?}], 1-255) | predicate (yes or no) | score (with levels:[{label, description?}], 2-10, lowest first); names unique, letters, digits, _ and -; adapter names a post-context adapter for that question alone, overriding the call's, as NAME or a thread bucket prefix URI like the call's adapter (needs an offer declaring supportsPostContextAdapters)",
 );
 
-const MODELS_DECIDE_SEGMENTS: KeySpec = KeySpec::new(
+const MODELS_SEGMENTS: KeySpec = KeySpec::new(
     "segments",
     KeyType::Array(&KeyType::Object),
-    "[{content, path?}] — context read before input, in order; the server builds each once and later calls reuse it by content, rebuilt automatically if evicted. Needs an offer declaring supportsSegments",
+    "[{content, path?}] — context mounted in order before the model processes the request; the server builds each once and later calls reuse it by content, rebuilt automatically if evicted. Needs an offer declaring supportsSegments",
 );
 
-const MODELS_DECIDE_SEGMENT_CODEC: KeySpec = KeySpec::new(
+const MODELS_SEGMENT_CODEC: KeySpec = KeySpec::new(
     "segmentCodec",
     KeyType::Str,
     "NAME — the codec `segments` are stored in, one the offer's segmentCodecs lists (cairn://models/catalog); absent means the server's default",
 );
 
-const MODELS_DECIDE_SEGMENT_FRAME: KeySpec = KeySpec::new(
+const MODELS_SEGMENT_FRAME: KeySpec = KeySpec::new(
     "segmentFrame",
     KeyType::Str,
     "NAME — the prompt frame `segments` are built and read under, one the offer's segmentFrames lists; absent means the server's default",
@@ -142,9 +142,9 @@ pub(crate) const MODELS_DECIDE_RUN_TARGET: RunTargetSpec = RunTargetSpec {
     optional: &[
         MODELS_DECIDE_PROVIDER,
         MODELS_REQUIREMENTS,
-        MODELS_DECIDE_SEGMENTS,
-        MODELS_DECIDE_SEGMENT_CODEC,
-        MODELS_DECIDE_SEGMENT_FRAME,
+        MODELS_SEGMENTS,
+        MODELS_SEGMENT_CODEC,
+        MODELS_SEGMENT_FRAME,
         MODELS_DECIDE_IMAGES,
         MODELS_DECIDE_ADAPTER,
     ],
@@ -229,6 +229,9 @@ pub(crate) const MODELS_COMPLETE_RUN_TARGET: RunTargetSpec = RunTargetSpec {
         MODELS_COMPLETE_SYSTEM,
         MODELS_COMPLETE_OPTIONS,
         MODELS_COMPLETE_OUTPUT,
+        MODELS_SEGMENTS,
+        MODELS_SEGMENT_CODEC,
+        MODELS_SEGMENT_FRAME,
         MODELS_REQUIREMENTS,
     ],
     example: r#"run({commands:[{target:"cairn://models/complete",payload:{args_json:{model:"MODEL",prompt:"..."}}}]})"#,
@@ -416,7 +419,7 @@ pub(crate) const MODELS_COMPLETE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsComplete,
     uri_template: "cairn://models/complete",
     name: "Complete",
-    description: "The complete verb's door, invoked with `run`, not written: one tool-free completion with a model the caller names, without writing a response definition first. Give it the model and either a `prompt` or `messages` (ending with a user message), and optionally a `system` prompt, per-call `options` (reasoningEffort, serviceTier, fastMode, the keys a response definition takes) and an `output` JSON Schema. It returns the answer's `text`, the parsed answer as `structured` when a schema was given (an answer that violates it is retried once, naming the violation), the model and provider that answered, input and output tokens, `cost` with `costSource` (the provider's figure, or the catalog's list price for the tokens it reported), latency, and the `history` entry the call was journaled as. `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the conversation, refusing anything else before it is sent; the reply's `zeroDataRetention` says what required it and how it was kept. It goes through the same execution and journal a named response does, so through the launch door's verb gate, the provider's account selection and its retry. It never chooses a model: an absent one, or one that serves no completions, is refused naming offers that do. Each provider request is bounded at 10 minutes, and the item runs to its own `timeout` up to the run ceiling, suspending its batch past the 120-second window as a response item does. Response definitions stay the named, reusable layer over the same verb. Reading it lists the providers that serve complete and how many models each offers.",
+    description: "The complete verb's door, invoked with `run`, not written: one tool-free completion with a model the caller names, without writing a response definition first. Give it the model and either a `prompt` or `messages` (ending with a user message), and optionally a `system` prompt, per-call `options` (reasoningEffort, serviceTier, fastMode, the keys a response definition takes) and an `output` JSON Schema. Offers declaring segment support accept ordered `segments`, with an optional `segmentCodec` and `segmentFrame` from the offer; mounted replies include `segmentStats`. It returns the answer's `text`, the parsed answer as `structured` when a schema was given (an answer that violates it is retried once, naming the violation), the model and provider that answered, input and output tokens, `cost` with `costSource` (the provider's figure, or the catalog's list price for the tokens it reported), latency, and the `history` entry the call was journaled as. `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the conversation, refusing anything else before it is sent; the reply's `zeroDataRetention` says what required it and how it was kept. It goes through the same execution and journal a named response does, so through the launch door's verb gate, the provider's account selection and its retry. It never chooses a model: an absent one, or one that serves no completions, is refused naming offers that do. Each provider request is bounded at 10 minutes, and the item runs to its own `timeout` up to the run ceiling, suspending its batch past the 120-second window as a response item does. Response definitions stay the named, reusable layer over the same verb. Reading it lists the providers that serve complete and how many models each offers.",
     read_projections: NO_PROJECTIONS,
     related: &[RelatedSpec { label: "every offer that serves complete", kind: ResourceKind::ModelsCatalog, actions: false }],
     cross_actions: NO_CROSS_ACTIONS,

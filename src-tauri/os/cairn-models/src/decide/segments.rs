@@ -10,7 +10,6 @@ use cairn_domain::decision::SegmentSource;
 use sha2::{Digest, Sha256};
 
 use crate::interface::complete::{Complete, CompletionCall, CompletionError, CompletionWire};
-use crate::interface::decide::DecideError;
 use crate::wire::decisions::http::DecisionsEndpoint;
 use crate::wire::systemone::segments::{SegmentCheckReply, SegmentCheckRequest, SegmentRequest};
 
@@ -267,7 +266,8 @@ fn key(target: SegmentTarget<'_>, source: &SegmentSource) -> Key {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SegmentStats {
     pub checked_hits: usize,
     pub server_hits: usize,
@@ -389,13 +389,70 @@ impl SegmentIds {
     }
 }
 
+pub struct SegmentMount<'a> {
+    pub target: SegmentTarget<'a>,
+    pub sources: &'a [SegmentSource],
+    pub ids: &'a SegmentIds,
+    pub max_rebuilds: usize,
+}
+
+impl SegmentMount<'_> {
+    pub fn send<T>(
+        &self,
+        complete: &dyn Complete,
+        timeout: &dyn Fn() -> Result<Duration, CompletionError>,
+        mut observe: impl FnMut(SegmentStats),
+        mut evicted: impl FnMut(&crate::wire::systemone::wire::SystemOneUsage),
+        mut send: impl FnMut(&[String]) -> Result<T, CompletionError>,
+    ) -> Result<T, CompletionError> {
+        if self.sources.is_empty() {
+            return send(&[]);
+        }
+        let model = self.target.model;
+        if let Err(error) = self.ids.restore(model) {
+            log::debug!("could not restore segment cache for {model}: {error}");
+        }
+        let mut rebuilds = 0;
+        let result = (|| loop {
+            let (built, stats) =
+                ensure_segments(complete, self.target, self.sources, self.ids, timeout)?;
+            observe(stats);
+            match send(&built) {
+                Err(CompletionError::SegmentsMissing { missing, usage }) => {
+                    if let Some(usage) = &usage {
+                        evicted(usage);
+                    }
+                    self.ids.invalidate(self.target, self.sources, &missing);
+                    if rebuilds == self.max_rebuilds {
+                        let named = if missing.is_empty() {
+                            "every segment".to_string()
+                        } else {
+                            format!("segments {}", missing.join(", "))
+                        };
+                        return Err(CompletionError::Upstream(format!(
+                            "{} evicted {named} again after {} rebuilds",
+                            self.target.endpoint.provider_name, self.max_rebuilds
+                        )));
+                    }
+                    rebuilds += 1;
+                }
+                result => return result,
+            }
+        })();
+        if let Err(error) = self.ids.persist(model) {
+            log::debug!("could not persist segment cache for {model}: {error}");
+        }
+        result
+    }
+}
+
 pub fn ensure_segments(
     complete: &dyn Complete,
     target: SegmentTarget<'_>,
     sources: &[SegmentSource],
     ids: &SegmentIds,
     timeout: &dyn Fn() -> Result<Duration, CompletionError>,
-) -> Result<(Vec<String>, SegmentStats), DecideError> {
+) -> Result<(Vec<String>, SegmentStats), CompletionError> {
     let mut stats = SegmentStats::default();
     let mut checked = HashMap::new();
     for source in sources {
@@ -422,8 +479,7 @@ pub fn ensure_segments(
         {
             return Err(CompletionError::InvalidResponse(
                 "segment check did not account for each requested ID exactly once".into(),
-            )
-            .into());
+            ));
         }
         if !reply.missing.is_empty() {
             ids.invalidate(target, sources, &reply.missing);
@@ -432,7 +488,7 @@ pub fn ensure_segments(
     }
 
     stats.checked_hits = checked.len();
-    let ordered: Result<Vec<_>, DecideError> = sources
+    let ordered: Result<Vec<_>, CompletionError> = sources
         .iter()
         .map(|source| {
             let key = key(target, source);
@@ -472,19 +528,19 @@ pub fn check_segments(
     target: SegmentTarget<'_>,
     segments: &[String],
     timeout: Duration,
-) -> Result<SegmentCheckReply, DecideError> {
+) -> Result<SegmentCheckReply, CompletionError> {
     let request = SegmentCheckRequest {
         model: target.model.to_string(),
         segments: segments.to_vec(),
         frame: target.frame.map(str::to_string),
     };
-    Ok(complete
+    complete
         .complete(CompletionCall::whole(
             CompletionWire::SegmentCheck(target.endpoint),
             request.body(),
             timeout,
         ))?
-        .into_segment_check()?)
+        .into_segment_check()
 }
 
 #[cfg(test)]

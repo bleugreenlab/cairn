@@ -144,6 +144,7 @@ fn complete_chat(
         model: response.model.unwrap_or(request.model),
         latency_ms: started.elapsed().as_millis() as u64,
         account_id: None,
+        segment_stats: None,
     })
 }
 
@@ -210,6 +211,7 @@ fn complete_messages(
         model: response.model.unwrap_or(request.model),
         latency_ms: started.elapsed().as_millis() as u64,
         account_id: None,
+        segment_stats: None,
     })
 }
 
@@ -279,6 +281,7 @@ fn complete_responses(
         model: response.model.unwrap_or(request.model),
         latency_ms: started.elapsed().as_millis() as u64,
         account_id: None,
+        segment_stats: None,
     })
 }
 

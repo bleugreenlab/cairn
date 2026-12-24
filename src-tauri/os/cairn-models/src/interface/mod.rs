@@ -320,12 +320,21 @@ pub struct SelectedOffer {
 }
 
 impl SelectedOffer {
+    pub fn completion_segments(&self) -> Option<&cairn_models_types::catalog::SegmentCapabilities> {
+        match &self.served.verb {
+            Verb::Complete(capabilities) if capabilities.supports_segments => Some(capabilities),
+            _ => None,
+        }
+    }
+
     pub fn measured_by(&self) -> Option<MeasuredBy> {
         match &self.served.verb {
             Verb::Decide(capabilities) => Some(capabilities.measured_by),
-            Verb::Complete | Verb::Session | Verb::Image(_) | Verb::Speak(_) | Verb::Embed(_) => {
-                None
-            }
+            Verb::Complete(_)
+            | Verb::Session
+            | Verb::Image(_)
+            | Verb::Speak(_)
+            | Verb::Embed(_) => None,
         }
     }
 }
@@ -403,7 +412,7 @@ fn preference(served: &ServedVerb) -> u8 {
             speak::InputStreaming::Native => 0,
             speak::InputStreaming::Segmented => 1,
         },
-        Verb::Complete | Verb::Session | Verb::Image(_) | Verb::Embed(_) => 0,
+        Verb::Complete(_) | Verb::Session | Verb::Image(_) | Verb::Embed(_) => 0,
     }
 }
 

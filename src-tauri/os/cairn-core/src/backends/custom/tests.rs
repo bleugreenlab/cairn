@@ -112,6 +112,9 @@ mod completion {
                     output_schema: schema,
                     timeout: std::time::Duration::from_secs(5),
                     requirements: Default::default(),
+                    segments: Vec::new(),
+                    segment_codec: None,
+                    segment_frame: None,
                 },
             )
             .unwrap();
@@ -478,6 +481,9 @@ fn a_custom_provider_receives_a_preset_schema_required_first() {
                 output_schema: Some(schema),
                 timeout: std::time::Duration::from_secs(5),
                 requirements: Default::default(),
+                segments: Vec::new(),
+                segment_codec: None,
+                segment_frame: None,
             },
         )
         .unwrap();

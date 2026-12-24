@@ -1311,8 +1311,47 @@ fn segments_are_checked_through_the_completion_seam() {
     let (mismatched, _) = check(built("seg-a").unwrap());
     assert!(matches!(
         mismatched,
-        Err(DecideError::Completion(CompletionError::InvalidResponse(_)))
+        Err(CompletionError::InvalidResponse(_))
     ));
+}
+
+#[test]
+fn a_mount_with_one_rebuild_invalidates_the_final_eviction_without_resending() {
+    let DecisionRoute::SystemOne { endpoint, .. } = omlx_route() else {
+        unreachable!()
+    };
+    let ids = super::segments::SegmentIds::default();
+    let sources = sources();
+    let complete = Scripted::replying(vec![built("first"), built("rebuilt")]);
+    let mut attempted = Vec::new();
+    let result = super::segments::SegmentMount {
+        target: super::segments::SegmentTarget {
+            endpoint: &endpoint,
+            model: "m",
+            codec: None,
+            frame: None,
+        },
+        sources: &sources[..1],
+        ids: &ids,
+        max_rebuilds: 1,
+    }
+    .send(
+        &complete,
+        &|| Ok(Duration::from_secs(5)),
+        |_| {},
+        |_| {},
+        |mounted| {
+            attempted.push(mounted[0].clone());
+            Err::<(), _>(CompletionError::SegmentsMissing {
+                missing: mounted.to_vec(),
+                usage: None,
+            })
+        },
+    );
+    assert!(matches!(result, Err(CompletionError::Upstream(_))));
+    assert_eq!(attempted, ["first", "rebuilt"]);
+    assert_eq!(families(&complete), ["systemone-segments"; 2]);
+    assert!(ids.is_empty());
 }
 
 #[test]

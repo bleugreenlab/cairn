@@ -833,7 +833,7 @@ impl OrchestratorBuilder {
             agy_profiles: Arc::default(),
             models_runtime,
             decision_observations: Arc::default(),
-            decision_segment_ids: Arc::new(decide::decision_segment_cache(&self.config_dir)),
+            segment_ids: Arc::new(decide::decision_segment_cache(&self.config_dir)),
             decision_staged_adapters: Arc::default(),
             recipe_chooser: Arc::default(),
             token_forecaster: Arc::default(),
@@ -1474,7 +1474,7 @@ pub struct Orchestrator {
     models_runtime: models::ModelRuntime,
     agy_profiles: Arc<agy_profiles::AgyProfiles>,
     decision_observations: Arc<decide::DecisionObservations>,
-    decision_segment_ids: Arc<cairn_models::decide::segments::SegmentIds>,
+    pub(crate) segment_ids: Arc<cairn_models::decide::segments::SegmentIds>,
     decision_staged_adapters: Arc<decide_adapters::StagedAdapters>,
     recipe_chooser: Arc<std::sync::OnceLock<crate::execution::recipe_resolution::InstalledChooser>>,
     token_forecaster:

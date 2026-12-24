@@ -288,6 +288,7 @@ pub struct ResponseOutcome {
     pub cached_input_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub rejected: Option<AttemptTokens>,
+    pub segment_stats: Option<cairn_models::decide::segments::SegmentStats>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -538,6 +539,8 @@ pub struct ResponseTestOutcome {
     reasoning_tokens: Option<u64>,
     #[serde(skip)]
     rejected: Option<AttemptTokens>,
+    #[serde(skip)]
+    segment_stats: Option<cairn_models::decide::segments::SegmentStats>,
     #[serde(skip)]
     account_id: Option<String>,
 }
@@ -799,6 +802,7 @@ async fn record_attempt(
                 cached_input_tokens: outcome.cached_input_tokens,
                 reasoning_tokens: outcome.reasoning_tokens,
                 rejected: outcome.rejected,
+                segment_stats: outcome.segment_stats,
             })
         }
         Err(AttemptFailure { error, account_id }) => {
@@ -986,6 +990,9 @@ async fn complete_definition_with_executor(
         output_schema: output_schema.clone(),
         timeout: definition.timeout,
         requirements: Default::default(),
+        segments: Vec::new(),
+        segment_codec: None,
+        segment_frame: None,
     };
     Ok(execute_completion(
         orch,
@@ -1125,6 +1132,7 @@ async fn execute_completion(
                             cached_input_tokens: tokens.cached_input_tokens,
                             reasoning_tokens: tokens.reasoning_tokens,
                             rejected: rejected.take(),
+                            segment_stats: outcome.segment_stats,
                             account_id: outcome.account_id,
                         });
                         break;
@@ -1874,6 +1882,7 @@ mod tests {
                     usage: Default::default(),
                     latency_ms: 3,
                     account_id: Some("acct-journal".into()),
+                    segment_stats: None,
                 })
             }),
         )
@@ -2034,6 +2043,7 @@ mod tests {
                     usage: Default::default(),
                     latency_ms: 1,
                     account_id: None,
+                    segment_stats: None,
                 })
             }),
         );
@@ -2274,6 +2284,7 @@ mod tests {
             usage: Default::default(),
             latency_ms: 1,
             account_id: Some(account.into()),
+            segment_stats: None,
         };
         let args = json!({});
         let run = |second: Result<CompletionOutcome, AttemptFailure>| {

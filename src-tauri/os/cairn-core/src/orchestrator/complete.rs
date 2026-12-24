@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::Orchestrator;
 use crate::backends::{CompletionMessage, CompletionRequest, CompletionRole};
+use crate::models::decision::SegmentSource;
 use crate::models::{Model, Preset, PresetOptionValue};
 use crate::responses::{
     InvocationBound, InvocationInterrupt, OutputContract, PreparedCompletion, ResponseCaller,
@@ -53,6 +54,12 @@ pub(crate) struct CompleteDoorRequest {
     #[serde(default)]
     pub output: Option<Value>,
     #[serde(default)]
+    pub segments: Vec<SegmentSource>,
+    #[serde(default)]
+    pub segment_codec: Option<String>,
+    #[serde(default)]
+    pub segment_frame: Option<String>,
+    #[serde(default)]
     pub requirements: Requirements,
 }
 
@@ -75,6 +82,8 @@ pub struct CompleteOutcome {
     pub model: String,
     pub provider: String,
     pub usage: CompleteUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_stats: Option<cairn_models::decide::segments::SegmentStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,7 +178,7 @@ impl Orchestrator {
     ) -> Result<CompleteOutcome, String> {
         let request: CompleteDoorRequest = serde_json::from_value(args.clone()).map_err(|error| {
             format!(
-                "cairn://models/complete takes {{model, prompt | messages, system?, options?, output?, requirements?}} in payload.args_json: {error}. Read cairn://models/complete for the shape."
+                "cairn://models/complete takes {{model, prompt | messages, system?, options?, output?, segments?, segmentCodec?, segmentFrame?, requirements?}} in payload.args_json: {error}. Read cairn://models/complete for the shape."
             )
         })?;
         let catalog = self
@@ -213,6 +222,46 @@ impl Orchestrator {
                 }
                 refusal.to_string()
             })?;
+        let problems = super::decide::segment_input_problems(
+            &request.segments,
+            request.segment_codec.as_deref(),
+            request.segment_frame.as_deref(),
+        );
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
+        if !request.segments.is_empty() {
+            let capabilities = offer.completion_segments().ok_or_else(|| {
+                format!(
+                    "{}/{} does not advertise segment mounting for complete. Choose a segment-capable offer in cairn://models/catalog or omit segments.",
+                    offer.provider, offer.model
+                )
+            })?;
+            for (key, value, supported) in [
+                (
+                    "segmentCodec",
+                    &request.segment_codec,
+                    &capabilities.segment_codecs,
+                ),
+                (
+                    "segmentFrame",
+                    &request.segment_frame,
+                    &capabilities.segment_frames,
+                ),
+            ] {
+                if let Some(value) = value.as_ref().filter(|value| !supported.contains(value)) {
+                    let choices = if supported.is_empty() {
+                        "none advertised".to_string()
+                    } else {
+                        supported.join(", ")
+                    };
+                    return Err(format!(
+                        "{}/{} does not advertise {key} {value:?} for complete (accepted: {choices}). Choose a listed value or omit {key} for the server's default.",
+                        offer.provider, offer.model
+                    ));
+                }
+            }
+        }
         let messages = conversation(&request)?;
         if let Some(unknown) = request
             .options
@@ -275,6 +324,9 @@ impl Orchestrator {
             output_schema: request.output.clone(),
             timeout,
             requirements: request.requirements,
+            segments: request.segments,
+            segment_codec: request.segment_codec,
+            segment_frame: request.segment_frame,
         };
         let rendered = match &request.system {
             Some(system) => format!("[system]\n{system}\n\n{}", completion.single_prompt()),
@@ -331,6 +383,7 @@ impl Orchestrator {
                 cached_input_tokens: outcome.cached_input_tokens,
                 reasoning_tokens: outcome.reasoning_tokens,
             },
+            segment_stats: outcome.segment_stats,
             cost,
             cost_source,
             latency_ms: outcome.latency_ms,
@@ -436,6 +489,13 @@ pub mod testing {
             &orch.config_dir,
             Arc::new(move |_backend, request: CompletionRequest, _orch| {
                 let model = request.model.clone();
+                let segment_stats = (!request.segments.is_empty()).then_some(
+                    cairn_models::decide::segments::SegmentStats {
+                        checked_hits: 0,
+                        server_hits: 0,
+                        built: request.segments.len(),
+                    },
+                );
                 kept.lock().unwrap().push(request);
                 let (text, usage, reasoning) = replies
                     .lock()
@@ -450,6 +510,7 @@ pub mod testing {
                     usage,
                     latency_ms: 40,
                     account_id: None,
+                    segment_stats,
                 })
             }),
         );
@@ -509,6 +570,7 @@ mod tests {
                 .unwrap();
             let reply = serde_json::to_value(outcome).unwrap();
             assert_eq!(reply["text"], text);
+            assert!(reply.get("segmentStats").is_none());
             assert_eq!(reply["reasoning"], json!(reasoning));
             assert_eq!(
                 reply["usage"],
@@ -560,6 +622,54 @@ mod tests {
             .contains("violated"));
     }
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_door_rejects_unlisted_segment_formats_before_dispatch() {
+        use cairn_models::types::catalog::{SegmentCapabilities, ServedVerb, Verb, Wire};
+
+        let (orch, sent, key) = workspace(vec!["mounted"]).await;
+        let mut catalog = orch.cached_model_catalog_for_test(&key);
+        catalog.models[0].serves = Some(vec![ServedVerb {
+            verb: Verb::Complete(SegmentCapabilities {
+                supports_segments: true,
+                segment_codecs: vec!["rht_lm_k3v2".into()],
+                segment_frames: vec!["inkling-file-v1".into()],
+            }),
+            wire: Wire::OpenAiChatCompletions,
+        }]);
+        orch.seed_model_catalog_for_test(catalog);
+        let mut args = json!({
+            "model": "qwen3",
+            "prompt": "answer",
+            "segments": [{"content": "fn a() {}", "path": "src/a.rs"}],
+            "segmentCodec": "rht_lm_k3v2",
+            "segmentFrame": "inkling-file-v1",
+        });
+        for (field, supported) in [
+            ("segmentCodec", "rht_lm_k3v2"),
+            ("segmentFrame", "inkling-file-v1"),
+        ] {
+            args[field] = json!("unlisted");
+            let refusal = complete(&orch, args.clone()).await.unwrap_err();
+            assert!(
+                refusal.contains(&format!("does not advertise {field}")),
+                "{refusal}"
+            );
+            assert!(refusal.contains(supported), "{refusal}");
+            args[field] = json!(supported);
+        }
+        assert!(sent.lock().unwrap().is_empty());
+        let outcome = complete(&orch, args).await.unwrap();
+        assert_eq!(outcome.text, "mounted");
+        assert_eq!(
+            serde_json::to_value(outcome).unwrap()["segmentStats"],
+            json!({"checkedHits": 0, "serverHits": 0, "built": 1})
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent[0].segments[0].path, "src/a.rs");
+        assert_eq!(sent[0].segment_codec.as_deref(), Some("rht_lm_k3v2"));
+        assert_eq!(sent[0].segment_frame.as_deref(), Some("inkling-file-v1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_door_refuses_naming_the_fix_and_sends_nothing() {
         let (orch, sent, _) = workspace(Vec::new()).await;
         orch.seed_model_catalog_for_test(cairn_models::types::catalog::ProviderModelCatalog {
@@ -589,7 +699,11 @@ mod tests {
                 json!({"model": "qwen3", "prompt": "hi", "output": {"type": "nonsense"}}),
                 "not a valid JSON Schema",
             ),
-            (json!({"model": "qwen3", "text": "hi"}), "{model, prompt | messages, system?, options?, output?, requirements?}"),
+            (json!({"model": "qwen3", "text": "hi"}), "{model, prompt | messages, system?, options?, output?"),
+            (json!({"model": "qwen3", "prompt": "hi", "segments": [{"content": ""}]}), "segment 0 has no content"),
+            (json!({"model": "qwen3", "prompt": "hi", "segmentCodec": "codec"}), "segmentCodec is given without segments"),
+            (json!({"model": "qwen3", "prompt": "hi", "segmentFrame": "frame"}), "segmentFrame is given without segments"),
+            (json!({"model": "qwen3", "prompt": "hi", "segments": [{"content": "source"}]}), "does not advertise segment mounting for complete"),
         ] {
             let refusal = complete(&orch, args.clone()).await.unwrap_err();
             assert!(refusal.contains(expected), "{args}: {refusal}");

@@ -342,28 +342,41 @@ fn question_needs(questions: &[DecisionQuestion]) -> DecideNeeds<'static> {
     decide_needs(&[], &[], None, questions)
 }
 
-fn input_problems(request: &DecideRequest) -> Vec<String> {
+pub(super) fn segment_input_problems(
+    segments: &[SegmentSource],
+    segment_codec: Option<&str>,
+    segment_frame: Option<&str>,
+) -> Vec<String> {
     let mut problems = Vec::new();
-    for (index, segment) in request.segments.iter().enumerate() {
+    for (index, segment) in segments.iter().enumerate() {
         if segment.content.is_empty() {
             problems.push(format!("segment {index} has no content"));
         }
     }
     for (key, value) in [
-        ("segmentCodec", &request.segment_codec),
-        ("segmentFrame", &request.segment_frame),
+        ("segmentCodec", segment_codec),
+        ("segmentFrame", segment_frame),
     ] {
         let Some(value) = value else { continue };
         if value.trim().is_empty() {
             problems.push(format!(
                 "{key} is empty; name one the offer lists, or leave it out for the server's default"
             ));
-        } else if request.segments.is_empty() {
+        } else if segments.is_empty() {
             problems.push(format!(
                 "{key} is given without segments, the only input it applies to"
             ));
         }
     }
+    problems
+}
+
+fn input_problems(request: &DecideRequest) -> Vec<String> {
+    let mut problems = segment_input_problems(
+        &request.segments,
+        request.segment_codec.as_deref(),
+        request.segment_frame.as_deref(),
+    );
     for (index, image) in request.images.iter().enumerate() {
         if !(image.starts_with("data:image/") && image.contains(";base64,")) {
             problems.push(format!(
@@ -1126,14 +1139,9 @@ impl Orchestrator {
         }
         let segment_ids = (!ask.segments.is_empty()
             && matches!(&route, DecisionRoute::SystemOne { .. }))
-        .then_some(self.decision_segment_ids.as_ref());
+        .then_some(self.segment_ids.as_ref());
         let send = || {
-            if let Some(ids) = segment_ids {
-                if let Err(error) = ids.restore(&sent) {
-                    log::debug!("could not restore decision segment cache for {sent}: {error}");
-                }
-            }
-            let result = cairn_models::decide::decide(
+            cairn_models::decide::decide(
                 transport,
                 DecisionCall {
                     segments: ask.segments,
@@ -1146,13 +1154,7 @@ impl Orchestrator {
                     deadline: ask.deadline,
                     ..DecisionCall::new(&route, &sent, ask.input, ask.questions, DECISION_TIMEOUT)
                 },
-            );
-            if let Some(ids) = segment_ids {
-                if let Err(error) = ids.persist(&sent) {
-                    log::debug!("could not persist decision segment cache for {sent}: {error}");
-                }
-            }
-            result
+            )
         };
         let mut result = send();
         let restage: HashSet<String> = match (&result, &staging) {

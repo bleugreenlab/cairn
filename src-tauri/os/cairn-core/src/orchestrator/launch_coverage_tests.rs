@@ -1103,6 +1103,9 @@ async fn every_catalog_provider_launches_through_the_facet() {
                         output_schema: None,
                         timeout: Duration::from_secs(5),
                         requirements: Default::default(),
+                        segments: Vec::new(),
+                        segment_codec: None,
+                        segment_frame: None,
                     },
                 )
             })
@@ -1316,6 +1319,9 @@ fn one_shot_request(model: &str, output_schema: Option<Value>) -> CompletionRequ
         output_schema,
         timeout: Duration::from_secs(5),
         requirements: Default::default(),
+        segments: Vec::new(),
+        segment_codec: None,
+        segment_frame: None,
     }
 }
 
@@ -3026,7 +3032,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
         .unwrap()
     };
     let first = orch.decide_named(None, request()).await.unwrap();
-    orch.decision_segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
+    orch.segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
     let second = orch.decide_named(None, request()).await.unwrap();
 
     let sent = server.sent.lock().unwrap().clone();
@@ -3100,7 +3106,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
 
     let legacy = orch.config_dir.join("instinct-segment-ids-v1.json");
     std::fs::write(&legacy, b"obsolete").unwrap();
-    orch.decision_segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
+    orch.segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
     assert!(!legacy.exists());
 
     let shadow_model = "shadow-coverage/Coverage-Chat";
@@ -3158,7 +3164,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     let (_, cold) = shadow(orch.clone()).await.unwrap().unwrap();
     assert_eq!(cold.built, 1);
     assert_eq!(cold.checked_hits, 0);
-    orch.decision_segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
+    orch.segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
     let (_, warm) = shadow(orch.clone()).await.unwrap().unwrap();
     assert_eq!(warm.checked_hits, 1);
     assert_eq!(warm.built, 0);

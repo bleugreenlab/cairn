@@ -141,7 +141,7 @@ pub fn post_chat_completion(
             SendError::Request(error) => CompletionError::Upstream(error.to_string()),
         })?;
     if !response.status().is_success() {
-        return Err(refusal(endpoint, response));
+        return Err(refusal(endpoint, response, &body));
     }
     let text = response.text().map_err(|error| match error.kind() {
         std::io::ErrorKind::TimedOut => CompletionError::Timeout,
@@ -158,12 +158,26 @@ pub fn post_chat_completion(
     serde_json::from_str(&text).map_err(|error| CompletionError::InvalidResponse(error.to_string()))
 }
 
-fn refusal(endpoint: &Endpoint, response: withdrawal::Response) -> crate::CompletionError {
+fn refusal(
+    endpoint: &Endpoint,
+    response: withdrawal::Response,
+    body: &Value,
+) -> crate::CompletionError {
     let status = response.status().as_u16();
     let retry_after = crate::retry_after(response.headers());
     let text = response
         .text()
         .unwrap_or_else(|error| format!("<failed to read error body: {error}>"));
+    if status == 409 && body.pointer("/segments").is_some() {
+        use crate::systemone::http::{error_usage, missing_ids};
+        return crate::CompletionError::SegmentsMissing {
+            missing: serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|parsed| missing_ids(&parsed))
+                .unwrap_or_default(),
+            usage: error_usage(&text),
+        };
+    }
     crate::CompletionError::Http {
         status,
         message: format!(
@@ -289,7 +303,7 @@ pub fn post_chat_completion_streaming(
         ))
     })?;
     if !response.status().is_success() {
-        return Err(refusal(endpoint, response));
+        return Err(refusal(endpoint, response, &body));
     }
     read_stream(endpoint, response, request_started, cancel, sink).map_err(CompletionError::Stream)
 }
@@ -436,6 +450,25 @@ mod tests {
     use std::time::Duration;
 
     fn capture_one_request_body(schema: &serde_json::Value) -> String {
+        let mut body = json!({ "model": "m", "messages": [] });
+        apply_output_schema(&mut body, Some(schema));
+        let (result, captured) = chat_fixture(
+            body,
+            "200 OK",
+            json!({"choices":[{"message":{"role":"assistant","content":"{}"}}]}),
+        );
+        result.expect("completion");
+        captured
+    }
+
+    fn chat_fixture(
+        body: serde_json::Value,
+        status: &'static str,
+        reply: serde_json::Value,
+    ) -> (
+        Result<crate::openai_compat::wire::ChatResponse, crate::CompletionError>,
+        String,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind capture listener");
         let address = listener.local_addr().expect("listener address");
         let (sender, received) = std::sync::mpsc::channel();
@@ -463,10 +496,10 @@ mod tests {
                     break text[head_end + 4..].to_string();
                 }
             };
-            let reply = r#"{"choices":[{"message":{"role":"assistant","content":"{}"}}]}"#;
+            let reply = reply.to_string();
             let _ = stream.write_all(
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 )
                 .as_bytes(),
@@ -480,12 +513,35 @@ mod tests {
             headers: vec![],
             withdrawal: None,
         };
-        let mut body = json!({ "model": "m", "messages": [] });
-        apply_output_schema(&mut body, Some(schema));
-        post_chat_completion(&endpoint, body, Duration::from_secs(5)).expect("completion");
-        received
+        let result = post_chat_completion(&endpoint, body, Duration::from_secs(5));
+        let captured = received
             .recv_timeout(Duration::from_secs(5))
-            .expect("captured request")
+            .expect("captured request");
+        (result, captured)
+    }
+
+    #[test]
+    fn chat_conflict_reports_missing_ids_only_for_segment_mounts() {
+        for reply in [
+            json!({"detail": {"missing": ["evicted"]}, "usage": {"input_tokens": 12}}),
+            json!({"error": {"message": "{'missing': ['evicted']}"}, "usage": {"input_tokens": 12}}),
+        ] {
+            let (mounted, _) = chat_fixture(
+                json!({"segments": ["evicted"]}),
+                "409 Conflict",
+                reply.clone(),
+            );
+            assert!(matches!(
+                mounted,
+                Err(crate::CompletionError::SegmentsMissing { missing, usage: Some(usage) })
+                    if missing == ["evicted"] && usage.input_tokens == Some(12)
+            ));
+            let (unmounted, _) = chat_fixture(json!({}), "409 Conflict", reply);
+            assert!(matches!(
+                unmounted,
+                Err(crate::CompletionError::Http { status: 409, .. })
+            ));
+        }
     }
 
     fn wire_order<'a>(text: &str, keys: &[&'a str]) -> Vec<&'a str> {
