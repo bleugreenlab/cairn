@@ -230,10 +230,6 @@ impl CairnResource {
             Self::Executor { name } | Self::ExecutorLease { name } => Surface::Fleet {
                 machine: Some(name.clone()),
             },
-            Self::ModelsAccounts | Self::ModelsAccount { .. } => Surface::Settings {
-                project: None,
-                section: Some(crate::SettingsSection::Accounts),
-            },
             Self::Inference => Surface::Settings {
                 project: None,
                 section: Some(crate::SettingsSection::Inference),
@@ -338,6 +334,8 @@ impl CairnResource {
             | Self::ModelsComplete
             | Self::ModelsImage
             | Self::ModelsSpeak
+            | Self::ModelsAccounts
+            | Self::ModelsAccount { .. }
             | Self::ModelsUsage
             | Self::ModelsSpend
             | Self::ModelsLadder

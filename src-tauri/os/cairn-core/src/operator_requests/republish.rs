@@ -10,8 +10,7 @@ use tokio::time::Instant;
 use crate::orchestrator::Orchestrator;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum FactsInput {
+pub(crate) enum FactsInput {
     Executor(String),
     Drains,
     ProjectMain(String),
@@ -24,17 +23,16 @@ pub(crate) const INTERVAL: Duration = Duration::from_secs(2);
 
 static SENDER: OnceLock<mpsc::UnboundedSender<FactsInput>> = OnceLock::new();
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 static SIGNALLED: std::sync::Mutex<Vec<FactsInput>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub fn signalled() -> Vec<FactsInput> {
+#[cfg(test)]
+pub(crate) fn signalled() -> Vec<FactsInput> {
     SIGNALLED.lock().unwrap().clone()
 }
 
 pub(crate) fn signal(input: FactsInput) {
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     SIGNALLED.lock().unwrap().push(input.clone());
     if let Some(sender) = SENDER.get() {
         let _ = sender.send(input);

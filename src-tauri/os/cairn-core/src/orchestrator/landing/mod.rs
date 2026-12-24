@@ -31,8 +31,7 @@ struct CompiledRule {
 }
 
 #[derive(Default)]
-#[doc(hidden)]
-pub struct MergeRules {
+pub(crate) struct MergeRules {
     rules: Vec<CompiledRule>,
 }
 
@@ -247,8 +246,7 @@ pub(crate) fn contribution_settings_at(
     Ok((settings, resolved.governing))
 }
 
-#[doc(hidden)]
-pub fn merge_rules_at(
+pub(crate) fn merge_rules_at(
     config: &ProjectConfigSource<'_>,
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,

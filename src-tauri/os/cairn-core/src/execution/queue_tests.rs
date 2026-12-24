@@ -1181,6 +1181,19 @@ fn the_partial_index_is_the_queues_predicate() {
         cairn_db::stored_status::jobs::QUEUE_LISTED_SQL
     )));
 }
+pub(crate) async fn seed_turn_job(db: &LocalDb, n: usize, status: &str, turn: &str) {
+    let (execution, job) = (format!("e{n}"), format!("j{n}"));
+    seed_execution(db, n, &execution).await;
+    seed_job(db, &execution, &job, status).await;
+    db.execute_script(format!(
+        "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+           VALUES('t{n}','s-{job}','r-{job}','{job}',1,'{turn}','initial',1,1);
+         UPDATE jobs SET current_turn_id='t{n}' WHERE id='{job}';"
+    ))
+    .await
+    .unwrap();
+    seed_stored_status(db).await;
+}
 #[tokio::test(flavor = "current_thread")]
 async fn the_reapers_settlements_store_the_activity_they_leave() {
     use cairn_session::runs::queries::{settle_stranded_turns, StaleRunSettlement};

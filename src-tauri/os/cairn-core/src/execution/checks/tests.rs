@@ -7317,6 +7317,18 @@ async fn isolated_misses_run_concurrently() {
     );
 }
 
+#[tokio::test]
+#[serial_test::serial(build_service_port)]
+async fn a_stale_grant_never_refuses_check_dispatch() {
+    let (snapshot, _harness) =
+        crate::orchestrator::build_services::tests::stale_grant_reconciled_without_destroy().await;
+    assert!(
+        snapshot.runtime.grant_stale.is_some(),
+        "the fixture must be the stale-grant state: {snapshot:?}"
+    );
+    assert_eq!(active_build_service_failure(&snapshot), None);
+}
+
 #[test]
 fn active_build_service_failure_preflights_without_relabeling_spawn_outcomes() {
     let config_fingerprint = "active-config".to_string();

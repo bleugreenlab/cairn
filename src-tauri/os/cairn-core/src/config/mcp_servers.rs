@@ -623,8 +623,9 @@ pub(crate) fn without_machine_services(prompt: &str) -> String {
     }
 }
 
-#[doc(hidden)]
-pub fn render_mcp_affordance_block(servers: &HashMap<String, McpServerConfig>) -> Option<String> {
+pub(crate) fn render_mcp_affordance_block(
+    servers: &HashMap<String, McpServerConfig>,
+) -> Option<String> {
     if servers.is_empty() {
         return None;
     }
@@ -692,7 +693,8 @@ mod tests {
 
     #[test]
     fn affordance_prompt_source_has_no_catalog_or_credential_witness() {
-        let production = include_str!("../orchestrator/session.rs");
+        let session = include_str!("../orchestrator/session.rs");
+        let production = session.split("#[cfg(test)]").next().unwrap();
         for forbidden in [
             "resolve_mcp_servers(",
             "config::mcp_tools",
@@ -710,7 +712,7 @@ mod tests {
 
         let source = include_str!("mcp_servers.rs");
         let renderer = source
-            .split("fn render_mcp_affordance_block(")
+            .split("pub(crate) fn render_mcp_affordance_block(")
             .nth(1)
             .unwrap()
             .split("\n#[cfg(test)]")

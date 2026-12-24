@@ -234,20 +234,6 @@ fn each_address_opens_the_view_the_app_has_for_it() {
                 section: Some(crate::SettingsSection::Inference),
             },
         ),
-        (
-            "cairn://models/accounts",
-            Surface::Settings {
-                project: None,
-                section: Some(crate::SettingsSection::Accounts),
-            },
-        ),
-        (
-            "cairn://models/accounts/account-1",
-            Surface::Settings {
-                project: None,
-                section: Some(crate::SettingsSection::Accounts),
-            },
-        ),
         ("cairn://db", Surface::Database),
         ("cairn://logs", Surface::Logs),
         ("cairn://models", read("cairn://models")),

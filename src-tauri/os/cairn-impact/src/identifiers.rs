@@ -187,8 +187,7 @@ impl IdentifierIndex {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct ChangedSymbol {
     pub name: String,
     pub(crate) path: String,

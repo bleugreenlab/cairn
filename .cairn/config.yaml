@@ -34,8 +34,6 @@ references:
   git: https://github.com/get-bb/bb
 - name: ctok
   git: git@github.com:sanderland/ctok
-- name: sandbox-runtime
-  git: https://github.com/anthropics/sandbox-runtime
 mcpServers:
   turso:
     type: stdio

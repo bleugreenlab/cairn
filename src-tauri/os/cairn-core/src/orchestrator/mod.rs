@@ -94,8 +94,7 @@ pub mod skills;
 pub mod speak;
 pub mod startup_readiness;
 pub use startup_readiness::StartupReadiness;
-#[doc(hidden)]
-pub mod store_lock;
+mod store_lock;
 pub(crate) mod stored_status_announcements;
 mod sweep_tick;
 pub(crate) use store_lock::branch_preparation_operation;
@@ -1487,8 +1486,7 @@ pub struct Orchestrator {
     pub config_dir: PathBuf,
     #[doc(hidden)]
     pub automatic_compute_budget: std::time::Duration,
-    #[doc(hidden)]
-    pub build_service_runtime: Arc<
+    build_service_runtime: Arc<
         Mutex<HashMap<String, crate::orchestrator::build_services::BuildServiceRuntimeDiagnostic>>,
     >,
     turn_end_checks_in_flight: Arc<Mutex<HashMap<String, TurnEndCancel>>>,
@@ -1623,16 +1621,13 @@ pub struct Orchestrator {
     pub(crate) base_branch_sync: Arc<crate::orchestrator::base_branch_sync::BaseBranchSyncRegistry>,
     pub(crate) upstream_sync: Arc<crate::orchestrator::upstream_sync::UpstreamSyncRegistry>,
 
-    #[doc(hidden)]
-    pub build_service_children: Arc<Mutex<HashMap<String, Box<dyn ChildProcess>>>>,
+    build_service_children: Arc<Mutex<HashMap<String, Box<dyn ChildProcess>>>>,
 
     // WHY: a settings restart, the supervisor tick and a startup launch can
     // arrive at once and would race on one port into competing daemons.
-    #[doc(hidden)]
-    pub build_service_reconcile: Arc<Mutex<()>>,
+    build_service_reconcile: Arc<Mutex<()>>,
 
-    #[doc(hidden)]
-    pub compile_cache_service:
+    compile_cache_service:
         Arc<RwLock<Option<crate::orchestrator::build_services::ObservedCompileCacheService>>>,
 
     // WHY: a second code-map request is dropped, not queued: the running pass
@@ -1829,8 +1824,7 @@ impl Orchestrator {
         self.tenet_evidence_hint.clone()
     }
 
-    #[doc(hidden)]
-    pub fn supply_changed(&self) -> Arc<tokio::sync::Notify> {
+    pub(crate) fn supply_changed(&self) -> Arc<tokio::sync::Notify> {
         self.supply_changed.clone()
     }
 

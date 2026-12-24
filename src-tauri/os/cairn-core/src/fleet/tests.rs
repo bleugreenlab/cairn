@@ -1416,6 +1416,17 @@ fn fleet_entry(
 }
 
 pub(crate) trait TestsFleetInternal {
+    fn attach_job_home_for_test(
+        &self,
+        project_id: &str,
+        job_id: &str,
+        repository_path: &Path,
+    ) -> (
+        mpsc::UnboundedReceiver<ExecutorMessage>,
+        u64,
+        cairn_common::executor_protocol::PersistentCellState,
+    );
+    fn advertise_terminal_command_hold_for_test(&self, id: &str, holds: bool);
     fn seed_cells_for_test(&self, cells: Vec<cairn_common::executor_protocol::PersistentCellState>);
     fn advertise_capabilities_for_test(
         &self,
@@ -1432,6 +1443,63 @@ pub(crate) trait TestsFleetInternal {
 }
 
 impl TestsFleetInternal for Fleet {
+    fn attach_job_home_for_test(
+        &self,
+        project_id: &str,
+        job_id: &str,
+        repository_path: &Path,
+    ) -> (
+        mpsc::UnboundedReceiver<ExecutorMessage>,
+        u64,
+        cairn_common::executor_protocol::PersistentCellState,
+    ) {
+        let (id, mut connection) = fleet_entry_at(
+            COLOCATED_EXECUTOR_ID,
+            std::env::consts::OS,
+            0,
+            &[],
+            unix_time_ms(),
+        );
+        let (sender, receiver) = mpsc::unbounded_channel();
+        connection.sender = sender;
+        connection.snapshots_received = 1;
+        Arc::make_mut(&mut connection.advertisement)
+            .capabilities
+            .terminal_command_hold = true;
+        let mut cell = materialization_read_cell("terminal-refresh-home", job_id);
+        cell.project_id = project_id.into();
+        cell.executor_id = id.clone();
+        let residency = cell.residency.as_mut().unwrap();
+        residency.repository = RepositoryLocator::ColocatedPath {
+            project_id: project_id.into(),
+            repository_id: project_id.into(),
+            absolute_path: repository_path.to_string_lossy().into_owned(),
+        };
+        residency.owner_ref.as_mut().unwrap().project_id = project_id.into();
+        let route = ResidencyRoute {
+            holder: residency.holder.clone(),
+            repository: residency.repository.clone(),
+            executor_id: id.clone(),
+            pending: false,
+        };
+        Arc::make_mut(&mut connection.snapshot).cells = vec![cell.clone()];
+        let generation = connection.generation;
+        self.lock_connections().insert(id.clone(), connection);
+        self.residency_routes
+            .lock()
+            .unwrap()
+            .insert((id, route.holder.storage_key()), route);
+        (receiver, generation, cell)
+    }
+
+    fn advertise_terminal_command_hold_for_test(&self, id: &str, holds: bool) {
+        if let Some(connection) = self.lock_connections().get_mut(id) {
+            Arc::make_mut(&mut connection.advertisement)
+                .capabilities
+                .terminal_command_hold = holds;
+        }
+    }
+
     fn seed_cells_for_test(
         &self,
         cells: Vec<cairn_common::executor_protocol::PersistentCellState>,

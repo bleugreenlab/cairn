@@ -2004,7 +2004,6 @@ dependencies = [
  "grep-regex",
  "ignore",
  "log",
- "memchr",
  "rayon",
  "regex",
  "serde",

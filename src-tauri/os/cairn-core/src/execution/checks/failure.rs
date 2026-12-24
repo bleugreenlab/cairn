@@ -84,8 +84,7 @@ pub(super) fn with_build_service_advisory(
     }
 }
 
-#[doc(hidden)]
-pub fn active_build_service_failure(
+pub(super) fn active_build_service_failure(
     snapshot: &crate::orchestrator::build_services::BuildServiceDiagnosticSnapshot,
 ) -> Option<String> {
     snapshot

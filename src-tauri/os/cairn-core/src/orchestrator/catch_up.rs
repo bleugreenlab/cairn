@@ -5,8 +5,7 @@ use cairn_db::turso::params;
 
 pub(crate) const MODE_MERGE: &str = "merge";
 
-#[doc(hidden)]
-pub const MERGE_CONFLICT_QUARANTINE: &str = "merge_catch_up_conflict";
+pub(crate) const MERGE_CONFLICT_QUARANTINE: &str = "merge_catch_up_conflict";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CatchUpEventKind {

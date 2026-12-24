@@ -23,8 +23,7 @@ pub use cairn_models::codex::tokens::{codex_account_identity, CodexAccountIdenti
 
 pub(super) const CODEX_BACKEND_NAME: &str = "Codex";
 
-#[doc(hidden)]
-pub const NO_CODEX_CREDENTIAL: &str = "No ChatGPT account is configured. Sign in to a ChatGPT account, or add an OpenAI API key, in Settings → Providers.";
+pub(crate) const NO_CODEX_CREDENTIAL: &str = "No ChatGPT account is configured. Sign in to a ChatGPT account, or add an OpenAI API key, in Settings → Providers.";
 
 #[cfg(any(test, feature = "test-utils"))]
 pub type ScriptedStdinFixture = (

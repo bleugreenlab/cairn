@@ -112,8 +112,7 @@ impl PlacementDefault {
         }
     }
 
-    #[doc(hidden)]
-    pub fn orientation_line(&self) -> Option<String> {
+    pub(crate) fn orientation_line(&self) -> Option<String> {
         self.is_active()
             .then(|| format!("{} {ORIENTATION_GUIDANCE}", self.line()))
     }

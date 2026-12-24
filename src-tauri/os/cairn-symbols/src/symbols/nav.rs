@@ -1,10 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ast_grep_language::SupportLang;
-use memchr::memmem::Finder;
-use rayon::prelude::*;
 
 use super::engine::{lang_for_path, parse, SymbolNode};
 use super::grammar::{self, LangSpec};
@@ -47,113 +45,58 @@ pub fn query_texts(
     glob: Option<&str>,
     proj: &NavProjection,
 ) -> Rendered {
-    query_bytes(files, op, name, glob, proj)
-}
-
-pub fn query_bytes(
-    files: &[(String, impl AsRef<[u8]> + Sync)],
-    op: Option<SymbolOp>,
-    name: &str,
-    glob: Option<&str>,
-    proj: &NavProjection,
-) -> Rendered {
     if name.trim().is_empty() {
         return Rendered::message("append a symbol name (ops: card|definition|references|callers|implementations; default: card)");
     }
-    let globset = match glob.map(build_globset).transpose() {
-        Ok(set) => set,
-        Err(error) => return Rendered::message(error),
+    let globset = match glob {
+        Some(raw) => match build_globset(raw) {
+            Ok(set) => Some(set),
+            Err(error) => return Rendered::message(error),
+        },
+        None => None,
     };
-    let op = op.unwrap_or(SymbolOp::Card);
-    let needles = required_needles(op, name);
-    let selected = |path: &str| {
-        let path = Path::new(path);
-        super::walk::matches_glob(globset.as_ref(), path)
-            .then(|| lang_for_path(path))
-            .flatten()
-    };
-    let scanned: Vec<_> = files
-        .par_iter()
-        .filter_map(|(path, bytes)| {
-            let lang = selected(path)?;
-            let (source, hits) = scan_bytes(bytes.as_ref(), lang, op, name, &needles)?;
-            Some((path.as_str(), source, hits))
-        })
-        .collect();
-    if op == SymbolOp::Card {
-        return render_card(scanned, name, proj);
-    }
-
-    let mut hits: Vec<_> = scanned
-        .into_iter()
-        .flat_map(|(path, source, hits)| hits.locations(path, source, op))
-        .collect();
-    let window = cap_locations(&mut hits, proj.limit);
-    let rendered = if proj.before == 0 && proj.after == 0 {
-        render_locations(&hits)
-    } else {
-        let paths: BTreeSet<_> = hits.iter().map(|hit| hit.path.as_str()).collect();
-        let source_map = files
-            .iter()
-            .filter(|(path, _)| paths.contains(path.as_str()))
-            .filter_map(|(path, bytes)| {
-                selected(path)?;
-                Some((path.as_str(), std::str::from_utf8(bytes.as_ref()).ok()?))
-            })
-            .collect();
-        super::render::render_locations_with_text_context(
-            &source_map,
-            &hits,
-            proj.before,
-            proj.after,
-        )
-    };
-    with_window_notice(rendered, window)
-}
-
-fn required_needles(op: SymbolOp, name: &str) -> Vec<Finder<'_>> {
-    if matches!(op, SymbolOp::Card | SymbolOp::Definition) {
-        // WHY: Qualified declarations insert separators between source slices;
-        // the other card sections match full source slices, which also contain these parts.
-        name.split("::")
-            .flat_map(|part| part.split('.'))
-            .filter(|part| !part.is_empty())
-            .map(Finder::new)
-            .collect()
-    } else {
-        vec![Finder::new(name)]
-    }
-}
-
-fn scan_bytes<'a>(
-    bytes: &'a [u8],
-    lang: SupportLang,
-    op: SymbolOp,
-    name: &str,
-    needles: &[Finder<'_>],
-) -> Option<(&'a str, FileHits)> {
-    scan_candidate(bytes, lang, op, name, needles, |bytes| {
-        std::str::from_utf8(bytes).ok()
-    })
-}
-
-fn scan_candidate<B: AsRef<[u8]>, S: AsRef<str>>(
-    bytes: B,
-    lang: SupportLang,
-    op: SymbolOp,
-    name: &str,
-    needles: &[Finder<'_>],
-    decode: impl FnOnce(B) -> Option<S>,
-) -> Option<(S, FileHits)> {
-    if !needles
+    let sources = files
         .iter()
-        .all(|needle| needle.find(bytes.as_ref()).is_some())
-    {
-        return None;
+        .filter(|(path, _)| super::walk::matches_glob(globset.as_ref(), Path::new(path)))
+        .filter_map(|(path, source)| {
+            lang_for_path(Path::new(path)).map(|lang| (path.as_str(), source.as_str(), lang))
+        })
+        .collect::<Vec<_>>();
+    let collect_texts = |op| {
+        let mut hits = Vec::new();
+        for (path, source, lang) in &sources {
+            for line0 in lines_for(source, *lang, op, name) {
+                hits.push(LocationHit {
+                    path: (*path).to_string(),
+                    line: (line0 as u32) + 1,
+                    snippet: line_text(source, line0),
+                });
+            }
+        }
+        hits
+    };
+    match op.unwrap_or(SymbolOp::Card) {
+        SymbolOp::Card => render_card(sources.iter().copied(), name, proj),
+        op => {
+            let mut hits = collect_texts(op);
+            let window = cap_locations(&mut hits, proj.limit);
+            let rendered = if proj.before == 0 && proj.after == 0 {
+                render_locations(&hits)
+            } else {
+                let source_map = sources
+                    .iter()
+                    .map(|(path, source, _)| (*path, *source))
+                    .collect();
+                super::render::render_locations_with_text_context(
+                    &source_map,
+                    &hits,
+                    proj.before,
+                    proj.after,
+                )
+            };
+            with_window_notice(rendered, window)
+        }
     }
-    let source = decode(bytes)?;
-    let hits = scan(source.as_ref(), lang, op, name);
-    (!hits.is_empty()).then_some((source, hits))
 }
 
 impl SymbolOp {
@@ -208,40 +151,49 @@ pub fn query(
         None => None,
     };
     let files = source_files(root, dir, globset.as_ref());
-    let op = op.unwrap_or(SymbolOp::Card);
-    let needles = required_needles(op, name);
-    if op == SymbolOp::Card {
-        let scanned: Vec<_> = files
-            .par_iter()
-            .filter_map(|(path, lang)| {
-                let bytes = std::fs::read(path).ok()?;
-                let (source, hits) = scan_candidate(bytes, *lang, op, name, &needles, |bytes| {
-                    String::from_utf8(bytes).ok()
-                })?;
-                Some((relative(root, path).to_string_lossy(), source, hits))
-            })
-            .collect();
-        return render_card(scanned, name, proj);
+    match op.unwrap_or(SymbolOp::Card) {
+        SymbolOp::Card => render_card(
+            files.iter().filter_map(|(path, lang)| {
+                let source = std::fs::read_to_string(path).ok()?;
+                Some((relative(root, path).to_string_lossy(), source, *lang))
+            }),
+            name,
+            proj,
+        ),
+        op => {
+            let mut hits = collect(root, &files, op, name);
+            let window = cap_locations(&mut hits, proj.limit);
+            let rendered = if proj.before == 0 && proj.after == 0 {
+                render_locations(&hits)
+            } else {
+                render_locations_with_context(root, &hits, proj.before, proj.after)
+            };
+            with_window_notice(rendered, window)
+        }
     }
+}
 
-    let mut hits: Vec<_> = files
-        .par_iter()
-        .filter_map(|(path, lang)| {
-            let bytes = std::fs::read(path).ok()?;
-            let (source, hits) = scan_bytes(&bytes, *lang, op, name, &needles)?;
-            Some(hits.locations(&relative(root, path).to_string_lossy(), source, op))
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .flatten()
-        .collect();
-    let window = cap_locations(&mut hits, proj.limit);
-    let rendered = if proj.before == 0 && proj.after == 0 {
-        render_locations(&hits)
-    } else {
-        render_locations_with_context(root, &hits, proj.before, proj.after)
-    };
-    with_window_notice(rendered, window)
+fn collect(
+    root: &Path,
+    files: &[(PathBuf, SupportLang)],
+    op: SymbolOp,
+    name: &str,
+) -> Vec<LocationHit> {
+    let mut hits = Vec::new();
+    for (path, lang) in files {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let lines = lines_for(&src, *lang, op, name);
+        for line0 in lines {
+            hits.push(LocationHit {
+                path: relative(root, path).to_string_lossy().into_owned(),
+                line: (line0 as u32) + 1,
+                snippet: line_text(&src, line0),
+            });
+        }
+    }
+    hits
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -581,12 +533,15 @@ fn leading_declaration_start(src: &str, node: &SymbolNode, lang: SupportLang) ->
     (line, start)
 }
 
-#[cfg(test)]
 fn lines_for(src: &str, lang: SupportLang, op: SymbolOp, name: &str) -> Vec<usize> {
-    scan(src, lang, op, name)
-        .into_lines(op)
-        .into_iter()
-        .collect()
+    let hits = scan(src, lang, op, name);
+    match op {
+        SymbolOp::Definition => hits.definitions.into_keys().collect(),
+        SymbolOp::References => hits.references.into_iter().collect(),
+        SymbolOp::Callers => hits.callers.into_iter().collect(),
+        SymbolOp::Implementations => hits.implementations.into_iter().collect(),
+        SymbolOp::Card => unreachable!(),
+    }
 }
 
 #[derive(Default)]
@@ -596,36 +551,6 @@ struct FileHits {
     references: BTreeSet<usize>,
     callers: BTreeSet<usize>,
     implementations: BTreeSet<usize>,
-}
-
-impl FileHits {
-    fn is_empty(&self) -> bool {
-        self.definitions.is_empty()
-            && self.references.is_empty()
-            && self.callers.is_empty()
-            && self.implementations.is_empty()
-    }
-
-    fn into_lines(self, op: SymbolOp) -> BTreeSet<usize> {
-        match op {
-            SymbolOp::Definition => self.definitions.into_keys().collect(),
-            SymbolOp::References => self.references,
-            SymbolOp::Callers => self.callers,
-            SymbolOp::Implementations => self.implementations,
-            SymbolOp::Card => unreachable!(),
-        }
-    }
-
-    fn locations(self, path: &str, source: &str, op: SymbolOp) -> Vec<LocationHit> {
-        self.into_lines(op)
-            .into_iter()
-            .map(|line0| LocationHit {
-                path: path.to_string(),
-                line: (line0 as u32) + 1,
-                snippet: line_text(source, line0),
-            })
-            .collect()
-    }
 }
 
 fn scan(src: &str, lang: SupportLang, op: SymbolOp, name: &str) -> FileHits {
@@ -782,16 +707,21 @@ fn card_excerpt(mut chars: impl Iterator<Item = char>) -> String {
 }
 
 fn render_card<P: AsRef<str>, S: AsRef<str>>(
-    sources: impl IntoIterator<Item = (P, S, FileHits)>,
+    sources: impl IntoIterator<Item = (P, S, SupportLang)>,
     name: &str,
     proj: &NavProjection,
 ) -> Rendered {
     let [mut definitions, mut implementations, mut callers, mut references] =
         std::array::from_fn::<_, 4, _>(|_| CardSection::default());
-    for (path, source, mut hits) in sources {
+    for (path, source, lang) in sources {
         let path = path.as_ref();
         let source = source.as_ref();
-        if hits.is_empty() {
+        let mut hits = scan(source, lang, SymbolOp::Card, name);
+        if hits.definitions.is_empty()
+            && hits.implementations.is_empty()
+            && hits.callers.is_empty()
+            && hits.references.is_empty()
+        {
             continue;
         }
         hits.references.retain(|line| {
@@ -885,143 +815,6 @@ fn line_text(src: &str, line0: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn unfiltered(
-        files: &[(String, String)],
-        op: SymbolOp,
-        name: &str,
-        proj: &NavProjection,
-    ) -> Rendered {
-        let sources = files.iter().filter_map(|(path, source)| {
-            let lang = lang_for_path(Path::new(path))?;
-            Some((path.as_str(), source.as_str(), lang))
-        });
-        if op == SymbolOp::Card {
-            return render_card(
-                sources.map(|(path, source, lang)| (path, source, scan(source, lang, op, name))),
-                name,
-                proj,
-            );
-        }
-        let mut hits = sources
-            .clone()
-            .flat_map(|(path, source, lang)| {
-                scan(source, lang, op, name).locations(path, source, op)
-            })
-            .collect();
-        let window = cap_locations(&mut hits, proj.limit);
-        let rendered = if proj.before == 0 && proj.after == 0 {
-            render_locations(&hits)
-        } else {
-            let sources = sources.map(|(path, source, _)| (path, source)).collect();
-            super::super::render::render_locations_with_text_context(
-                &sources,
-                &hits,
-                proj.before,
-                proj.after,
-            )
-        };
-        with_window_notice(rendered, window)
-    }
-
-    #[test]
-    fn parallel_prefilter_preserves_unfiltered_navigation() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut files: Vec<_> = [
-            ("z.rs", "trait Mark {}\nstruct Client<T>(T);\nimpl<T> Mark for Client<T> {}\nimpl<T> Client<T> {\n fn fetch(&self) {}\n}\nimpl Mark for &Client<i32> {}\nfn invoke(c: Client<i32>) { c.fetch(); }\n"),
-            ("x.cpp", "namespace outer { struct Client { void fetch(); }; }\nvoid outer::Client::fetch() {}\n"),
-            ("w.c", "void fetch(void) {}\nvoid invoke(void) { fetch(); }\n"),
-            ("v.ts", "interface Mark {}\nclass Client implements Mark {\n fetch() {}\n invoke() { this.fetch(); }\n}\n"),
-            ("u.tsx", "class Client { fetch() { return <div />; } }\n"),
-            ("t.js", "class Client { fetch() {} }\n"),
-            ("s.py", "class Client:\n def fetch(self): pass\n def invoke(self): self.fetch()\n"),
-            ("r.go", "package p\ntype Client struct {}\nfunc (c *Client) fetch() {}\nfunc invoke(c Client) { c.fetch() }\n"),
-            ("q.java", "class Client {\n void fetch() {}\n void invoke() { fetch(); }\n}\n"),
-            ("b.rs", "// Client::fetch\nfn prefetch() {}\n"),
-            ("a.rs", "// leading context\nfn fetch() {}\nfn invoke() { fetch(); }\n// trailing context\n"),
-            ("no-match.rs", "fn unrelated() {}\n"),
-            ("notes.txt", "fn fetch() {}\n"),
-        ]
-        .into_iter()
-        .map(|(path, source)| (path.to_owned(), source.to_owned()))
-        .collect();
-        for (path, source) in &files {
-            std::fs::write(dir.path().join(path), source).unwrap();
-        }
-        std::fs::write(dir.path().join("invalid.rs"), b"fn fetch() {}\n\xff").unwrap();
-        let mut bytes: Vec<_> = files
-            .iter()
-            .map(|(path, source)| {
-                (
-                    path.clone(),
-                    std::sync::Arc::<[u8]>::from(source.as_bytes()),
-                )
-            })
-            .collect();
-        bytes.push((
-            "invalid.rs".into(),
-            std::sync::Arc::from(&b"fn fetch() {}\n\xff"[..]),
-        ));
-
-        let mut disk_order = files.clone();
-        disk_order.sort_by(|a, b| a.0.cmp(&b.0));
-        for name in [
-            "fetch",
-            "Client",
-            "Mark",
-            "Client::fetch",
-            "outer::Client::fetch",
-            "Client.fetch",
-            "absent",
-        ] {
-            for op in [
-                SymbolOp::Card,
-                SymbolOp::Definition,
-                SymbolOp::References,
-                SymbolOp::Callers,
-                SymbolOp::Implementations,
-            ] {
-                for (before, after, limit) in [
-                    (0, 0, None),
-                    (1, 0, Some(0)),
-                    (0, 1, Some(1)),
-                    (2, 2, Some(4)),
-                ] {
-                    let proj = NavProjection {
-                        before,
-                        after,
-                        limit,
-                    };
-                    let expected = unfiltered(&files, op, name, &proj);
-                    assert_eq!(
-                        query_bytes(&bytes, Some(op), name, None, &proj),
-                        expected,
-                        "bytes: {op:?} {name} {proj:?}"
-                    );
-                    assert_eq!(
-                        query_texts(&files, Some(op), name, None, &proj),
-                        expected,
-                        "text: {op:?} {name} {proj:?}"
-                    );
-                    assert_eq!(
-                        query(dir.path(), dir.path(), Some(op), name, None, &proj),
-                        unfiltered(&disk_order, op, name, &proj),
-                        "disk: {op:?} {name} {proj:?}"
-                    );
-                }
-            }
-        }
-
-        files.reverse();
-        let proj = NavProjection {
-            limit: Some(1),
-            ..NavProjection::default()
-        };
-        assert_ne!(
-            query_texts(&files, None, "fetch", None, &proj),
-            query_bytes(&bytes, None, "fetch", None, &proj)
-        );
-    }
 
     #[test]
     fn finds_qualified_definitions() {

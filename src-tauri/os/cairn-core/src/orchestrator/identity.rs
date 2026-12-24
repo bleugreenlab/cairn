@@ -139,9 +139,8 @@ impl Orchestrator {
         self.credential_store.get()
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
-    #[doc(hidden)]
-    pub fn save_credential_store(&self, store: CredentialStore) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) fn save_credential_store(&self, store: CredentialStore) -> Result<(), String> {
         self.credential_store.save(store)
     }
 
@@ -178,8 +177,7 @@ impl Orchestrator {
             .unwrap_or(crate::credentials::RoutedAvailability::NoCandidates)
     }
 
-    #[doc(hidden)]
-    pub fn select_routed_identity(
+    pub(crate) fn select_routed_identity(
         &self,
         provider: RoutedProvider,
         project_id: Option<&str>,
@@ -271,8 +269,7 @@ impl Orchestrator {
         Some((account_id, identity))
     }
 
-    #[doc(hidden)]
-    pub fn resolve_available_routed_account(
+    pub(crate) fn resolve_available_routed_account(
         &self,
         provider: RoutedProvider,
         project_id: Option<&str>,
@@ -339,8 +336,7 @@ impl Orchestrator {
         })
     }
 
-    #[doc(hidden)]
-    pub fn edit_account_store<T>(
+    pub(crate) fn edit_account_store<T>(
         &self,
         edit: impl FnOnce(&mut CredentialStore) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -505,8 +501,12 @@ impl Orchestrator {
         Ok(label)
     }
 
-    #[doc(hidden)]
-    pub fn record_agy_quota_block(&self, id: &str, reset: i64, now: i64) -> Result<(), String> {
+    pub(crate) fn record_agy_quota_block(
+        &self,
+        id: &str,
+        reset: i64,
+        now: i64,
+    ) -> Result<(), String> {
         let mut guard = self
             .credential_store
             .lock()
