@@ -9,6 +9,37 @@ pub const DETACHED_PROCESS: u32 = 0x0000_0008;
 const BUSY_EXECUTABLE_RETRIES: u32 = 50;
 const BUSY_EXECUTABLE_BACKOFF: Duration = Duration::from_millis(10);
 
+// WHY: CreateProcessW's documented limit, which counts the terminating NUL.
+const WINDOWS_COMMAND_LINE_UNITS: usize = 32_767;
+
+// WHY: mirrors how std encodes a Windows command line: the program is always
+// quoted, an argument only when empty or holding a space or tab, and
+// backslashes double before a quote.
+fn windows_command_line_units(program: &str, args: &[String]) -> usize {
+    let argument = |arg: &String| {
+        let quoted = arg.is_empty() || arg.contains([' ', '\t']);
+        let mut units = 0;
+        let mut backslashes = 0;
+        for unit in arg.encode_utf16() {
+            units += 1;
+            if unit == u16::from(b'\\') {
+                backslashes += 1;
+            } else {
+                if unit == u16::from(b'"') {
+                    units += backslashes + 1;
+                }
+                backslashes = 0;
+            }
+        }
+        1 + units + if quoted { backslashes + 2 } else { 0 }
+    };
+    program.encode_utf16().count() + 2 + args.iter().map(argument).sum::<usize>()
+}
+
+pub fn fits_windows_command_line(program: &str, args: &[String]) -> bool {
+    windows_command_line_units(program, args) < WINDOWS_COMMAND_LINE_UNITS
+}
+
 pub const fn silent_creation_flags(extra: u32) -> u32 {
     CREATE_NO_WINDOW | extra
 }
@@ -121,6 +152,28 @@ mod tests {
             let word = silent_creation_flags(extra);
             assert_eq!(word & CREATE_NO_WINDOW, CREATE_NO_WINDOW);
             assert_eq!(word & extra, extra);
+        }
+    }
+
+    #[test]
+    fn windows_command_line_units_count_the_encoded_line() {
+        for (args, line) in [
+            (vec![], r#""b""#),
+            (vec!["-e", "x"], r#""b" -e x"#),
+            (vec![""], r#""b" """#),
+            (vec!["a b"], r#""b" "a b""#),
+            (vec![r#"a"b"#], r#""b" a\"b"#),
+            (vec![r#"a\"b"#], r#""b" a\\\"b"#),
+            (vec![r"a \"], r#""b" "a \\""#),
+            (vec![r"a\b\"], r#""b" a\b\"#),
+            (vec!["é😀"], "\"b\" é😀"),
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            assert_eq!(
+                windows_command_line_units("b", &args),
+                line.encode_utf16().count(),
+                "{line}"
+            );
         }
     }
 
@@ -325,6 +378,36 @@ mod tests {
         fn parse(output: std::process::Output) -> Probe {
             assert!(output.status.success(), "probe failed: {output:?}");
             parse_probe_stdout(&String::from_utf8_lossy(&output.stdout))
+        }
+
+        #[test]
+        fn windows_accepts_the_longest_line_that_fits_and_refuses_the_next() {
+            const FILENAME_EXCED_RANGE: i32 = 206;
+            let program = std::env::current_exe().unwrap();
+            let name = program.to_str().unwrap();
+            for text in [r#"a "quoted\" word\"#, "é😀\n%PATH%"] {
+                let args = |padding: usize| {
+                    [
+                        "--exact".to_string(),
+                        format!("{}{text}", "x".repeat(padding)),
+                    ]
+                };
+                let longest = (0..WINDOWS_COMMAND_LINE_UNITS)
+                    .rev()
+                    .find(|padding| fits_windows_command_line(name, &args(*padding)))
+                    .unwrap();
+                let run = |padding| {
+                    command(&program)
+                        .args(args(padding))
+                        .stdout(Stdio::null())
+                        .status()
+                };
+                assert!(run(longest).unwrap().success());
+                assert_eq!(
+                    run(longest + 1).unwrap_err().raw_os_error(),
+                    Some(FILENAME_EXCED_RANGE)
+                );
+            }
         }
 
         fn assert_silent(probe: &Probe) {

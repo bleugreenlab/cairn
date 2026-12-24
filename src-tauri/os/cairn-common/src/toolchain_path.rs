@@ -218,7 +218,7 @@ pub fn command_on_path_with_pathext(
             )
         })?
     };
-    let mut command = crate::spawn::command(resolved);
+    let mut command = crate::spawn::command(crate::tool_forwarder::behind_cmd_forwarder(resolved));
     command.env("PATH", search_path).env("PATHEXT", path_ext);
     Ok(command)
 }
@@ -641,6 +641,19 @@ mod tests {
             Some(first.join("npm.cmd"))
         );
         assert_eq!(resolve_on_path(&path, ';', ".BAT", "npm"), None);
+    }
+
+    #[test]
+    fn windows_resolution_passes_over_an_extensionless_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path();
+        std::fs::write(bin.join("bun"), b"#!/bin/sh\n").unwrap();
+        let path = bin.display().to_string();
+        assert_eq!(resolve_on_path(&path, ';', "", "bun"), None);
+        for name in ["bun.cmd", "bun.exe"] {
+            std::fs::write(bin.join(name), b"").unwrap();
+            assert_eq!(resolve_on_path(&path, ';', "", "bun"), Some(bin.join(name)));
+        }
     }
 
     #[test]

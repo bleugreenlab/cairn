@@ -12028,6 +12028,11 @@ pub struct LearnedResourceEstimate {
 /// frame, field or variant changes, and a runner already reads each of these, so
 /// a runner talking to an older executor gets that executor's whole-batch
 /// refusal exactly as before.
+///
+/// A Windows executor looks through Cairn's `.cmd` forwarders and passes bun
+/// code past the command-line limit on stdin, both decided at its own spawn.
+/// Batch items keep the same program, args and stdin on the wire, and an older
+/// executor launches them as it did before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

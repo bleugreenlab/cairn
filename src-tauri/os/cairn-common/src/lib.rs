@@ -96,6 +96,7 @@ pub mod task;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_seal;
 pub mod token_meter;
+pub mod tool_forwarder;
 pub mod toolchain_path;
 pub mod toolchain_requirements;
 pub mod update_channel;

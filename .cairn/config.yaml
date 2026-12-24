@@ -1331,6 +1331,7 @@ checks:
     scope:
     - rust:cairn-procmem
     - rust:cairn-common
+    - rust:cairn-platform
     impact:
     - scripts/test-rust-nextest.ts
     - scripts/rust-cache-env.ts

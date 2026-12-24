@@ -113,7 +113,7 @@ fn sidecar_file_name(name: &str) -> String {
     name.to_string()
 }
 
-pub const CAIRN_SHIM_MARKER: &str = "cairn-managed-shim";
+pub use cairn_common::tool_forwarder::CAIRN_SHIM_MARKER;
 
 pub fn ensure_tool_shim(bin_dir: &Path, name: &str, target_bin: &str) {
     let target = PathBuf::from(target_bin);
@@ -131,7 +131,7 @@ pub fn ensure_tool_shim(bin_dir: &Path, name: &str, target_bin: &str) {
     #[cfg(unix)]
     install_symlink_shim_unix(bin_dir, name, &target);
     #[cfg(windows)]
-    install_cmd_forwarder_windows(bin_dir, name, &target);
+    install_forwarder_scripts(bin_dir, name, &target);
     #[cfg(not(any(unix, windows)))]
     let _ = target;
 }
@@ -163,34 +163,32 @@ fn install_symlink_shim_unix(bin_dir: &Path, name: &str, target: &Path) {
     }
 }
 
-// WHY: Windows symlinks need privilege, so the forwarder is a `.cmd` that
-// calls the bundled binary by absolute path.
-#[cfg(windows)]
-fn install_cmd_forwarder_windows(bin_dir: &Path, name: &str, target: &Path) {
-    let shim = bin_dir.join(format!("{name}.cmd"));
-    let body = format!(
-        "@echo off\r\nrem {CAIRN_SHIM_MARKER}\r\n\"{}\" %*\r\n",
-        target.display()
-    );
-    let _ = write_shim_file_if_ours(&shim, &body, name);
+// WHY: Windows symlinks need privilege, so the forwarders are scripts that call
+// the bundled binary by absolute path. The `sh` one follows the `.cmd`, so Git
+// Bash and cmd.exe never find different programs under one name.
+#[cfg(any(windows, test))]
+fn install_forwarder_scripts(bin_dir: &Path, name: &str, target: &Path) {
+    use cairn_common::tool_forwarder::{cmd_forwarder, sh_forwarder};
+    let cmd = bin_dir.join(format!("{name}.cmd"));
+    if write_shim_file_if_ours(&cmd, &cmd_forwarder(target), name) {
+        write_shim_file_if_ours(&bin_dir.join(name), &sh_forwarder(target), name);
+    }
 }
 
-// WHY: the target path is deliberately not matched, so a markerless shim whose
-// bundled path has moved is still refreshed.
-fn is_legacy_cairn_forwarder(content: &str) -> bool {
-    let lines: Vec<&str> = content.lines().collect();
-    lines.len() == 2
-        && lines[0].trim() == "@echo off"
-        && lines[1].starts_with('"')
-        && lines[1].ends_with("\" %*")
+// WHY: installs that predate the marker wrote a markerless `cairn.cmd`, which
+// looks the same as one a user wrote. Only one already naming this target is
+// taken over, since that cannot change what it runs.
+fn may_replace_shim(existing: &str, body: &str) -> bool {
+    use cairn_common::tool_forwarder::cmd_forwarder_target;
+    existing.contains(CAIRN_SHIM_MARKER)
+        || cmd_forwarder_target(existing)
+            .is_some_and(|target| cmd_forwarder_target(body) == Some(target))
 }
 
 fn write_shim_file_if_ours(path: &Path, body: &str, name: &str) -> bool {
     match std::fs::read_to_string(path) {
         Ok(existing) if existing == body => return true,
-        Ok(existing)
-            if !existing.contains(CAIRN_SHIM_MARKER) && !is_legacy_cairn_forwarder(&existing) =>
-        {
+        Ok(existing) if !may_replace_shim(&existing, body) => {
             log::warn!(
                 "{name} shim skipped: {} exists and is not our shim",
                 path.display()
@@ -413,6 +411,53 @@ mod windows_tests {
         let path = super::find_binary_in("cmd", &std::env::var("PATH").unwrap()).unwrap();
         assert!(path.to_ascii_lowercase().ends_with("cmd.exe"), "{path}");
     }
+
+    fn installed_bun() -> tempfile::TempDir {
+        let real = super::find_binary_in("bun", &std::env::var("PATH").unwrap()).unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        super::ensure_tool_shim(bin.path(), "bun", &real);
+        assert!(bin.path().join("bun.cmd").is_file());
+        bin
+    }
+
+    fn echoing_code() -> (String, String) {
+        let text = "one\ntwo \"quoted\" 'single' %PATH% 100% !x! ^ & | < > \\ \\\" é".to_string();
+        let code = format!(
+            "const text = {};\n// %PATH% \" & ^\nprocess.stdout.write(text);",
+            serde_json::to_string(&text).unwrap()
+        );
+        (code, text)
+    }
+
+    #[test]
+    fn code_reaches_bun_unchanged_through_the_installed_wrapper() {
+        let bin = installed_bun();
+        let (code, text) = echoing_code();
+        let output = super::command_on_path("bun", bin.path().to_str().unwrap())
+            .args(["-e", &code])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), text);
+    }
+
+    #[test]
+    fn git_bash_finds_the_installed_wrapper_by_its_bare_name() {
+        let bin = installed_bun();
+        let (code, text) = echoing_code();
+        let bash = super::find_binary_in("bash", r"C:\Program Files\Git\bin").unwrap();
+        let output = cairn_common::spawn::command(bash)
+            .args(["-c", "bun -e \"$INLINE_CODE\""])
+            .env("INLINE_CODE", &code)
+            .env(
+                "PATH",
+                format!(r"{};C:\Windows\System32", bin.path().display()),
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), text);
+    }
 }
 
 #[cfg(test)]
@@ -420,7 +465,7 @@ mod windows_tests {
 mod tests {
     use super::{
         cairn_jj_shim_target, ensure_jj_shim_in, ensure_tool_shim, executable_candidates,
-        is_legacy_cairn_forwarder, jj_shim_script_unix, jj_shim_script_windows,
+        install_forwarder_scripts, jj_shim_script_unix, jj_shim_script_windows,
         real_jj_behind_shim, resolve_sidecar_from, uv_cache_dir_with_test_override,
         write_shim_file_if_ours, CAIRN_SHIM_MARKER,
     };
@@ -859,27 +904,57 @@ mod tests {
     }
 
     #[test]
-    fn legacy_markerless_cairn_cmd_is_recognized_and_migrated() {
-        let legacy = "@echo off\r\n\"C:/old/build/cairn-cmd.exe\" %*\r\n";
-        assert!(is_legacy_cairn_forwarder(legacy));
+    fn forwarder_scripts_follow_a_moved_target_and_never_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        for target in ["C:/old/bun.exe", "C:/new/bun.exe"] {
+            install_forwarder_scripts(dir.path(), "bun", std::path::Path::new(target));
+            assert!(read("bun.cmd").contains(target));
+            assert!(read("bun").contains(target));
+        }
 
+        for name in ["bun", "bun.cmd"] {
+            std::fs::write(dir.path().join(name), "the user's own").unwrap();
+        }
+        install_forwarder_scripts(dir.path(), "bun", std::path::Path::new("C:/new/bun.exe"));
+        assert_eq!(read("bun"), "the user's own");
+        assert_eq!(read("bun.cmd"), "the user's own");
+    }
+
+    #[test]
+    fn a_users_own_cmd_is_kept_and_gets_no_sh_sibling() {
+        let target = std::path::Path::new("C:/cairn/cairn-cmd.exe");
+        for foreign in [
+            "@echo off\r\n\"C:\\tools\\my-cairn.exe\" %*\r\n",
+            "@echo off\r\n\"C:\\tools\\cairn-cmd.exe\" %*\r\n",
+            "@echo off\r\necho the user's own script\r\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("cairn.cmd");
+            std::fs::write(&shim, foreign).unwrap();
+            install_forwarder_scripts(dir.path(), "cairn", target);
+            assert_eq!(std::fs::read_to_string(&shim).unwrap(), foreign);
+            assert!(!dir.path().join("cairn").exists());
+        }
+    }
+
+    #[test]
+    fn a_markerless_cmd_already_naming_the_target_gains_the_marker_and_sh_sibling() {
         let dir = tempfile::tempdir().unwrap();
         let shim = dir.path().join("cairn.cmd");
-        std::fs::write(&shim, legacy).unwrap();
-        let new_body =
-            format!("@echo off\r\nrem {CAIRN_SHIM_MARKER}\r\n\"C:/new/cairn-cmd.exe\" %*\r\n");
-        assert!(
-            write_shim_file_if_ours(&shim, &new_body, "cairn"),
-            "a legacy markerless cairn.cmd is migrated, not treated as foreign"
-        );
-        assert_eq!(std::fs::read_to_string(&shim).unwrap(), new_body);
+        std::fs::write(&shim, "@echo off\r\n\"C:/cairn/cairn-cmd.exe\" %*\r\n").unwrap();
+        let target = std::path::Path::new("C:/cairn/cairn-cmd.exe");
+        install_forwarder_scripts(dir.path(), "cairn", target);
+        for file in [shim, dir.path().join("cairn")] {
+            let body = std::fs::read_to_string(file).unwrap();
+            assert!(body.contains(CAIRN_SHIM_MARKER), "{body}");
+            assert!(body.contains("C:/cairn/cairn-cmd.exe"), "{body}");
+        }
     }
 
     #[test]
     fn foreign_cmd_without_marker_is_not_clobbered() {
         let foreign = "@echo off\r\necho the user's own script\r\n";
-        assert!(!is_legacy_cairn_forwarder(foreign));
-
         let dir = tempfile::tempdir().unwrap();
         let shim = dir.path().join("cairn.cmd");
         std::fs::write(&shim, foreign).unwrap();
