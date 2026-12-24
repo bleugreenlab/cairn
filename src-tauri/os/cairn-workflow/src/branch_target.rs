@@ -256,7 +256,8 @@ mod tests {
     };
     use std::collections::HashMap;
 
-    const COORDINATOR_YAML: &str = include_str!("../../../packs/core/recipes/coordinator.yaml");
+    const COORDINATOR_YAML: &str =
+        include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/coordinator.yaml");
     const CHORE_YAML: &str =
         include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml");
     const BUILD_YAML: &str =
@@ -264,7 +265,7 @@ mod tests {
 
     fn snapshot_from_yaml(yaml: &str) -> (ExecutionSnapshot, Vec<BranchTarget>) {
         let recipe = RecipeFile::from_yaml(yaml)
-            .expect("bundled recipe parses")
+            .expect("legacy recipe fixture parses")
             .into_recipe(Some("default".to_string()), None);
         let declared = recipe.branch_targets.clone();
         let snapshot = ExecutionSnapshot::new(

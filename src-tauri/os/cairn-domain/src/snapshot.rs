@@ -289,6 +289,8 @@ pub struct ExecutionSnapshot {
     pub neutral_owner_body: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pinned_skill_packages: std::collections::BTreeMap<String, PinnedSkillPackage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_adjustments: Vec<String>,
     pub created_at: i64,
 }
 
@@ -537,6 +539,7 @@ impl ExecutionSnapshot {
             provenance: None,
             neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            launch_adjustments: Vec::new(),
             task_skills: Default::default(),
             created_at: chrono::Utc::now().timestamp(),
         }
@@ -590,6 +593,7 @@ mod tests {
             provenance: None,
             neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            launch_adjustments: Vec::new(),
             task_skills: Default::default(),
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),

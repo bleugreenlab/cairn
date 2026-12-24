@@ -28,6 +28,7 @@ pub struct ForecastRequest {
     pub filing_model: Option<String>,
     pub recipe: Option<String>,
     pub first_step_role: Option<String>,
+    pub first_step_addons: Vec<String>,
     pub snapshot_at: i64,
     pub deadline: Instant,
 }

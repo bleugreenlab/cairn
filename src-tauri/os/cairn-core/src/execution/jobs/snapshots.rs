@@ -604,6 +604,7 @@ pub(crate) async fn prepare_thread_host(
         provenance: None,
         neutral_owner_body: None,
         pinned_skill_packages: Default::default(),
+        launch_adjustments: Vec::new(),
         task_skills: Default::default(),
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
@@ -708,6 +709,7 @@ async fn create_host_execution(
         provenance: None,
         neutral_owner_body: None,
         pinned_skill_packages: Default::default(),
+        launch_adjustments: Vec::new(),
         task_skills: Default::default(),
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
@@ -1885,6 +1887,64 @@ mod host_snapshot_tests {
             crate::authorization::fence::resolve_fence_policy(&fx.orch, Some("r")).await,
             Some(Fence::Allow)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_and_in_progress_legacy_steps_load_their_frozen_instructions() {
+        use super::super::config_loading::load_launch_agent_config;
+
+        let fx = fixture("retired-agent-frozen-launch.db").await;
+        seed_thread_session(&fx, None).await;
+        for (status, id, prompt, read_only) in [
+            ("held", "Build", "Finish the held implementation.", false),
+            (
+                "running",
+                "PR-Review",
+                "Review the completed implementation.",
+                true,
+            ),
+        ] {
+            let snapshot = serde_json::json!({
+                "recipe": {
+                    "id": "build", "name": "Build", "description": null,
+                    "trigger": "manual", "nodes": [], "edges": []
+                },
+                "agents": {
+                    (id): { "id": id, "name": id, "description": "", "prompt": prompt,
+                            "readOnly": read_only, "tools": [] }
+                },
+                "skills": {},
+                "triggerContext": { "projectId": "p", "triggerType": "manual" },
+                "createdAt": 1
+            })
+            .to_string();
+            fx.db.execute(
+                "INSERT INTO executions (id, recipe_id, project_id, status, started_at, snapshot, triggered_by)
+                 VALUES (?1, 'build', 'p', ?1, 1, ?2, 'manual')",
+                params![status, snapshot],
+            ).await.unwrap();
+            fx.db.execute(
+                "UPDATE jobs SET thread_id = NULL, execution_id = ?1, agent_config_id = ?2 WHERE id = 'j'",
+                params![status, id],
+            ).await.unwrap();
+            let mut job = fx.job("j").await;
+            let agent = load_launch_agent_config(&fx.orch, &mut job)
+                .unwrap()
+                .unwrap();
+            assert_eq!(agent.id, id);
+            assert_eq!(agent.prompt, prompt);
+            assert_eq!(agent.read_only, read_only);
+        }
+        fx.db
+            .execute(
+                "UPDATE jobs SET agent_config_id = 'Planner' WHERE id = 'j'",
+                (),
+            )
+            .await
+            .unwrap();
+        let error = load_launch_agent_config(&fx.orch, &mut fx.job("j").await)
+            .expect_err("an unsnapshotted retired agent must not start");
+        assert!(error.contains("no saved instructions"), "{error}");
     }
 
     #[tokio::test]

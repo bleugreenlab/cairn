@@ -79,9 +79,10 @@ async fn resolve_task_agent_config(
     parent_ctx: &ParentRunContext,
     source: Option<&ProjectSourceContext>,
     payload: &DelegatedTaskPayload,
-) -> Result<(AgentConfig, bool), String> {
+) -> Result<(AgentConfig, bool, Option<String>), String> {
     let roots = library_roots::roots(&orch.config_dir, source);
-    let file_agent = config_agents::resolve_delegate(&roots, &payload.subagent_type)?;
+    let launch = config_agents::resolve_delegate_launch(&roots, &payload.subagent_type)?;
+    let file_agent = launch.agent;
 
     let policy = library_roots::contextual_packages(source);
     let selection = policy.selection(
@@ -122,7 +123,7 @@ async fn resolve_task_agent_config(
     .map_err(|error| format!("Task selection did not finish: {error}"))?
     .map_err(|refusal| format!("Task '{}' cannot launch: {refusal}", payload.description))?;
     let inherits_skills = inherits_execution_skills(&agent.id, file_agent.read_only);
-    Ok((agent, inherits_skills))
+    Ok((agent, inherits_skills, launch.adjustment))
 }
 
 fn inherits_execution_skills(role_id: &str, read_only: bool) -> bool {
@@ -372,14 +373,17 @@ pub async fn spawn_task_packets_within(
         if let Some(default) = &delegate {
             if payload.models.is_none()
                 && default.models.is_some()
-                && config_agents::resolve_delegate(&roots, &payload.subagent_type)
-                    .is_ok_and(|role| role.id.eq_ignore_ascii_case(&default.agent))
+                && config_agents::resolve_delegate_launch(&roots, &payload.subagent_type)
+                    .is_ok_and(|launch| launch.agent.id.eq_ignore_ascii_case(&default.agent))
             {
                 payload.models.clone_from(&default.models);
             }
         }
         match resolve_task_agent_config(orch, &parent_ctx, Some(&source), &payload).await {
-            Ok((config, inherits_skills)) => resolved.push((payload, config, inherits_skills)),
+            Ok((config, inherits_skills, adjustment)) => {
+                payload.subagent_type.clone_from(&config.id);
+                resolved.push((payload, config, inherits_skills, adjustment));
+            }
             Err(e) => return TaskSpawnOutcome::refuse_batch(count, index, e),
         }
     }
@@ -404,7 +408,9 @@ pub async fn spawn_task_packets_within(
         Err(e) => return TaskSpawnOutcome::refuse_all(count, e.to_string()),
     };
     let mut admitted = Vec::with_capacity(count);
-    for (index, (payload, agent_config, inherits_skills)) in resolved.into_iter().enumerate() {
+    for (index, (payload, agent_config, inherits_skills, adjustment)) in
+        resolved.into_iter().enumerate()
+    {
         match prepare_task_packet(
             &execution_db,
             &existing,
@@ -429,7 +435,11 @@ pub async fn spawn_task_packets_within(
                 if created {
                     existing.push(packet.clone());
                 }
-                admitted.push((packet, created, payload.description));
+                let description = match adjustment {
+                    Some(adjustment) => format!("{}\n{adjustment}", payload.description),
+                    None => payload.description,
+                };
+                admitted.push((packet, created, description));
             }
             Err(e) => return TaskSpawnOutcome::refuse_batch(count, index, e),
         }
@@ -855,6 +865,7 @@ pub async fn spawn_call_packets(
         );
     let journal_db = orch.db.local.clone();
     let mut memo_bodies: Vec<String> = Vec::new();
+    let mut adjustments = Vec::new();
 
     for (idx, payload) in input.payloads.iter().enumerate() {
         let task_index = payload
@@ -895,7 +906,7 @@ pub async fn spawn_call_packets(
             Err(e) => err!(e),
         };
 
-        let prepared = match prepare_call_run(
+        let (prepared, adjustment) = match prepare_call_run(
             orch,
             CreateCallRunInput {
                 parent_job_id: parent_ctx.job_id.clone(),
@@ -945,6 +956,7 @@ pub async fn spawn_call_packets(
             err!(e);
         }
 
+        adjustments.extend(adjustment);
         let schema_type = contract.artifact_name();
         materialized.push(MaterializedTask {
             packet,
@@ -956,31 +968,33 @@ pub async fn spawn_call_packets(
     }
     crate::callback::delivery::note_effect_landed(None, None);
 
-    if input.background {
+    let mut response = if input.background {
         if memo_bodies.is_empty() {
-            return background_task_response(orch, &parent_ctx, &materialized).await;
+            background_task_response(orch, &parent_ctx, &materialized).await
+        } else {
+            background_call_response_with_memos(orch, &parent_ctx, &materialized, &memo_bodies)
+                .await
         }
-        return background_call_response_with_memos(orch, &parent_ctx, &materialized, &memo_bodies)
-            .await;
-    }
-
-    let owns_turn_loop = input
+    } else if input
         .run_id
-        .map(|run_id| orch.process_state.run_owns_turn_loop(run_id))
-        .unwrap_or(false);
-    if owns_turn_loop {
-        return suspend_parent_for_owned_loop(orch, &parent_ctx, &materialized);
+        .is_some_and(|run_id| orch.process_state.run_owns_turn_loop(run_id))
+    {
+        suspend_parent_for_owned_loop(orch, &parent_ctx, &materialized)
+    } else {
+        wait_for_tasks_completion(
+            orch,
+            &parent_ctx,
+            &db,
+            materialized,
+            INLINE_DURABLE_WAIT_BUDGET,
+            input.model_facing,
+        )
+        .await
+    };
+    if !adjustments.is_empty() {
+        response.result = format!("{}\n{}", adjustments.join("\n"), response.result);
     }
-
-    wait_for_tasks_completion(
-        orch,
-        &parent_ctx,
-        &db,
-        materialized,
-        INLINE_DURABLE_WAIT_BUDGET,
-        input.model_facing,
-    )
-    .await
+    response
 }
 
 pub const CALL_FAILED_SENTINEL: &str = "__CAIRN_CALL_FAILED__";
@@ -2200,7 +2214,7 @@ pub mod unstarted_child_tests {
         };
         assert!(has_authoring(&parent.run_id, None));
         for (payload, (_, expected_id)) in payloads.iter().zip(cases) {
-            let (agent, _) = resolve_task_agent_config(&orch, &parent, None, payload)
+            let (agent, _, _) = resolve_task_agent_config(&orch, &parent, None, payload)
                 .await
                 .unwrap();
             assert_eq!(agent.id, expected_id);
@@ -2245,6 +2259,93 @@ pub mod unstarted_child_tests {
                 .unwrap();
             assert!(!has_authoring(&run_id, None), "{run_id}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_admission_uses_retired_name_policy_after_custom_lookup() {
+        let (orch, _) = parent_fixture("retired-task-agents.db").await;
+        for id in ["agent", "review"] {
+            std::fs::write(
+                orch.config_dir.join("agents").join(format!("{id}.md")),
+                format!("---\nname: {id}\ndescription: Task fixture\n---\nTask instructions."),
+            )
+            .unwrap();
+        }
+        let cases = [
+            ("Build", Ok("agent")),
+            ("LEAD-BUILDER", Ok("agent")),
+            ("PR Review", Ok("review")),
+            ("lead", Err("addons: [\"team\"]")),
+            ("TaskPlanner", Err("addons: [\"team\"]")),
+            ("executor", Err("addons: [\"team\"]")),
+            ("planner", Err("addons: [\"plan\"]")),
+            ("plan", Err("use `explore`")),
+            ("coordinator", Err("addons: [\"coordinate\"]")),
+            ("debug", Err("use `agent`")),
+            ("report", Err("deliver: \"report\"")),
+            ("investigate", Err("skills: [\"investigate\"]")),
+            ("Cairn Setup", Err("use the `setup` recipe")),
+            ("proctor", Err("Agent config not found")),
+        ];
+        for (name, expected) in cases {
+            let payload = DelegatedTaskPayload {
+                subagent_type: name.into(),
+                ..explore_payload(name)
+            };
+            let outcome = spawn_task_packets_within(
+                &orch,
+                SpawnTaskPacketsInput {
+                    run_id: Some("run-parent"),
+                    cwd: "/tmp",
+                    payloads: &[payload],
+                    parent_tool_use_id: None,
+                    background: true,
+                    model_facing: false,
+                },
+                Duration::from_secs(10),
+            )
+            .await;
+            match expected {
+                Ok(id) => {
+                    assert!(outcome.refused.is_empty(), "{name}: {:?}", outcome.refused);
+                    let task = &outcome.spawned[0];
+                    assert_eq!(task.description.matches("Adjusted:").count(), 1);
+                    assert!(task.description.contains(&format!("now runs as '{id}'")));
+                    assert_eq!(
+                        orch.db
+                            .local
+                            .query_opt_text(
+                                "SELECT agent_config_id FROM jobs WHERE id = ?1",
+                                (task.job_id.clone(),),
+                            )
+                            .await
+                            .unwrap()
+                            .as_deref(),
+                        Some(id)
+                    );
+                }
+                Err(hint) => {
+                    assert!(outcome.spawned.is_empty());
+                    assert!(
+                        outcome.refused[0].1.contains(hint),
+                        "{name}: {:?}",
+                        outcome.refused
+                    );
+                }
+            }
+        }
+        std::fs::write(
+            orch.config_dir.join("agents/custom-build.md"),
+            "---\nname: Build\ndescription: Custom task fixture\n---\nCustom instructions.",
+        )
+        .unwrap();
+        let resolved = config_agents::resolve_delegate_launch(
+            &library_roots::roots(&orch.config_dir, None),
+            "Build",
+        )
+        .unwrap();
+        assert_eq!(resolved.agent.id, "custom-build");
+        assert!(resolved.adjustment.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2675,7 +2776,7 @@ pub mod unstarted_child_tests {
             project_key: "prj".into(),
         };
         let payload = explore_payload("map the fleet");
-        let (agent, _) = resolve_task_agent_config(&orch, &parent, None, &payload)
+        let (agent, _, _) = resolve_task_agent_config(&orch, &parent, None, &payload)
             .await
             .unwrap();
         let (packet, _) = prepare_task_packet(
@@ -2738,7 +2839,7 @@ pub mod unstarted_child_tests {
         std::fs::write(&source, original).unwrap();
         let mut payload = explore_payload("frozen package");
         payload.skills = Some(vec!["Frozen-Pending".into()]);
-        let (agent, _) = resolve_task_agent_config(&orch, &parent, None, &payload)
+        let (agent, _, _) = resolve_task_agent_config(&orch, &parent, None, &payload)
             .await
             .unwrap();
         let roots = library_roots::roots(&orch.config_dir, None);
@@ -2852,7 +2953,7 @@ pub mod unstarted_child_tests {
             project_key: "prj".into(),
         };
         let payload = explore_payload("map the fleet");
-        let (agent, _) = resolve_task_agent_config(orch, &parent, None, &payload)
+        let (agent, _, _) = resolve_task_agent_config(orch, &parent, None, &payload)
             .await
             .unwrap();
         let (packet, _) = prepare_task_packet(

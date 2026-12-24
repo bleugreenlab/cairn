@@ -386,6 +386,16 @@ mod tests {
                 "agent",
             ),
             (
+                include_str!("../../../../packs/core/recipes/coordinator.yaml"),
+                None,
+                "agent",
+            ),
+            (
+                include_str!("../../../../packs/core/recipes/setup.yaml"),
+                None,
+                "agent",
+            ),
+            (
                 "cairnVersion: 1\nname: Lead\nexecution: {team: true, plan: true, review: true}",
                 None,
                 "agent",

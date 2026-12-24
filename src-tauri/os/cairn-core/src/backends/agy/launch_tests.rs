@@ -101,6 +101,7 @@ async fn agy_job(name: &str) -> (Orchestrator, Arc<AcpPipeHost>) {
         provenance: None,
         neutral_owner_body: None,
         pinned_skill_packages: Default::default(),
+        launch_adjustments: Vec::new(),
         task_skills: Default::default(),
         continuity: Default::default(),
         recipe: RecipeSnapshot {

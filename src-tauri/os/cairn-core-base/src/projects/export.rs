@@ -165,6 +165,10 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
         "one operator's closes in their notification center on this install, keyed by derived entry keys; it describes the operator, not the project, and an entry with no dismissal is simply open again",
     ),
     (
+        "operator_upgrade_notices",
+        "one install's notices about locally upgraded configuration; project exports do not carry upgrade or dismissal history",
+    ),
+    (
         "project_library_trust",
         "the operator's trust in this checkout's library definitions on this install; a destination's operator decides for themselves, so an imported project starts untrusted",
     ),

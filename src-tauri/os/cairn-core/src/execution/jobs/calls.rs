@@ -5,7 +5,7 @@ use crate::models::{ConfirmPolicy, OutputSchemaInfo};
 pub(crate) fn prepare_call_run(
     orch: &Orchestrator,
     input: CreateCallRunInput,
-) -> Result<PreparedCallRun, String> {
+) -> Result<(PreparedCallRun, Option<String>), String> {
     let db = run_db({
         let dbs = orch.db.clone();
         let parent_job_id = input.parent_job_id.clone();
@@ -30,8 +30,8 @@ pub(crate) fn prepare_call_run(
         .or_else(|| parent_job.execution_id.clone());
 
     let roots = orch.library_roots(Some(&project_id))?;
-    let mut agent_config =
-        config_agents::resolve_delegate(&roots, &input.subagent_type)?.agent_config(&project_id);
+    let launch = config_agents::resolve_delegate_launch(&roots, &input.subagent_type)?;
+    let mut agent_config = launch.agent.agent_config(&project_id);
 
     let job_id = ids::mint_child(&project_id);
     let run_id = ids::mint_child(&job_id);
@@ -152,16 +152,19 @@ pub(crate) fn prepare_call_run(
         description: input.output_contract.description.clone(),
     };
 
-    Ok(PreparedCallRun {
-        job_id,
-        run_id,
-        session_id,
-        agent_config,
-        selected_model,
-        prompt: input.prompt,
-        output_schema,
-        execution_id,
-    })
+    Ok((
+        PreparedCallRun {
+            job_id,
+            run_id,
+            session_id,
+            agent_config,
+            selected_model,
+            prompt: input.prompt,
+            output_schema,
+            execution_id,
+        },
+        launch.adjustment,
+    ))
 }
 
 pub(crate) fn start_call_run(

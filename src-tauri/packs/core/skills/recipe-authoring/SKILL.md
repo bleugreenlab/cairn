@@ -41,6 +41,11 @@ submit the payload before asking for acceptance. Replacing it requires review
 of the new revision. For dual delivery, submit the payload at the same commit
 as the PR.
 
+For an evidence-only report, attach `skills: [investigate]`. Keep incidental
+work in scratch; commit only the scripts, data, or tables a reader needs to
+reproduce the findings, and cite their paths and revision in the report. Bound
+expensive queries against a live database; use a copy for a full scan.
+
 `review: {rounds: 1}` enables independent review with a one-round bound.
 `rounds` is 1 to 6, and `review: true` means 6. Set
 `skills` to bare skill names. Filing captures those packages under the
@@ -49,5 +54,7 @@ project's trust policy.
 Use a DAG recipe when a workflow needs its own nodes and edges. An
 `execution` mapping and a DAG body are mutually exclusive. The same holds when
 filing: execution settings apply to presets only, so naming a DAG recipe beside
-one (`{recipe: setup, review: false}`) is refused. Change the graph instead. For a
-graph's shape, read one that ships: `cairn://recipes` lists them.
+one is refused. Change the graph instead. Use `agent`, `explore`, or `review`
+as the stable role id for a graph's agent node, or use an active custom agent.
+For a finite mission on an integration branch use `addons: [coordinate]`;
+include `plan` when the approach needs confirmation before child issues start.

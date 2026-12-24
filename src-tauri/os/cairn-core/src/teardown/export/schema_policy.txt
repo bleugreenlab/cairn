@@ -223,6 +223,7 @@ operator_deliveries id:0o job_id:0o source_queue_id:0o source_payload:0o author_
 operator_messages id:0o project_id:0o sender_home:0o sender_job_id:0o via:0o content:0o default_text:0o headline:0o headline_thread_id:0o headline_row_id:0o created_at:0o seen_at:0o seen_via:0o answered_at:0o answered_via:0o answer_ref:0o number:0o
 operator_notification_dismissals entry_key:0o project_id:0o dismissed_at:0o
 operator_notifications kind:0o source_id:0o project_id:0o job_id:0o turn_id:0o issue_id:0o at:0o cause_open:0o resolved_at:0o job_live:0o on_current_turn:0o turn_cancelled:0o background:0o issue_resolved_at:0o stale_at:0o deferral_id:0o resurfaced_by:0o detail_json:0o owed_until:0o
+operator_upgrade_notices entry_key:0o project_id:0o category:0o resource:0o summary:0o created_at:0o
 outbound_calls id:0o created_at:0o principal:0o run_id:0o initiation:0o slot:0o provider:0o credential_ref:0o outcome:0o result_count:0o duration_ms:0o search_read_id:0o
 paced_account_drains account_id:0o resets_at:0o drained_at:0o
 page_calls id:0o project_id:0o page_artifact_id:0o page_uri:0o page_version:0o actor_json:0o verb:0o targets_json:0o outcome:0o detail:0o created_at:0o

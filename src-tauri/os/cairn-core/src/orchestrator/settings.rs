@@ -72,7 +72,7 @@ impl Orchestrator {
                 Some(&self.config_dir),
             );
         }
-        Ok(())
+        crate::notifications::upgrade::migrate(self)
     }
 
     pub fn migrate_enabled_providers(&self) -> Result<Option<Vec<String>>, String> {

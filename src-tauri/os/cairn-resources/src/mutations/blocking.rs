@@ -785,6 +785,7 @@ async fn run_cross_node_task_spawn(
                 .flatten()
                 .unwrap_or_else(|| result.job_id.clone());
                 lines.push(format!("- {} ({})", uri, task.description));
+                lines.extend(result.launch_adjustment);
             }
             Err(e) => {
                 return format!(

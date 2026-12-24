@@ -874,6 +874,7 @@ pub async fn launch_standalone_workflow(
         provenance: None,
         neutral_owner_body: None,
         pinned_skill_packages: Default::default(),
+        launch_adjustments: Vec::new(),
         task_skills: Default::default(),
         branch_target: Default::default(),
         continuity: Default::default(),

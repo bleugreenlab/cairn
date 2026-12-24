@@ -1163,6 +1163,7 @@ mod port_model_tests {
             provenance: None,
             neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            launch_adjustments: Vec::new(),
             task_skills: Default::default(),
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
@@ -1890,14 +1891,16 @@ mod port_model_tests {
         include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml");
     const BUILD_YAML: &str =
         include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
-    const TASK_LIST_YAML: &str = include_str!("../../../packs/core/recipes/task-list.yaml");
-    const COORDINATOR_YAML: &str = include_str!("../../../packs/core/recipes/coordinator.yaml");
+    const TASK_LIST_YAML: &str =
+        include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/task-list.yaml");
+    const COORDINATOR_YAML: &str =
+        include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/coordinator.yaml");
     const SETUP_YAML: &str =
         include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/setup.yaml");
 
-    fn bundled_snapshot(yaml: &str) -> ExecutionSnapshot {
+    fn legacy_graph_snapshot(yaml: &str) -> ExecutionSnapshot {
         let recipe = crate::models::RecipeFile::from_yaml(yaml)
-            .expect("bundled recipe parses")
+            .expect("legacy recipe fixture parses")
             .into_recipe(Some("default".to_string()), None);
         snapshot(recipe.nodes.clone(), recipe.edges.clone())
     }
@@ -1918,7 +1921,7 @@ mod port_model_tests {
     }
 
     #[test]
-    fn bundled_recipes_qualify_only_the_agent_whose_branch_ships() {
+    fn legacy_graphs_qualify_only_the_agent_whose_branch_ships() {
         let cases: [(&str, &str, &[&str]); 5] = [
             (CHORE_YAML, "build", &[]),
             (BUILD_YAML, "build", &["planner", "pr-review"]),
@@ -1927,7 +1930,7 @@ mod port_model_tests {
             (SETUP_YAML, "cairn-setup", &[]),
         ];
         for (yaml, shipper, bystanders) in cases {
-            let snap = bundled_snapshot(yaml);
+            let snap = legacy_graph_snapshot(yaml);
             let name = &snap.recipe.name;
             assert!(
                 node_ships_a_pr(&snap, &agent_node_id(&snap, shipper)),
@@ -1953,7 +1956,7 @@ mod port_model_tests {
     #[test]
     fn a_standing_coordinator_ships_nothing() {
         let recipe = crate::models::RecipeFile::from_yaml(COORDINATOR_YAML)
-            .expect("bundled recipe parses")
+            .expect("legacy recipe fixture parses")
             .into_recipe(Some("default".to_string()), None);
         let declared = recipe.branch_targets.clone();
         let mut snap = snapshot(recipe.nodes.clone(), recipe.edges.clone());

@@ -8,6 +8,5 @@ description: >-
   whose result is knowledge here rather than on build.
 execution:
   deliver: report
-  plan: false
+  addons: []
   review: false
-  team: false

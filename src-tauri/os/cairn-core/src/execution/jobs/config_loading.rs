@@ -134,39 +134,46 @@ fn load_agent_definition(orch: &Orchestrator, job: &DbJob) -> Result<Option<Agen
 
     let project_id = &job.project_id;
     let roots = orch.library_roots(Some(project_id))?;
-    let agent = config_agents::get_agent(&roots, aid)
-        .ok()
-        .flatten()
-        .map(|fa| {
-            let snapshot = fa.snapshot();
-            AgentConfig {
-                classification: fa.classification(),
-                read_only: fa.read_only,
-                id: snapshot.id,
-                name: snapshot.name,
-                description: snapshot.description,
-                prompt: snapshot.prompt,
-                models: snapshot_models.clone().unwrap_or(snapshot.models),
-                workspace_id: if fa.is_project_scoped() {
-                    None
-                } else {
-                    Some("workspace".to_string())
-                },
-                project_id: if fa.is_project_scoped() {
-                    Some(project_id.clone())
-                } else {
-                    None
-                },
-                created_at: 0,
-                updated_at: 0,
-                skills: snapshot.skills,
-                fence: snapshot.fence,
-                icon: fa.icon.clone(),
-                selection: snapshot.selection,
-                extras: snapshot.extras,
-            }
-        });
+    let agent = config_agents::get_agent(&roots, aid)?.map(|fa| {
+        let snapshot = fa.snapshot();
+        AgentConfig {
+            classification: fa.classification(),
+            read_only: fa.read_only,
+            id: snapshot.id,
+            name: snapshot.name,
+            description: snapshot.description,
+            prompt: snapshot.prompt,
+            models: snapshot_models.clone().unwrap_or(snapshot.models),
+            workspace_id: if fa.is_project_scoped() {
+                None
+            } else {
+                Some("workspace".to_string())
+            },
+            project_id: if fa.is_project_scoped() {
+                Some(project_id.clone())
+            } else {
+                None
+            },
+            created_at: 0,
+            updated_at: 0,
+            skills: snapshot.skills,
+            fence: snapshot.fence,
+            icon: fa.icon.clone(),
+            selection: snapshot.selection,
+            extras: snapshot.extras,
+        }
+    });
 
+    if config_agents::retired_agent(aid).is_some()
+        && agent
+            .as_ref()
+            .is_none_or(|agent| agent.prompt.trim().is_empty())
+    {
+        return Err(format!(
+            "Cannot start '{}': agent '{}' has no saved instructions and no usable current definition.",
+            job.id, aid
+        ));
+    }
     Ok(agent)
 }
 

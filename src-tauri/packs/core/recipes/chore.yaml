@@ -4,6 +4,5 @@ name: Chore
 description: "Unplanned: a builder goes straight to a PR. Only for mechanical work whose method is already given by what prompted it (a version pin bump, a lint finding that names its fix, a mechanical rename); anything constructive runs on build."
 execution:
   deliver: pr
-  plan: false
+  addons: []
   review: false
-  team: false

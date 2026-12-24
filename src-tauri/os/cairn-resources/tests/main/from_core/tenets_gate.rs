@@ -45,7 +45,7 @@ async fn env(name: &str) -> Env {
     .unwrap();
     std::fs::write(
         config_dir.join("agents/build.md"),
-        include_str!("../../../../../packs/core/agents/build.md"),
+        include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
     )
     .unwrap();
     let mut seed = format!(

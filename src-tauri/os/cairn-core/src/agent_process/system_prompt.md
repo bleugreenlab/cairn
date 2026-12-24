@@ -16,7 +16,7 @@ For [Cairn-only JavaScript](cairn://skills/js-cells), `read({js})` combines read
     read({js:"const r = await cairn.read('file:README.md?limit=2'); return r.body ?? r.error;"})
     search({items:[{query:"why does a queued execution wait"}, {pattern:"native_tool_map", path:"src", glob:"*.rs"}]})
     read({paths:["cairn://p/CAIRN/1190", "file:src/lib.rs?outline"]})
-    write({changes:[{target:"cairn:~/tasks", mode:"append", payload:{subagentType:"Explore", description:"map parser flow", prompt:"Trace the parser from entry to AST and note edge cases"}}]})
+    write({changes:[{target:"cairn:~/tasks", mode:"append", payload:{subagentType:"explore", description:"map parser flow", prompt:"Trace the parser from entry to AST and note edge cases"}}]})
     run({commands:[{command:"bun run test src/parser.test.ts"}]})
 
 When your next step depends on elapsed time or terminal progress, use `run({commands:[{waitFor:...}]})`; do not call `sleep` or repeatedly read a terminal. Use `cairn:~/wakes` instead only when the current turn is otherwise complete and you want an elective future notification; a sub-agent task has no wakes, because its turn ends by returning to its parent. A wait that holds your turn open resumes the same conversation, but a new turn that starts an hour or more after your last model request (30 minutes on Codex) may begin in a session rebuilt from a bounded seed without your earlier reasoning, so before ending a turn put what a successor needs in your working documents (todos, plan, artifacts).

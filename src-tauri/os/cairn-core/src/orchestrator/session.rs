@@ -6193,12 +6193,18 @@ mod tests {
         let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/core/agents");
         let agents_dir = orch.config_dir.join("agents");
         std::fs::create_dir_all(&agents_dir).unwrap();
-        for id in ["pr-review", "build", "thread"] {
-            std::fs::copy(
-                shipped.join(format!("{id}.md")),
-                agents_dir.join(format!("{id}.md")),
-            )
-            .unwrap();
+        std::fs::copy(shipped.join("thread.md"), agents_dir.join("thread.md")).unwrap();
+        for (id, body) in [
+            (
+                "pr-review",
+                include_str!("../../../cairn-domain/tests/fixtures/legacy-agents/pr-review.md"),
+            ),
+            (
+                "build",
+                include_str!("../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
+            ),
+        ] {
+            std::fs::write(agents_dir.join(format!("{id}.md")), body).unwrap();
         }
 
         let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));

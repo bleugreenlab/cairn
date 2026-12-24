@@ -142,6 +142,7 @@ mod artifact_present_tests {
             provenance: None,
             neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            launch_adjustments: Vec::new(),
             task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
@@ -198,6 +199,7 @@ mod artifact_present_tests {
             provenance: None,
             neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            launch_adjustments: Vec::new(),
             task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
@@ -226,7 +228,7 @@ mod artifact_present_tests {
 
     fn snapshot_from_yaml(yaml: &str) -> ExecutionSnapshot {
         let recipe = RecipeFile::from_yaml(yaml)
-            .expect("bundled recipe parses")
+            .expect("legacy recipe fixture parses")
             .into_recipe(Some("default".to_string()), None);
         ExecutionSnapshot {
             contribution: None,
@@ -235,6 +237,7 @@ mod artifact_present_tests {
             provenance: None,
             neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            launch_adjustments: Vec::new(),
             task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
@@ -305,7 +308,7 @@ mod artifact_present_tests {
     async fn long_running_derives_from_recipe_topology() {
         let db = test_db().await;
 
-        let shipping: &[(&str, &str)] = &[
+        let legacy_graphs: &[(&str, &str)] = &[
             (
                 "build",
                 include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
@@ -316,11 +319,15 @@ mod artifact_present_tests {
             ),
             (
                 "coordinator",
-                include_str!("../../../../../packs/core/recipes/coordinator.yaml"),
+                include_str!(
+                    "../../../../cairn-domain/tests/fixtures/legacy-recipes/coordinator.yaml"
+                ),
             ),
             (
                 "task-list",
-                include_str!("../../../../../packs/core/recipes/task-list.yaml"),
+                include_str!(
+                    "../../../../cairn-domain/tests/fixtures/legacy-recipes/task-list.yaml"
+                ),
             ),
             (
                 "setup",
@@ -331,12 +338,12 @@ mod artifact_present_tests {
                 include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml"),
             ),
         ];
-        for (name, yaml) in shipping {
+        for (name, yaml) in legacy_graphs {
             assert_recipe_derivation(&db, name, snapshot_from_yaml(yaml), None).await;
         }
 
         let mut standing = snapshot_from_yaml(include_str!(
-            "../../../../../packs/core/recipes/coordinator.yaml"
+            "../../../../cairn-domain/tests/fixtures/legacy-recipes/coordinator.yaml"
         ));
         crate::execution::branch_target::apply_branch_target(
             &mut standing,
@@ -745,6 +752,7 @@ mod port_gate_tests {
             provenance: None,
             neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            launch_adjustments: Vec::new(),
             task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
@@ -887,6 +895,7 @@ mod port_gate_tests {
             provenance: None,
             neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            launch_adjustments: Vec::new(),
             task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
@@ -1022,7 +1031,7 @@ pub mod warm_provider_run_testing {
 
     pub fn fixture() -> Fixture {
         let recipe = RecipeFile::from_yaml(BUILD)
-            .expect("bundled build recipe parses")
+            .expect("legacy build recipe fixture parses")
             .into_recipe(Some("default".to_string()), None);
         let agent_node = |agent: &str| -> String {
             recipe
@@ -1056,6 +1065,7 @@ pub mod warm_provider_run_testing {
                 provenance: None,
                 neutral_owner_body: None,
                 pinned_skill_packages: Default::default(),
+                launch_adjustments: Vec::new(),
                 task_skills: Default::default(),
                 continuity: Default::default(),
                 branch_target: Default::default(),

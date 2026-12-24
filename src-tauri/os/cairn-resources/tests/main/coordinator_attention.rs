@@ -108,15 +108,15 @@ fn install_build(temp: &TempDir) {
     for (name, body) in [
         (
             "planner",
-            include_str!("../../../../packs/core/agents/planner.md"),
+            include_str!("../../../cairn-domain/tests/fixtures/legacy-agents/planner.md"),
         ),
         (
             "build",
-            include_str!("../../../../packs/core/agents/build.md"),
+            include_str!("../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
         ),
         (
             "pr-review",
-            include_str!("../../../../packs/core/agents/pr-review.md"),
+            include_str!("../../../cairn-domain/tests/fixtures/legacy-agents/pr-review.md"),
         ),
     ] {
         std::fs::write(config.join(format!("agents/{name}.md")), body).unwrap();

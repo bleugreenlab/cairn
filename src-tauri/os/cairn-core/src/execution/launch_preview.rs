@@ -34,6 +34,7 @@ pub struct StepPreview {
     pub(crate) node_id: String,
     pub(crate) agent_id: Option<String>,
     pub(crate) name: String,
+    pub(crate) addons: Vec<String>,
     pub(crate) allotment: Vec<AllotmentEntry>,
     pub(crate) pin: Option<ModelSelection>,
     pub(crate) depends_on: Vec<String>,
@@ -147,6 +148,7 @@ pub(crate) fn preview_steps(
                 node_id: step.node_id.clone(),
                 agent_id: step.agent_id.clone(),
                 name: name_of(&step.node_id),
+                addons: Vec::new(),
                 allotment,
                 pin: step.pin.clone(),
                 depends_on: Vec::new(),
@@ -437,7 +439,7 @@ fn preview_with_jobs(
         })
         .collect();
     let serves_session = session_admitter(orch, project_id);
-    Ok(preview_steps(
+    let mut previews = preview_steps(
         &snapshot.recipe,
         &steps,
         |allotment, constraints| {
@@ -451,7 +453,20 @@ fn preview_with_jobs(
             .map_err(String::from)
         },
         serves_session,
-    ))
+    );
+    if let (Some(owner), Some(cairn_domain::ResolvedExecution::Declarative { settings, .. })) = (
+        snapshot.declarative_owner(),
+        snapshot.provenance.as_ref().map(|record| &record.resolved),
+    ) {
+        if let Some(preview) = previews.iter_mut().find(|preview| preview.node_id == owner) {
+            preview.addons = settings
+                .addons_pinned
+                .iter()
+                .map(|addon| addon.id.clone())
+                .collect();
+        }
+    }
+    Ok(previews)
 }
 
 #[cfg(test)]

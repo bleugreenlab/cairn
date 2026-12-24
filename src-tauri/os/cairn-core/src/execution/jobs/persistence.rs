@@ -1487,6 +1487,15 @@ mod child_agent_snapshot_tests {
                 1,'active','ordinary-session-promoter',1,9999999999,1,1
              );",
         ).await.unwrap();
+        for id in ["agent", "review"] {
+            std::fs::write(
+                fx.orch.config_dir.join("agents").join(format!("{id}.md")),
+                format!(
+                    "---\nname: {id}\ndescription: A test role\n---\nUse the supplied prompt.\n"
+                ),
+            )
+            .unwrap();
+        }
         let allotment =
             || Some(cairn_config::allotment::parse_allotment(&["codex/gpt-5.6-sol"]).unwrap());
         let task = crate::execution::jobs::create_child_task(
@@ -1495,17 +1504,21 @@ mod child_agent_snapshot_tests {
                 parent_job_id: "b".into(),
                 description: "Selected backend task".into(),
                 prompt: "Inspect the parser".into(),
-                subagent_type: "rescuer".into(),
+                subagent_type: "Lead Builder".into(),
                 models: allotment(),
             },
         )
         .expect("the task is created and queued without launching a provider");
-        let call = crate::execution::jobs::prepare_call_run(
+        assert_eq!(
+            task.launch_adjustment.as_deref(),
+            Some("Adjusted: agent 'Lead Builder' now runs as 'agent'.")
+        );
+        let (call, adjustment) = crate::execution::jobs::prepare_call_run(
             &fx.orch,
             CreateCallRunInput {
                 parent_job_id: "b".into(),
                 execution_id: Some("e".into()),
-                subagent_type: "rescuer".into(),
+                subagent_type: "PR Review".into(),
                 description: "Selected backend call".into(),
                 prompt: "Inspect the parser".into(),
                 models: allotment(),
@@ -1524,16 +1537,21 @@ mod child_agent_snapshot_tests {
         )
         .expect("the call is prepared without launching a provider");
         assert_eq!(
+            adjustment.as_deref(),
+            Some("Adjusted: agent 'PR Review' now runs as 'review'.")
+        );
+        assert_eq!(
             call.agent_config.selection.as_ref(),
             Some(&crate::models::ModelSelection::new(
                 "codex",
                 Model::new("gpt-5.6-sol")
             ))
         );
-        for job_id in [task.job_id, call.job_id] {
+        for (job_id, agent) in [(task.job_id, "agent"), (call.job_id, "review")] {
             let job = load_job(fx.db.clone(), job_id, "created child")
                 .await
                 .unwrap();
+            assert_eq!(job.agent_config_id.as_deref(), Some(agent));
             assert_eq!(job.model.as_deref(), Some("gpt-5.6-sol"));
             let session = load_session_optional(
                 fx.db.clone(),

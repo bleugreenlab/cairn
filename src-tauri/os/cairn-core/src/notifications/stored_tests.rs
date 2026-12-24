@@ -27,6 +27,13 @@ const SEED: &str = "
     UPDATE jobs SET current_turn_id = 't1' WHERE id = 'j';";
 
 fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
+    test_orchestrator_with_services(db, TestServicesBuilder::new())
+}
+
+fn test_orchestrator_with_services(
+    db: Arc<LocalDb>,
+    services: TestServicesBuilder,
+) -> Orchestrator {
     let root = tempfile::tempdir().unwrap().keep();
     let state = Arc::new(DbState::new(
         db,
@@ -34,11 +41,144 @@ fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
     ));
     Orchestrator::builder(
         state,
-        Arc::new(TestServicesBuilder::new().build()),
+        Arc::new(services.build()),
         root,
         crate::surface_testing::surface_ports(),
     )
     .build()
+}
+
+#[tokio::test]
+async fn retired_agent_upgrade_defers_cleanup_and_keeps_notice_identity() {
+    use cairn_config::library::{test_support, LibraryKind};
+
+    let db = Arc::new(migrated_test_db("retired-agent-upgrade").await);
+    let services = TestServicesBuilder::new().with_clock(cairn_core_base::services::RealClock);
+    let orch = test_orchestrator_with_services(db.clone(), services);
+    let home = &orch.config_dir;
+    let checkout = home.join("project-checkout");
+    let project_path = checkout.to_str().unwrap();
+    db.execute(
+        "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+         VALUES ('p', 'default', 'P', 'prj', ?1, 1, 1)",
+        params![project_path],
+    )
+    .await
+    .unwrap();
+
+    let custom_agent =
+        "---\nname: Custom agent\ndescription: Custom role\n---\n\nCustom instructions.";
+    test_support::write_item(home, LibraryKind::Agent, "build", custom_agent);
+    test_support::install_pack_lock(home, "local-pack", &[]);
+    test_support::write_pack_item(
+        home,
+        "local-pack",
+        LibraryKind::Agent,
+        "executor",
+        custom_agent,
+    );
+    std::fs::write(
+        home.join("agent-pins.yaml"),
+        "agents:
+  build: {models: [large]}
+  lead-builder: {models: [medium]}
+  executor: {models: [medium]}
+  plan: {models: [large]}
+  report: {models: [small]}",
+    )
+    .unwrap();
+
+    orch.migrate_role_model_pins().unwrap();
+    let pins = cairn_config::agent_pins::load_pins(home);
+    assert!(pins.agents.contains_key("report"));
+    assert_eq!(
+        pins.addons["team"].delegate_models,
+        pins.agents["lead-builder"].models
+    );
+    let entries = list_operator_notifications(&orch, NotificationView::Open, None)
+        .await
+        .unwrap();
+    let custom = entries
+        .iter()
+        .find(|entry| {
+            entry.kind == NotificationKind::Notice && entry.summary.contains("custom agent")
+        })
+        .unwrap();
+    assert_eq!(custom.project_id, "workspace");
+    assert_eq!(custom.source_uri, "cairn://agents");
+    dismiss_operator_notifications(
+        &orch,
+        &[Dismissal {
+            project_id: custom.project_id.clone(),
+            entry_key: custom.key.clone(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    std::fs::create_dir_all(checkout.join(".cairn/recipes")).unwrap();
+    test_support::write_item(
+        &checkout.join(".cairn"),
+        LibraryKind::Agent,
+        "plan",
+        custom_agent,
+    );
+    cairn_config::library::trust::set(
+        &checkout,
+        "prj",
+        cairn_config::library::ProjectTrust::Trusted,
+    );
+    for (id, reference) in [("plan-coord", "TaskPlanner"), ("alias-only", "Pr-Review")] {
+        std::fs::write(
+            checkout.join(".cairn/recipes").join(format!("{id}.yaml")),
+            format!("cairnVersion: 1\nname: {id}\nexecution:\n  agent: {reference}\n"),
+        )
+        .unwrap();
+    }
+    test_support::install_pack_lock(home, "core", &[]);
+    let stale =
+        test_support::write_pack_item(home, "core", LibraryKind::Agent, "report", custom_agent);
+    orch.migrate_role_model_pins().unwrap();
+    assert!(cairn_config::agent_pins::load_pins(home)
+        .agents
+        .contains_key("report"));
+    std::fs::remove_file(stale).unwrap();
+
+    orch.migrate_role_model_pins().unwrap();
+    orch.migrate_role_model_pins().unwrap();
+
+    let pins = cairn_config::agent_pins::load_pins(home);
+    for retained in ["build", "executor", "plan"] {
+        assert!(pins.agents.contains_key(retained), "lost {retained}");
+    }
+    assert!(!pins.agents.contains_key("report"));
+    assert!(!pins.agents.contains_key("lead-builder"));
+
+    let workspace = list_operator_notifications(&orch, NotificationView::Open, Some("workspace"))
+        .await
+        .unwrap();
+    assert!(!workspace.iter().any(|entry| entry.key == custom.key));
+    assert!(workspace.iter().any(|entry| {
+        entry.summary.contains("no direct replacement") && entry.summary.contains("report")
+    }));
+    let project = list_operator_notifications(&orch, NotificationView::Open, Some("p"))
+        .await
+        .unwrap();
+    let recipes = project
+        .iter()
+        .find(|entry| entry.kind == NotificationKind::Notice)
+        .unwrap();
+    assert_eq!(recipes.source_uri, "cairn://p/prj/recipes");
+    assert!(recipes.summary.contains("plan-coord") && recipes.summary.contains("addons"));
+    assert!(!recipes.summary.contains("alias-only"));
+
+    let all = list_operator_notifications(&orch, NotificationView::All, Some("workspace"))
+        .await
+        .unwrap();
+    let dismissed = all.iter().find(|entry| entry.key == custom.key).unwrap();
+    assert_eq!(dismissed.state, NotificationState::Dismissed);
+    assert_eq!(dismissed.at, custom.at);
+    cairn_config::library::trust::remove(&checkout);
 }
 
 async fn seeded(name: &str) -> (Arc<LocalDb>, Orchestrator) {

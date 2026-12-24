@@ -13,6 +13,5 @@ execution:
         title: {type: string, description: Profile title}
         content: {type: string, description: The profile Cairn renders from passing verification}
         summary: {type: string, description: 1-2 sentence summary}
-  plan: false
+  addons: []
   review: false
-  team: false

@@ -3,7 +3,6 @@ bundles: [coding]
 name: Setup
 description: Configure Cairn for a new project
 trigger: manual
-system: true
 nodes:
 - id: trigger-1
   type: trigger

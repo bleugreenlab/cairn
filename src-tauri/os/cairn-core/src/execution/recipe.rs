@@ -133,9 +133,19 @@ pub async fn create_jobs_for_execution(
     .map_err(|e| format!("Failed to create jobs for execution: {e}"))
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartedRecipe {
+    #[serde(flatten)]
+    pub execution: Execution,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub launch_adjustments: Vec<String>,
+}
+
 pub(crate) struct Launched {
     pub execution: Execution,
     pub superseded_execution_ids: Vec<String>,
+    pub launch_adjustments: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -363,7 +373,7 @@ pub async fn start_recipe_execution_impl(
     trigger_type: TriggerType,
     intent: LaunchIntent,
     filed_by_operator: bool,
-) -> Result<Execution, String> {
+) -> Result<StartedRecipe, String> {
     launch_recipe_execution(
         orch,
         None,
@@ -388,7 +398,10 @@ pub async fn start_recipe_execution_impl(
         None,
     )
     .await
-    .map(|launched| launched.execution)
+    .map(|launched| StartedRecipe {
+        execution: launched.execution,
+        launch_adjustments: launched.launch_adjustments,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,6 +566,7 @@ async fn launch_recipe_execution(
     };
     Ok(Launched {
         execution,
+        launch_adjustments: snapshot.launch_adjustments,
         superseded_execution_ids: launch
             .supersessions
             .into_iter()
@@ -572,19 +586,24 @@ fn resolve_execution_owner(
     settings: &mut cairn_domain::EffectiveExecutionSettings,
     worker: Option<cairn_domain::SystemWorker>,
     branch_target: BranchTarget,
-) -> Result<config_agents::FileAgent, String> {
-    let owner = if let Some(worker) = worker {
+) -> Result<config_agents::LaunchAgent, String> {
+    let launch = if let Some(worker) = worker {
         config_agents::resolve_core_system_agent(roots, worker.agent_id())
+            .map(|resolved| config_agents::LaunchAgent {
+                agent: resolved.item,
+                adjustment: None,
+            })
+            .map_err(|error| error.to_string())
     } else {
-        config_agents::resolve_agent(roots, &settings.agent)
+        config_agents::resolve_launch_agent(roots, &settings.agent)
     }
     .map_err(|error| {
         format!(
             "Cannot resolve execution agent '{}': {error}",
             settings.agent
         )
-    })?
-    .item;
+    })?;
+    let owner = &launch.agent;
     if worker.is_none() && owner.system {
         return Err(format!(
             "Agent '{}' is a system worker and cannot be selected as execution.agent",
@@ -633,7 +652,7 @@ fn resolve_execution_owner(
             .cloned()
             .unwrap_or_else(|| owner.models.clone());
     }
-    Ok(owner)
+    Ok(launch)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -793,7 +812,11 @@ async fn compose_launch_snapshot(
                 }
                 skills_pinned.push(pin);
             }
-            declarative_owner = Some((settings.agent.clone(), owner.snapshot()));
+            declarative_owner = Some((
+                settings.agent.clone(),
+                owner.agent.snapshot(),
+                owner.adjustment,
+            ));
             let mut recipe = preset.compile(&settings, worker)?;
             recipe.id = id;
             let provenance = cairn_domain::ExecutionProvenance {
@@ -823,8 +846,9 @@ async fn compose_launch_snapshot(
         Some(provenance),
         worker,
     )?;
-    if let Some((id, agent)) = declarative_owner {
+    if let Some((id, agent, adjustment)) = declarative_owner {
         snapshot.agents.insert(id, agent);
+        snapshot.launch_adjustments.extend(adjustment);
     }
     snapshot.trigger_context.initiated_via = initiated_via.map(str::to_string);
     snapshot.pinned_skill_packages = pinned_skill_packages;
@@ -892,6 +916,10 @@ async fn compose_launch_snapshot(
                 }
             }
         }
+    }
+
+    if !snapshot.is_declarative() {
+        resolve_graph_agents(&roots, &mut snapshot)?;
     }
 
     crate::execution::branch_target::apply_branch_target(
@@ -1019,7 +1047,7 @@ pub async fn start_manual_execution_impl(
     project_id: &str,
     initiator: Option<Initiator>,
     branch_target: Option<BranchTarget>,
-) -> Result<Execution, String> {
+) -> Result<StartedRecipe, String> {
     let now = chrono::Utc::now().timestamp() as i32;
 
     let db = resolve_owning_db_for_project(orch, project_id).await?;
@@ -1064,7 +1092,7 @@ pub async fn start_manual_execution_impl(
     )
     .await?;
 
-    Ok(Execution {
+    let execution = Execution {
         id: exec_id,
         recipe_id: recipe.id,
         issue_id: None,
@@ -1080,6 +1108,10 @@ pub async fn start_manual_execution_impl(
         triggered_by: TriggerType::Manual,
         runner_device_id: Some(orch.anon_device_manager.device_id()),
         lifecycle: crate::models::ExecutionLifecycle::Canonical,
+    };
+    Ok(StartedRecipe {
+        execution,
+        launch_adjustments: snapshot.launch_adjustments,
     })
 }
 
@@ -1117,6 +1149,7 @@ pub(crate) async fn start_event_triggered_execution(
         None,
         None,
     )?;
+    resolve_graph_agents(&roots, &mut snapshot)?;
     cairn_core_base::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
         .map_err(|e| e.to_string())?;
@@ -1320,6 +1353,8 @@ pub struct ExecutionLaunchPreview {
     model: Option<ModelSelection>,
     blocked_reason: Option<String>,
     supply_reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    launch_adjustments: Vec<String>,
 }
 
 pub async fn preview_execution_launch(
@@ -1340,6 +1375,7 @@ pub async fn preview_execution_launch(
         model: None,
         blocked_reason: None,
         supply_reason: None,
+        launch_adjustments: Vec::new(),
     };
     if let Some(id) = recipe_id.filter(|id| *id != "declarative") {
         match select_recipe_for_launch(&orch.config_dir, &source, id, None) {
@@ -1374,6 +1410,7 @@ pub async fn preview_execution_launch(
     .await;
     match result {
         Ok((_, snapshot)) => {
+            response.launch_adjustments = snapshot.launch_adjustments;
             if let Some(cairn_domain::ResolvedExecution::Declarative { settings, .. }) =
                 snapshot.provenance.map(|record| record.resolved)
             {
@@ -2138,6 +2175,46 @@ fn build_execution_snapshot_from_files(
         }
     }
     Ok(snapshot)
+}
+
+fn resolve_graph_agents(
+    roots: &LibraryRoots,
+    snapshot: &mut ExecutionSnapshot,
+) -> Result<(), String> {
+    let mut resolved = std::collections::HashMap::new();
+    for node in &mut snapshot.recipe.nodes {
+        if node.node_type != RecipeNodeType::Agent {
+            continue;
+        }
+        let Some(id) = node
+            .agent_config
+            .as_mut()
+            .and_then(|config| config.agent_config_id.as_mut())
+        else {
+            continue;
+        };
+        if let Some(canonical) = resolved.get(id) {
+            *id = String::clone(canonical);
+            continue;
+        }
+        if snapshot.agents.contains_key(id) || config_agents::retired_agent(id).is_none() {
+            continue;
+        }
+        let launch = config_agents::resolve_delegate_launch(roots, id)
+            .map_err(|error| format!("Cannot bind recipe node '{}': {error}", node.id))?;
+        let canonical = launch.agent.id.clone();
+        resolved.insert(id.clone(), canonical.clone());
+        *id = canonical.clone();
+        snapshot
+            .agents
+            .entry(canonical)
+            .or_insert_with(|| launch.agent.snapshot());
+        snapshot.launch_adjustments.extend(launch.adjustment);
+    }
+    if !snapshot.agents.is_empty() && snapshot.skills.is_empty() {
+        snapshot.skills = load_all_skills(roots);
+    }
+    Ok(())
 }
 
 fn load_all_skills(roots: &LibraryRoots) -> std::collections::HashMap<String, SkillSnapshot> {

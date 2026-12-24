@@ -1900,7 +1900,7 @@ edges: []
     }
 
     #[test]
-    fn bundled_recipes_parse_and_validate() {
+    fn legacy_graph_recipes_parse_and_validate() {
         let recipes: &[(&str, &str)] = &[
             (
                 "build",
@@ -1916,11 +1916,11 @@ edges: []
             ),
             (
                 "coordinator",
-                include_str!("../../../packs/core/recipes/coordinator.yaml"),
+                include_str!("../tests/fixtures/legacy-recipes/coordinator.yaml"),
             ),
             (
                 "task-list",
-                include_str!("../../../packs/core/recipes/task-list.yaml"),
+                include_str!("../tests/fixtures/legacy-recipes/task-list.yaml"),
             ),
             (
                 "setup",
@@ -1944,7 +1944,7 @@ edges: []
     }
 
     #[test]
-    fn the_pack_report_recipe_is_the_canonical_no_pr_shape_ending_on_a_confirmed_report() {
+    fn the_legacy_report_graph_ends_on_a_confirmed_report_without_a_pr() {
         let parsed =
             RecipeFile::from_yaml(include_str!("../tests/fixtures/legacy-recipes/report.yaml"))
                 .expect("report parses");

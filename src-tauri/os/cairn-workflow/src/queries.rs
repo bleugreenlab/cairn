@@ -149,11 +149,30 @@ pub fn list_executions_for_issue(
     })
 }
 
-fn extract_recipe_name_from_snapshot(snapshot_json: Option<&str>) -> String {
+fn historical_recipe_name(recipe_id: &str, snapshot_json: Option<&str>) -> String {
+    #[derive(serde::Deserialize)]
+    struct SnapshotLabel {
+        recipe: RecipeLabel,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RecipeLabel {
+        name: String,
+    }
+
     snapshot_json
-        .and_then(|s| crate::snapshot_migrate::load(s).ok())
-        .map(|snap| snap.recipe.name)
-        .unwrap_or_else(|| "Unknown Recipe".to_string())
+        .and_then(|raw| serde_json::from_str::<SnapshotLabel>(raw).ok())
+        .map(|snapshot| snapshot.recipe.name)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            if recipe_id.eq_ignore_ascii_case("task-list")
+                || recipe_id.eq_ignore_ascii_case("TaskList")
+            {
+                "TaskList".to_string()
+            } else {
+                "Unknown Recipe".to_string()
+            }
+        })
 }
 
 pub fn list_all_executions(
@@ -182,7 +201,7 @@ pub fn list_triggered_executions_for_execution(
     run_query_db(async move {
         db.query_all(
             "SELECT ets.source_job_id, e.id, e.status, e.started_at,
-                    e.triggered_by, e.snapshot, e.completed_at
+                    e.triggered_by, e.snapshot, e.completed_at, e.recipe_id
              FROM execution_trigger_sources ets
              INNER JOIN jobs j ON j.id = ets.source_job_id
              INNER JOIN executions e ON e.id = ets.triggered_execution_id
@@ -196,7 +215,10 @@ pub fn list_triggered_executions_for_execution(
                     row.text(0)?,
                     crate::models::TriggeredExecution {
                         id: row.text(1)?,
-                        recipe_name: extract_recipe_name_from_snapshot(snapshot_json.as_deref()),
+                        recipe_name: historical_recipe_name(
+                            &row.text(7)?,
+                            snapshot_json.as_deref(),
+                        ),
                         status,
                         triggered_by,
                         started_at: row.i64(3)?,
@@ -324,7 +346,7 @@ async fn list_all_executions_async(
         let status: ExecutionStatus = db_exec.status.parse().unwrap_or_default();
         let triggered_by: TriggerType = db_exec.triggered_by.parse().unwrap_or_default();
         let project_id = db_exec.project_id.clone().or(issue_project_id);
-        let recipe_name = extract_recipe_name_from_snapshot(db_exec.snapshot.as_deref());
+        let recipe_name = historical_recipe_name(&db_exec.recipe_id, db_exec.snapshot.as_deref());
 
         items.push(ExecutionListItem {
             id: db_exec.id,
@@ -371,7 +393,7 @@ async fn get_execution_detail_async(
         .await
         .map_err(|e| format!("Execution not found: {e}"))?;
 
-    let recipe_name = extract_recipe_name_from_snapshot(db_exec.snapshot.as_deref());
+    let recipe_name = historical_recipe_name(&db_exec.recipe_id, db_exec.snapshot.as_deref());
     let execution: Execution = db_exec.try_into()?;
 
     let (issue_number, issue_title) = if let Some(issue_id) = execution.issue_id.clone() {
@@ -702,6 +724,101 @@ mod tests {
             .await
             .unwrap();
         db
+    }
+
+    #[tokio::test]
+    async fn archived_execution_opens_without_live_definitions() {
+        let db = migrated_db().await;
+        exec(
+            &db,
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('project','default','History','hist','/tmp/history',1,1)",
+        )
+        .await;
+        exec(
+            &db,
+            "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+             VALUES ('issue','project',24,'Archived task list','merged',1,1)",
+        )
+        .await;
+        exec(
+            &db,
+            r#"INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
+             VALUES ('archive','TaSk-LiSt','issue','project','complete',1,1,'{"recipe":{"name":"Frozen TaskList"}}'),
+                    ('no-snapshot','TASKLIST',NULL,'project','complete',2,NULL,NULL)"#,
+        )
+        .await;
+
+        let retired = [
+            "Build",
+            "Cairn-Setup",
+            "Coordinator",
+            "DEbug",
+            "Executor",
+            "Investigate",
+            "Lead",
+            "Lead-Builder",
+            "Plan",
+            "Planner",
+            "Pr-Review",
+            "Proctor",
+            "Report",
+            "TaskPlanner",
+        ];
+        db.write(move |conn| {
+            Box::pin(async move {
+                for id in retired {
+                    conn.execute(
+                        "INSERT INTO jobs(id, execution_id, issue_id, project_id, agent_config_id, uri_segment, status, created_at, updated_at)
+                         VALUES (?1,'archive','issue','project',?1,?2,'complete',1,1)",
+                        (id, format!("node-{}", id.to_ascii_lowercase())),
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+        let history = list_all_executions_async(&db, &ExecutionFilters::default(), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(history.items.len(), 2);
+        assert_eq!(history.items[0].recipe_name, "TaskList");
+        assert_eq!(history.items[1].recipe_name, "Frozen TaskList");
+
+        let detail = get_execution_detail_async(&db, &history.items[1].id)
+            .await
+            .unwrap();
+        assert_eq!(detail.recipe_name, "Frozen TaskList");
+        assert_eq!(detail.execution.recipe_id, "TaSk-LiSt");
+        assert_eq!(detail.jobs.len(), retired.len());
+        for id in retired {
+            let job = detail.jobs.iter().find(|job| job.id == id).unwrap();
+            assert_eq!(job.agent_config_id.as_deref(), Some(id));
+        }
+        db.read(move |conn| {
+            Box::pin(async move {
+                for id in retired {
+                    let segment = format!("node-{}", id.to_ascii_lowercase());
+                    let found = crate::storage::address_lookup::issue_node_job_id(
+                        conn, "hist", 24, 1, &segment,
+                    )
+                    .await?;
+                    assert_eq!(found.as_deref(), Some(id), "{segment}");
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+        let detail = get_execution_detail_async(&db, &history.items[0].id)
+            .await
+            .unwrap();
+        assert_eq!(detail.recipe_name, "TaskList");
+        assert_eq!(detail.execution.recipe_id, "TASKLIST");
     }
 
     #[tokio::test]

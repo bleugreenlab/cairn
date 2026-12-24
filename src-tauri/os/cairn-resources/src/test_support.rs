@@ -46,6 +46,7 @@ pub fn shipping_execution_snapshot_json(issue_id: &str, project_id: &str) -> Str
         provenance: None,
         neutral_owner_body: None,
         pinned_skill_packages: Default::default(),
+        launch_adjustments: Vec::new(),
         task_skills: Default::default(),
         branch_target: Default::default(),
         recipe: RecipeSnapshot {

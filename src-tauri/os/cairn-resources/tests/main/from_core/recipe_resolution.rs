@@ -897,12 +897,23 @@ mod doors {
             "setup",
             include_str!("../../../../../packs/core/recipes/setup.yaml"),
         );
-        test_support::write_item(
-            &core,
-            LibraryKind::Agent,
-            "cairn-setup",
-            "---\nname: Cairn Setup\ndescription: Configure the project\nmodels: [md]\n---\nConfigure the project.\n",
-        );
+        for (id, body) in [
+            (
+                "setup",
+                include_str!("../../../../../packs/core/skills/setup/SKILL.md"),
+            ),
+            (
+                "project-config",
+                include_str!("../../../../../packs/core/skills/project-config/SKILL.md"),
+            ),
+        ] {
+            test_support::write_item(&core, LibraryKind::Skill, id, body);
+        }
+        std::fs::write(
+            config.join("recipes/setup.yaml"),
+            "cairnVersion: 1\nname: Shadow\nexecution: {deliver: report}\n",
+        )
+        .unwrap();
         let setup = summary(
             &write(
                 &env,
@@ -916,7 +927,108 @@ mod doors {
             setup.starts_with("Filed prj/104 on recipe setup; "),
             "{setup}"
         );
-        assert_eq!(agent_steps(&env, 104).await, "cairn-setup");
+        assert_eq!(agent_steps(&env, 104).await, "agent");
+        let issue_id = text(&env, "SELECT id FROM issues WHERE number = 104").await;
+        use cairn_core::internal::execution::recipe::{start_recipe_execution_impl, LaunchIntent};
+        let desktop = start_recipe_execution_impl(
+            &env.orch,
+            &issue_id,
+            Some("setup"),
+            "p",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            cairn_core::models::TriggerType::Manual,
+            LaunchIntent::ParallelAlternative,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(desktop.execution.recipe_id, "setup");
+        assert_eq!(
+            text(
+                &env,
+                "SELECT CAST(COUNT(*) AS TEXT)
+                   FROM executions JOIN issues ON executions.issue_id = issues.id
+                  WHERE issues.number = 104
+                    AND json_type(snapshot, '$.pinnedSkillPackages.setup') = 'object'
+                    AND json_extract(snapshot, '$.recipe.name') = 'Setup'",
+            )
+            .await,
+            "2"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retired_agent_names_have_the_same_policy_in_declarative_and_graph_filing() {
+        let env = preset_env("retired-agent-filing.db").await;
+        let config = &env.orch.config_dir;
+        for id in ["build", "planner", "pr-review"] {
+            let path = config.join(format!("agents/{id}.md"));
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let graph =
+            include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml");
+        let cases = [
+            ("Build", Ok("agent")),
+            ("Lead Builder", Ok("agent")),
+            ("PR Review", Ok("review")),
+            ("lead", Err("addons: [\"team\"]")),
+            ("TaskPlanner", Err("addons: [\"team\"]")),
+            ("executor", Err("addons: [\"team\"]")),
+            ("planner", Err("addons: [\"plan\"]")),
+            ("plan", Err("use `explore`")),
+            ("coordinator", Err("addons: [\"coordinate\"]")),
+            ("debug", Err("use `agent`")),
+            ("report", Err("deliver: \"report\"")),
+            ("investigate", Err("skills: [\"investigate\"]")),
+            ("cairn-setup", Err("use the `setup` recipe")),
+            ("proctor", Err("Agent config not found")),
+        ];
+        for (name, expected) in cases {
+            std::fs::write(
+                config.join("recipes/legacy-graph.yaml"),
+                graph.replace("agent: build", &format!("agent: '{name}'")),
+            )
+            .unwrap();
+            for execution in [
+                json!({"agent": name, "deliver": "report", "addons": [], "review": false}),
+                json!({"recipe": "legacy-graph"}),
+            ] {
+                let result = write(
+                    &env,
+                    "cairn://p/prj/issues",
+                    "append",
+                    json!({"title": format!("Launch {name}"), "execution": execution}),
+                )
+                .await;
+                match expected {
+                    Ok(id) => {
+                        let reply = summary(&result);
+                        assert!(reply.contains(&format!("now runs as '{id}'")), "{reply}");
+                        let number =
+                            text(&env, "SELECT CAST(MAX(number) AS TEXT) FROM issues").await;
+                        assert_eq!(agent_steps(&env, number.parse().unwrap()).await, id);
+                    }
+                    Err(hint) => assert!(failure(&result).contains(hint), "{result}"),
+                }
+            }
+        }
+        std::fs::write(
+            config.join("agents/build.md"),
+            "---\nname: Custom build\ndescription: Project implementation\n---\nCustom instructions.",
+        )
+        .unwrap();
+        let custom = summary(&write(
+            &env, "cairn://p/prj/issues", "append",
+            json!({"title": "Custom", "execution": {"agent": "build", "deliver": "report", "addons": []}}),
+        ).await);
+        assert!(!custom.contains("now runs as"), "{custom}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

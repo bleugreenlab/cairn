@@ -559,6 +559,8 @@ fn start_ordinary_session_now(
 pub struct CreateChildTaskResult {
     pub job_id: String,
     run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_adjustment: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

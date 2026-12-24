@@ -7,6 +7,7 @@ pub(crate) mod parent_wakes;
 mod stored_tests;
 #[cfg(test)]
 mod tests;
+pub(crate) mod upgrade;
 
 pub use holds::{ExpectedRelease, Hold, HoldRegistry, HoldSource};
 
@@ -81,6 +82,7 @@ pub enum NotificationKind {
     AwaitingReview,
     Hold,
     ChildDeadAir,
+    Notice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -200,26 +202,42 @@ pub async fn read_project(
     now: i64,
     dismissals: &HashMap<String, i64>,
 ) -> Result<Vec<OperatorNotification>, String> {
-    let Some(key) = db
-        .query_opt_text(
-            "SELECT key FROM projects WHERE id = ?1",
-            params![project_id.to_string()],
-        )
-        .await
-        .map_err(|error| error.to_string())?
-    else {
+    let Some(project) = load_project(db, project_id).await? else {
         return Ok(Vec::new());
     };
-    let project = ProjectRef {
-        id: project_id.to_string(),
-        key,
-    };
+    let entries = read_project_entries(db, local, holds, &project, view, now).await?;
+    Ok(finish(entries, dismissals, now - RECENT_WINDOW_SECS))
+}
+
+async fn load_project(db: &LocalDb, project_id: &str) -> Result<Option<ProjectRef>, String> {
+    db.query_opt_text(
+        "SELECT key FROM projects WHERE id = ?1",
+        params![project_id.to_string()],
+    )
+    .await
+    .map(|key| {
+        key.map(|key| ProjectRef {
+            id: project_id.to_owned(),
+            key,
+        })
+    })
+    .map_err(|error| error.to_string())
+}
+
+async fn read_project_entries(
+    db: &LocalDb,
+    local: &LocalDb,
+    holds: &HoldRegistry,
+    project: &ProjectRef,
+    view: NotificationView,
+    now: i64,
+) -> Result<Vec<OperatorNotification>, String> {
     let since = now - RECENT_WINDOW_SECS;
-    let mut entries = derive::stored(db, &project, view, since, now).await?;
-    entries.extend(derive::holds(holds, &project));
-    entries.extend(derive::release_failures(local, &project, view, since).await?);
-    derive::attach_headlines(db, &project, &mut entries).await;
-    Ok(finish(entries, dismissals, since))
+    let mut entries = derive::stored(db, project, view, since, now).await?;
+    entries.extend(derive::holds(holds, project));
+    entries.extend(derive::release_failures(local, project, view, since).await?);
+    derive::attach_headlines(db, project, &mut entries).await;
+    Ok(entries)
 }
 
 pub(crate) fn finish(
@@ -274,22 +292,40 @@ pub async fn list_operator_notifications(
     let now = chrono::Utc::now().timestamp();
     let since = now - RECENT_WINDOW_SECS;
     let mut entries = Vec::new();
+    if project_id.is_none() || project_id == Some(upgrade::WORKSPACE_ID) {
+        let project = ProjectRef {
+            id: upgrade::WORKSPACE_ID.to_owned(),
+            key: "Workspace".to_owned(),
+        };
+        match load_dismissals(&orch.db.local, &project.id).await {
+            Ok(dismissals) => {
+                let notices = read_upgrade_notices(orch, &project).await;
+                entries.extend(select_view(
+                    &finish(notices, &dismissals, since),
+                    view,
+                    since,
+                ));
+            }
+            Err(error) => log::warn!("workspace notification dismissals unavailable: {error}"),
+        }
+    }
     for project_id in project_ids {
+        if project_id == upgrade::WORKSPACE_ID {
+            continue;
+        }
         let read = async {
             let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project_id)
                 .await
                 .map_err(|error| error.to_string())?;
+            let Some(project) = load_project(&db, &project_id).await? else {
+                return Ok(Vec::new());
+            };
             let dismissals = load_dismissals(&orch.db.local, &project_id).await?;
-            read_project(
-                &db,
-                &orch.db.local,
-                &orch.hold_sources,
-                &project_id,
-                view,
-                now,
-                &dismissals,
-            )
-            .await
+            let mut entries =
+                read_project_entries(&db, &orch.db.local, &orch.hold_sources, &project, view, now)
+                    .await?;
+            entries.extend(read_upgrade_notices(orch, &project).await);
+            Ok::<_, String>(finish(entries, &dismissals, since))
         };
         match read.await {
             Ok(project_entries) => entries.extend(select_view(&project_entries, view, since)),
@@ -302,6 +338,19 @@ pub async fn list_operator_notifications(
     entries.retain(|entry| seen.insert(entry.key.clone()));
     sort_newest_first(&mut entries);
     Ok(entries)
+}
+
+async fn read_upgrade_notices(
+    orch: &Orchestrator,
+    project: &ProjectRef,
+) -> Vec<OperatorNotification> {
+    match upgrade::entries(&orch.db.local, &orch.config_dir, project).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::warn!("upgrade notices for {} unavailable: {error}", project.id);
+            Vec::new()
+        }
+    }
 }
 
 pub(crate) fn select_view(

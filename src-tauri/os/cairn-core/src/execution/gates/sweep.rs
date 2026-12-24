@@ -1101,15 +1101,15 @@ pub mod testing {
             ),
             (
                 "agents/build.md",
-                include_str!("../../../../../packs/core/agents/build.md"),
+                include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
             ),
             (
                 "agents/planner.md",
-                include_str!("../../../../../packs/core/agents/planner.md"),
+                include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/planner.md"),
             ),
             (
                 "agents/pr-review.md",
-                include_str!("../../../../../packs/core/agents/pr-review.md"),
+                include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/pr-review.md"),
             ),
         ] {
             std::fs::write(config_dir.join(path), body).unwrap();
@@ -1323,7 +1323,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
 
-        assert_eq!(filed.status.to_string(), "running");
+        assert_eq!(filed.execution.status.to_string(), "running");
         assert_eq!(
             count(&env, "SELECT COUNT(*) FROM jobs WHERE issue_id = 'i2'").await,
             0,

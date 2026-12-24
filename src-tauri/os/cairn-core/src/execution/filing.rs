@@ -565,6 +565,10 @@ pub(crate) async fn start_execution_placed(
         first_step.and_then(|step| step.model()),
     );
     let mut resolved = resolution_lines(&filing, ends, &steps, &issue_uri, seq);
+    for adjustment in &launched.launch_adjustments {
+        resolved.push('\n');
+        resolved.push_str(adjustment);
+    }
     let mut replaced_lines = Vec::new();
     for replaced in &launched.superseded_execution_ids {
         let replaced_seq = owning_db
@@ -623,6 +627,10 @@ pub(crate) async fn start_execution_placed(
         .map(|line| format!("{line}\n"))
         .unwrap_or_default();
     filing_reply.insert_str(0, &renamed);
+    for adjustment in &launched.launch_adjustments {
+        filing_reply.push('\n');
+        filing_reply.push_str(adjustment);
+    }
     if let Some(foreclosed) = held
         .map(|evaluation| evaluation.foreclosed.len())
         .filter(|n| *n > 0)

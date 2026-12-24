@@ -3869,6 +3869,15 @@ async fn agent_resource_delete_cannot_expose_a_wider_fence() {
 #[tokio::test]
 async fn executions_append_refuses_a_malformed_override_before_starting() {
     let orch = seeded_orch().await;
+    let agents = orch.config_dir.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    for id in ["planner", "build", "pr-review"] {
+        std::fs::write(
+            agents.join(format!("{id}.md")),
+            format!("---\nname: {id}\ndescription: Custom fixture agent\n---\nFollow the fixture instructions.\n"),
+        )
+        .unwrap();
+    }
     let recipes = orch.config_dir.join("recipes");
     std::fs::create_dir_all(&recipes).unwrap();
     std::fs::write(

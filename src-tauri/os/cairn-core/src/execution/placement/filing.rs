@@ -480,6 +480,7 @@ async fn forecast(
             filing_model: model,
             recipe: Some(facts.5),
             first_step_role: first.and_then(|s| s.agent_id.clone()),
+            first_step_addons: first.map_or_else(Vec::new, |s| s.addons.clone()),
             snapshot_at: orch.services.clock.now(),
             deadline: deadline.at,
         };
@@ -1141,6 +1142,60 @@ mod tests {
                 .await
                 .unwrap(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn shipped_coordinator_preset_is_outside_token_forecast_applicability() {
+        use crate::execution::gates::sweep::testing::env;
+        use crate::execution::recipe::prepare_issue_launch;
+        use cairn_config::library::{test_support, LibraryKind};
+        use token_forecast::contract::NotApplicableReason;
+
+        let env = env("coordinate-filing-forecast.db").await;
+        let orch = &env.orch;
+        for (kind, id, body) in [
+            (
+                LibraryKind::Agent,
+                "agent",
+                include_str!("../../../../../packs/core/agents/agent.md"),
+            ),
+            (
+                LibraryKind::Addon,
+                "coordinate",
+                include_str!("../../../../../packs/core/addons/coordinate.md"),
+            ),
+            (
+                LibraryKind::Recipe,
+                "coordinator",
+                include_str!("../../../../../packs/core/recipes/coordinator.yaml"),
+            ),
+        ] {
+            test_support::write_item(&orch.config_dir, kind, id, body);
+        }
+
+        let (_, mut snapshot) =
+            prepare_issue_launch(orch, Some("i2"), "coordinator", "p", None, None, None, None)
+                .await
+                .unwrap();
+        snapshot.agents.get_mut("agent").unwrap().selection =
+            Some(cairn_config::allotment::parse_model_ref("claude/sonnet").unwrap());
+        env.db
+            .execute(
+                "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
+                 VALUES('coordinate-e', 'coordinator', 'i2', 'p', 'queued', 1, 1, ?1)",
+                params![serde_json::to_string(&snapshot).unwrap()],
+            )
+            .await
+            .unwrap();
+        let (deadline, _trigger) = Deadline::injected(Instant::now() + BUDGET, BUDGET);
+        let outcome = forecast(orch, "coordinate-e", "p", deadline).await;
+        assert_eq!(
+            outcome,
+            ForecastOutcome::not_applicable(
+                NotApplicableReason::CoordinatorRole,
+                "a coordinator's own tokens are not predictable from its text"
+            )
         );
     }
 

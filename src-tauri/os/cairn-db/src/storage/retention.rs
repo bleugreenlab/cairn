@@ -719,6 +719,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("executor_enrollment_grants", IDENTITY),
     keep("executor_enrollments", IDENTITY),
     keep("operator_notification_dismissals", IDENTITY),
+    keep("operator_upgrade_notices", IDENTITY),
     keep("disclosure_incidents", SECURITY),
     keep("disclosure_actions", SECURITY),
     keep("disclosure_affected_records", SECURITY),

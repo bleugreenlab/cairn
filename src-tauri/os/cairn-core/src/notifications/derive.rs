@@ -179,7 +179,11 @@ pub(super) fn entry(
         project_key: project.key.clone(),
         kind,
         at,
-        summary: truncate(&summary),
+        summary: if kind == NotificationKind::Notice {
+            summary
+        } else {
+            truncate(&summary)
+        },
         source_uri,
         state: if open {
             NotificationState::Open

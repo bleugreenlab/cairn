@@ -342,6 +342,13 @@ pub fn resolve_recipe(
     reference: &str,
 ) -> Result<Resolved<FileRecipe>, ResolveError> {
     let reference = recipe_reference(roots, reference)?;
+    let reference = match reference {
+        LibraryRef::Bare(name) if is_core_setup_recipe(&name) => LibraryRef::Pack {
+            pack: "core".into(),
+            name,
+        },
+        reference => reference,
+    };
     roots.resolve(LibraryKind::Recipe, &reference, load_recipe_in)
 }
 
@@ -395,6 +402,9 @@ pub fn save_recipe(
             &file_recipe.recipe.id,
             pack,
         ));
+    }
+    if is_core_setup_recipe(&file_recipe.recipe.id) {
+        return Err("Only the core pack may define the setup recipe".into());
     }
     if file_recipe.recipe.is_system || reserved_system_recipe(&file_recipe.recipe.id) {
         return Err("Only the core pack may define system recipes".into());
@@ -485,6 +495,10 @@ pub(crate) fn reserved_system_worker(id: &str) -> Option<SystemWorker> {
     }
 }
 
+fn is_core_setup_recipe(id: &str) -> bool {
+    id.eq_ignore_ascii_case("setup")
+}
+
 pub(crate) fn reserved_system_recipe(id: &str) -> bool {
     reserved_system_worker(id).is_some()
 }
@@ -540,6 +554,9 @@ pub fn compile_recipe_definition(
 ) -> Result<FileRecipe, String> {
     if !is_recipe_id(id) {
         return Err(format!("Invalid recipe id '{id}': {RECIPE_ID_SHAPE}"));
+    }
+    if is_core_setup_recipe(id) && origin.pack_id() != Some("core") {
+        return Err("Only the core pack may define the setup recipe".into());
     }
     let (mut recipe, mut bundles, preset) = match definition {
         RecipeDefinition::Dag(file) => {

@@ -296,6 +296,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         &[
             t("operator_notifications", "One row per notice for the operator (an open question, a failed agent, a PR ready to review and similar) with its cause, resolution and owed time; written by the stored notifications store when a cause arises and updated as it is answered, resolved or goes stale.").secs(),
             t("operator_notification_dismissals", "One row per operator-dismissed notification entry within a project; written by the notifications module when the operator dismisses a notice.").secs(),
+            t("operator_upgrade_notices", "One row per operator notice triggered by an upgrade, with its detection time and affected configuration scope.").secs(),
             t("parent_wakes", "One row per wake owed to a parent thread by one of its children (a question, a failure or a state change), with its state, due time and attempt count; written by the stored parent-wake store when a wake is owed, handed over or delivered.").secs(),
         ],
     ),

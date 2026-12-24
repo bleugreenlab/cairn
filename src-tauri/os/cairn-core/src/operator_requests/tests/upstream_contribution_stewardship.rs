@@ -1547,15 +1547,15 @@ async fn diverge(steward: &Steward) -> (String, String) {
         ),
         (
             "agents/build.md",
-            include_str!("../../../../../packs/core/agents/build.md"),
+            include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
         ),
         (
             "agents/planner.md",
-            include_str!("../../../../../packs/core/agents/planner.md"),
+            include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/planner.md"),
         ),
         (
             "agents/pr-review.md",
-            include_str!("../../../../../packs/core/agents/pr-review.md"),
+            include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/pr-review.md"),
         ),
     ] {
         let path = orch.config_dir.join(path);

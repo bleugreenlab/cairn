@@ -92,6 +92,10 @@ pub fn check(request: &ForecastRequest) -> Applicability {
         .first_step_role
         .as_deref()
         .is_some_and(|role| role.trim().eq_ignore_ascii_case(COORDINATOR))
+        || request
+            .first_step_addons
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case("coordinate"))
     {
         return refuse(
             NotApplicableReason::CoordinatorRole,

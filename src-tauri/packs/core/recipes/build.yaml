@@ -1,9 +1,8 @@
 cairnVersion: 1
 bundles: [coding]
 name: Build
-description: "One builder inspects and submits a plan for confirmation, then implements and publishes on the same job. An independent reviewer reviews the PR."
+description: "Implement a change and deliver an independently reviewed pull request. Cairn selects the planning and delegation addons."
 execution:
   deliver: pr
-  plan: true
+  addons: "auto"
   review: true
-  team: false

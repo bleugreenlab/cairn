@@ -251,27 +251,111 @@ pub fn get_agent(roots: &LibraryRoots, id: &str) -> Result<Option<FileAgent>, St
     }
 }
 
-pub fn resolve_delegate(roots: &LibraryRoots, reference: &str) -> Result<FileAgent, String> {
-    let agent = match get_agent(roots, reference)
-        .map_err(|error| format!("Failed to load agent config: {error}"))?
-    {
-        Some(agent) => agent,
-        None => list_agents(roots)
-            .unwrap_or_default()
-            .into_iter()
-            .find_map(|result| match result {
-                ConfigResult::Ok(agent) if agent.name == reference => Some(agent),
-                _ => None,
-            })
-            .ok_or_else(|| format!("Agent config not found: {reference}"))?,
+pub const RETIRED_AGENTS: &[(&str, RetiredAgent)] = &[
+    ("build", RetiredAgent::Rename("agent")),
+    ("lead-builder", RetiredAgent::Rename("agent")),
+    ("pr-review", RetiredAgent::Rename("review")),
+    ("lead", RetiredAgent::Refuse("use `agent` with `addons: [\"team\"]`")),
+    ("task-planner", RetiredAgent::Refuse("use `agent` with `addons: [\"team\"]`")),
+    ("executor", RetiredAgent::Refuse("use `agent` with `addons: [\"team\"]`")),
+    ("planner", RetiredAgent::Refuse("use `addons: [\"plan\"]`")),
+    ("plan", RetiredAgent::Refuse("use `explore`")),
+    ("coordinator", RetiredAgent::Refuse("use `agent` with `addons: [\"coordinate\"]`, or a thread for standing base-branch work")),
+    ("debug", RetiredAgent::Refuse("use `agent`")),
+    ("report", RetiredAgent::Refuse("use `agent`, with `deliver: \"report\"` for a reporting issue")),
+    ("investigate", RetiredAgent::Refuse("use `agent` with `skills: [\"investigate\"]`")),
+    ("cairn-setup", RetiredAgent::Refuse("use the `setup` recipe (`execution: {recipe: \"setup\"}`)")),
+    ("proctor", RetiredAgent::NotFound),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetiredAgent {
+    Rename(&'static str),
+    Refuse(&'static str),
+    NotFound,
+}
+
+pub fn retired_agent(reference: &str) -> Option<(&'static str, RetiredAgent)> {
+    let normalized = reference.to_ascii_lowercase().replace(' ', "-");
+    let id = match normalized.as_str() {
+        "taskplanner" => "task-planner",
+        id => id,
     };
+    RETIRED_AGENTS.iter().copied().find(|(name, _)| *name == id)
+}
+
+#[derive(Debug)]
+pub struct LaunchAgent {
+    pub agent: FileAgent,
+    pub adjustment: Option<String>,
+}
+
+pub fn resolve_launch_agent(roots: &LibraryRoots, reference: &str) -> Result<LaunchAgent, String> {
+    let parsed = LibraryRef::parse(LibraryKind::Agent, reference)?;
+    if let Some(agent) = get_agent(roots, reference)? {
+        return Ok(LaunchAgent {
+            agent,
+            adjustment: None,
+        });
+    }
+    let not_found = || format!("Agent config not found: {reference}");
+    if !matches!(parsed, LibraryRef::Bare(_)) {
+        return Err(not_found());
+    }
+    if let Some(agent) = list_agents(roots)?
+        .into_iter()
+        .find_map(|result| match result {
+            ConfigResult::Ok(agent) if agent.name.eq_ignore_ascii_case(reference) => Some(agent),
+            _ => None,
+        })
+    {
+        return Ok(LaunchAgent {
+            agent,
+            adjustment: None,
+        });
+    }
+    let policy = retired_agent(reference);
+    if let Some((id, _)) = policy.filter(|(id, _)| !id.eq_ignore_ascii_case(reference)) {
+        if let Some(agent) = get_agent(roots, id)? {
+            return Ok(LaunchAgent {
+                agent,
+                adjustment: None,
+            });
+        }
+    }
+    match policy {
+        Some((_, RetiredAgent::Rename(replacement))) => {
+            let agent = resolve_agent(roots, replacement)
+                .map_err(|error| format!("Cannot resolve replacement for '{reference}': {error}"))?
+                .item;
+            Ok(LaunchAgent {
+                adjustment: Some(format!(
+                    "Adjusted: agent '{reference}' now runs as '{}'.",
+                    agent.id
+                )),
+                agent,
+            })
+        }
+        Some((_, RetiredAgent::Refuse(replacement))) => {
+            Err(format!("Agent '{reference}' is retired; {replacement}."))
+        }
+        _ => Err(not_found()),
+    }
+}
+
+pub fn resolve_delegate_launch(
+    roots: &LibraryRoots,
+    reference: &str,
+) -> Result<LaunchAgent, String> {
+    let launch = resolve_launch_agent(roots, reference)?;
+    let agent = &launch.agent;
     if agent.classification() == cairn_domain::AgentClassification::System {
         return Err(format!(
             "Agent '{}' is a system agent and cannot be delegated to",
             agent.id
         ));
     }
-    Ok(agent)
+    Ok(launch)
 }
 
 fn pack_version(roots: &LibraryRoots, pack: &str, id: &str) -> Result<FileAgent, String> {
@@ -777,7 +861,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            resolve_delegate(&roots, "queue-fix").unwrap_err(),
+            resolve_delegate_launch(&roots, "queue-fix").unwrap_err(),
             "Agent config not found: queue-fix"
         );
         assert_eq!(
@@ -796,7 +880,7 @@ mod tests {
                 "queue-fix",
                 &agent_body("Custom repair"),
             );
-            let mut agent = resolve_delegate(&roots, "queue-fix").unwrap();
+            let mut agent = resolve_delegate_launch(&roots, "queue-fix").unwrap().agent;
             assert_eq!(
                 agent.classification(),
                 cairn_domain::AgentClassification::Custom

@@ -207,6 +207,16 @@ pub fn is_suspended_write(content: &str) -> bool {
         ]
         .iter()
         .filter_map(|suffix| text.strip_suffix(suffix))
+        .map(|text| {
+            let mut remainder = text;
+            while let Some((note, rest)) = remainder.split_once('\n') {
+                if !note.starts_with("Adjusted: agent '") || !note.ends_with("'.") {
+                    break;
+                }
+                remainder = rest;
+            }
+            remainder
+        })
         .any(|summary| {
             summary.starts_with("Delegated task '")
                 || summary
@@ -473,6 +483,13 @@ mod tests {
             "2 delegated tasks suspended; the run will resume from the real child result(s).",
         ] {
             assert!(is_suspended_write(&parked(text)), "{text}");
+        }
+        for summary in ["Delegated task 'Inspect'", "2 delegated tasks"] {
+            let note = "Adjusted: agent 'Build' now runs as 'agent'.";
+            let handoff = format!(
+                "{note}\n{summary} suspended; the run will resume from the real child result(s)."
+            );
+            assert!(is_suspended_write(&parked(&handoff)));
         }
         assert!(!is_suspended_write(&parked("Blue")));
         assert!(!is_suspended_write(

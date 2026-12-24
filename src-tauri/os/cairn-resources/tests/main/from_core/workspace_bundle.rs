@@ -19,7 +19,8 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
     sync_workspace_packs(&git, &fs, src_tauri, &repo, "1.0.0").unwrap();
 
     for path in [
-        "agents/build.md",
+        "agents/agent.md",
+        "agents/review.md",
         "recipes/build.yaml",
         "responses/conveyor.md",
         "routes/github-mention.yaml",
@@ -50,7 +51,7 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
     assert!(!repo.join("packs/core/routes/ambient-channel.yaml").exists());
     let roots = LibraryRoots::workspace(&repo);
     assert_eq!(
-        cairn_core::config::agents::resolve_agent(&roots, "build")
+        cairn_core::config::agents::resolve_agent(&roots, "agent")
             .unwrap()
             .origin,
         Origin::Pack { id: "core".into() }

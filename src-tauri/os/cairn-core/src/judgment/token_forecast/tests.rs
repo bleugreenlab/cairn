@@ -192,7 +192,8 @@ fn request() -> ForecastRequest {
         filing_maker: Some("anthropic".into()),
         filing_model: Some("opus".into()),
         recipe: Some("chore".into()),
-        first_step_role: Some("Build".into()),
+        first_step_role: Some("agent".into()),
+        first_step_addons: Vec::new(),
         snapshot_at: 1_792_400_000,
         deadline: Instant::now() + Duration::from_secs(5),
     }

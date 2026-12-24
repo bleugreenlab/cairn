@@ -48,8 +48,8 @@ fn create_child_task_inner(
     let execution_id = parent_job.execution_id.clone();
 
     let roots = orch.library_roots(Some(&project_id))?;
-    let mut agent_config =
-        config_agents::resolve_delegate(&roots, &input.subagent_type)?.agent_config(&project_id);
+    let launch = config_agents::resolve_delegate_launch(&roots, &input.subagent_type)?;
+    let mut agent_config = launch.agent.agent_config(&project_id);
 
     let job_id = ids::mint_child(&project_id);
     let run_id = ids::mint_child(&job_id);
@@ -201,5 +201,9 @@ fn create_child_task_inner(
         None,
     )?;
 
-    Ok(CreateChildTaskResult { job_id, run_id })
+    Ok(CreateChildTaskResult {
+        job_id,
+        run_id,
+        launch_adjustment: launch.adjustment,
+    })
 }
