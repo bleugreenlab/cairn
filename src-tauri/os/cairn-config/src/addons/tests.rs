@@ -230,6 +230,9 @@ fn pins_override_allotments_without_replacing_pack_text_or_agent_pins() {
         },
     )
     .unwrap();
+    let file = resolve_addon(&roots, "test").unwrap().item;
+    assert_eq!(file.authored_models.models, models("md"));
+    assert_eq!(file.authored_models.delegate_models, models("sm"));
     let pin = resolve_and_pin_addon(&roots, "test").unwrap();
     assert_eq!(pin.frontmatter.models, models("xl"));
     assert_eq!(

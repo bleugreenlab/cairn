@@ -31,7 +31,7 @@ pub use refusal::{classify_uri, MalformedUri, UnknownSegment, UriGrammar, UriRef
 pub use relative::*;
 pub use scan::*;
 pub use settings_section::SettingsSection;
-pub use surface::Surface;
+pub use surface::{LibrarySurfaceKind, Surface};
 pub use task_home::*;
 pub use thread::*;
 pub use types::*;

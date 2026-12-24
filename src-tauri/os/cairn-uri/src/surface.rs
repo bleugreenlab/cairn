@@ -1,4 +1,36 @@
-use crate::{CairnResource, NodeAddress, ThreadHome};
+use crate::{CairnResource, LibraryKind, NodeAddress, ThreadHome};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "lowercase")
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum LibrarySurfaceKind {
+    Action,
+    Addon,
+    Agent,
+    Recipe,
+    Response,
+    Route,
+    Skill,
+    Workflow,
+}
+
+impl From<LibraryKind> for LibrarySurfaceKind {
+    fn from(kind: LibraryKind) -> Self {
+        match kind {
+            LibraryKind::Addon => Self::Addon,
+            LibraryKind::Agent => Self::Agent,
+            LibraryKind::Recipe => Self::Recipe,
+            LibraryKind::Response => Self::Response,
+            LibraryKind::Route => Self::Route,
+            LibraryKind::Skill => Self::Skill,
+            LibraryKind::Workflow => Self::Workflow,
+        }
+    }
+}
 
 /// A view an address opens. With the `serde` feature this is the object
 /// `{"surface": <kebab-case variant>, ...fields}`.
@@ -133,6 +165,11 @@ pub enum Surface {
     Builds {
         rebuild: Option<String>,
     },
+    Library {
+        kind: LibrarySurfaceKind,
+        name: Option<String>,
+        project: Option<String>,
+    },
     /// Library › Browse, focused on `pack` when one is named.
     Packs {
         pack: Option<String>,
@@ -199,32 +236,83 @@ impl CairnResource {
             },
             Self::Logs => Surface::Logs,
             Self::Db => Surface::Database,
+            Self::Actions => library(LibrarySurfaceKind::Action, None, None),
+            Self::Action { action_id } => {
+                library(LibrarySurfaceKind::Action, Some(action_id), None)
+            }
+            Self::ProjectActions { project } => {
+                library(LibrarySurfaceKind::Action, None, Some(project))
+            }
+            Self::ProjectAction { project, action_id } => {
+                library(LibrarySurfaceKind::Action, Some(action_id), Some(project))
+            }
+            Self::Addons => library(LibraryKind::Addon, None, None),
+            Self::Addon { addon_id } => library(LibraryKind::Addon, Some(addon_id), None),
+            Self::ProjectAddons { project } => library(LibraryKind::Addon, None, Some(project)),
+            Self::ProjectAddon { project, addon_id } => {
+                library(LibraryKind::Addon, Some(addon_id), Some(project))
+            }
+            Self::Agents => library(LibraryKind::Agent, None, None),
+            Self::Agent { agent_id } => library(LibraryKind::Agent, Some(agent_id), None),
+            Self::ProjectAgents { project } => library(LibraryKind::Agent, None, Some(project)),
+            Self::ProjectAgent { project, agent_id } => {
+                library(LibraryKind::Agent, Some(agent_id), Some(project))
+            }
+            Self::Recipes => library(LibraryKind::Recipe, None, None),
+            Self::Recipe { recipe_id } => library(LibraryKind::Recipe, Some(recipe_id), None),
+            Self::ProjectRecipes { project } => library(LibraryKind::Recipe, None, Some(project)),
+            Self::ProjectRecipe { project, recipe_id } => {
+                library(LibraryKind::Recipe, Some(recipe_id), Some(project))
+            }
+            Self::Responses => library(LibraryKind::Response, None, None),
+            Self::Response { response_id } => {
+                library(LibraryKind::Response, Some(response_id), None)
+            }
+            Self::ProjectResponses { project } => {
+                library(LibraryKind::Response, None, Some(project))
+            }
+            Self::ProjectResponse {
+                project,
+                response_id,
+            } => library(LibraryKind::Response, Some(response_id), Some(project)),
+            Self::Routes => library(LibraryKind::Route, None, None),
+            Self::Route { route_id } => library(LibraryKind::Route, Some(route_id), None),
+            Self::ProjectRoutes { project } => library(LibraryKind::Route, None, Some(project)),
+            Self::ProjectRoute { project, route_id } => {
+                library(LibraryKind::Route, Some(route_id), Some(project))
+            }
+            Self::Skills => library(LibraryKind::Skill, None, None),
+            Self::Skill { skill_id, path } if path.is_empty() => {
+                library(LibraryKind::Skill, Some(skill_id), None)
+            }
+            Self::ProjectSkills { project } => library(LibraryKind::Skill, None, Some(project)),
+            Self::ProjectSkill {
+                project,
+                skill_id,
+                path,
+            } if path.is_empty() => library(LibraryKind::Skill, Some(skill_id), Some(project)),
+            Self::Workflows => library(LibraryKind::Workflow, None, None),
+            Self::Workflow { workflow_id } => {
+                library(LibraryKind::Workflow, Some(workflow_id), None)
+            }
+            Self::ProjectWorkflows { project } => {
+                library(LibraryKind::Workflow, None, Some(project))
+            }
+            Self::ProjectWorkflow {
+                project,
+                workflow_id,
+            } => library(LibraryKind::Workflow, Some(workflow_id), Some(project)),
             Self::Projects
             | Self::PackItem { .. }
-            | Self::Skills
             | Self::Skill { .. }
             | Self::Labels
             | Self::Label { .. }
-            | Self::Recipes
-            | Self::Recipe { .. }
-            | Self::Workflows
-            | Self::Workflow { .. }
-            | Self::Routes
-            | Self::Route { .. }
             | Self::RouteHistory { .. }
             | Self::RouteHistoryEntry { .. }
             | Self::WorkspaceEvents
             | Self::WorkspaceEvent { .. }
-            | Self::Responses
-            | Self::Response { .. }
             | Self::ResponseHistory { .. }
             | Self::ResponseHistoryEntry { .. }
-            | Self::Agents
-            | Self::Agent { .. }
-            | Self::Addons
-            | Self::Addon { .. }
-            | Self::Actions
-            | Self::Action { .. }
             | Self::DbTable { .. }
             | Self::DbRow { .. }
             | Self::Dev
@@ -357,12 +445,7 @@ impl CairnResource {
             | Self::ProjectSearch { .. }
             | Self::ProjectReferences { .. }
             | Self::ProjectReference { .. }
-            | Self::ProjectSkills { .. }
             | Self::ProjectSkill { .. }
-            | Self::ProjectRecipes { .. }
-            | Self::ProjectRecipe { .. }
-            | Self::ProjectWorkflows { .. }
-            | Self::ProjectWorkflow { .. }
             | Self::ProjectServices { .. }
             | Self::ProjectService { .. }
             | Self::ProjectServiceStatus { .. }
@@ -370,8 +453,6 @@ impl CairnResource {
             | Self::ProjectPublish { .. }
             | Self::ProjectPublication { .. }
             | Self::ProjectPublicationLegLog { .. }
-            | Self::ProjectRoutes { .. }
-            | Self::ProjectRoute { .. }
             | Self::ProjectRouteHistory { .. }
             | Self::ProjectRouteHistoryEntry { .. }
             | Self::ProjectEvents { .. }
@@ -380,16 +461,8 @@ impl CairnResource {
             | Self::ProjectEventEndpoint { .. }
             | Self::ProjectEventDelivery { .. }
             | Self::ProjectMessage { .. }
-            | Self::ProjectResponses { .. }
-            | Self::ProjectResponse { .. }
             | Self::ProjectResponseHistory { .. }
             | Self::ProjectResponseHistoryEntry { .. }
-            | Self::ProjectAgents { .. }
-            | Self::ProjectAgent { .. }
-            | Self::ProjectAddons { .. }
-            | Self::ProjectAddon { .. }
-            | Self::ProjectActions { .. }
-            | Self::ProjectAction { .. }
             | Self::ProjectImages { .. }
             | Self::ProjectAttachments { .. }
             | Self::ProjectAttachment { .. } => self.read(),
@@ -656,6 +729,18 @@ impl CairnResource {
 
     fn read(&self) -> Surface {
         Surface::Read { uri: self.to_uri() }
+    }
+}
+
+fn library(
+    kind: impl Into<LibrarySurfaceKind>,
+    name: Option<&String>,
+    project: Option<&String>,
+) -> Surface {
+    Surface::Library {
+        kind: kind.into(),
+        name: name.cloned(),
+        project: project.cloned(),
     }
 }
 

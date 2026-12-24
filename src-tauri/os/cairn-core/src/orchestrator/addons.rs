@@ -31,6 +31,8 @@ pub struct AddonConfig {
     owner_models: Option<Vec<AllotmentEntry>>,
     delegate: Option<AddonDelegate>,
     artifact: Option<AddonArtifact>,
+    authored_owner_models: Option<Vec<AllotmentEntry>>,
+    authored_delegate_models: Option<Vec<AllotmentEntry>>,
     owner_models_pinned: bool,
     delegate_models_pinned: bool,
 }
@@ -64,6 +66,8 @@ impl AddonConfig {
             owner_models: file.frontmatter.models,
             delegate: file.frontmatter.delegate,
             artifact: file.frontmatter.artifact,
+            authored_owner_models: file.authored_models.models,
+            authored_delegate_models: file.authored_models.delegate_models,
             owner_models_pinned: file.pin.models.is_some(),
             delegate_models_pinned: file.pin.delegate_models.is_some(),
         }

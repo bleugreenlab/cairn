@@ -1,4 +1,4 @@
-use super::Surface;
+use super::{LibrarySurfaceKind, Surface};
 use crate::samples::every_resource_variant;
 use crate::{delegate_thread_descendant, parse_uri, ThreadHome};
 
@@ -240,6 +240,64 @@ fn each_address_opens_the_view_the_app_has_for_it() {
     ] {
         assert_eq!(surface(uri), expected, "{uri}");
     }
+}
+
+#[test]
+fn library_addresses_open_the_effective_collection_or_item() {
+    for (collection, kind) in [
+        ("actions", LibrarySurfaceKind::Action),
+        ("addons", LibrarySurfaceKind::Addon),
+        ("agents", LibrarySurfaceKind::Agent),
+        ("recipes", LibrarySurfaceKind::Recipe),
+        ("responses", LibrarySurfaceKind::Response),
+        ("routes", LibrarySurfaceKind::Route),
+        ("skills", LibrarySurfaceKind::Skill),
+        ("workflows", LibrarySurfaceKind::Workflow),
+    ] {
+        for project in [None, Some("cairn")] {
+            let base = match project {
+                Some(project) => format!("cairn://p/{project}/{collection}"),
+                None => format!("cairn://{collection}"),
+            };
+            for name in [None, Some("example.id")] {
+                let uri = match name {
+                    Some(name) => format!("{base}/{name}"),
+                    None => base.clone(),
+                };
+                assert_eq!(
+                    surface(&uri),
+                    Surface::Library {
+                        kind,
+                        name: name.map(str::to_owned),
+                        project: project.map(str::to_owned),
+                    },
+                    "{uri}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn library_opening_preserves_exact_source_addresses() {
+    for uri in [
+        "cairn://skills/example/references/guide.md",
+        "cairn://p/cairn/skills/example/references/guide.md",
+        "cairn://routes/example/history",
+        "cairn://routes/example/history/1",
+        "cairn://p/cairn/responses/example/history",
+        "cairn://p/cairn/responses/example/history/1",
+        "cairn://packs/core/agents/agent",
+    ] {
+        assert_eq!(surface(uri), read(uri), "{uri}");
+    }
+    assert_eq!(surface("cairn://packs"), Surface::Packs { pack: None });
+    assert_eq!(
+        surface("cairn://packs/core"),
+        Surface::Packs {
+            pack: Some("core".into())
+        }
+    );
 }
 
 #[test]

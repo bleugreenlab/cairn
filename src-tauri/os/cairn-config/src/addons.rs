@@ -25,6 +25,7 @@ pub struct FileAddon {
     pub origin: Origin,
     pub file_path: PathBuf,
     pub pin: AddonPin,
+    pub authored_models: AddonPin,
     revision: String,
 }
 
@@ -162,6 +163,13 @@ pub fn parse_addon(id: &str, content: &str, origin: Origin) -> Result<FileAddon,
             .map_err(|error| format!("Invalid artifact.schema: {error}"))?;
     }
 
+    let authored_models = AddonPin {
+        models: frontmatter.models.clone(),
+        delegate_models: frontmatter
+            .delegate
+            .as_ref()
+            .and_then(|delegate| delegate.models.clone()),
+    };
     Ok(FileAddon {
         id: id.to_owned(),
         frontmatter,
@@ -169,6 +177,7 @@ pub fn parse_addon(id: &str, content: &str, origin: Origin) -> Result<FileAddon,
         origin,
         file_path: PathBuf::new(),
         pin: AddonPin::default(),
+        authored_models,
         revision: hex::encode(Sha256::digest(content.as_bytes())),
     })
 }
