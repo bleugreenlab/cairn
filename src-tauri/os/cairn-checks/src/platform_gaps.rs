@@ -137,6 +137,13 @@ fn relative<'a>(file: &'a str, dir: &str) -> &'a str {
 
 const ROOT_DIRS: [&str; 4] = ["tests", "examples", "benches", "src/bin"];
 
+fn is_target_root(rel: &str) -> bool {
+    match rel.split_once('/') {
+        Some((_, rest)) => rest == "main.rs",
+        None => rel.ends_with(".rs"),
+    }
+}
+
 pub fn crate_roots(
     files: &[&str],
     exists: &dyn Fn(&str) -> bool,
@@ -162,8 +169,11 @@ pub fn crate_roots(
         let rel = relative(file, dir);
         for root_dir in ROOT_DIRS {
             if rel.starts_with(&format!("{root_dir}/")) {
-                for root in list(&under(dir, root_dir)) {
-                    push(root, dir);
+                let root_dir = under(dir, root_dir);
+                for root in list(&root_dir) {
+                    if is_target_root(relative(&root, &root_dir)) {
+                        push(root, dir);
+                    }
                 }
             }
         }
@@ -229,10 +239,12 @@ pub struct GatedHit {
     pub module: String,
     pub tests: bool,
     pub root: RootKind,
+    pub root_selects_tests: bool,
     pub test_path: String,
 }
 
 pub fn gated_hits(changed: &[ChangedLines], spans: &[GatedSpan], root: RootKind) -> Vec<GatedHit> {
+    let root_selects_tests = spans.iter().any(GatedSpan::selects_tests);
     let mut hits = Vec::new();
     for (file, ranges) in changed {
         for span in spans {
@@ -248,6 +260,7 @@ pub fn gated_hits(changed: &[ChangedLines], spans: &[GatedSpan], root: RootKind)
                     module: span.path.clone(),
                     tests: span.contains_tests,
                     root,
+                    root_selects_tests,
                     test_path: match span.kind {
                         cairn_cfg_gates::SpanKind::Module => format!("{}::", span.path),
                         _ => span.path.clone(),
@@ -265,6 +278,7 @@ fn runs_any_tests(check: &CheckCommand) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TestSelection {
+    os_gated: bool,
     lib_only: bool,
     filters: Vec<String>,
 }
@@ -293,17 +307,24 @@ impl TestSelection {
             None => Vec::new(),
         };
         Some(Self {
-            lib_only: os_gated || words.contains(&"--lib"),
+            os_gated,
+            lib_only: words.contains(&"--lib"),
             filters,
         })
     }
 
-    fn compiles(&self, root: RootKind) -> bool {
-        root == RootKind::Lib || (!self.lib_only && matches!(root, RootKind::Bin | RootKind::Test))
+    fn compiles(&self, root: RootKind, root_selects_tests: bool) -> bool {
+        match root {
+            RootKind::Lib => true,
+            RootKind::Test if self.os_gated => root_selects_tests,
+            RootKind::Bin if self.os_gated => false,
+            RootKind::Bin | RootKind::Test => !self.lib_only,
+            RootKind::Other => false,
+        }
     }
 
-    fn runs(&self, root: RootKind, test_path: &str) -> bool {
-        self.compiles(root)
+    fn runs(&self, root: RootKind, root_selects_tests: bool, test_path: &str) -> bool {
+        self.compiles(root, root_selects_tests)
             && (self.filters.is_empty()
                 || self
                     .filters
@@ -401,15 +422,18 @@ pub fn platform_gaps(
                     .into_iter()
                     .filter(|lane| {
                         checks.get(lane).is_some_and(|check| !runs_any_tests(check))
-                            || selection(lane).is_some_and(|selection| selection.compiles(hit.root))
+                            || selection(lane).is_some_and(|selection| {
+                                selection.compiles(hit.root, hit.root_selects_tests)
+                            })
                     })
                     .collect();
             let runners: Vec<String> = if hit.tests {
                 lanes
                     .iter()
                     .filter(|lane| {
-                        selection(lane)
-                            .is_some_and(|selection| selection.runs(hit.root, &hit.test_path))
+                        selection(lane).is_some_and(|selection| {
+                            selection.runs(hit.root, hit.root_selects_tests, &hit.test_path)
+                        })
                     })
                     .cloned()
                     .collect()

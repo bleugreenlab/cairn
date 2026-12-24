@@ -125,6 +125,12 @@ fn tree() -> BTreeMap<String, String> {
         ),
         ("c/tests/fixtures/win.rs", "pub fn f() {}\n"),
         ("c/tests/mac.rs", MAC_TEST),
+        ("c/tests/split/main.rs", "mod services;\n"),
+        ("c/tests/split/services.rs", MAC_TEST),
+        (
+            "c/tests/helper.rs",
+            "#[cfg(target_os = \"macos\")]\nfn helper() {\n    work();\n}\n",
+        ),
         ("c/src/bin/tool.rs", MAC_TEST),
         ("w/Cargo.toml", "[package]\nname = \"w\"\n"),
         ("w/src/lib.rs", W_LIB),
@@ -147,10 +153,7 @@ fn gaps_of(patch: &str) -> Vec<PlatformGap> {
         let prefix = format!("{dir}/");
         files
             .keys()
-            .filter(|path| {
-                path.strip_prefix(&prefix)
-                    .is_some_and(|name| name.ends_with(".rs") && !name.contains('/'))
-            })
+            .filter(|path| path.starts_with(&prefix))
             .cloned()
             .collect()
     };
@@ -272,23 +275,33 @@ fn one_lane_answering_part_of_a_gap_leaves_the_files_it_does_not_cover_named() {
 }
 
 #[test]
-fn a_lib_only_test_lane_answers_a_lib_test_but_not_an_integration_or_bin_test() {
-    let lib = gaps_of(&patch("c/src/consumer.rs", 1));
-    assert_eq!(lib[0].files[0].runners, ["macos-tests"]);
-    for target in ["c/tests/mac.rs", "c/src/bin/tool.rs"] {
-        let mut gaps = gaps_of(&patch(target, 4));
+fn an_os_gated_lane_answers_a_lib_or_integration_test_but_not_a_bin_test_or_a_testless_target() {
+    for (target, line, module, answered) in [
+        ("c/src/consumer.rs", 1, "consumer", true),
+        ("c/tests/mac.rs", 4, "mac_target_test", true),
+        (
+            "c/tests/split/services.rs",
+            4,
+            "services::mac_target_test",
+            true,
+        ),
+        ("c/src/bin/tool.rs", 4, "mac_target_test", false),
+        ("c/tests/helper.rs", 3, "helper", false),
+    ] {
+        let mut gaps = gaps_of(&patch(target, line));
         assert_eq!(gaps.len(), 1, "{target}");
         let file = &gaps[0].files[0];
-        assert_eq!(file.module, "mac_target_test", "{target}");
-        assert!(file.tests, "{target}");
-        assert!(file.runners.is_empty(), "{target}: {:?}", file.runners);
-        assert!(
-            !file.lanes.contains(&"macos-tests".to_string()),
+        assert_eq!(file.module, module, "{target}");
+        assert_eq!(file.tests, module != "helper", "{target}");
+        assert_eq!(!file.runners.is_empty(), answered, "{target}");
+        assert_eq!(
+            file.lanes.contains(&"macos-tests".to_string()),
+            answered,
             "{target}: {:?}",
             file.lanes
         );
         gaps[0].answer(&|lane| lane == "macos-tests");
-        assert!(!gaps[0].answered, "{target}");
+        assert_eq!(gaps[0].answered, answered, "{target}");
     }
 }
 
@@ -317,11 +330,12 @@ fn a_test_selection_reads_the_targets_and_names_a_lane_runs() {
         "macos",
     )
     .unwrap();
-    assert!(gated.runs(RootKind::Lib, "rebuilds::consumer::"));
-    assert!(!gated.compiles(RootKind::Test) && !gated.compiles(RootKind::Bin));
+    assert!(gated.runs(RootKind::Lib, true, "rebuilds::consumer::"));
+    assert!(gated.runs(RootKind::Test, true, "t") && !gated.compiles(RootKind::Test, false));
+    assert!(!gated.compiles(RootKind::Bin, true));
     let whole = TestSelection::of(&lane("bun run test:rust suite -p c"), "c", "macos").unwrap();
-    assert!(whole.runs(RootKind::Test, "t") && whole.runs(RootKind::Bin, "t"));
-    assert!(!whole.compiles(RootKind::Other));
+    assert!(whole.runs(RootKind::Test, true, "t") && whole.runs(RootKind::Bin, true, "t"));
+    assert!(!whole.compiles(RootKind::Other, true));
     let named = TestSelection::of(
         &lane("bun run test:rust suite -p c --lib -- a:: --nocapture"),
         "c",
@@ -329,8 +343,8 @@ fn a_test_selection_reads_the_targets_and_names_a_lane_runs() {
     )
     .unwrap();
     assert_eq!(named.filters, ["a::"]);
-    assert!(named.runs(RootKind::Lib, "x::a::t"));
-    assert!(!named.runs(RootKind::Lib, "b::t"));
+    assert!(named.runs(RootKind::Lib, true, "x::a::t"));
+    assert!(!named.runs(RootKind::Lib, true, "b::t"));
     assert_eq!(
         TestSelection::of(&lane("cargo check -p c"), "c", "macos"),
         None
@@ -434,7 +448,13 @@ fn crate_roots_are_the_nearest_crates_roots_and_every_root_beside_a_changed_test
     let exists =
         |path: &str| ["Cargo.toml", "src/lib.rs", "x/Cargo.toml", "x/src/main.rs"].contains(&path);
     let list = |dir: &str| match dir {
-        "x/tests" => strings(&["x/tests/a.rs", "x/tests/b.rs"]),
+        "x/tests" => strings(&[
+            "x/tests/a.rs",
+            "x/tests/b/helper.rs",
+            "x/tests/b/main.rs",
+            "x/tests/b/deep/main.rs",
+            "x/tests/data.json",
+        ]),
         _ => Vec::new(),
     };
     let roots = crate_roots(
@@ -451,7 +471,7 @@ fn crate_roots_are_the_nearest_crates_roots_and_every_root_beside_a_changed_test
         [
             ("x/src/main.rs", RootKind::Bin),
             ("x/tests/a.rs", RootKind::Test),
-            ("x/tests/b.rs", RootKind::Test),
+            ("x/tests/b/main.rs", RootKind::Test),
             ("src/lib.rs", RootKind::Lib)
         ]
     );

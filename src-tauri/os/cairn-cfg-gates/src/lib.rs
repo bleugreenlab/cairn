@@ -1034,6 +1034,7 @@ pub fn nextest_filterset(spans: &[GatedSpan]) -> String {
         .iter()
         .filter(|span| span.selects_tests())
         .map(|span| match span.kind {
+            SpanKind::Module if span.path.is_empty() => "all()".to_string(),
             SpanKind::Module => format!("test(/^{}::/)", span.path),
             _ => format!("test(={})", span.path),
         })

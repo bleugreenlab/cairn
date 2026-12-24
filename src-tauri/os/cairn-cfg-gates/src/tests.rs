@@ -152,6 +152,16 @@ fn the_filterset_selects_modules_by_prefix_and_tests_by_name() {
 }
 
 #[test]
+fn a_target_gated_at_its_root_selects_all_its_tests() {
+    let files = crate_of(&[(
+        "lib.rs",
+        "#![cfg(target_os = \"macos\")]\n#[test]\nfn t() {}",
+    )]);
+    let spans = spans_in(&files, "macos").unwrap();
+    assert_eq!(nextest_filterset(&spans), "all()");
+}
+
+#[test]
 fn spans_cover_gated_items_impl_members_and_whole_module_files() {
     let files = crate_of(&[
         (
@@ -425,11 +435,12 @@ fn coverage_findings(
 }
 
 fn walked_selection(
+    root: &str,
     files: &BTreeMap<String, String>,
     os: &str,
 ) -> (Vec<GatedSpan>, BTreeSet<String>) {
     let read = Mutex::new(BTreeSet::new());
-    let spans = gated_spans("lib.rs", os, &|path: &str| {
+    let spans = gated_spans(root, os, &|path: &str| {
         let source = files.get(path).cloned();
         if source.is_some() {
             read.lock().unwrap().insert(path.to_string());
@@ -449,7 +460,7 @@ fn walked_selection(
 #[test]
 fn the_audit_passes_the_fixtures_own_selection() {
     let files = crate_of(FIXTURE);
-    let (spans, walked) = walked_selection(&files, "macos");
+    let (spans, walked) = walked_selection("lib.rs", &files, "macos");
     assert_eq!(
         coverage_findings(&files, "macos", &spans, &walked),
         Vec::<String>::new()
@@ -463,7 +474,7 @@ fn the_audit_names_a_missed_module_and_a_vanished_entry() {
         .get_mut("lib.rs")
         .unwrap()
         .push_str("\nsome_macro! {\n    #[cfg(target_os = \"macos\")]\n    mod hidden;\n}");
-    let (spans, walked) = walked_selection(&files, "macos");
+    let (spans, walked) = walked_selection("lib.rs", &files, "macos");
     let mut selection: Vec<GatedSpan> = spans
         .into_iter()
         .filter(|span| span.path != "dir_mod::child::leaf")
@@ -508,7 +519,7 @@ fn read_tree(root: &std::path::Path) -> BTreeMap<String, String> {
 fn cairn_cores_macos_gated_tests_are_found_and_nothing_gated_is_missed() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cairn-core/src");
     let files = read_tree(&src);
-    let (spans, walked) = walked_selection(&files, "macos");
+    let (spans, walked) = walked_selection("lib.rs", &files, "macos");
     let selected = selection(&spans);
     assert!(selected.contains(&"module:rebuilds::consumer".to_string()));
     assert!(!selected.iter().any(|entry| entry == "module:rebuilds"));
@@ -516,6 +527,28 @@ fn cairn_cores_macos_gated_tests_are_found_and_nothing_gated_is_missed() {
         coverage_findings(&files, "macos", &spans, &walked),
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn cairn_cores_integration_targets_miss_no_macos_gated_test() {
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cairn-core/tests");
+    let mut targets = 0;
+    for entry in std::fs::read_dir(&tests).unwrap() {
+        let dir = entry.unwrap().path();
+        if !dir.join("main.rs").is_file() {
+            continue;
+        }
+        targets += 1;
+        let files = read_tree(&dir);
+        let (spans, walked) = walked_selection("main.rs", &files, "macos");
+        assert_eq!(
+            coverage_findings(&files, "macos", &spans, &walked),
+            Vec::<String>::new(),
+            "{}",
+            dir.display()
+        );
+    }
+    assert!(targets > 0);
 }
 
 const PLATFORM_FILE: &str = r#"use std::path::Path;

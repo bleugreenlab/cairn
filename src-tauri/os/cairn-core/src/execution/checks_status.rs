@@ -1494,10 +1494,7 @@ pub(crate) async fn platform_gaps_at(
             entries
                 .iter()
                 .map(|(path, _)| path)
-                .filter(|path| {
-                    path.strip_prefix(&prefix)
-                        .is_some_and(|name| name.ends_with(".rs") && !name.contains('/'))
-                })
+                .filter(|path| path.starts_with(&prefix))
                 .cloned()
                 .collect()
         };

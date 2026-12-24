@@ -1271,14 +1271,15 @@ checks:
   #
   # macOS: the lib tests of cairn-procmem (the Darwin census), cairn-sandbox
   # (the Seatbelt profile) and cairn-common (launchd, process identity), and
-  # the macOS-gated lib tests of cairn-core (including the operator's
-  # self-rebuild path). The --os-gated argument selects those
+  # the macOS-gated tests of cairn-core's lib and integration targets (including
+  # the operator's self-rebuild path). The --os-gated argument selects those
   # mechanically each run: every module and #[test] fn whose cfg requires
-  # target_os = "macos" (the cairn-cfg-gates walk, held by its tests). A Linux
-  # verdict does not speak for them. Measured 12-11:
-  # 665 s on bgsrv-mac and 669 s on bginf-studio, 1,029 tests, against 49 s and
-  # 54 s for the three crates alone; about 11 minutes of either is compiling
-  # cairn-core's lib test binary, which no other main lane builds on macOS.
+  # target_os = "macos" (the cairn-cfg-gates walk, held by its tests), building
+  # only the integration targets that hold one. A Linux verdict does not speak
+  # for them. Measured 12-24 on bginf-studio: 883 s, 1,322 tests, all but
+  # about 15 s of it compiling. The three crates alone took about 50 s (12-11);
+  # the rest is cairn-core's test binaries, which no other main lane builds on
+  # macOS.
   macos-tests:
     command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast --os-gated macos:cairn-core
     executor:
