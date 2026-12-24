@@ -509,7 +509,9 @@ fn start_leased_call(
             lease_seconds: CALL_LEASE_SECONDS,
             still_current: None,
         });
-    if let Err(error) = start_call_run_now(orch, &prepared) {
+    let started = check_leased_call_can_start(orch, &prepared.run_id)
+        .and_then(|()| start_call_run_now(orch, &prepared));
+    if let Err(error) = started {
         let _ = transition("starting", "failed");
         crate::orchestrator::lifecycle::fail_run(
             orch,
@@ -523,6 +525,23 @@ fn start_leased_call(
         return Err("runtime admission lease was replaced during call start".into());
     }
     Ok(())
+}
+
+fn check_leased_call_can_start(orch: &Orchestrator, run_id: &str) -> Result<(), String> {
+    let status = run_db_borrowed(async {
+        let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        db.query_opt_text("SELECT status FROM runs WHERE id=?1", (run_id.to_string(),))
+            .await
+            .map_err(|error| error.to_string())
+    })?;
+    match status.as_deref() {
+        Some("starting") => Ok(()),
+        Some("live") => Err("call was interrupted by a restart after it was marked live".into()),
+        Some(status) => Err(format!("call run cannot start from status {status}")),
+        None => Err(format!("call run {run_id} has no readable status")),
+    }
 }
 
 fn admission_backend_name(prepared: &PreparedCallRun) -> Option<String> {
@@ -2081,6 +2100,47 @@ mod restart_call_tests {
         .await
         .ok()
         .flatten()
+    }
+
+    #[tokio::test]
+    async fn a_requeued_live_call_fails_without_sending_and_a_starting_call_sends_once() {
+        let (orch, db) = orch_with_db().await;
+        let (prompts, _, _backend) =
+            crate::runs::queries::restart_resume_tests::install_recording_backend(&orch);
+        seed_call_project(&db).await;
+        seed_call_admission(&db, "interrupted", "live", "queued", None, 1).await;
+        seed_call_admission(&db, "fresh", "starting", "queued", None, 2).await;
+
+        let start_next = || {
+            let lease = lease_next_call(&orch, "claude-cli", None).unwrap().unwrap();
+            let prepared = prepared_call_for(&orch, &lease.request_id).unwrap();
+            start_leased_call(&orch, lease, prepared)
+        };
+
+        let reason = "call was interrupted by a restart after it was marked live";
+        assert_eq!(start_next().unwrap_err(), reason);
+        assert!(prompts.lock().unwrap().is_empty());
+        assert_eq!(admission_state(&db, "interrupted").await, "failed");
+        assert_eq!(
+            run_status_now(&db, "interrupted").await.as_deref(),
+            Some("crashed")
+        );
+        assert_eq!(
+            db.query_opt_text("SELECT exit_reason FROM runs WHERE id='interrupted'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(format!("call start failed: {reason}").as_str())
+        );
+
+        start_next().unwrap();
+        {
+            let prompts = prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert!(prompts[0].contains("do the thing"));
+        }
+        assert_eq!(admission_state(&db, "fresh").await, "active");
+        assert_eq!(run_status_now(&db, "fresh").await.as_deref(), Some("live"));
     }
 
     #[tokio::test]

@@ -54,13 +54,13 @@ pub(in crate::backends) fn transition_run_to_live(
     let emit_db = db.clone();
     let run_id = run_id.to_string();
     let emit_run_id = run_id.clone();
-    let _job_id = run_backend_db(backend_name, async move {
+    let transitioned = run_backend_db(backend_name, async move {
         db.write(|conn| {
             let run_id = run_id.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT status, job_id
+                        "SELECT status
                          FROM runs
                          WHERE id = ?1",
                         params![run_id.as_str()],
@@ -73,13 +73,15 @@ pub(in crate::backends) fn transition_run_to_live(
                 let current = row
                     .opt_text(0)?
                     .ok_or_else(|| DbError::internal(format!("run {} has no status", run_id)))?;
-                let job_id = row.opt_text(1)?;
                 let from: RunStatus = current.parse().map_err(|_| {
                     DbError::internal(format!(
                         "unparseable run status for {}: {}",
                         run_id, current
                     ))
                 })?;
+                if from == RunStatus::Live {
+                    return Ok(false);
+                }
                 if !matches!(from, RunStatus::Starting) {
                     return Err(DbError::internal(format!(
                         "run transition not allowed: {} -> {}",
@@ -98,12 +100,15 @@ pub(in crate::backends) fn transition_run_to_live(
                     params![live.as_str(), now, run_id.as_str()],
                 )
                 .await?;
-                Ok(job_id)
+                Ok(true)
             })
         })
         .await
         .map_err(|e| e.to_string())
     })?;
+    if !transitioned {
+        return Ok(());
+    }
     let change = run_backend_db(backend_name, async move {
         Ok(crate::notify::run_db_change_for_id(&emit_db, &emit_run_id, "update").await)
     })?;

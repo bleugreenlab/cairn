@@ -3569,8 +3569,18 @@ mod tests {
         install_replacement(&db, "op-native", "run-next", &native(boot)).await;
         install_replacement(&db, "op-restarted", "run-restarted", &native(boot - 1)).await;
 
+        db.execute("UPDATE runs SET started_at = 1 WHERE id = 'run-next'", ())
+            .await
+            .unwrap();
         let before = requests.lock().unwrap().len();
+        let launch_began_at = chrono::Utc::now().timestamp();
         start("run-next", "session-next", CORRECTED).await.unwrap();
+        let started_at = db
+            .query_opt_i64("SELECT started_at FROM runs WHERE id = 'run-next'", ())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!((launch_began_at..=chrono::Utc::now().timestamp()).contains(&started_at));
         let first = sent_from(before);
         assert_eq!(
             methods(&first),
@@ -3582,8 +3592,17 @@ mod tests {
         assert_eq!(rows("turn-op-native", "system:session_boundary").await, 1);
         assert_eq!(rows("turn-op-native", "user:seed").await, 0);
 
+        db.execute("UPDATE runs SET started_at = 1 WHERE id = 'run-next'", ())
+            .await
+            .unwrap();
         let before = requests.lock().unwrap().len();
         start("run-next", "session-next", CORRECTED).await.unwrap();
+        assert_eq!(
+            db.query_opt_i64("SELECT started_at FROM runs WHERE id = 'run-next'", ())
+                .await
+                .unwrap(),
+            Some(1)
+        );
         let retried = sent_from(before);
         assert_eq!(
             methods(&retried),

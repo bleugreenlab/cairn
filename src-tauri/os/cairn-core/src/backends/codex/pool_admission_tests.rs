@@ -154,6 +154,14 @@ async fn a_pooled_native_replacement_resumes_once_then_starts_seeded() {
     );
     assert_eq!(native_token(&orch).await, Some(format!("{boot}:run-pool")));
     stop_run_pool(&orch).await;
+    orch.db
+        .local
+        .execute(
+            "UPDATE runs SET status='starting', started_at=NULL, exited_at=NULL, exit_reason=NULL WHERE id='run-pool'",
+            (),
+        )
+        .await
+        .unwrap();
 
     let before = scripted.sent_to(0).len();
     let retried = corrected(&orch).await;
