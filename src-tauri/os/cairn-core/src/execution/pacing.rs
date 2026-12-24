@@ -23,7 +23,8 @@ pub const LATE_SLICE_SECS: i64 = 6 * 3600;
 // replacement moves it by days.
 pub const SAME_WINDOW_SECS: i64 = 3600;
 pub const RETRY_AFTER_SECS: i64 = 15 * 60;
-const WEEK_MINS: i32 = 7 * 24 * 60;
+#[doc(hidden)]
+pub const WEEK_MINS: i32 = 7 * 24 * 60;
 
 pub fn is_paced_shape(snapshot: &ExecutionSnapshot) -> Option<String> {
     let nodes = &snapshot.recipe.nodes;
@@ -906,7 +907,8 @@ fn new_grant_id() -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Admitted {
+#[doc(hidden)]
+pub enum Admitted {
     Seat,
     Unlisted,
     Unseated,
@@ -1079,7 +1081,8 @@ async fn stamp(db: &LocalDb, turn_id: &str, grant_id: &str) -> Result<(), String
     Ok(())
 }
 
-pub(crate) async fn fence_continuation(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
+#[doc(hidden)]
+pub async fn fence_continuation(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -1147,7 +1150,3 @@ pub async fn refuse_paced_actor(orch: &Orchestrator, run_id: Option<&str>) -> Re
 }
 
 pub const PUBLICATION_REFUSED: &str = "This turn runs paced above the run queue's seats (tenet 1533), and paced work never publishes. Commit to the branch and report; publishing a pull request needs an ordinary shipping execution.";
-
-#[cfg(test)]
-#[path = "pacing_tests.rs"]
-mod tests;

@@ -10,7 +10,8 @@ pub struct CheckExecResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unapplied_changes: Vec<String>,
     #[serde(skip)]
-    pub(crate) publication: Option<crate::fleet::PublicationCoordination>,
+    #[doc(hidden)]
+    pub publication: Option<crate::fleet::PublicationCoordination>,
 }
 
 pub fn check_stream_id(tool_use_id: &str, index: usize) -> String {

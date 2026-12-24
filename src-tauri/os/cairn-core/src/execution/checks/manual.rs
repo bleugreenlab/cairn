@@ -1196,7 +1196,8 @@ pub(super) fn base_relative_transport_for(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn manual_check_batch_item(
+#[doc(hidden)]
+pub fn manual_check_batch_item(
     check_name: &str,
     input_hash: &str,
     check: &CheckCommand,

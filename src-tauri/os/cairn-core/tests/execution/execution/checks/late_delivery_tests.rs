@@ -1,5 +1,5 @@
-use super::write_wave::deliver_late_write_check_summary;
-use crate::orchestrator::Orchestrator;
+use cairn_core::execution::checks::write_wave::deliver_late_write_check_summary;
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
@@ -35,7 +35,7 @@ async fn orchestrator_with_recipient(temp: &TempDir) -> Orchestrator {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         temp.path().to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build()
 }
@@ -123,7 +123,7 @@ async fn summaries_for_two_commits_can_be_told_apart() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_superseded_failure_survives_a_newer_wave_cancelled_without_a_verdict() {
-    use crate::execution::late_write_checks::LaneVerdict;
+    use cairn_checks::late_write_checks::LaneVerdict;
     let temp = TempDir::new().unwrap();
     let orch = orchestrator_with_recipient(&temp).await;
     let a = Arc::new(orch.late_write_checks.open(JOB, "toolu_a"));

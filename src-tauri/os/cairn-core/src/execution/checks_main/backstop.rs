@@ -1,6 +1,7 @@
 use super::*;
 
-pub(crate) const BACKSTOP_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
+#[doc(hidden)]
+pub const BACKSTOP_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(60);
 const MAX_WAIT: Duration = Duration::from_secs(5 * 60);
 
@@ -33,7 +34,8 @@ async fn deadline(db: &LocalDb, initial: i64) -> Result<i64, String> {
         .ok_or_else(|| "the stored backstop deadline vanished".to_string())
 }
 
-async fn set_deadline(db: &LocalDb, due: i64) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn set_deadline(db: &LocalDb, due: i64) -> Result<(), String> {
     let updated = db
         .execute(
             "UPDATE main_cadence_backstop SET next_due_unix_ms = ?1 WHERE id = 1",
@@ -48,13 +50,15 @@ async fn set_deadline(db: &LocalDb, due: i64) -> Result<(), String> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Step {
+#[doc(hidden)]
+pub enum Step {
     Wait(Duration),
     Swept,
     Unrecorded { next: i64, error: String },
 }
 
-pub(super) async fn step<F, Fut>(db: &LocalDb, now_ms: i64, sweep: F) -> Result<Step, String>
+#[doc(hidden)]
+pub async fn step<F, Fut>(db: &LocalDb, now_ms: i64, sweep: F) -> Result<Step, String>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
@@ -75,7 +79,8 @@ where
     })
 }
 
-pub(super) async fn schedule<C, S, Fut, R, Written>(
+#[doc(hidden)]
+pub async fn schedule<C, S, Fut, R, Written>(
     db: &LocalDb,
     clock: C,
     sweep: S,
@@ -131,7 +136,8 @@ pub(super) async fn schedule<C, S, Fut, R, Written>(
     }
 }
 
-pub(crate) async fn start(orch: &Orchestrator) {
+#[doc(hidden)]
+pub async fn start(orch: &Orchestrator) {
     let db = &orch.db.local;
     loop {
         let stored = tokio::select! {
@@ -185,6 +191,3 @@ pub(crate) fn wired(orch: &Orchestrator) -> bool {
             .as_ref()
             .is_some_and(|loop_| !loop_.is_finished())
 }
-
-#[cfg(test)]
-mod tests;

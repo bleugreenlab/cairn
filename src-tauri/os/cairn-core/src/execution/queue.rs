@@ -1889,7 +1889,8 @@ pub(crate) async fn publish_prepared_admission(
     .map(|_| ())
 }
 
-pub(crate) async fn displacement_boundary(
+#[doc(hidden)]
+pub async fn displacement_boundary(
     orch: &Orchestrator,
     execution_id: &str,
 ) -> Result<(tokio::sync::MutexGuard<'static, ()>, Option<(String, bool)>), String> {
@@ -1914,7 +1915,8 @@ pub(crate) async fn displacement_boundary(
     Ok((guard, boundary))
 }
 
-pub(crate) async fn paced_delivery_fence(
+#[doc(hidden)]
+pub async fn paced_delivery_fence(
     orch: &Orchestrator,
     execution_id: &str,
     job_id: &str,
@@ -1927,7 +1929,8 @@ pub(crate) async fn paced_delivery_fence(
 
 // WHY: lock order: the caller holds the job's launch lock, taken before the
 // queue lock everywhere.
-pub(crate) fn claim_under_queue<T: Send>(
+#[doc(hidden)]
+pub fn claim_under_queue<T: Send>(
     orch: &Orchestrator,
     execution_id: &str,
     job_id: &str,
@@ -2877,10 +2880,6 @@ async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts
 #[cfg(test)]
 #[path = "queue_tests.rs"]
 pub(crate) mod tests;
-
-#[cfg(test)]
-#[path = "queue_bootstrap_tests.rs"]
-mod bootstrap_tests;
 
 #[derive(Debug, Clone)]
 pub struct PlacementSnapshot {

@@ -1,6 +1,11 @@
-use super::*;
-use crate::runs::publication::testing::{orchestrator, straddle, Straddle, FEATURE_JOB};
+use cairn_core::execution::checks::write_wave::{
+    fold_fixer_delta, format_unpublished_fixes, FixerFold, FixerFoldFailure,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::runs::publication::testing::{orchestrator, straddle, Straddle, FEATURE_JOB};
 use cairn_core_base::jj::tests::{git, git_stdout};
+use cairn_core_base::run_context::RunContext;
+use std::path::Path;
 
 fn add_origin(fx: &Straddle, origin: &Path) {
     git(
@@ -34,7 +39,10 @@ async fn open_pull_request(orch: &Orchestrator) {
         .unwrap();
 }
 
-async fn fold(orch: &Orchestrator, fx: &Straddle) -> crate::runs::publication::PublishedSlotDelta {
+async fn fold(
+    orch: &Orchestrator,
+    fx: &Straddle,
+) -> cairn_core::runs::publication::PublishedSlotDelta {
     let run_context = RunContext {
         run_id: "run-feature".into(),
         job_id: FEATURE_JOB.into(),

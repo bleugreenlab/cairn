@@ -1,4 +1,5 @@
-pub(crate) mod backstop;
+#[doc(hidden)]
+pub mod backstop;
 mod bouts;
 pub mod config_publication;
 mod corroboration;
@@ -64,12 +65,14 @@ pub(crate) fn cadence_owner(project_id: &str) -> String {
     format!("main:{project_id}")
 }
 
-fn now_ms() -> i64 {
+#[doc(hidden)]
+pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Trigger {
+#[doc(hidden)]
+pub enum Trigger {
     ScheduledBackstop,
     Heartbeat,
     Startup,
@@ -79,7 +82,8 @@ pub(crate) enum Trigger {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Reason {
+#[doc(hidden)]
+pub struct Reason {
     pub(crate) trigger: Trigger,
     pub(crate) independent: bool,
 }
@@ -305,7 +309,8 @@ pub fn render_outcome_line(outcome: &LaneOutcome, now_ms: i64) -> String {
 }
 
 #[derive(Default)]
-pub(crate) struct CadenceSlots {
+#[doc(hidden)]
+pub struct CadenceSlots {
     arming: HashMap<String, Arming>,
     lanes: HashMap<(String, LaneKey), LaneRun>,
     debts: HashSet<cairn_fleet::purpose::PurposeKey>,
@@ -318,7 +323,7 @@ pub(crate) struct CadenceSlots {
     filing_notices: HashMap<String, i64>,
     bouts: bouts::Bouts,
     origin_observed: bool,
-    backstop: Option<tokio::task::JoinHandle<()>>,
+    pub backstop: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl CadenceSlots {
@@ -662,7 +667,8 @@ impl CadenceSlots {
         }
     }
 
-    fn in_flight(&self, project_id: &str) -> Option<InFlight> {
+    #[doc(hidden)]
+    pub fn in_flight(&self, project_id: &str) -> Option<InFlight> {
         let resolving = self
             .arming
             .get(project_id)
@@ -971,7 +977,8 @@ pub(crate) async fn spawn_all_current(orch: &Orchestrator, reason: impl Into<Rea
     }
 }
 
-async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), String> {
     let mut failures = Vec::new();
     for db in orch.db.all_dbs().await {
         incident_sources::retry(orch, &db).await;

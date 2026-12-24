@@ -21,7 +21,8 @@ pub(crate) use turn_end_tail::{
 };
 #[cfg(test)]
 pub(crate) use watchdog_recovery::test_hooks;
-mod unanswered_calls;
+#[doc(hidden)]
+pub mod unanswered_calls;
 #[cfg(test)]
 mod unanswered_calls_tests;
 mod unowned_running;
@@ -114,7 +115,7 @@ pub(crate) use unanswered_calls::{
 #[cfg(test)]
 pub(crate) use unanswered_calls::{
     lost_call_answer, pending_tool_result_ids, process_end_opening, CallEffect, LedgerRow, Loss,
-    LostCallAnswer, RECORDED_CALLS_SQL,
+    LostCallAnswer,
 };
 #[cfg(test)]
 pub(crate) use unowned_running::UNOWNED_OWED_SECS;

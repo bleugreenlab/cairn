@@ -1,4 +1,7 @@
-use super::*;
+use cairn_core::execution::queue::{
+    settle, stored_rows, testing, Activity, QueuePlace, QueueState,
+};
+use cairn_core_base::storage::LocalDb;
 use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
 
 const SEAT_MIGRATIONS: [&str; 2] = ["run_queue_seats", "queue_stop_outbox"];
@@ -97,18 +100,18 @@ async fn the_seat_migration_bootstraps_a_full_mixed_line_into_its_legacy_seats()
         "the migration's UPDATE marks every legacy row for the bootstrap"
     );
     testing::seed_stored_status(&db).await;
-    let orch = crate::execution::jobs::lifecycle::testing::test_orchestrator(db);
-    orch.update_settings(crate::models::UpdateSettings {
+    let orch = cairn_core::execution::jobs::lifecycle::testing::test_orchestrator(db);
+    orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(SEATS as i32),
         ..Default::default()
     })
     .unwrap();
     let db = orch.db.local.clone();
     for rank in SEATS + 1..=SEATS + QUEUED {
-        crate::orchestrator::wakes::arm_queue_hold(
+        cairn_core::internal::orchestrator::wakes::arm_queue_hold(
             &db,
             &format!("j-{}", id(rank)),
-            crate::orchestrator::wakes::HoldKind::Launch,
+            cairn_core::internal::orchestrator::wakes::HoldKind::Launch,
             None,
             1,
         )

@@ -668,7 +668,3 @@ edges:
   to: working-notes-1@context-in
   type: context
 "#;
-
-#[cfg(test)]
-#[path = "report_resolution_tests.rs"]
-mod tests;

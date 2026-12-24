@@ -53,16 +53,19 @@ use cairn_platform::stack::off_frame;
 use cairn_vcs::PublicationIdentity;
 
 mod board;
-mod failure;
+#[doc(hidden)]
+pub mod failure;
 pub mod handoff;
-mod manual;
+#[doc(hidden)]
+pub mod manual;
 #[doc(hidden)]
 pub mod planning;
 #[cfg(test)]
 pub(crate) use planning::SUBMISSION_GATES;
 mod render;
 pub mod requests;
-mod write_wave;
+#[doc(hidden)]
+pub mod write_wave;
 
 #[cfg(test)]
 use board::wave_progress;
@@ -104,9 +107,8 @@ pub(crate) use manual::{
 #[cfg(test)]
 use manual::{
     base_relative_transport, base_relative_transport_for, load_manual_run_row,
-    manual_check_batch_item, manual_check_no_verdict, manual_configured_check_result,
-    manual_progress_update, require_snapshot_command, resolve_base_relative_change,
-    resolve_check_contract_at_commit,
+    manual_check_no_verdict, manual_configured_check_result, manual_progress_update,
+    require_snapshot_command, resolve_base_relative_change, resolve_check_contract_at_commit,
 };
 pub use manual::{
     manual_check_cache_context, CheckCapture, CheckMachine, ManualCheckCacheContext,
@@ -179,7 +181,8 @@ pub(crate) use cairn_checks::selection::not_applicable_to_change;
 
 use cairn_checks::failure::attach_executor_provenance;
 
-pub(crate) fn check_transport_env(
+#[doc(hidden)]
+pub fn check_transport_env(
     changed: &[GraphFileChange],
     base_content: Option<String>,
 ) -> Vec<(String, String)> {
@@ -272,9 +275,6 @@ fn write_transport_carries_changed_paths_and_base_content_together() {
         .any(|(key, value)| key == BASE_CONTENT_CONTENT_ENV
             && value == "{\"src-tauri/cairn-exec/src/new_wire.rs\":null}"));
 }
-
-#[cfg(test)]
-mod capture_boundary_tests;
 
 pub(crate) async fn resolve_check_repository(
     orch: &Orchestrator,
@@ -791,7 +791,8 @@ pub struct CheckProducer {
 }
 
 impl CheckProducer {
-    pub(crate) fn new(consumer: CheckConsumer, consumer_ref: impl Into<String>) -> Self {
+    #[doc(hidden)]
+    pub fn new(consumer: CheckConsumer, consumer_ref: impl Into<String>) -> Self {
         Self {
             consumer,
             consumer_ref: consumer_ref.into(),
@@ -918,9 +919,12 @@ pub struct PlannedCheckBatchItem {
     pub avoid_executor_ids: Vec<String>,
 }
 
-pub(crate) type CheckGroupResults = HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>>;
-pub(crate) type CheckGroupUnrecorded = std::collections::HashSet<usize>;
-pub(crate) type CheckGroupCompletion = Arc<
+#[doc(hidden)]
+pub type CheckGroupResults = HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>>;
+#[doc(hidden)]
+pub type CheckGroupUnrecorded = std::collections::HashSet<usize>;
+#[doc(hidden)]
+pub type CheckGroupCompletion = Arc<
     dyn for<'a> Fn(
             &'a CheckGroupResults,
         ) -> futures_util::future::BoxFuture<'a, CheckGroupUnrecorded>
@@ -1506,7 +1510,8 @@ pub struct CheckOutcome {
     pub(crate) cached: bool,
     pub(crate) duration_ms: i64,
     pub(crate) suppressed_after: Option<i64>,
-    pub(crate) recorded: Option<cairn_domain::RecordedCheckObservation>,
+    #[doc(hidden)]
+    pub recorded: Option<cairn_domain::RecordedCheckObservation>,
     pub(crate) not_recorded: Option<String>,
     pub(crate) cancelled: Option<cairn_fleet::execution_lifetime::CancelCause>,
 }
@@ -1776,9 +1781,6 @@ fn unix_time_ms_for_checks() -> u64 {
 mod tests;
 
 #[cfg(test)]
-mod executor_base_content_tests;
-
-#[cfg(test)]
 mod manual_transport_tests;
 
 #[cfg(test)]
@@ -1786,9 +1788,6 @@ mod write_wave_target_tests;
 
 #[cfg(test)]
 mod write_wave_requests_tests;
-
-#[cfg(test)]
-mod late_delivery_tests;
 
 #[cfg(test)]
 #[path = "checks/write_check_stack_headroom_tests.rs"]

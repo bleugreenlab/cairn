@@ -11977,6 +11977,10 @@ pub struct LearnedResourceEstimate {
 /// seat calculation. The runner also wakes at cadence ceilings independently of
 /// reservation time. The executor needs no new field or interpretation: it
 /// receives existing offers and releases for the runner's current decision.
+///
+/// The execution integration tests use existing runner declarations with
+/// wider Rust visibility. The check result's local publication field stays
+/// skipped by serde. No frame, version negotiation, or peer behavior changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 221;
 
 #[cfg(test)]

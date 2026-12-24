@@ -205,7 +205,8 @@ use cairn_fleet::placement_state::CheckDispatchPhase;
 #[cfg(test)]
 use cairn_fleet::placement_state::{CheckCandidateStatus, PinnedPlacement};
 
-pub(crate) type PublicationCoordination = coalescing::PublicationCoordination<CheckConsumerGuard>;
+#[doc(hidden)]
+pub type PublicationCoordination = coalescing::PublicationCoordination<CheckConsumerGuard>;
 pub(crate) type PublicationRole = coalescing::PublicationRole<CheckConsumerGuard>;
 
 #[cfg(test)]

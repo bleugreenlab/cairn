@@ -500,10 +500,8 @@ async fn issue_output_jobs(db: &LocalDb, issue_id: &str) -> Result<Vec<String>, 
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn issue_resource_jobs(
-    db: &LocalDb,
-    issue_id: &str,
-) -> Result<Vec<String>, String> {
+#[doc(hidden)]
+pub async fn issue_resource_jobs(db: &LocalDb, issue_id: &str) -> Result<Vec<String>, String> {
     db.query_all(ISSUE_RESOURCE_JOBS_SQL, (issue_id.to_string(),), |row| {
         row.text(0)
     })
@@ -511,7 +509,8 @@ pub(crate) async fn issue_resource_jobs(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) const ISSUE_RESOURCE_JOBS_SQL: &str = "WITH RECURSIVE seed(id) AS (
+#[doc(hidden)]
+pub const ISSUE_RESOURCE_JOBS_SQL: &str = "WITH RECURSIVE seed(id) AS (
              SELECT id FROM jobs WHERE issue_id=?1
              UNION SELECT j.id FROM jobs source JOIN jobs j
                  ON j.project_id=source.project_id AND j.base_branch=source.branch
@@ -889,7 +888,8 @@ async fn settle_resolution_calls(
     None
 }
 
-pub(crate) const TEARDOWN_GRACE_MS: i64 = 10 * 60 * 1000;
+#[doc(hidden)]
+pub const TEARDOWN_GRACE_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Debug, Default)]
 pub(crate) struct OwedSettlement {
@@ -1181,7 +1181,8 @@ pub(crate) async fn resolved_resource_issues(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) const RESOLVED_RESOURCE_ISSUES_SQL: &str = concat!(
+#[doc(hidden)]
+pub const RESOLVED_RESOURCE_ISSUES_SQL: &str = concat!(
     "WITH RECURSIVE ancestors(id,issue_id,parent_job_id,project_id,base_branch) AS (
              SELECT id,issue_id,parent_job_id,project_id,base_branch FROM jobs WHERE id=?1
              UNION SELECT j.id,j.issue_id,j.parent_job_id,j.project_id,j.base_branch

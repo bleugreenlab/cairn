@@ -1484,11 +1484,13 @@ pub struct Orchestrator {
         Arc<Mutex<HashMap<String, Vec<crate::execution::checks_turn_end::ReviewDurabilityError>>>>,
     review_log_generations: Arc<Mutex<HashMap<String, ReviewLogGeneration>>>,
     recent_turn_end_check_requests: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
-    pub(crate) main_cadence: Arc<Mutex<crate::execution::checks_main::CadenceSlots>>,
+    #[doc(hidden)]
+    pub main_cadence: Arc<Mutex<crate::execution::checks_main::CadenceSlots>>,
     pub(crate) artifact_revisions: Arc<crate::execution::artifact_revisions::RevisionDeliveries>,
     write_checks_in_flight: Arc<Mutex<HashMap<String, usize>>>,
     pub(crate) lane_claims: Arc<crate::execution::lane_claims::LaneClaims>,
-    pub(crate) late_write_checks: Arc<crate::execution::late_write_checks::LateWriteChecks>,
+    #[doc(hidden)]
+    pub late_write_checks: Arc<crate::execution::late_write_checks::LateWriteChecks>,
     pub(crate) write_wave_boards: Arc<crate::execution::checks::WriteWaveBoards>,
     pub(crate) node_check_status_cache: Arc<crate::execution::checks_status::NodeCheckStatusCache>,
     pr_refresh_cache: Arc<
@@ -2553,7 +2555,8 @@ impl Orchestrator {
         }
     }
 
-    pub(crate) fn review_durability_errors(
+    #[doc(hidden)]
+    pub fn review_durability_errors(
         &self,
         job_id: &str,
     ) -> Vec<crate::execution::checks_turn_end::ReviewDurabilityError> {
@@ -2574,7 +2577,8 @@ impl Orchestrator {
             .clone()
     }
 
-    pub(crate) fn register_review_log_generation(&self, job_id: &str, attempt_id: &str) {
+    #[doc(hidden)]
+    pub fn register_review_log_generation(&self, job_id: &str, attempt_id: &str) {
         *self
             .review_log_generation(job_id)
             .lock()

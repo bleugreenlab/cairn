@@ -1,4 +1,9 @@
-use super::*;
+use std::collections::HashMap;
+
+use cairn_core::execution::placement::head_of_line::{
+    incident_issue_sql, main_break_conn, stamped_sql, text_values, BreakClass, FixLink, HeadOfLine,
+};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 async fn fixture() -> LocalDb {
     let db = cairn_core_base::storage::migrated_test_db("head_of_line").await;

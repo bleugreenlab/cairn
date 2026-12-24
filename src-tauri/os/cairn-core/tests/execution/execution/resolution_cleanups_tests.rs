@@ -1,13 +1,21 @@
-use super::testing::{fixture, orchestrator, record, schedule, NOW};
-use super::*;
-use crate::callback::{
+use cairn_core::execution::resolution_cleanups::testing::{
+    fixture, orchestrator, record, schedule, NOW,
+};
+use cairn_core::execution::resolution_cleanups::{
+    clear_calls, clear_issue, defer_issue, issue_enrolment, mark_resources_settled,
+    mark_scratch_settled, mark_tail_settled, mark_teardown_settled, note_acquisition,
+    note_acquisition_conn, record_issue,
+};
+use cairn_core::execution::teardown::reconcile_resolved_resources_at;
+use cairn_core::execution::teardown::{reconcile_resolved_resources, settle_issue_resources};
+use cairn_core::execution::terminal_refs::StopOutcome;
+use cairn_core::internal::callback::{
     dispatch_types::DispatchOutput, port::CallbackPort, types::McpCallbackRequest,
 };
-use crate::execution::teardown::reconcile_resolved_resources_at;
-use crate::execution::teardown::{reconcile_resolved_resources, settle_issue_resources};
-use crate::execution::terminal_refs::StopOutcome;
-use crate::orchestrator::Orchestrator;
-use crate::security::ObservedSafe;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::security::ObservedSafe;
+use cairn_core::transitions::Resolution;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -67,7 +75,7 @@ async fn resolve_records_the_issue_and_reopen_retires_it_but_keeps_its_calls() {
     )
     .await
     .unwrap();
-    crate::issues::crud::resolve(
+    cairn_core::issues::crud::resolve(
         &db,
         &cairn_core_base::services::RealClock,
         "open",
@@ -85,7 +93,7 @@ async fn resolve_records_the_issue_and_reopen_retires_it_but_keeps_its_calls() {
     )
     .await
     .unwrap();
-    crate::issues::crud::unresolve(&db, &cairn_core_base::services::RealClock, "open")
+    cairn_core::issues::crud::unresolve(&db, &cairn_core_base::services::RealClock, "open")
         .await
         .unwrap();
     assert_eq!(
@@ -213,10 +221,8 @@ async fn an_enrolment_written_during_settlement_survives_it() {
     let db = &orch.db.local;
     let first = settle_issue_resources(&orch, db, "done", Resolution::Merged).await;
     assert!(
-        !first
-            .iter()
-            .any(|resource| resource.outcome
-                == crate::issues::status::SettlementOutcome::CleanupPending),
+        !first.iter().any(|resource| resource.outcome
+            == cairn_core::issues::status::SettlementOutcome::CleanupPending),
         "nothing is pending, so only the token can keep the entry: {first:?}"
     );
     assert_eq!(
@@ -272,10 +278,14 @@ async fn the_sweep_retires_a_calls_entry_once_its_calls_are_answered() {
     let db = &orch.db.local;
     assert!(entries(db).await.is_empty());
     assert!(
-        crate::orchestrator::lifecycle::open_call_names(db, "r", "open-call")
-            .await
-            .unwrap()
-            .is_empty()
+        cairn_core::internal::orchestrator::lifecycle::unanswered_calls::open_call_names(
+            db,
+            "r",
+            "open-call"
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
 }
 
@@ -354,7 +364,7 @@ impl CallbackPort for UnansweredTerminals {
 }
 
 fn terminal_orchestrator(db: LocalDb, root: &Path) -> Orchestrator {
-    let tripwires = crate::surface_testing::tripwires();
+    let tripwires = cairn_core::surface_testing::tripwires();
     let search = Arc::new(
         cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
     );
@@ -362,7 +372,7 @@ fn terminal_orchestrator(db: LocalDb, root: &Path) -> Orchestrator {
         Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search)),
         Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
         root.to_path_buf(),
-        crate::surface_ports::SurfacePorts {
+        cairn_core::internal::SurfacePorts {
             callbacks: Arc::new(UnansweredTerminals(tripwires.callbacks.clone())),
             ..tripwires
         },
@@ -384,7 +394,7 @@ async fn the_reconcile_pass_skips_an_issue_under_its_resolution_guard() {
     record(&db, "done").await;
     let orch = terminal_orchestrator(db, root.path());
     let db = &orch.db.local;
-    let guard = crate::issues::crud::lock_resolution(db, "done").await;
+    let guard = cairn_core::issues::crud::lock_resolution(db, "done").await;
     reconcile_resolved_resources_at(&orch, NOW).await;
     assert_eq!(schedule(db, "issue", "done").await, (0, None, None));
     assert_eq!(
@@ -465,8 +475,8 @@ async fn enrol_resolution(db: &LocalDb, issue: &'static str) {
         .unwrap();
 }
 
-fn teardown_of(issue: &str, generation: i64) -> crate::execution::teardown::TeardownScope {
-    crate::execution::teardown::TeardownScope::Issue {
+fn teardown_of(issue: &str, generation: i64) -> cairn_core::execution::teardown::TeardownScope {
+    cairn_core::execution::teardown::TeardownScope::Issue {
         issue_id: issue.to_string(),
         generation,
     }
@@ -486,15 +496,18 @@ async fn a_stale_or_unowed_teardown_does_nothing() {
     enrol_resolution(&db, "done").await;
     let orch = orchestrator(db, root.path());
     let db = orch.db.local.clone();
-    let residence = crate::scratch::ensure_job_scratch_dir("done-job", None);
-    crate::execution::teardown::cleanup_issue_jobs(
+    let residence = cairn_core::scratch::ensure_job_scratch_dir("done-job", None);
+    cairn_core::execution::teardown::cleanup_issue_jobs(
         &orch,
         teardown_of("done", 0),
-        crate::execution::teardown::TeardownReason::Discarded,
+        cairn_core::execution::teardown::TeardownReason::Discarded,
     )
     .await
     .unwrap();
-    let entry = super::issue_entry(&db, "done").await.unwrap().unwrap();
+    let entry = cairn_core::execution::resolution_cleanups::issue_entry(&db, "done")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(entry.generation, 1);
     assert_eq!(
         entry.teardown_settled_at_ms, None,
@@ -505,15 +518,15 @@ async fn a_stale_or_unowed_teardown_does_nothing() {
     db.execute("DELETE FROM resolution_cleanups", ())
         .await
         .unwrap();
-    crate::execution::teardown::cleanup_issue_jobs(
+    cairn_core::execution::teardown::cleanup_issue_jobs(
         &orch,
         teardown_of("done", 1),
-        crate::execution::teardown::TeardownReason::Discarded,
+        cairn_core::execution::teardown::TeardownReason::Discarded,
     )
     .await
     .unwrap();
     assert!(residence.exists(), "no entry owes a teardown, so none ran");
-    crate::scratch::remove_job_scratch_dir("done-job");
+    cairn_core::scratch::remove_job_scratch_dir("done-job");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -531,15 +544,18 @@ async fn scratch_left_by_a_teardown_is_removed_once_resources_settle() {
     mark_tail_settled(&db, "done", 0).await.unwrap();
     let orch = terminal_orchestrator(db, root.path());
     let db = orch.db.local.clone();
-    let residence = crate::scratch::ensure_job_scratch_dir("done-job", None);
-    crate::execution::teardown::cleanup_issue_jobs(
+    let residence = cairn_core::scratch::ensure_job_scratch_dir("done-job", None);
+    cairn_core::execution::teardown::cleanup_issue_jobs(
         &orch,
         teardown_of("done", 0),
-        crate::execution::teardown::TeardownReason::Merged,
+        cairn_core::execution::teardown::TeardownReason::Merged,
     )
     .await
     .unwrap();
-    let entry = super::issue_entry(&db, "done").await.unwrap().unwrap();
+    let entry = cairn_core::execution::resolution_cleanups::issue_entry(&db, "done")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(entry.teardown_settled_at_ms.is_some());
     assert_eq!(
         entry.scratch_settled_at_ms, None,
@@ -570,23 +586,26 @@ async fn teardown_waits_for_and_excludes_the_reconcile_pass() {
     mark_tail_settled(&db, "done", 0).await.unwrap();
     let orch = orchestrator(db, root.path());
     let db = orch.db.local.clone();
-    let guard = crate::issues::crud::lock_resolution(&db, "done").await;
+    let guard = cairn_core::issues::crud::lock_resolution(&db, "done").await;
     let tearing = orch.clone();
     let teardown = cairn_common::task::spawn(async move {
-        crate::execution::teardown::cleanup_issue_jobs(
+        cairn_core::execution::teardown::cleanup_issue_jobs(
             &tearing,
-            crate::execution::teardown::TeardownScope::Issue {
+            cairn_core::execution::teardown::TeardownScope::Issue {
                 issue_id: "done".into(),
                 generation: 0,
             },
-            crate::execution::teardown::TeardownReason::Merged,
+            cairn_core::execution::teardown::TeardownReason::Merged,
         )
         .await
     });
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(!teardown.is_finished(), "teardown waits for the guard");
-    reconcile_resolved_resources_at(&orch, NOW + crate::execution::teardown::TEARDOWN_GRACE_MS)
-        .await;
+    reconcile_resolved_resources_at(
+        &orch,
+        NOW + cairn_core::execution::teardown::TEARDOWN_GRACE_MS,
+    )
+    .await;
     assert_eq!(schedule(&db, "issue", "done").await, (0, None, None));
     drop(guard);
     teardown.await.unwrap().unwrap();
@@ -628,10 +647,8 @@ async fn settlement_reads(name: &str, jobs: usize) -> usize {
         ))
         .await;
     assert!(
-        !resources
-            .iter()
-            .any(|resource| resource.outcome
-                == crate::issues::status::SettlementOutcome::CleanupPending),
+        !resources.iter().any(|resource| resource.outcome
+            == cairn_core::issues::status::SettlementOutcome::CleanupPending),
         "{resources:?}"
     );
     reads.statements
@@ -663,7 +680,7 @@ async fn issue_resource_jobs_seek_their_indexes() {
         .query_all(
             format!(
                 "EXPLAIN QUERY PLAN {}",
-                crate::execution::teardown::ISSUE_RESOURCE_JOBS_SQL
+                cairn_core::execution::teardown::ISSUE_RESOURCE_JOBS_SQL
             ),
             ("done".to_string(),),
             |row| row.text(3),
@@ -683,7 +700,7 @@ async fn issue_resource_jobs_seek_their_indexes() {
             "{index}: {plan:#?}"
         );
     }
-    let mut done = crate::execution::teardown::issue_resource_jobs(&db, "done")
+    let mut done = cairn_core::execution::teardown::issue_resource_jobs(&db, "done")
         .await
         .unwrap();
     done.sort();
@@ -692,7 +709,7 @@ async fn issue_resource_jobs_seek_their_indexes() {
         ["child", "dependent", "done-job"],
         "its own job, that job's delegated child, and work cut from its branch"
     );
-    let mut open = crate::execution::teardown::issue_resource_jobs(&db, "open")
+    let mut open = cairn_core::execution::teardown::issue_resource_jobs(&db, "open")
         .await
         .unwrap();
     open.sort();
@@ -730,7 +747,7 @@ async fn the_line_600_owner_query_seeks_issues() {
         .query_all(
             format!(
                 "EXPLAIN QUERY PLAN {}",
-                crate::execution::teardown::RESOLVED_RESOURCE_ISSUES_SQL
+                cairn_core::execution::teardown::RESOLVED_RESOURCE_ISSUES_SQL
             ),
             ("child".to_string(),),
             |row| row.text(3),
@@ -752,7 +769,7 @@ async fn a_turn_s_recorded_calls_seek_its_own_events() {
         .query_all(
             format!(
                 "EXPLAIN QUERY PLAN {}",
-                crate::orchestrator::lifecycle::RECORDED_CALLS_SQL
+                cairn_core::internal::orchestrator::lifecycle::unanswered_calls::RECORDED_CALLS_SQL
             ),
             ("r".to_string(), "t".to_string()),
             |row| row.text(3),

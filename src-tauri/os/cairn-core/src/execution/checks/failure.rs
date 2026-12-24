@@ -127,7 +127,8 @@ pub(crate) use cairn_checks::failure::{
     CheckExecutionFailure, SubstrateFailure,
 };
 
-pub(crate) fn check_result_from_cell_outcome(
+#[doc(hidden)]
+pub fn check_result_from_cell_outcome(
     outcome: CellOutcome,
     account: &cairn_fleet::execution_lifetime::CellAccount,
     publication: Option<crate::fleet::PublicationCoordination>,

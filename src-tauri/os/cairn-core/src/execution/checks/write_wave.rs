@@ -103,7 +103,8 @@ pub(super) fn format_withheld_fixes(withheld: &[(String, Vec<String>)]) -> Optio
     Some(lines.join("\n"))
 }
 
-fn format_unpublished_fixes(
+#[doc(hidden)]
+pub fn format_unpublished_fixes(
     folds: &[crate::runs::publication::PublishedSlotDelta],
 ) -> Option<String> {
     // WHY: A push carries every commit beneath it, so only fixes after the last push are missing.
@@ -929,7 +930,8 @@ pub(super) fn settled_wave_summary(
     }
 }
 
-pub(super) async fn deliver_late_write_check_summary(
+#[doc(hidden)]
+pub async fn deliver_late_write_check_summary(
     orch: Orchestrator,
     run_id: String,
     ticket: Arc<crate::execution::late_write_checks::WaveTicket>,
@@ -2452,22 +2454,25 @@ pub(super) fn fixer_outcome(
     }
 }
 
-pub(super) struct FixerFold<'a> {
-    pub(super) run_context: &'a RunContext,
-    pub(super) repo_root: &'a Path,
-    pub(super) cwd: &'a str,
-    pub(super) request: &'a CellRequest,
-    pub(super) store_dir: &'a Path,
-    pub(super) delta: &'a crate::fleet::MutationDelta,
-    pub(super) fixer: &'a str,
+#[doc(hidden)]
+pub struct FixerFold<'a> {
+    pub run_context: &'a RunContext,
+    pub repo_root: &'a Path,
+    pub cwd: &'a str,
+    pub request: &'a CellRequest,
+    pub store_dir: &'a Path,
+    pub delta: &'a crate::fleet::MutationDelta,
+    pub fixer: &'a str,
 }
 
-enum FixerFoldFailure {
+#[doc(hidden)]
+pub enum FixerFoldFailure {
     Refused(String),
     Retryable(String),
 }
 
-async fn fold_fixer_delta(
+#[doc(hidden)]
+pub async fn fold_fixer_delta(
     orch: &Orchestrator,
     fold: FixerFold<'_>,
     since: i64,
@@ -2939,9 +2944,6 @@ pub(super) async fn rekey_wave_onto_fix(
         process_env: write_check_transport_env(fold.cell_env, transport),
     })
 }
-
-#[cfg(test)]
-mod fold_publication_tests;
 
 #[cfg(test)]
 mod withheld_fix_tests {

@@ -1,7 +1,11 @@
-use super::*;
-use crate::credentials::AccountHold;
-use crate::models::{RecipeFile, RecipeSnapshot, TriggerContext, TriggerType};
-use crate::orchestrator::Orchestrator;
+use cairn_core::credentials::AccountHold;
+use cairn_core::credentials::ProviderAccountHealth;
+use cairn_core::execution::pacing::*;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::models::{ExecutionSnapshot, RecipeNodeType};
+use cairn_core::models::{RecipeFile, RecipeSnapshot, TriggerContext, TriggerType};
+use cairn_core_base::storage::RowExt;
+use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
 
 fn snapshot(yaml: &str) -> ExecutionSnapshot {
     let recipe = RecipeFile::from_yaml(yaml)
@@ -45,9 +49,11 @@ fn pruned(mut snapshot: ExecutionSnapshot) -> ExecutionSnapshot {
 }
 
 const REPORT: &str =
-    include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml");
-const BUILD: &str = include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
-const CHORE: &str = include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml");
+    include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml");
+const BUILD: &str =
+    include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
+const CHORE: &str =
+    include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml");
 
 fn agent_id(snapshot: &ExecutionSnapshot) -> Option<String> {
     snapshot
@@ -71,7 +77,7 @@ fn a_lone_agent_ending_in_a_report_is_paced_whatever_it_is_called() {
     );
     assert_eq!(is_paced_shape(&renamed), agent_id(&renamed));
     assert!(is_paced_shape(&snapshot(
-        crate::execution::report_resolution::REPORT_RECIPE_YAML
+        cairn_core::execution::report_resolution::REPORT_RECIPE_YAML
     ))
     .is_some());
 }
@@ -191,7 +197,7 @@ fn stale_missing_blocked_and_weekless_readings_refuse() {
     let mut held = health(week(), 0);
     held.held = Some(AccountHold {
         since: NOW,
-        kind: crate::credentials::AccountHoldKind::Credits,
+        kind: cairn_core::credentials::AccountHoldKind::Credits,
         detail: String::new(),
     });
     assert_eq!(pace_reading(&held, None, NOW), Err(Refusal::Blocked));
@@ -262,16 +268,11 @@ fn reset_jitter_is_the_same_week_and_a_replacement_is_not() {
 }
 
 fn set_queue_caps(orch: &Orchestrator, seats: Option<i32>, paced: Option<i32>) {
-    crate::config::settings::update_settings(
-        &orch.config_dir,
-        crate::models::UpdateSettings {
-            max_concurrent_executions: seats,
-            max_paced_executions: paced,
-            ..Default::default()
-        },
-        &orch.provider_names(),
-    )
-    .unwrap();
+    orch.store_settings_unchecked_for_test(cairn_core::models::UpdateSettings {
+        max_concurrent_executions: seats,
+        max_paced_executions: paced,
+        ..Default::default()
+    });
     let settings = orch.get_settings();
     if let Some(seats) = seats {
         assert_eq!(settings.max_concurrent_executions, seats);
@@ -282,14 +283,14 @@ fn set_queue_caps(orch: &Orchestrator, seats: Option<i32>, paced: Option<i32>) {
 }
 
 async fn paced_fixture(used: f64) -> (Orchestrator, String) {
-    use crate::execution::queue::testing::{seed_project, seed_stored_status};
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    use cairn_core::execution::queue::testing::{seed_project, seed_stored_status};
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     set_queue_caps(&orch, Some(1), None);
     let account = orch
         .add_account(
-            crate::credentials::ApiProvider::Anthropic,
+            cairn_core::credentials::ApiProvider::Anthropic,
             "Max".into(),
-            crate::credentials::ProviderAuth::ClaudeProfile { oauth: None },
+            cairn_core::credentials::ProviderAuth::ClaudeProfile { oauth: None },
             None,
         )
         .unwrap()
@@ -348,7 +349,7 @@ fn measure(orch: &Orchestrator, account: &str, used: f64, ago: i64) {
         windows_captured_at: Some(now - ago),
         ..Default::default()
     });
-    orch.save_credential_store(store).unwrap();
+    orch.credential_store_handle().save(store).unwrap();
 }
 
 async fn grant_of(orch: &Orchestrator, execution: &str) -> Option<Grant> {
@@ -366,7 +367,7 @@ async fn grant_of(orch: &Orchestrator, execution: &str) -> Option<Grant> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delivery() {
     let (orch, account) = paced_fixture(10.0).await;
-    let state = crate::execution::queue::read(&orch).await.unwrap();
+    let state = cairn_core::execution::queue::read(&orch).await.unwrap();
     assert!(
         state.runs("busy") && !state.runs("report"),
         "seats unchanged"
@@ -374,16 +375,16 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
     let report = state.item("report").unwrap();
     assert!(report.paced, "{state:?}");
     assert_eq!(state.held_label("report"), None);
-    assert_eq!(crate::execution::queue::recorded_state(report), None);
+    assert_eq!(cairn_core::execution::queue::recorded_state(report), None);
     let grant = grant_of(&orch, "report").await.unwrap();
     assert_eq!(grant.account_id.as_deref(), Some(account.as_str()));
-    let (_lock, boundary) = crate::execution::queue::displacement_boundary(&orch, "report")
+    let (_lock, boundary) = cairn_core::execution::queue::displacement_boundary(&orch, "report")
         .await
         .unwrap();
     assert_eq!(boundary, None, "a paced entry is not displaced");
     drop(_lock);
 
-    let refused = crate::execution::queue::paced_delivery_fence(
+    let refused = cairn_core::execution::queue::paced_delivery_fence(
         &orch,
         "report",
         "j-report",
@@ -414,8 +415,8 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
         .execute("DELETE FROM paced_account_drains", ())
         .await
         .unwrap();
-    crate::execution::queue::read(&orch).await.unwrap();
-    let admitted = crate::execution::queue::paced_delivery_fence(
+    cairn_core::execution::queue::read(&orch).await.unwrap();
+    let admitted = cairn_core::execution::queue::paced_delivery_fence(
         &orch,
         "report",
         "j-report",
@@ -448,7 +449,7 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_task_start_is_held_once_its_parents_grant_is_out_of_bound() {
     let (orch, _) = paced_fixture(10.0).await;
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     assert!(grant_of(&orch, "report").await.is_some());
     let db = orch.db.local.clone();
     db.execute_script(
@@ -460,16 +461,17 @@ async fn a_new_task_start_is_held_once_its_parents_grant_is_out_of_bound() {
     )
     .await
     .unwrap();
-    crate::execution::queue::testing::seed_stored_status(&db).await;
-    let admitted = crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-task")
-        .await
-        .unwrap();
+    cairn_core::execution::queue::testing::seed_stored_status(&db).await;
+    let admitted =
+        cairn_core::internal::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-task")
+            .await
+            .unwrap();
     assert_eq!(
         admitted, None,
         "a bound grant within the bound admits its task"
     );
     set_queue_caps(&orch, None, Some(0));
-    let held = crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-task")
+    let held = cairn_core::internal::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-task")
         .await
         .unwrap();
     assert!(held.is_some(), "a new task start waits for a seat");
@@ -497,14 +499,14 @@ async fn assert_report_granted_without_seat(orch: &Orchestrator) {
 async fn a_queued_paced_delivery_is_refused_when_its_reading_ages_or_pacing_stops() {
     for stop_pacing in [false, true] {
         let (orch, account) = paced_fixture(10.0).await;
-        crate::execution::queue::read(&orch).await.unwrap();
+        cairn_core::execution::queue::read(&orch).await.unwrap();
         if stop_pacing {
             set_queue_caps(&orch, None, Some(0));
         } else {
             measure(&orch, &account, 10.0, SAMPLE_MAX_AGE_SECS + 60);
         }
         assert_report_granted_without_seat(&orch).await;
-        let refusal = crate::execution::queue::paced_delivery_fence(
+        let refusal = cairn_core::execution::queue::paced_delivery_fence(
             &orch,
             "report",
             "j-report",
@@ -533,16 +535,16 @@ async fn a_queued_paced_delivery_is_refused_when_its_reading_ages_or_pacing_stop
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settlement_revokes_a_stale_grant_before_the_delivery_fence() {
     let (orch, account) = paced_fixture(10.0).await;
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     measure(&orch, &account, 10.0, SAMPLE_MAX_AGE_SECS + 60);
     assert_report_granted_without_seat(&orch).await;
 
-    let state = crate::execution::queue::settle(&orch).await.unwrap();
+    let state = cairn_core::execution::queue::settle(&orch).await.unwrap();
     let report = state.item("report").unwrap();
     assert!(!report.runs && !report.paced && !report.parked);
     assert_eq!(grant_of(&orch, "report").await, None);
     assert_eq!(
-        crate::execution::queue::paced_delivery_fence(
+        cairn_core::execution::queue::paced_delivery_fence(
             &orch,
             "report",
             "j-report",
@@ -558,7 +560,7 @@ async fn settlement_revokes_a_stale_grant_before_the_delivery_fence() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_on_pace_leaves_the_report_queued() {
     let (orch, _) = paced_fixture(60.0).await;
-    let state = crate::execution::queue::read(&orch).await.unwrap();
+    let state = cairn_core::execution::queue::read(&orch).await.unwrap();
     let report = state.item("report").unwrap();
     assert!(!report.paced && !report.runs);
     assert_eq!(state.held_label("report").as_deref(), Some("Queued 1"));
@@ -590,13 +592,14 @@ async fn stamp_of(orch: &Orchestrator, turn: &str) -> Option<String> {
 }
 
 async fn fence_task(orch: &Orchestrator, job: &str, account: &str) -> Result<Admitted, String> {
-    crate::execution::queue::paced_delivery_fence(orch, "report", job, None, Some(account)).await
+    cairn_core::execution::queue::paced_delivery_fence(orch, "report", job, None, Some(account))
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_starts_only_on_the_grant_its_parent_ran_on() {
     let (orch, account) = paced_fixture(10.0).await;
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     orch.db
         .local
         .execute_script(
@@ -607,7 +610,7 @@ async fn a_task_starts_only_on_the_grant_its_parent_ran_on() {
         .unwrap();
     file_task(&orch, "j-ordinary-child", "t-ordinary").await;
 
-    let admitted = crate::execution::queue::paced_delivery_fence(
+    let admitted = cairn_core::execution::queue::paced_delivery_fence(
         &orch,
         "report",
         "j-report",
@@ -626,7 +629,7 @@ async fn a_task_starts_only_on_the_grant_its_parent_ran_on() {
         .await
         .is_err());
 
-    assert!(crate::execution::queue::paced_delivery_fence(
+    assert!(cairn_core::execution::queue::paced_delivery_fence(
         &orch,
         "report",
         "j-report",
@@ -643,7 +646,7 @@ async fn a_task_starts_only_on_the_grant_its_parent_ran_on() {
     .await
     .unwrap();
     measure(&orch, &account, 10.0, 0);
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     let replaced = grant_of(&orch, "report").await.expect("granted afresh");
     assert!(!replaced.id.is_empty());
     assert!(fence_task(&orch, "j-child", &account).await.is_err());
@@ -652,7 +655,7 @@ async fn a_task_starts_only_on_the_grant_its_parent_ran_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_continuation_is_paced_only_on_a_live_grant_and_held_without_one() {
     let (orch, _) = paced_fixture(10.0).await;
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     assert!(fence_continuation(&orch, "j-report").await.unwrap());
     assert!(
         !fence_continuation(&orch, "j-busy").await.unwrap(),
@@ -673,7 +676,7 @@ async fn a_continuation_is_paced_only_on_a_live_grant_and_held_without_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_requeued_turn_records_the_grant_it_is_finally_delivered_on() {
     let (orch, account) = paced_fixture(10.0).await;
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     let db = orch.db.local.clone();
     db.execute_script(
         "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
@@ -684,7 +687,7 @@ async fn a_requeued_turn_records_the_grant_it_is_finally_delivered_on() {
     let fence = |account: String| {
         let orch = orch.clone();
         async move {
-            crate::execution::queue::paced_delivery_fence(
+            cairn_core::execution::queue::paced_delivery_fence(
                 &orch,
                 "report",
                 "j-report",
@@ -709,7 +712,7 @@ async fn a_requeued_turn_records_the_grant_it_is_finally_delivered_on() {
     .await
     .unwrap();
     measure(&orch, &account, 10.0, 0);
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     let second = grant_of(&orch, "report").await.unwrap().id;
     assert_ne!(first, second);
     fence(account.clone()).await.unwrap();
@@ -732,11 +735,11 @@ async fn a_requeued_turn_records_the_grant_it_is_finally_delivered_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claim_runs_only_while_the_paced_admission_stands() {
     let (orch, account) = paced_fixture(10.0).await;
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     let claim = |orch: Orchestrator, account: String| {
         tokio::task::spawn_blocking(move || {
             let claimed = std::sync::atomic::AtomicBool::new(false);
-            let answer = crate::execution::queue::claim_under_queue(
+            let answer = cairn_core::execution::queue::claim_under_queue(
                 &orch,
                 "report",
                 "j-report",
@@ -788,14 +791,14 @@ async fn a_claim_runs_only_while_the_paced_admission_stands() {
 async fn a_reseated_grant_counts_until_its_turns_drain() {
     let (orch, account) = paced_fixture(10.0).await;
     let db = orch.db.local.clone();
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     db.execute_script(
         "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
            VALUES('t-live','s-report','r-report','j-report',2,'pending','follow_up',2,2);",
     )
     .await
     .unwrap();
-    let admitted = crate::execution::queue::paced_delivery_fence(
+    let admitted = cairn_core::execution::queue::paced_delivery_fence(
         &orch,
         "report",
         "j-report",
@@ -826,14 +829,14 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
     ))
     .await
     .unwrap();
-    crate::execution::queue::testing::seed_stored_status(&db).await;
+    cairn_core::execution::queue::testing::seed_stored_status(&db).await;
     db.execute(
         "UPDATE run_queue SET parked_at = 1 WHERE execution_id = 'busy'",
         (),
     )
     .await
     .unwrap();
-    let state = crate::execution::queue::read(&orch).await.unwrap();
+    let state = cairn_core::execution::queue::read(&orch).await.unwrap();
     assert!(state.runs("report"), "{state:?}");
     let report = state.item("report").unwrap();
     assert!(!report.paced, "seated work is not paced");
@@ -842,7 +845,7 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
         "the grant counts while its turn runs"
     );
     measure(&orch, &account, 10.0, 0);
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     assert_eq!(grant_of(&orch, "report2").await, None, "account occupied");
 
     db.execute_script(
@@ -851,7 +854,7 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
     )
     .await
     .unwrap();
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     assert_eq!(grant_of(&orch, "report").await, None, "drained");
     db.execute(
         "UPDATE run_queue SET paced_note = NULL, paced_note_at = NULL",
@@ -859,7 +862,7 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
     )
     .await
     .unwrap();
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     assert_eq!(
         grant_of(&orch, "report2").await,
         None,
@@ -872,7 +875,7 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
     )
     .await
     .unwrap();
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     assert!(grant_of(&orch, "report2").await.is_some());
 }
 
@@ -906,7 +909,7 @@ async fn work_on_a_backend_without_a_subscription_is_never_paced() {
     let backend = "openrouter";
     let (orch, _) = paced_fixture(10.0).await;
     report_on(&orch, backend).await;
-    let state = crate::execution::queue::read(&orch).await.unwrap();
+    let state = cairn_core::execution::queue::read(&orch).await.unwrap();
     let report = state.item("report").unwrap();
     assert!(!report.paced && !report.runs, "{backend}: {state:?}");
     assert_eq!(state.held_label("report").as_deref(), Some("Queued 1"));
@@ -929,11 +932,11 @@ async fn work_on_a_backend_without_a_subscription_is_never_paced() {
         .await
         .unwrap();
     let (_, noted_at) = note_of(&orch, "report").await;
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     assert_eq!(note_of(&orch, "report").await.1, noted_at, "{backend}");
 
     assert_eq!(
-        crate::execution::queue::paced_delivery_fence(
+        cairn_core::execution::queue::paced_delivery_fence(
             &orch,
             "report",
             "j-report",
@@ -956,7 +959,7 @@ async fn a_cold_start_is_paced_on_the_backend_its_launch_would_choose() {
     )
     .await
     .unwrap();
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     assert_eq!(grant_of(&orch, "report").await, None);
     assert_eq!(
         note_of(&orch, "report").await.0.as_deref(),
@@ -969,7 +972,7 @@ async fn a_cold_start_is_paced_on_the_backend_its_launch_would_choose() {
     )
     .await
     .unwrap();
-    crate::execution::queue::read(&orch).await.unwrap();
+    cairn_core::execution::queue::read(&orch).await.unwrap();
     let grant = grant_of(&orch, "report")
         .await
         .expect("Claude work is granted");
@@ -981,7 +984,7 @@ async fn a_stored_unbound_grant_for_unsubscribed_work_is_revoked() {
     let backend = "openrouter";
     for cold in [false, true] {
         let (orch, _) = paced_fixture(10.0).await;
-        crate::execution::queue::read(&orch).await.unwrap();
+        cairn_core::execution::queue::read(&orch).await.unwrap();
         if cold {
             orch.db
                 .local
@@ -1014,7 +1017,7 @@ async fn revokes_a_stored_unbound_grant(orch: &Orchestrator, backend: &str) {
         )
         .await
         .unwrap();
-    let state = crate::execution::queue::read(orch).await.unwrap();
+    let state = cairn_core::execution::queue::read(orch).await.unwrap();
     assert!(!state.item("report").unwrap().paced, "{backend}");
     assert_eq!(grant_of(orch, "report").await, None, "{backend}");
     assert_eq!(

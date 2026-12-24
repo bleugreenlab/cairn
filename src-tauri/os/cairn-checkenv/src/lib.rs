@@ -590,7 +590,7 @@ mod tests {
             "os/cairn-checks/src/failure/host_ended_compile_specimens.rs",
             "os/cairn-core/src/execution/impact_slice/tests.rs",
             "os/cairn-core/src/execution/checks_status.rs",
-            "os/cairn-core/src/execution/checks_turn_end_lifecycle_tests.rs",
+            "os/cairn-core/tests/execution/execution/checks_turn_end/lifecycle_tests.rs",
             "os/cairn-core/src/execution/cache.rs",
             "os/cairn-core/src/execution/checks.md",
             "os/cairn-db/src/storage/check_transports/tests.rs",

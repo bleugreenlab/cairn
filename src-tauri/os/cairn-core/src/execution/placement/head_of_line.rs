@@ -85,7 +85,8 @@ impl HeadOfLine {
         }
     }
 
-    fn first(reasons: impl IntoIterator<Item = Self>) -> Option<Self> {
+    #[doc(hidden)]
+    pub fn first(reasons: impl IntoIterator<Item = Self>) -> Option<Self> {
         reasons.into_iter().min_by_key(Self::precedence)
     }
 }
@@ -128,7 +129,8 @@ pub fn stamped_sql(n: usize) -> String {
     )
 }
 
-fn text_values(values: &[String]) -> Vec<Value> {
+#[doc(hidden)]
+pub fn text_values(values: &[String]) -> Vec<Value> {
     values.iter().map(|v| Value::Text(v.clone())).collect()
 }
 
@@ -222,7 +224,3 @@ pub async fn read(
     }
     Ok(out)
 }
-
-#[cfg(test)]
-#[path = "head_of_line_tests.rs"]
-mod tests;

@@ -450,7 +450,8 @@ struct RecordedCall {
 }
 
 // WHY: Unary plus keeps Turso from scanning the type-first index across unrelated turns.
-pub(crate) const RECORDED_CALLS_SQL: &str = "SELECT data, created_at
+#[doc(hidden)]
+pub const RECORDED_CALLS_SQL: &str = "SELECT data, created_at
      FROM events
      WHERE +run_id = ?1
        AND turn_id = ?2
@@ -515,11 +516,8 @@ async fn recorded_calls(
     .await
 }
 
-pub(crate) async fn open_call_names(
-    db: &LocalDb,
-    run_id: &str,
-    turn_id: &str,
-) -> DbResult<Vec<String>> {
+#[doc(hidden)]
+pub async fn open_call_names(db: &LocalDb, run_id: &str, turn_id: &str) -> DbResult<Vec<String>> {
     let (calls, completed) = recorded_calls(db, run_id, turn_id).await?;
     Ok(calls
         .into_iter()

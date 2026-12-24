@@ -882,7 +882,8 @@ pub async fn current_turn_end_attempt(
     })}).await.map_err(|e|e.to_string())
 }
 
-pub(crate) const RESTART_INTERRUPTED_REASON: &str =
+#[doc(hidden)]
+pub const RESTART_INTERRUPTED_REASON: &str =
     "host restarted before the turn-end check attempt reached a durable terminal state";
 
 pub(crate) const RUNNER_STOP_CANCELLED_REASON: &str = "the runner stopped while the check wave ran";
@@ -1243,7 +1244,8 @@ pub(crate) fn wave_budget_line(timing: &WaveTiming) -> Option<String> {
     Some(parts.join(" · "))
 }
 
-pub(crate) async fn reconcile_turn_end_attempts_on_startup(orch: &Orchestrator) {
+#[doc(hidden)]
+pub async fn reconcile_turn_end_attempts_on_startup(orch: &Orchestrator) {
     const REASON: &str = RESTART_INTERRUPTED_REASON;
     for db in orch.db.all_dbs().await {
         if let Err(error)=db.write(|conn| Box::pin(async move {
@@ -1313,10 +1315,12 @@ pub(crate) async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct GateLanes(std::collections::BTreeSet<usize>);
+#[doc(hidden)]
+pub struct GateLanes(std::collections::BTreeSet<usize>);
 
 impl GateLanes {
-    pub(crate) fn of(
+    #[doc(hidden)]
+    pub fn of(
         plans: &[(CheckPlan, String)],
         checks: &std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
     ) -> Self {
@@ -1945,7 +1949,8 @@ fn summarize_command(command: &str) -> String {
     }
 }
 
-const TURN_END_EFFECTIVE_ENV: &[(String, String)] = &[];
+#[doc(hidden)]
+pub const TURN_END_EFFECTIVE_ENV: &[(String, String)] = &[];
 
 fn lanes_to_submit(
     lanes: &[(CheckPlan, String)],
@@ -4212,13 +4217,15 @@ pub(crate) async fn resolve_job_coords(
     .map_err(|e| format!("failed to resolve job coords: {e}"))
 }
 
-fn turn_end_log_dir(orch: &Orchestrator, job_id: &str) -> PathBuf {
+#[doc(hidden)]
+pub fn turn_end_log_dir(orch: &Orchestrator, job_id: &str) -> PathBuf {
     orch.config_dir.join("turn-checks").join(job_id)
 }
 
 pub(crate) use cairn_checks::board::ReviewDurabilityError;
 
-pub(crate) async fn turn_end_durability_errors(
+#[doc(hidden)]
+pub async fn turn_end_durability_errors(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Vec<ReviewDurabilityError>, String> {
@@ -4277,7 +4284,8 @@ pub(crate) async fn record_review_durability_error(
     .map_err(|error| error.to_string())
 }
 
-type ReviewObservationWriter = std::sync::Arc<
+#[doc(hidden)]
+pub type ReviewObservationWriter = std::sync::Arc<
     dyn Fn(
             std::sync::Arc<LocalDb>,
             crate::execution::cache::FreshCheckObservationWrite,
@@ -4287,7 +4295,8 @@ type ReviewObservationWriter = std::sync::Arc<
         > + Send
         + Sync,
 >;
-type ReviewLogWriter = std::sync::Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
+#[doc(hidden)]
+pub type ReviewLogWriter = std::sync::Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
 
 fn guarded_review_log_write(
     orch: &Orchestrator,
@@ -4302,7 +4311,8 @@ fn guarded_review_log_write(
         .map(|written| written.is_some())
 }
 
-type ReviewFaultWriter = std::sync::Arc<
+#[doc(hidden)]
+pub type ReviewFaultWriter = std::sync::Arc<
     dyn Fn(
             std::sync::Arc<LocalDb>,
             String,
@@ -4313,10 +4323,11 @@ type ReviewFaultWriter = std::sync::Arc<
         + Sync,
 >;
 
-struct ReviewPersistenceSteps {
-    observation: ReviewObservationWriter,
-    log: ReviewLogWriter,
-    fact: ReviewFaultWriter,
+#[doc(hidden)]
+pub struct ReviewPersistenceSteps {
+    pub observation: ReviewObservationWriter,
+    pub log: ReviewLogWriter,
+    pub fact: ReviewFaultWriter,
 }
 
 impl Default for ReviewPersistenceSteps {
@@ -4342,28 +4353,30 @@ impl Default for ReviewPersistenceSteps {
 
 const PERSISTENCE_TASK_FAILED: &str = "review group persistence task failed: ";
 
-struct ReviewGroupRecorder {
-    orch: Orchestrator,
-    db: std::sync::Arc<LocalDb>,
-    project_id: String,
-    job_id: String,
-    attempt_id: String,
-    evaluated: String,
-    governing_revision: cairn_config::project_source::ConfigRevision,
-    tree_hash: String,
-    plans: Vec<(CheckPlan, String)>,
-    gates: GateLanes,
-    sealed_coordinates: Vec<crate::execution::cache::SealedCheckCoordinate>,
-    infra_scopes: Vec<crate::execution::cache::InfraScopes>,
-    tool_use_id: String,
-    board: CheckStatusBoard,
-    log_dir: PathBuf,
-    steps: ReviewPersistenceSteps,
-    outcomes: std::sync::Mutex<std::collections::HashMap<usize, CheckOutcome>>,
+#[doc(hidden)]
+pub struct ReviewGroupRecorder {
+    pub orch: Orchestrator,
+    pub db: std::sync::Arc<LocalDb>,
+    pub project_id: String,
+    pub job_id: String,
+    pub attempt_id: String,
+    pub evaluated: String,
+    pub governing_revision: cairn_config::project_source::ConfigRevision,
+    pub tree_hash: String,
+    pub plans: Vec<(CheckPlan, String)>,
+    pub gates: GateLanes,
+    pub sealed_coordinates: Vec<crate::execution::cache::SealedCheckCoordinate>,
+    pub infra_scopes: Vec<crate::execution::cache::InfraScopes>,
+    pub tool_use_id: String,
+    pub board: CheckStatusBoard,
+    pub log_dir: PathBuf,
+    pub steps: ReviewPersistenceSteps,
+    pub outcomes: std::sync::Mutex<std::collections::HashMap<usize, CheckOutcome>>,
 }
 
 impl ReviewGroupRecorder {
-    fn callback(self: &std::sync::Arc<Self>) -> crate::execution::checks::CheckGroupCompletion {
+    #[doc(hidden)]
+    pub fn callback(self: &std::sync::Arc<Self>) -> crate::execution::checks::CheckGroupCompletion {
         let recorder = self.clone();
         std::sync::Arc::new(move |results| {
             let results = results
@@ -4674,7 +4687,8 @@ fn turn_end_log_path(orch: &Orchestrator, job_id: &str, check_name: &str) -> Pat
     turn_end_log_dir(orch, job_id).join(format!("{}.log", sanitize_log_name(check_name)))
 }
 
-fn sanitize_log_name(name: &str) -> String {
+#[doc(hidden)]
+pub fn sanitize_log_name(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -7857,10 +7871,6 @@ pinBumps:
         ));
     }
 }
-
-#[cfg(test)]
-#[path = "checks_turn_end_lifecycle_tests.rs"]
-mod lifecycle_tests;
 
 #[cfg(test)]
 #[path = "checks_turn_end_requests_tests.rs"]

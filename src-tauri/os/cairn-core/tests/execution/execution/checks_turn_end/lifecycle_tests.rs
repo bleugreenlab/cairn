@@ -5,10 +5,15 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::*;
-use crate::execution::cache::{
+use cairn_checks::board::CheckStatusBoard;
+use cairn_core::execution::cache::{
     FreshCheckObservationWrite, InfraScopes, ObservationWriteError, SealedCheckCoordinate,
 };
+use cairn_core::execution::checks_turn_end::*;
+use cairn_core::execution::selection::CheckPlan;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::storage::{LocalDb, RowExt};
+use std::path::{Path, PathBuf};
 
 const JOB: &str = "j-1";
 const PROJECT: &str = "p";
@@ -472,7 +477,10 @@ impl Boundary {
                 }
                 Admission::Proceed | Admission::LostResponse => {
                     boundary.misattribute(&mut observation);
-                    match crate::execution::cache::record_fresh_check_observation(db, observation) {
+                    match cairn_core::execution::cache::record_fresh_check_observation(
+                        db,
+                        observation,
+                    ) {
                         Err(error) => {
                             record(Effect::Failed);
                             Err(error)
@@ -556,7 +564,7 @@ fn tree_hash(head: &str) -> String {
 }
 
 fn plan(member: &str, head: &str) -> (CheckPlan, String) {
-    let configured: crate::config::project_settings::CheckCommand =
+    let configured: cairn_core::config::project_settings::CheckCommand =
         serde_yaml::from_str("command: 'true'").expect("check command parses");
     (
         CheckPlan {
@@ -564,18 +572,17 @@ fn plan(member: &str, head: &str) -> (CheckPlan, String) {
             name: member.to_string(),
             applies: true,
             command: "true".into(),
-            scope: crate::execution::selection::CheckScope::Full,
-            resource_class: crate::config::project_settings::CheckResourceClass::Shared,
-            verdict_environment_names: crate::execution::check_identity::verdict_environment_names(
-                &configured,
-            ),
+            scope: cairn_core::execution::selection::CheckScope::Full,
+            resource_class: cairn_core::config::project_settings::CheckResourceClass::Shared,
+            verdict_environment_names:
+                cairn_core::execution::check_identity::verdict_environment_names(&configured),
             verdict_executor_ids: None,
             config_error: None,
-            verdict_platforms: vec![crate::execution::check_identity::gating_platform().into()],
+            verdict_platforms: vec![cairn_core::execution::check_identity::gating_platform().into()],
             reuse_refusal: None,
-            verdict_runtime: crate::execution::check_identity::expected_verdict_runtime(
-                &crate::execution::check_identity::verdict_runtime(&configured),
-                crate::execution::checks::check_toolchain_identity(),
+            verdict_runtime: cairn_core::execution::check_identity::expected_verdict_runtime(
+                &cairn_core::execution::check_identity::verdict_runtime(&configured),
+                cairn_core::execution::checks::check_toolchain_identity(),
             ),
             memory_class: Default::default(),
             fixes: false,
@@ -588,24 +595,27 @@ fn group_results(
     group: usize,
     kinds: &[Kind],
     request: &(String, String),
-) -> crate::execution::checks::CheckGroupResults {
+) -> cairn_core::execution::checks::CheckGroupResults {
     GROUPS[group]
         .iter()
         .zip(kinds)
         .map(|(&index, &kind)| {
             let name = MEMBERS[index];
-            let publication = crate::fleet::PublicationCoordination::for_request(request.clone());
+            let publication =
+                cairn_fleet::coalescing::PublicationCoordination::for_request(request.clone());
             let output = format!("{name}: {kind:?} result of {}\n", request.0);
             let result = match kind {
-                Kind::Pass | Kind::Red => Ok(crate::runs::batches::checks::CheckExecResult {
-                    exit_code: Some(if kind == Kind::Pass { 0 } else { 1 }),
-                    output,
-                    timed_out: false,
-                    duration_ms: Some(5),
-                    provenance: None,
-                    publication: Some(publication),
-                    unapplied_changes: Vec::new(),
-                }),
+                Kind::Pass | Kind::Red => Ok(
+                    cairn_core::internal::runs::batches::checks::CheckExecResult {
+                        exit_code: Some(if kind == Kind::Pass { 0 } else { 1 }),
+                        output,
+                        timed_out: false,
+                        duration_ms: Some(5),
+                        provenance: None,
+                        publication: Some(publication),
+                        unapplied_changes: Vec::new(),
+                    },
+                ),
                 Kind::Stopped => {
                     let mut metadata: cairn_common::executor_protocol::CellExecutionMeta =
                         serde_json::from_value(serde_json::json!({
@@ -620,8 +630,8 @@ fn group_results(
                         storage_io_bytes_in_window: None,
                         tree: Vec::new(),
                     });
-                    crate::execution::checks::check_result_from_cell_outcome(
-                        crate::fleet::CellOutcome::Completed {
+                    cairn_core::execution::checks::failure::check_result_from_cell_outcome(
+                        cairn_common::executor_protocol::CellOutcome::Completed {
                             request_id: request.0.clone(),
                             attempt_id: request.1.clone(),
                             exit_code: Some(0),
@@ -663,11 +673,11 @@ fn shared_search_index() -> Arc<cairn_core_base::storage::SearchIndex> {
 fn build_orchestrator(db: Arc<LocalDb>, config_dir: &Path) -> Orchestrator {
     let db_state = Arc::new(cairn_core_base::db::DbState::new(db, shared_search_index()));
     let services = Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build());
-    crate::orchestrator::OrchestratorBuilder::new(
+    cairn_core::internal::orchestrator::OrchestratorBuilder::new(
         db_state,
         services,
         config_dir.to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build()
 }
@@ -1141,7 +1151,7 @@ impl Harness {
         for head in &HEADS[..=self.head] {
             for member in MEMBERS {
                 let (plan, input) = plan(member, head);
-                if let Some(reused) = crate::execution::checks::reusable_verdict_for_plan(
+                if let Some(reused) = cairn_checks::cache::reusable_verdict_for_plan(
                     self.observer.clone(),
                     PROJECT,
                     &cairn_config::project_source::ConfigRevision::InTreeCommit(head.to_string()),

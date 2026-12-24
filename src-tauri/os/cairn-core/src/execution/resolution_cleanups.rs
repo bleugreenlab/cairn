@@ -99,7 +99,8 @@ pub(crate) async fn record_acquisition(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct IssueEntry {
+#[doc(hidden)]
+pub struct IssueEntry {
     pub resolution: Resolution,
     pub generation: i64,
     pub token: String,
@@ -109,7 +110,8 @@ pub(crate) struct IssueEntry {
     pub scratch_settled_at_ms: Option<i64>,
 }
 
-pub(crate) async fn issue_entry(db: &LocalDb, issue_id: &str) -> DbResult<Option<IssueEntry>> {
+#[doc(hidden)]
+pub async fn issue_entry(db: &LocalDb, issue_id: &str) -> DbResult<Option<IssueEntry>> {
     let row = db
         .query_opt(
             "SELECT resolution, resolution_generation, token, resources_settled_at_ms,
@@ -151,11 +153,8 @@ const CLEAR_SETTLED_SQL: &str = "DELETE FROM resolution_cleanups
        AND teardown_settled_at_ms IS NOT NULL
        AND scratch_settled_at_ms IS NOT NULL";
 
-pub(crate) async fn mark_resources_settled(
-    db: &LocalDb,
-    issue_id: &str,
-    token: &str,
-) -> DbResult<bool> {
+#[doc(hidden)]
+pub async fn mark_resources_settled(db: &LocalDb, issue_id: &str, token: &str) -> DbResult<bool> {
     mark(
         db,
         "UPDATE resolution_cleanups SET resources_settled_at_ms=?3
@@ -166,11 +165,8 @@ pub(crate) async fn mark_resources_settled(
     .await
 }
 
-pub(crate) async fn mark_tail_settled(
-    db: &LocalDb,
-    issue_id: &str,
-    generation: i64,
-) -> DbResult<bool> {
+#[doc(hidden)]
+pub async fn mark_tail_settled(db: &LocalDb, issue_id: &str, generation: i64) -> DbResult<bool> {
     mark(
         db,
         "UPDATE resolution_cleanups SET tail_settled_at_ms=?3
@@ -181,7 +177,8 @@ pub(crate) async fn mark_tail_settled(
     .await
 }
 
-pub(crate) async fn mark_teardown_settled(
+#[doc(hidden)]
+pub async fn mark_teardown_settled(
     db: &LocalDb,
     issue_id: &str,
     generation: i64,
@@ -196,11 +193,8 @@ pub(crate) async fn mark_teardown_settled(
     .await
 }
 
-pub(crate) async fn mark_scratch_settled(
-    db: &LocalDb,
-    issue_id: &str,
-    generation: i64,
-) -> DbResult<bool> {
+#[doc(hidden)]
+pub async fn mark_scratch_settled(db: &LocalDb, issue_id: &str, generation: i64) -> DbResult<bool> {
     mark(
         db,
         "UPDATE resolution_cleanups SET scratch_settled_at_ms=?3
@@ -233,7 +227,8 @@ async fn mark(
     .await
 }
 
-pub(crate) async fn issue_enrolment(db: &LocalDb, issue_id: &str) -> DbResult<Option<String>> {
+#[doc(hidden)]
+pub async fn issue_enrolment(db: &LocalDb, issue_id: &str) -> DbResult<Option<String>> {
     db.query_opt(
         "SELECT token FROM resolution_cleanups WHERE kind='issue' AND subject_id=?1",
         params![issue_id],
@@ -243,7 +238,8 @@ pub(crate) async fn issue_enrolment(db: &LocalDb, issue_id: &str) -> DbResult<Op
     .map(Option::flatten)
 }
 
-pub(crate) async fn clear_issue(db: &LocalDb, issue_id: &str, token: &str) -> DbResult<()> {
+#[doc(hidden)]
+pub async fn clear_issue(db: &LocalDb, issue_id: &str, token: &str) -> DbResult<()> {
     db.execute(
         "DELETE FROM resolution_cleanups
          WHERE kind='issue' AND subject_id=?1 AND token=?2",
@@ -262,7 +258,8 @@ pub(crate) async fn clear_issue_any(conn: &TrackedConnection, issue_id: &str) ->
     Ok(())
 }
 
-pub(crate) async fn clear_calls(db: &LocalDb, turn_id: &str) -> DbResult<()> {
+#[doc(hidden)]
+pub async fn clear_calls(db: &LocalDb, turn_id: &str) -> DbResult<()> {
     db.execute(
         "DELETE FROM resolution_cleanups WHERE kind='calls' AND subject_id=?1",
         params![turn_id],
@@ -271,7 +268,8 @@ pub(crate) async fn clear_calls(db: &LocalDb, turn_id: &str) -> DbResult<()> {
     Ok(())
 }
 
-pub(crate) async fn defer_issue(
+#[doc(hidden)]
+pub async fn defer_issue(
     db: &LocalDb,
     issue_id: &str,
     token: &str,
@@ -384,7 +382,8 @@ pub async fn note_acquisition(db: &LocalDb, job_id: &str) -> Result<usize, Strin
     Ok(recorded)
 }
 
-pub(crate) async fn note_acquisition_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<()> {
+#[doc(hidden)]
+pub async fn note_acquisition_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<()> {
     let mut rows = conn
         .query(
             crate::execution::teardown::RESOLVED_RESOURCE_ISSUES_SQL,
@@ -445,7 +444,3 @@ pub fn observe_job_residencies(orch: &crate::orchestrator::Orchestrator) {
 #[cfg(any(test, feature = "test-utils"))]
 #[path = "resolution_cleanups_testing.rs"]
 pub mod testing;
-
-#[cfg(test)]
-#[path = "resolution_cleanups_tests.rs"]
-mod tests;

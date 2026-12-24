@@ -1,4 +1,14 @@
-use super::*;
+use cairn_checks::check_identity::{EXECUTOR_PROTOCOL_CHECK, EXECUTOR_PROTOCOL_SOURCE};
+use cairn_common::executor_protocol::MutationPolicy;
+use cairn_common::wire_vocabulary::CellPriority;
+use cairn_core::config::project_settings::{CheckCommand, CheckResourceClass};
+use cairn_core::execution::cache::InfraScopes;
+use cairn_core::execution::checks::{
+    check_transport_env, manual::manual_check_batch_item, PlannedCheckBatchItem,
+    PlannedCheckBatchRequest,
+};
+use cairn_core_base::jj::GraphFileChange;
+use std::path::PathBuf;
 
 fn changed_file(path: &str) -> GraphFileChange {
     GraphFileChange {
@@ -25,7 +35,7 @@ fn a_parked_check_never_ages_out_of_its_queue() {
 fn manual_check_wire(
     check_name: &str,
     transport: Vec<(String, String)>,
-) -> crate::execution::wire::CheckBatchWire {
+) -> cairn_core::execution::wire::CheckBatchWire {
     let check: CheckCommand = serde_json::from_value(serde_json::json!({
         "command": "bun run check:executor-protocol",
     }))
@@ -38,7 +48,7 @@ fn manual_check_wire(
             check_name,
             "input",
             &check,
-            &crate::execution::check_placement::resolve_check_placement(
+            &cairn_core::execution::check_placement::resolve_check_placement(
                 check_name,
                 &check,
                 None,
@@ -54,8 +64,8 @@ fn manual_check_wire(
     };
     let request = PlannedCheckBatchRequest {
         project_caches: None,
-        producer: crate::execution::checks::CheckProducer::new(
-            crate::execution::checks::CheckConsumer::Write,
+        producer: cairn_core::execution::checks::CheckProducer::new(
+            cairn_core::execution::checks::CheckConsumer::Write,
             "job",
         ),
         project_id: "project".into(),
@@ -81,7 +91,7 @@ fn manual_check_wire(
         seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,
     };
-    crate::execution::wire::build_check_batch_wire(
+    cairn_core::execution::wire::build_check_batch_wire(
         &request,
         "request".into(),
         "attempt".into(),
