@@ -97,21 +97,6 @@ impl CallbackPort for CallbackHost {
         Box::pin(terminal::finalize_exited_terminal_capture(orch, session_id))
     }
 
-    fn ensure_discord_thread_surface<'a>(
-        &'a self,
-        db: &'a cairn_core_base::storage::LocalDb,
-        guild_id: u64,
-        project_id: &'a str,
-        thread_name: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(channels::ensure_discord_thread_surface(
-            db,
-            guild_id,
-            project_id,
-            thread_name,
-        ))
-    }
-
     fn stop_terminal_by_session<'a>(
         &'a self,
         orch: &'a Orchestrator,

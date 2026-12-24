@@ -19,7 +19,7 @@ fn provider_and_test_graph_do_not_depend_on_runtime() {
         .unwrap();
     for dependency in core["dependencies"].as_array().unwrap() {
         assert!(
-            !matches!(dependency["name"].as_str(), Some("serenity" | "teloxide")),
+            !matches!(dependency["name"].as_str(), Some("teloxide")),
             "provider SDKs belong behind cairn-channels, not directly in cairn-core"
         );
     }

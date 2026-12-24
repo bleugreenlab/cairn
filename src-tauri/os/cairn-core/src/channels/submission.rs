@@ -87,9 +87,6 @@ pub fn submit_route(
             .is_ok()
         {
             delivered = true;
-            if provider == "discord" {
-                super::wake_discord_surfaces();
-            }
         } else {
             route_submission_slot()
                 .lock()
@@ -181,17 +178,17 @@ mod tests {
             context: "[Cairn]".into(),
             job_id: None,
             initiated_by: None,
-            destination: Some("discord:1/2".parse().unwrap()),
+            destination: Some("telegram:42".parse().unwrap()),
             fact_log_id: None,
         };
-        assert_eq!(route_submission_provider(&submission), Some("discord"));
-        let providers = ["imessage", "telegram", "discord"];
+        assert_eq!(route_submission_provider(&submission), Some("telegram"));
+        let providers = ["imessage", "telegram"];
         assert_eq!(
             providers
                 .into_iter()
                 .filter(|provider| route_submission_provider(&submission) == Some(*provider))
                 .collect::<Vec<_>>(),
-            ["discord"]
+            ["telegram"]
         );
     }
 }

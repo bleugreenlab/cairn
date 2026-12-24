@@ -2416,17 +2416,17 @@ mod tests {
     #[test]
     fn validates_declared_variable_values() {
         let response = parse_definition(
-            "---\nname: Test\ndescription: test\nvariables:\n  - name: surface\n    default: imessage\n    values: [imessage, discord]\n---\n{{surface}}",
+            "---\nname: Test\ndescription: test\nvariables:\n  - name: surface\n    default: imessage\n    values: [imessage, telegram]\n---\n{{surface}}",
         )
         .unwrap();
         assert_eq!(response.render(&json!({})).unwrap(), "imessage");
         assert_eq!(
-            response.render(&json!({"surface": "discord"})).unwrap(),
-            "discord"
+            response.render(&json!({"surface": "telegram"})).unwrap(),
+            "telegram"
         );
         response.render(&json!({"surface": "email"})).unwrap_err();
         parse_definition(
-            "---\nname: Test\ndescription: test\nvariables:\n  - name: surface\n    default: email\n    values: [imessage, discord]\n---\n{{surface}}",
+            "---\nname: Test\ndescription: test\nvariables:\n  - name: surface\n    default: email\n    values: [imessage, telegram]\n---\n{{surface}}",
         )
         .unwrap_err();
     }

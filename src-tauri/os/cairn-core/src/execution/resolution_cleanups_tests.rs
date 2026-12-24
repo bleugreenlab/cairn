@@ -344,17 +344,6 @@ impl CallbackPort for UnansweredTerminals {
         Box::pin(async { Ok(None) })
     }
 
-    fn ensure_discord_thread_surface<'a>(
-        &'a self,
-        db: &'a LocalDb,
-        guild_id: u64,
-        project_id: &'a str,
-        thread_name: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        self.0
-            .ensure_discord_thread_surface(db, guild_id, project_id, thread_name)
-    }
-
     fn stop_terminal_by_session<'a>(
         &'a self,
         orch: &'a Orchestrator,

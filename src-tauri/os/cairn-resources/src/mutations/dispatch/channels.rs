@@ -236,19 +236,19 @@ mod tests {
             .unwrap();
         for (conversation, target, kind, classes) in [
             (
-                "discord:1/2",
+                "telegram:-100202",
                 "cairn://p/prj/general",
                 BindingKind::Structural,
                 MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT,
             ),
             (
-                "discord:1/3",
+                "telegram:-100203",
                 "cairn://p/prj/other",
                 BindingKind::Structural,
                 MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT,
             ),
             (
-                "discord:1/9",
+                "telegram:-100209",
                 "cairn://p/prj",
                 BindingKind::Ambient,
                 MESSAGE_CLASS_AGENT_TEXT,
@@ -256,7 +256,7 @@ mod tests {
         ] {
             assert!(cairn_core::channels::ledger::bind_target(
                 &local,
-                "discord",
+                "telegram",
                 conversation,
                 target,
                 kind,
@@ -269,7 +269,7 @@ mod tests {
         let config_dir = tempfile::tempdir().unwrap().keep();
         std::fs::write(
             cairn_core::config::settings::get_settings_path(&config_dir),
-            "channels:\n  discord:\n    enabled: true\n    guildId: '1'\n",
+            "channels:\n  imessage:\n    enabled: true\n  telegram:\n    enabled: true\n    chatId: '-100202'\n",
         )
         .unwrap();
         let search =
@@ -365,7 +365,7 @@ mod tests {
             Some("urgent: my phone")
         );
         assert!(
-            settings.discord.enabled,
+            settings.imessage.enabled,
             "the rest of the document survives"
         );
 
@@ -436,7 +436,7 @@ mod tests {
         assert!(
             cairn_core::config::settings::load_settings(&orch.config_dir)
                 .channels
-                .discord
+                .imessage
                 .enabled,
             "the rest of the document survives"
         );
@@ -448,13 +448,13 @@ mod tests {
     #[tokio::test]
     async fn the_verified_operator_lists_every_binding_and_narrows_by_project() {
         let orch = orchestrator().await;
-        let listing = cairn_mcp::channels::read_as_operator(&orch, "cairn://channels/discord")
+        let listing = cairn_mcp::channels::read_as_operator(&orch, "cairn://channels/telegram")
             .await
             .unwrap();
-        #[allow(clippy::single_element_loop)]
-        for label in ["#other · prj · Discord"] {
-            assert!(listing.contains(label), "{label}: {listing}");
-        }
+        assert!(
+            listing.contains("cairn://channels/telegram/-100203"),
+            "{listing}"
+        );
         assert!(
             cairn_mcp::channels::read_as_operator(&orch, "cairn://p/prj")
                 .await
@@ -558,15 +558,15 @@ mod tests {
         let orch = orchestrator().await;
         let db = &orch.db.local;
         for (id, conversation, guid) in [
-            ("in-1", "discord:1/2", Some("2:50")),
-            ("in-old", "discord:1/2", None),
-            ("in-other", "discord:1/3", Some("3:70")),
+            ("in-1", "telegram:-100202", Some("-100202:50")),
+            ("in-old", "telegram:-100202", None),
+            ("in-other", "telegram:-100203", Some("-100203:70")),
         ] {
             assert!(ledger::insert_inbound(
                 db,
                 &ledger::InboundRecord {
                     id: id.into(),
-                    channel: "discord".into(),
+                    channel: "telegram".into(),
                     provider_guid: None,
                     sender: "1234".into(),
                     text: "hi".into(),
@@ -588,10 +588,10 @@ mod tests {
                 db,
                 &ledger::NewOutbound {
                     id,
-                    channel: "discord",
+                    channel: "telegram",
                     kind: "message",
                     binding_ref: &format!("message:{id}:cairn://p/prj/general"),
-                    conversation: "discord:1/2",
+                    conversation: "telegram:-100202",
                     job_id: None,
                     rendered_text: "earlier",
                     rendering: "text",
@@ -602,13 +602,13 @@ mod tests {
             .unwrap());
         }
         db.execute(
-            "UPDATE channel_outbound SET status = 'sent', provider_guid = '2:60', sent_at = 2 WHERE id = 'out-sent'",
+            "UPDATE channel_outbound SET status = 'sent', provider_guid = '-100202:60', sent_at = 2 WHERE id = 'out-sent'",
             (),
         )
         .await
         .unwrap();
         let runtime = cairn_core::channels::register_test_runtime(
-            "discord",
+            "telegram",
             cairn_core::channels::titles::testing::TitledProvider::replying(native_reply),
         );
         (orch, runtime)
@@ -616,7 +616,7 @@ mod tests {
 
     fn reply(reply_to: serde_json::Value) -> ChangeItem {
         ChangeItem {
-            target: "cairn://channels/discord/prj/general".into(),
+            target: "cairn://channels/telegram/-100202".into(),
             mode: ChangeMode::Append,
             payload: Some(serde_json::json!({ "content": "answer", "replyTo": reply_to })),
         }
@@ -641,7 +641,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(channel_runtime)]
     async fn a_reply_to_a_message_the_view_shows_records_its_native_reference() {
-        for (target, guid) in [("in-1", "2:50"), ("out-sent", "2:60")] {
+        for (target, guid) in [("in-1", "-100202:50"), ("out-sent", "-100202:60")] {
             let (orch, _runtime) = reply_fixture(true).await;
             dispatch_resource_change(
                 &orch,
@@ -682,11 +682,11 @@ mod tests {
         let cases = [
             (
                 serde_json::json!("nope"),
-                "replyTo 'nope' is not a message in #general · prj · Discord (cairn://channels/discord/prj/general)",
+                "replyTo 'nope' is not a message in operator chat · Telegram (cairn://channels/telegram/-100202)",
             ),
             (
                 serde_json::json!("in-other"),
-                "replyTo 'in-other' is not a message in #general · prj · Discord",
+                "replyTo 'in-other' is not a message in operator chat · Telegram",
             ),
             (
                 serde_json::json!("out-pending"),
@@ -694,7 +694,7 @@ mod tests {
             ),
             (
                 serde_json::json!("in-old"),
-                "message in-old was recorded before Cairn kept provider message ids, so Discord cannot reply to it natively",
+                "message in-old was recorded before Cairn kept provider message ids, so Telegram cannot reply to it natively",
             ),
             (
                 serde_json::json!(7),
@@ -709,8 +709,8 @@ mod tests {
                 .unwrap()
         };
         let before = count().await;
-        for (reply_to, _) in cases {
-            dispatch_resource_change(
+        for (reply_to, expected) in cases {
+            let error = dispatch_resource_change(
                 &orch,
                 &request(Some("r-live")),
                 0,
@@ -718,17 +718,17 @@ mod tests {
                 false,
             )
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .error;
+            assert!(error.contains(expected), "{error}");
             assert_eq!(count().await, before, "{reply_to} ledgered nothing");
         }
     }
 
     #[tokio::test]
+    #[serial_test::serial(channel_runtime)]
     async fn a_reachable_conversation_is_still_refused_while_its_provider_is_down() {
         let orch = orchestrator().await;
-        #[allow(clippy::single_element_loop)]
-        for target in ["cairn://channels/discord/prj/general"] {
-            refusal(&orch, Some("r-live"), target).await;
-        }
+        refusal(&orch, Some("r-live"), "cairn://channels/telegram/-100202").await;
     }
 }

@@ -1460,7 +1460,7 @@ pub mod testing {
 
     pub const T0: i64 = 1_790_000_000;
 
-    pub const CONVERSATION: &str = "discord:1/2";
+    pub const CONVERSATION: &str = "telegram:42";
 
     pub const DEVOPS: &str = "cairn://p/cairn/devops";
 
@@ -1479,7 +1479,7 @@ pub mod testing {
             local,
             &crate::channels::ledger::InboundRecord {
                 id: inbound.clone(),
-                channel: "discord".into(),
+                channel: "telegram".into(),
                 provider_guid: None,
                 sender: "ada".into(),
                 text: format!("message {n}"),
@@ -1496,7 +1496,7 @@ pub mod testing {
         .await
         .unwrap();
         let fields = json!({
-            "project": "cairn", "provider": "discord", "conversation": CONVERSATION,
+            "project": "cairn", "provider": "telegram", "conversation": CONVERSATION,
             "sender": "ada", "bindingKind": binding_kind, "addressed": false,
             "target": "cairn://p/cairn", "receivedAt": at * 1000,
         });
@@ -1507,8 +1507,8 @@ pub mod testing {
                 source: "channel_message".into(),
                 identity: format!("channel-message:{inbound}"),
                 record_ref: CairnResource::ChannelsConversation {
-                    provider: "discord".into(),
-                    path: vec!["cairn".into()],
+                    provider: "telegram".into(),
+                    path: vec!["42".into()],
                 }
                 .to_uri(),
                 record_id: Some(inbound),

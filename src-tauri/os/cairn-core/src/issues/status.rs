@@ -333,34 +333,6 @@ async fn update_status_under(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Issue not found after status update: {id}"))?;
-    if is_terminal_state {
-        let discord = crate::config::settings::load_settings(&orch.config_dir)
-            .channels
-            .discord;
-        if discord.enabled {
-            let guild_id = discord
-                .guild_id
-                .parse::<u64>()
-                .map_err(|_| "Discord guild ID must be an unsigned integer".to_string())?;
-            let project = cairn_core_base::projects::crud::get_db(&owning_db, &issue.project_id)
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| {
-                    format!("Project not found for terminal issue: {}", issue.project_id)
-                })?;
-            let target = format!("cairn://p/{}/{}", project.key, issue.number);
-            if crate::channels::discord_intent::request_issue_lock(
-                &owning_db,
-                guild_id,
-                &target,
-                chrono::Utc::now().timestamp(),
-            )
-            .await?
-            {
-                crate::channels::wake_discord_surfaces();
-            }
-        }
-    }
     let _ = orch.services.emitter.emit(
         "db-change",
         crate::notify::issue_db_change(&issue, "update"),

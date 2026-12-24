@@ -5,17 +5,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-const PROVIDERS: [&str; 4] = ["app", "imessage", "telegram", "discord"];
-const TOKENS: [(&str, &str, &str); 2] = [
-    ("telegram", "channel/telegram", "telegramToken"),
-    ("discord", "channel/discord", "discordToken"),
-];
+const PROVIDERS: [&str; 3] = ["app", "imessage", "telegram"];
+const TOKENS: [(&str, &str, &str); 1] = [("telegram", "channel/telegram", "telegramToken")];
 
 fn token_info(provider: &str) -> Result<(&'static str, &'static str), String> {
     TOKENS
         .iter()
         .find_map(|(name, server, slot)| (*name == provider).then_some((*server, *slot)))
-        .ok_or_else(|| "Only Telegram and Discord have channel tokens".into())
+        .ok_or_else(|| "Only Telegram has a channel token".into())
 }
 
 fn snapshot(config_dir: &std::path::Path) -> Result<(Value, String), String> {
@@ -131,7 +128,6 @@ pub fn set_purpose(
 pub fn restart(provider: &str) {
     match provider {
         "telegram" => super::retry_telegram_admission(),
-        "discord" => super::retry_discord_admission(),
         "imessage" => super::retry_admission(),
         _ => (),
     }
@@ -139,16 +135,10 @@ pub fn restart(provider: &str) {
 
 fn validate_enabled(provider: &str, config: &Value) -> Result<(), String> {
     match provider {
-        "telegram" | "discord" => {
-            let valid_destination = if provider == "telegram" {
-                config["chatId"]
-                    .as_str()
-                    .is_some_and(|id| id.parse::<i64>().is_ok())
-            } else {
-                config["guildId"]
-                    .as_str()
-                    .is_some_and(|id| id.parse::<u64>().is_ok())
-            };
+        "telegram" => {
+            let valid_destination = config["chatId"]
+                .as_str()
+                .is_some_and(|id| id.parse::<i64>().is_ok());
             let valid_users = config["allowFrom"].as_array().is_some_and(|users| {
                 !users.is_empty()
                     && users
@@ -239,7 +229,6 @@ struct ChannelIntent {
     app: BTreeMap<String, Value>,
     imessage: BTreeMap<String, Value>,
     telegram: BTreeMap<String, Value>,
-    discord: BTreeMap<String, Value>,
 }
 
 type DiffRow = (Vec<String>, Option<Value>, Option<Value>);
@@ -264,7 +253,6 @@ fn allowed_field(provider: &str, key: &str) -> bool {
         "enabled" | "allowFrom" | "inboundCapabilities" | "route" => provider != "app",
         "to" | "executor" => provider == "imessage",
         "chatId" => provider == "telegram",
-        "guildId" => provider == "discord",
         _ => false,
     }
 }
@@ -280,7 +268,7 @@ fn normalize_field(key: &str, value: &mut Value) -> Result<(), String> {
             true
         }
         "executor" => value.is_null() || value.is_string(),
-        "chatId" | "guildId" | "to" => value.is_string(),
+        "chatId" | "to" => value.is_string(),
         "enabled" => value.is_boolean(),
         "allowFrom" => value
             .as_array()
@@ -339,13 +327,7 @@ impl SettingsCandidate {
             let token = secret(slot)
                 .ok_or("Channel token was saved, but account identity could not be resolved")?
                 .trim();
-            let identify = async {
-                if provider == "telegram" {
-                    super::telegram::identify_bot(token).await
-                } else {
-                    super::discord::identify_bot(token).await
-                }
-            };
+            let identify = super::telegram::identify_bot(token);
             match tokio::time::timeout(std::time::Duration::from_secs(10), identify).await {
                 Ok(Ok(account)) => outcomes.push(format!("{provider} token saved for {account}.")),
                 _ => outcomes.push(format!(
@@ -374,7 +356,7 @@ impl SettingsCandidate {
         }
         safe_value(&value)?;
         let intent: ChannelIntent = serde_json::from_value(value)
-            .map_err(|_| "Expected a channel patch keyed by app, imessage, telegram or discord")?;
+            .map_err(|_| "Expected a channel patch keyed by app, imessage or telegram")?;
         let mut candidate = Self {
             value: json!({}),
             from_digest: digest,
@@ -387,12 +369,11 @@ impl SettingsCandidate {
             next: before.clone(),
             restarts: BTreeSet::new(),
         };
-        for (provider, mut fields) in PROVIDERS.into_iter().zip([
-            intent.app,
-            intent.imessage,
-            intent.telegram,
-            intent.discord,
-        ]) {
+        for (provider, mut fields) in
+            PROVIDERS
+                .into_iter()
+                .zip([intent.app, intent.imessage, intent.telegram])
+        {
             let mut normalized = serde_json::Map::new();
             let mut widens_reach = false;
             if let Some(operation) = fields.remove("token") {
@@ -454,7 +435,7 @@ impl SettingsCandidate {
                     .insert(key, value);
             }
             candidate.requires_luv |= widens_reach;
-            if matches!(provider, "telegram" | "discord")
+            if provider == "telegram"
                 && (widens_reach || candidate.tokens.contains_key(provider))
                 && before[provider]["tokenPresent"] == Value::Bool(true)
             {
@@ -611,8 +592,7 @@ mod tests {
         let current = json!({
             "app": {"purpose": "ordinary"},
             "imessage": {"enabled":true},
-            "telegram": {"enabled":true,"tokenPresent":true},
-            "discord": {"enabled":false,"tokenPresent":false}
+            "telegram": {"enabled":true,"tokenPresent":true}
         });
         let build = |patch| {
             SettingsCandidate::build(current.clone(), "baseline".into(), patch, Some("baseline"))
@@ -627,10 +607,10 @@ mod tests {
             .consequences
             .iter()
             .any(|line| line.contains("offline")));
-        let widened = build(json!({"telegram":{"purpose":"my phone","token":"replace"}, "discord":{"enabled":true,"guildId":"123","allowFrom":["456"],"token":"set"}})).unwrap();
+        let widened = build(json!({"telegram":{"purpose":"my phone","token":"replace","chatId":"123","allowFrom":["456"]}})).unwrap();
         assert!(widened.requires_luv);
-        assert_eq!(widened.secret_slots, ["telegramToken", "discordToken"]);
-        assert_eq!(widened.restarts.len(), 2);
+        assert_eq!(widened.secret_slots, ["telegramToken"]);
+        assert_eq!(widened.restarts.len(), 1);
         for invalid in [
             json!({"telegram":{"token":"sentinel-secret"}}),
             json!({"telegram":{"purpose":"\u{202e}spoof"}}),

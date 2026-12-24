@@ -92,7 +92,8 @@ async fn deliveries_to_conn(conn: &TrackedConnection, address: &str) -> DbResult
         .query(
             &format!(
                 "SELECT provider, conversation, target_uri FROM channel_conversation_binding
-                  WHERE {NAMES} ORDER BY provider, conversation"
+                  WHERE provider IN ('imessage', 'telegram') AND {NAMES}
+                  ORDER BY provider, conversation"
             ),
             params![address],
         )
@@ -101,24 +102,6 @@ async fn deliveries_to_conn(conn: &TrackedConnection, address: &str) -> DbResult
         found.push(format!(
             "the {} conversation {} (bound to {})",
             row.text(0)?,
-            row.text(1)?,
-            row.text(2)?
-        ));
-    }
-    drop(rows);
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT id, surface_kind, target_uri FROM discord_surface
-                  WHERE target_uri IS NOT NULL AND {NAMES} ORDER BY id"
-            ),
-            params![address],
-        )
-        .await?;
-    while let Some(row) = rows.next().await? {
-        found.push(format!(
-            "Discord surface {} ({}, bound to {})",
-            row.i64(0)?,
             row.text(1)?,
             row.text(2)?
         ));

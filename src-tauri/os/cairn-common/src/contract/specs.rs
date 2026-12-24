@@ -2,11 +2,8 @@ use super::types::*;
 use cairn_uri::ResourceKind;
 
 pub(crate) const CONTENT: KeySpec = KeySpec::new("content", KeyType::Str, "");
-pub(crate) const CHANNEL_PROVIDER: KeySpec = KeySpec::new(
-    "provider",
-    KeyType::Str,
-    "app | discord | imessage | telegram",
-);
+pub(crate) const CHANNEL_PROVIDER: KeySpec =
+    KeySpec::new("provider", KeyType::Str, "app | imessage | telegram");
 pub(crate) const CHANNEL_PURPOSE: KeySpec = KeySpec::new(
     "purpose",
     KeyType::Str,
@@ -1254,7 +1251,7 @@ pub(crate) const SETTINGS_PRIVATE_DEDICATED_PROCESS_CAPACITY: KeySpec = KeySpec:
 pub(crate) const SETTINGS_CHANNELS: KeySpec = KeySpec::new(
     "channels",
     KeyType::Object,
-    "draft {app?, imessage?, telegram?, discord?}; token changes use set/replace/delete intents, not token values",
+    "draft {app?, imessage?, telegram?}; token changes use set/replace/delete intents, not token values",
 );
 pub(crate) const SETTINGS_UPDATES: KeySpec = KeySpec::new(
     "updates",

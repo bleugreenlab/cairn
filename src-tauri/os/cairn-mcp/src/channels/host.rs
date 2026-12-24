@@ -1,13 +1,10 @@
-use super::{discord_surfaces, imessage, router, state_card};
-use cairn_channels::{
-    address, discord, telegram, ChannelHealth, ChannelLiveness, ChannelProvider, OperatorPresence,
-};
+use super::{imessage, router};
+use cairn_channels::{telegram, ChannelHealth, ChannelLiveness, ChannelProvider, OperatorPresence};
 use cairn_core::channels::{
-    admission_state, ambient_consuming_routes, clear_admission_state, discord_admission_wake,
-    discord_surface_wake, held_asks, imessage_admission_wake, install_runtime, ledger,
-    operator_presence, operator_presence_mode, remove_runtime, router_blocker, running_runtime,
-    set_admission_state, set_router_blocker, submission, supervise_admission,
-    telegram_admission_wake, telegram_identity_error, wake_discord_surfaces, OperatorPresenceMode,
+    admission_state, clear_admission_state, held_asks, imessage_admission_wake, install_runtime,
+    ledger, operator_presence, operator_presence_mode, remove_runtime, router_blocker,
+    running_runtime, set_admission_state, set_router_blocker, submission, supervise_admission,
+    telegram_admission_wake, telegram_identity_error, OperatorPresenceMode,
 };
 use serde::Serialize;
 use std::sync::Arc;
@@ -32,13 +29,11 @@ fn channel_token_error(
 #[cfg(test)]
 #[test]
 fn channel_token_validation_preserves_unavailability() {
-    for channel in ["Discord", "Telegram"] {
-        let error = "Keychain unavailable: unlock the login keychain".to_string();
-        assert_eq!(
-            channel_token_error(channel, &Err(error.clone())),
-            Some(error)
-        );
-    }
+    let error = "Keychain unavailable: unlock the login keychain".to_string();
+    assert_eq!(
+        channel_token_error("Telegram", &Err(error.clone())),
+        Some(error)
+    );
 }
 
 #[derive(Default)]
@@ -46,49 +41,6 @@ struct SessionContinuity {
     config: Option<Vec<u8>>,
     downtime_started: Option<Instant>,
     running_since: Option<Instant>,
-}
-
-const PIN_FAILURE_WINDOW: i64 = 7 * 24 * 60 * 60;
-
-fn discord_pin_degradation(failure: &state_card::PinFailure) -> String {
-    let channel = failure
-        .conversation
-        .parse::<address::ConversationAddress>()
-        .ok()
-        .and_then(|address| match address.destination() {
-            address::ConversationDestination::Discord { channel_id, .. } => Some(*channel_id),
-            _ => None,
-        })
-        .map_or_else(|| failure.conversation.clone(), |id| id.to_string());
-    let detail = failure
-        .error
-        .strip_prefix("could not pin Discord message: ")
-        .unwrap_or(&failure.error);
-    let target = &failure.target_uri;
-    format!(
-        "Cards are not being pinned: {detail} in Discord channel {channel} ({target}). Grant the bot MANAGE_MESSAGES on that channel and its parent category; cards keep updating unpinned meanwhile."
-    )
-}
-
-fn add_degradation(
-    state: &'static str,
-    detail: Option<String>,
-    degradation: Option<String>,
-) -> (&'static str, Option<String>) {
-    let Some(degradation) = degradation else {
-        return (state, detail);
-    };
-    match state {
-        "bridgeUp" => ("degraded", Some(degradation)),
-        "degraded" => (
-            "degraded",
-            Some(match detail {
-                Some(detail) => format!("{detail} {degradation}"),
-                None => degradation,
-            }),
-        ),
-        _ => (state, detail),
-    }
 }
 
 impl SessionContinuity {
@@ -127,25 +79,6 @@ impl SessionContinuity {
     fn disabled(&mut self) {
         *self = Self::default();
     }
-}
-
-pub async fn ensure_discord_thread_surface(
-    db: &cairn_core_base::storage::LocalDb,
-    guild_id: u64,
-    project_id: &str,
-    thread_name: &str,
-) -> Result<(), String> {
-    let project = cairn_core_base::projects::crud::get_db(db, project_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("Project not found after thread creation: {project_id}"))?;
-    let target =
-        cairn_uri::build_thread_uri(&project.key, &cairn_uri::ThreadHome::top(thread_name));
-    let now = chrono::Utc::now().timestamp();
-    discord_surfaces::ensure_thread_surface(db, guild_id, &project.key, &target, now).await?;
-    discord_surfaces::ensure_ambient_surface(db, guild_id, &project.key, now).await?;
-    wake_discord_surfaces();
-    Ok(())
 }
 
 pub async fn configured_conversations_json(
@@ -195,7 +128,6 @@ pub async fn set_conversation_agent_text(
 }
 
 pub fn stop_channels_for_teardown() {
-    discord_admission_wake().notify_waiters();
     telegram_admission_wake().notify_waiters();
     imessage_admission_wake().notify_waiters();
 }
@@ -210,159 +142,6 @@ async fn park_if_sealed(
             Some(("stopped", cairn_core::teardown::QUIESCE_REFUSAL.to_string())),
         );
         std::future::pending::<()>().await;
-    }
-}
-
-async fn supervise_discord(orch: cairn_core::internal::orchestrator::Orchestrator) {
-    let mut continuity = SessionContinuity::default();
-    loop {
-        park_if_sealed(&orch, "discord").await;
-        let config = cairn_core::config::settings::load_settings(&orch.config_dir)
-            .channels
-            .discord;
-        if !config.enabled {
-            continuity.disabled();
-            clear_admission_state("discord");
-            tokio::select! {
-                () = discord_admission_wake().notified() => {},
-                () = tokio::time::sleep(ADMISSION_RETRY_INTERVAL) => {},
-            }
-            continue;
-        }
-        let error = if config.guild_id.trim().is_empty() {
-            Some("Discord channel requires a guild ID".to_string())
-        } else if config.guild_id.parse::<u64>().is_err() {
-            Some("Discord guild ID must be an unsigned integer".to_string())
-        } else if config.allow_from.is_empty() {
-            Some("Discord channel requires at least one allowed user ID".to_string())
-        } else {
-            None
-        };
-        let allowed = config
-            .allow_from
-            .iter()
-            .map(|id| id.parse::<u64>())
-            .collect::<Result<Vec<_>, _>>();
-        let token = cairn_core::security::broker::web_provider_key(
-            "channel/discord",
-            "BOT_TOKEN",
-            "connect the Discord channel",
-        );
-        let validation = error
-            .or_else(|| {
-                allowed
-                    .as_ref()
-                    .err()
-                    .map(|_| "Discord allowlist entries must be numeric user IDs".to_string())
-            })
-            .or_else(|| channel_token_error("Discord", &token));
-        if let Some(error) = validation {
-            set_admission_state("discord", Some(("stopped", error)));
-            tokio::select! {
-                () = discord_admission_wake().notified() => {},
-                () = tokio::time::sleep(ADMISSION_RETRY_INTERVAL) => {},
-            }
-            continue;
-        }
-        // WHY: await the boot-time TLS root load before the provider builds its client.
-        cairn_tls::ready().await;
-        let provider = discord::DiscordProvider::new(
-            token.unwrap().unwrap().expose().to_string(),
-            config
-                .guild_id
-                .parse::<u64>()
-                .expect("validated Discord guild ID"),
-            allowed.unwrap(),
-        );
-        install_runtime("discord", provider.clone());
-        clear_admission_state("discord");
-        set_router_blocker("discord", None);
-        let (mut gateway, gateway_shutdown) = match provider.start().await {
-            Ok(gateway) => gateway,
-            Err(error) => {
-                set_admission_state("discord", Some(("stopped", error)));
-                remove_runtime("discord");
-                tokio::time::sleep(ADMISSION_RETRY_INTERVAL).await;
-                continue;
-            }
-        };
-        let boundary = continuity.boundary(&config, Instant::now());
-        let mut tasks = router::spawn(
-            orch.clone(),
-            provider.clone(),
-            "discord",
-            config.guild_id.clone(),
-            config.route.clone(),
-            config.inbound_capabilities,
-            boundary,
-        );
-        let surface_orch = orch.clone();
-        let surface_provider: Arc<dyn discord::DiscordApi> = provider.clone();
-        let card_provider: Arc<dyn ChannelProvider> = provider.clone();
-        tasks.push(cairn_common::task::spawn(async move {
-            loop {
-                let now = chrono::Utc::now().timestamp();
-                for db in surface_orch.db.all_dbs().await {
-                    if let Err(error) = discord_surfaces::ensure_ambient_homes(&db, now).await {
-                        log::warn!("could not ensure Discord ambient channels: {error}");
-                    }
-                    let reconciler = discord_surfaces::DiscordSurfaceReconciler::with_binding_db(
-                        db.clone(),
-                        surface_orch.db.local.clone(),
-                        surface_provider.clone(),
-                    );
-                    if let Err(error) = reconciler.reconcile_due(now).await {
-                        log::warn!("Discord surface reconciliation failed: {error}");
-                    }
-                    let card_sweep = Instant::now();
-                    if let Err(error) = state_card::reconcile_discord_cards(
-                        &db,
-                        &surface_orch.db.local,
-                        card_provider.as_ref(),
-                        now,
-                    )
-                    .await
-                    {
-                        log::warn!("Discord state-card reconciliation failed: {error}");
-                    }
-                    log::debug!("Discord state-card sweep took {:?}", card_sweep.elapsed());
-                }
-                tokio::select! {
-                    () = discord_surface_wake().notified() => {},
-                    () = tokio::time::sleep(Duration::from_secs(30)) => {},
-                }
-            }
-        }));
-        let mut gateway_finished = false;
-        loop {
-            tokio::select! {
-                result = &mut gateway => {
-                    gateway_finished = true;
-                    if let Ok(Err(error)) = result {
-                        set_admission_state("discord", Some(("stopped", error)));
-                    }
-                    break;
-                }
-                () = discord_admission_wake().notified() => break,
-                () = tokio::time::sleep(ADMISSION_RETRY_INTERVAL) => {
-                    continuity.observe_running(Instant::now());
-                    let mut current = cairn_core::config::settings::load_settings(&orch.config_dir).channels.discord;
-                    current.purpose.clone_from(&config.purpose);
-                    if current != config { break; }
-                }
-            }
-        }
-        if !gateway_finished {
-            gateway_shutdown.shutdown().await;
-            let _ = gateway.await;
-        }
-        for task in tasks.drain(..) {
-            task.abort();
-        }
-        remove_runtime("discord");
-        submission::unregister("discord");
-        set_router_blocker("discord", None);
-        continuity.stopped(Instant::now());
     }
 }
 
@@ -384,56 +163,6 @@ pub struct ChannelRuntimeStatus {
     pub failed_count: i64,
     pub held_by_agent_count: i64,
     pub oldest_held_ask_age_seconds: Option<i64>,
-    pub ambient: Vec<AmbientConversationStatus>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AmbientConversationStatus {
-    pub project: String,
-    pub conversation: String,
-    pub consuming_routes: Vec<String>,
-    pub detail: Option<String>,
-}
-
-async fn ambient_status(
-    orch: &cairn_core::internal::orchestrator::Orchestrator,
-    provider_id: &str,
-) -> Vec<AmbientConversationStatus> {
-    let conversations = ledger::list_ambient_conversations(&orch.db.local, provider_id)
-        .await
-        .unwrap_or_default();
-    let mut statuses = Vec::with_capacity(conversations.len());
-    for (conversation, project) in conversations {
-        let (consuming_routes, detail) = match ambient_consuming_routes(
-            orch,
-            provider_id,
-            &conversation,
-            &project,
-        )
-        .await
-        {
-            Ok(routes) if routes.is_empty() => (
-                routes,
-                Some(format!(
-                    "No route consumes this channel; messages are logged to {}/events but not routed.",
-                    cairn_uri::build_project_uri(&project)
-                )),
-            ),
-            Ok(routes) => (routes, None),
-            Err(error) => (
-                Vec::new(),
-                Some(format!("Could not read this project's routes: {error}")),
-            ),
-        };
-        statuses.push(AmbientConversationStatus {
-            project,
-            conversation,
-            consuming_routes,
-            detail,
-        });
-    }
-    statuses
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -489,17 +218,6 @@ pub async fn runtime_status(
     } else {
         classify_runtime_health(health, router_blocker)
     };
-    let pin_degradation = if provider_id == "discord" {
-        let since = chrono::Utc::now().timestamp() - PIN_FAILURE_WINDOW;
-        state_card::latest_pin_failure(&orch.db.local, provider_id, since)
-            .await
-            .ok()
-            .flatten()
-            .map(|failure| discord_pin_degradation(&failure))
-    } else {
-        None
-    };
-    let (state, detail) = add_degradation(state, detail, pin_degradation);
     let unsolicited_inbound = ledger::list_inbound(&orch.db.local, provider_id, 50)
         .await
         .unwrap_or_default()
@@ -514,7 +232,6 @@ pub async fn runtime_status(
     let (last_send_error, undelivered) = ledger::outbound_status(&orch.db.local, provider_id).await;
     let held = held_asks(provider_id);
     let now = chrono::Utc::now().timestamp();
-    let ambient = ambient_status(orch, provider_id).await;
     ChannelRuntimeStatus {
         provider: provider_id,
         state,
@@ -533,7 +250,6 @@ pub async fn runtime_status(
         oldest_held_ask_age_seconds: held
             .oldest_held_at
             .map(|raised| now.saturating_sub(raised).max(0)),
-        ambient,
     }
 }
 
@@ -559,7 +275,6 @@ pub fn spawn_configured(orch: cairn_core::internal::orchestrator::Orchestrator) 
     cairn_core::routes::spawn_attention_minter(orch.clone());
     cairn_core::routes::feedback::spawn(orch.clone());
     cairn_common::task::spawn(supervise_telegram(orch.clone()));
-    cairn_common::task::spawn(supervise_discord(orch.clone()));
     cairn_common::task::spawn(async move {
         loop {
             park_if_sealed(&orch, "imessage").await;
@@ -879,24 +594,6 @@ async fn supervise_telegram(orch: cairn_core::internal::orchestrator::Orchestrat
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pin_permission_failure_degrades_ready_discord_with_channel_guidance() {
-        let detail = discord_pin_degradation(&state_card::PinFailure {
-            conversation: "discord:1/42".into(),
-            target_uri: "cairn://p/cairn/4704".into(),
-            error: "could not pin Discord message: Missing Permissions".into(),
-        });
-        let (state, detail) = add_degradation("bridgeUp", None, Some(detail));
-
-        assert_eq!(state, "degraded");
-        assert_eq!(
-            detail.as_deref(),
-            Some(
-                "Cards are not being pinned: Missing Permissions in Discord channel 42 (cairn://p/cairn/4704). Grant the bot MANAGE_MESSAGES on that channel and its parent category; cards keep updating unpinned meanwhile."
-            )
-        );
-    }
 
     #[test]
     fn session_continuity_resumes_only_an_identical_short_interruption() {

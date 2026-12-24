@@ -77,44 +77,25 @@ fn parses_and_roundtrips_the_channels_tree() {
     assert_eq!(channels.to_uri(), "cairn://channels");
     assert_eq!(channels.kind(), ResourceKind::Channels);
 
-    let discord = CairnResource::ChannelsProvider {
-        provider: "discord".into(),
+    let provider = CairnResource::ChannelsProvider {
+        provider: "telegram".into(),
     };
     assert_eq!(
-        parse_uri("cairn://channels/discord?limit=5"),
-        Some(discord.clone())
+        parse_uri("cairn://channels/telegram?limit=5"),
+        Some(provider.clone())
     );
-    assert_eq!(discord.to_uri(), "cairn://channels/discord");
-    assert_eq!(discord.label(&LabelContext::default()), "Discord channels");
+    assert_eq!(provider.to_uri(), "cairn://channels/telegram");
+    assert_eq!(
+        provider.label(&LabelContext::default()),
+        "Telegram channels"
+    );
 
-    for (uri, path, label) in [
-        (
-            "cairn://channels/discord/cairn",
-            vec!["cairn"],
-            "#ambient · cairn · Discord",
-        ),
-        (
-            "cairn://channels/discord/cairn/channels",
-            vec!["cairn", "channels"],
-            "#channels · cairn · Discord",
-        ),
-        (
-            "cairn://channels/discord/cairn/6772",
-            vec!["cairn", "6772"],
-            "#6772 · cairn · Discord",
-        ),
-    ] {
-        let resource = CairnResource::ChannelsConversation {
-            provider: "discord".into(),
-            path: path.into_iter().map(str::to_string).collect(),
-        };
-        assert_eq!(parse_uri(uri), Some(resource.clone()), "{uri}");
-        assert_eq!(resource.to_uri(), uri);
-        assert_eq!(resource.kind(), ResourceKind::ChannelsConversation);
-        assert_eq!(resource.label(&LabelContext::default()), label);
-        assert_eq!(resource.project(), None);
-        assert_eq!(resource.issue_number(), None);
-    }
+    assert_eq!(
+        parse_uri("cairn://channels/app"),
+        Some(CairnResource::ChannelsProvider {
+            provider: "app".into()
+        })
+    );
 
     let imessage = CairnResource::ChannelsConversation {
         provider: "imessage".into(),
@@ -135,8 +116,22 @@ fn parses_and_roundtrips_the_channels_tree() {
     };
     assert_eq!(
         parse_uri("cairn://channels/telegram/-100123"),
-        Some(telegram)
+        Some(telegram.clone())
     );
+    assert_eq!(telegram.to_uri(), "cairn://channels/telegram/-100123");
+    assert_eq!(telegram.kind(), ResourceKind::ChannelsConversation);
+    assert_eq!(telegram.label(&LabelContext::default()), "Telegram chat");
+    assert_eq!(telegram.project(), None);
+    assert_eq!(telegram.issue_number(), None);
+
+    for uri in [
+        "cairn://channels/discord?limit=5",
+        "cairn://channels/discord/cairn",
+        "cairn://channels/discord/cairn/channels",
+        "cairn://channels/discord/cairn/6772",
+    ] {
+        assert_eq!(parse_uri(uri), None, "{uri}");
+    }
 
     assert_eq!(parse_uri("cairn://channels/conversations"), None);
     assert_eq!(parse_uri("cairn://channels/slack/x"), None);

@@ -10,7 +10,7 @@ variables:
     description: The destination messaging surface
     required: false
     default: imessage
-    values: [imessage, discord]
+    values: [imessage, telegram]
 output: text
 timeout: 15s
 examples:

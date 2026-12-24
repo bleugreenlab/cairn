@@ -5,17 +5,15 @@ use std::{error::Error, fmt, str::FromStr};
 pub enum ConversationProvider {
     IMessage,
     Telegram,
-    Discord,
 }
 
 impl ConversationProvider {
-    pub const ALL: [Self; 3] = [Self::IMessage, Self::Telegram, Self::Discord];
+    pub const ALL: [Self; 2] = [Self::IMessage, Self::Telegram];
 
     pub const fn id(self) -> &'static str {
         match self {
             Self::IMessage => "imessage",
             Self::Telegram => "telegram",
-            Self::Discord => "discord",
         }
     }
 
@@ -23,7 +21,6 @@ impl ConversationProvider {
         match self {
             Self::IMessage => "iMessage",
             Self::Telegram => "Telegram",
-            Self::Discord => "Discord",
         }
     }
 }
@@ -41,7 +38,6 @@ impl FromStr for ConversationProvider {
         match value.trim().to_ascii_lowercase().as_str() {
             "imessage" => Ok(Self::IMessage),
             "telegram" => Ok(Self::Telegram),
-            "discord" => Ok(Self::Discord),
             provider => Err(ConversationAddressError::UnknownProvider(
                 provider.to_string(),
             )),
@@ -53,7 +49,6 @@ impl FromStr for ConversationProvider {
 pub enum ConversationDestination {
     IMessage { handle: String },
     Telegram { chat_id: i64 },
-    Discord { guild_id: u64, channel_id: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,29 +84,10 @@ impl ConversationAddress {
         })
     }
 
-    pub fn discord(guild_id: &str, channel_id: &str) -> Result<Self, ConversationAddressError> {
-        let numeric = |component: &str, name: &str| {
-            component
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| ConversationAddressError::Malformed {
-                    provider: ConversationProvider::Discord,
-                    message: format!("Discord {name} ID must be an unsigned integer"),
-                })
-        };
-        Ok(Self {
-            destination: ConversationDestination::Discord {
-                guild_id: numeric(guild_id, "guild")?,
-                channel_id: numeric(channel_id, "channel")?,
-            },
-        })
-    }
-
     pub const fn provider(&self) -> ConversationProvider {
         match self.destination {
             ConversationDestination::IMessage { .. } => ConversationProvider::IMessage,
             ConversationDestination::Telegram { .. } => ConversationProvider::Telegram,
-            ConversationDestination::Discord { .. } => ConversationProvider::Discord,
         }
     }
 
@@ -130,24 +106,6 @@ impl FromStr for ConversationAddress {
         match ConversationProvider::from_str(provider)? {
             ConversationProvider::IMessage => Self::imessage(destination),
             ConversationProvider::Telegram => Self::telegram(destination),
-            ConversationProvider::Discord => {
-                let (guild_id, channel_id) = destination.split_once('/').ok_or_else(|| {
-                    ConversationAddressError::Malformed {
-                        provider: ConversationProvider::Discord,
-                        message:
-                            "Discord address must contain guild and channel IDs separated by '/'"
-                                .into(),
-                    }
-                })?;
-                if channel_id.contains('/') {
-                    return Err(ConversationAddressError::Malformed {
-                        provider: ConversationProvider::Discord,
-                        message: "Discord address must contain exactly one guild/channel separator"
-                            .into(),
-                    });
-                }
-                Self::discord(guild_id, channel_id)
-            }
         }
     }
 }
@@ -161,10 +119,6 @@ impl fmt::Display for ConversationAddress {
             ConversationDestination::Telegram { chat_id } => {
                 write!(formatter, "telegram:{chat_id}")
             }
-            ConversationDestination::Discord {
-                guild_id,
-                channel_id,
-            } => write!(formatter, "discord:{guild_id}/{channel_id}"),
         }
     }
 }
@@ -208,7 +162,7 @@ impl fmt::Display for ConversationAddressError {
             ),
             Self::UnknownProvider(provider) => write!(
                 formatter,
-                "unknown conversation provider `{provider}`; expected imessage, telegram, or discord"
+                "unknown conversation provider `{provider}`; expected imessage or telegram"
             ),
             Self::Malformed { message, .. } => formatter.write_str(message),
         }
@@ -223,10 +177,12 @@ pub struct ConversationCapabilities {
     pub create_into_container: bool,
 }
 
-pub const fn conversation_capabilities(provider: ConversationProvider) -> ConversationCapabilities {
+pub const fn conversation_capabilities(
+    _provider: ConversationProvider,
+) -> ConversationCapabilities {
     ConversationCapabilities {
         append_to_conversation: true,
-        create_into_container: matches!(provider, ConversationProvider::Discord),
+        create_into_container: false,
     }
 }
 
@@ -257,7 +213,6 @@ mod tests {
         let cases = [
             (" IMessage: USER@Example.COM ", "imessage:user@example.com"),
             ("TELEGRAM: -00123 ", "telegram:-123"),
-            ("Discord: 001 / 002 ", "discord:1/2"),
         ];
         for (input, canonical) in cases {
             let parsed: ConversationAddress = input.parse().unwrap();
@@ -281,7 +236,7 @@ mod tests {
                 .parse::<ConversationAddress>()
                 .unwrap_err()
                 .to_string(),
-            "unknown conversation provider `linear`; expected imessage, telegram, or discord"
+            "unknown conversation provider `linear`; expected imessage or telegram"
         );
         assert_eq!(
             "telegram:operator"
@@ -291,22 +246,22 @@ mod tests {
             "Telegram chat ID must be a signed integer"
         );
         assert_eq!(
-            "discord:1"
+            "discord:1/2"
                 .parse::<ConversationAddress>()
                 .unwrap_err()
                 .to_string(),
-            "Discord address must contain guild and channel IDs separated by '/'"
+            "unknown conversation provider `discord`; expected imessage or telegram"
         );
     }
 
     #[test]
-    fn only_discord_can_create_into_a_container() {
+    fn transports_append_to_conversations_but_do_not_create_containers() {
         for provider in ConversationProvider::ALL {
             assert_eq!(
                 conversation_capabilities(provider),
                 ConversationCapabilities {
                     append_to_conversation: true,
-                    create_into_container: matches!(provider, ConversationProvider::Discord),
+                    create_into_container: false,
                 }
             );
         }

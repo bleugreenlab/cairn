@@ -3230,7 +3230,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::ProjectTenet => "cairn://p/cairn/tenets/1",
         K::ProjectAll => "cairn://p/cairn/all",
         K::Channels => "cairn://channels",
-        K::ChannelsConversation => "cairn://channels/discord/cairn/general",
+        K::ChannelsConversation => "cairn://channels/telegram/-100123",
         K::ProjectEventFeedback => "cairn://p/cairn/events/feedback",
         K::Operator => "cairn://operator",
         K::OperatorMessage => "cairn://operator/messages/m-1",

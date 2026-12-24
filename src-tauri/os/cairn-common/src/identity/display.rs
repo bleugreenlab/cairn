@@ -251,8 +251,8 @@ mod tests {
 
     fn external() -> PrincipalRef {
         PrincipalRef::External {
-            provider: "discord".into(),
-            namespace: "guild-3".into(),
+            provider: "telegram".into(),
+            namespace: "-100003".into(),
             id: "sender-9".into(),
         }
     }
@@ -273,8 +273,8 @@ mod tests {
         let evidence = AppearanceEvidence::new(
             AppearanceTransport::ChannelReply,
             Address::Channel {
-                provider: "discord".into(),
-                conversation: "guild-3".into(),
+                provider: "telegram".into(),
+                conversation: "-100003".into(),
                 sender: sender.into(),
                 observed_alias: alias.map(str::to_owned),
             },
@@ -322,6 +322,6 @@ mod tests {
             Some(&external()),
             Some(&channel_appearance(Some("someone-else"), "sender-11")),
         );
-        assert_eq!(display.label, "discord:sender-9");
+        assert_eq!(display.label, "telegram:sender-9");
     }
 }

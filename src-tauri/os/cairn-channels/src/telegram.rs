@@ -352,7 +352,6 @@ impl TelegramProvider {
 impl ChannelProvider for TelegramProvider {
     fn capabilities(&self) -> ChannelCapabilities {
         ChannelCapabilities {
-            state_cards: false,
             structured_asks: true,
             open_options: true,
             edit_in_place: true,

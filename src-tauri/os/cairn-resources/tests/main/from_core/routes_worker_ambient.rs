@@ -292,7 +292,7 @@ async fn one_admitted_thread_hears_the_message_and_the_conversation_hears_where_
     assert_eq!(
         operator_pushes(&orch).await,
         0,
-        "a Discord message routed by judgment never wakes a thread as the operator"
+        "a channel message routed by judgment never wakes a thread as the operator"
     );
     assert_eq!(
         route_messages(&orch).await,

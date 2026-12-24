@@ -46,14 +46,6 @@ pub trait CallbackPort: Send + Sync {
         session_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>, String>>;
 
-    fn ensure_discord_thread_surface<'a>(
-        &'a self,
-        db: &'a cairn_core_base::storage::LocalDb,
-        guild_id: u64,
-        project_id: &'a str,
-        thread_name: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
-
     fn stop_terminal_by_session<'a>(
         &'a self,
         orch: &'a Orchestrator,

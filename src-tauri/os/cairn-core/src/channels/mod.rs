@@ -16,26 +16,12 @@ static ADMISSION_STATES: OnceLock<Mutex<HashMap<&'static str, (&'static str, Str
     OnceLock::new();
 static IMESSAGE_ADMISSION_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
 static TELEGRAM_ADMISSION_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
-static DISCORD_ADMISSION_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
-static DISCORD_SURFACE_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
 static OPERATOR_PRESENCE_STATE: OnceLock<Mutex<OperatorPresenceState>> = OnceLock::new();
 static DESKTOP_ACTIVITY_STATE: OnceLock<Mutex<DesktopActivityState>> = OnceLock::new();
 static PRESENCE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LEDGER_SIGNALS: OnceLock<Mutex<HashMap<u64, Arc<LedgerSignals>>>> = OnceLock::new();
 const ADMISSION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const DESKTOP_ACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
-
-pub fn wake_discord_surfaces() {
-    discord_surface_wake().notify_one();
-}
-
-pub fn discord_surface_wake() -> &'static tokio::sync::Notify {
-    DISCORD_SURFACE_WAKE.get_or_init(tokio::sync::Notify::new)
-}
-
-pub fn discord_admission_wake() -> &'static tokio::sync::Notify {
-    DISCORD_ADMISSION_WAKE.get_or_init(tokio::sync::Notify::new)
-}
 
 pub fn telegram_admission_wake() -> &'static tokio::sync::Notify {
     TELEGRAM_ADMISSION_WAKE.get_or_init(tokio::sync::Notify::new)
@@ -186,10 +172,6 @@ impl RouterWake {
     pub fn signal(&self) {
         self.notify.notify_one();
     }
-}
-
-pub fn retry_discord_admission() {
-    discord_admission_wake().notify_one();
 }
 
 pub fn retry_telegram_admission() {
@@ -505,7 +487,7 @@ pub fn native_reply(provider_id: &str) -> bool {
         .cloned();
     match runtime {
         Some(runtime) => runtime.capabilities().native_reply,
-        None => matches!(provider_id, "discord" | "telegram"),
+        None => provider_id == "telegram",
     }
 }
 
@@ -618,103 +600,6 @@ pub async fn operator_presence(provider: Option<&dyn ChannelProvider>) -> Operat
     )
 }
 
-const AMBIENT_STATUS_FIELDS: &[&str] = &[
-    "fact",
-    "presence",
-    "project",
-    "provider",
-    "conversation",
-    "bindingKind",
-    "addressed",
-    "target",
-];
-
-pub async fn ambient_consuming_routes(
-    orch: &crate::orchestrator::Orchestrator,
-    provider_id: &str,
-    conversation: &str,
-    project: &str,
-) -> Result<Vec<String>, String> {
-    let project_id = orch
-        .db
-        .for_project(project)
-        .await
-        .query_opt_text(
-            "SELECT id FROM projects WHERE lower(key) = ?1",
-            (cairn_uri::canonical_project(project),),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    let source = match project_id {
-        Some(id) => Some(
-            crate::config::project_source_context::ProjectSourceContext::load_in(
-                &orch.db.local,
-                &orch.config_dir,
-                &id,
-            )
-            .await?,
-        ),
-        None => None,
-    };
-    let routes =
-        orch.fact_log
-            .index
-            .routes(&orch.config_dir, source.as_ref(), orch.services.clock.now())?;
-    let fields = std::collections::BTreeMap::from([
-        (
-            "project".to_string(),
-            serde_json::json!(cairn_uri::canonical_project(project)),
-        ),
-        ("provider".to_string(), serde_json::json!(provider_id)),
-        ("conversation".to_string(), serde_json::json!(conversation)),
-        (
-            "bindingKind".to_string(),
-            serde_json::json!(bindings::BindingKind::Ambient.as_str()),
-        ),
-        ("addressed".to_string(), serde_json::json!(false)),
-        (
-            "target".to_string(),
-            serde_json::json!(cairn_uri::build_project_uri(project)),
-        ),
-    ]);
-    let mut consuming = Vec::new();
-    for route in routes.routes_for("channel_message") {
-        let knowable: Vec<crate::routes::TriggerClause> = route
-            .definition
-            .triggers()
-            .map(|clause| {
-                clause
-                    .iter()
-                    .filter(|(key, _)| {
-                        let field = key.strip_suffix("Prefix").unwrap_or(key);
-                        AMBIENT_STATUS_FIELDS.contains(&field)
-                    })
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect()
-            })
-            .collect();
-        let consumes = [
-            crate::routes::Presence::Active,
-            crate::routes::Presence::Away,
-        ]
-        .into_iter()
-        .any(|presence| {
-            crate::routes::matches(
-                &knowable,
-                &crate::routes::Fact {
-                    source: "channel_message",
-                    fields: &fields,
-                    presence,
-                },
-            )
-        });
-        if consumes {
-            consuming.push(route.id.clone());
-        }
-    }
-    Ok(consuming)
-}
-
 const TELEGRAM_OWN_ID_GUIDANCE: &str =
     "This is the bot's own ID; use your Telegram user ID — message @userinfobot to get it";
 
@@ -744,7 +629,6 @@ pub(crate) fn telegram_identity_error_for_brokered_token(
 pub mod agent_message;
 pub mod bindings;
 pub mod default_project;
-pub mod discord_intent;
 pub mod label;
 pub mod ledger;
 pub mod operator_message;
@@ -756,34 +640,12 @@ pub use submission::{submit_agent_message, submit_route};
 pub mod titles;
 
 pub use cairn_channels::{
-    address, commands, conversation_capabilities, discord, render_text_floor, telegram, AskOption,
+    address, commands, conversation_capabilities, render_text_floor, telegram, AskOption,
     ChannelCapabilities, ChannelHealth, ChannelLiveness, ChannelProvider, ConversationAddress,
     ConversationAddressError, ConversationCapabilities, ConversationDestination,
     ConversationProvider, InboundEvent, OperatorPresence, OutboundAsk, OutboundInitiator,
-    OutboundMessage, PollSelectionChange, PostedCard, ResolvedQuestionMessage, SentIds,
-    StateCardMessage,
+    OutboundMessage, PollSelectionChange, ResolvedQuestionMessage, SentIds,
 };
-
-pub async fn ensure_discord_thread_surface(
-    orch: &crate::orchestrator::Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
-    project_id: &str,
-    thread_name: &str,
-) -> Result<(), String> {
-    let config = crate::config::settings::load_settings(&orch.config_dir)
-        .channels
-        .discord;
-    if !config.enabled {
-        return Ok(());
-    }
-    let guild_id = config
-        .guild_id
-        .parse()
-        .map_err(|_| "Discord guild ID must be an unsigned integer".to_string())?;
-    orch.callbacks()
-        .ensure_discord_thread_surface(db, guild_id, project_id, thread_name)
-        .await
-}
 
 #[cfg(test)]
 mod tests {
@@ -812,7 +674,7 @@ mod tests {
             cairn_core_base::storage::migrated_test_db("channel-presence-wake-fanout-2.db").await;
         let routers = [
             RouterWake::register(&db, "imessage"),
-            RouterWake::register(&db, "discord"),
+            RouterWake::register(&db, "telegram"),
             RouterWake::register(&other, "telegram"),
         ];
         let before = routers[0].epochs().presence;
@@ -833,7 +695,7 @@ mod tests {
         let other =
             cairn_core_base::storage::migrated_test_db("channel-ledger-wake-scope-2.db").await;
         let imessage = RouterWake::register(&db, "imessage");
-        let discord = RouterWake::register(&db, "discord");
+        let telegram = RouterWake::register(&db, "telegram");
         let elsewhere = RouterWake::register(&other, "imessage");
         let woken = |wake: &RouterWake| {
             let notify = wake.notify();
@@ -844,22 +706,22 @@ mod tests {
             }
         };
 
-        let before = (imessage.epochs(), discord.epochs());
+        let before = (imessage.epochs(), telegram.epochs());
         announce_outbound(&db, "imessage");
         assert!(woken(&imessage).await);
-        assert!(!woken(&discord).await);
+        assert!(!woken(&telegram).await);
         assert!(!woken(&elsewhere).await);
         assert_ne!(imessage.epochs().outbound, before.0.outbound);
-        assert_eq!(discord.epochs().outbound, before.1.outbound);
+        assert_eq!(telegram.epochs().outbound, before.1.outbound);
 
         announce_binding_change(&db);
-        assert!(woken(&imessage).await && woken(&discord).await);
+        assert!(woken(&imessage).await && woken(&telegram).await);
         assert!(!woken(&elsewhere).await);
-        assert_ne!(discord.epochs().binding, before.1.binding);
+        assert_ne!(telegram.epochs().binding, before.1.binding);
 
         announce_outbound_all(&db);
-        assert!(woken(&imessage).await && woken(&discord).await);
-        assert_ne!(discord.epochs().outbound, before.1.outbound);
+        assert!(woken(&imessage).await && woken(&telegram).await);
+        assert_ne!(telegram.epochs().outbound, before.1.outbound);
     }
 
     #[tokio::test]

@@ -115,7 +115,6 @@ fn thread(project: &str, home: &ThreadHome, uri: &str) -> String {
 fn channel_provider_name(provider: &str) -> &str {
     match provider {
         "app" => "App",
-        "discord" => "Discord",
         "imessage" => "iMessage",
         "telegram" => "Telegram",
         other => other,
@@ -224,8 +223,6 @@ impl CairnResource {
             }
             Self::ChannelsConversation { provider, path } => {
                 match (provider.as_str(), path.as_slice()) {
-                    ("discord", [project]) => format!("#ambient · {project} · Discord"),
-                    ("discord", [project, name]) => format!("#{name} · {project} · Discord"),
                     ("telegram", _) => "Telegram chat".to_string(),
                     ("imessage", [handle]) => format!("iMessage {handle}"),
                     _ => with_path(format!("{} channel", channel_provider_name(provider)), path),

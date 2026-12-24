@@ -118,16 +118,6 @@ impl CallbackPort for CallbackTripwire {
         tripped("callback", "finalize_exited_terminal_capture")
     }
 
-    fn ensure_discord_thread_surface<'a>(
-        &'a self,
-        _: &'a LocalDb,
-        _: u64,
-        _: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        tripped("callback", "ensure_discord_thread_surface")
-    }
-
     fn stop_terminal_by_session<'a>(
         &'a self,
         _: &'a Orchestrator,

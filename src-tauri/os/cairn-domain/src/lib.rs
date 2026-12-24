@@ -47,9 +47,9 @@ pub use common::{
 
 pub use workspace::{
     AgySubscriptionTier, AppChannelConfig, ChannelInboundCapabilities, ChannelsConfig,
-    DiscordChannelConfig, ExternalReplyMode, IMessageChannelConfig, MessageClassPolicy,
-    OpenRouterRouting, OpenRouterSort, Settings, TelegramChannelConfig, UpdateSettings,
-    DEFAULT_MAX_PACED_EXECUTIONS, SHIPPED_DEFAULT_RECIPE,
+    ExternalReplyMode, IMessageChannelConfig, MessageClassPolicy, OpenRouterRouting,
+    OpenRouterSort, Settings, TelegramChannelConfig, UpdateSettings, DEFAULT_MAX_PACED_EXECUTIONS,
+    SHIPPED_DEFAULT_RECIPE,
 };
 
 pub use project::{

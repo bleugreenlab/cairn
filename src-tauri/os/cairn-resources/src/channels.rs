@@ -57,14 +57,8 @@ fn row_for_status(
     let conversation = address.to_string();
     let provider = address.provider();
     ConversationRow {
-        label: label::conversation_label(
-            provider,
-            &conversation,
-            Some(binding),
-            Some(&target),
-            title,
-        ),
-        uri: label::conversation_uri(provider, &conversation, Some(binding), Some(&target)),
+        label: label::conversation_label(provider, &conversation, title),
+        uri: label::conversation_uri(provider, &conversation),
         binding: binding.to_string(),
         address: conversation,
         provider: provider.id().to_string(),
@@ -108,7 +102,6 @@ pub async fn configured_conversations(orch: &Orchestrator) -> Vec<ConversationRo
         |provider| match provider {
             ConversationProvider::IMessage => channels.imessage.enabled,
             ConversationProvider::Telegram => channels.telegram.enabled,
-            ConversationProvider::Discord => channels.discord.enabled,
         },
         |provider| async move {
             let status = runtime_status(orch, provider.id()).await;
@@ -162,11 +155,8 @@ where
     let mut statuses = std::collections::HashMap::<ConversationProvider, ProviderRowStatus>::new();
     let mut rows = Vec::with_capacity(bindings.len());
     for binding in bindings {
-        let provider = match binding.provider.as_str() {
-            "imessage" => ConversationProvider::IMessage,
-            "telegram" => ConversationProvider::Telegram,
-            "discord" => ConversationProvider::Discord,
-            _ => continue,
+        let Ok(provider) = binding.provider.parse::<ConversationProvider>() else {
+            continue;
         };
         if !enabled(provider) {
             continue;
@@ -407,12 +397,6 @@ pub fn check_send_length(
     ))
 }
 
-const PROVIDERS: [ConversationProvider; 3] = [
-    ConversationProvider::Discord,
-    ConversationProvider::IMessage,
-    ConversationProvider::Telegram,
-];
-
 pub const APP_PROVIDER: &str = "app";
 
 const OPERATOR_URI: &str = "cairn://operator";
@@ -429,9 +413,7 @@ fn provider_named(provider: &str) -> Result<ConversationProvider, String> {
         return Err(app_has_no_conversations());
     }
     provider.parse::<ConversationProvider>().map_err(|_| {
-        format!(
-            "Unknown channel provider '{provider}'; expected app, discord, imessage, or telegram"
-        )
+        format!("Unknown channel provider '{provider}'; expected app, imessage, or telegram")
     })
 }
 
@@ -453,9 +435,6 @@ fn provider_purpose(
     provider: ConversationProvider,
 ) -> (bool, Option<String>) {
     match provider {
-        ConversationProvider::Discord => {
-            (channels.discord.enabled, channels.discord.purpose.clone())
-        }
         ConversationProvider::IMessage => {
             (channels.imessage.enabled, channels.imessage.purpose.clone())
         }
@@ -538,10 +517,9 @@ pub async fn provider_summaries(orch: &Orchestrator) -> Vec<ProviderSummary> {
         last_seen_label: "last read headlines",
         last_seen_ms: last_read_headlines_ms(orch).await,
     }];
-    for provider in PROVIDERS {
+    for provider in ConversationProvider::ALL {
         let (enabled, purpose) = provider_purpose(&channels, provider);
         let configured = match provider {
-            ConversationProvider::Discord => !channels.discord.guild_id.trim().is_empty(),
             ConversationProvider::IMessage => !channels.imessage.to.trim().is_empty(),
             ConversationProvider::Telegram => !channels.telegram.chat_id.trim().is_empty(),
         };
@@ -674,7 +652,7 @@ pub async fn set_purpose(
     let provider = payload
         .get("provider")
         .and_then(serde_json::Value::as_str)
-        .ok_or("payload.provider is required: app, discord, imessage, or telegram")?;
+        .ok_or("payload.provider is required: app, imessage, or telegram")?;
     let (provider_id, display_name) = if provider == APP_PROVIDER {
         (APP_PROVIDER, "App")
     } else {
@@ -1083,7 +1061,7 @@ pub async fn reach_conversation(
     }
     if rows.is_empty() {
         return Err(format!(
-            "{} ({uri}) is not a conversation {} can reach. A thread reaches its own channel, conversations bound to it with agent text, and its project's #ambient; an issue node reaches its issue's channel and its project's #ambient. Read {} for the conversations you can reach.",
+            "{} ({uri}) is not a conversation {} can reach. A thread reaches its own channel, conversations bound to it with agent text, and its project's ambient channel; an issue node reaches its issue's channel and its project's ambient channel. Read {} for the conversations you can reach.",
             titled_label(&resolved).await,
             reader.describe(),
             label::provider_uri(provider)
@@ -1117,49 +1095,6 @@ fn inbound_rejection(reason: &str, default_project: Option<&str>) -> String {
     }
 }
 
-async fn render_addressed_by(
-    db: &cairn_core_base::storage::LocalDb,
-    conversation: &str,
-    addressed_by: &str,
-) -> String {
-    let guild = conversation
-        .strip_prefix("discord:")
-        .and_then(|rest| rest.split_once('/'))
-        .map(|(guild, _)| guild);
-    let mut tokens = Vec::new();
-    for token in addressed_by.split_whitespace() {
-        let channel = token
-            .strip_prefix("<#")
-            .and_then(|token| token.strip_suffix('>'));
-        let named = match (guild, channel) {
-            (Some(guild), Some(channel)) => ledger::lookup_conversation_target(
-                db,
-                "discord",
-                &format!("discord:{guild}/{channel}"),
-            )
-            .await
-            .ok()
-            .flatten()
-            .map(|target| {
-                let project = parse_uri(&target)
-                    .and_then(|resource| resource.project().map(str::to_string))
-                    .unwrap_or_default();
-                format!(
-                    "#{}",
-                    cairn_core::channels::label::discord_channel_name(
-                        Some(&target),
-                        &project,
-                        false
-                    )
-                )
-            }),
-            _ => None,
-        };
-        tokens.push(named.unwrap_or_else(|| token.to_string()));
-    }
-    tokens.join(" ")
-}
-
 async fn outbound_reference(
     db: &cairn_core_base::storage::LocalDb,
     outbound: &str,
@@ -1180,15 +1115,13 @@ async fn outbound_reference(
 async fn inbound_reason(
     db: &cairn_core_base::storage::LocalDb,
     provider: ConversationProvider,
-    conversation: &str,
     target: &str,
     addressed_by: &str,
 ) -> String {
     match ledger::InboundAddress::parse(addressed_by) {
-        ledger::InboundAddress::Typed(typed) => format!(
-            "delivered to {target}, addressed by {}",
-            render_addressed_by(db, conversation, &typed).await
-        ),
+        ledger::InboundAddress::Typed(typed) => {
+            format!("delivered to {target}, addressed by {typed}")
+        }
         ledger::InboundAddress::Reply { outbound } => {
             let (label, time) = outbound_reference(db, &outbound).await;
             match time {
@@ -1463,7 +1396,7 @@ async fn conversation_view(
                     }
                     (None, Some(target)) => match message.detail.as_deref() {
                         Some(addressed_by) => {
-                            inbound_reason(db, provider, conversation, target, addressed_by).await
+                            inbound_reason(db, provider, target, addressed_by).await
                         }
                         None => format!("delivered to {target}"),
                     },
@@ -1549,7 +1482,7 @@ mod tests {
     #[test]
     fn row_shape_uses_stable_field_names() {
         let row = row(
-            ConversationAddress::discord("1", "2").unwrap(),
+            ConversationAddress::telegram("-100102").unwrap(),
             MESSAGE_CLASS_QUESTION | MESSAGE_CLASS_NOTIFY,
             "bridgeUp",
             None,
@@ -1558,17 +1491,17 @@ mod tests {
         assert_eq!(
             serde_json::to_value(row).unwrap(),
             serde_json::json!({
-                "address": "discord:1/2",
-                "label": "#general · cairn · Discord",
-                "uri": "cairn://channels/discord/cairn/general",
+                "address": "telegram:-100102",
+                "label": "operator chat · Telegram",
+                "uri": "cairn://channels/telegram/-100102",
                 "binding": "structural",
-                "provider": "discord",
+                "provider": "telegram",
                 "deliverability": "ready",
                 "target": "cairn://p/cairn/general",
                 "classes": ["question", "notify"],
                 "capabilities": {
                     "append_to_conversation": true,
-                    "create_into_container": true
+                    "create_into_container": false
                 },
                 "failed_count": 0
             })
@@ -1578,7 +1511,7 @@ mod tests {
     #[test]
     fn a_sendable_row_advertises_the_send_write_and_its_grant() {
         let sendable = row(
-            ConversationAddress::discord("1", "2").unwrap(),
+            ConversationAddress::telegram("-100102").unwrap(),
             MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT,
             "bridgeUp",
             None,
@@ -1590,7 +1523,7 @@ mod tests {
         }
 
         assert!(row(
-            ConversationAddress::discord("1", "2").unwrap(),
+            ConversationAddress::telegram("-100102").unwrap(),
             MESSAGE_CLASS_AGENT_TEXT,
             "bridgeUp",
             None,
@@ -1601,14 +1534,14 @@ mod tests {
 
         for unsendable in [
             row(
-                ConversationAddress::discord("1", "2").unwrap(),
+                ConversationAddress::telegram("-100102").unwrap(),
                 MESSAGE_CLASSES_ALL,
                 "bridgeUp",
                 None,
                 None,
             ),
             row(
-                ConversationAddress::discord("1", "2").unwrap(),
+                ConversationAddress::telegram("-100102").unwrap(),
                 MESSAGE_CLASS_AGENT_TEXT,
                 "dead",
                 Some("channel is not running"),
@@ -1626,28 +1559,28 @@ mod tests {
     #[test]
     #[allow(clippy::single_element_loop)]
     fn a_degraded_provider_still_admits_agent_text_and_only_a_stopped_one_refuses() {
-        let pin_gap = "Cards are not being pinned: Missing Permissions in Discord channel 2";
+        let runtime_detail = "Polling has temporarily failed";
         let degraded = row(
-            ConversationAddress::discord("1", "2").unwrap(),
+            ConversationAddress::telegram("-100102").unwrap(),
             MESSAGE_CLASS_AGENT_TEXT,
             "degraded",
-            Some(pin_gap),
+            Some(runtime_detail),
             None,
         );
         assert!(degraded.send.is_some());
-        let admitted = admit_send_to(std::slice::from_ref(&degraded), "discord:1/2").unwrap();
-        assert_eq!(admitted.address.to_string(), "discord:1/2");
+        let admitted = admit_send_to(std::slice::from_ref(&degraded), "telegram:-100102").unwrap();
+        assert_eq!(admitted.address.to_string(), "telegram:-100102");
 
         for (state, detail) in [("stopped", None)] {
             let down = row(
-                ConversationAddress::discord("1", "2").unwrap(),
+                ConversationAddress::telegram("-100102").unwrap(),
                 MESSAGE_CLASS_AGENT_TEXT,
                 state,
                 detail,
                 None,
             );
             assert!(down.send.is_none(), "{state}");
-            admit_send_to(&[down], "discord:1/2").unwrap_err();
+            admit_send_to(&[down], "telegram:-100102").unwrap_err();
         }
     }
 
@@ -1657,10 +1590,10 @@ mod tests {
         let outbound =
             |id: &'static str, binding_ref: &'static str, created_at| ledger::NewOutbound {
                 id,
-                channel: "discord",
+                channel: "telegram",
                 kind: "review",
                 binding_ref,
-                conversation: "discord:1/2",
+                conversation: "telegram:-100102",
                 job_id: None,
                 rendered_text: "Ready for review",
                 rendering: "text",
@@ -1690,9 +1623,9 @@ mod tests {
         }
 
         let (last_error, undelivered) =
-            cairn_core::channels::ledger::outbound_status(&db, "discord").await;
+            cairn_core::channels::ledger::outbound_status(&db, "telegram").await;
         let rendered = serde_json::to_value(row_for_status(
-            ConversationAddress::discord("1", "2").unwrap(),
+            ConversationAddress::telegram("-100102").unwrap(),
             "cairn://p/cairn/general".into(),
             MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT,
             "structural",
@@ -1712,14 +1645,14 @@ mod tests {
     fn enumeration() -> Vec<ConversationRow> {
         vec![
             row(
-                ConversationAddress::discord("1", "2").unwrap(),
+                ConversationAddress::telegram("-100102").unwrap(),
                 MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT,
                 "bridgeUp",
                 None,
                 None,
             ),
             row(
-                ConversationAddress::discord("1", "3").unwrap(),
+                ConversationAddress::telegram("-100103").unwrap(),
                 MESSAGE_CLASSES_ALL,
                 "bridgeUp",
                 None,
@@ -1740,9 +1673,9 @@ mod tests {
         let rows = enumeration();
         let refusal = |conversation: &str| admit_send_to(&rows, conversation).unwrap_err();
 
-        refusal("Discord:1/2");
-        refusal("discord:9/9");
-        refusal("discord:1/3");
+        refusal("Telegram:-100102");
+        refusal("telegram:-100999");
+        refusal("telegram:-100103");
     }
 
     #[tokio::test]
@@ -1752,8 +1685,8 @@ mod tests {
             cairn_core_base::storage::migrated_test_db("channels-operator-agent-text.db").await;
         assert!(ledger::bind_target(
             &db,
-            "discord",
-            "discord:1/2",
+            "telegram",
+            "telegram:-100102",
             "cairn://p/cairn/general",
             BindingKind::Structural,
             MESSAGE_CLASSES_ALL,
@@ -1773,23 +1706,23 @@ mod tests {
             }
         };
 
-        set_agent_text(&db, "discord:1/2", "cairn://p/cairn/general", true)
+        set_agent_text(&db, "telegram:-100102", "cairn://p/cairn/general", true)
             .await
             .unwrap();
         assert_eq!(
-            classes("discord:1/2").await,
+            classes("telegram:-100102").await,
             Some(MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT)
         );
-        set_agent_text(&db, "discord:1/2", "cairn://p/cairn/general", false)
+        set_agent_text(&db, "telegram:-100102", "cairn://p/cairn/general", false)
             .await
             .unwrap();
-        assert_eq!(classes("discord:1/2").await, Some(MESSAGE_CLASSES_ALL));
+        assert_eq!(classes("telegram:-100102").await, Some(MESSAGE_CLASSES_ALL));
 
-        set_agent_text(&db, "discord:1/9", "cairn://p/cairn/general", true)
+        set_agent_text(&db, "telegram:-100109", "cairn://p/cairn/general", true)
             .await
             .unwrap_err();
         assert!(
-            set_agent_text(&db, "Discord:1/2", "cairn://p/cairn/general", true)
+            set_agent_text(&db, "Telegram:-100102", "cairn://p/cairn/general", true)
                 .await
                 .is_err()
         );
@@ -1801,8 +1734,8 @@ mod tests {
         let db = cairn_core_base::storage::migrated_test_db("channels-ambient-row.db").await;
         assert!(ledger::bind_target(
             &db,
-            "discord",
-            "discord:1/9",
+            "telegram",
+            "telegram:-100109",
             "cairn://p/cairn",
             BindingKind::Ambient,
             MESSAGE_CLASS_AGENT_TEXT,
@@ -1812,8 +1745,8 @@ mod tests {
         .unwrap());
         assert!(ledger::bind_target(
             &db,
-            "discord",
-            "discord:1/2",
+            "telegram",
+            "telegram:-100102",
             "cairn://p/cairn/general",
             BindingKind::Structural,
             MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT,
@@ -1838,18 +1771,18 @@ mod tests {
         .await;
         let ambient = rows
             .iter()
-            .find(|row| row.address == "discord:1/9")
+            .find(|row| row.address == "telegram:-100109")
             .unwrap();
         assert!(ambient.sendable(), "threads reply into the ambient channel");
         let rendered = serde_json::to_value(ambient).unwrap();
         assert_eq!(rendered["ambient"], true, "{rendered}");
         assert_eq!(rendered["target"], "cairn://p/cairn");
-        assert_eq!(rendered["uri"], "cairn://channels/discord/cairn");
+        assert_eq!(rendered["uri"], "cairn://channels/telegram/-100109");
         assert_eq!(rendered["binding"], "ambient");
         assert_eq!(rendered["classes"], serde_json::json!(["agent_text"]));
         let structural = rows
             .iter()
-            .find(|row| row.address == "discord:1/2")
+            .find(|row| row.address == "telegram:-100102")
             .unwrap();
         assert!(serde_json::to_value(structural)
             .unwrap()
@@ -1858,7 +1791,7 @@ mod tests {
 
         for granted in [false, true] {
             assert_eq!(
-                set_agent_text(&db, "discord:1/9", "cairn://p/cairn", granted)
+                set_agent_text(&db, "telegram:-100109", "cairn://p/cairn", granted)
                     .await
                     .unwrap_err(),
                 ledger::AMBIENT_CLASSES_FIXED
@@ -1883,17 +1816,27 @@ mod tests {
     #[test]
     fn reachability_is_one_rule_for_threads_issues_and_the_operator() {
         let agent = MESSAGES_ALL_AGENT;
-        let own = bound_row("discord:1/2", "cairn://p/prj/general", "structural", agent);
-        let other = bound_row("discord:1/3", "cairn://p/prj/other", "structural", agent);
-        let issue = bound_row("discord:1/4", "cairn://p/prj/42", "structural", agent);
+        let own = bound_row(
+            "telegram:-100102",
+            "cairn://p/prj/general",
+            "structural",
+            agent,
+        );
+        let other = bound_row(
+            "telegram:-100103",
+            "cairn://p/prj/other",
+            "structural",
+            agent,
+        );
+        let issue = bound_row("telegram:-100104", "cairn://p/prj/42", "structural", agent);
         let ambient = bound_row(
-            "discord:1/9",
+            "telegram:-100109",
             "cairn://p/prj",
             "ambient",
             MESSAGE_CLASS_AGENT_TEXT,
         );
         let elsewhere = bound_row(
-            "discord:1/8",
+            "telegram:-100108",
             "cairn://p/zzz",
             "ambient",
             MESSAGE_CLASS_AGENT_TEXT,
@@ -1907,11 +1850,11 @@ mod tests {
         };
 
         let thread = ChannelReader::from_home("cairn://p/PRJ/general", "job").unwrap();
-        assert_eq!(reached(&thread), ["discord:1/2", "discord:1/9"]);
+        assert_eq!(reached(&thread), ["telegram:-100102", "telegram:-100109"]);
         let task = ChannelReader::from_home("cairn://p/prj/general/task/scan", "job").unwrap();
         assert_eq!(reached(&task), reached(&thread));
         let node = ChannelReader::from_home("cairn://p/prj/42/1/builder", "job").unwrap();
-        assert_eq!(reached(&node), ["discord:1/4", "discord:1/9"]);
+        assert_eq!(reached(&node), ["telegram:-100104", "telegram:-100109"]);
         let node_task =
             ChannelReader::from_home("cairn://p/prj/42/1/builder/task/review", "job").unwrap();
         assert_eq!(reached(&node_task), reached(&node));
@@ -1942,28 +1885,34 @@ mod tests {
             .unwrap();
         for (conversation, target, kind, classes) in [
             (
-                "discord:1/9",
+                "telegram:-100109",
                 "cairn://p/prj",
                 BindingKind::Ambient,
                 MESSAGE_CLASS_AGENT_TEXT,
             ),
             (
-                "discord:1/2",
+                "telegram:-100102",
                 "cairn://p/prj/channels",
                 BindingKind::Structural,
                 MESSAGES_ALL_AGENT,
             ),
         ] {
-            assert!(
-                ledger::bind_target(&local, "discord", conversation, target, kind, classes, 1,)
-                    .await
-                    .unwrap()
-            );
+            assert!(ledger::bind_target(
+                &local,
+                "telegram",
+                conversation,
+                target,
+                kind,
+                classes,
+                1,
+            )
+            .await
+            .unwrap());
         }
         let config_dir = tempfile::tempdir().unwrap().keep();
         std::fs::write(
             cairn_core::config::settings::get_settings_path(&config_dir),
-            "channels:\n  discord:\n    enabled: true\n    guildId: '1'\n",
+            "channels:\n  telegram:\n    enabled: true\n    chatId: '-100109'\n",
         )
         .unwrap();
         let search =
@@ -2012,7 +1961,7 @@ mod tests {
         conversation_view(
             orch,
             &channels_thread(),
-            "discord",
+            "telegram",
             &path,
             &params,
             ReadLimits::Paged,
@@ -2031,12 +1980,12 @@ mod tests {
         for request in [run_less_request(None), machine] {
             let root = render_channels(&orch, &request, &[]).await;
             let limits = ReadLimits::for_request(&request);
-            let listing = render_provider(&orch, &request, "discord", &[], limits).await;
+            let listing = render_provider(&orch, &request, "telegram", &[], limits).await;
             let history = render_conversation(
                 &orch,
                 &request,
-                "discord",
-                &["prj".to_string()],
+                "telegram",
+                &["-100109".to_string()],
                 &[],
                 limits,
             )
@@ -2117,14 +2066,14 @@ mod tests {
             db,
             &ledger::InboundRecord {
                 id: id.into(),
-                channel: "discord".into(),
+                channel: "telegram".into(),
                 provider_guid: None,
                 sender: "1234".into(),
                 text: text.into(),
                 received_at,
                 rejection_reason: None,
                 acknowledged_at: None,
-                conversation: Some("discord:1/9".into()),
+                conversation: Some("telegram:-100109".into()),
                 target_uri: Some(target.into()),
                 binding_kind: Some("ambient".into()),
                 addressed_by: addressed_by.map(str::to_string),
@@ -2137,24 +2086,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_shows_what_it_replied_to_and_whether_natively() {
-        let _runtime = cairn_core::channels::register_test_runtime(
-            "discord",
-            cairn_core::channels::titles::testing::TitledProvider::replying(true),
-        );
         let orch = conversation_orchestrator().await;
         let db = &orch.db.local;
         inbound(db, "in-1", "yo", "cairn://p/prj", None, 1).await;
-        for (id, guid) in [("out-native", Some("9:50")), ("out-plain", None)] {
+        for (id, guid) in [("out-native", Some("-100109:50")), ("out-plain", None)] {
             let binding_ref =
                 cairn_core::channels::agent_message::binding_ref(id, "cairn://p/prj/channels");
             assert!(ledger::insert_reply_intent(
                 db,
                 &ledger::NewOutbound {
                     id,
-                    channel: "discord",
+                    channel: "telegram",
                     kind: "message",
                     binding_ref: &binding_ref,
-                    conversation: "discord:1/9",
+                    conversation: "telegram:-100109",
                     job_id: None,
                     rendered_text: "answer",
                     rendering: "text",
@@ -2165,7 +2110,7 @@ mod tests {
             .await
             .unwrap());
         }
-        let rendered = view(&orch, &["prj"], &[]).await;
+        let rendered = view(&orch, &["-100109"], &[]).await;
         let line = |id: &str| {
             rendered
                 .lines()
@@ -2175,6 +2120,11 @@ mod tests {
         };
         assert!(
             line("out-native").ends_with(" · reply to in-1"),
+            "{rendered}"
+        );
+        assert!(
+            line("out-plain")
+                .ends_with(" · reply to in-1 (sent plainly; Telegram has no native reply)"),
             "{rendered}"
         );
     }
@@ -2191,7 +2141,7 @@ mod tests {
             "INSERT INTO route_firings (id, route_id, scope_key, seq, trigger_source, fact_identity,
                                         status, sink_kind, sink_ref, created_at)
              VALUES ('f-1', 'ambient-channel', 'workspace', 1, 'channel_message',
-                     'channel-message:in-1', 'fired', 'channel', 'discord:1/9', ?1)",
+                     'channel-message:in-1', 'fired', 'channel', 'telegram:-100109', ?1)",
             (created,),
         )
         .await
@@ -2199,10 +2149,10 @@ mod tests {
         let outbound = |id: &'static str, kind: &'static str, binding_ref: &'static str, at| {
             ledger::NewOutbound {
                 id,
-                channel: "discord",
+                channel: "telegram",
                 kind,
                 binding_ref,
-                conversation: "discord:1/9",
+                conversation: "telegram:-100109",
                 job_id: None,
                 rendered_text: "Logged as an event.",
                 rendering: "text",
@@ -2229,7 +2179,7 @@ mod tests {
             "in-2",
             "yo",
             "cairn://p/prj/channels",
-            Some("<#2>"),
+            Some("@channels"),
             created + 200_000,
         )
         .await;
@@ -2255,7 +2205,7 @@ mod tests {
         .await
         .unwrap());
 
-        let rendered = view(&orch, &["prj"], &[]).await;
+        let rendered = view(&orch, &["-100109"], &[]).await;
         let positions = ["in in-1", "out ack-1", "in in-2", "out out-f"].map(|needle| {
             rendered
                 .find(needle)
@@ -2266,7 +2216,7 @@ mod tests {
             "oldest first: {rendered}"
         );
 
-        let only_in = view(&orch, &["prj"], &[("direction", "in")]).await;
+        let only_in = view(&orch, &["-100109"], &[("direction", "in")]).await;
         assert!(
             !only_in.contains("out ack-1") && only_in.contains("in in-2"),
             "{only_in}"
@@ -2285,10 +2235,10 @@ mod tests {
             db,
             &ledger::NewOutbound {
                 id: "out-op",
-                channel: "discord",
+                channel: "telegram",
                 kind: cairn_core::channels::operator_message::KIND,
                 binding_ref: &operator_ref,
-                conversation: "discord:1/9",
+                conversation: "telegram:-100109",
                 job_id: None,
                 rendered_text: "Ship it?",
                 rendering: "text",
@@ -2305,7 +2255,7 @@ mod tests {
             ("in-recent", Some("recent:out-op"), None),
             ("in-gone", Some("reply:out-gone"), None),
             ("in-default", Some("default:prj"), None),
-            ("in-typed", Some("<#2>"), None),
+            ("in-typed", Some("@channels"), None),
             ("in-refused", None, Some("no_default_thread")),
         ];
         for (offset, (id, addressed_by, rejection)) in rows.into_iter().enumerate() {
@@ -2313,14 +2263,14 @@ mod tests {
                 db,
                 &ledger::InboundRecord {
                     id: id.into(),
-                    channel: "discord".into(),
+                    channel: "telegram".into(),
                     provider_guid: None,
                     sender: "1234".into(),
                     text: "yes".into(),
                     received_at: at + 1 + offset as i64,
                     rejection_reason: rejection.map(str::to_string),
                     acknowledged_at: None,
-                    conversation: Some("discord:1/9".into()),
+                    conversation: Some("telegram:-100109".into()),
                     target_uri: rejection
                         .is_none()
                         .then(|| "cairn://p/prj/channels".to_string()),
@@ -2333,10 +2283,10 @@ mod tests {
             .unwrap());
         }
 
-        let rendered = view(&orch, &["prj"], &[]).await;
+        let rendered = view(&orch, &["-100109"], &[]).await;
         for expected in [
             "delivered to cairn://p/prj/channels, as your reply to cairn://operator/m-1 (sent 2026-11-12 05:29:18.189Z)",
-            "delivered to cairn://p/prj/channels: no reply-to, and cairn://p/prj/channels sent you the latest operator message on discord within 24 h (cairn://operator/m-1, sent 2026-11-12 05:29:18.189Z)",
+            "delivered to cairn://p/prj/channels: no reply-to, and cairn://p/prj/channels sent you the latest operator message on telegram within 24 h (cairn://operator/m-1, sent 2026-11-12 05:29:18.189Z)",
             "delivered to cairn://p/prj/channels, as your reply to out out-gone\n",
             "rejected: no_default_thread (the default project prj has no open thread)",
         ] {
@@ -2374,7 +2324,7 @@ mod tests {
 
     #[test]
     fn content_over_the_provider_limit_is_refused_not_truncated() {
-        assert!(check_send_length("discord", 0, Some(2000)).is_ok());
+        assert!(check_send_length("telegram", 0, Some(4096)).is_ok());
         check_send_length("telegram", 25, Some(4096)).unwrap_err();
         assert!(check_send_length("imessage", 0, None).is_ok());
     }

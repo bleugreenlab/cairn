@@ -1112,7 +1112,7 @@ nodes:
   - { id: deliver, type: sink, sink: { kind: message, target: { field: answers.thread.addresses } } }
   - { id: ack_routed, type: sink, sink: { kind: channel, destination: { field: conversation } } }
   - { id: ack_unrouted, type: sink, sink: { kind: channel, destination: { field: conversation } } }
-  - { id: ack_refused, type: sink, sink: { kind: channel, destination: "discord:1/2" } }
+  - { id: ack_refused, type: sink, sink: { kind: channel, destination: "telegram:42" } }
   - { id: ack_error, type: sink, sink: { kind: channel, destination: { field: conversation } } }
 edges:
   - { from: inbound, to: pick }
@@ -1158,141 +1158,6 @@ mod tests {
             serde_json::to_value(&reparsed.edges[0]).unwrap(),
             serde_json::json!({"from": "inbound", "to": "pick"})
         );
-    }
-
-    fn shipped_ambient_yaml() -> String {
-        std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../packs/core/routes/ambient-channel.yaml"),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn shipped_ambient_route_loads_through_healing_with_full_bodies() {
-        let yaml = shipped_ambient_yaml();
-        let parsed = parse(&yaml).unwrap();
-        assert_eq!(parsed.name, "Ambient channel");
-        assert!(parsed.enabled);
-        assert_eq!(parsed.nodes.len(), 8);
-        assert!(parsed.nodes.iter().all(|node| node.position.is_none()));
-        let RouteNodeConfig::Decision { decision, input } = &parsed.nodes[1].config else {
-            panic!("a decision node");
-        };
-        assert!(matches!(input, Some(ArgumentBinding::Field { field }) if field == "text"));
-        assert_eq!(decision.questions.len(), 1);
-        let question = &decision.questions[0];
-        assert_eq!(question.name, "thread");
-        assert_eq!(
-            question.option_source(),
-            Some(OptionSource::CharteredThreads)
-        );
-        assert_eq!(question.top_k(), 2);
-        assert!(
-            matches!(&question.kind, QuestionKind::Choice { options, .. } if options.is_empty())
-        );
-        let raw: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
-        let pick = &raw["nodes"][1];
-        assert!(pick.get("models").is_none());
-        assert_eq!(decision.thresholds.native, Some(0.4));
-        assert_eq!(decision.thresholds.logprobs, Some(0.6));
-        assert_eq!(
-            serde_json::to_value(&parsed.nodes[0]).unwrap()["when"],
-            serde_json::json!({
-                "fact": "channel_message", "bindingKind": "ambient",
-                "addressed": false, "provider": "discord"
-            })
-        );
-
-        let RouteSink::Message { target, body, .. } = sink_of(&parsed, "deliver") else {
-            panic!("message delivery");
-        };
-        assert!(
-            matches!(target, Bindable::Bound(ArgumentBinding::Field { field }) if field == "answers.thread.addresses")
-        );
-        assert_eq!(body.as_deref(), Some("Decision: {{answers.thread.citations}}.\nVia {{conversationLabel}}, from {{senderLabel}}. Event {{event}}.\nIf this isn't yours, answer the event: write cairn:@/events/feedback {event: \"{{event}}\", verdict: not_mine | reroute, to?}.\n\n{{text}}\n"));
-        let acknowledgements = [
-            ("ack_routed", "admitted", "Routed to {{answers.thread.citations}}."),
-            ("ack_below_threshold", "below_threshold", "No thread claimed this (closest: {{answers.thread.citation}}). Start with @thread or #channel to route it."),
-            ("ack_abstained", "refused", "The router abstained. Start with @thread or #channel to route it."),
-            ("ack_unavailable", "unanswerable", "Routing is unavailable: {{answers.thread.reason}}. Start with @thread or #channel to route it."),
-            ("ack_failed", "failed", "Routing failed: {{answers.thread.reason}}. Start with @thread or #channel to route it."),
-        ];
-        assert_eq!(parsed.sinks().count(), 6);
-        assert_eq!(parsed.edges.len(), 7);
-        assert!(parsed.edges[0].when.is_empty());
-        for (id, outcome, expected_body) in acknowledgements {
-            let RouteSink::Channel {
-                destination, body, ..
-            } = sink_of(&parsed, id)
-            else {
-                panic!("channel acknowledgement");
-            };
-            assert!(
-                matches!(destination, Bindable::Bound(ArgumentBinding::Field { field }) if field == "conversation")
-            );
-            assert_eq!(body.as_deref(), Some(expected_body));
-            let edge = parsed.edges.iter().find(|edge| edge.to == id).unwrap();
-            assert_eq!(edge.from, "pick");
-            assert_eq!(
-                serde_json::to_value(edge).unwrap()["when"],
-                serde_json::json!({"answers.thread.outcome": outcome})
-            );
-        }
-        let deliver = parsed
-            .edges
-            .iter()
-            .find(|edge| edge.to == "deliver")
-            .unwrap();
-        assert_eq!(deliver.from, "pick");
-        assert_eq!(
-            serde_json::to_value(deliver).unwrap()["when"],
-            serde_json::json!({"answers.thread.outcome": "admitted"})
-        );
-        let emitted = serde_yaml::to_string(&parsed).unwrap();
-        assert_eq!(
-            serde_yaml::to_string(&parse(&emitted).unwrap()).unwrap(),
-            emitted
-        );
-    }
-
-    #[test]
-    fn shipped_ambient_variant_heals_literal_and_bound_destinations_together() {
-        let yaml = shipped_ambient_yaml();
-        assert_eq!(
-            yaml.matches("destination: { field: conversation }").count(),
-            5
-        );
-        let variant = yaml.replacen(
-            "destination: { field: conversation }",
-            "destination: discord:1/2",
-            1,
-        );
-        let parsed = parse(&variant).unwrap();
-        assert!(parsed.nodes.iter().all(|node| node.position.is_none()));
-        let check_destinations = |definition: &RouteDefinition| {
-            let RouteSink::Channel { destination, .. } = sink_of(definition, "ack_routed") else {
-                panic!("channel sink");
-            };
-            assert!(
-                matches!(destination, Bindable::Fixed(ChannelDestination::Conversation(address)) if address.to_string() == "discord:1/2")
-            );
-            for id in [
-                "ack_below_threshold",
-                "ack_abstained",
-                "ack_unavailable",
-                "ack_failed",
-            ] {
-                assert!(
-                    matches!(sink_of(definition, id), RouteSink::Channel { destination: Bindable::Bound(ArgumentBinding::Field { field }), .. } if field == "conversation")
-                );
-            }
-        };
-        check_destinations(&parsed);
-        let emitted = serde_yaml::to_string(&parsed).unwrap();
-        let reparsed = parse(&emitted).unwrap();
-        check_destinations(&reparsed);
-        assert_eq!(serde_yaml::to_string(&reparsed).unwrap(), emitted);
     }
 
     #[test]
@@ -1473,7 +1338,7 @@ mod tests {
     fn sink_body_templates_round_trip_and_validate_reaching_fields() {
         for kind in [
             "message, target: 'cairn://p/cairn/1'",
-            "channel, destination: 'discord:1/2'",
+            "channel, destination: 'telegram:42'",
         ] {
             let yaml = graph_route(
                 &format!("{{ kind: {kind}, body: 'Via {{text}}' }}").replace("{text}", "{{text}}"),
@@ -1505,7 +1370,7 @@ mod tests {
     fn event_is_bound_on_every_node_whatever_reaches_it() {
         for kind in [
             "message, target: 'cairn://p/cairn/1'",
-            "channel, destination: 'discord:1/2'",
+            "channel, destination: 'telegram:42'",
         ] {
             let yaml = graph_route(&format!("{{ kind: {kind}, body: '{{{{event}}}}' }}"), "");
             assert!(parse(&yaml).is_ok(), "{yaml}");
@@ -1571,7 +1436,7 @@ mod tests {
 
     #[test]
     fn literal_sinks_and_the_core_pack_routes_load_and_re_save_unchanged() {
-        for name in ["ambient-channel", "github-mention", "post-relevance"] {
+        for name in ["github-mention", "post-relevance"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../packs/core/routes/{name}.yaml"));
             let yaml = std::fs::read_to_string(path).unwrap();
@@ -1597,7 +1462,7 @@ mod tests {
             serde_json::json!({"kind": "message", "target": "cairn://p/cairn/1"})
         );
         let channel = parse(&graph_route(
-            "{ kind: channel, destination: 'discord:12/34' }",
+            "{ kind: channel, destination: 'telegram:1234' }",
             "",
         ))
         .unwrap();
@@ -1606,7 +1471,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(sink).unwrap(),
-            serde_json::json!({"kind": "channel", "destination": "discord:12/34", "initiatedBy": null})
+            serde_json::json!({"kind": "channel", "destination": "telegram:1234", "initiatedBy": null})
         );
         assert_eq!(
             serde_json::to_value(&literal.edges[0]).unwrap(),
@@ -1743,12 +1608,12 @@ mod tests {
         assert!(!emitted.contains("register:"), "{emitted}");
 
         let directed = parse(&graph_route(
-            "{ kind: channel, destination: ' DISCORD: 12/34 ' }",
+            "{ kind: channel, destination: ' TELEGRAM: 1234 ' }",
             "",
         ))
         .unwrap();
         let emitted = serde_yaml::to_string(&directed).unwrap();
-        assert!(emitted.contains("destination: discord:12/34"), "{emitted}");
+        assert!(emitted.contains("destination: telegram:1234"), "{emitted}");
         assert_eq!(
             serde_yaml::to_string(&parse(&emitted).unwrap()).unwrap(),
             emitted

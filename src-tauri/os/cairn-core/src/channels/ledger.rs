@@ -125,7 +125,7 @@ pub async fn list_active_bindings(db: &LocalDb) -> Result<Vec<ActiveBinding>, St
     db.query_all(
         "SELECT provider, conversation, target_uri, message_classes, binding_kind
            FROM channel_conversation_binding
-          WHERE message_classes != 0
+          WHERE provider IN ('imessage', 'telegram') AND message_classes != 0
           ORDER BY provider, conversation, target_uri",
         (),
         active_binding,
@@ -142,30 +142,6 @@ fn active_binding(row: &Row) -> DbResult<ActiveBinding> {
         message_classes: row.i64(3)?,
         binding_kind: row.text(4)?,
     })
-}
-
-pub async fn binding_for_target(
-    db: &LocalDb,
-    provider: &str,
-    target_uri: &str,
-    kind: super::bindings::BindingKind,
-) -> Result<Option<ActiveBinding>, String> {
-    db.query_opt(
-        "SELECT provider, conversation, target_uri, message_classes, binding_kind
-           FROM channel_conversation_binding
-          WHERE provider = ?1 AND target_uri = ?2 AND binding_kind = ?3
-            AND message_classes != 0
-          ORDER BY bound_at DESC, conversation
-          LIMIT 1",
-        params![
-            provider.to_string(),
-            target_uri.to_string(),
-            kind.as_str().to_string()
-        ],
-        active_binding,
-    )
-    .await
-    .map_err(|error| error.to_string())
 }
 
 pub async fn bindings_for_conversation(
@@ -329,22 +305,6 @@ pub struct DomainActionLease {
     pub token: String,
 }
 
-pub async fn lookup_conversation_target(
-    db: &LocalDb,
-    provider: &str,
-    conversation: &str,
-) -> Result<Option<String>, String> {
-    let conversation = super::bindings::canonical_conversation(provider, conversation)?;
-    db.query_opt(
-        "SELECT target_uri FROM channel_conversation_binding
-          WHERE provider = ?1 AND conversation = ?2 AND binding_kind = 'structural'",
-        params![provider.to_string(), conversation],
-        |row| row.text(0),
-    )
-    .await
-    .map_err(|error| error.to_string())
-}
-
 // WHY: Other writers may change unrelated grant bits between a read and write.
 pub async fn set_message_class(
     db: &LocalDb,
@@ -433,45 +393,6 @@ fn ambient_target_project(uri: &str) -> Option<String> {
         cairn_uri::CairnResource::Project { project } => Some(project),
         _ => None,
     }
-}
-
-pub async fn ambient_project(
-    db: &LocalDb,
-    provider: &str,
-    conversation: &str,
-) -> Result<Option<String>, String> {
-    let conversation = super::bindings::canonical_conversation(provider, conversation)?;
-    let target = db
-        .query_opt_text(
-            "SELECT target_uri FROM channel_conversation_binding
-              WHERE provider = ?1 AND conversation = ?2 AND binding_kind = 'ambient'",
-            params![provider.to_string(), conversation],
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(target.as_deref().and_then(ambient_target_project))
-}
-
-pub async fn list_ambient_conversations(
-    db: &LocalDb,
-    provider: &str,
-) -> Result<Vec<(String, String)>, String> {
-    let rows = db
-        .query_all(
-            "SELECT conversation, target_uri FROM channel_conversation_binding
-              WHERE provider = ?1 AND binding_kind = 'ambient'
-              ORDER BY conversation",
-            params![provider.to_string()],
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(conversation, target)| {
-            ambient_target_project(&target).map(|project| (conversation, project))
-        })
-        .collect())
 }
 
 const FAILED_AT: &str = "COALESCE(last_attempt_at, next_attempt_at, created_at)";
@@ -1960,6 +1881,14 @@ mod tests {
             .unwrap();
         }
 
+        db.execute_script(
+            "INSERT INTO channel_conversation_binding
+               (provider, conversation, target_uri, binding_kind, message_classes, bound_at)
+             VALUES ('discord', 'discord:1/2', 'cairn://p/cairn/general', 'structural', 7, 1);",
+        )
+        .await
+        .unwrap();
+
         assert_eq!(
             list_active_bindings(&db).await.unwrap(),
             vec![
@@ -1990,8 +1919,8 @@ mod tests {
         let db = migrated_test_db("channel-ledger-ambient.db").await;
         assert!(bind_target(
             &db,
-            "discord",
-            "discord:1/9",
+            "telegram",
+            "telegram:19",
             "cairn://p/cairn/general",
             BindingKind::Ambient,
             MESSAGE_CLASS_AGENT_TEXT,
@@ -2002,8 +1931,8 @@ mod tests {
         .contains("project root"));
         assert!(bind_target(
             &db,
-            "discord",
-            "discord:1/9",
+            "telegram",
+            "telegram:19",
             "cairn://p/cairn",
             BindingKind::Structural,
             MESSAGE_CLASS_AGENT_TEXT,
@@ -2013,8 +1942,8 @@ mod tests {
         .is_err());
         assert!(bind_target(
             &db,
-            "discord",
-            "discord:1/9",
+            "telegram",
+            "telegram:19",
             "cairn://p/cairn",
             BindingKind::Ambient,
             MESSAGE_CLASS_AGENT_TEXT,
@@ -2024,8 +1953,8 @@ mod tests {
         .unwrap());
         assert!(bind_target(
             &db,
-            "discord",
-            "discord:1/8",
+            "telegram",
+            "telegram:18",
             "cairn://p/cairn/general",
             BindingKind::Structural,
             MESSAGE_CLASSES_ALL,
@@ -2034,34 +1963,12 @@ mod tests {
         .await
         .unwrap());
 
-        assert_eq!(
-            ambient_project(&db, "discord", "discord:1/9")
-                .await
-                .unwrap(),
-            Some("cairn".to_string())
-        );
-        assert_eq!(
-            ambient_project(&db, "discord", "discord:1/10")
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            list_ambient_conversations(&db, "discord").await.unwrap(),
-            vec![("discord:1/9".to_string(), "cairn".to_string())]
-        );
-        assert_eq!(
-            lookup_conversation_target(&db, "discord", "discord:1/9")
-                .await
-                .unwrap(),
-            None
-        );
         for class in [
             MESSAGE_CLASS_QUESTION,
             MESSAGE_CLASS_PERMISSION,
             MESSAGE_CLASS_NOTIFY,
         ] {
-            let index = binding_index(&db, "discord").await.unwrap();
+            let index = binding_index(&db, "telegram").await.unwrap();
             assert!(index.eligible("cairn://p/cairn", class).is_err());
             assert!(
                 index
@@ -2076,7 +1983,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .any(|binding| binding.conversation == "discord:1/9"
+            .any(|binding| binding.conversation == "telegram:19"
                 && binding.binding_kind == "ambient"
                 && binding.message_classes == MESSAGE_CLASS_AGENT_TEXT));
 
@@ -2088,8 +1995,8 @@ mod tests {
             assert_eq!(
                 set_message_class(
                     &db,
-                    "discord",
-                    "discord:1/9",
+                    "telegram",
+                    "telegram:19",
                     "cairn://p/cairn",
                     class,
                     granted
@@ -2330,7 +2237,7 @@ mod tests {
             "prompt:0",
             "Second",
             cairn_common::identity::AppearanceTransport::ChannelReply,
-            Some("discord"),
+            Some("telegram"),
             Some("room"),
             Some("sender:second"),
             "question",
@@ -2522,9 +2429,9 @@ mod tests {
     async fn two_channels_cannot_form_a_hybrid_multi_question_winner() {
         let db = migrated_test_db("two-channel-prompt-race.db").await;
         let imessage = &stored_answers("iMessage A", "iMessage B");
-        let discord = &stored_answers("Discord A", "Discord B");
+        let telegram = &stored_answers("Telegram A", "Telegram B");
 
-        let (imessage_claim, discord_claim) = tokio::join!(
+        let (imessage_claim, telegram_claim) = tokio::join!(
             claim_ask_resolution(
                 &db,
                 "prompt",
@@ -2540,24 +2447,24 @@ mod tests {
             claim_ask_resolution(
                 &db,
                 "prompt",
-                discord,
+                telegram,
                 cairn_common::identity::AppearanceTransport::ChannelReply,
-                Some("discord"),
+                Some("telegram"),
                 Some("room"),
-                Some("sender:discord"),
+                Some("sender:telegram"),
                 "question",
                 "prompt",
                 10,
             ),
         );
-        let claims = [imessage_claim.unwrap(), discord_claim.unwrap()];
+        let claims = [imessage_claim.unwrap(), telegram_claim.unwrap()];
         let winners = claims.map(|claim| match claim {
             AskClaim::Won(winner) | AskClaim::Existing(winner) => winner,
         });
 
         assert_eq!(winners[0].resolution_id, winners[1].resolution_id);
         assert_eq!(winners[0].answer, winners[1].answer);
-        assert!(&winners[0].answer == imessage || &winners[0].answer == discord);
+        assert!(&winners[0].answer == imessage || &winners[0].answer == telegram);
     }
 
     #[tokio::test]
@@ -2801,7 +2708,7 @@ mod tests {
             "prompt:0",
             "Ship",
             cairn_common::identity::AppearanceTransport::ChannelReply,
-            Some("discord"),
+            Some("telegram"),
             Some("room"),
             Some("sender:first"),
             "question",
@@ -2832,7 +2739,7 @@ mod tests {
             "prompt:0",
             "Ship",
             cairn_common::identity::AppearanceTransport::ChannelReply,
-            Some("discord"),
+            Some("telegram"),
             Some("room"),
             Some("sender:first"),
             "question",
@@ -2843,8 +2750,8 @@ mod tests {
         .unwrap();
 
         let mut sent = intent("sent-rendering");
-        sent.channel = "discord";
-        sent.conversation = "discord:1/10";
+        sent.channel = "telegram";
+        sent.conversation = "telegram:110";
         sent.binding_ref = "prompt:0";
         let mut pending = intent("pending-rendering");
         pending.channel = "imessage";
@@ -2871,7 +2778,10 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert_eq!(list_cleanup_pending(&db, "discord").await.unwrap().len(), 1);
+        assert_eq!(
+            list_cleanup_pending(&db, "telegram").await.unwrap().len(),
+            1
+        );
         assert!(list_unresolved(&db, "imessage").await.unwrap().is_empty());
         assert!(list_unresolved(&db, "telegram").await.unwrap().is_empty());
     }
@@ -3170,12 +3080,12 @@ mod tests {
         let db = migrated_test_db("channel-ledger-eligible-bindings.db").await;
         let target = "cairn://p/cairn/4006";
         for (conversation, classes) in [
-            ("discord:42/7", super::super::bindings::MESSAGE_CLASSES_ALL),
-            ("discord:42/8", super::super::bindings::MESSAGE_CLASS_NOTIFY),
+            ("telegram:427", super::super::bindings::MESSAGE_CLASSES_ALL),
+            ("telegram:428", super::super::bindings::MESSAGE_CLASS_NOTIFY),
         ] {
             assert!(bind_target(
                 &db,
-                "discord",
+                "telegram",
                 conversation,
                 target,
                 super::super::bindings::BindingKind::Structural,
@@ -3187,8 +3097,8 @@ mod tests {
         }
         assert!(bind_target(
             &db,
-            "discord",
-            "discord:42/9",
+            "telegram",
+            "telegram:429",
             "cairn://p/cairn/4007",
             super::super::bindings::BindingKind::Structural,
             super::super::bindings::MESSAGE_CLASSES_ALL,
@@ -3197,7 +3107,7 @@ mod tests {
         .await
         .unwrap());
 
-        let index = binding_index(&db, "discord").await.unwrap();
+        let index = binding_index(&db, "telegram").await.unwrap();
         assert_eq!(
             index
                 .eligible(target, super::super::bindings::MESSAGE_CLASS_QUESTION)
@@ -3205,7 +3115,7 @@ mod tests {
                 .into_iter()
                 .map(|binding| binding.conversation)
                 .collect::<Vec<_>>(),
-            vec!["discord:42/7"]
+            vec!["telegram:427"]
         );
         assert_eq!(
             index
@@ -3214,7 +3124,7 @@ mod tests {
                 .into_iter()
                 .map(|binding| binding.conversation)
                 .collect::<Vec<_>>(),
-            vec!["discord:42/7", "discord:42/8"]
+            vec!["telegram:427", "telegram:428"]
         );
         assert!(index
             .eligible(
@@ -3224,7 +3134,7 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(
-            binding_index(&db, "discord").await.unwrap(),
+            binding_index(&db, "telegram").await.unwrap(),
             index,
             "an unchanged table reloads to an equal index, so a router keeps its routing"
         );

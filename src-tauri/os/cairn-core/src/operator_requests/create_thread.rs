@@ -710,10 +710,6 @@ pub(crate) async fn deliver_birth(orch: &Orchestrator, payload: &Value) -> Resul
     else {
         return Ok(());
     };
-    if thread.parent_thread_id.is_none() {
-        crate::channels::ensure_discord_thread_surface(orch, &db, &thread.project_id, &thread.name)
-            .await?;
-    }
     let _ = orch.services.emitter.emit(
         "db-change",
         crate::notify::thread_db_change(&thread, "insert"),

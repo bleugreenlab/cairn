@@ -58,7 +58,7 @@ pub fn removed_executor_verb_refusal(uri: &str) -> Option<String> {
 }
 
 pub fn is_channel_provider(segment: &str) -> bool {
-    matches!(segment, "app" | "discord" | "imessage" | "telegram")
+    matches!(segment, "app" | "imessage" | "telegram")
 }
 
 pub(crate) fn parse_item_index(segment: &str) -> Option<u32> {

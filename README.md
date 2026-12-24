@@ -32,7 +32,7 @@ the dependency versions Cairn ships.
 | `cairn-workflow-core` | Pure workflow lifecycle decisions |
 | `cairn-config` | Configuration files, defaults, validation, and preset resolution |
 | `cairn-packs` | Pack schemas, ownership, and filesystem installation |
-| `cairn-channels` | Channel message contracts and Telegram/Discord transport adapters |
+| `cairn-channels` | Channel message contracts and the Telegram transport adapter |
 | `cairn-analytics` | Agent-economics SQL aggregates, pricing, and tool extraction |
 | `cairn-mcp` | The callback host: serves the engine's callback port and provides the archived-file renderer |
 | `cairn-export-project` | Standalone offline project history exporter |

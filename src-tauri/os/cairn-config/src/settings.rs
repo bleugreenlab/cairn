@@ -2155,7 +2155,6 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
         value.app.purpose = current.channels.app.purpose.take();
         value.imessage.purpose = current.channels.imessage.purpose.take();
         value.telegram.purpose = current.channels.telegram.purpose.take();
-        value.discord.purpose = current.channels.discord.purpose.take();
         value.default_project = current.channels.default_project.take();
         value.legacy_default_thread = None;
         current.channels = value;
@@ -2769,10 +2768,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_discord_settings_are_ignored() {
+        let yaml = "channels:\n  discord:\n    enabled: true\n    guildId: '123'\n    inboundPolicy: obsolete\n  telegram:\n    enabled: true\n    chatId: '-456'\n";
+        let settings = serde_yaml::from_str::<SettingsFile>(yaml)
+            .unwrap()
+            .to_settings();
+        assert!(settings.channels.telegram.enabled);
+        assert_eq!(settings.channels.telegram.chat_id, "-456");
+        let serialized = serde_yaml::to_string(&SettingsFile::from_settings(&settings)).unwrap();
+        assert!(!serialized.contains("discord:"));
+    }
+
+    #[test]
     fn channel_settings_yaml_roundtrip_and_defaults() {
         use crate::models::{
-            ChannelsConfig, DiscordChannelConfig, IMessageChannelConfig, MessageClassPolicy,
-            TelegramChannelConfig,
+            ChannelsConfig, IMessageChannelConfig, MessageClassPolicy, TelegramChannelConfig,
         };
 
         let defaults: SettingsFile = serde_yaml::from_str("channels:\n  imessage: {}\n").unwrap();
@@ -2782,10 +2792,6 @@ mod tests {
         assert_eq!(
             defaults.to_settings().channels.telegram,
             TelegramChannelConfig::default()
-        );
-        assert_eq!(
-            defaults.to_settings().channels.discord,
-            DiscordChannelConfig::default()
         );
         assert_eq!(defaults.to_settings().channels.default_project, None);
 
@@ -2824,18 +2830,6 @@ mod tests {
                 },
                 purpose: None,
             },
-            discord: DiscordChannelConfig {
-                enabled: true,
-                guild_id: "111111111111111111".to_string(),
-                allow_from: vec!["987654321098765432".to_string()],
-                inbound_capabilities: crate::models::ChannelInboundCapabilities {
-                    permissions: false,
-                    answers: false,
-                    free_text: false,
-                },
-                route: MessageClassPolicy::default(),
-                purpose: None,
-            },
         };
         let settings = Settings {
             channels: channels.clone(),
@@ -2845,7 +2839,6 @@ mod tests {
         let yaml = serde_yaml::to_string(&file).unwrap();
         assert!(yaml.contains("allowFrom"));
         assert!(yaml.contains("chatId"));
-        assert!(yaml.contains("guildId"));
         assert!(yaml.contains("inboundCapabilities:"));
         assert!(yaml.contains("freeText: true"));
         assert!(!yaml.contains("botToken"));
@@ -3094,14 +3087,14 @@ mod tests {
     fn channel_purposes_survive_a_general_save_of_a_stale_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = test_settings();
-        settings.channels.discord.purpose = Some("ops pages".into());
+        settings.channels.imessage.purpose = Some("ops pages".into());
         settings.channels.telegram.purpose = Some("urgent: my phone".into());
         settings.channels.app.purpose = Some("everything else".into());
         save_settings(dir.path(), &settings).unwrap();
 
         let mut snapshot = test_settings().channels;
-        snapshot.discord.enabled = true;
-        snapshot.discord.purpose = Some("stale".into());
+        snapshot.imessage.enabled = true;
+        snapshot.imessage.purpose = Some("stale".into());
         update_settings(
             dir.path(),
             UpdateSettings {
@@ -3113,14 +3106,13 @@ mod tests {
         .unwrap();
 
         let channels = load_settings(dir.path()).channels;
-        assert!(channels.discord.enabled, "the toggle itself still lands");
-        assert_eq!(channels.discord.purpose.as_deref(), Some("ops pages"));
+        assert!(channels.imessage.enabled, "the toggle itself still lands");
+        assert_eq!(channels.imessage.purpose.as_deref(), Some("ops pages"));
         assert_eq!(
             channels.telegram.purpose.as_deref(),
             Some("urgent: my phone")
         );
         assert_eq!(channels.app.purpose.as_deref(), Some("everything else"));
-        assert_eq!(channels.imessage.purpose, None);
     }
 
     #[test]

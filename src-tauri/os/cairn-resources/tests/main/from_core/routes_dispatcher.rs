@@ -24,12 +24,13 @@ async fn fixture_b_fans_out_to_each_admitted_thread_and_acknowledges_once() {
         .await
         .unwrap();
     let mut settings = cairn_core::config::settings::load_settings(&orch.config_dir);
-    settings.channels.discord.enabled = true;
+    settings.channels.telegram.enabled = true;
+    settings.channels.telegram.chat_id = "42".into();
     cairn_core::config::settings::save_settings(&orch.config_dir, &settings).unwrap();
     assert!(cairn_core::channels::ledger::bind_target(
         &orch.db.local,
-        "discord",
-        "discord:1/2",
+        "telegram",
+        "telegram:42",
         "cairn://p/cairn",
         cairn_core::channels::bindings::BindingKind::Ambient,
         cairn_core::channels::bindings::MESSAGE_CLASS_AGENT_TEXT,
@@ -59,7 +60,7 @@ async fn fixture_b_fans_out_to_each_admitted_thread_and_acknowledges_once() {
         .collect();
     assert_eq!(
         destinations,
-        ["discord:1/2"],
+        ["telegram:42"],
         "exactly one acknowledgement, to the bound conversation"
     );
     let firings =
@@ -199,7 +200,7 @@ async fn a_bound_conversation_that_is_not_configured_is_dropped_as_undeliverable
             row.drop_reason.as_deref(),
             row.sink_ref.as_deref()
         ),
-        ("dropped", Some("undeliverable"), Some("discord:1/2"))
+        ("dropped", Some("undeliverable"), Some("telegram:42"))
     );
     assert!(row
         .error

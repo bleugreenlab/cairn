@@ -82,23 +82,6 @@ impl<'de> Deserialize<'de> for ChannelInboundCapabilities {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DiscordChannelConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub guild_id: String,
-    #[serde(default)]
-    pub allow_from: Vec<String>,
-    #[serde(default = "legacy_open_capabilities", alias = "inboundPolicy")]
-    pub inbound_capabilities: ChannelInboundCapabilities,
-    #[serde(default)]
-    pub route: MessageClassPolicy,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TelegramChannelConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -145,8 +128,6 @@ pub struct ChannelsConfig {
     pub imessage: IMessageChannelConfig,
     #[serde(default)]
     pub telegram: TelegramChannelConfig,
-    #[serde(default)]
-    pub discord: DiscordChannelConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

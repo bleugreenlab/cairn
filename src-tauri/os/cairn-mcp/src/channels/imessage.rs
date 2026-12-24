@@ -1068,7 +1068,6 @@ impl ChannelProvider for IMessageProvider {
     fn capabilities(&self) -> ChannelCapabilities {
         let ready = matches!(self.health(), ChannelHealth::Ready);
         ChannelCapabilities {
-            state_cards: false,
             structured_asks: ready,
             open_options: ready,
             edit_in_place: ready,

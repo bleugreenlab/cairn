@@ -72,11 +72,7 @@ async fn orchestrator() -> Orchestrator {
     std::fs::create_dir_all(orch.config_dir.join("routes")).unwrap();
     std::fs::write(
         orch.config_dir.join("routes/ambient-channel.yaml"),
-        std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../packs/core/routes/ambient-channel.yaml"),
-        )
-        .unwrap(),
+        cairn_core::routes::worker::ambient_tests::AMBIENT_CHANNEL_FIXTURE,
     )
     .unwrap();
     orch
@@ -417,7 +413,7 @@ async fn a_recipients_not_mine_and_reroute_label_its_own_row_and_deliver_once() 
     assert_eq!(
         outbound_count(&orch).await,
         outbound_before,
-        "nothing goes to Discord"
+        "nothing goes back to the originating conversation"
     );
 
     write(

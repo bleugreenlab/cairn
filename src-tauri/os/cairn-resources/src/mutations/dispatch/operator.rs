@@ -88,7 +88,7 @@ async fn admit_via(orch: &Orchestrator, via: &str) -> Result<Via, String> {
     };
     let Some(channel) = Via::parse(&provider) else {
         return Err(format!(
-            "{via} is not a channel to the operator: Discord has no single conversation with him, only per-project and per-thread channels. Use {VIAS}."
+            "{via} is not a channel to the operator. Use {VIAS}."
         ));
     };
     let summary = provider_summaries(orch)
@@ -980,7 +980,7 @@ mod tests {
             (
                 Some("r-live"),
                 serde_json::json!({"content": "x", "via": "cairn://channels/discord"}),
-                "Discord has no single conversation",
+                "via must be a channel cairn://operator lists",
             ),
             (
                 None,

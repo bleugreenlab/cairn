@@ -256,9 +256,8 @@ mod tests {
     use tempfile::tempdir;
 
     const GITHUB_MENTION_ID: &str = "github-mention";
-    const AMBIENT_ID: &str = "ambient-channel";
     const POST_RELEVANCE_ID: &str = "post-relevance";
-    const SHIPPED: [&str; 3] = [GITHUB_MENTION_ID, AMBIENT_ID, POST_RELEVANCE_ID];
+    const SHIPPED: [&str; 2] = [GITHUB_MENTION_ID, POST_RELEVANCE_ID];
 
     fn synced_workspace(root: &Path) -> PathBuf {
         crate::config::secrets::mock_keychain::install();
@@ -322,7 +321,6 @@ mod tests {
         let route = ok_route(&routes, GITHUB_MENTION_ID);
         assert!(route.is_project_scoped());
         assert_eq!(route.definition.name, "Project route");
-        assert!(!ok_route(&routes, AMBIENT_ID).is_project_scoped());
         let post_relevance = ok_route(&routes, POST_RELEVANCE_ID);
         assert!(!post_relevance.is_project_scoped());
     }
@@ -389,9 +387,11 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(get_route(&LibraryRoots::workspace(&config), AMBIENT_ID)
-            .unwrap()
-            .is_some());
+        assert!(
+            get_route(&LibraryRoots::workspace(&config), POST_RELEVANCE_ID)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

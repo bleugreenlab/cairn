@@ -22,7 +22,6 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
         "agents/build.md",
         "recipes/build.yaml",
         "responses/conveyor.md",
-        "routes/ambient-channel.yaml",
         "routes/github-mention.yaml",
         "routes/post-relevance.yaml",
         "skills/browser/SKILL.md",
@@ -35,7 +34,7 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
         assert!(!repo.join(path).exists(), "{path} is not copied out");
     }
     let core = pack_lock::read_lock(&repo, "core").expect("core lock");
-    for id in ["ambient-channel", "github-mention", "post-relevance"] {
+    for id in ["github-mention", "post-relevance"] {
         assert!(
             core.item(PackItemKind::Route, id).is_some(),
             "core must record shipped route `{id}` as a pack item"
@@ -47,6 +46,8 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
             .exists(),
         "the retired route is not installed"
     );
+    assert!(core.item(PackItemKind::Route, "ambient-channel").is_none());
+    assert!(!repo.join("packs/core/routes/ambient-channel.yaml").exists());
     let roots = LibraryRoots::workspace(&repo);
     assert_eq!(
         cairn_core::config::agents::resolve_agent(&roots, "build")

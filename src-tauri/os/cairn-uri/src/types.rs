@@ -1663,15 +1663,14 @@ pub enum CairnResource {
     /// presence.
     Channels,
     /// One provider's conversations the reader can reach. `provider` is
-    /// `app`, `discord`, `imessage`, or `telegram`; `app` has no conversations
+    /// `app`, `imessage`, or `telegram`; `app` has no conversations
     /// and points at `cairn://operator`.
     ChannelsProvider {
         provider: String,
     },
     /// One conversation: its messages in both directions, and the send that
-    /// appends to it. A Discord `path` is `[project]` (the project's ambient
-    /// channel) or `[project, thread_or_issue]`; Telegram's is `[chat_id]` and
-    /// iMessage's `[handle]`. Segments are percent-decoded.
+    /// appends to it. Telegram's `path` is `[chat_id]`; iMessage's is
+    /// `[handle]`. Segments are percent-decoded.
     ChannelsConversation {
         provider: String,
         path: Vec<String>,

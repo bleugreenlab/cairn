@@ -483,11 +483,6 @@ fn job_wait_readers_share_the_permission_predicate() {
             "job_pending_permission_sql!()",
         ),
         (
-            include_str!("../../../../cairn-mcp/src/channels/state_card.rs"),
-            "pub async fn derive_agent_state",
-            "{JOB_PENDING_PERMISSION_SQL}",
-        ),
-        (
             include_str!("../../companion_projection.rs"),
             "fn nodes_sql",
             "{JOB_PENDING_PERMISSION_SQL}",

@@ -4,27 +4,12 @@ use tokio::sync::mpsc;
 
 pub mod address;
 pub mod commands;
-pub mod discord;
-pub mod state_card;
 pub mod telegram;
 
 pub use address::{
     conversation_capabilities, ConversationAddress, ConversationAddressError,
     ConversationCapabilities, ConversationDestination, ConversationProvider,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StateCardMessage {
-    pub conversation: String,
-    pub state: state_card::AgentCardState,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PostedCard {
-    pub provider_guid: String,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,7 +49,6 @@ pub enum OperatorPresence {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelCapabilities {
-    pub state_cards: bool,
     pub structured_asks: bool,
     pub open_options: bool,
     pub edit_in_place: bool,
@@ -206,30 +190,6 @@ pub trait ChannelProvider: Send + Sync {
     }
     async fn read_receipts(&self, _guids: &[String]) -> Result<Vec<(String, i64)>, String> {
         Ok(Vec::new())
-    }
-    async fn post_state_card(&self, _message: &StateCardMessage) -> Result<PostedCard, String> {
-        Err("state cards are not supported by this provider".into())
-    }
-    async fn edit_state_card(
-        &self,
-        _provider_guid: &str,
-        _message: &StateCardMessage,
-    ) -> Result<(), String> {
-        Err("state cards are not supported by this provider".into())
-    }
-    async fn find_state_card(
-        &self,
-        _conversation: &str,
-        _marker: &str,
-    ) -> Result<Option<PostedCard>, String> {
-        Ok(None)
-    }
-    async fn pin_state_card(
-        &self,
-        _conversation: &str,
-        _provider_guid: &str,
-    ) -> Result<(), String> {
-        Err("state cards are not supported by this provider".into())
     }
 }
 

@@ -9,10 +9,11 @@ use cairn_uri::{build_project_uri, CairnResource};
 use serde_json::json;
 use std::collections::BTreeMap;
 pub const ROUTE: &str = "ambient-channel";
+pub const AMBIENT_CHANNEL_FIXTURE: &str = include_str!("ambient_channel_fixture.yaml");
 pub const PROJECT: &str = "cairn";
-pub const FIRST: &str = "discord:1/2";
-pub const SECOND: &str = "discord:3/4";
-pub const AMBIENT_LABEL: &str = "#ambient · cairn · Discord";
+pub const FIRST: &str = "telegram:42";
+pub const SECOND: &str = "telegram:43";
+pub const AMBIENT_LABEL: &str = "Ops · Telegram";
 pub const CHARTERS: [(&str, &str); 10] = [
     ("api", "The public API."),
     ("billing", "Plans and invoices."),
@@ -44,12 +45,6 @@ pub fn charter(name: &str) -> &'static str {
         .map(|(_, charter)| *charter)
         .unwrap()
 }
-pub fn shipped_route() -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packs/core/routes/ambient-channel.yaml");
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()))
-}
 pub async fn ambient_workspace(
     replies: Vec<Value>,
     threads: &[&str],
@@ -71,7 +66,7 @@ pub async fn install(orch: &Orchestrator, threads: &[&str]) {
     std::fs::create_dir_all(orch.config_dir.join("routes")).unwrap();
     std::fs::write(
         orch.config_dir.join(format!("routes/{ROUTE}.yaml")),
-        shipped_route(),
+        AMBIENT_CHANNEL_FIXTURE,
     )
     .unwrap();
     orch.db
@@ -87,12 +82,13 @@ pub async fn install(orch: &Orchestrator, threads: &[&str]) {
         orch.db.local.execute_batch(batch).await.unwrap();
     }
     let mut settings = crate::config::settings::load_settings(&orch.config_dir);
-    settings.channels.discord.enabled = true;
+    settings.channels.telegram.enabled = true;
+    settings.channels.telegram.chat_id = "42".into();
     crate::config::settings::save_settings(&orch.config_dir, &settings).unwrap();
     for conversation in [FIRST, SECOND] {
         assert!(crate::channels::ledger::bind_target(
             &orch.db.local,
-            "discord",
+            "telegram",
             conversation,
             &build_project_uri(PROJECT),
             BindingKind::Ambient,
@@ -116,7 +112,7 @@ impl<'a> Inbound<'a> {
     pub fn ambient(id: &'a str, conversation: &'a str, sender: &'a str, text: &'a str) -> Self {
         Self {
             id,
-            provider: "discord",
+            provider: "telegram",
             conversation,
             sender,
             text,
@@ -173,8 +169,8 @@ pub async fn seed(orch: &Orchestrator, inbound: &Inbound<'_>) -> i64 {
                 route_provenance: None,
             },
             record_ref: CairnResource::ChannelsConversation {
-                provider: "discord".into(),
-                path: vec![PROJECT.into()],
+                provider: inbound.provider.into(),
+                path: vec![inbound.conversation.split_once(':').unwrap().1.into()],
             }
             .to_uri(),
             record_id: Some(inbound.id.into()),
@@ -192,7 +188,7 @@ pub struct Routed {
     pub acknowledgements: Vec<ChannelSubmission>,
 }
 pub async fn route(orch: &Orchestrator, inbound: &Inbound<'_>) -> Routed {
-    let mut capture = RouteSubmissionCapture::new("discord").await;
+    let mut capture = RouteSubmissionCapture::new("telegram").await;
     let id = seed(orch, inbound).await;
     let stored = cairn_core_base::storage::get_fact(&orch.db.local, id)
         .await
@@ -267,10 +263,10 @@ pub async fn assert_nothing_delivered(orch: &Orchestrator) {
     );
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn messages_outside_unaddressed_ambient_discord_do_not_fire_the_route() {
+async fn messages_outside_unaddressed_ambient_telegram_do_not_fire_the_route() {
     let (orch, server) = ambient_workspace(vec![], &[&chartered()]).await;
-    let mut discord = RouteSubmissionCapture::new("discord").await;
-    let mut telegram = RouteSubmissionCapture::new("telegram").await;
+    let mut primary = RouteSubmissionCapture::new("telegram").await;
+    let mut imessage = RouteSubmissionCapture::new("imessage").await;
     let addressed = Inbound {
         addressed: true,
         ..Inbound::ambient("in-9", FIRST, "ada", "@devops is the build red?")
@@ -280,8 +276,8 @@ async fn messages_outside_unaddressed_ambient_discord_do_not_fire_the_route() {
         ..Inbound::ambient("in-10", FIRST, "ada", "Is the build red?")
     };
     let elsewhere = Inbound {
-        provider: "telegram",
-        ..Inbound::ambient("in-11", "telegram:42", "ada", "Is the build red?")
+        provider: "imessage",
+        ..Inbound::ambient("in-11", "imessage:+15551234567", "ada", "Is the build red?")
     };
     let mut rows = Vec::new();
     for inbound in [&addressed, &structural, &elsewhere] {
@@ -299,8 +295,8 @@ async fn messages_outside_unaddressed_ambient_discord_do_not_fire_the_route() {
             "no route's trigger matched, so the route lane never claimed it"
         );
     }
-    let mut submitted = discord.take();
-    submitted.extend(telegram.take());
+    let mut submitted = primary.take();
+    submitted.extend(imessage.take());
     assert!(
         submitted
             .iter()

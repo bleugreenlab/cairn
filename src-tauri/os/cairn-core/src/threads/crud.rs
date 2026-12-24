@@ -939,7 +939,8 @@ mod tests {
         db.execute_script(format!(
             "INSERT INTO channel_conversation_binding
                (provider, conversation, target_uri, binding_kind, message_classes, bound_at)
-             VALUES ('discord', 'discord:c1', '{former}/chat', 'structural', 1, 1);"
+             VALUES ('telegram', 'telegram:42', '{former}/chat', 'structural', 1, 1),
+                    ('discord', 'discord:1/2', '{former}/chat', 'structural', 1, 1);"
         ))
         .await
         .unwrap();
@@ -950,14 +951,14 @@ mod tests {
             .to_string();
         assert!(
             refused.contains(&format!("former address of {current}"))
-                && refused.contains("discord:c1"),
+                && refused.contains("telegram:42"),
             "{refused}"
         );
         let refused = create(&db, input("project-a", "alpha"))
             .await
             .unwrap_err()
             .to_string();
-        assert!(refused.contains("discord:c1"), "{refused}");
+        assert!(refused.contains("telegram:42"), "{refused}");
         assert_eq!(
             resolved(&db, &ThreadHome::top("alpha"))
                 .await
@@ -966,7 +967,7 @@ mod tests {
             alpha.id
         );
 
-        db.execute_script("DELETE FROM channel_conversation_binding;")
+        db.execute_script("DELETE FROM channel_conversation_binding WHERE provider = 'telegram';")
             .await
             .unwrap();
         let taken = update(&db, rename(&other.id, "alpha")).await.unwrap();

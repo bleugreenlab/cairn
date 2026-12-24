@@ -69,7 +69,7 @@ impl ConversationRow {
         }
         if !self.grants_agent_text() {
             return Some(format!(
-                "agent messages are not enabled for {} (classes: {}). Discord thread and issue channels carry them by default; only the operator can enable them for this conversation, under Settings > Channels.",
+                "agent messages are not enabled for {} (classes: {}). Only the operator can enable them for this conversation, under Settings > Channels.",
                 self.label,
                 if self.classes.is_empty() {
                     "none".to_string()

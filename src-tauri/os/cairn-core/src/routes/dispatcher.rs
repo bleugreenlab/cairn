@@ -1620,8 +1620,8 @@ pub mod testing {
             identity: "inbound:1".into(),
             fields: BTreeMap::from([
                 ("project".into(), Value::String("cairn".into())),
-                ("provider".into(), Value::String("discord".into())),
-                ("conversation".into(), Value::String("discord:1/2".into())),
+                ("provider".into(), Value::String("telegram".into())),
+                ("conversation".into(), Value::String("telegram:42".into())),
                 ("bindingKind".into(), Value::String("ambient".into())),
                 ("addressed".into(), Value::Bool(false)),
                 ("target".into(), Value::String("cairn://p/cairn".into())),
@@ -2434,7 +2434,7 @@ mod tests {
     fn body_route(kind: &str, body: Option<&str>) -> String {
         let sink = match kind {
             "message" => "kind: message, target: 'cairn://p/cairn/42'",
-            "channel" => "kind: channel, destination: 'discord:1/2'",
+            "channel" => "kind: channel, destination: 'telegram:42'",
             _ => unreachable!(),
         };
         let body = body
@@ -2484,7 +2484,7 @@ mod tests {
                 assert_eq!(submissions.len(), 1);
                 assert_eq!(submissions[0].text, "Via hello {{literal}}.");
                 assert_eq!(submissions[0].binding_ref, "route:body:event:1");
-                record_channel_outcome(&orch, &submissions[0], Ok("discord:1/2".into()))
+                record_channel_outcome(&orch, &submissions[0], Ok("telegram:42".into()))
                     .await
                     .unwrap();
             } else {
@@ -2582,7 +2582,7 @@ mod tests {
                 assert_eq!(submissions.len(), 1);
                 assert_eq!(submissions[0].text, expected);
                 assert_eq!(submissions[0].fact_log_id, Some(id));
-                record_channel_outcome(&orch, &submissions[0], Ok("discord:1/2".into()))
+                record_channel_outcome(&orch, &submissions[0], Ok("telegram:42".into()))
                     .await
                     .unwrap();
             } else {
@@ -2687,7 +2687,7 @@ mod tests {
                 assert_eq!(submissions.len(), 2);
                 for submission in &submissions {
                     assert_eq!(submission.text, "");
-                    record_channel_outcome(&orch, submission, Ok("discord:1/2".into()))
+                    record_channel_outcome(&orch, submission, Ok("telegram:42".into()))
                         .await
                         .unwrap();
                 }
@@ -2731,7 +2731,7 @@ mod tests {
             ),
             (
                 "conversationLabel".into(),
-                serde_json::json!("#ambient · cairn · Discord"),
+                serde_json::json!("Ops · Telegram"),
             ),
             ("senderLabel".into(), serde_json::json!("operator")),
             (
@@ -2764,7 +2764,7 @@ mod tests {
             route_provenance: None,
         };
         let preview = sink_preview(&orch, &delivery, &bindings, &fact).await;
-        assert_eq!(preview["text"], "Routed to devops (0.82, native, rev 1a2b3c4d5e6f), execution (0.61, native, rev 9f8e7d6c5b4a).\nVia #ambient · cairn · Discord from operator. If this isn't yours, say so.\ntransformed producer text");
+        assert_eq!(preview["text"], "Routed to devops (0.82, native, rev 1a2b3c4d5e6f), execution (0.61, native, rev 9f8e7d6c5b4a).\nVia Ops · Telegram from operator. If this isn't yours, say so.\ntransformed producer text");
         assert!(route.contains("body:"));
     }
 
@@ -2920,7 +2920,7 @@ mod tests {
                     "target: { field: detailUri }",
                 )
                 .replace(
-                    "destination: 'discord:1/2'",
+                    "destination: 'telegram:42'",
                     "destination: { field: conversation }",
                 );
             let route = if kind == "channel" {

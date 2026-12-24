@@ -65,13 +65,6 @@ impl BindingTarget {
             Self::Issue { project, number } => format!("cairn://p/{project}/{number}"),
         }
     }
-
-    pub fn selector(&self) -> String {
-        match self {
-            Self::Thread { name, .. } => name.clone(),
-            Self::Issue { number, .. } => number.to_string(),
-        }
-    }
 }
 
 pub fn canonical_conversation(provider: &str, conversation: &str) -> Result<String, String> {
@@ -107,10 +100,10 @@ mod tests {
     #[test]
     fn conversation_validation_requires_provider_and_canonical_address() {
         assert_eq!(
-            canonical_conversation("discord", "discord:42/7").unwrap(),
-            "discord:42/7"
+            canonical_conversation("telegram", "telegram:42").unwrap(),
+            "telegram:42"
         );
-        assert!(canonical_conversation("telegram", "discord:42/7").is_err());
-        assert!(canonical_conversation("discord", "42/7").is_err());
+        assert!(canonical_conversation("imessage", "telegram:42").is_err());
+        assert!(canonical_conversation("telegram", "42").is_err());
     }
 }

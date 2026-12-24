@@ -626,10 +626,10 @@ resource_samples! {
     DevLaunchTicket {} => Parser,
     Logs {} => Parser,
     Channels {} => Parser,
-    ChannelsProvider { provider: "discord".to_string() } => Parser,
+    ChannelsProvider { provider: "telegram".to_string() } => Parser,
     ChannelsConversation {
-        provider: "discord".to_string(),
-        path: vec!["cairn".to_string(), "channels".to_string()],
+        provider: "telegram".to_string(),
+        path: vec!["-100123".to_string()],
     } => Parser,
     ProjectEventFeedback { project: "cairn".to_string() } => Parser,
     Operator {} => Parser,
