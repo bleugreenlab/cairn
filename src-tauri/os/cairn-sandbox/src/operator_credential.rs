@@ -436,9 +436,6 @@ impl OperatorCredentialFloor {
                     "(subpath \"{}\")",
                     crate::escape_sbpl(&root.to_string_lossy())
                 );
-                if root.file_name() != Some(std::ffi::OsStr::new("project-cache-ro")) {
-                    return base;
-                }
                 let except: Vec<_> = projections
                     .iter()
                     .filter(|projection| is_managed_readonly_projection(root, projection))
@@ -600,19 +597,24 @@ fn credential_label(file: &str) -> &'static str {
 }
 
 fn is_managed_readonly_projection(root: &Path, projection: &Path) -> bool {
-    if root.file_name() != Some(std::ffi::OsStr::new("project-cache-ro")) {
-        return false;
-    }
     let Ok(relative) = projection.strip_prefix(root) else {
         return false;
     };
     let mut parts = relative.iter();
-    parts
+    let valid_id = parts
         .next()
         .and_then(|id| id.to_str())
-        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-        && parts.next() == Some(std::ffi::OsStr::new("payload"))
-        && parts.next().is_none()
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+    if !valid_id {
+        return false;
+    }
+    match root.file_name().and_then(|name| name.to_str()) {
+        Some("bucket-projections") => parts.next().is_none(),
+        Some("project-cache-ro") => {
+            parts.next() == Some(std::ffi::OsStr::new("payload")) && parts.next().is_none()
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1602,6 +1604,58 @@ mod tests {
         } else {
             assert_eq!(floor, None, "no platform profile is applied off macOS");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_confined_cell_reads_its_bucket_projection_but_not_an_ungranted_blob() {
+        if crate::skip_without_nested_sandbox(
+            "a_confined_cell_reads_its_bucket_projection_but_not_an_ungranted_blob",
+        ) {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let checkout = fixture.path().join("cell");
+        let cache = fixture.path().join("blob-cache");
+        let projections = fixture.path().join("bucket-projections");
+        let projection = projections.join(uuid::Uuid::new_v4().simple().to_string());
+        let blob =
+            cache.join("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824/blob");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&projection).unwrap();
+        let granted = projection.join("granted");
+        std::fs::write(&blob, "hello").unwrap();
+        std::fs::write(&granted, "authorized").unwrap();
+
+        let floor = OperatorCredentialFloor::new(None, [])
+            .with_private_root(&cache)
+            .with_private_root(&projections);
+        let mut policy = crate::SandboxPolicy::for_run(&checkout, &[], Vec::new());
+        policy.writable_extra.clear();
+        policy.grant_readonly_projection(&projection).unwrap();
+        let (program, args) = crate::wrap_argv_on(
+            &floor,
+            "/bin/sh",
+            &[
+                "-c".into(),
+                r#"test "$(/bin/cat "$1")" = authorized && ! /bin/cat "$2""#.into(),
+                "bucket-probe".into(),
+                granted.to_string_lossy().into_owned(),
+                blob.to_string_lossy().into_owned(),
+            ],
+            &policy,
+        );
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(blob).unwrap(), "hello");
     }
 
     #[test]

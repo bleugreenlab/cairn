@@ -59,6 +59,8 @@ pub(crate) struct Descriptor {
     pub url: Option<String>,
     pub headers: Vec<(String, String)>,
     pub ticket: Option<String>,
+    pub executor_ticket: Option<String>,
+    pub executor_stream: bool,
 }
 
 impl std::fmt::Debug for Descriptor {
@@ -120,6 +122,11 @@ fn descriptor_from(value: &Value) -> Option<Descriptor> {
             .get("ticket")
             .and_then(Value::as_str)
             .map(str::to_string),
+        executor_ticket: transfer
+            .get("executorTicket")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        executor_stream: transfer["executorStream"].as_bool().unwrap_or(false),
     })
 }
 
@@ -202,6 +209,29 @@ pub(crate) fn materialize(
                 "the downloaded bytes ({size} bytes, sha256 {sha}) are not the {} bytes hashing to {} bound at {}; nothing was written",
                 descriptor.size, descriptor.sha256, descriptor.path
             ));
+        }
+        std::fs::rename(&partial, dest)
+            .map_err(|error| format!("cannot move the download to {}: {error}", dest.display()))
+    })();
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    outcome
+}
+
+fn materialize_projection(
+    descriptor: &Descriptor,
+    projection: &Path,
+    dest: &Path,
+) -> Result<(), String> {
+    let partial = partial_path(dest);
+    let outcome = (|| {
+        if cairn_common::cow::clone_file(projection, &partial).is_err() {
+            let file = File::open(projection).map_err(|error| error.to_string())?;
+            return materialize(descriptor, dest, file);
+        }
+        if !already_there(&partial, descriptor) {
+            return Err("the executor's download projection did not match its descriptor".into());
         }
         std::fs::rename(&partial, dest)
             .map_err(|error| format!("cannot move the download to {}: {error}", dest.display()))
@@ -378,6 +408,130 @@ fn with_query(uri: &str, query: &str) -> String {
     format!("{uri}{separator}{query}")
 }
 
+fn executor_request(
+    method: reqwest::Method,
+    descriptor: &Descriptor,
+) -> Result<reqwest::RequestBuilder, String> {
+    let ticket = descriptor
+        .executor_ticket
+        .as_deref()
+        .ok_or("missing executor bucket ticket")?;
+    let origin = crate::cli::cli_callback_url();
+    let mut url = reqwest::Url::parse(&origin).map_err(|_| "invalid local executor relay URL")?;
+    if url.scheme() != "http"
+        || !url
+            .host_str()
+            .is_some_and(|host| host == "127.0.0.1" || host == "localhost")
+    {
+        return Err("bucket tickets may only be presented to the local executor relay".into());
+    }
+    url.set_path("/api/buckets");
+    url.set_query(None);
+    url.path_segments_mut()
+        .map_err(|_| "invalid local executor relay URL")?
+        .push(&descriptor.id);
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    #[cfg(unix)]
+    let builder = builder.unix_socket(
+        crate::http_sink::callback_socket().ok_or("the executor callback socket is unavailable")?,
+    );
+    let request = builder
+        .build()
+        .map_err(transport_error)?
+        .request(method, url)
+        .header("X-Cairn-Bucket-Ticket", ticket);
+    #[cfg(not(unix))]
+    let request = {
+        let credential = std::env::var(cairn_common::auth::CALLBACK_CREDENTIAL_ENV)
+            .map_err(|_| "the executor callback credential is unavailable")?;
+        request.bearer_auth(credential)
+    };
+    Ok(request)
+}
+
+async fn download_from_executor(descriptor: Descriptor, dest: PathBuf) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut response = executor_request(reqwest::Method::GET, &descriptor)?
+        .send()
+        .await
+        .map_err(transport_error)?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "the executor refused the download ({})",
+            response.status()
+        ));
+    }
+    if response.status() == reqwest::StatusCode::CREATED {
+        let projection: PathBuf = response.json().await.map_err(transport_error)?;
+        return tokio::task::spawn_blocking(move || {
+            materialize_projection(&descriptor, &projection, &dest)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+    let partial = partial_path(&dest);
+    let outcome = async {
+        let mut file = tokio::fs::File::create_new(&partial)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut size = 0u64;
+        let mut hash = Sha256::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            size = size.saturating_add(chunk.len() as u64);
+            if size > descriptor.size {
+                return Err("the executor sent more bytes than the descriptor".into());
+            }
+            hash.update(&chunk);
+            file.write_all(&chunk)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        if size != descriptor.size || format!("{:x}", hash.finalize()) != descriptor.sha256 {
+            return Err("the executor sent bytes that did not match the descriptor".into());
+        }
+        file.sync_all().await.map_err(|error| error.to_string())?;
+        drop(file);
+        tokio::fs::rename(&partial, &dest)
+            .await
+            .map_err(|error| error.to_string())
+    }
+    .await;
+    if outcome.is_err() {
+        let _ = tokio::fs::remove_file(&partial).await;
+    }
+    outcome
+}
+
+async fn upload_through_executor(descriptor: &Descriptor, src: &Path) -> Result<(), String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let file = tokio::fs::File::open(src)
+        .await
+        .map_err(|error| error.to_string())?;
+    let stream = futures::stream::try_unfold(file, |mut file| async move {
+        let mut bytes = vec![0; 64 * 1024];
+        let count = file.read(&mut bytes).await?;
+        bytes.truncate(count);
+        Ok::<_, std::io::Error>((count != 0).then_some((bytes, file)))
+    });
+    let response = executor_request(reqwest::Method::PUT, descriptor)?
+        .header("content-length", descriptor.size)
+        .body(reqwest::Body::wrap_stream(stream))
+        .send()
+        .await
+        .map_err(transport_error)?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "the executor refused the upload ({})",
+            response.status()
+        ));
+    }
+    Ok(())
+}
+
 async fn get(client: &CairnMcpServer, uri: &str, dest: PathBuf) -> Result<String, String> {
     let mut descriptor = parse_descriptor(&read(client, &with_query(uri, "transfer=get")).await?)?;
     if already_there(&dest, &descriptor) {
@@ -394,6 +548,10 @@ async fn get(client: &CairnMcpServer, uri: &str, dest: PathBuf) -> Result<String
         descriptor.size,
         descriptor.sha256
     );
+    if descriptor.executor_ticket.is_some() {
+        download_from_executor(descriptor, dest).await?;
+        return Ok(summary);
+    }
     redeem(client, &mut descriptor, "GET").await?;
     tokio::task::spawn_blocking(move || {
         let response = request(reqwest::Method::GET, &descriptor)?
@@ -411,7 +569,34 @@ async fn get(client: &CairnMcpServer, uri: &str, dest: PathBuf) -> Result<String
 
 enum PartPutError {
     Retry,
+    Unreachable,
     Failed(&'static str),
+}
+
+enum UploadFailure {
+    Unreachable,
+    Refused(String),
+}
+
+impl From<String> for UploadFailure {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
+}
+
+impl From<&str> for UploadFailure {
+    fn from(message: &str) -> Self {
+        Self::Refused(message.to_string())
+    }
+}
+
+impl UploadFailure {
+    fn diagnostic(self) -> String {
+        match self {
+            Self::Unreachable => "the executor cannot reach the presigned upload source".into(),
+            Self::Refused(message) => message,
+        }
+    }
 }
 
 async fn put_part(
@@ -470,6 +655,8 @@ async fn put_part(
                     PartPutError::Failed("invalid upload part grant")
                 } else if error.is_body() {
                     PartPutError::Failed("could not read the upload part")
+                } else if error.is_connect() {
+                    PartPutError::Unreachable
                 } else {
                     PartPutError::Retry
                 }
@@ -514,7 +701,7 @@ async fn upload_parts(
     src: &Path,
     descriptor: &Descriptor,
     geometry: BucketMultipartGeometry,
-) -> Result<Vec<BucketCompletedPart>, String> {
+) -> Result<Vec<BucketCompletedPart>, UploadFailure> {
     if descriptor.url.is_some()
         || !descriptor.headers.is_empty()
         || !(5 * 1024 * 1024..=BUCKET_SINGLE_PUT_MAX).contains(&geometry.part_size)
@@ -544,7 +731,7 @@ async fn upload_parts(
                 .to_string();
             if grant["status"] == "retry" {
                 if attempt == 4 {
-                    return Err(format!("upload part {number} exhausted its grant retries"));
+                    return Err(format!("upload part {number} exhausted its grant retries").into());
                 }
                 tokio::time::sleep(Duration::from_millis(250 << (attempt - 1))).await;
                 continue;
@@ -562,14 +749,17 @@ async fn upload_parts(
                     });
                     break;
                 }
-                Err(PartPutError::Retry) if attempt < 4 => {
+                Err(PartPutError::Unreachable) if descriptor.executor_stream => {
+                    return Err(UploadFailure::Unreachable);
+                }
+                Err(PartPutError::Retry | PartPutError::Unreachable) if attempt < 4 => {
                     tokio::time::sleep(Duration::from_millis(250 << (attempt - 1))).await;
                 }
-                Err(PartPutError::Retry) => {
-                    return Err(format!("upload part {number} exhausted its retries"))
+                Err(PartPutError::Retry | PartPutError::Unreachable) => {
+                    return Err(format!("upload part {number} exhausted its retries").into());
                 }
                 Err(PartPutError::Failed(error)) => {
-                    return Err(format!("upload part {number}: {error}"))
+                    return Err(format!("upload part {number}: {error}").into());
                 }
             }
         }
@@ -710,7 +900,7 @@ async fn put(
         upload["contentType"] = json!(content_type);
     }
     let mode = if overwrite { "replace" } else { "create" };
-    let leased = write(client, uri, mode, json!({"upload": upload})).await?;
+    let leased = write(client, uri, mode, json!({"upload": upload.clone()})).await?;
     let mut descriptor = descriptor_from(&leased).ok_or_else(|| {
         format!(
             "the lease answered no descriptor (upload {})",
@@ -720,53 +910,70 @@ async fn put(
     if descriptor.size != size || descriptor.sha256 != sha256 {
         return Err("the upload descriptor does not match the source".into());
     }
-    let commit = json!({"commit": descriptor.id});
     if descriptor.kind == "multipart" {
         let geometry = serde_json::from_value(leased["transfer"]["geometry"].clone())
             .map_err(|_| "invalid multipart geometry")?;
-        let parts = upload_parts(client, &src, &descriptor, geometry).await?;
-        let resume = CommitResume {
-            uri: uri.to_owned(),
-            upload_id: descriptor.id,
-            parts,
-        };
-        let handle = save_commit_resume(&std::env::temp_dir(), &resume).ok();
-        if let Some(handle) = &handle {
-            eprintln!(
-                "cairn bucket: multipart commit resume file: {}",
-                handle.display()
-            );
-        }
-        let result =
-            commit_with_retry(client, &resume, handle.as_deref(), Duration::from_secs(1)).await;
-        if result.is_ok() {
-            if let Some(handle) = handle {
-                let _ = std::fs::remove_file(handle);
+        match upload_parts(client, &src, &descriptor, geometry).await {
+            Ok(parts) => return finish_multipart_upload(client, uri, descriptor.id, parts).await,
+            Err(UploadFailure::Unreachable) => {
+                upload["executorStream"] = json!(true);
+                let leased = write(client, uri, mode, json!({"upload": upload})).await?;
+                descriptor = descriptor_from(&leased)
+                    .ok_or("the runner did not issue an executor upload descriptor")?;
+                if descriptor.size != size || descriptor.sha256 != sha256 {
+                    return Err("the executor upload descriptor does not match the source".into());
+                }
+                if descriptor.kind != "already_present"
+                    && (descriptor.kind != "local" || descriptor.executor_ticket.is_none())
+                {
+                    return Err("the runner did not grant an executor-streamed upload".into());
+                }
             }
+            Err(error) => return Err(error.diagnostic()),
         }
-        return result;
+    }
+    let commit = json!({"commit": descriptor.id});
+    if descriptor.kind == "local" && descriptor.executor_ticket.is_some() {
+        upload_through_executor(&descriptor, &src).await?;
     } else if matches!(descriptor.kind.as_str(), "local" | "presigned") {
         if descriptor.kind == "presigned" && size > BUCKET_SINGLE_PUT_MAX {
             return Err("this orchestrator offered a single PUT for an object that requires multipart; upgrade the orchestrator".into());
         }
         redeem(client, &mut descriptor, "PUT").await?;
         let sent = descriptor.clone();
-        tokio::task::spawn_blocking(move || {
-            let file = File::open(&src)
-                .map_err(|error| format!("cannot read {}: {error}", src.display()))?;
+        let direct_src = src.clone();
+        let direct = tokio::task::spawn_blocking(move || {
+            let file = File::open(&direct_src)
+                .map_err(|error| format!("cannot read {}: {error}", direct_src.display()))?;
             let response = request(reqwest::Method::PUT, &sent)?
                 .header("content-length", sent.size)
                 .body(reqwest::blocking::Body::sized(file, sent.size))
                 .send()
-                .map_err(|error| format!("the upload broke off: {}", transport_error(error)))?;
+                .map_err(|error| {
+                    if sent.kind == "presigned" && error.is_connect() {
+                        UploadFailure::Unreachable
+                    } else {
+                        UploadFailure::Refused(format!(
+                            "the upload broke off: {}",
+                            transport_error(error)
+                        ))
+                    }
+                })?;
             if response.status().is_success() {
                 Ok(())
             } else {
-                Err(refusal("upload", &sent, response))
+                Err(UploadFailure::Refused(refusal("upload", &sent, response)))
             }
         })
         .await
-        .map_err(|error| error.to_string())??;
+        .map_err(|error| error.to_string())?;
+        match direct {
+            Ok(()) => {}
+            Err(UploadFailure::Unreachable) if descriptor.executor_ticket.is_some() => {
+                upload_through_executor(&descriptor, &src).await?;
+            }
+            Err(error) => return Err(error.diagnostic()),
+        }
     } else if descriptor.kind != "already_present" {
         return Err("the orchestrator offered an unknown upload transfer kind".into());
     }
@@ -776,6 +983,34 @@ async fn put(
         committed["size"].as_u64().unwrap_or(size),
         committed["sha256"].as_str().unwrap_or(&sha256)
     ))
+}
+
+async fn finish_multipart_upload(
+    client: &CairnMcpServer,
+    uri: &str,
+    upload_id: String,
+    parts: Vec<BucketCompletedPart>,
+) -> Result<String, String> {
+    let resume = CommitResume {
+        uri: uri.to_owned(),
+        upload_id,
+        parts,
+    };
+    let handle = save_commit_resume(&std::env::temp_dir(), &resume).ok();
+    if let Some(handle) = &handle {
+        eprintln!(
+            "cairn bucket: multipart commit resume file: {}",
+            handle.display()
+        );
+    }
+    let result =
+        commit_with_retry(client, &resume, handle.as_deref(), Duration::from_secs(1)).await;
+    if result.is_ok() {
+        if let Some(handle) = &handle {
+            let _ = std::fs::remove_file(handle);
+        }
+    }
+    result
 }
 
 pub(crate) async fn run(command: BucketCommand) -> i32 {
@@ -834,6 +1069,8 @@ mod tests {
             url: Some("http://127.0.0.1:1/api/buckets/transfers/d-1".into()),
             headers: vec![("authorization".into(), "Bearer t".into())],
             ticket: None,
+            executor_ticket: None,
+            executor_stream: false,
         }
     }
 
@@ -844,6 +1081,27 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_bucket_projection_yields_an_independent_verified_destination() {
+        let fixture = tempfile::tempdir().unwrap();
+        let granted = descriptor(b"original");
+        let projection = fixture.path().join("projection");
+        let dest = fixture.path().join("download");
+        std::fs::write(&projection, b"original").unwrap();
+        materialize_projection(&granted, &projection, &dest).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&dest, b"updated").unwrap();
+        assert_eq!(std::fs::read(&projection).unwrap(), b"original");
+
+        std::fs::write(&projection, b"bad data").unwrap();
+        assert!(materialize_projection(&granted, &projection, &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"updated");
     }
 
     #[test]
@@ -1318,9 +1576,27 @@ mod tests {
                     url: url.map(str::to_owned),
                     headers: vec![],
                     ticket: ticket.map(str::to_owned),
+                    executor_ticket: None,
+                    executor_stream: false,
                 }
             );
         }
+    }
+
+    #[test]
+    fn multipart_can_advertise_executor_streaming_without_a_stream_ticket() {
+        let mut wire = json!({
+            "uploadId": "multipart-grant",
+            "path": "object",
+            "sha256": "digest",
+            "size": 5,
+            "transfer": {"kind": "multipart", "ticket": "part-ticket"}
+        });
+        assert!(!descriptor_from(&wire).unwrap().executor_stream);
+        wire["transfer"]["executorStream"] = json!(true);
+        let parsed = descriptor_from(&wire).unwrap();
+        assert!(parsed.executor_stream);
+        assert!(parsed.executor_ticket.is_none());
     }
 
     #[test]

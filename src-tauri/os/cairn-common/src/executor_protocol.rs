@@ -889,9 +889,11 @@ pub enum EdgeId {
     OperatorLoginReachable,
     ExecutorInferenceRead,
     KernelTlsAttach,
+    BucketBlobConsume,
+    ExecutorBucketTransfer,
 }
 impl EdgeId {
-    pub const COUNT: usize = 80;
+    pub const COUNT: usize = 82;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -2986,6 +2988,52 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
+    EdgeDefinition {
+        id: EdgeId::BucketBlobConsume,
+        key: EdgeKey {
+            source: TrustDomain::MachineShared,
+            destination: TrustDomain::Cell,
+            direction: Direction::DestToGuest,
+            carrier: Carrier::McpRelay,
+            process_class: ProcessClass::BatchSpawn,
+            effect: EffectClass::Consume,
+            policy_mode: PolicyMode::NotApplicable,
+        },
+        authentication: Authentication::RunnerGrant,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::McpRelay,
+        scoping: EdgeScoping::Batch,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Process,
+        audit_evidence: AuditEvidence::CallbackJournal,
+        revocation: Revocation::ProcessExit,
+        invalidation_inputs: RELAY_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
+    EdgeDefinition {
+        id: EdgeId::ExecutorBucketTransfer,
+        key: EdgeKey {
+            source: TrustDomain::ExecutorHost,
+            destination: TrustDomain::Runner,
+            direction: Direction::Bidirectional,
+            carrier: Carrier::ObjectChannel,
+            process_class: ProcessClass::ExecutorItself,
+            effect: EffectClass::ReadWrite,
+            policy_mode: PolicyMode::NotApplicable,
+        },
+        authentication: Authentication::RunnerGrant,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::ExecutorLink,
+        scoping: EdgeScoping::Execution,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Execution,
+        audit_evidence: AuditEvidence::ProtocolJournal,
+        revocation: Revocation::Disconnect,
+        invalidation_inputs: LINK_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3074,6 +3122,8 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::OperatorLoginReachable,
     EdgeId::ExecutorInferenceRead,
     EdgeId::KernelTlsAttach,
+    EdgeId::BucketBlobConsume,
+    EdgeId::ExecutorBucketTransfer,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -11909,7 +11959,12 @@ pub struct LearnedResourceEstimate {
 /// Placement replay journal fields are runner-local database data. Peers on
 /// older supported versions send and receive the same frames and do not read
 /// or interpret the placement journal.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 220;
+///
+/// Version 221 adds executor-mediated bucket downloads and off-link HTTP
+/// streaming for peers that can redeem executor-bound transfer tickets.
+/// Older executors: gated by [`PeerFeature::BucketTransfers`]. Keep the existing
+/// direct presigned and loopback descriptors for peers without this feature.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 221;
 
 #[cfg(test)]
 #[test]
@@ -12014,21 +12069,27 @@ impl std::fmt::Display for PeerProtocol {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PeerFeature {}
+pub enum PeerFeature {
+    BucketTransfers,
+}
 
 impl PeerFeature {
-    pub const ALL: [Self; 0] = [];
+    pub const ALL: [Self; 1] = [Self::BucketTransfers];
 
     pub const fn since(self) -> u32 {
         derived::peer_feature_since(self)
     }
 
     pub const fn name(self) -> &'static str {
-        match self {}
+        match self {
+            Self::BucketTransfers => "BucketTransfers",
+        }
     }
 
     pub const fn describe(self) -> &'static str {
-        match self {}
+        match self {
+            Self::BucketTransfers => "executor-mediated bucket transfers",
+        }
     }
 }
 
@@ -21703,6 +21764,7 @@ pub struct ExternalCacheBreakdown {
     pub project_projection_bytes: u64,
     pub catalog_generations_bytes: u64,
     pub catalog_staging_bytes: u64,
+    pub blob_cache_bytes: u64,
     pub dev_targets_bytes: u64,
     pub ci_targets_bytes: u64,
     pub asset_cache_bytes: u64,
@@ -21722,6 +21784,7 @@ impl ExternalCacheBreakdown {
             .saturating_add(self.project_projection_bytes)
             .saturating_add(self.catalog_generations_bytes)
             .saturating_add(self.catalog_staging_bytes)
+            .saturating_add(self.blob_cache_bytes)
             .saturating_add(self.dev_targets_bytes)
             .saturating_add(self.owner_retained_bytes())
     }

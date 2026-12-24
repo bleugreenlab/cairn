@@ -22,6 +22,13 @@ use cairn_common::requests::AcceptOutcome;
 
 pub const S3_SLOT: &str = "s3.bucket-transfers";
 
+pub fn file_store(root: std::path::PathBuf) -> BucketBlobStore {
+    BucketBlobStore::over(
+        Arc::new(cairn_storage::file::FileBackend::new(root)),
+        "buckets/",
+    )
+}
+
 pub async fn s3_store(db: &Arc<LocalDb>, endpoint: &url::Url) -> BucketBlobStore {
     crate::config::secrets::mock_keychain::install();
     crate::security::secret_store::open_for_test();

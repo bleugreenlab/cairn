@@ -128,6 +128,36 @@ impl BucketService<'_> {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_executor_upload(
+        &self,
+        actor: &BucketActor,
+        bucket_id: &str,
+        path: &BucketPath,
+        mutation: AuthorityMutation,
+        sha256: &str,
+        size: u64,
+        content_type: Option<&str>,
+    ) -> Result<UploadGrant, BucketError> {
+        if actor.executor_relay().is_none() {
+            return Err(BucketError::Refused(
+                "executor streaming requires an authenticated executor batch".into(),
+            ));
+        }
+        self.open_upload_lease(
+            actor,
+            bucket_id,
+            path,
+            mutation,
+            sha256,
+            size,
+            content_type,
+            false,
+            false,
+        )
+        .await
+    }
+
     pub async fn put_bytes(
         &self,
         actor: &BucketActor,

@@ -381,19 +381,49 @@ async fn write_path(
                         == Some("cli")
                     && upload.get("capability").and_then(serde_json::Value::as_str)
                         == Some(BUCKET_MULTIPART_CAPABILITY);
-                let grant = service
-                    .begin_upload_negotiated(
-                        &actor,
-                        &bucket_id,
-                        &object,
-                        mutation,
-                        sha256,
-                        size,
-                        content_type,
-                        multipart,
-                    )
-                    .await
-                    .map_err(|error| fail(mutation_refusal(error, item.mode, project, home)))?;
+                let executor_stream = upload
+                    .get("executorStream")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if executor_stream
+                    && (request.is_model_facing()
+                        || request
+                            .payload
+                            .get(CALLBACK_ORIGIN_KEY)
+                            .and_then(serde_json::Value::as_str)
+                            != Some("cli"))
+                {
+                    return Err(fail(
+                        "executorStream requires an authenticated bucket CLI".into(),
+                    ));
+                }
+                let grant = if executor_stream {
+                    service
+                        .begin_executor_upload(
+                            &actor,
+                            &bucket_id,
+                            &object,
+                            mutation,
+                            sha256,
+                            size,
+                            content_type,
+                        )
+                        .await
+                } else {
+                    service
+                        .begin_upload_negotiated(
+                            &actor,
+                            &bucket_id,
+                            &object,
+                            mutation,
+                            sha256,
+                            size,
+                            content_type,
+                            multipart,
+                        )
+                        .await
+                }
+                .map_err(|error| fail(mutation_refusal(error, item.mode, project, home)))?;
                 let upload_id = grant.upload_id.clone();
                 let descriptor =
                     upload_descriptor(&service, &actor, grant, &object, &address, sha256, size)

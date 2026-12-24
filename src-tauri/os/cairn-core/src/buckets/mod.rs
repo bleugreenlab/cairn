@@ -24,7 +24,7 @@ use cairn_uri::ThreadHome;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 
-pub use actor::BucketActor;
+pub use actor::{scope_executor_relay, BucketActor, ExecutorRelayBinding};
 pub use commit::Committed;
 pub use events::GrantHolder;
 pub use list::{BucketEntry, BucketListing, BucketSummary, HistoryEntry};

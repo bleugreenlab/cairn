@@ -787,7 +787,9 @@ mod callback_socket {
         };
         let relays = RELAYS.lock().unwrap().clone();
         match root {
-            CallbackRoot::Batch { runner_context_id } => {
+            CallbackRoot::Batch {
+                runner_context_id, ..
+            } => {
                 let Some(relay) = relays.into_iter().find(|relay| {
                     relay
                         .live_contexts

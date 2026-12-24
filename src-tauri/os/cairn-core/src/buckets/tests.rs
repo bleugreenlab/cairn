@@ -1800,3 +1800,138 @@ async fn a_caller_with_no_run_or_job_is_never_the_same_caller() {
         );
     }
 }
+
+#[tokio::test]
+async fn executor_ticket_refuses_wrong_binding_without_spending() {
+    let (orch, _) = fixture().await;
+    let binding = ExecutorRelayBinding {
+        executor_id: "executor-a".into(),
+        generation: 7,
+        runner_context_id: "context-a".into(),
+        run_id: "thread-run".into(),
+    };
+    let owner = scope_executor_relay(binding.clone(), actor(&orch, "thread-run")).await;
+    let service = orch.buckets().unwrap();
+    let token = service
+        .mint_executor_ticket(
+            &owner,
+            "grant-a",
+            TicketTarget::Upload {
+                upload_id: "grant-a".into(),
+            },
+            None,
+        )
+        .unwrap();
+    let mut other = binding.clone();
+    other.executor_id = "executor-b".into();
+    assert!(service
+        .redeem_executor_ticket(&token, "grant-a", "PUT", &other, false)
+        .is_none());
+    assert!(service
+        .redeem_executor_ticket(&token, "wrong-grant", "PUT", &binding, false)
+        .is_none());
+    other = binding.clone();
+    other.runner_context_id = "context-b".into();
+    assert!(service
+        .redeem_executor_ticket(&token, "grant-a", "PUT", &other, false)
+        .is_none());
+    assert!(service
+        .redeem_executor_ticket(&token, "grant-a", "PUT", &binding, false)
+        .is_some());
+    assert!(service
+        .redeem_executor_ticket(&token, "grant-a", "PUT", &binding, false)
+        .is_none());
+}
+
+#[tokio::test]
+async fn file_backend_executor_tickets_stream_verified_upload_and_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(cairn_storage::file::FileBackend::new(
+        dir.path().to_path_buf(),
+    ));
+    let orch = fixture_with(BucketBlobStore::over(backend, "buckets/")).await;
+    let binding = ExecutorRelayBinding {
+        executor_id: "executor-a".into(),
+        generation: 7,
+        runner_context_id: "context-a".into(),
+        run_id: "thread-run".into(),
+    };
+    let owner = scope_executor_relay(binding.clone(), actor(&orch, "thread-run")).await;
+    let service = orch.buckets().unwrap();
+    let bytes = b"file-backed transfer";
+    let grant = service
+        .begin_executor_upload(
+            &owner,
+            "b1",
+            &p("test.bin"),
+            Create,
+            &sha(bytes),
+            bytes.len() as u64,
+            None,
+        )
+        .await
+        .unwrap();
+    let target = TicketTarget::Upload {
+        upload_id: grant.upload_id.clone(),
+    };
+    let token = service
+        .mint_executor_ticket(&owner, &grant.upload_id, target.clone(), None)
+        .unwrap();
+    let ticket = service
+        .redeem_executor_ticket(&token, &grant.upload_id, "PUT", &binding, false)
+        .unwrap();
+    assert!(service
+        .serve_ticket_put(&ticket, stream(b"wrong bytes"))
+        .await
+        .is_err());
+    let token = service
+        .mint_executor_ticket(&owner, &grant.upload_id, target, None)
+        .unwrap();
+    let ticket = service
+        .redeem_executor_ticket(&token, &grant.upload_id, "PUT", &binding, false)
+        .unwrap();
+    service
+        .serve_ticket_put(&ticket, stream(bytes))
+        .await
+        .unwrap();
+    service.commit(&owner, &grant.upload_id).await.unwrap();
+    let download = service
+        .begin_download(&owner, "b1", &p("test.bin"))
+        .await
+        .unwrap();
+    let target = TicketTarget::Download {
+        bucket_id: "b1".into(),
+        path: p("test.bin"),
+    };
+    let token = service
+        .mint_executor_ticket(
+            &owner,
+            &download.download_id,
+            target,
+            Some((sha(bytes), bytes.len() as u64)),
+        )
+        .unwrap();
+    let ticket = service
+        .redeem_executor_ticket(&token, &download.download_id, "GET", &binding, false)
+        .unwrap();
+    let (digest, size, stream_token, direct) =
+        service.redeem_executor_download(ticket).await.unwrap();
+    assert_eq!(digest, sha(bytes));
+    assert_eq!(size, bytes.len() as u64);
+    assert!(direct.is_none());
+    assert!(service
+        .redeem_executor_ticket(&token, &download.download_id, "GET", &binding, false)
+        .is_none());
+    let ticket = service
+        .redeem_executor_ticket(&stream_token, &download.download_id, "GET", &binding, true)
+        .unwrap();
+    let (_, mut body) = service.serve_ticket_get(&ticket).await.unwrap();
+    let mut actual = Vec::new();
+    while let Some(chunk) = body.next().await {
+        actual.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(actual, bytes);
+    assert!(service
+        .redeem_executor_ticket(&stream_token, &download.download_id, "GET", &binding, true)
+        .is_none());
+}

@@ -455,6 +455,25 @@ impl<H> crate::runtime::FleetRuntime<H> {
         }
     }
 
+    pub fn executor_context_run(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        runner_context_id: &str,
+    ) -> Option<String> {
+        let contexts = self.runner_contexts.lock().unwrap();
+        let context = &contexts.get(runner_context_id)?.context;
+        let binding = context.executor_binding.as_ref()?;
+        if binding.executor_id != executor_id || binding.link != BatchLink::Bound(generation) {
+            return None;
+        }
+        context
+            .request
+            .as_ref()
+            .and_then(|request| request.run_id.clone())
+            .or_else(|| context.run_context.as_ref().map(|run| run.run_id.clone()))
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub fn holds_runner_context(&self, runner_context_id: &str) -> bool {
         self.runner_contexts

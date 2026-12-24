@@ -7,6 +7,34 @@ use cairn_core_base::run_context::{self, AuthenticatedAgent};
 
 use super::{now_ms, BucketError};
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExecutorRelayBinding {
+    pub executor_id: String,
+    pub generation: u64,
+    pub runner_context_id: String,
+    pub run_id: String,
+}
+
+impl std::fmt::Debug for ExecutorRelayBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutorRelayBinding")
+            .field("executor_id", &self.executor_id)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+tokio::task_local! {
+    static EXECUTOR_RELAY: ExecutorRelayBinding;
+}
+
+pub async fn scope_executor_relay<F: std::future::Future>(
+    binding: ExecutorRelayBinding,
+    work: F,
+) -> F::Output {
+    EXECUTOR_RELAY.scope(binding, work).await
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunAttribution {
     pub run_id: String,
@@ -22,6 +50,7 @@ pub struct BucketActor {
     run: Option<RunAttribution>,
     authority: Option<AuthorityActor>,
     operator: bool,
+    executor_relay: Option<ExecutorRelayBinding>,
 }
 
 impl BucketActor {
@@ -46,7 +75,12 @@ impl BucketActor {
             .ok_or_else(|| {
                 BucketError::Refused("the calling run's authority could not be resolved".into())
             })?;
-        Self::from_agent(orch, &agent, authority).await
+        let mut actor = Self::from_agent(orch, &agent, authority).await?;
+        actor.executor_relay = EXECUTOR_RELAY
+            .try_with(Clone::clone)
+            .ok()
+            .filter(|binding| request.run_id.as_deref() == Some(binding.run_id.as_str()));
+        Ok(actor)
     }
 
     async fn from_agent(
@@ -91,6 +125,7 @@ impl BucketActor {
             }),
             authority: Some(authority),
             operator: false,
+            executor_relay: None,
         })
     }
 
@@ -109,11 +144,16 @@ impl BucketActor {
             run: None,
             authority: None,
             operator: true,
+            executor_relay: None,
         })
     }
 
     pub(crate) fn authority(&self) -> Option<&AuthorityActor> {
         self.authority.as_ref()
+    }
+
+    pub fn executor_relay(&self) -> Option<&ExecutorRelayBinding> {
+        self.executor_relay.as_ref()
     }
 
     pub fn principal(&self) -> &PrincipalRef {

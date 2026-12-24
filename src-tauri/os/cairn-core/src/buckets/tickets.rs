@@ -30,6 +30,10 @@ enum Redemption {
     Local,
     Multipart,
     Presigned(PresignedUrl),
+    Executor {
+        expected: Option<(String, u64)>,
+        stream: bool,
+    },
 }
 
 impl std::fmt::Debug for Redemption {
@@ -38,6 +42,7 @@ impl std::fmt::Debug for Redemption {
             Self::Local => "local",
             Self::Multipart => "multipart",
             Self::Presigned(_) => "presigned",
+            Self::Executor { .. } => "executor",
         })
     }
 }
@@ -83,14 +88,18 @@ impl Tickets {
         map.insert(hash(token), ticket);
     }
 
-    // WHY: the token is removed before anything about it is checked: a bearer
-    // token shown in the wrong place is not trusted again.
+    // WHY: bearer tickets are consumed even on a grant or method mismatch.
+    // Executor tickets are consumed only by the matching authenticated binding.
     fn take(&self, token: &str, grant_id: &str, method: &str) -> Option<Ticket> {
-        let ticket = self
+        let mut map = self
             .by_hash
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&hash(token))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = hash(token);
+        if matches!(map.get(&key)?.redemption, Redemption::Executor { .. }) {
+            return None;
+        }
+        let ticket = map.remove(&key)?;
         (ticket.grant_id == grant_id
             && ticket.target.method() == method
             && ticket.expires_at > now_ms())
@@ -100,6 +109,31 @@ impl Tickets {
     pub(crate) fn redeem(&self, token: &str, grant_id: &str, method: &str) -> Option<Ticket> {
         self.take(token, grant_id, method)
             .filter(|ticket| matches!(ticket.redemption, Redemption::Local))
+    }
+
+    fn take_executor(
+        &self,
+        token: &str,
+        grant_id: &str,
+        method: &str,
+        binding: &super::ExecutorRelayBinding,
+        stream: bool,
+    ) -> Option<Ticket> {
+        let mut map = self
+            .by_hash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = hash(token);
+        let ticket = map.get(&key)?;
+        if ticket.grant_id != grant_id
+            || ticket.target.method() != method
+            || ticket.expires_at <= now_ms()
+            || ticket.actor.executor_relay() != Some(binding)
+            || !matches!(&ticket.redemption, Redemption::Executor { stream: held, .. } if *held == stream)
+        {
+            return None;
+        }
+        map.remove(&key)
     }
 
     pub(crate) fn redeem_presigned(
@@ -123,6 +157,89 @@ impl Tickets {
 }
 
 impl BucketService<'_> {
+    pub fn mint_executor_ticket(
+        &self,
+        actor: &BucketActor,
+        grant_id: &str,
+        target: TicketTarget,
+        expected: Option<(String, u64)>,
+    ) -> Option<String> {
+        actor.executor_relay()?;
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        self.store.tickets().insert(
+            &token,
+            Ticket {
+                grant_id: grant_id.to_string(),
+                actor: actor.clone(),
+                target,
+                redemption: Redemption::Executor {
+                    expected,
+                    stream: false,
+                },
+                expires_at: now_ms() + (PRESIGN_TTL_SECS as i64) * 1000,
+            },
+        );
+        Some(token)
+    }
+
+    pub fn redeem_executor_ticket(
+        &self,
+        token: &str,
+        grant_id: &str,
+        method: &str,
+        binding: &super::ExecutorRelayBinding,
+        stream: bool,
+    ) -> Option<Ticket> {
+        self.store
+            .tickets()
+            .take_executor(token, grant_id, method, binding, stream)
+    }
+
+    pub async fn redeem_executor_download(
+        &self,
+        mut ticket: Ticket,
+    ) -> Result<(String, u64, String, Option<String>), BucketError> {
+        let TicketTarget::Download { bucket_id, path } = &ticket.target else {
+            return Err(refused_ticket());
+        };
+        let Redemption::Executor {
+            expected: Some((expected_sha, expected_size)),
+            stream: false,
+        } = &ticket.redemption
+        else {
+            return Err(refused_ticket());
+        };
+        let grant = self.begin_download(&ticket.actor, bucket_id, path).await?;
+        if grant.entry.sha256 != *expected_sha
+            || u64::try_from(grant.entry.size_bytes).ok() != Some(*expected_size)
+        {
+            return Err(BucketError::Conflict(
+                "the bucket object changed; read a new descriptor".into(),
+            ));
+        }
+        let sha256 = expected_sha.clone();
+        let size = *expected_size;
+        let url = match grant.transfer {
+            Transfer::Presigned { url, .. } => url.expose().ok().map(ToString::to_string),
+            _ => None,
+        };
+        ticket.redemption = Redemption::Executor {
+            expected: Some((sha256.clone(), size)),
+            stream: true,
+        };
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        self.store.tickets().insert(&token, ticket);
+        Ok((sha256, size, token, url))
+    }
+
     pub async fn transfer_ticket(
         &self,
         actor: &BucketActor,
@@ -278,6 +395,17 @@ impl BucketService<'_> {
             return Err(BucketError::Invalid("this ticket uploads; PUT it".into()));
         };
         let (entry, stream) = self.local_get(&ticket.actor, bucket_id, path).await?;
+        if let Redemption::Executor {
+            expected: Some((sha256, size)),
+            ..
+        } = &ticket.redemption
+        {
+            if &entry.sha256 != sha256 || u64::try_from(entry.size_bytes).ok() != Some(*size) {
+                return Err(BucketError::Conflict(
+                    "the bucket object changed; read a new descriptor".into(),
+                ));
+            }
+        }
         use futures_util::StreamExt;
         let size = u64::try_from(entry.size_bytes).unwrap_or_default();
         Ok((

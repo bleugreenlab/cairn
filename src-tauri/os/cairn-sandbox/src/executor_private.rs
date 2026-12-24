@@ -12,7 +12,9 @@ pub const EXECUTOR_PRIVATE_REFUSAL: &str = concat!(
     "or the served inference API instead."
 );
 
-pub const SANDBOX_HOST_REFUSED: &str = "this executor uses private inference or project cache storage, or activated it since startup; a dev instance runs without a Seatbelt profile and could read that storage. Use an executor eligible to host native dev instances";
+pub const SANDBOX_HOST_REFUSED: &str = "this executor holds private inference, project cache, or bucket data, or activated private storage since startup; a dev instance runs without a Seatbelt profile and could read that storage. Use an executor eligible to host native dev instances";
+
+pub const BUCKET_PROJECTIONS_DIR: &str = "bucket-projections";
 
 static HELD: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
@@ -27,8 +29,13 @@ pub fn activate_private_storage() {
 }
 
 #[cfg(target_os = "macos")]
+pub fn private_storage_activated() -> bool {
+    PRIVATE_STORAGE_ACTIVATED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn sandbox_host_eligible(roots: &[PathBuf]) -> bool {
-    !PRIVATE_STORAGE_ACTIVATED.load(std::sync::atomic::Ordering::SeqCst) && !holds_content(roots)
+    !private_storage_activated() && !holds_content(roots)
 }
 
 pub fn native_dev_host_eligible() -> Option<bool> {
@@ -83,11 +90,29 @@ pub(crate) fn roots_input() -> String {
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn holds_content(roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| {
+        let is_bucket_root = root
+            .file_name()
+            .is_some_and(|name| name == BUCKET_PROJECTIONS_DIR);
         std::fs::read_dir(root).map_or_else(
             |error| error.kind() != std::io::ErrorKind::NotFound,
-            |mut entries| entries.next().is_some(),
+            |mut entries| {
+                if is_bucket_root {
+                    entries.any(|entry| !entry.is_ok_and(empty_bucket_projection))
+                } else {
+                    entries.next().is_some()
+                }
+            },
         )
     })
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn empty_bucket_projection(entry: std::fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    name.to_str()
+        .is_some_and(|name| name.len() == 32 && uuid::Uuid::try_parse(name).is_ok())
+        && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        && std::fs::read_dir(entry.path()).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 fn describe(roots: &[PathBuf]) -> String {
@@ -134,5 +159,21 @@ mod tests {
         assert!(!holds_content(&[empty.clone(), absent]));
         std::fs::write(empty.join("settings.json"), "{}").unwrap();
         assert!(holds_content(&[empty]));
+    }
+
+    #[test]
+    fn bucket_projection_slots_hold_content_only_when_populated() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(BUCKET_PROJECTIONS_DIR);
+        let roots = [root.clone()];
+        let projection = root.join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(&projection).unwrap();
+        assert!(!holds_content(&roots));
+        let blob = projection.join("blob");
+        std::fs::write(&blob, b"bucket bytes").unwrap();
+        assert!(holds_content(&roots));
+        std::fs::remove_file(blob).unwrap();
+        std::fs::create_dir(root.join("unknown")).unwrap();
+        assert!(holds_content(&roots));
     }
 }

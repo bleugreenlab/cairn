@@ -298,6 +298,7 @@ async fn transfer_json(
     grant_id: &str,
     target: TicketTarget,
     address: &str,
+    expected: Option<(String, u64)>,
 ) -> Result<serde_json::Value, String> {
     if matches!(transfer, Transfer::AlreadyPresent) {
         return Ok(serde_json::json!({"kind": "already_present"}));
@@ -308,11 +309,16 @@ async fn transfer_json(
     };
     let kind = transfer.kind();
     let method = target.method();
+    let executor_ticket = if geometry.is_none() {
+        service.mint_executor_ticket(actor, grant_id, target.clone(), expected)
+    } else {
+        None
+    };
     let ticket = service
         .transfer_ticket(actor, grant_id, target, transfer, address)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(match ticket.url {
+    let mut descriptor = match ticket.url {
         Some(url) => serde_json::json!({
             "kind": kind,
             "method": method,
@@ -330,7 +336,14 @@ async fn transfer_json(
             "method": method,
             "ticket": ticket.token,
         }),
-    })
+    };
+    if let Some(token) = executor_ticket {
+        descriptor["executorTicket"] = serde_json::Value::String(token);
+    }
+    if geometry.is_some() && actor.executor_relay().is_some() {
+        descriptor["executorStream"] = serde_json::Value::Bool(true);
+    }
+    Ok(descriptor)
 }
 
 async fn download_descriptor(
@@ -356,7 +369,7 @@ async fn download_descriptor(
         "sha256": entry.sha256,
         "size": entry.size_bytes,
         "expiresAt": chrono::Utc::now().timestamp() + cairn_core::buckets::PRESIGN_TTL_SECS as i64,
-        "transfer": transfer_json(service, actor, transfer, &download_id, target, address).await?,
+        "transfer": transfer_json(service, actor, transfer, &download_id, target, address, Some((entry.sha256.clone(), u64::try_from(entry.size_bytes).map_err(|_| "invalid object size")?))).await?,
     }))
 }
 
@@ -383,6 +396,6 @@ pub(crate) async fn upload_descriptor(
         "sha256": sha256,
         "size": size,
         "expiresAt": expires_at / 1000,
-        "transfer": transfer_json(service, actor, transfer, &upload_id, target, address).await?,
+        "transfer": transfer_json(service, actor, transfer, &upload_id, target, address, None).await?,
     }))
 }
