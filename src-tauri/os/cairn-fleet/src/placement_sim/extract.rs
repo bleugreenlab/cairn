@@ -10,11 +10,14 @@ use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
 use cairn_db::turso::{Builder, Connection, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 type Res<T> = Result<T, String>;
 const QUEUE: &str = "SELECT event_id,entry_id,request_id,project_id,state,executor_id,generation,decline_reason,constraints_json,scoring_json,horizon_unix_ms,created_at,sequence,attempt_id FROM execution_queue ORDER BY created_at,entry_id,sequence,event_id";
 const RUNNER: &str = "SELECT id,kind,occurred_at_ms,executor_id,detail_json FROM runner_events ORDER BY occurred_at_ms,id";
+const PROFILE: &str = "SELECT command_identity,executor_class,warmth,updated_at_unix_ms,recent_duration_ms,os,arch,toolchain_fingerprint FROM command_duration_profiles ORDER BY command_identity,executor_class,warmth";
+const LEDGER: &str = "SELECT version,name,applied_at FROM cairn_schema_migrations ORDER BY version";
 const OBS: &str = "SELECT id,project_id,commit_sha,check_name,executor_id,executor_connection_generation,executor_started_at_unix_ms,duration_ms,phase_compile_ms,execution_warmth,executor_device_id,toolchain_fingerprint,executor_finished_at_unix_ms FROM check_result_observations ORDER BY executor_started_at_unix_ms,id";
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
@@ -244,26 +247,143 @@ fn retained_spans<'a>(
         .map(|trace| absolute_retained_reach(trace, origin_unix_ms))
         .collect()
 }
-async fn query(conn: &Connection, sql: &str) -> Res<Vec<Vec<Value>>> {
-    const PAGE: usize = 2048;
+async fn query(conn: &Connection, sql: &str, order: &[usize]) -> Res<Vec<Vec<Value>>> {
+    let (scan, _) = sql
+        .rsplit_once(" ORDER BY ")
+        .ok_or("expected canonical SQL ordering")?;
+    let mut rows = conn.query(scan, ()).await.map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    loop {
-        let paged = format!("{sql} LIMIT {PAGE} OFFSET {}", out.len());
-        let mut rows = conn.query(&paged, ()).await.map_err(|e| e.to_string())?;
-        let mut count = 0;
-        while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
-            let mut values = Vec::new();
-            for i in 0..row.column_count() {
-                values.push(row.get_value(i).map_err(|e| e.to_string())?);
-            }
-            out.push(values);
-            count += 1;
-        }
-        if count < PAGE {
-            return Ok(out);
+    while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+        out.push(
+            (0..row.column_count())
+                .map(|i| row.get_value(i).map_err(|e| e.to_string()))
+                .collect::<Res<Vec<_>>>()?,
+        );
+    }
+    // WHY: profile rows can tie on all ORDER BY keys; the SQL sorter retains scan order.
+    out.sort_by(|a, b| {
+        order
+            .iter()
+            .map(|&i| sqlite_cmp(&a[i], &b[i]))
+            .find(|&cmp| cmp != Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
+    });
+    Ok(out)
+}
+
+fn sqlite_cmp(a: &Value, b: &Value) -> Ordering {
+    fn rank(v: &Value) -> u8 {
+        match v {
+            Value::Null => 0,
+            Value::Integer(_) | Value::Real(_) => 1,
+            Value::Text(_) => 2,
+            Value::Blob(_) => 3,
         }
     }
+    fn integer_real(i: i64, r: f64) -> Ordering {
+        if r >= -(i64::MIN as f64) {
+            Ordering::Less
+        } else if r < i64::MIN as f64 {
+            Ordering::Greater
+        } else {
+            i.cmp(&(r as i64))
+                .then_with(|| 0.0_f64.partial_cmp(&r.fract()).unwrap_or(Ordering::Equal))
+        }
+    }
+    match (a, b) {
+        (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
+        (Value::Real(a), Value::Real(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+        (Value::Integer(a), Value::Real(b)) => integer_real(*a, *b),
+        (Value::Real(a), Value::Integer(b)) => integer_real(*b, *a).reverse(),
+        (Value::Text(a), Value::Text(b)) => a.cmp(b),
+        (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
+        _ => rank(a).cmp(&rank(b)),
+    }
 }
+
+type ExecutorKey<'a> = (&'a str, u64);
+const JOIN_TOLERANCE_MS: u64 = 2000;
+
+fn time_range<T>(
+    values: &[T],
+    at: impl Fn(&T) -> u64,
+    start: u64,
+    end: u64,
+) -> std::ops::Range<usize> {
+    values.partition_point(|v| at(v) < start)..values.partition_point(|v| at(v) <= end)
+}
+
+fn claim_range<T>(values: &[T], at: impl Fn(&T) -> u64, center: u64) -> std::ops::Range<usize> {
+    time_range(
+        values,
+        at,
+        center.saturating_sub(JOIN_TOLERANCE_MS),
+        center.saturating_add(JOIN_TOLERANCE_MS),
+    )
+}
+
+struct ClaimSeries {
+    times: Vec<u64>,
+    min_indices: Vec<usize>,
+}
+
+impl ClaimSeries {
+    fn new(mut claims: Vec<(u64, usize)>) -> Self {
+        claims.sort_unstable();
+        claims.dedup();
+        let (times, indices): (Vec<_>, Vec<_>) = claims.into_iter().unzip();
+        let n = times.len();
+        let mut min_indices = vec![usize::MAX; n];
+        min_indices.extend(indices);
+        for i in (1..n).rev() {
+            min_indices[i] = min_indices[2 * i].min(min_indices[2 * i + 1]);
+        }
+        Self { times, min_indices }
+    }
+
+    fn first(&self, at: u64) -> Option<usize> {
+        let range = claim_range(&self.times, |t| *t, at);
+        let n = self.times.len();
+        let (mut lo, mut hi) = (range.start + n, range.end + n);
+        let mut first = usize::MAX;
+        while lo < hi {
+            if lo % 2 == 1 {
+                first = first.min(self.min_indices[lo]);
+                lo += 1;
+            }
+            if hi % 2 == 1 {
+                hi -= 1;
+                first = first.min(self.min_indices[hi]);
+            }
+            lo /= 2;
+            hi /= 2;
+        }
+        (first != usize::MAX).then_some(first)
+    }
+}
+
+fn index_claims<'a>(
+    history: impl IntoIterator<Item = &'a Historical>,
+) -> BTreeMap<ExecutorKey<'a>, ClaimSeries> {
+    let mut indexed = BTreeMap::<_, Vec<_>>::new();
+    for (i, h) in history.into_iter().enumerate() {
+        let Some(at) = h.claim else { continue };
+        // WHY: attribution uses any journal event's executor, at the entry's final claim time.
+        for r in &h.rows {
+            if let Some(machine) = r.machine.as_deref() {
+                indexed
+                    .entry((machine, r.generation))
+                    .or_default()
+                    .push((at, i));
+            }
+        }
+    }
+    indexed
+        .into_iter()
+        .map(|(key, claims)| (key, ClaimSeries::new(claims)))
+        .collect()
+}
+
 fn platform(s: &str) -> Res<String> {
     match s {
         "macos" | "linux" | "windows" => Ok(s.into()),
@@ -280,12 +400,18 @@ fn sanitize_machine(mut m: Machine, s: &mut Sanitizer) -> Res<Machine> {
     m.toolchains = m.toolchains.iter().map(|t| s.token(t)).collect();
     Ok(m)
 }
+#[derive(Default)]
+struct CommandCache {
+    configs: BTreeMap<(String, String), Option<serde_yaml::Value>>,
+    commands: BTreeMap<(String, String, String), Option<ResolvedCommand>>,
+}
+
 #[derive(Clone)]
 struct ResolvedCommand {
     command: String,
     identity: Option<String>,
 }
-fn revision_command(repo: &str, revision: &str, suite: &str) -> Option<ResolvedCommand> {
+fn revision_checks(repo: &str, revision: &str) -> Option<serde_yaml::Value> {
     if revision.is_empty() || revision.starts_with('-') {
         return None;
     }
@@ -301,9 +427,22 @@ fn revision_command(repo: &str, revision: &str, suite: &str) -> Option<ResolvedC
     if !output.status.success() {
         return None;
     }
-    let config: serde_yaml::Value = serde_yaml::from_slice(&output.stdout).ok()?;
+    let mut config: serde_yaml::Value = serde_yaml::from_slice(&output.stdout).ok()?;
+    Some(std::mem::take(config.get_mut("checks")?))
+}
+
+fn revision_command(
+    configs: &mut BTreeMap<(String, String), Option<serde_yaml::Value>>,
+    repo: &str,
+    revision: &str,
+    suite: &str,
+) -> Option<ResolvedCommand> {
+    let checks = configs
+        .entry((repo.into(), revision.into()))
+        .or_insert_with(|| revision_checks(repo, revision))
+        .as_ref()?;
     let check: cairn_config::project_settings::CheckCommand =
-        serde_yaml::from_value(config.get("checks")?.get(suite)?.clone()).ok()?;
+        serde_yaml::from_value(checks.get(suite)?.clone()).ok()?;
     Some(ResolvedCommand {
         identity: Some(crate::check_declaration::configured_check_resource_key(
             suite, &check,
@@ -314,7 +453,7 @@ fn revision_command(repo: &str, revision: &str, suite: &str) -> Option<ResolvedC
 fn command(
     o: &ExtractOptions,
     repos: &BTreeMap<String, String>,
-    cache: &mut BTreeMap<(String, String, String), Option<ResolvedCommand>>,
+    cache: &mut CommandCache,
     p: &str,
     r: &str,
     s: &str,
@@ -327,10 +466,12 @@ fn command(
         });
     }
     cache
+        .commands
         .entry(key)
         .or_insert_with(|| {
             let repo = repos.get(p)?;
-            revision_command(repo, r, s).or_else(|| revision_command(repo, &o.base_commit, s))
+            revision_command(&mut cache.configs, repo, r, s)
+                .or_else(|| revision_command(&mut cache.configs, repo, &o.base_commit, s))
         })
         .clone()
 }
@@ -350,11 +491,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         .await
         .map_err(|e| e.to_string())?;
     let conn = db.connect().map_err(|e| e.to_string())?;
-    let ledger = query(
-        &conn,
-        "SELECT version,name,applied_at FROM cairn_schema_migrations ORDER BY version",
-    )
-    .await?;
+    let ledger = query(&conn, LEDGER, &[0]).await?;
     let ledger_bytes = serde_json::to_vec(
         &ledger
             .iter()
@@ -377,7 +514,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
     let schema_sha = sha256(&ledger_bytes);
     let mut s = Sanitizer::new(o.salt, version.clone(), schema_sha.clone());
     let mut grouped: BTreeMap<String, Vec<Row>> = BTreeMap::new();
-    let source = query(&conn, QUEUE).await?;
+    let source = query(&conn, QUEUE, &[11, 1, 12, 0]).await?;
     let first_post_base_journal_at_ms = source
         .iter()
         .filter_map(|row| {
@@ -392,7 +529,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
     {
         return Err("snapshot cutoff disagrees with clone journal marker".into());
     }
-    let runner_source = query(&conn, RUNNER).await?;
+    let runner_source = query(&conn, RUNNER, &[2, 0]).await?;
     let mut appearances = Vec::new();
     for r in &source {
         if let Some(machine) = opt_text(&r[5]) {
@@ -409,12 +546,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         s.machine(&machine);
     }
     for r in &ledger {
-        s.source(
-            "schema",
-            "cairn_schema_migrations",
-            &text(&r[0])?,
-            "SELECT version,name,applied_at FROM cairn_schema_migrations ORDER BY version",
-        );
+        s.source("schema", "cairn_schema_migrations", &text(&r[0])?, LEDGER);
     }
     s.source(
         "capacity",
@@ -455,13 +587,12 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         };
         grouped.entry(row.entry.clone()).or_default().push(row);
     }
-    let repos = query(&conn, "SELECT id,repo_path FROM projects ORDER BY id")
+    let repos = query(&conn, "SELECT id,repo_path FROM projects ORDER BY id", &[0])
         .await?
         .into_iter()
         .map(|r| Ok((text(&r[0])?, text(&r[1])?)))
         .collect::<Res<BTreeMap<_, _>>>()?;
     let mut requests: BTreeMap<String, Vec<JoinedRequest>> = BTreeMap::new();
-    // WHY: PRAGMA statements cannot take the LIMIT/OFFSET that query() adds.
     let mut columns = conn
         .query("PRAGMA table_info(check_requests)", ())
         .await
@@ -481,7 +612,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             "NULL AS cadence"
         }
     );
-    for r in query(&conn, &request_sql).await? {
+    for r in query(&conn, &request_sql, &[4]).await? {
         let token = s.token(&text(&r[0])?);
         s.source(&token, "check_requests", &text(&r[4])?, &request_sql);
         let selection = match crate::check_declaration::RequestedSelection::from_stored(
@@ -506,7 +637,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             });
     }
     let mut observations = Vec::new();
-    for r in query(&conn, OBS).await? {
+    for r in query(&conn, OBS, &[6, 0]).await? {
         let Some(machine) = opt_text(&r[4]) else {
             continue;
         };
@@ -531,7 +662,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         });
     }
     let mut names = Vec::new();
-    for r in query(&conn,"SELECT enrolled_endpoint_id,executor_name FROM executor_enrollments WHERE device_kind='executor' ORDER BY enrolled_endpoint_id").await? {
+    for r in query(&conn,"SELECT enrolled_endpoint_id,executor_name FROM executor_enrollments WHERE device_kind='executor' ORDER BY enrolled_endpoint_id", &[0]).await? {
         if let Some(name)=opt_text(&r[1]) {names.push((text(&r[0])?,name));}
     }
     for m in &o.capacity_snapshot.machines {
@@ -540,7 +671,19 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             names.push((m.id.clone(), "colocated".into()));
         }
     }
-    let mut cache = BTreeMap::new();
+    let mut observations_by_executor = BTreeMap::<ExecutorKey<'_>, Vec<_>>::new();
+    let mut observations_by_time: Vec<_> = observations.iter().enumerate().collect();
+    let time_order_changed = !observations_by_time.is_sorted_by_key(|(_, obs)| obs.at);
+    if time_order_changed {
+        observations_by_time.sort_by_key(|(_, obs)| obs.at);
+    }
+    for &(i, obs) in &observations_by_time {
+        observations_by_executor
+            .entry((&obs.machine, obs.generation))
+            .or_default()
+            .push((i, obs));
+    }
+    let mut cache = CommandCache::default();
     let mut history = Vec::new();
     let mut unknown_residents = Vec::new();
     for rows in grouped.into_values() {
@@ -586,18 +729,22 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         let duration = claim
             .zip(terminal.filter(|r| r.state == "completed"))
             .and_then(|(a, b)| b.at.checked_sub(a.at));
-        let matched: Vec<_> = claim
-            .map(|cl| {
-                observations
-                    .iter()
-                    .filter(|v| {
-                        Some(&v.machine) == cl.machine.as_ref()
-                            && v.generation == cl.generation
-                            && v.at.abs_diff(cl.at) <= 2000
-                    })
-                    .collect()
+        let matched = claim
+            .and_then(|cl| {
+                let bucket =
+                    observations_by_executor.get(&(cl.machine.as_deref()?, cl.generation))?;
+                Some(&bucket[claim_range(bucket, |(_, obs)| obs.at, cl.at)])
             })
             .unwrap_or_default();
+        let mut legacy_order = Vec::new();
+        let matched = if time_order_changed {
+            // WHY: non-integer SQL times decode to zero, but their SQL order still governs class ties.
+            legacy_order.extend_from_slice(matched);
+            legacy_order.sort_unstable_by_key(|(i, _)| *i);
+            legacy_order.as_slice()
+        } else {
+            matched
+        };
         let mut flags = Vec::new();
         let mut classified = score.command_class;
         if classified.is_none() {
@@ -617,7 +764,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
                 }
             }
             if classes.is_empty() {
-                for obs in &matched {
+                for (_, obs) in matched {
                     if let Some(cmd) = command(
                         o,
                         &repos,
@@ -632,7 +779,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             }
             classified = (!classes.is_empty())
                 .then(|| crate::check_declaration::heaviest_command_class(classes));
-            if matched.iter().any(|v| v.compile)
+            if matched.iter().any(|(_, v)| v.compile)
                 && !classified.is_some_and(|c| c.is_compile_class())
             {
                 classified = Some(CellCommandClass::CargoTest);
@@ -1003,43 +1150,38 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
     s.provenance
         .time_origins
         .insert("extraction_start_unix_ms".into(), window_start);
-    let profiles=query(&conn,"SELECT command_identity,executor_class,warmth,updated_at_unix_ms,recent_duration_ms,os,arch,toolchain_fingerprint FROM command_duration_profiles ORDER BY command_identity,executor_class,warmth").await?;
+    let profiles = query(&conn, PROFILE, &[0, 1, 2]).await?;
     let corpus_id = s.token(&format!("{schema_sha}:{window_end}"));
+    let claims = index_claims(&history);
+    let mut capacity_by_machine = BTreeMap::new();
+    for machine in &o.capacity_snapshot.machines {
+        capacity_by_machine
+            .entry(machine.id.as_str())
+            .or_insert(machine);
+    }
     let mut profile_sources = Vec::new();
     for obs in &observations {
-        let Some(resolved) = command(
+        let (Some(device), Some(toolchain)) = (&obs.device, &obs.toolchain) else {
+            continue;
+        };
+        let Some(machine) = capacity_by_machine.get(obs.machine.as_str()) else {
+            continue;
+        };
+        let Some(i) = claims
+            .get(&(obs.machine.as_str(), obs.generation))
+            .and_then(|series| series.first(obs.at))
+        else {
+            continue;
+        };
+        let Some(identity) = command(
             o,
             &repos,
             &mut cache,
             &obs.project,
             &obs.revision,
             &obs.suite,
-        ) else {
-            continue;
-        };
-        let Some(identity) = resolved.identity else {
-            continue;
-        };
-        let Some(device) = &obs.device else {
-            continue;
-        };
-        let Some(toolchain) = &obs.toolchain else {
-            continue;
-        };
-        let Some(machine) = o
-            .capacity_snapshot
-            .machines
-            .iter()
-            .find(|m| m.id == obs.machine)
-        else {
-            continue;
-        };
-        let Some(h) = history.iter().find(|h| {
-            h.claim.is_some_and(|at| at.abs_diff(obs.at) <= 2000)
-                && h.rows.iter().any(|r| {
-                    r.machine.as_ref() == Some(&obs.machine) && r.generation == obs.generation
-                })
-        }) else {
+        )
+        .and_then(|resolved| resolved.identity) else {
             continue;
         };
         profile_sources.push(ProfileSource {
@@ -1048,7 +1190,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             os: machine.os.clone(),
             arch: machine.arch.clone(),
             toolchain: toolchain.clone(),
-            class: h.arrival.work_class,
+            class: history[i].arrival.work_class,
             at: obs.at,
             finished: if obs.finished > 0 {
                 obs.finished
@@ -1059,6 +1201,8 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             warm: obs.warm,
         });
     }
+    drop(claims);
+    let profile_index = index_profile_sources(&profile_sources);
     let mut build = |split: Split, windows: &[(u64, u64)]| -> Res<Corpus> {
         let mut traces = Vec::new();
         let mut coverage = Coverage::default();
@@ -1172,17 +1316,26 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
                 trace_events.push(e);
             }
             let mut evidence = Vec::new();
-            for obs in observations
+            let member_claims = index_claims(members.iter().copied());
+            let obs_range = time_range(&observations_by_time, |(_, obs)| obs.at, *start, *end);
+            let mut legacy_order = Vec::new();
+            let window_observations = &observations_by_time[obs_range];
+            let window_observations = if time_order_changed {
+                legacy_order.extend_from_slice(window_observations);
+                legacy_order.sort_unstable_by_key(|(i, _)| *i);
+                legacy_order.as_slice()
+            } else {
+                window_observations
+            };
+            for (_, obs) in window_observations
                 .iter()
-                .filter(|v| v.at >= *start && v.at.saturating_add(v.duration) <= *end)
+                .filter(|(_, obs)| obs.at.saturating_add(obs.duration) <= *end)
             {
-                if let Some(h) = members.iter().find(|h| {
-                    h.claim.is_some_and(|c| c.abs_diff(obs.at) <= 2000)
-                        && h.rows.iter().any(|r| {
-                            r.machine.as_ref() == Some(&obs.machine)
-                                && r.generation == obs.generation
-                        })
-                }) {
+                if let Some(i) = member_claims
+                    .get(&(obs.machine.as_str(), obs.generation))
+                    .and_then(|series| series.first(obs.at))
+                {
+                    let h = members[i];
                     let machine = s.machine(&obs.machine);
                     s.source(&h.arrival.id, "check_result_observations", &obs.id, OBS);
                     evidence.push(ServiceEvidence {
@@ -1197,7 +1350,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
                 &profiles,
                 *start,
                 *end,
-                &profile_sources,
+                &profile_index,
                 &mut evidence,
                 &mut s,
             )?;
@@ -1506,11 +1659,37 @@ struct ProfileSource {
     duration: u64,
     warm: Option<bool>,
 }
+type ProfileKey<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, bool);
+type ProfileIndex<'a> = BTreeMap<ProfileKey<'a>, Vec<&'a ProfileSource>>;
+
+fn index_profile_sources(sources: &[ProfileSource]) -> ProfileIndex<'_> {
+    let mut index = ProfileIndex::new();
+    for source in sources {
+        if let Some(warm) = source.warm {
+            index
+                .entry((
+                    &source.identity,
+                    &source.context,
+                    &source.os,
+                    &source.arch,
+                    &source.toolchain,
+                    warm,
+                ))
+                .or_default()
+                .push(source);
+        }
+    }
+    for bucket in index.values_mut() {
+        bucket.sort_by_key(|v| (v.finished, v.at));
+    }
+    index
+}
+
 fn add_profile_evidence(
     profiles: &[Vec<Value>],
     start: u64,
     end: u64,
-    sources: &[ProfileSource],
+    sources: &ProfileIndex<'_>,
     evidence: &mut Vec<ServiceEvidence>,
     s: &mut Sanitizer,
 ) -> Res<()> {
@@ -1534,23 +1713,22 @@ fn add_profile_evidence(
         let os = text(&r[5])?;
         let arch = text(&r[6])?;
         let toolchain = text(&r[7])?;
-        let mut matching: Vec<_> = sources
-            .iter()
-            .filter(|v| {
-                v.identity == identity
-                    && v.context == context
-                    && v.os == os
-                    && v.arch == arch
-                    && v.toolchain == toolchain
-                    && v.warm == Some(warm)
-                    && v.finished <= updated
-            })
-            .collect();
-        matching.sort_by_key(|v| (v.finished, v.at));
-        if matching.len() < durations.len() {
+        let key = (
+            identity.as_str(),
+            context.as_str(),
+            os.as_str(),
+            arch.as_str(),
+            toolchain.as_str(),
+            warm,
+        );
+        let Some(matching) = sources.get(&key) else {
             continue;
-        }
-        let tail = &matching[matching.len() - durations.len()..];
+        };
+        let cutoff = matching.partition_point(|v| v.finished <= updated);
+        let Some(first) = cutoff.checked_sub(durations.len()) else {
+            continue;
+        };
+        let tail = &matching[first..cutoff];
         if tail
             .iter()
             .zip(&durations)
@@ -1574,8 +1752,12 @@ fn add_profile_evidence(
         let group = s.token(&format!(
             "profile:{identity}:{context}:{os}:{arch}:{toolchain}"
         ));
-        s.source(&group,"command_duration_profiles",&format!("{identity}:{context}:{}",text(&r[2])?),
-            "SELECT command_identity,executor_class,warmth,updated_at_unix_ms,recent_duration_ms,os,arch,toolchain_fingerprint FROM command_duration_profiles ORDER BY command_identity,executor_class,warmth");
+        s.source(
+            &group,
+            "command_duration_profiles",
+            &format!("{identity}:{context}:{}", text(&r[2])?),
+            PROFILE,
+        );
         for duration in durations {
             evidence.push(ServiceEvidence {
                 machine: group.clone(),
@@ -1773,6 +1955,193 @@ mod tests {
             .map(|p| std::fs::read(p).ok())
             .collect()
     }
+    #[tokio::test]
+    async fn single_pass_extraction_matches_legacy_corpus_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        std::fs::create_dir(temp.path().join(".cairn")).unwrap();
+        std::fs::write(
+            temp.path().join(".cairn/config.yaml"),
+            "checks:\n  alpha:\n    command: cargo test -p alpha\n  beta:\n    command: bun test beta\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let output = cairn_common::spawn::command("git")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+        };
+        git(&["init", "--initial-branch=fixture"]);
+        git(&["add", ".cairn/config.yaml"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ]);
+        let path = repo.join("cairn.db");
+        let db = Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let epoch = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS;
+        for sql in [
+            "CREATE TABLE cairn_schema_migrations(version TEXT PRIMARY KEY, name TEXT, applied_at INTEGER)",
+            "INSERT INTO cairn_schema_migrations VALUES('0001','fixture',1)",
+            "CREATE TABLE projects(id TEXT PRIMARY KEY, repo_path TEXT)",
+            "CREATE TABLE execution_queue(event_id TEXT PRIMARY KEY,entry_id TEXT,request_id TEXT,project_id TEXT,state TEXT,executor_id TEXT,generation INTEGER,decline_reason TEXT,constraints_json TEXT,scoring_json TEXT,horizon_unix_ms INTEGER,created_at INTEGER,sequence INTEGER,attempt_id TEXT)",
+            "CREATE TABLE runner_events(id TEXT PRIMARY KEY,kind TEXT,occurred_at_ms INTEGER,executor_id TEXT,detail_json TEXT)",
+            "CREATE TABLE check_requests(request_id TEXT,project_id TEXT,commit_sha TEXT,suite TEXT,id TEXT PRIMARY KEY,selection TEXT,consumer TEXT,cadence TEXT)",
+            "CREATE TABLE check_result_observations(id TEXT PRIMARY KEY,project_id TEXT,commit_sha TEXT,check_name TEXT,executor_id TEXT,executor_connection_generation INTEGER,executor_started_at_unix_ms INTEGER,duration_ms INTEGER,phase_compile_ms INTEGER,execution_warmth TEXT,executor_device_id TEXT,toolchain_fingerprint TEXT,executor_finished_at_unix_ms INTEGER)",
+            "CREATE TABLE executor_enrollments(enrolled_endpoint_id TEXT,executor_name TEXT,device_kind TEXT,PRIMARY KEY (device_kind,enrolled_endpoint_id))",
+            "CREATE TABLE command_duration_profiles(command_identity TEXT,executor_class TEXT,warmth TEXT,updated_at_unix_ms INTEGER,recent_duration_ms TEXT,os TEXT,arch TEXT,toolchain_fingerprint TEXT)",
+        ] {
+            conn.execute(sql, ()).await.unwrap();
+        }
+        conn.execute(
+            "INSERT INTO projects VALUES('p',?1)",
+            [repo.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            &format!("WITH RECURSIVE items(i) AS (VALUES(524) UNION ALL SELECT i-1 FROM items WHERE i>0),
+            bursts(b) AS (VALUES(1),(0)), states(seq,state,delay) AS (VALUES(2,'completed',50000),(1,'claimed',40000),(0,'queued',0))
+            INSERT INTO execution_queue
+            SELECT printf('event-%d-%04d-%d',b,i,seq),printf('entry-%d-%04d',b,i),
+                printf('request-%d-%04d',b,i),'p',state,
+                CASE WHEN i=0 AND seq=1 THEN 'second-host' ELSE 'secret-host' END,
+                CASE WHEN i=0 AND seq=1 THEN 8 ELSE 7 END,NULL,
+                '{{\"mobility\":\"spillEligible\"}}',
+                CASE WHEN i%2=0 THEN '{{\"priority\":\"reviewCheck\",\"reservation\":{{\"memoryBytes\":1,\"diskGrowthBytes\":0,\"concurrencyUnits\":1}}}}'
+                ELSE '{{\"priority\":\"writeCheck\",\"reservation\":{{\"memoryBytes\":1,\"diskGrowthBytes\":0,\"concurrencyUnits\":1}}}}' END,
+                {epoch}+b*9000000+1000000+i*100+150000,
+                {epoch}+b*9000000+1000000+CASE WHEN seq=1 THEN (i/2)*200 ELSE i*100 END+delay,
+                seq,'attempt'
+            FROM items CROSS JOIN bursts CROSS JOIN states"),
+            (),
+        ).await.unwrap();
+        for sql in [
+            "INSERT INTO check_requests SELECT request_id,'p','fixture',CASE WHEN sequence=0 THEN 'alpha' ELSE 'beta' END,event_id,NULL,'requested','requested' FROM execution_queue WHERE entry_id LIKE '%-0000' AND sequence<2".into(),
+            format!("INSERT INTO runner_events VALUES('runner-z','retention_pass',{epoch}+1000001,NULL,'{{}}'),('runner-a','retention_pass',{epoch}+1000001,NULL,'{{}}')"),
+            "INSERT INTO check_result_observations
+              SELECT 'obs-z-'||entry_id,'p','fixture','beta','secret-host',7,created_at-2000,301,0,'cold','device','toolchain',created_at-1699
+              FROM execution_queue WHERE sequence=1 AND entry_id LIKE '%-0000'".into(),
+            "INSERT INTO check_result_observations
+              SELECT 'obs-a-'||entry_id,'p','fixture','alpha','secret-host',7,created_at-2000,300,0,'cold','device','toolchain',created_at-1700
+              FROM execution_queue WHERE sequence=1 AND entry_id LIKE '%-0000'".into(),
+            format!("WITH RECURSIVE filler(i) AS (VALUES(2100) UNION ALL SELECT i-1 FROM filler WHERE i>0)
+               INSERT INTO check_result_observations
+               SELECT printf('filler-%04d',i),'p','missing','alpha','secret-host',7,CASE WHEN i=2100 THEN 'unknown' WHEN i%2=0 THEN NULL ELSE {epoch}+5000000 END,20,0,'cold','device','toolchain',NULL FROM filler"),
+        ] {
+            conn.execute(&sql, ()).await.unwrap();
+        }
+        let check = serde_yaml::from_str("command: cargo test -p alpha").unwrap();
+        let identity = crate::check_declaration::configured_check_resource_key("alpha", &check);
+        conn.execute(
+            "INSERT INTO command_duration_profiles
+             SELECT ?1,'device:secret-host','cold',executor_finished_at_unix_ms,'[300]','linux','x86_64','toolchain'
+             FROM check_result_observations WHERE id LIKE 'obs-a-%'",
+            [identity],
+        ).await.unwrap();
+        drop(conn);
+        drop(db);
+
+        let started = std::time::Instant::now();
+        const FIXTURE_PEER_PROTOCOL: u32 = 219;
+        let primary = Machine {
+            peer_protocol_version: FIXTURE_PEER_PROTOCOL,
+            ..machine()
+        };
+        let secondary = Machine {
+            id: "second-host".into(),
+            colocated: false,
+            ..primary.clone()
+        };
+        let mut result = extract_with_options(&ExtractOptions {
+            clone: path,
+            capacity_snapshot: CaptureSnapshot {
+                machines: vec![primary, secondary],
+                host_memory_groups: BTreeMap::new(),
+                first_post_base_journal_at_ms: None,
+            },
+            capacity_snapshot_sha256: "fixture-snapshot".into(),
+            base_commit: "fixture".into(),
+            suite_commands: BTreeMap::new(),
+            salt: [17; 32],
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "extraction took {elapsed:?}"
+        );
+        let evidence = &result.tuning.traces[0].service_evidence;
+        assert_eq!(
+            evidence.iter().map(|e| e.duration_ms).collect::<Vec<_>>(),
+            [300, 301, 300]
+        );
+        assert!(evidence
+            .iter()
+            .all(|e| e.work_class == PlacementWorkClass::ReviewChecks));
+        assert_eq!(
+            result.summary.tuning_sha256,
+            sha256(&result.tuning.to_jsonl().unwrap())
+        );
+        assert_eq!(
+            result.summary.heldout_sha256,
+            sha256(&result.heldout.to_jsonl().unwrap())
+        );
+
+        // WHY: changes to the build's protocol and unused event vocabulary are not extraction changes.
+        for corpus in [&mut result.tuning, &mut result.heldout] {
+            corpus.header.peer_protocol_basis = FIXTURE_PEER_PROTOCOL;
+            corpus
+                .header
+                .runner_events
+                .kinds
+                .retain(|kind| kind.rows != 0);
+        }
+        result
+            .summary
+            .outside_retained_spans
+            .kinds
+            .retain(|kind| kind.rows != 0);
+        let tuning = result.tuning.to_jsonl().unwrap();
+        let heldout = result.heldout.to_jsonl().unwrap();
+        result.summary.tuning_sha256 = sha256(&tuning);
+        result.summary.heldout_sha256 = sha256(&heldout);
+        let bytes = [
+            tuning,
+            heldout,
+            serde_json::to_vec_pretty(&result.provenance).unwrap(),
+            serde_json::to_vec_pretty(&result.summary).unwrap(),
+        ];
+        println!("fixture extraction took {elapsed:?}");
+        let legacy_hashes = [
+            "94c50845dff236feb413281fcf8e06744eb7fd1b7517e494cf6c35c44ebd4bbe",
+            "2dd292906a03082e827423fb901c4fcb516a2c6128dc423fb96c7c458574bd50",
+            "0446cd334cb2fafddff0e7285ec00d093aac2bbe29fecd8c77b6d7d7acf61929",
+            "d72bb00f787f5f2de1ea6c4046517e42fa73a8e4af5f8e9671deb1d305e84c81",
+        ];
+        for ((label, bytes), expected) in ["tuning", "heldout", "provenance", "summary"]
+            .into_iter()
+            .zip(bytes)
+            .zip(legacy_hashes)
+        {
+            assert_eq!(sha256(&bytes), expected, "{label} bytes changed");
+        }
+    }
+
     #[tokio::test]
     async fn migrated_extraction_joins_classifies_splits_and_preserves_source() {
         let db = cairn_core_base::storage::migrated_test_db("placement-extraction").await;
@@ -2925,10 +3294,11 @@ mod profile_tests {
     }
     #[test]
     fn only_fully_attributed_profile_windows_supply_warmth() {
-        let sources = vec![
+        let sources = [
             source(1900, 2000, 100, true),
             source(3800, 4000, 200, false),
         ];
+        let sources = index_profile_sources(&sources);
         let profiles = vec![
             profile("preparedWarmSlot", 2000, "[100]"),
             profile("cold", 4000, "[200]"),

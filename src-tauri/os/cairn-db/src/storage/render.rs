@@ -338,7 +338,7 @@ fn line_footer(
     uri: &str,
     offset: usize,
     shown_lines: usize,
-    total_lines: usize,
+    total_lines: Option<usize>,
     original_limit: Option<usize>,
     budget_truncated: bool,
     char_offset: Option<usize>,
@@ -350,8 +350,9 @@ fn line_footer(
     } else {
         ""
     };
+    let total = total_lines.map_or_else(String::new, |total| format!(" of {total}"));
     Footer::continuing(
-        format!("[lines {start_line}\u{2013}{end_line} of {total_lines} — {reason}"),
+        format!("[lines {start_line}\u{2013}{end_line}{total} — {reason}"),
         line_continue_target(uri, offset, shown_lines, original_limit, char_offset),
     )
 }
@@ -468,6 +469,9 @@ fn segment_suffix(meta: &SegmentMeta, shown: usize) -> Option<String> {
         };
     }
     match meta.kind {
+        SegmentKind::File if meta.continue_at.is_some() && meta.total_units.is_none() => Some(
+            format!("lines {}\u{2013}{}", meta.offset + 1, meta.offset + shown),
+        ),
         SegmentKind::File | SegmentKind::Web | SegmentKind::Resource => {
             let total = meta.total_units?;
             if total == 0 {
@@ -635,7 +639,12 @@ fn ceil_char_boundary(text: &str, mut byte: usize) -> usize {
 }
 
 fn numbering_prefix_len(line: &str) -> usize {
-    line.find('\t').map(|tab| tab + 1).unwrap_or(0)
+    line.find(['\t', ':'])
+        .filter(|&end| {
+            !line[..end].trim().is_empty()
+                && line[..end].trim().bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map_or(0, |end| end + 1)
 }
 
 struct BodyCut<'t> {
@@ -764,16 +773,21 @@ fn render_with<'t>(
             NaturalUnit::Match => grep_footer(&meta, &cut),
             NaturalUnit::Record | NaturalUnit::Turn => None,
             NaturalUnit::Line | NaturalUnit::File => {
-                let total = meta.total_units.unwrap_or(meta.offset + cut.shown_lines);
                 if cut.budget_truncated
                     || cut.char_offset.is_some()
-                    || meta.offset + cut.shown_lines < total
+                    || meta
+                        .total_units
+                        .is_some_and(|total| meta.offset + cut.shown_lines < total)
                 {
                     Some(line_footer(
-                        &meta.uri,
+                        continuation_target(&meta),
                         meta.offset,
                         cut.shown_lines,
-                        total,
+                        meta.total_units.or_else(|| {
+                            meta.continue_at
+                                .is_none()
+                                .then_some(meta.offset + cut.shown_lines)
+                        }),
                         meta.limit,
                         cut.budget_truncated,
                         cut.char_offset,
@@ -2364,6 +2378,52 @@ mod tests {
         let out = render_segment(r, 10_000);
         assert!(!out.text.contains("continue:"));
         assert!(!out.meta.truncated);
+    }
+
+    #[test]
+    fn symbol_line_continuation_uses_the_bounded_plain_file_window() {
+        let mut meta = SegmentMeta::new(
+            "file:with space.rs?branch=agent%2Fx&symbol=Big",
+            SegmentKind::File,
+            NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
+        );
+        meta.offset = 4;
+        meta.limit = Some(200);
+        meta.shown_units = 200;
+        meta.continue_at = Some("file:with space.rs?branch=agent%2Fx&offset=4&limit=200".into());
+        let line = "    let some_value = 42;";
+        let body = (5..=204)
+            .map(|number| format!("{number}:{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let segment = ReadSegment::text(body, meta);
+        for budget in [20, 350] {
+            let rendered = render_segment(segment.clone(), budget);
+            let target = rendered.meta.continuation.unwrap();
+            assert!(rendered.text.contains(&format!("continue: {target}")));
+            assert!(!rendered.text.contains(" of 204"));
+            let split = split_target_query(&target).unwrap();
+            assert_eq!(split.identity, "file:with space.rs");
+            let value = |key| {
+                split
+                    .params
+                    .iter()
+                    .find(|param| param.key == key)
+                    .map(|param| param.value.as_str())
+            };
+            assert_eq!(value("branch"), Some("agent/x"));
+            assert_eq!(value("symbol"), None);
+            let offset = value("offset").unwrap().parse::<usize>().unwrap();
+            let limit = value("limit").unwrap().parse::<usize>().unwrap();
+            assert_eq!(offset + limit, 204);
+            if let Some(chars) = value("char_offset") {
+                assert_eq!(offset, 4);
+                assert!((1..line.len()).contains(&chars.parse().unwrap()));
+            } else {
+                assert_eq!(offset, 4 + rendered.meta.shown_units);
+            }
+        }
     }
 
     #[test]

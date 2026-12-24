@@ -142,11 +142,23 @@ fn resolve_file_target_internal(
         .canonicalize()
         .map_err(|e| format!("Failed to resolve logical project root: {e}"))?;
 
-    if require_exists && !joined_path.exists() {
-        return Err(format!(
-            "{MISSING_PATH}: {uri}{}",
-            did_you_mean_block(root_path, &uri)
-        ));
+    if require_exists {
+        match joined_path.try_exists() {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "{MISSING_PATH}: {uri}{}",
+                    did_you_mean_block(root_path, &uri)
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                return Err(format!(
+                    "{MISSING_PATH}: {uri}{}",
+                    did_you_mean_block(root_path, &uri)
+                ));
+            }
+            Err(error) => return Err(format!("Failed to check file path: {error}")),
+        }
     }
 
     let full_path = if joined_path.exists() {
@@ -319,6 +331,14 @@ pub fn resolve_change_target(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn read_beneath_a_regular_file_is_a_missing_path() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "").unwrap();
+        let error = validate_read_path(dir.path(), "file:a.rs/child.rs").unwrap_err();
+        assert!(error.starts_with(MISSING_PATH), "{error}");
+    }
 
     #[test]
     fn logical_targets_are_normalized_without_a_filesystem_root() {

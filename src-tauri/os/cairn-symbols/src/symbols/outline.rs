@@ -199,6 +199,10 @@ fn declared_name(node: &SymbolNode) -> String {
     String::new()
 }
 
+pub(crate) fn is_outline_declaration(kind: &str) -> bool {
+    item_symbol_type(kind).is_some() || member_symbol_type(kind).is_some()
+}
+
 fn member_list<'r>(node: &SymbolNode<'r>) -> Option<SymbolNode<'r>> {
     node.children()
         .find(|child| MEMBER_LIST_KINDS.contains(&child.kind().as_ref()))
@@ -326,6 +330,24 @@ fn symbol_type_label(symbol_type: SymbolType) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbol_lookup_additions_do_not_change_archived_outline_rows() {
+        assert_eq!(
+            outline_text(
+                "package example\ntype Client struct {\n}\n",
+                Some(SupportLang::Go)
+            ),
+            "2:type Client struct {  [interface]"
+        );
+        assert_eq!(
+            outline_text(
+                "export const useFoo = () => 1;\nfunction alpha() {}\n",
+                Some(SupportLang::TypeScript)
+            ),
+            "2:function alpha() {}  [function]"
+        );
+    }
 
     #[test]
     fn extracts_rust_items_and_members() {

@@ -196,6 +196,343 @@ fn collect(
     hits
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Declaration {
+    pub qualified_name: String,
+    pub signature: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub byte_range: std::ops::Range<usize>,
+}
+
+pub struct DeclarationLookup {
+    pub matches: Vec<Declaration>,
+    pub outline_names: Vec<String>,
+}
+
+pub fn declarations_in(src: &str, lang: SupportLang, name: &str) -> Option<DeclarationLookup> {
+    if !matches!(
+        lang,
+        SupportLang::Rust
+            | SupportLang::Cpp
+            | SupportLang::C
+            | SupportLang::Java
+            | SupportLang::TypeScript
+            | SupportLang::Tsx
+            | SupportLang::JavaScript
+            | SupportLang::Python
+            | SupportLang::Go
+    ) {
+        return None;
+    }
+    let ast = parse(src, lang);
+    let root = ast.root();
+    let (declarations, impls): (Vec<_>, Vec<_>) = root
+        .dfs()
+        .filter_map(|node| {
+            matching_declaration(&node, lang, name).map(|qualified| (node, qualified))
+        })
+        .partition(|(node, _)| node.kind() != "impl_item");
+    let matches = if declarations.is_empty() {
+        impls
+    } else {
+        declarations
+    }
+    .into_iter()
+    .map(|(node, qualified_name)| {
+        let outer = declaration_wrapper(&node);
+        let (start_line, start_byte) = leading_declaration_start(src, &outer, lang);
+        let end = outer.end_pos();
+        let end_line = end.line() + usize::from(end.column(&outer) != 0);
+        let signature_start = node
+            .children()
+            .find(|child| child.kind() != "decorator")
+            .map_or(node.range().start, |child| child.range().start);
+        let signature_end = node
+            .field("body")
+            .map_or(node.range().end, |body| body.range().start);
+        let signature = src
+            .get(signature_start..signature_end)
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_else(|| super::engine::first_line(&node.text()));
+        Declaration {
+            qualified_name,
+            signature,
+            start_line,
+            end_line: end_line.max(start_line + 1),
+            byte_range: start_byte..outer.range().end,
+        }
+    })
+    .collect();
+    let outline_names = root_declaration_names(&root, lang);
+    Some(DeclarationLookup {
+        matches,
+        outline_names,
+    })
+}
+
+fn root_declaration_names(root: &SymbolNode, lang: SupportLang) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    root.dfs()
+        .filter(|node| at_file_root(node))
+        .filter_map(|node| declaration_name(&node, lang))
+        .filter(|name| seen.insert(name.clone()))
+        .collect()
+}
+
+fn at_file_root(node: &SymbolNode) -> bool {
+    node.ancestors()
+        .find(|ancestor| {
+            !matches!(
+                ancestor.kind().as_ref(),
+                "export_statement"
+                    | "decorated_definition"
+                    | "template_declaration"
+                    | "lexical_declaration"
+                    | "variable_declaration"
+                    | "type_declaration"
+            )
+        })
+        .is_some_and(|ancestor| ancestor.parent().is_none())
+}
+
+fn is_module_binding(node: &SymbolNode) -> bool {
+    at_file_root(node)
+        || node.parent().is_some_and(|declaration| {
+            let scope = declaration.parent().and_then(|parent| {
+                if parent.kind() == "export_statement" {
+                    parent.parent()
+                } else {
+                    Some(parent)
+                }
+            });
+            scope.is_some_and(|scope| {
+                scope.kind() == "statement_block"
+                    && scope.parent().is_some_and(|module| {
+                        matches!(
+                            module.kind().as_ref(),
+                            "internal_module" | "module" | "namespace_declaration"
+                        )
+                    })
+            })
+        })
+}
+
+fn matching_declaration(node: &SymbolNode, lang: SupportLang, name: &str) -> Option<String> {
+    let bare = declaration_name(node, lang)?;
+    let separator = match lang {
+        SupportLang::Rust | SupportLang::Cpp => "::",
+        _ => ".",
+    };
+    let mut containers: Vec<_> = node
+        .ancestors()
+        .filter(|ancestor| {
+            is_declaration_container(ancestor.kind().as_ref())
+                || matches!(
+                    ancestor.kind().as_ref(),
+                    "function_definition"
+                        | "function_item"
+                        | "function_declaration"
+                        | "generator_function_declaration"
+                        | "method_definition"
+                        | "method_declaration"
+                )
+        })
+        .filter_map(|ancestor| declaration_name(&ancestor, lang))
+        .collect();
+    containers.reverse();
+    if lang == SupportLang::Cpp && bare.contains("::") {
+        containers.clear();
+    }
+    if lang == SupportLang::Go && node.kind() == "method_declaration" {
+        if let Some(receiver) = node
+            .field("receiver")
+            .and_then(|receiver| receiver.children().find_map(|param| param.field("type")))
+            .and_then(|ty| nominal_type_name(&ty))
+        {
+            containers.push(receiver);
+        }
+    }
+    containers.push(bare.clone());
+    let qualified = containers.join(separator);
+    let leaf = bare.rsplit(separator).next().unwrap_or(&bare);
+    let suffix_match = qualified
+        .strip_suffix(name)
+        .is_some_and(|prefix| prefix.ends_with(separator));
+    (name == leaf || name == qualified || suffix_match).then_some(qualified)
+}
+
+fn is_declaration_container(kind: &str) -> bool {
+    matches!(
+        kind,
+        "impl_item"
+            | "trait_item"
+            | "struct_item"
+            | "enum_item"
+            | "mod_item"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "class_definition"
+            | "class_specifier"
+            | "struct_specifier"
+            | "union_specifier"
+            | "enum_specifier"
+            | "namespace_definition"
+            | "internal_module"
+    )
+}
+
+fn declaration_name(node: &SymbolNode, lang: SupportLang) -> Option<String> {
+    let kind = node.kind();
+    if matches!(lang, SupportLang::Cpp | SupportLang::C) {
+        if matches!(
+            kind.as_ref(),
+            "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+        ) {
+            node.field("body")?;
+        }
+        if matches!(
+            kind.as_ref(),
+            "function_definition" | "field_declaration" | "declaration"
+        ) {
+            if let Some(name) = node.field("declarator").and_then(c_function_name) {
+                return Some(name);
+            }
+        }
+    }
+    if kind == "impl_item" {
+        return nominal_type_name(&node.field("type")?);
+    }
+    if kind == "variable_declarator" {
+        let name = node.field("name")?;
+        return (is_module_binding(node) && name.kind() == "identifier")
+            .then(|| name.text().into_owned());
+    }
+    if grammar::spec(lang).is_decl(&kind)
+        || super::outline::is_outline_declaration(&kind)
+        || is_declaration_container(&kind)
+        || matches!(
+            kind.as_ref(),
+            "type_spec" | "type_alias" | "constructor_declaration"
+        )
+    {
+        return node.field("name").map(|name| name.text().into_owned());
+    }
+    None
+}
+
+fn nominal_type_name(node: &SymbolNode) -> Option<String> {
+    match node.kind().as_ref() {
+        "generic_type" | "reference_type" => nominal_type_name(&node.field("type")?),
+        "scoped_type_identifier" | "qualified_type" => nominal_type_name(&node.field("name")?),
+        "pointer_type" => node.children().find_map(|child| nominal_type_name(&child)),
+        "dynamic_type" => node
+            .field("trait")
+            .as_ref()
+            .and_then(nominal_type_name)
+            .or_else(|| node.children().find_map(|child| nominal_type_name(&child))),
+        "type_identifier" | "identifier" | "primitive_type" => Some(node.text().into_owned()),
+        _ => None,
+    }
+}
+
+fn c_function_name(mut node: SymbolNode<'_>) -> Option<String> {
+    let mut function = false;
+    loop {
+        function |= node.kind() == "function_declarator";
+        let next = node.field("declarator").or_else(|| {
+            matches!(
+                node.kind().as_ref(),
+                "reference_declarator" | "parenthesized_declarator"
+            )
+            .then(|| {
+                node.children().find(|child| {
+                    matches!(
+                        child.kind().as_ref(),
+                        "identifier"
+                            | "field_identifier"
+                            | "qualified_identifier"
+                            | "function_declarator"
+                            | "pointer_declarator"
+                            | "reference_declarator"
+                            | "parenthesized_declarator"
+                    )
+                })
+            })
+            .flatten()
+        });
+        match next {
+            Some(inner) => node = inner,
+            None => return function.then(|| node.text().into_owned()),
+        }
+    }
+}
+
+fn declaration_wrapper<'r>(node: &SymbolNode<'r>) -> SymbolNode<'r> {
+    let mut outer = node.clone();
+    while let Some(parent) = outer.parent().filter(|parent| {
+        matches!(
+            parent.kind().as_ref(),
+            "decorated_definition" | "export_statement" | "template_declaration"
+        ) || (matches!(
+            parent.kind().as_ref(),
+            "lexical_declaration" | "variable_declaration" | "type_declaration"
+        ) && parent
+            .children()
+            .filter(|child| {
+                matches!(
+                    child.kind().as_ref(),
+                    "variable_declarator" | "type_spec" | "type_alias"
+                )
+            })
+            .count()
+            == 1)
+    }) {
+        outer = parent;
+    }
+    outer
+}
+
+fn leading_declaration_start(src: &str, node: &SymbolNode, lang: SupportLang) -> (usize, usize) {
+    let mut line = node.start_pos().line();
+    let mut next_byte = node.range().start;
+    for sibling in node.prev_all() {
+        let text = sibling.text();
+        let leading = match sibling.kind().as_ref() {
+            "attribute_item" | "decorator" => true,
+            "line_comment" | "block_comment" | "comment" => {
+                (text.starts_with("///") && !text.starts_with("////"))
+                    || (text.starts_with("/**") && !text.starts_with("/***"))
+                    || (lang == SupportLang::Go && text.starts_with("//"))
+            }
+            _ => false,
+        };
+        let range = sibling.range();
+        let prefix = src[..range.start].rsplit('\n').next().unwrap_or("");
+        let trailing_breaks = text.len() - text.trim_end_matches(['\n', '\r']).len();
+        let gap = &src[range.end - trailing_breaks..next_byte];
+        if !leading
+            || !prefix.trim().is_empty()
+            || !gap.trim().is_empty()
+            || gap.bytes().filter(|&byte| byte == b'\n').count() > 1
+        {
+            break;
+        }
+        line = sibling.start_pos().line();
+        next_byte = range.start;
+    }
+    let prefix = src[..next_byte].rsplit('\n').next().unwrap_or("");
+    let start = if prefix.trim().is_empty() {
+        next_byte - prefix.len()
+    } else {
+        next_byte
+    };
+    (line, start)
+}
+
 fn lines_for(src: &str, lang: SupportLang, op: SymbolOp, name: &str) -> Vec<usize> {
     let hits = scan(src, lang, op, name);
     match op {
@@ -222,15 +559,16 @@ fn scan(src: &str, lang: SupportLang, op: SymbolOp, name: &str) -> FileHits {
     let mut hits = FileHits::default();
     let wants = |section| op == SymbolOp::Card || op == section;
     for node in ast.root().dfs() {
-        if wants(SymbolOp::Definition) && spec.is_decl(node.kind().as_ref()) {
-            if let Some(name_node) = node.field("name") {
-                if name_node.text().as_ref() == name {
-                    let excerpt = (op == SymbolOp::Card).then(|| declaration_excerpt(src, &node));
-                    hits.definitions
-                        .insert(node.start_pos().line(), (node.end_pos().line(), excerpt));
-                    if op == SymbolOp::Card {
-                        hits.declaration_names.insert(name_node.start_pos().line());
-                    }
+        if wants(SymbolOp::Definition)
+            && spec.is_decl(node.kind().as_ref())
+            && matching_declaration(&node, lang, name).is_some()
+        {
+            let excerpt = (op == SymbolOp::Card).then(|| declaration_excerpt(src, &node));
+            hits.definitions
+                .insert(node.start_pos().line(), (node.end_pos().line(), excerpt));
+            if op == SymbolOp::Card {
+                if let Some(name_node) = node.field("name") {
+                    hits.declaration_names.insert(name_node.start_pos().line());
                 }
             }
         }
@@ -440,7 +778,7 @@ fn implementation_line(node: &SymbolNode, name: &str) -> Option<usize> {
             let names = [node.field("trait"), node.field("type")]
                 .into_iter()
                 .flatten()
-                .any(|target| trailing_identifier(&target).as_deref() == Some(name));
+                .any(|target| nominal_type_name(&target).as_deref() == Some(name));
             names.then(|| node.start_pos().line())
         }
         "class_declaration" | "abstract_class_declaration" | "interface_declaration" => {
@@ -477,6 +815,233 @@ fn line_text(src: &str, line0: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_qualified_definitions() {
+        let cases = [
+            (
+                SupportLang::Rust,
+                "impl pkg::Foo<Bar> {\n    fn method() {}\n}\n",
+                "Foo::method",
+            ),
+            (
+                SupportLang::Rust,
+                "impl Trait for Foo<Bar> {\n    fn method() {}\n}\n",
+                "Foo::method",
+            ),
+            (
+                SupportLang::TypeScript,
+                "class Client {\n    fetch() {}\n}\n",
+                "Client.fetch",
+            ),
+            (
+                SupportLang::Python,
+                "class Client:\n    def fetch(self): pass\n",
+                "Client.fetch",
+            ),
+        ];
+        let results: Vec<_> = cases
+            .into_iter()
+            .map(|(lang, src, name)| lines_for(src, lang, SymbolOp::Definition, name))
+            .collect();
+        assert_eq!(results, vec![vec![1]; 4]);
+    }
+
+    #[test]
+    fn symbol_ranges_include_only_attached_documentation_and_decorators() {
+        let cases = [
+            (
+                SupportLang::Rust,
+                "/// detached\n\n/// attached\n#[cfg(test)]\nstruct Foo;\n",
+                "Foo",
+                "/// attached\n#[cfg(test)]\nstruct Foo;",
+                2,
+            ),
+            (
+                SupportLang::TypeScript,
+                "class Client {\n    /** attached */\n    @cached\n    fetch() {}\n}\n",
+                "Client.fetch",
+                "    /** attached */\n    @cached\n    fetch() {}",
+                1,
+            ),
+            (
+                SupportLang::Python,
+                "class Client:\n    # ordinary comment\n    @cached\n    def fetch(self): pass\n",
+                "Client.fetch",
+                "    @cached\n    def fetch(self): pass",
+                2,
+            ),
+            (
+                SupportLang::Cpp,
+                "class Client { int fetch() { return 1; } };\n",
+                "Client::fetch",
+                "int fetch() { return 1; }",
+                0,
+            ),
+        ];
+        for (lang, src, qualified, expected, start) in cases {
+            let found = declarations_in(src, lang, qualified).unwrap();
+            let [declaration] = found.matches.as_slice() else {
+                panic!("{qualified}: {:?}", found.matches);
+            };
+            assert_eq!(
+                &src[declaration.byte_range.clone()],
+                expected,
+                "{qualified}"
+            );
+            assert_eq!(declaration.start_line, start, "{qualified}");
+            assert_eq!(
+                declaration.end_line,
+                start + expected.lines().count(),
+                "{qualified}"
+            );
+        }
+    }
+
+    #[test]
+    fn qualified_symbol_lookup_keeps_overloads_in_source_order() {
+        let src = "class Client {\n    fetch(x: number): number;\n    fetch(x: string): string;\n    fetch(x: any) { return x; }\n}\n";
+        for name in ["Client.fetch", "fetch"] {
+            let found = declarations_in(src, SupportLang::TypeScript, name).unwrap();
+            assert_eq!(found.matches.len(), 3, "{:?}", found.matches);
+            assert!(found
+                .matches
+                .iter()
+                .all(|hit| hit.qualified_name == "Client.fetch"));
+            assert_eq!(
+                found
+                    .matches
+                    .iter()
+                    .map(|hit| hit.start_line)
+                    .collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
+            assert!(found.matches[0].signature.contains("x: number"));
+            assert!(found.matches[1].signature.contains("x: string"));
+        }
+    }
+
+    #[test]
+    fn outline_members_do_not_expand_project_wide_definitions() {
+        let src = "struct Request { path: String }\n";
+        let found = declarations_in(src, SupportLang::Rust, "Request::path").unwrap();
+        assert_eq!(found.matches.len(), 1);
+        assert!(lines_for(src, SupportLang::Rust, SymbolOp::Definition, "path").is_empty());
+        assert!(scan(src, SupportLang::Rust, SymbolOp::Card, "path")
+            .definitions
+            .is_empty());
+    }
+
+    #[test]
+    fn rust_impl_blocks_are_fallbacks_for_type_lookups() {
+        let impls = "impl Foo { fn first() {} }\nimpl Trait for Foo { fn second() {} }\n";
+        let complete = format!("struct Foo;\n{impls}");
+        let found = declarations_in(&complete, SupportLang::Rust, "Foo").unwrap();
+        assert_eq!(found.matches.len(), 1);
+        assert_eq!(
+            &complete[found.matches[0].byte_range.clone()],
+            "struct Foo;"
+        );
+        let found = declarations_in(impls, SupportLang::Rust, "Foo").unwrap();
+        assert_eq!(found.matches.len(), 2);
+    }
+
+    #[test]
+    fn declaration_forms_are_resolved_without_treating_type_uses_as_definitions() {
+        let cases = [
+            (SupportLang::C, "struct Foo { int a; }; void f(struct Foo *p) {} struct Foo *g(void) { return 0; }", "Foo", "struct Foo { int a; }"),
+            (SupportLang::Cpp, "class A { int& get() { return x; } void fetch(); }; enum class Color { Red };", "A::get", "int& get() { return x; }"),
+            (SupportLang::Cpp, "class A { void fetch(); };", "A::fetch", "void fetch();"),
+            (SupportLang::Cpp, "enum class Color { Red };", "Color", "enum class Color { Red }"),
+            (SupportLang::TypeScript, "export const useFoo = () => { return 1; };", "useFoo", "export const useFoo = () => { return 1; };"),
+            (SupportLang::Go, "type Client struct {}\n// Fetch returns one.\nfunc (c *Client) Fetch() int { return 1 }", "Client.Fetch", "// Fetch returns one.\nfunc (c *Client) Fetch() int { return 1 }"),
+            (SupportLang::Java, "class A { A() {} }", "A.A", "A() {}"),
+            (SupportLang::Rust, "trait T {}\nimpl dyn T { fn go() {} }", "T::go", "fn go() {}"),
+        ];
+        for (lang, src, name, expected) in cases {
+            let found = declarations_in(src, lang, name).unwrap();
+            assert_eq!(found.matches.len(), 1, "{name}: {:?}", found.matches);
+            assert_eq!(
+                &src[found.matches[0].byte_range.clone()],
+                expected,
+                "{name}"
+            );
+        }
+        let rust = "trait T {}\nimpl dyn T { fn go() {} }";
+        assert_eq!(
+            lines_for(rust, SupportLang::Rust, SymbolOp::Implementations, "T"),
+            [1]
+        );
+        for (lang, src, name) in [
+            (
+                SupportLang::TypeScript,
+                "export const useFoo = () => {};",
+                "useFoo",
+            ),
+            (SupportLang::Go, "type Client struct {}", "Client"),
+        ] {
+            let miss = declarations_in(src, lang, "missing").unwrap();
+            assert_eq!(miss.outline_names, [name]);
+        }
+    }
+
+    #[test]
+    fn local_bindings_and_nested_functions_do_not_shadow_qualified_declarations() {
+        let js_cases = [
+            (
+                "class A { data() { const data = 1; return data; } }",
+                "A.data",
+                "data() { const data = 1; return data; }",
+            ),
+            (
+                "class A { fetch() {} go() { const fetch = 1; return fetch; } }",
+                "A.fetch",
+                "fetch() {}",
+            ),
+            (
+                "export function data() {} function other() { const data = 2; }",
+                "data",
+                "export function data() {}",
+            ),
+        ];
+        for lang in [SupportLang::JavaScript, SupportLang::TypeScript] {
+            for (src, name, expected) in js_cases {
+                let found = declarations_in(src, lang, name).unwrap();
+                assert_eq!(found.matches.len(), 1, "{name}: {:?}", found.matches);
+                assert_eq!(&src[found.matches[0].byte_range.clone()], expected);
+            }
+        }
+        let ts = "namespace N { export const fetch = () => 1; }";
+        let found = declarations_in(ts, SupportLang::TypeScript, "N.fetch").unwrap();
+        assert_eq!(found.matches.len(), 1, "{:?}", found.matches);
+
+        let python =
+            "class A:\n    def fetch(self): pass\n    def go(self):\n        def fetch(): pass\n";
+        let found = declarations_in(python, SupportLang::Python, "A.fetch").unwrap();
+        assert_eq!(found.matches.len(), 1, "{:?}", found.matches);
+    }
+
+    #[test]
+    fn miss_lists_only_top_level_names_that_can_be_read() {
+        for (lang, src, expected) in [
+            (
+                SupportLang::C,
+                "void alpha() {} int beta() { return 1; }",
+                &["alpha", "beta"][..],
+            ),
+            (
+                SupportLang::TypeScript,
+                "const { a, b } = load(); export const useFoo = () => {};",
+                &["useFoo"][..],
+            ),
+        ] {
+            let miss = declarations_in(src, lang, "not_here").unwrap();
+            assert_eq!(miss.outline_names, expected);
+            for name in expected {
+                assert_eq!(declarations_in(src, lang, name).unwrap().matches.len(), 1);
+            }
+        }
+    }
 
     #[test]
     fn finds_rust_definition() {

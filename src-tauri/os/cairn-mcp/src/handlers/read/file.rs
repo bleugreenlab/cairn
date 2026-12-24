@@ -633,6 +633,7 @@ pub(crate) enum ReadProjection {
     Outline {
         glob: Option<String>,
     },
+    Symbol(String),
 }
 
 type FileProjection = (
@@ -721,9 +722,12 @@ fn object_target_kind(
     }
     if service.entries().is_ok() {
         Ok(BranchTargetKind::Directory)
-    } else if service.bytes().is_ok() {
-        Ok(BranchTargetKind::File)
     } else {
+        match service.bytes() {
+            Ok(_) => return Ok(BranchTargetKind::File),
+            Err(cairn_codec::objects::ObjectReadError::PathNotFound(_)) => {}
+            Err(error) => return Err(error.to_string()),
+        }
         let candidates = if repo_path.contains("..") {
             Vec::new()
         } else {
@@ -839,6 +843,7 @@ struct ArchivedFileTarget {
     offset: Option<i64>,
     limit: Option<usize>,
     char_offset: Option<usize>,
+    branch: Option<String>,
 }
 
 fn parse_archived_file_target(target: &str) -> Result<ArchivedFileTarget, String> {
@@ -857,7 +862,7 @@ fn parse_archived_file_target(target: &str) -> Result<ArchivedFileTarget, String
     };
     let (projection, issue_history, offset, limit, _annotations, branch) =
         parse_file_projection(&split.params, &payload)?;
-    if branch.is_some() {
+    if branch.is_some() && !matches!(projection, ReadProjection::Symbol(_)) {
         return Err("Archived file reconstruction does not support ?branch; branch reads are resolved live from jj".to_string());
     }
     if issue_history.is_some() {
@@ -895,11 +900,15 @@ fn parse_archived_file_target(target: &str) -> Result<ArchivedFileTarget, String
         offset,
         limit,
         char_offset,
+        branch,
     })
 }
 
 pub(crate) fn archived_file_target_support(target: &str) -> Result<(), String> {
-    parse_archived_file_target(target).map(|_| ())
+    if parse_archived_file_target(target)?.branch.is_some() {
+        return Err("Archived branch reads retain their rendered text rather than using the run's file coordinates".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn produce_archived_file_segment(
@@ -915,6 +924,7 @@ pub(crate) fn produce_archived_file_segment(
         offset,
         limit,
         char_offset,
+        branch,
     } = parse_archived_file_target(target)?;
     let uri = target.to_string();
     let rel_path = rel_path.as_str();
@@ -963,6 +973,13 @@ pub(crate) fn produce_archived_file_segment(
             meta.file_count = None;
             Ok(ReadSegment::text(rendered.body, meta))
         }
+        ReadProjection::Symbol(name) => Ok(render_symbol_segment(
+            uri,
+            rel_path,
+            branch.as_deref(),
+            bytes,
+            &name,
+        )),
         ReadProjection::Grep(mut grep_payload) => {
             let (_single_file, effective_mode) =
                 resolve_grep_target_mode(Some(BranchGrepTarget::SingleFile), path, &grep_payload);
@@ -1044,8 +1061,155 @@ pub(crate) fn produce_archived_file_segment(
     }
 }
 
+fn render_symbol_segment(
+    uri: String,
+    path: &str,
+    branch: Option<&str>,
+    bytes: &[u8],
+    name: &str,
+) -> ReadSegment {
+    use cairn_core::symbols::{engine::lang_for_path, nav::declarations_in};
+    let file = std::path::Path::new(path);
+    let src = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|src| !src.contains('\0'));
+    let lookup = src
+        .zip(lang_for_path(file))
+        .and_then(|(src, lang)| declarations_in(src, lang, name).map(|lookup| (src, lookup)));
+    let Some((src, lookup)) = lookup else {
+        return error_segment(
+            uri,
+            format!("?symbol= does not support this file type: {path}"),
+        );
+    };
+    let identity = format!("file:{path}");
+    match lookup.matches.as_slice() {
+        [] => {
+            let names = if lookup.outline_names.is_empty() {
+                "none".into()
+            } else {
+                lookup.outline_names.join(", ")
+            };
+            error_segment(
+                uri,
+                format!("Symbol '{name}' not found in {path}. Top-level outline symbols: {names}"),
+            )
+        }
+        [declaration] => {
+            let offset = declaration.start_line;
+            let limit = declaration.end_line - offset;
+            let body = src[declaration.byte_range.clone()]
+                .lines()
+                .enumerate()
+                .map(|(index, line)| format!("{}:{line}", offset + index + 1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut meta = SegmentMeta::new(
+                uri,
+                SegmentKind::File,
+                NaturalUnit::Line,
+                file_body_format(file),
+            );
+            meta.offset = offset;
+            meta.shown_units = limit;
+            meta.limit = Some(limit);
+            meta.continue_at = file_window_address(&identity, branch, offset, limit);
+            ReadSegment::text(body, meta)
+        }
+        matches => {
+            let mut body = format!("Symbol '{name}' matches multiple declarations in {path}:");
+            for declaration in matches {
+                use std::fmt::Write;
+                let offset = declaration.start_line;
+                let end = declaration.end_line;
+                let _ = write!(
+                    body,
+                    "\n- {} — {} (lines {}–{end})",
+                    declaration.qualified_name,
+                    declaration.signature,
+                    offset + 1
+                );
+                if let Some(address) = file_window_address(&identity, branch, offset, end - offset)
+                {
+                    let _ = write!(body, ": `{address}`");
+                }
+            }
+            let mut meta = SegmentMeta::new(
+                uri,
+                SegmentKind::Grep,
+                NaturalUnit::Match,
+                cairn_common::read::BodyFormat::Matches,
+            );
+            meta.match_count = Some(matches.len());
+            ReadSegment::text(body, meta)
+        }
+    }
+}
+
+fn file_window_address(
+    identity: &str,
+    branch: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Option<String> {
+    file_address(
+        identity,
+        branch,
+        [("offset", offset.to_string()), ("limit", limit.to_string())],
+    )
+}
+
+fn file_address<const N: usize>(
+    identity: &str,
+    branch: Option<&str>,
+    fields: [(&str, String); N],
+) -> Option<String> {
+    if identity.contains('?') {
+        return None;
+    }
+    let params: Vec<_> = branch
+        .into_iter()
+        .map(|value| ("branch", value.to_string()))
+        .chain(fields)
+        .map(|(key, value)| QueryParam {
+            key: key.into(),
+            value,
+        })
+        .collect();
+    let query = cairn_common::query::encode_query_params(&params);
+    Some(format!("{identity}?{}", query.replace("%3A", ":")))
+}
+
+pub(super) fn missing_hash_hint(target: &str) -> Option<String> {
+    let split = split_target_query(target).ok()?;
+    let (identity, fragment) = split.identity.rsplit_once('#')?;
+    if identity == "file:" || fragment.is_empty() || fragment.contains(['/', '\\']) {
+        return None;
+    }
+    let branch = find_query_value(&split.params, "branch");
+    let line = |value: &str| {
+        value
+            .strip_prefix('L')?
+            .parse::<usize>()
+            .ok()
+            .filter(|&line| line > 0)
+    };
+    let range = fragment
+        .split_once('-')
+        .and_then(|(start, end)| Some((line(start)?, line(end)?)))
+        .or_else(|| line(fragment).map(|line| (line, line)));
+    let address = if let Some((start, end)) = range {
+        file_window_address(identity, branch, start - 1, end.checked_sub(start)? + 1)
+    } else {
+        file_address(identity, branch, [("symbol", fragment.into())])
+    }?;
+    Some(format!("\nUse `{address}` to address a declaration or a line range rather than a literal '#' filename."))
+}
+
 pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'static str] {
-    if find_query_value(params, "grep").is_some() {
+    if find_query_value(params, "symbol").is_some() {
+        &["symbol", "branch"]
+    } else if find_query_value(params, "grep").is_some() {
         &[
             "grep",
             "glob",
@@ -1093,6 +1257,25 @@ fn parse_file_projection(
     params: &[QueryParam],
     payload: &ReadFilePayload,
 ) -> Result<FileProjection, String> {
+    if let Some(name) = find_query_value(params, "symbol") {
+        if let Some(conflict) = params
+            .iter()
+            .find(|param| !file_read_accepted_keys(params).contains(&param.key.as_str()))
+        {
+            return Err(format!(
+                "Cannot combine ?symbol= with '{}'; use only symbol and optional branch. A literal `&` immediately before a query-key name in grep must be written `%26`.",
+                conflict.key
+            ));
+        }
+        if payload.offset.is_some() || payload.limit.is_some() || payload.issue_history.is_some() {
+            return Err("Cannot combine ?symbol= with offset, limit, or issue_history".into());
+        }
+        if name.trim().is_empty() {
+            return Err(
+                "Empty 'symbol' value; provide a declaration name, e.g. symbol=Client.fetch".into(),
+            );
+        }
+    }
     let query_issue_history = parse_issue_history_query(find_query_value(params, "issue_history"))?;
     let query_offset = parse_optional_i64(find_query_value(params, "offset"), "offset")?;
     let query_limit = parse_optional_usize(find_query_value(params, "limit"), "limit")?;
@@ -1148,7 +1331,9 @@ fn parse_file_projection(
         ));
     }
 
-    let projection = if let Some(pattern) = grep {
+    let projection = if let Some(name) = find_query_value(params, "symbol") {
+        ReadProjection::Symbol(name.trim().to_string())
+    } else if let Some(pattern) = grep {
         let mut payload = crate::handlers::search::build_grep_payload(
             params,
             pattern.to_string(),
@@ -2012,8 +2197,12 @@ async fn produce_file_query_capturing(
             }
             Produced::Segment(ReadSegment::text(rendered.body, meta))
         }
-        ReadProjection::None => {
+        projection @ (ReadProjection::None | ReadProjection::Symbol(_)) => {
             let full_path = &resolved_target.full_path;
+            let symbol = match &projection {
+                ReadProjection::Symbol(name) => Some(name.as_str()),
+                _ => None,
+            };
             let branch_kind = if let Some(context) = branch_context.as_ref() {
                 match object_target_kind(
                     &context.service,
@@ -2039,6 +2228,12 @@ async fn produce_file_query_capturing(
                 .map(|kind| kind == BranchTargetKind::Directory)
                 .unwrap_or_else(|| full_path.is_dir())
             {
+                if symbol.is_some() {
+                    return Produced::Segment(error_segment(
+                        uri,
+                        "?symbol= requires a single file, not a directory",
+                    ));
+                }
                 let body = if let Some(context) = branch_context.as_ref() {
                     match context.service.listing() {
                         Ok(entries) => format_virtual_directory_listing(full_path, entries),
@@ -2060,7 +2255,7 @@ async fn produce_file_query_capturing(
                 ));
             }
 
-            if let Some(mime_type) = get_image_mime_type(full_path) {
+            if let Some(mime_type) = get_image_mime_type(full_path).filter(|_| symbol.is_none()) {
                 let bytes = if let Some(context) = branch_context.as_ref() {
                     match resolve_branch_direct_read(
                         orch,
@@ -2120,6 +2315,12 @@ async fn produce_file_query_capturing(
                     }
                 }
             };
+            if let Some(name) = symbol {
+                let path = identity.strip_prefix("file:").unwrap_or(&identity);
+                let mut segment = render_symbol_segment(uri, path, branch.as_deref(), &bytes, name);
+                segment.meta.revision = revision_label;
+                return Produced::Segment(segment);
+            }
             let text_bytes = match crate::handlers::pdf::file_text_bytes(full_path, &bytes) {
                 Ok(text) => text,
                 Err(error) => return Produced::Segment(error_segment(uri, error)),
@@ -3262,6 +3463,112 @@ mod tests {
         let file = grep_segment(&orch, worktree.path(), "file:d/a.txt?grep=ABSENT").await;
         assert_eq!(file.meta.match_count, Some(0));
         assert_eq!(file.meta.file_count, None);
+    }
+
+    #[tokio::test]
+    async fn symbol_projection_matches_archive_and_expands_leading_docs() {
+        let (orch, worktree) = grep_test_orch().await;
+        let bytes = b"// not a doc\n\n/// Attached docs\n#[cfg(test)]\n#[tokio::test]\nasync fn test_it() {\n    assert!(true);\n}\nfn other() {}\n";
+        std::fs::write(worktree.path().join("a.rs"), bytes).unwrap();
+        let target = "file:a.rs?symbol=test_it";
+        let live = grep_segment(&orch, worktree.path(), target).await;
+        assert_eq!(
+            live,
+            produce_archived_file_segment(target, bytes, ReadComposition::Current).unwrap()
+        );
+        assert_eq!(
+            live.body,
+            "3:/// Attached docs\n4:#[cfg(test)]\n5:#[tokio::test]\n6:async fn test_it() {\n7:    assert!(true);\n8:}"
+        );
+        assert_eq!((live.meta.offset, live.meta.shown_units), (2, 6));
+        assert_eq!(live.meta.limit, Some(6));
+
+        let missing = grep_segment(&orch, worktree.path(), "file:a.rs?symbol=missing").await;
+        assert_eq!(missing.meta.kind, SegmentKind::Error);
+        assert!(missing
+            .body
+            .contains("Top-level outline symbols: test_it, other"));
+
+        let directory = grep_segment(&orch, worktree.path(), "file:.?symbol=test_it").await;
+        assert_eq!(directory.meta.kind, SegmentKind::Error);
+        assert!(directory.body.contains("requires a single file"));
+
+        for (path, bytes) in [("notes.txt", &b"hello"[..]), ("binary.rs", &b"abc\0"[..])] {
+            let segment = produce_archived_file_segment(
+                &format!("file:{path}?symbol=test_it"),
+                bytes,
+                ReadComposition::Current,
+            )
+            .unwrap();
+            assert_eq!(segment.meta.kind, SegmentKind::Error);
+            assert!(segment
+                .body
+                .contains("?symbol= does not support this file type"));
+        }
+    }
+
+    #[test]
+    fn symbol_projection_refuses_conflicting_keys_and_payload_paging() {
+        for extra in [
+            "outline",
+            "outline=false",
+            "grep=",
+            "ast=fn",
+            "glob=*.rs",
+            "offset=0",
+            "limit=2",
+            "char_offset=1",
+        ] {
+            let target = format!("file:a.rs?symbol=test_it&{extra}");
+            let error = archived_file_target_support(&target).unwrap_err();
+            assert!(
+                error.contains("Cannot combine ?symbol="),
+                "{target}: {error}"
+            );
+            if extra == "grep=" {
+                assert!(error.contains("%26"));
+            }
+        }
+        assert!(archived_file_target_support("file:a.rs?symbol=")
+            .unwrap_err()
+            .contains("Empty 'symbol'"));
+        let path = "file:a.rs?symbol=test_it";
+        let payload = ReadFilePayload {
+            path: path.into(),
+            offset: Some(1),
+            limit: None,
+            issue_history: None,
+        };
+        let params = split_target_query(path).unwrap().params;
+        assert!(parse_file_projection(&params, &payload)
+            .unwrap_err()
+            .contains("offset"));
+    }
+
+    #[test]
+    fn symbol_projection_hash_hint_preserves_ref_or_converts_line_range() {
+        for (target, expected) in [
+            (
+                "file:src/query.rs#ImpactGraph::query",
+                "file:src/query.rs?symbol=ImpactGraph::query",
+            ),
+            (
+                "file:a.rs#Foo?branch=agent/x",
+                "file:a.rs?branch=agent%2Fx&symbol=Foo",
+            ),
+            ("file:a.rs#L10", "file:a.rs?offset=9&limit=1"),
+            (
+                "file:a.rs#L10-L20?branch=x",
+                "file:a.rs?branch=x&offset=9&limit=11",
+            ),
+        ] {
+            assert!(
+                missing_hash_hint(target).unwrap().contains(expected),
+                "{target}"
+            );
+        }
+        assert!(missing_hash_hint("file:a.rs?branch=x#Foo").is_none());
+        assert!(file_window_address("file:a?b.rs", None, 0, 1).is_none());
     }
 
     #[test]

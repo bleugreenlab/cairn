@@ -95,6 +95,7 @@ const STATIC_QUERY_KEYS: &[&str] = &[
     "branch",
     "ast",
     "outline",
+    "symbol",
     // WHY: the workflow harness's agent() long-poll; the task-artifact contract
     // deliberately does not advertise it to agents.
     "wait",
@@ -177,6 +178,7 @@ pub const READ_MODIFIERS: &[(&str, &str, bool)] = &[
     ("type", "text", true),
     ("outline", "bool", true),
     ("ast", "text", true),
+    ("symbol", "text", true),
     ("char_offset", "N", true),
     ("issue_history", "true|verbose", true),
 ];
@@ -1152,4 +1154,22 @@ mod tests {
             owned(&[("grep", "x"), ("full", "")])
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn symbol_query_split_distinguishes_a_literal_ampersand() {
+    let split = split_target_query("file:a.rs?grep=&symbol=Foo::bar&branch=agent/x").unwrap();
+    assert_eq!(split.identity, "file:a.rs");
+    assert_eq!(
+        split
+            .params
+            .iter()
+            .map(|param| (param.key.as_str(), param.value.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("grep", ""), ("symbol", "Foo::bar"), ("branch", "agent/x")]
+    );
+    let literal = parse_query_params("grep=%26symbol=Foo::bar").unwrap();
+    assert_eq!(literal.len(), 1);
+    assert_eq!(literal[0].value, "&symbol=Foo::bar");
 }

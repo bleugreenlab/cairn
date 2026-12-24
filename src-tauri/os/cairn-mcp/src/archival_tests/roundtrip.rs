@@ -598,24 +598,30 @@ async fn a_promoted_image_read_round_trips_through_archival() {
 }
 
 #[tokio::test]
-async fn mixed_read_batch_archives_hybrid() {
+async fn mixed_read_batch_archives_hybrid_with_symbol_projection() {
     use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     init_repo(repo);
     write_file(repo, "a.txt", b"alpha\nbeta\ngamma\n");
+    let source =
+        b"struct Foo;\nimpl Foo {\n    /// Build a new value.\n    fn new() -> Self { Self }\n}\n";
+    write_file(repo, "a.rs", source);
     commit_all(repo, "base");
 
     let db = migrated_test_db("archival-hybrid-mixed.db").await;
     seed_chain(&db, repo.to_str().unwrap(), false).await;
 
+    let symbol_target = "file:a.rs?symbol=Foo::new";
     let stored = mixed_render_targets(
         crate::handlers::read::archived_file_renderer(),
         &[
             MixedSection::File("file:a.txt", b"alpha\nbeta\ngamma\n"),
+            MixedSection::File(symbol_target, source),
             MixedSection::Resource("cairn://p/P/1", "Issue overview\nrelevant context"),
         ],
     );
+    assert!(stored.contains("3:    /// Build a new value."));
     insert_event(
         &db,
         "a1",
@@ -623,7 +629,7 @@ async fn mixed_read_batch_archives_hybrid() {
         1,
         1,
         "assistant",
-        &assistant_read("r1", &["file:a.txt", "cairn://p/P/1"]),
+        &assistant_read("r1", &["file:a.txt", symbol_target, "cairn://p/P/1"]),
     )
     .await;
     insert_event(

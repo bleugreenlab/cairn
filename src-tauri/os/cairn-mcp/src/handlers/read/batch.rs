@@ -558,6 +558,15 @@ async fn produce_translated_segment(
             }
             None => produced,
         };
+        let produced = match produced {
+            Produced::Segment(mut segment) if is_missing_path(&segment) => {
+                if let Some(hint) = super::file::missing_hash_hint(&target) {
+                    segment.body.push_str(&hint);
+                }
+                Produced::Segment(segment)
+            }
+            other => other,
+        };
         return with_adjustments(produced, &adjustments);
     }
     Produced::Segment(error_segment(
@@ -700,6 +709,9 @@ fn drop_unread_file_keys(target: &str) -> (String, Vec<cairn_common::adjustment:
     let Ok(split) = split_target_query(target) else {
         return (target.to_string(), Vec::new());
     };
+    if split.params.iter().any(|param| param.key == "symbol") {
+        return (target.to_string(), Vec::new());
+    }
     let accepted = super::file::file_read_accepted_keys(&split.params);
     let unread: Vec<&str> = split
         .params
@@ -2303,6 +2315,90 @@ mod tests {
         let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
         assert_eq!(envelope.segments[0].kind, SegmentKind::Error);
         assert_ne!(envelope.segments[1].kind, SegmentKind::Error);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
+    async fn symbol_projection_reads_store_only_and_prints_working_addresses() {
+        use cairn_core_base::jj::tests::{git, init_project, jj_bin};
+        let Some(bin) = jj_bin() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let empty_cwd = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path();
+        init_project(repo);
+        let path = repo.join("with space.rs");
+        std::fs::write(&path, "fn main_only() {}\n").unwrap();
+        std::fs::write(repo.join("literal#Foo.rs"), "fn literal() {}\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "main fixture"]);
+        git(repo, &["branch", "agent/builder"]);
+        git(repo, &["checkout", "-qb", "agent/other"]);
+        let other = "impl A {\n    fn new() -> A { A }\n}\nimpl B {\n    fn new() -> B { B }\n}\n";
+        std::fs::write(&path, other).unwrap();
+        git(repo, &["commit", "-qam", "other fixture"]);
+        git(repo, &["checkout", "-q", "main"]);
+        let jj = cairn_core_base::jj::environment_with_binary(bin, home.path());
+        cairn_core_base::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
+
+        let orch = orch_in(home.path().to_path_buf()).await;
+        seed_home_run_at(&orch, &repo.display().to_string()).await;
+        let request = |paths: Vec<&str>| McpCallbackRequest {
+            cwd: empty_cwd.path().display().to_string(),
+            run_id: Some("run-rb".into()),
+            tool: "read_batch".into(),
+            payload: serde_json::json!({ "paths": paths, "include_bodies": true }),
+            ..Default::default()
+        };
+        let target = "file:with space.rs?branch=agent/other&symbol=A::new";
+        let outcome = handle_read_batch(
+            &orch,
+            &request(vec![
+                target,
+                "file:with space.rs?symbol=main_only",
+                "file:with space.rs?branch=agent/other&symbol=new",
+                "file:with space.rs?symbol=main_only&limit=1",
+                "file:literal#Foo.rs?symbol=literal",
+                "file:with space.rs#A::new?branch=agent/other",
+                "file:with space.rs?branch=no-such-ref#A::new",
+            ]),
+        )
+        .await;
+        let envelope: ReadBatchEnvelope = serde_json::from_str(&outcome).unwrap();
+        let bodies = envelope.bodies.unwrap();
+        assert_eq!(envelope.segments[0].kind, SegmentKind::File, "{outcome}");
+        let archived = super::super::file::produce_archived_file_segment(
+            target,
+            other.as_bytes(),
+            cairn_core_base::storage::render::ReadComposition::Current,
+        )
+        .unwrap();
+        assert!(bodies[0].contains(&archived.body), "{outcome}");
+        assert!(bodies[1].contains("1:fn main_only() {}"), "{outcome}");
+        assert!(
+            bodies[2].contains("A::new") && bodies[2].contains("B::new"),
+            "{outcome}"
+        );
+        assert_eq!(envelope.segments[3].kind, SegmentKind::Error, "{outcome}");
+        assert!(bodies[4].contains("1:fn literal() {}"), "{outcome}");
+        assert!(
+            bodies[5].contains("file:with space.rs?branch=agent%2Fother&symbol=A::new"),
+            "{outcome}"
+        );
+        assert!(!bodies[6].contains("literal '#' filename"), "{outcome}");
+
+        let addresses: Vec<_> = bodies[2]
+            .split('\x60')
+            .filter(|piece| piece.starts_with("file:with space.rs?branch=agent%2Fother&offset="))
+            .collect();
+        assert_eq!(addresses.len(), 2, "{outcome}");
+        let output = handle_read_batch(&orch, &request(addresses)).await;
+        let followed: ReadBatchEnvelope = serde_json::from_str(&output).unwrap();
+        let bodies = followed.bodies.unwrap();
+        assert!(bodies[0].contains("fn new() -> A") && !bodies[0].contains("fn new() -> B"));
+        assert!(bodies[1].contains("fn new() -> B") && !bodies[1].contains("fn new() -> A"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

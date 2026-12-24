@@ -98,3 +98,15 @@ test("thread addresses build as the native grammar builds them, including refusa
     else expect(() => grammar.threadUri(project, home)).toThrow();
   }
 });
+
+test("the generated read keys split symbol and preserve escaped grep text", () => {
+  const keys = readFileSync(join(dir, "..", "generated", "query-keys.json"), "utf8");
+  expect(JSON.parse(grammar.parseQuery("grep=&symbol=Foo::bar&branch=agent/x", keys))).toEqual([
+    { key: "grep", value: "" },
+    { key: "symbol", value: "Foo::bar" },
+    { key: "branch", value: "agent/x" },
+  ]);
+  expect(JSON.parse(grammar.parseQuery("grep=%26symbol=Foo::bar", keys))).toEqual([
+    { key: "grep", value: "&symbol=Foo::bar" },
+  ]);
+});
