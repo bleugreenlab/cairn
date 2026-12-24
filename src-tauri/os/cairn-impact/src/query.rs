@@ -44,7 +44,7 @@ pub struct BranchChange<'a> {
     pub tip: &'a str,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ImpactProfile {
     #[default]
