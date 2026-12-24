@@ -19,7 +19,16 @@ pub struct RetiredPeerFeature {
     pub minimum_raised_to: u32,
 }
 
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 26] = [
+impl RetiredPeerFeature {
+    fn retired_at_basis(self, basis: u32) -> bool {
+        // WHY: A floor-only retirement shares its protocol number with captures
+        // that still contain the gate; the number cannot distinguish them.
+        basis > self.retired_in
+            || (basis == self.retired_in && self.minimum_raised_to != self.retired_in)
+    }
+}
+
+pub const RETIRED_PEER_FEATURES: &[RetiredPeerFeature] = &[
     RetiredPeerFeature {
         name: "WholeMemoryCharge",
         since: 185,
@@ -191,7 +200,7 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 26] = [
     RetiredPeerFeature {
         name: "IdleMemoryFallback",
         since: 206,
-        retired_in: PeerFeature::WarmCellRoom.since(),
+        retired_in: 214,
         gated_at: "cairn://p/cairn/9596",
         retired_by: "cairn://p/cairn/10211",
         minimum_raised_to: 206,
@@ -199,7 +208,7 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 26] = [
     RetiredPeerFeature {
         name: "ExecutorPrivateRoots",
         since: 207,
-        retired_in: PeerFeature::WindowsPublisherCorroboration.since(),
+        retired_in: 215,
         gated_at: "cairn://p/cairn/9885",
         retired_by: "cairn://p/cairn/9942",
         minimum_raised_to: 207,
@@ -207,7 +216,7 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 26] = [
     RetiredPeerFeature {
         name: "KernelFloor",
         since: 208,
-        retired_in: PeerFeature::PairedInferenceWitness.since(),
+        retired_in: 216,
         gated_at: "cairn://p/cairn/9890",
         retired_by: "cairn://p/cairn/9964",
         minimum_raised_to: 208,
@@ -215,7 +224,7 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 26] = [
     RetiredPeerFeature {
         name: "ExactScratchContention",
         since: 209,
-        retired_in: PeerFeature::ProjectCaches.since(),
+        retired_in: 217,
         gated_at: "cairn://p/cairn/9983",
         retired_by: "cairn://p/cairn/10139",
         minimum_raised_to: 209,
@@ -223,10 +232,82 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 26] = [
     RetiredPeerFeature {
         name: "AdapterStaging",
         since: 210,
-        retired_in: PeerFeature::DedicatedAdapterStaging.since(),
+        retired_in: 218,
         gated_at: "cairn://p/cairn/9882",
         retired_by: "cairn://p/cairn/10337",
         minimum_raised_to: 210,
+    },
+    RetiredPeerFeature {
+        name: "ItemFiles",
+        since: 211,
+        retired_in: 219,
+        gated_at: "cairn://p/cairn/10113",
+        retired_by: "cairn://p/cairn/10828",
+        minimum_raised_to: 219,
+    },
+    RetiredPeerFeature {
+        name: "NativeDevHomeClaim",
+        since: 212,
+        retired_in: 219,
+        gated_at: "cairn://p/cairn/10117",
+        retired_by: "cairn://p/cairn/10828",
+        minimum_raised_to: 219,
+    },
+    RetiredPeerFeature {
+        name: "WorkPolicy",
+        since: 213,
+        retired_in: 219,
+        gated_at: "cairn://p/cairn/10141",
+        retired_by: "cairn://p/cairn/10828",
+        minimum_raised_to: 219,
+    },
+    RetiredPeerFeature {
+        name: "WarmCellRoom",
+        since: 214,
+        retired_in: 219,
+        gated_at: "cairn://p/cairn/10211",
+        retired_by: "cairn://p/cairn/10828",
+        minimum_raised_to: 219,
+    },
+    RetiredPeerFeature {
+        name: "WindowsPublisherCorroboration",
+        since: 215,
+        retired_in: 219,
+        gated_at: "cairn://p/cairn/9942",
+        retired_by: "cairn://p/cairn/10828",
+        minimum_raised_to: 219,
+    },
+    RetiredPeerFeature {
+        name: "PairedInferenceWitness",
+        since: 216,
+        retired_in: 219,
+        gated_at: "cairn://p/cairn/9964",
+        retired_by: "cairn://p/cairn/10828",
+        minimum_raised_to: 219,
+    },
+    RetiredPeerFeature {
+        name: "ProjectCaches",
+        since: 217,
+        retired_in: 219,
+        gated_at: "cairn://p/cairn/10139",
+        retired_by: "cairn://p/cairn/10828",
+        minimum_raised_to: 219,
+    },
+    RetiredPeerFeature {
+        name: "DedicatedAdapterStaging",
+        since: 218,
+        retired_in: 219,
+        gated_at: "cairn://p/cairn/10337",
+        retired_by: "cairn://p/cairn/10828",
+        minimum_raised_to: 219,
+    },
+    RetiredPeerFeature {
+        name: "CrossLinuxVerdictTargets",
+        since: 219,
+        retired_in: 219,
+        gated_at: "cairn://p/cairn/10669",
+        retired_by: "cairn://p/cairn/10828",
+        minimum_raised_to: 219,
     },
 ];
 
@@ -295,7 +376,11 @@ impl PeerProtocolEra {
             }
             return Ok(RequiredPeerFeature::Gated(feature));
         }
-        let Some(retired) = RETIRED_PEER_FEATURES.into_iter().find(|r| r.name == name) else {
+        let Some(retired) = RETIRED_PEER_FEATURES
+            .iter()
+            .copied()
+            .find(|r| r.name == name)
+        else {
             return Err(format!("unknown peer feature {name}"));
         };
         self.implied_by_minimum(retired)?;
@@ -307,7 +392,7 @@ impl PeerProtocolEra {
         let name = retired.name;
         let since = retired.since;
         let retired_in = retired.retired_in;
-        if basis >= retired_in {
+        if retired.retired_at_basis(basis) {
             return Err(format!(
                 "peer feature {name} was retired in v{retired_in}, at or before basis {basis}"
             ));
@@ -347,13 +432,14 @@ impl PeerProtocolEra {
     }
 
     fn retired_names(self, arrival: &Arrival) -> Result<BTreeSet<&'static str>, String> {
-        let mut names = BTreeSet::new();
-        for required in self.requirements(&arrival.required_peer_features)? {
-            if let RequiredPeerFeature::ImpliedByMinimum(retired) = required {
-                names.insert(retired.name);
-            }
-        }
-        Ok(names)
+        Ok(self
+            .requirements(&arrival.required_peer_features)?
+            .into_iter()
+            .filter_map(|required| match required {
+                RequiredPeerFeature::Gated(_) => None,
+                RequiredPeerFeature::ImpliedByMinimum(retired) => Some(retired.name),
+            })
+            .collect())
     }
 }
 
@@ -489,9 +575,7 @@ impl Corpus {
 mod tests {
     use super::super::corpus::{InitialRunning, MachineEvent, MachineEventKind, Split};
     use super::super::engine::run_trace;
-    use super::super::engine::tests::{
-        fixture, fixture_at_oldest_live_gate, HISTORICAL_FIXTURE_PEER_PROTOCOL as HISTORICAL,
-    };
+    use super::super::engine::tests::{fixture, HISTORICAL_FIXTURE_PEER_PROTOCOL as HISTORICAL};
     use super::super::service::ServiceModel;
     use super::*;
 
@@ -573,7 +657,6 @@ mod tests {
     fn newer_machines_below_minimum_machines_and_invalid_bases_are_refused() {
         let era = PeerProtocolEra::of(HISTORICAL).unwrap();
         assert!(era.machine(HISTORICAL + 1).is_err());
-        assert!(era.machine(EXECUTOR_PROTOCOL_VERSION).is_err());
         assert!(era.machine(MIN_SUPPORTED_EXECUTOR_PROTOCOL - 1).is_err());
         assert!(era.machine(0).is_err());
         for basis in [
@@ -609,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_name_is_implied_by_the_minimum_only_under_a_basis_before_its_retirement() {
+    fn a_retired_name_is_implied_only_if_the_capture_could_contain_it() {
         let table: Vec<_> = RETIRED_PEER_FEATURES
             .iter()
             .map(|retired| {
@@ -797,7 +880,7 @@ mod tests {
                 (
                     "IdleMemoryFallback",
                     206,
-                    PeerFeature::WarmCellRoom.since(),
+                    214,
                     "cairn://p/cairn/9596",
                     "cairn://p/cairn/10211",
                     206
@@ -805,7 +888,7 @@ mod tests {
                 (
                     "ExecutorPrivateRoots",
                     207,
-                    PeerFeature::WindowsPublisherCorroboration.since(),
+                    215,
                     "cairn://p/cairn/9885",
                     "cairn://p/cairn/9942",
                     207
@@ -813,7 +896,7 @@ mod tests {
                 (
                     "KernelFloor",
                     208,
-                    PeerFeature::PairedInferenceWitness.since(),
+                    216,
                     "cairn://p/cairn/9890",
                     "cairn://p/cairn/9964",
                     208
@@ -821,7 +904,7 @@ mod tests {
                 (
                     "ExactScratchContention",
                     209,
-                    PeerFeature::ProjectCaches.since(),
+                    217,
                     "cairn://p/cairn/9983",
                     "cairn://p/cairn/10139",
                     209
@@ -829,17 +912,89 @@ mod tests {
                 (
                     "AdapterStaging",
                     210,
-                    PeerFeature::DedicatedAdapterStaging.since(),
+                    218,
                     "cairn://p/cairn/9882",
                     "cairn://p/cairn/10337",
                     210
+                ),
+                (
+                    "ItemFiles",
+                    211,
+                    219,
+                    "cairn://p/cairn/10113",
+                    "cairn://p/cairn/10828",
+                    219
+                ),
+                (
+                    "NativeDevHomeClaim",
+                    212,
+                    219,
+                    "cairn://p/cairn/10117",
+                    "cairn://p/cairn/10828",
+                    219
+                ),
+                (
+                    "WorkPolicy",
+                    213,
+                    219,
+                    "cairn://p/cairn/10141",
+                    "cairn://p/cairn/10828",
+                    219
+                ),
+                (
+                    "WarmCellRoom",
+                    214,
+                    219,
+                    "cairn://p/cairn/10211",
+                    "cairn://p/cairn/10828",
+                    219
+                ),
+                (
+                    "WindowsPublisherCorroboration",
+                    215,
+                    219,
+                    "cairn://p/cairn/9942",
+                    "cairn://p/cairn/10828",
+                    219
+                ),
+                (
+                    "PairedInferenceWitness",
+                    216,
+                    219,
+                    "cairn://p/cairn/9964",
+                    "cairn://p/cairn/10828",
+                    219
+                ),
+                (
+                    "ProjectCaches",
+                    217,
+                    219,
+                    "cairn://p/cairn/10139",
+                    "cairn://p/cairn/10828",
+                    219
+                ),
+                (
+                    "DedicatedAdapterStaging",
+                    218,
+                    219,
+                    "cairn://p/cairn/10337",
+                    "cairn://p/cairn/10828",
+                    219
+                ),
+                (
+                    "CrossLinuxVerdictTargets",
+                    219,
+                    219,
+                    "cairn://p/cairn/10669",
+                    "cairn://p/cairn/10828",
+                    219
                 ),
             ]
         );
         assert!(RETIRED_PEER_FEATURES
             .windows(2)
             .all(|pair| pair[0].since < pair[1].since));
-        for retired in RETIRED_PEER_FEATURES {
+        for &retired in RETIRED_PEER_FEATURES {
             let name = retired.name;
             assert!(!retired.gated_at.is_empty(), "{name}");
             assert!(!retired.retired_by.is_empty(), "{name}");
@@ -852,7 +1007,10 @@ mod tests {
             assert!(retired.retired_in <= EXECUTOR_PROTOCOL_VERSION, "{name}");
             for basis in MIN_SUPPORTED_EXECUTOR_PROTOCOL..=EXECUTOR_PROTOCOL_VERSION {
                 let era = PeerProtocolEra::of(basis).unwrap();
-                if basis >= retired.retired_in {
+                if basis > retired.retired_in
+                    || (basis == retired.retired_in
+                        && retired.retired_by != "cairn://p/cairn/10828")
+                {
                     assert!(era.requirement(name).is_err(), "{name} under {basis}");
                     continue;
                 }
@@ -881,55 +1039,43 @@ mod tests {
         assert_eq!(corpus.header.peer_protocol_basis, HISTORICAL);
         let mut resident = corpus.traces[0].arrivals[0].clone();
         resident.id = "retired-resident".into();
-        resident.required_peer_features = vec!["HeldScratchInput".into(), "MergeQueueLanes".into()];
+        resident.required_peer_features =
+            vec!["ItemFiles".into(), "CrossLinuxVerdictTargets".into()];
         corpus.traces[0].initial_running.push(InitialRunning {
             arrival: resident,
             machine: "m01".into(),
             remaining_ms: 500,
         });
-        corpus.traces[0].arrivals[0].required_peer_features = vec!["HeldScratchInput".into()];
+        corpus.traces[0].arrivals[0].required_peer_features = vec!["ItemFiles".into()];
         let bytes = corpus.to_jsonl().unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
-        let arrival = r#""required_peer_features":["HeldScratchInput"]"#;
-        let seeded = r#""required_peer_features":["HeldScratchInput","MergeQueueLanes"]"#;
+        let arrival = r#""required_peer_features":["ItemFiles"]"#;
+        let seeded = r#""required_peer_features":["ItemFiles","CrossLinuxVerdictTargets"]"#;
         assert!(text.contains(arrival) && text.contains(seeded));
         let parsed = Corpus::parse_jsonl(&bytes, Split::Tuning).unwrap();
         assert_eq!(parsed.to_jsonl().unwrap(), bytes);
+        let inventory = parsed.peer_protocol_inventory().unwrap();
+        assert_eq!(inventory.basis, HISTORICAL);
         assert_eq!(
-            parsed.peer_protocol_inventory().unwrap().to_json(),
-            json!({"basis": HISTORICAL, "machine_versions": {HISTORICAL.to_string(): 1},
-                "capacity_event_versions": {},
-                "retired_requirements": {
-                    "BlobPeerTransfer": {"arrivals": 0, "seeded_occupants": 0},
-                    "BoundedBatchPreparation": {"arrivals": 0, "seeded_occupants": 0},
-                    "HeldScratchInput": {"arrivals": 1, "seeded_occupants": 1},
-                    "HealthOnlyUpdate": {"arrivals": 0, "seeded_occupants": 0},
-                    "IdleMemoryFallback": {"arrivals": 0, "seeded_occupants": 0},
-                    "BranchPreviewResidency": {"arrivals": 0, "seeded_occupants": 0},
-                    "ItemSandboxMode": {"arrivals": 0, "seeded_occupants": 0},
-                    "KernelFloor": {"arrivals": 0, "seeded_occupants": 0},
-                    "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 0},
-                    "LocalWeightReuse": {"arrivals": 0, "seeded_occupants": 0},
-                    "MergeQueueLanes": {"arrivals": 0, "seeded_occupants": 0},
-                    "ObjectPlaneMirror": {"arrivals": 0, "seeded_occupants": 0},
-                    "OperatorActStop": {"arrivals": 0, "seeded_occupants": 0},
-                    "OperatorLoginShell": {"arrivals": 0, "seeded_occupants": 0},
-                    "OperatorUnsandboxed": {"arrivals": 0, "seeded_occupants": 0},
-                    "PreviewSandbox": {"arrivals": 0, "seeded_occupants": 0},
-                    "PreviewTemp": {"arrivals": 0, "seeded_occupants": 0},
-                    "ResidencyBesideAlone": {"arrivals": 0, "seeded_occupants": 0},
-                    "ResidencySupersededRefusal": {"arrivals": 0, "seeded_occupants": 0},
-                    "StandingGrants": {"arrivals": 0, "seeded_occupants": 0},
-                    "MergeQueueLanes": {"arrivals": 0, "seeded_occupants": 1},
-                    "IdleMemoryFallback": {"arrivals": 0, "seeded_occupants": 0},
-                    "ExecutorPrivateRoots": {"arrivals": 0, "seeded_occupants": 0},
-                    "ExactScratchContention": {"arrivals": 0, "seeded_occupants": 0},
-                    "AdapterStaging": {"arrivals": 0, "seeded_occupants": 0},
-                    "StatedAdmission": {"arrivals": 0, "seeded_occupants": 0},
-                    "WholeMemoryCharge": {"arrivals": 0, "seeded_occupants": 0},
-                    "WithheldLogins": {"arrivals": 0, "seeded_occupants": 0}},
-                "derived_satisfaction": true})
+            inventory.machine_versions,
+            BTreeMap::from([(HISTORICAL, 1)])
         );
+        assert!(inventory.capacity_event_versions.is_empty());
+        assert!(inventory.derived_satisfaction());
+        for retired in RETIRED_PEER_FEATURES {
+            let expected = match retired.name {
+                "ItemFiles" => RetiredRequirementCounts {
+                    arrivals: 1,
+                    seeded_occupants: 1,
+                },
+                "CrossLinuxVerdictTargets" => RetiredRequirementCounts {
+                    arrivals: 0,
+                    seeded_occupants: 1,
+                },
+                _ => RetiredRequirementCounts::default(),
+            };
+            assert_eq!(inventory.retired_requirements[retired.name], expected);
+        }
         let basis_field = format!("\"peer_protocol_basis\":{HISTORICAL}");
         let unbased = text.replacen(&format!("{basis_field},"), "", 1);
         assert_ne!(unbased, text);
@@ -938,8 +1084,7 @@ mod tests {
         let error = Corpus::parse_jsonl(zero.as_bytes(), Split::Tuning).unwrap_err();
         assert!(error.contains("peer_protocol_basis 0"), "{error}");
         let mut retired = corpus.clone();
-        retired.header.peer_protocol_basis = 212;
-        retired.machines[0].peer_protocol_version = 212;
+        retired.traces[0].arrivals[0].required_peer_features = vec!["HeldScratchInput".into()];
         let error = retired.validate().unwrap_err();
         assert!(error.contains("HeldScratchInput"), "{error}");
         let mut unknown = fixture();
@@ -950,10 +1095,10 @@ mod tests {
 
     #[test]
     fn capacity_events_and_seeded_occupants_are_read_through_the_same_era() {
-        let (at_gate, _) = fixture_at_oldest_live_gate();
-        let basis = at_gate.header.peer_protocol_basis;
+        let at_basis = fixture();
+        let basis = at_basis.header.peer_protocol_basis;
         let with_capacity_event = |version: u32| {
-            let mut corpus = at_gate.clone();
+            let mut corpus = at_basis.clone();
             let mut capacity = corpus.machines[0].clone();
             capacity.peer_protocol_version = version;
             corpus.traces[0].events.push(MachineEvent {
@@ -965,11 +1110,10 @@ mod tests {
             });
             corpus
         };
-        let older = basis - 1;
-        let with_older = with_capacity_event(older);
-        let inventory = with_older.peer_protocol_inventory().unwrap();
+        let same_version = with_capacity_event(basis);
+        let inventory = same_version.peer_protocol_inventory().unwrap();
         assert_eq!(inventory.machine_versions.get(&basis), Some(&1));
-        assert_eq!(inventory.capacity_event_versions.get(&older), Some(&1));
+        assert_eq!(inventory.capacity_event_versions.get(&basis), Some(&1));
         assert!(!inventory.derived_satisfaction());
         for version in [basis + 1, MIN_SUPPORTED_EXECUTOR_PROTOCOL - 1] {
             let invalid = with_capacity_event(version);

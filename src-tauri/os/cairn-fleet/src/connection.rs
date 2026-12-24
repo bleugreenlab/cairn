@@ -1677,21 +1677,35 @@ impl WorkPolicyRequest {
 }
 
 impl ExecutorConnectionState {
-    fn supports_work_policy(&self) -> bool {
-        use cairn_common::executor_protocol::PeerFeature;
-        !self.colocated && self.peer_protocol.supports(PeerFeature::WorkPolicy)
-    }
-
-    pub fn reconcile_work_policy(&mut self) {
-        if !self.supports_work_policy() {
-            return;
-        }
+    fn desired_work_policy(&self) -> (Option<u32>, bool) {
         let reserved = self.capacity_reservation;
         let lower = reserved.cores > 0 || reserved.memory_bytes > 0;
         let cores = (reserved.cores > 0).then(|| {
             let total = self.advertisement.capabilities.logical_cores;
             u32::try_from(total.saturating_sub(reserved.cores as usize)).unwrap_or(u32::MAX)
         });
+        (cores, lower)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn assume_work_policy_applied_for_test(&mut self) {
+        let (cores, lower) = self.desired_work_policy();
+        self.work_policy = Some(WorkPolicyRequest {
+            revision: 0,
+            cores,
+            lower,
+            status: Some(WorkPolicyStatus::Applied {
+                max_cpu_cores: cores,
+                priority_pending: false,
+            }),
+        });
+    }
+
+    pub fn reconcile_work_policy(&mut self) {
+        if self.colocated {
+            return;
+        }
+        let (cores, lower) = self.desired_work_policy();
         if self
             .work_policy
             .as_ref()
@@ -1718,14 +1732,14 @@ impl ExecutorConnectionState {
     }
 
     pub fn work_policy_pending(&self) -> bool {
-        self.supports_work_policy()
+        !self.colocated
             && self.work_policy.as_ref().is_none_or(|policy| {
                 matches!(policy.status, None | Some(WorkPolicyStatus::Failed { .. }))
             })
     }
 
     pub fn work_policy_status(&self) -> WorkPolicyStatus {
-        if !self.supports_work_policy() {
+        if self.colocated {
             return WorkPolicyStatus::Unsupported {
                 reason: "executor does not negotiate work policy on this link".into(),
             };
@@ -2472,7 +2486,6 @@ mod capacity_lease_tests {
 
         const GIB: u64 = 1 << 30;
         let (_, mut entry) = fleet_entry_at("capacity-lease", "linux", 0, &[], 1);
-        entry.peer_protocol = cairn_common::executor_protocol::PeerProtocol::accept(211).unwrap();
         entry.capacity_reservation = CapacityReservation {
             cores: 2,
             memory_bytes: 8 * GIB,

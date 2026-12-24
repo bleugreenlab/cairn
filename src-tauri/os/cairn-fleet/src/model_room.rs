@@ -331,8 +331,8 @@ impl<H> crate::runtime::FleetRuntime<H> {
 
 use cairn_common::executor_protocol::{
     executor_names_match, AdapterStageOutcome, BlobGrant, BlobServing, DeploymentOperation,
-    ExecutorMessage, HeldWeight, HeldWeightRef, LocalWeight, MachineRole, PeerFeature,
-    PeerSourceFailure, StageFile, WeightRootReport, EXECUTOR_PROTOCOL_VERSION,
+    ExecutorMessage, HeldWeight, HeldWeightRef, LocalWeight, MachineRole, PeerSourceFailure,
+    StageFile, WeightRootReport,
 };
 use std::{
     collections::HashMap,
@@ -407,12 +407,6 @@ pub struct InferenceWitnessSession {
 
 impl InferenceWitnessSession {
     fn from_connection(entry: &crate::connection::ExecutorConnectionState) -> Option<Self> {
-        if !entry
-            .peer_protocol
-            .supports(PeerFeature::PairedInferenceWitness)
-        {
-            return None;
-        }
         Some(Self {
             executor_id: entry.identity.executor_id.clone(),
             device_id: entry.identity.device_id.clone(),
@@ -884,15 +878,6 @@ impl<H> crate::runtime::FleetRuntime<H> {
                     target.executor_id
                 )
             })?;
-        let feature = PeerFeature::DedicatedAdapterStaging;
-        if !entry.peer_protocol.supports(feature) {
-            return Err(format!(
-                "{head}'s inference-only enrollment speaks {}; this needs v{} for {} (it updates when the v{EXECUTOR_PROTOCOL_VERSION} artifact is published)",
-                entry.peer_protocol,
-                feature.since(),
-                feature.describe()
-            ));
-        }
         let session = InferenceWitnessSession::from_connection(entry).ok_or_else(|| {
             format!("{head}'s inference-only enrollment reports no build identity")
         })?;
@@ -1191,12 +1176,12 @@ impl<H> crate::runtime::FleetRuntime<H> {
                     && entry.identity.device_id == route.general_device_id
             })
             .and_then(InferenceWitnessSession::from_connection)
-            .ok_or("General witness peer is offline, replaced or too old")?;
+            .ok_or("General witness peer is offline, replaced or missing a build identity")?;
         let inference = connections
             .get(&target.executor_id)
             .filter(|entry| target.matches(entry))
             .and_then(InferenceWitnessSession::from_connection)
-            .ok_or("inference witness peer is offline, replaced or too old")?;
+            .ok_or("inference witness peer is offline, replaced or missing a build identity")?;
         Ok((general, inference))
     }
 
@@ -1214,7 +1199,9 @@ impl<H> crate::runtime::FleetRuntime<H> {
             .get(&target.executor_id)
             .filter(|entry| target.matches(entry))
             .and_then(InferenceWitnessSession::from_connection)
-            .ok_or_else(|| "inference executor is offline, replaced or too old".into())
+            .ok_or_else(|| {
+                "inference executor is offline, replaced or missing a build identity".into()
+            })
     }
 
     async fn send_inference_witness(
@@ -2021,18 +2008,6 @@ mod adapter_stage_tests {
         detached.hydrate_inference_routes(&paired(&[]));
         let _general = link(&detached, HOST, MachineRole::General);
         assert!(refusal(&detached).contains("is not attached"));
-
-        let older = Fleet::default();
-        older.hydrate_inference_routes(&paired(&[]));
-        let _serving = link(&older, SERVING, MachineRole::InferenceOnly);
-        let feature = PeerFeature::DedicatedAdapterStaging;
-        older
-            .connections
-            .lock()
-            .get_mut(SERVING)
-            .unwrap()
-            .peer_protocol = PeerProtocol::accept(feature.since() - 1).unwrap();
-        assert!(refusal(&older).contains(feature.describe()));
 
         let ambiguous = Fleet::default();
         ambiguous

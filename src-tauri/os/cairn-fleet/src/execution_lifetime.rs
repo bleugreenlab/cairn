@@ -3746,7 +3746,6 @@ impl<H> EntryDropGuard<'_, H> {
                         &request.verdict_platforms,
                         &request.cross_verdict_targets,
                         &selected.capabilities,
-                        selected.peer_protocol,
                     ),
                     batch.as_mut().filter(|batch| !batch.items.is_empty()),
                 ) {

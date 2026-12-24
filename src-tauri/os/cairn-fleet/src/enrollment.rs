@@ -567,6 +567,8 @@ pub struct ExecutorHello {
     pub executor_build_id: Option<String>,
     pub last_update: Option<UpdateReport>,
     pub peer_protocol: cairn_common::executor_protocol::PeerProtocol,
+    #[cfg(any(test, feature = "test-utils"))]
+    pub simulated: bool,
 }
 
 impl ExecutorHello {
@@ -614,22 +616,39 @@ impl ExecutorHello {
         Self::current(advertisement)
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn simulated(advertisement: ExecutorAdvertisement) -> Self {
-        use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    pub fn remote(
+        advertisement: ExecutorAdvertisement,
+        warm_roots: cairn_common::executor_protocol::WarmRootInventory,
+        executor_build_id: Option<String>,
+        last_update: Option<UpdateReport>,
+        peer_protocol: cairn_common::executor_protocol::PeerProtocol,
+    ) -> Self {
         Self {
-            peer_protocol: PeerProtocol::accept(PeerFeature::WorkPolicy.since() - 1).unwrap(),
-            ..Self::current(advertisement)
+            advertisement,
+            warm_roots,
+            executor_build_id,
+            last_update,
+            peer_protocol,
+            #[cfg(any(test, feature = "test-utils"))]
+            simulated: false,
         }
     }
 
     pub fn current(advertisement: ExecutorAdvertisement) -> Self {
-        Self {
+        Self::remote(
             advertisement,
-            warm_roots: Default::default(),
-            executor_build_id: None,
-            last_update: None,
-            peer_protocol: cairn_common::executor_protocol::PeerProtocol::CURRENT,
+            Default::default(),
+            None,
+            None,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn simulated(advertisement: ExecutorAdvertisement) -> Self {
+        Self {
+            simulated: true,
+            ..Self::current(advertisement)
         }
     }
 }
@@ -1103,6 +1122,8 @@ impl<H: Send + 'static> FleetRuntime<H> {
             executor_build_id,
             last_update,
             peer_protocol,
+            #[cfg(any(test, feature = "test-utils"))]
+            simulated,
         } = hello;
         let executor_id = advertisement.identity.executor_id.clone();
         let identity = self.addressed_identity(&advertisement.identity, colocated);
@@ -1212,6 +1233,10 @@ impl<H: Send + 'static> FleetRuntime<H> {
             connection.drained = !connection.drain_blockers.is_empty();
             connection.lease = stamp.lease;
             connection.capacity_reservation = projection.capacity_reservation(&executor_id);
+            #[cfg(any(test, feature = "test-utils"))]
+            if simulated {
+                connection.assume_work_policy_applied_for_test();
+            }
             if projection.initialized && !projection.leases_loading {
                 connection.reconcile_work_policy();
             }

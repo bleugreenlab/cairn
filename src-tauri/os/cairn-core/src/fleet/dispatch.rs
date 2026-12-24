@@ -1072,7 +1072,6 @@ impl DispatchFleetExt for Fleet {
         };
         batch.node_scratch = node_scratch;
         request.fenced_spawn = batch.spawns_fenced();
-        request.required_peer_features = batch.required_peer_features();
         let executed = match stop
             .until(self.prepare_execution(orch.residency(), &mut request))
             .await

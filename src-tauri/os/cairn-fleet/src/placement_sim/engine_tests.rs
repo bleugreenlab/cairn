@@ -3,25 +3,11 @@ use serde_json::json;
 
 // WHY: A literal, never derived from the protocol constants, so the fixtures' era moves
 // only by an edit.
-pub(in crate::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 210;
+pub(in crate::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 219;
 const _: () = assert!(
     HISTORICAL_FIXTURE_PEER_PROTOCOL >= MIN_SUPPORTED_EXECUTOR_PROTOCOL,
     "the placement-sim fixtures' era is below the supported executor minimum, which replay refuses: raise HISTORICAL_FIXTURE_PEER_PROTOCOL to the new minimum"
 );
-
-pub(in crate::placement_sim) fn fixture_at_oldest_live_gate() -> (Corpus, PeerFeature) {
-    let feature = PeerFeature::ALL
-        .into_iter()
-        .min_by_key(|feature| feature.since())
-        .expect("a live peer feature gate");
-    assert!(feature.since() > MIN_SUPPORTED_EXECUTOR_PROTOCOL);
-    let mut corpus = fixture();
-    corpus.header.peer_protocol_basis = feature.since();
-    for machine in &mut corpus.machines {
-        machine.peer_protocol_version = feature.since();
-    }
-    (corpus, feature)
-}
 
 pub(in crate::placement_sim) fn fixture() -> Corpus {
     serde_json::from_value(json!({
@@ -508,10 +494,9 @@ fn machine_ties_and_room_changes_are_deterministic_across_fresh_maps() {
 
 #[test]
 fn a_policy_bypassing_hard_candidate_filters_is_disqualified_by_the_auditor() {
-    let (mut corpus, feature) = fixture_at_oldest_live_gate();
+    let mut corpus = fixture();
     corpus.traces[0].arrivals.truncate(1);
     corpus.machines[0].role = MachineRole::InferenceOnly;
-    corpus.machines[0].peer_protocol_version = feature.since() - 1;
     let entry = &mut corpus.traces[0].arrivals[0];
     entry.pinned_machine = Some("m02".into());
     entry.selector = Some(Selector {
@@ -521,7 +506,6 @@ fn a_policy_bypassing_hard_candidate_filters_is_disqualified_by_the_auditor() {
         required_toolchains: vec!["rust".into()],
     });
     entry.verdict_platforms = vec!["macos".into()];
-    entry.required_peer_features = vec![feature.name().into()];
     let model = ServiceModel::build(&corpus);
     let result = run_with_policy(
         &corpus,
@@ -532,13 +516,7 @@ fn a_policy_bypassing_hard_candidate_filters_is_disqualified_by_the_auditor() {
         Overcommit::default(),
     )
     .unwrap();
-    for kind in [
-        "pin",
-        "selector",
-        "role",
-        "verdict_platform",
-        "peer_features",
-    ] {
+    for kind in ["pin", "selector", "role", "verdict_platform"] {
         assert_eq!(
             result
                 .violations
@@ -1729,43 +1707,6 @@ fn ordinary_arrival_releases_a_deferred_executor_hold_end_to_end() {
     assert!(run.headroom_holds_installed > 0);
     assert!(run.violations.is_empty(), "{:?}", run.violations);
     assert!(run.entries.iter().all(|entry| entry.completed));
-}
-
-#[test]
-fn one_peer_protocol_era_feeds_candidate_filtering_audit_and_capacity_events() {
-    let (mut corpus, feature) = fixture_at_oldest_live_gate();
-    for entry in &mut corpus.traces[0].arrivals {
-        entry.at_ms = 5;
-        entry.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + entry.at_ms;
-        entry.required_peer_features = vec![feature.name().into()];
-    }
-    let era = corpus.peer_protocol_era().unwrap();
-    let entry = &corpus.traces[0].arrivals[0];
-    let at_basis = &corpus.machines[0];
-    let mut older_machine = at_basis.clone();
-    older_machine.peer_protocol_version = feature.since() - 1;
-    assert!(audit::hard_violations(era, entry, at_basis).is_empty());
-    assert_eq!(
-        audit::hard_violations(era, entry, &older_machine),
-        ["peer_features"]
-    );
-    let model = ServiceModel::build(&corpus);
-    let admitted = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
-    assert_eq!(admitted.placements.len(), 2);
-    let mut filtered = corpus.clone();
-    filtered.machines[0] = older_machine.clone();
-    let run = run_trace(&filtered, &filtered.traces[0], &model, 0, 1.25).unwrap();
-    assert!(run.placements.is_empty() && run.violations.is_empty());
-    let mut replaced = corpus.clone();
-    replaced.traces[0].events.push(MachineEvent {
-        at_ms: 1,
-        sequence: 0,
-        machine: "m01".into(),
-        kind: MachineEventKind::DrainOff,
-        capacity: Some(older_machine),
-    });
-    let run = run_trace(&replaced, &replaced.traces[0], &model, 0, 1.25).unwrap();
-    assert!(run.placements.is_empty() && run.violations.is_empty());
 }
 
 struct Observed<P> {

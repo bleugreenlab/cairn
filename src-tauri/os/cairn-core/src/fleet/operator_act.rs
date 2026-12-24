@@ -114,8 +114,7 @@ pub(super) fn operator_act_submission(
     runner_context_id: String,
 ) -> (CellRequest, ProcessBatch) {
     let batch = operator_act_batch(act, runner_context_id);
-    let mut request = operator_act_request(act);
-    request.required_peer_features = batch.required_peer_features();
+    let request = operator_act_request(act);
     (request, batch)
 }
 
@@ -259,10 +258,6 @@ mod tests {
         let selector = request.executor.as_ref().unwrap();
         assert_eq!(selector.containment, Some(credential_floor_envelope()));
         assert!(request.required_peer_features.is_empty());
-        assert_eq!(
-            request.required_peer_features,
-            batch.required_peer_features()
-        );
         assert_eq!(
             batch.items[0].stop_grace_ms,
             Some(OPERATOR_ACT_STOP_GRACE_MS)

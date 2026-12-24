@@ -2,7 +2,7 @@ use crate::fleet::*;
 use std::path::Path;
 
 use cairn_common::executor_protocol::{
-    CellOutcome, CellOwnerRef, ExecutorSelector, OwnerDeathPolicy, PeerFeature, RepositoryLocator,
+    CellOutcome, CellOwnerRef, ExecutorSelector, OwnerDeathPolicy, RepositoryLocator,
     ResidencyAcquireRequest, ResidencyFailureKind, ResidencyFence, ResidencyFootprint,
     ResidencyHolder, ResidencyOperation, ResidencyResult, ScratchSyncEstimate,
 };
@@ -187,7 +187,6 @@ pub async fn acquire_job_residency(
     selector: Option<&ExecutorSelector>,
     explicit_executor_name: Option<&str>,
     scratch_sync: Option<ScratchSyncEstimate>,
-    required_peer_features: &[PeerFeature],
     fenced_spawn: bool,
     hosted_work: HostedWork,
 ) -> Result<ResidencyFence, PlacementRefusal> {
@@ -203,7 +202,6 @@ pub async fn acquire_job_residency(
     request.executor = selector.cloned();
     request.explicit_executor_name = explicit_executor_name.map(str::to_string);
     let mut prices = job_home_prices(orch, db, &request.holder, job_id, scratch_sync).await;
-    prices.required_peer_features = required_peer_features.to_vec();
     prices.fenced_spawn = fenced_spawn;
     prices.hosted_work = Some(hosted_work);
     let fence =
@@ -225,7 +223,6 @@ async fn job_home_prices(
     HomePrices {
         home_affinity,
         scratch_sync,
-        required_peer_features: Vec::new(),
         fenced_spawn: false,
         hosted_work: None,
     }

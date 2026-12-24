@@ -603,7 +603,6 @@ pub fn absent_enrolled_inventory(
                             &request.verdict_platforms,
                             &request.cross_verdict_targets,
                             &entry.advertisement.capabilities,
-                            entry.peer_protocol,
                         )
                     }
             });
@@ -2049,7 +2048,6 @@ impl<H> crate::runtime::FleetRuntime<H> {
                     verdict_platforms,
                     cross_verdict_targets,
                     &entry.advertisement.capabilities,
-                    entry.peer_protocol,
                 )
         }) {
             return None;
@@ -2174,10 +2172,8 @@ mod fleet_placeability_tests {
     }
 
     #[test]
-    fn cross_verdict_requires_a_matching_advertisement_and_protocol() {
-        use cairn_common::executor_protocol::{
-            CrossVerdictTarget, PeerFeature, PeerProtocol, VerdictTarget,
-        };
+    fn cross_verdict_requires_a_matching_advertisement() {
+        use cairn_common::executor_protocol::{CrossVerdictTarget, VerdictTarget};
 
         let fleet = FleetRuntime::<()>::default().open_admission_for_test();
         let (id, mut mac) = fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[]);
@@ -2194,20 +2190,14 @@ mod fleet_placeability_tests {
         let mut request = provenance_request();
         request.verdict_platforms = vec!["linux".into()];
         request.cross_verdict_targets = vec![allowed];
-        let previous =
-            PeerProtocol::accept(PeerFeature::CrossLinuxVerdictTargets.since() - 1).unwrap();
         let fits = |entry: &ExecutorConnectionState, request: &CellRequest| {
             crate::eligibility::cross_verdict_target(
                 &request.verdict_platforms,
                 &request.cross_verdict_targets,
                 &entry.advertisement.capabilities,
-                entry.peer_protocol,
             )
             .is_some()
         };
-        mac.peer_protocol = previous;
-        assert!(!fits(&mac, &request));
-        mac.peer_protocol = PeerProtocol::CURRENT;
         assert!(fits(&mac, &request));
         assert!(!matches!(
             crate::connection::candidate_rejection(
@@ -2248,7 +2238,6 @@ mod fleet_placeability_tests {
             &request.verdict_platforms,
             &request.cross_verdict_targets,
             &linux.advertisement.capabilities,
-            previous,
         ));
     }
 

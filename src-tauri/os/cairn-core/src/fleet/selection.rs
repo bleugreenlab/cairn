@@ -160,7 +160,6 @@ impl SelectionFleetInternal for Fleet {
                                 verdict_platforms,
                                 cross_verdict_targets,
                                 &entry.advertisement.capabilities,
-                                entry.peer_protocol,
                             )
                     })
                     .map(|(id, _)| id.clone()),

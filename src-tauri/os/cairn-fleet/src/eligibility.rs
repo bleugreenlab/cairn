@@ -44,13 +44,11 @@ pub fn cross_verdict_target<'a>(
     platforms: &[String],
     targets: &[CrossVerdictTarget],
     capabilities: &'a ExecutorCapabilities,
-    peer: PeerProtocol,
 ) -> Option<&'a VerdictTarget> {
     if native_verdict_platform(platforms, &capabilities.os)
         || !platforms
             .iter()
             .any(|platform| platform.eq_ignore_ascii_case("linux"))
-        || !peer.supports(PeerFeature::CrossLinuxVerdictTargets)
     {
         return None;
     }
@@ -70,10 +68,9 @@ pub fn admits_verdict_platform(
     platforms: &[String],
     targets: &[CrossVerdictTarget],
     capabilities: &ExecutorCapabilities,
-    peer: PeerProtocol,
 ) -> bool {
     native_verdict_platform(platforms, &capabilities.os)
-        || cross_verdict_target(platforms, targets, capabilities, peer).is_some()
+        || cross_verdict_target(platforms, targets, capabilities).is_some()
 }
 
 pub struct PublicationIsolation<'a> {
@@ -824,11 +821,6 @@ pub fn peer_protocol_rejection(
         .required_peer_features
         .iter()
         .copied()
-        .chain(
-            scope
-                .uses_project_caches
-                .then_some(PeerFeature::ProjectCaches),
-        )
         .find(|feature| !peer.supports(*feature))
         .map(|feature| PlacementRejectionReason::PeerProtocol {
             speaks: peer.version(),
@@ -983,7 +975,6 @@ pub fn structural_candidate_rejection(
         scope.verdict_platforms,
         scope.cross_verdict_targets,
         facts.capabilities,
-        facts.peer,
     ) {
         Some(PlacementRejectionReason::UntrustedVerdictPlatform {
             os: facts.capabilities.os.clone(),
@@ -1469,26 +1460,7 @@ mod eligibility_policy_tests {
 #[cfg(test)]
 mod peer_contract_tests {
     use super::*;
-    use crate::testing::{batch_envelope, targeted_request};
-
-    #[test]
-    fn cache_descriptor_requires_a_cache_capable_peer() {
-        use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
-        let request = targeted_request("linux");
-        let previous = PeerProtocol::accept(PeerFeature::ProjectCaches.since() - 1).unwrap();
-        let scope = PlacementScope::of(&request);
-        assert!(crate::eligibility::peer_protocol_rejection(previous, scope).is_none());
-        let cache_scope = PlacementScope {
-            uses_project_caches: true,
-            ..scope
-        };
-        let refusal = crate::eligibility::peer_protocol_rejection(previous, cache_scope).unwrap();
-        assert!(refusal.describe().contains("immutable project caches"));
-        assert!(
-            crate::eligibility::peer_protocol_rejection(PeerProtocol::CURRENT, cache_scope)
-                .is_none()
-        );
-    }
+    use crate::testing::batch_envelope;
 
     fn containment_capabilities(
         containment: Option<cairn_common::executor_protocol::ContainmentObservations>,

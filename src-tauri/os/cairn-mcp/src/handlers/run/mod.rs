@@ -4678,7 +4678,6 @@ async fn place_and_run_attempts(
                                 placement.home_selector.as_ref(),
                                 placement.template.explicit_executor_name.as_deref(),
                                 placement.template.scratch_sync.clone(),
-                                &placement.template.required_peer_features,
                                 placement.template.fenced_spawn,
                                 placement.hosted_work.clone(),
                             ),

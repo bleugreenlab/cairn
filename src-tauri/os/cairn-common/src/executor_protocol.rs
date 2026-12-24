@@ -11575,7 +11575,7 @@ pub struct LearnedResourceEstimate {
 /// materializes those files under its own input root and sets each path only
 /// in the receiving item's environment. An older executor silently ignores
 /// the field, so placement does not send it batches that carry item files.
-/// Older executors: gated by [`PeerFeature::ItemFiles`].
+/// Older executors: raises the minimum to this version, because item files must be materialized.
 ///
 /// The runner waits for retired merge-queue lanes to stop before dropping
 /// their candidate pins. It uses the existing attempt identities, cancellation
@@ -11600,7 +11600,7 @@ pub struct LearnedResourceEstimate {
 /// A refused claim returns [`ResidencyFailureKind::DevHomeRefused`]. A routed
 /// relaunch without a current hold requests a new queue grant with
 /// [`ResidencyFailureKind::DevSetupAdmissionRequired`].
-/// Older executors: gated by [`PeerFeature::NativeDevHomeClaim`].
+/// Older executors: raises the minimum to this version, because native dev home claims must be honored.
 ///
 /// Candidate regeneration pins are runner-owned. On deadline the runner stops
 /// placement or sends the existing Cancel for the granted attempt, then uses
@@ -11619,7 +11619,7 @@ pub struct LearnedResourceEstimate {
 /// apply reports, plus optional executor-unit memory and engine membership
 /// telemetry. A runner omits policy frames for a peer that cannot decode them.
 /// Readers ignore unknown telemetry fields; absent readings fall back to host use.
-/// Older executors: gated by [`PeerFeature::WorkPolicy`].
+/// Older executors: raises the minimum to this version, because remote work policy must be applied.
 ///
 /// Workspace teardown gates enrollment, lease admission, and dispatch on the
 /// runner. An older executor uses the same Hello and CredentialRevoked frames;
@@ -11632,7 +11632,7 @@ pub struct LearnedResourceEstimate {
 /// a warm cell keeps the same selection priority. Older peers ignore affinity.
 /// A runner talking to an older executor has no warm
 /// inventory and treats a non-resident offer as requiring a project ticket.
-/// Older executors: gated by [`PeerFeature::WarmCellRoom`].
+/// Older executors: raises the minimum to this version, because placement uses warm cell room.
 ///
 /// Contained command identity is a local Linux launch policy selected by the
 /// trusted executor bootstrap. It uses the existing managed registration and
@@ -11687,7 +11687,7 @@ pub struct LearnedResourceEstimate {
 ///
 /// Version 215 (cairn/9942) carries Windows process-token and inventory evidence
 /// used to corroborate publisher isolation. Older executors still take ordinary work.
-/// Older executors: gated by [`PeerFeature::WindowsPublisherCorroboration`].
+/// Older executors: raises the minimum to this version, because Windows publisher isolation requires corroboration.
 ///
 /// SSH option and quoting helpers moved into a shared module that both peers
 /// compile, and `RemotePlatform::from_uname` maps a probe's `uname -sm`. The runner emits the same SSH flags and scripts, and nothing
@@ -11701,7 +11701,7 @@ pub struct LearnedResourceEstimate {
 /// An older peer cannot prepare or test the live cross-account target.
 /// Worker rank operations reuse deployment commands but do not probe HTTP;
 /// older peers cannot execute them and are not sent dedicated deployments.
-/// Older executors: gated by [`PeerFeature::PairedInferenceWitness`].
+/// Older executors: raises the minimum to this version, because paired inference requires a live witness.
 ///
 /// The colocated runner names the resource-profile module by its own crate path
 /// rather than through the fleet module's re-import. Nothing it sends changes, so
@@ -11720,7 +11720,7 @@ pub struct LearnedResourceEstimate {
 /// it always has, which a runner already reads as an unbounded executor.
 ///
 /// Version 217 (cairn/10139) adds immutable project cache descriptors to cell requests and aggregate project cache storage accounting. Absent accounting fields default to zero.
-/// Older executors: gated by [`PeerFeature::ProjectCaches`].
+/// Older executors: raises the minimum to this version, because project cache descriptors must be honored.
 ///
 /// No protocol bump: the executor's pinned runner TLS verifier moved into
 /// `cairn_common::pinned_tls` so a remote GUI client shares it. Pin parsing,
@@ -11746,7 +11746,7 @@ pub struct LearnedResourceEstimate {
 /// older inference-only executor treats the frame as forbidden and ends its
 /// session, so the runner sends a paired host's inference enrollment no stage,
 /// and mints no grant for one, until it has updated.
-/// Older executors: gated by [`PeerFeature::DedicatedAdapterStaging`].
+/// Older executors: raises the minimum to this version, because dedicated inference peers must accept adapter staging.
 ///
 /// cairn/10510 does not move the number. It folds two empty argument-accepting
 /// arms in the executor's dependency catalog into one guard that accepts exactly
@@ -11862,7 +11862,7 @@ pub struct LearnedResourceEstimate {
 /// grants. An older executor would ignore the target, run natively, and
 /// report a host verdict. An older runner ignores the additive advertisement;
 /// native grants remain unchanged.
-/// Older executors: gated by [`PeerFeature::CrossLinuxVerdictTargets`].
+/// Older executors: raises the minimum to this version, because cross-Linux checks must report the target verdict.
 ///
 /// Compound compile analysis and deferred placement change the runner's choice
 /// of executor, not the messages or field semantics. The redirection-stripping
@@ -11900,6 +11900,10 @@ pub struct LearnedResourceEstimate {
 /// The orchestrator keeps the placement wait budget and its source in the
 /// local queue for refusal diagnostics. Older executors receive the same
 /// deadlines and process timeouts in the same fields and behave the same way.
+///
+/// cairn/10828 does not move the number. The runner refuses executors below
+/// v219 at Hello. Every peer that can attach already supports the retired
+/// gates, and no frame or interpretation changes for those peers.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]
@@ -11948,7 +11952,7 @@ pub const MIN_SUPPORTED_EXECUTOR_PROTOCOL: u32 = derived::MIN_SUPPORTED_EXECUTOR
 // gates gives the fleet time to update against the two-hour Windows publish.
 // A NEXT paragraph raises the floor to its own version, so using it to enforce
 // the prior span would reject every older peer at Hello.
-pub const MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN: u32 = 9;
+pub const MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN: u32 = 8;
 
 const _: () = assert!(
     MIN_SUPPORTED_EXECUTOR_PROTOCOL <= EXECUTOR_PROTOCOL_VERSION,
@@ -12004,61 +12008,21 @@ impl std::fmt::Display for PeerProtocol {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PeerFeature {
-    ItemFiles,
-    NativeDevHomeClaim,
-    WorkPolicy,
-    WarmCellRoom,
-    WindowsPublisherCorroboration,
-    PairedInferenceWitness,
-    ProjectCaches,
-    DedicatedAdapterStaging,
-    CrossLinuxVerdictTargets,
-}
+pub enum PeerFeature {}
 
 impl PeerFeature {
-    pub const ALL: [Self; 9] = [
-        Self::ItemFiles,
-        Self::NativeDevHomeClaim,
-        Self::WorkPolicy,
-        Self::WarmCellRoom,
-        Self::WindowsPublisherCorroboration,
-        Self::PairedInferenceWitness,
-        Self::ProjectCaches,
-        Self::DedicatedAdapterStaging,
-        Self::CrossLinuxVerdictTargets,
-    ];
+    pub const ALL: [Self; 0] = [];
 
     pub const fn since(self) -> u32 {
         derived::peer_feature_since(self)
     }
 
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::ItemFiles => "ItemFiles",
-            Self::NativeDevHomeClaim => "NativeDevHomeClaim",
-            Self::WorkPolicy => "WorkPolicy",
-            Self::WarmCellRoom => "WarmCellRoom",
-            Self::WindowsPublisherCorroboration => "WindowsPublisherCorroboration",
-            Self::PairedInferenceWitness => "PairedInferenceWitness",
-            Self::ProjectCaches => "ProjectCaches",
-            Self::DedicatedAdapterStaging => "DedicatedAdapterStaging",
-            Self::CrossLinuxVerdictTargets => "CrossLinuxVerdictTargets",
-        }
+        match self {}
     }
 
     pub const fn describe(self) -> &'static str {
-        match self {
-            Self::ItemFiles => "per-item input files",
-            Self::NativeDevHomeClaim => "executor-side native dev home claims",
-            Self::WorkPolicy => "executor work policy reconciliation",
-            Self::WarmCellRoom => "warm-cell admission room",
-            Self::WindowsPublisherCorroboration => "Windows publisher isolation corroboration",
-            Self::PairedInferenceWitness => "paired Linux inference witness operations",
-            Self::ProjectCaches => "immutable project caches",
-            Self::DedicatedAdapterStaging => "dedicated inference adapter staging",
-            Self::CrossLinuxVerdictTargets => "cross-Linux verdict targets",
-        }
+        match self {}
     }
 }
 
@@ -12077,26 +12041,25 @@ mod peer_protocol_tests {
             let Some(OlderExecutors::Gate(name)) = older_executor_line(&paragraph).unwrap() else {
                 continue;
             };
-            let feature = PeerFeature::ALL
+            let since = PeerFeature::ALL
                 .into_iter()
-                .find(|feature| feature.name() == name)
+                .find_map(|feature| (feature.name() == name).then(|| feature.since()))
                 .unwrap_or_else(|| {
                     panic!(
                         "Version {label} is gated by `PeerFeature::{name}`, which does not exist"
                     )
                 });
             assert_eq!(
-                u64::from(feature.since()),
+                u64::from(since),
                 version,
-                "PeerFeature::{name} says it arrived in {}, but Version {label} names it",
-                feature.since()
+                "PeerFeature::{name} says it arrived in {since}, but Version {label} names it"
             );
             assert!(u64::from(MIN_SUPPORTED_EXECUTOR_PROTOCOL) < version);
-            named.push(feature);
+            named.push(name);
         }
         for feature in PeerFeature::ALL {
             assert_eq!(
-                named.iter().filter(|seen| **seen == feature).count(),
+                named.iter().filter(|seen| **seen == feature.name()).count(),
                 1,
                 "PeerFeature::{} must be named by exactly one `Older executors:` line",
                 feature.name()
@@ -12176,7 +12139,7 @@ mod peer_protocol_tests {
     }
 
     #[test]
-    fn peer_wire_boundary_admits_v210_and_decodes_frames() {
+    fn peer_wire_boundary_admits_current_and_rejects_captured_v210() {
         let hello = captured_frame(include_str!(
             "../../../../fixtures/executor-protocol-peers/v210/hello.json"
         ));
@@ -12193,22 +12156,19 @@ mod peer_protocol_tests {
             panic!("a v210 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, 210);
-        assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
-        let peer = PeerProtocol::accept(protocol_version).unwrap();
-        assert_eq!(peer.version(), protocol_version);
-        let introduced = PeerFeature::WindowsPublisherCorroboration.since();
-        assert!(MIN_SUPPORTED_EXECUTOR_PROTOCOL < introduced);
-        for version in MIN_SUPPORTED_EXECUTOR_PROTOCOL..introduced {
-            let peer = PeerProtocol::accept(version).unwrap();
-            assert!(!peer.supports(PeerFeature::WindowsPublisherCorroboration));
-        }
-        for version in [210, 211, 212] {
-            assert!(!PeerProtocol::accept(version)
-                .unwrap()
-                .supports(PeerFeature::WorkPolicy));
-        }
-        assert!(PeerProtocol::CURRENT.supports(PeerFeature::WorkPolicy));
-        assert!(PeerProtocol::CURRENT.supports(PeerFeature::WindowsPublisherCorroboration));
+        assert!(PeerProtocol::accept(protocol_version).is_none());
+        let mut current: serde_json::Value = serde_json::from_str(&hello).unwrap();
+        current["protocol_version"] = serde_json::json!(EXECUTOR_PROTOCOL_VERSION);
+        let ExecutorMessage::Hello {
+            protocol_version, ..
+        } = decode_executor_message(&current.to_string()).unwrap()
+        else {
+            panic!("a current Hello decodes as a Hello");
+        };
+        assert_eq!(
+            PeerProtocol::accept(protocol_version),
+            Some(PeerProtocol::CURRENT)
+        );
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
             ExecutorMessage::Claim { entry_id } if entry_id == "entry-v210"
@@ -26518,17 +26478,6 @@ pub struct PreviewSandbox {
 }
 
 impl ProcessBatch {
-    pub fn required_peer_features(&self) -> Vec<PeerFeature> {
-        let mut features = Vec::new();
-        if self.items.iter().any(|item| !item.files.is_empty()) {
-            features.push(PeerFeature::ItemFiles);
-        }
-        if self.items.iter().any(|item| item.verdict_target.is_some()) {
-            features.push(PeerFeature::CrossLinuxVerdictTargets);
-        }
-        features
-    }
-
     pub fn stated_admission(&self) -> Option<StatedAdmission> {
         StatedAdmission::of_batch(
             self.items.iter().filter_map(|item| item.stated_admission),
@@ -31146,7 +31095,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_verdict_wire_fields_are_additive_and_only_stamped_batches_require_v219() {
+    fn cross_verdict_wire_fields_are_additive() {
         let mut batch: ProcessBatch = serde_json::from_value(serde_json::json!({
             "sequential": true,
             "stopOnError": true,
@@ -31155,7 +31104,6 @@ mod tests {
         }))
         .unwrap();
         assert!(batch.items[0].verdict_target.is_none());
-        assert!(batch.required_peer_features().is_empty());
         assert!(serde_json::to_value(&batch).unwrap()["items"][0]
             .get("verdictTarget")
             .is_none());
@@ -31195,12 +31143,6 @@ mod tests {
         let decoded: ProcessBatch =
             serde_json::from_value(serde_json::to_value(&batch).unwrap()).unwrap();
         assert_eq!(decoded.items[0].verdict_target, Some(target));
-        let feature = PeerFeature::CrossLinuxVerdictTargets;
-        assert_eq!(decoded.required_peer_features(), vec![feature]);
-        for version in 210..=218 {
-            assert!(!PeerProtocol::accept(version).unwrap().supports(feature));
-        }
-        assert!(PeerProtocol::accept(219).unwrap().supports(feature));
     }
 
     fn sample_advertisement() -> ExecutorAdvertisement {

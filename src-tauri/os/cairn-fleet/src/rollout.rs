@@ -405,6 +405,8 @@ enum Slot {
 
 #[derive(Debug, Default, Clone)]
 pub struct Rollout {
+    #[cfg(test)]
+    target_protocol_override: Option<u32>,
     head: Option<Turn>,
     drain: Option<Turn>,
     line: Vec<String>,
@@ -941,14 +943,23 @@ impl Rollout {
         }
     }
 
+    fn target_protocol(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(version) = self.target_protocol_override {
+            return version;
+        }
+        EXECUTOR_PROTOCOL_VERSION
+    }
+
     fn absorb_reported_failures(&mut self, candidates: &[Candidate]) {
-        let cross_version = format!("protocol-v{EXECUTOR_PROTOCOL_VERSION}");
+        let protocol = self.target_protocol();
+        let cross_version = format!("protocol-v{protocol}");
         for candidate in candidates {
             let Some(report) = candidate.last_update.as_ref() else {
                 continue;
             };
             if report.state == UpdateState::Failed
-                && !candidate.peer_protocol.is_current()
+                && candidate.peer_protocol.version() != protocol
                 && report.to_distribution_id == cross_version
             {
                 if let Some(attempt) = self
@@ -958,7 +969,7 @@ impl Rollout {
                 {
                     let attempted = &attempt.build_id;
                     self.halted.entry(attempted.clone()).or_insert(format!(
-                        "{}'s update from {} to {attempted} (executor protocol {} to v{EXECUTOR_PROTOCOL_VERSION}) failed: {}",
+                        "{}'s update from {} to {attempted} (executor protocol {} to v{protocol}) failed: {}",
                         candidate.name,
                         report.from_build,
                         candidate.peer_protocol,
@@ -1140,7 +1151,7 @@ impl Rollout {
                         generation,
                         build_id: turn.build_id.clone(),
                     });
-                    if candidate.peer_protocol.is_current() {
+                    if candidate.peer_protocol.version() == self.target_protocol() {
                         self.cross_version_attempts.remove(&turn.executor_id);
                     } else {
                         self.cross_version_attempts.insert(
@@ -1610,18 +1621,20 @@ mod tests {
         }
     }
 
-    fn older(name: &str, build: &str) -> Candidate {
-        Candidate {
-            peer_protocol: PeerProtocol::accept(EXECUTOR_PROTOCOL_VERSION - 1).unwrap(),
-            ..remote(name, build)
+    const NEXT_PROTOCOL: u32 = EXECUTOR_PROTOCOL_VERSION + 1;
+
+    fn next_protocol_rollout() -> Rollout {
+        Rollout {
+            target_protocol_override: Some(NEXT_PROTOCOL),
+            ..Rollout::default()
         }
     }
 
     #[test]
     fn an_older_executor_is_drained_before_it_is_directed() {
         let artifacts = serving("new");
-        let mut rollout = Rollout::default();
-        let mut fleet = vec![older("a", "old")];
+        let mut rollout = next_protocol_rollout();
+        let mut fleet = vec![remote("a", "old")];
         with_work(&mut fleet[0], 1);
         let step = rollout.advance(&fleet, &artifacts, NOW);
         assert!(
@@ -1652,8 +1665,8 @@ mod tests {
                 newest_held_protocol: None,
             }),
         )]);
-        let mut rollout = Rollout::default();
-        let step = rollout.advance(&[older("a", "old")], &artifacts, NOW);
+        let mut rollout = next_protocol_rollout();
+        let step = rollout.advance(&[remote("a", "old")], &artifacts, NOW);
         assert!(step.holds.is_empty() && step.direct.is_none());
     }
 
@@ -1661,7 +1674,7 @@ mod tests {
         UpdateReport {
             state: UpdateState::Failed,
             from_build: "old".into(),
-            to_distribution_id: format!("protocol-v{EXECUTOR_PROTOCOL_VERSION}"),
+            to_distribution_id: format!("protocol-v{NEXT_PROTOCOL}"),
             to_build: "old".into(),
             cause: Some("manifest download failed".into()),
             at_unix_ms: at,
@@ -1684,8 +1697,8 @@ mod tests {
 
     #[test]
     fn an_older_executors_protocol_failure_halts_the_build_it_was_sent() {
-        let mut rollout = Rollout::default();
-        let mut machine = older("a", "old");
+        let mut rollout = next_protocol_rollout();
+        let mut machine = remote("a", "old");
         let directed = direct_older(&mut rollout, &mut machine, "A", NOW);
         assert_eq!(directed.map(|d| d.build_id), Some("A".to_string()));
 
@@ -1721,15 +1734,18 @@ mod tests {
 
     #[test]
     fn a_protocol_failure_this_runner_did_not_direct_halts_nothing() {
-        let mut rollout = Rollout::default();
-        let mut machine = older("a", "old");
+        let mut rollout = next_protocol_rollout();
+        let mut machine = remote("a", "old");
         machine.last_update = Some(cross_version_failure(NOW - 60_000));
         let directed = direct_older(&mut rollout, &mut machine, "new", NOW);
         assert!(rollout.halted.is_empty(), "{:?}", rollout.halted);
         assert_eq!(directed.map(|d| d.build_id), Some("new".to_string()));
 
         let mut current = remote("a", "old");
-        current.last_update = Some(cross_version_failure(NOW));
+        current.last_update = Some(UpdateReport {
+            to_distribution_id: format!("protocol-v{EXECUTOR_PROTOCOL_VERSION}"),
+            ..cross_version_failure(NOW)
+        });
         let mut rollout = Rollout::default();
         rollout.advance(&[current], &serving("new"), NOW);
         assert!(rollout.halted.is_empty());

@@ -709,7 +709,6 @@ pub fn residency_runtime_config_request(residency: &CellResidency) -> CellReques
 pub struct HomePrices {
     pub home_affinity: Option<HomeAffinity>,
     pub scratch_sync: Option<ScratchSyncEstimate>,
-    pub required_peer_features: Vec<cairn_common::executor_protocol::PeerFeature>,
     pub fenced_spawn: bool,
     pub hosted_work: Option<HostedWork>,
 }
@@ -717,9 +716,6 @@ pub struct HomePrices {
 impl HomePrices {
     pub fn placement(&self, acquisition: &ResidencyAcquireRequest) -> CellRequest {
         let mut request = residency_placement_request(acquisition);
-        request
-            .required_peer_features
-            .extend(self.required_peer_features.iter().copied());
         request.fenced_spawn = self.fenced_spawn;
         request
     }
@@ -798,12 +794,7 @@ pub fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> Cel
         home_affinity: None,
         publication: None,
         project_caches: None,
-        required_peer_features: acquisition
-            .dev_home_actor
-            .as_ref()
-            .map(|_| cairn_common::executor_protocol::PeerFeature::NativeDevHomeClaim)
-            .into_iter()
-            .collect(),
+        required_peer_features: Vec::new(),
         fenced_spawn: false,
     }
 }

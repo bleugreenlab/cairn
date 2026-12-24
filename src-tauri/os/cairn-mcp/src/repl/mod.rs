@@ -283,7 +283,6 @@ pub async fn spawn_session(
                 selector,
                 selector.and_then(|value| value.name.as_deref()),
                 None,
-                &[],
                 false,
                 cairn_fleet::candidate::HostedWork::floor(),
             )

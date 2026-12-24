@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use cairn_common::executor_protocol::{
-    ExecutorIdentity, PeerFeature, PeerProtocol, WindowsExecutorInventory, WindowsIsolationSample,
-    WindowsOwnerGap, WindowsPrivilegeVerdict, WindowsProcessClaim, WindowsProcessInstance,
+    ExecutorIdentity, WindowsExecutorInventory, WindowsIsolationSample, WindowsOwnerGap,
+    WindowsPrivilegeVerdict, WindowsProcessClaim, WindowsProcessInstance,
     WINDOWS_ISOLATION_MAX_PROCESSES, WINDOWS_ISOLATION_POLICY_VERSION,
 };
 
@@ -154,7 +154,6 @@ pub struct ReceivedWindowsSample<'a> {
 pub struct PublisherPeer<'a> {
     pub principal: &'a ExecutorIdentity,
     pub generation: u64,
-    pub protocol: PeerProtocol,
     pub attached: bool,
     pub evidence: Option<ReceivedWindowsSample<'a>>,
 }
@@ -214,15 +213,6 @@ fn corroborate(
             .ok_or_else(|| format!("{id} is detached"))?;
         if !peer.attached {
             return Err(format!("{id} is detached or its link is stale"));
-        }
-        if !peer
-            .protocol
-            .supports(PeerFeature::WindowsPublisherCorroboration)
-        {
-            return Err(format!(
-                "{id} uses {}, without Windows corroboration",
-                peer.protocol
-            ));
         }
         let evidence = peer
             .evidence
@@ -438,7 +428,6 @@ pub fn effective_publish_isolation(
                 PublisherPeer {
                     principal: &peer.identity,
                     generation: peer.generation,
-                    protocol: peer.peer_protocol,
                     attached,
                     evidence,
                 },
@@ -527,7 +516,6 @@ mod tests {
         PublisherPeer {
             principal,
             generation: 7,
-            protocol: PeerProtocol::CURRENT,
             attached: true,
             evidence: Some(ReceivedWindowsSample {
                 principal,
@@ -560,7 +548,6 @@ mod tests {
             ("other host", Some("pid 3 has no")),
             ("unenrolled", Some("pid 3 has no")),
             ("ungrouped publisher", Some("has no enrolled host")),
-            ("old", Some("without Windows corroboration")),
             ("no sample", Some("no Windows process claims")),
             ("stale token", Some("stale or has an invalid timestamp")),
             ("expired inventory", Some("no fresh native inventory")),
@@ -617,11 +604,6 @@ mod tests {
             }
             let mut general = peer(&general_id, &general);
             match case {
-                "old" => {
-                    general.protocol =
-                        PeerProtocol::accept(PeerFeature::WindowsPublisherCorroboration.since() - 1)
-                            .unwrap()
-                }
                 "no sample" => general.evidence = None,
                 "detached" => general.attached = false,
                 "replaced" => general.generation += 1,
@@ -814,9 +796,9 @@ mod placement_tests {
 
     fn check_windows_claim_expiry(probe_first: bool) {
         use cairn_common::executor_protocol::{
-            EffectivePublishIsolation, PeerProtocol, WindowsExecutorInventory,
-            WindowsIsolationSample, WindowsOwnerGap, WindowsPrivilegeVerdict, WindowsProcessClaim,
-            WindowsProcessInstance, WorkPolicyStatus, WINDOWS_ISOLATION_POLICY_VERSION,
+            EffectivePublishIsolation, WindowsExecutorInventory, WindowsIsolationSample,
+            WindowsOwnerGap, WindowsPrivilegeVerdict, WindowsProcessClaim, WindowsProcessInstance,
+            WINDOWS_ISOLATION_POLICY_VERSION,
         };
         let now = crate::unix_time_ms();
         let fleet = FleetRuntime::<()>::default().open_admission_for_test();
@@ -838,15 +820,6 @@ mod placement_tests {
         ] {
             let (_, mut entry) = fleet_entry_at(id, "windows", 0, &[], now);
             entry.machine_role = role;
-            entry.peer_protocol = PeerProtocol::CURRENT;
-            entry.reconcile_work_policy();
-            assert!(entry.work_policy.as_mut().unwrap().acknowledge(
-                1,
-                WorkPolicyStatus::Applied {
-                    max_cpu_cores: None,
-                    priority_pending: false,
-                },
-            ));
             let capabilities = &mut Arc::make_mut(&mut entry.advertisement).capabilities;
             capabilities.windows_isolation = Some(WindowsIsolationSample {
                 policy_version: WINDOWS_ISOLATION_POLICY_VERSION,

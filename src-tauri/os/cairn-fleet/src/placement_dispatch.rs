@@ -1080,13 +1080,8 @@ fn figure_candidate(input: FigureCandidate<'_>) -> FiguredCandidate {
         machine_role: machine.machine_role,
         hosted: hosted_work,
     });
-    if machine
-        .peer_protocol
-        .supports(cairn_common::executor_protocol::PeerFeature::WarmCellRoom)
-    {
-        candidate.need.warm_repository_key =
-            offered_repository(request, machine.colocated).warm_repository_key();
-    }
+    candidate.need.warm_repository_key =
+        offered_repository(request, machine.colocated).warm_repository_key();
     FiguredCandidate::Candidate(Box::new(candidate))
 }
 

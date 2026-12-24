@@ -2374,8 +2374,6 @@ pub mod tests {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         queue.attach_journal(sender);
         let mut rich_request = request("stable-batch", PlacementMobility::SpillEligible);
-        let feature = cairn_common::executor_protocol::PeerFeature::ALL[0];
-        rich_request.required_peer_features = vec![feature];
         rich_request.home_affinity = Some(cairn_common::executor_protocol::HomeAffinity {
             runner_os: "linux".into(),
             previous_executor_id: Some("previous-machine".into()),
@@ -2404,10 +2402,7 @@ pub mod tests {
         let constraints: serde_json::Value =
             serde_json::from_str(&queued[0].constraints_json).unwrap();
         let scoring: serde_json::Value = serde_json::from_str(&queued[0].scoring_json).unwrap();
-        assert_eq!(
-            constraints["requiredPeerFeatures"],
-            serde_json::json!([feature.name()])
-        );
+        assert_eq!(constraints["requiredPeerFeatures"], serde_json::json!([]));
         assert_eq!(
             constraints["homeAffinity"]["previousExecutorId"],
             "previous-machine"
