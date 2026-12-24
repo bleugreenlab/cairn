@@ -427,6 +427,7 @@ use cairn_common::wire_vocabulary::{CellAdmissionKind, Measurement};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
+use cairn_fleet::candidate::HostedWork;
 
 #[tokio::test]
 async fn a_run_batch_item_report_marks_the_item_running_on_its_live_control() {

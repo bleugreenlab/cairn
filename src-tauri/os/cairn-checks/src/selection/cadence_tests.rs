@@ -35,7 +35,6 @@ fn check(command: &str, impact: Option<&[&str]>, when: CheckWhen) -> CheckComman
         main_cadence: None,
         tree: Default::default(),
         narrow_memory_class: None,
-        merge_queue: None,
     }
 }
 

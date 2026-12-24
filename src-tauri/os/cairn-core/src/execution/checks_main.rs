@@ -4962,7 +4962,7 @@ fn tree_order(chain: Option<&MainChain>, row: &CadenceRow) -> (usize, std::cmp::
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RowFilter<'a> {
     input_hash: Option<&'a str>,
     workspace_project: Option<&'a str>,
@@ -4976,25 +4976,6 @@ struct RowFilter<'a> {
     adopted_observations: Option<&'a [String]>,
     chain_only: bool,
     main_armed_only: bool,
-}
-
-impl Default for RowFilter<'_> {
-    fn default() -> Self {
-        Self {
-            input_hash: None,
-            workspace_project: None,
-            workspace_target: None,
-            workspace_completion: false,
-            executor_id: None,
-            excluding: None,
-            commit: None,
-            other_than_executor: None,
-            main_chain: None,
-            adopted_observations: None,
-            chain_only: false,
-            main_armed_only: false,
-        }
-    }
 }
 
 const CANDIDATE_SCAN: i64 = 64;

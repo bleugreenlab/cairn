@@ -11912,6 +11912,9 @@ pub struct LearnedResourceEstimate {
 /// Queue retirement does not move the number. The runner no longer originates
 /// merge-queue work or companion admissions. Supported executors still receive
 /// the same frames for remaining work and interpret their fields identically.
+///
+/// Removing unused runner imports and the stale call to the retired supervisor
+/// changes neither frame contents nor handling for any supported executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]

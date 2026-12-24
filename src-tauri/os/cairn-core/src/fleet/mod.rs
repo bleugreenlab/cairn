@@ -101,9 +101,9 @@ use cairn_common::executor_protocol::{
 use cairn_common::executor_protocol::{
     ExecutorMessage, ExecutorSelector, ObjectTransferCoordinate, PlacementDecision,
     PlacementOutcome, PlacementRejection, ProcessBatchItem, RemoteConnectionTransition,
-    RepositoryLocator, ResidencyAcquireRequest, ResidencyFailureKind, ResidencyFence,
-    ResidencyHolder, ResidencyOperation, ResidencyResult, ResidencyRuntimeConfig,
-    EXECUTOR_PROGRESS_FRESHNESS_MS, LOCAL_EXECUTOR_NAME, RESIDENCY_ACQUIRE_ATTEMPT_ID,
+    RepositoryLocator, ResidencyAcquireRequest, ResidencyFailureKind, ResidencyHolder,
+    ResidencyOperation, ResidencyResult, ResidencyRuntimeConfig, EXECUTOR_PROGRESS_FRESHNESS_MS,
+    LOCAL_EXECUTOR_NAME, RESIDENCY_ACQUIRE_ATTEMPT_ID,
 };
 use cairn_common::wire_vocabulary::CellAdmissionKind;
 #[cfg(test)]
@@ -149,7 +149,6 @@ pub(crate) use selection::PlacementStall;
 #[cfg(test)]
 use cairn_fleet::callback_sink::{BatchLink, RunnerContextExecutorBinding};
 use cairn_fleet::callback_sink::{RunnerCallbackContext, RunnerContextEntry};
-use cairn_fleet::candidate::HostedWork;
 #[cfg(test)]
 use cairn_fleet::candidate_survey::survey_candidates;
 #[cfg(test)]
