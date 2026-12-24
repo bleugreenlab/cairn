@@ -3733,6 +3733,34 @@ pub enum RunRequestResolution {
     Deleted,
 }
 
+pub async fn active_fenced_command_handles(
+    db: &LocalDb,
+    issue_uri: &str,
+    source_branch: &str,
+) -> DbResult<Vec<String>> {
+    let prefix = format!("{}/", issue_uri.to_ascii_lowercase());
+    db.query_all(
+        "SELECT r.id, r.number
+         FROM requests r JOIN request_attempts a ON a.id=r.current_attempt
+         WHERE r.kind='fenced_command'
+           AND r.state IN ('accepted','acting')
+           AND a.state IN ('accepted','acting') AND a.settled=0
+           AND substr(lower(json_extract(r.target,'$.node')),1,length(?1))=?1
+           AND json_extract(r.target,'$.branch')=?2
+         ORDER BY r.number, r.id",
+        params![prefix, source_branch],
+        |row| match row
+            .opt_i64(1)?
+            .and_then(|number| u64::try_from(number).ok())
+            .filter(|number| *number > 0)
+        {
+            Some(number) => Ok(cairn_uri::build_request_uri(number)),
+            None => Ok(format!("cairn://requests/{}", row.text(0)?)),
+        },
+    )
+    .await
+}
+
 pub async fn reconcile_run_request_resolution(
     db: &LocalDb,
     issue_uri: &str,

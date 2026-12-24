@@ -10,7 +10,8 @@ use cairn_core::merge_requests::context::resolve_merge_mr_context_for_job;
 use cairn_core::merge_requests::helpers::read_main_checkout_for_default_merge;
 use cairn_core::models::{MergeableState, PrState};
 use cairn_core::runs::batches::held::{blocking_rows, PrBarrier};
-use cairn_db::models::HumanBaseMergePolicyReadState;
+use cairn_core_base::storage::LocalDb;
+use cairn_db::{models::HumanBaseMergePolicyReadState, turso::params};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -266,6 +267,41 @@ fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
+async fn active_command_note(
+    owning_db: &LocalDb,
+    requests_db: &LocalDb,
+    issue_id: &str,
+    source_branch: &str,
+) -> cairn_core_base::storage::DbResult<Option<String>> {
+    let Some(issue_uri) = owning_db
+        .query_opt_text(
+            "SELECT 'cairn://p/' || p.key || '/' || i.number FROM issues i
+             JOIN projects p ON p.id=i.project_id WHERE i.id=?1",
+            params![issue_id],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let handles = cairn_db::storage::requests::active_fenced_command_handles(
+        requests_db,
+        &issue_uri,
+        source_branch,
+    )
+    .await?;
+    Ok(match handles.as_slice() {
+        [] => None,
+        [handle] => Some(format!(
+            "An approved command ({handle}) is still running on this branch; merging now won't wait for its result."
+        )),
+        many => Some(format!(
+            "{} approved commands ({}) are still running on this branch; merging now won't wait for their results.",
+            many.len(),
+            many.join(", ")
+        )),
+    })
+}
+
 pub async fn landing_readiness(
     orch: &Orchestrator,
     job_id: &str,
@@ -355,7 +391,7 @@ pub async fn landing_readiness(
         })),
     };
 
-    Ok(LandingReadiness {
+    let mut readiness = LandingReadiness {
         scope: Some(scope),
         ..assess(&ReadinessInputs {
             pull_request,
@@ -369,7 +405,14 @@ pub async fn landing_readiness(
                 head,
             }),
         })
-    })
+    };
+    if let Some(issue_id) = merge_context.issue_id.as_deref() {
+        match active_command_note(&db, &orch.db.local, issue_id, source).await {
+            Ok(note) => readiness.notes.extend(note),
+            Err(error) => log::warn!("Could not read active commands for {job_id}: {error}"),
+        }
+    }
+    Ok(readiness)
 }
 
 #[cfg(test)]
@@ -400,6 +443,81 @@ mod tests {
                 head: None,
             }),
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn approved_command_notes_follow_the_current_unsettled_attempts() {
+        use crate::actions::test_support::migrated_db;
+        let db = migrated_db().await;
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+                 VALUES ('p', 'default', 'P', 'projs', '/repo', 'main', 1, 1);
+             INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+                 VALUES ('i', 'p', 1, 'Issue', 'active', 1, 1);
+             INSERT INTO request_cohorts (id, workspace_id, kind, state, created_at, updated_at)
+                 VALUES ('accepted','default','fenced_command','accepted',1,1),
+                        ('acting','default','fenced_command','acting',1,1),
+                        ('settled','default','fenced_command','acting',1,1),
+                        ('declined','default','fenced_command','declined',1,1),
+                        ('other-issue','default','fenced_command','acting',1,1),
+                        ('other-branch','default','fenced_command','acting',1,1),
+                        ('other-kind','default','rebuild','acting',1,1);
+             INSERT INTO authorization_events
+                 (id,scope_key,place_kind,action,scope_json,summary,outcome,reason,principal_json,audience_json,workspace_id,decided_at)
+                 SELECT id,'test','test','test','{}','test','direct','test','{}','[]','default',1
+                 FROM request_cohorts;
+             INSERT INTO request_attempts
+                 (id,cohort_id,authorization_event_id,acceptance_json,state,updated_at,settled)
+                 SELECT id,id,id,'{}',CASE WHEN id='accepted' THEN 'accepted' ELSE 'acting' END,1,id='settled'
+                 FROM request_cohorts WHERE id!='declined';
+             INSERT INTO requests
+                 (id,workspace_id,kind,target,target_identity,cohort_id,state,created_at,updated_at,current_attempt,number)
+                 SELECT id,'default',kind,json_object(
+                     'node',CASE WHEN id='other-issue' THEN 'cairn://p/projs/10/1/builder' ELSE 'cairn://p/PROJS/1/1/builder' END,
+                     'branch',CASE WHEN id='other-branch' THEN 'other' ELSE 'source' END
+                 ),id,id,state,1,1,CASE WHEN id='declined' THEN NULL ELSE id END,rowid+10
+                 FROM request_cohorts;",
+        )
+        .await
+        .unwrap();
+
+        let note = || active_command_note(&db, &db, "i", "source");
+        let mut readiness = assess(&open_with(vec![]));
+        readiness.notes.extend(note().await.unwrap());
+        assert!(readiness.mergeable);
+        assert_eq!(readiness.notes, ["2 approved commands (cairn://requests/11, cairn://requests/12) are still running on this branch; merging now won't wait for their results."]);
+
+        for (id, handle) in [("accepted", "12"), ("acting", "11")] {
+            db.execute(
+                "UPDATE request_attempts SET settled=1 WHERE id=?1",
+                params![id],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                note().await.unwrap().unwrap(),
+                format!("An approved command (cairn://requests/{handle}) is still running on this branch; merging now won't wait for its result.")
+            );
+            db.execute(
+                "UPDATE request_attempts SET settled=0 WHERE id=?1",
+                params![id],
+            )
+            .await
+            .unwrap();
+        }
+        db.execute("UPDATE requests SET number=NULL WHERE id='acting'", ())
+            .await
+            .unwrap();
+        assert!(note()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("cairn://requests/acting"));
+
+        db.execute("UPDATE request_attempts SET settled=1", ())
+            .await
+            .unwrap();
+        assert_eq!(note().await.unwrap(), None);
     }
 
     #[test]
