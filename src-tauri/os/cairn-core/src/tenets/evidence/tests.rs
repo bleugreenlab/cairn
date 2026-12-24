@@ -382,6 +382,7 @@ fn fake_answers(questions: &[DecisionQuestion], verdicts: &Value) -> Vec<Decisio
                 .collect()
         };
         answers.push(DecisionAnswer::Choice {
+            legal_mass: None,
             name: question.name.clone(),
             measured_by,
             pick,
@@ -1703,6 +1704,7 @@ async fn the_decision_asks_valid_questions_and_parses_by_name() {
     );
 
     let choice = |name: &str, pick: &str| DecisionAnswer::Choice {
+        legal_mass: None,
         name: name.into(),
         measured_by: MeasuredBy::Native,
         pick: pick.into(),

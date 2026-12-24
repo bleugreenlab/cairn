@@ -209,12 +209,47 @@ fn probabilities(entries: &[(&str, f64)]) -> BTreeMap<String, f64> {
 }
 
 #[test]
+fn legal_mass_is_optional_for_each_answer_kind() {
+    for legal_mass in [None, Some(0.0), Some(0.75)] {
+        let mut answers = json!({
+            "predicate": {"type": "noul", "noul": 0.9},
+            "choice": {"type": "choice", "choice": "a"},
+            "score": {"type": "score", "score": 0.5}
+        });
+        if let Some(mass) = legal_mass {
+            for value in answers.as_object_mut().unwrap().values_mut() {
+                value["legal_mass"] = json!(mass);
+            }
+        }
+        let reply = read(&json!({"answers": answers}).to_string()).unwrap();
+        let [SystemOneAnswer::Noul {
+            legal_mass: noul, ..
+        }, SystemOneAnswer::Choice {
+            legal_mass: choice, ..
+        }, SystemOneAnswer::Score {
+            legal_mass: score, ..
+        }] = [
+            &reply.answers["predicate"],
+            &reply.answers["choice"],
+            &reply.answers["score"],
+        ]
+        else {
+            panic!("expected recognised answers: {:?}", reply.answers);
+        };
+        assert_eq!([*noul, *choice, *score], [legal_mass; 3]);
+    }
+}
+
+#[test]
 fn typesafes_documented_reply_decodes() {
     let reply = read(TYPESAFE_NOUL_REPLY).unwrap();
     assert_eq!(reply.model.as_deref(), Some("jev-latest"));
     assert_eq!(
         reply.answers["billing"],
-        SystemOneAnswer::Noul { noul: 0.98 }
+        SystemOneAnswer::Noul {
+            noul: 0.98,
+            legal_mass: None
+        }
     );
     assert_eq!(
         reply.usage,
@@ -234,6 +269,7 @@ fn openrouters_documented_reply_decodes_answer_for_answer() {
         reply.answers["team"],
         SystemOneAnswer::Choice {
             choice: "payments".into(),
+            legal_mass: None,
             confidence: Some(0.75),
             probabilities: probabilities(&[
                 ("account", 0.0),
@@ -247,11 +283,13 @@ fn openrouters_documented_reply_decodes_answer_for_answer() {
         confidence,
         probabilities: by_level,
         legend,
+        legal_mass,
     } = &reply.answers["urgency"]
     else {
         panic!("expected a score: {:?}", reply.answers["urgency"]);
     };
     assert_eq!(*score, 1.99);
+    assert_eq!(*legal_mass, None);
     assert_eq!(*confidence, Some(0.99));
     assert_eq!(
         by_level,
@@ -330,7 +368,13 @@ fn an_answer_of_no_recognised_shape_is_kept_verbatim_not_guessed() {
         reply.answers["half"],
         SystemOneAnswer::Unrecognised(json!({"type": "noul"}))
     );
-    assert_eq!(reply.answers["fine"], SystemOneAnswer::Noul { noul: 0.5 });
+    assert_eq!(
+        reply.answers["fine"],
+        SystemOneAnswer::Noul {
+            noul: 0.5,
+            legal_mass: None
+        }
+    );
 }
 
 #[test]
@@ -454,7 +498,10 @@ fn the_post_goes_to_the_endpoint_with_the_bearer_key_and_reads_the_reply() {
     let reply = post_systemone(&endpoint(url), body, Duration::from_secs(5)).unwrap();
     assert_eq!(
         reply.answers["is_bug"],
-        SystemOneAnswer::Noul { noul: 0.96 }
+        SystemOneAnswer::Noul {
+            noul: 0.96,
+            legal_mass: None
+        }
     );
     let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(
@@ -586,8 +633,20 @@ fn a_refused_question_is_dropped_and_the_rest_asked_again() {
     assert_eq!(asked(&requests[1]), ["a", "c"]);
     assert_eq!(requests[1]["model"], requests[0]["model"]);
     assert_eq!(requests[1]["state"], requests[0]["state"]);
-    assert_eq!(reply.answers["a"], SystemOneAnswer::Noul { noul: 0.7 });
-    assert_eq!(reply.answers["c"], SystemOneAnswer::Noul { noul: 0.7 });
+    assert_eq!(
+        reply.answers["a"],
+        SystemOneAnswer::Noul {
+            noul: 0.7,
+            legal_mass: None
+        }
+    );
+    assert_eq!(
+        reply.answers["c"],
+        SystemOneAnswer::Noul {
+            noul: 0.7,
+            legal_mass: None
+        }
+    );
     assert_eq!(
         reply.answers["b"],
         refused("OpenAI refused to answer question \"b\"")

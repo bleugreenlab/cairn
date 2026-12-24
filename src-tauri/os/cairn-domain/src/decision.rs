@@ -308,6 +308,8 @@ pub enum DecisionAnswer {
     Choice {
         name: String,
         measured_by: MeasuredBy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legal_mass: Option<f64>,
         pick: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confidence: Option<f64>,
@@ -318,12 +320,16 @@ pub enum DecisionAnswer {
     Predicate {
         name: String,
         measured_by: MeasuredBy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legal_mass: Option<f64>,
         probability_yes: f64,
     },
     #[serde(rename_all = "camelCase")]
     Score {
         name: String,
         measured_by: MeasuredBy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legal_mass: Option<f64>,
         score: f64,
         pick: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,6 +347,15 @@ pub enum DecisionAnswer {
 }
 
 impl DecisionAnswer {
+    pub fn legal_mass(&self) -> Option<f64> {
+        match self {
+            Self::Choice { legal_mass, .. }
+            | Self::Predicate { legal_mass, .. }
+            | Self::Score { legal_mass, .. } => *legal_mass,
+            Self::Refusal { .. } => None,
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Choice { name, .. }
@@ -795,11 +810,33 @@ mod tests {
         assert!(back.is_refusal());
         assert_eq!(back.pick(), None);
         assert_eq!(back.confidence(), None);
+        assert_eq!(back.legal_mass(), None);
+    }
+
+    #[test]
+    fn legal_mass_round_trips_only_when_present() {
+        let legacy = [
+            json!({"type": "choice", "name": "q", "measuredBy": "native", "pick": "a"}),
+            json!({"type": "predicate", "name": "q", "measuredBy": "native", "probabilityYes": 0.7}),
+            json!({"type": "score", "name": "q", "measuredBy": "native", "score": 0.5, "pick": "low"}),
+        ];
+        for payload in legacy {
+            for legal_mass in [None, Some(0.0), Some(0.75)] {
+                let mut payload = payload.clone();
+                if let Some(legal_mass) = legal_mass {
+                    payload["legalMass"] = json!(legal_mass);
+                }
+                let answer: DecisionAnswer = serde_json::from_value(payload.clone()).unwrap();
+                assert_eq!(answer.legal_mass(), legal_mass);
+                assert_eq!(serde_json::to_value(answer).unwrap(), payload);
+            }
+        }
     }
 
     #[test]
     fn a_predicate_picks_by_its_probability_of_yes() {
         let answer = DecisionAnswer::Predicate {
+            legal_mass: None,
             name: "urgent".into(),
             measured_by: MeasuredBy::Logprobs,
             probability_yes: 0.2,
@@ -854,6 +891,7 @@ mod tests {
 
     fn choice(pick: &str, confidence: Option<f64>, measured_by: MeasuredBy) -> DecisionAnswer {
         DecisionAnswer::Choice {
+            legal_mass: None,
             name: "route".into(),
             measured_by,
             pick: pick.into(),
@@ -921,6 +959,7 @@ mod tests {
 
     fn spread(pick: &str, probabilities: &[(&str, f64)]) -> DecisionAnswer {
         DecisionAnswer::Choice {
+            legal_mass: None,
             name: "thread".into(),
             measured_by: MeasuredBy::Native,
             pick: pick.into(),

@@ -347,6 +347,7 @@ fn decided(answer: DecisionAnswer) -> Decision {
 
 fn picked(port: &str) -> Decision {
     decided(DecisionAnswer::Choice {
+        legal_mass: None,
         name: PORT_QUESTION_NAME.into(),
         measured_by: MeasuredBy::Native,
         pick: port.into(),

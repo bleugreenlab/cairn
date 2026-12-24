@@ -54,14 +54,17 @@ impl From<SystemOneUsageWire> for SystemOneUsage {
 pub enum SystemOneAnswer {
     Noul {
         noul: f64,
+        legal_mass: Option<f64>,
     },
     Choice {
         choice: String,
+        legal_mass: Option<f64>,
         confidence: Option<f64>,
         probabilities: BTreeMap<String, f64>,
     },
     Score {
         score: f64,
+        legal_mass: Option<f64>,
         confidence: Option<f64>,
         probabilities: BTreeMap<String, f64>,
         legend: BTreeMap<String, Value>,
@@ -77,9 +80,13 @@ pub enum SystemOneAnswer {
 enum Recognised {
     Noul {
         noul: f64,
+        #[serde(default)]
+        legal_mass: Option<f64>,
     },
     Choice {
         choice: String,
+        #[serde(default)]
+        legal_mass: Option<f64>,
         #[serde(default)]
         confidence: Option<f64>,
         #[serde(default)]
@@ -87,6 +94,8 @@ enum Recognised {
     },
     Score {
         score: f64,
+        #[serde(default)]
+        legal_mass: Option<f64>,
         #[serde(default)]
         confidence: Option<f64>,
         #[serde(default)]
@@ -100,23 +109,27 @@ impl<'de> Deserialize<'de> for SystemOneAnswer {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
         Ok(match Recognised::deserialize(&value) {
-            Ok(Recognised::Noul { noul }) => Self::Noul { noul },
+            Ok(Recognised::Noul { noul, legal_mass }) => Self::Noul { noul, legal_mass },
             Ok(Recognised::Choice {
                 choice,
+                legal_mass,
                 confidence,
                 probabilities,
             }) => Self::Choice {
                 choice,
+                legal_mass,
                 confidence,
                 probabilities,
             },
             Ok(Recognised::Score {
                 score,
+                legal_mass,
                 confidence,
                 probabilities,
                 legend,
             }) => Self::Score {
                 score,
+                legal_mass,
                 confidence,
                 probabilities,
                 legend,

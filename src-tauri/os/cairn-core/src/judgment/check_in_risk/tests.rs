@@ -404,6 +404,7 @@ async fn zdr_enforcement_native_and_logprobs_and_fail_open_on_unreachable_model(
             model: "liquid/d1.3-ultra".to_string(),
             answers: vec![
                 DecisionAnswer::Choice {
+                    legal_mass: None,
                     name: "compile".to_string(),
                     measured_by,
                     pick: "yes".to_string(),
@@ -420,6 +421,7 @@ async fn zdr_enforcement_native_and_logprobs_and_fail_open_on_unreachable_model(
                     ],
                 },
                 DecisionAnswer::Choice {
+                    legal_mass: None,
                     name: "lint".to_string(),
                     measured_by,
                     pick: "no".to_string(),
@@ -436,6 +438,7 @@ async fn zdr_enforcement_native_and_logprobs_and_fail_open_on_unreachable_model(
                     ],
                 },
                 DecisionAnswer::Choice {
+                    legal_mass: None,
                     name: "test_logic".to_string(),
                     measured_by,
                     pick: "no".to_string(),

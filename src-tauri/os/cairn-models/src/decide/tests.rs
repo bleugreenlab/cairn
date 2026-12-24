@@ -187,6 +187,10 @@ fn native_answers_keep_their_probabilities_and_say_how_they_were_measured() {
         score("urgency", &["low", "medium", "high"]),
     ];
     let decision = decide(&complete, call(&route, &questions)).unwrap();
+    assert!(decision
+        .answers
+        .iter()
+        .all(|answer| answer.legal_mass().is_none()));
 
     assert_eq!(decision.provider, "custom:acc_gateway");
     assert_eq!(decision.model, "openai/gpt-6-luna-decisions");
@@ -295,6 +299,7 @@ fn systemone_answers_are_matched_by_name_and_keep_confidence_and_cost() {
     assert_eq!(
         decision.answers[2],
         DecisionAnswer::Predicate {
+            legal_mass: None,
             name: "is_bug".into(),
             measured_by: MeasuredBy::Native,
             probability_yes: 0.96,
@@ -316,6 +321,39 @@ fn systemone_answers_are_matched_by_name_and_keep_confidence_and_cost() {
         body["questions"]["urgency"]["criteria"],
         json!(["later", "this week", "now"])
     );
+}
+
+#[test]
+fn systemone_preserves_valid_legal_mass_without_using_it_as_confidence() {
+    let route = systemone_route();
+    let questions = [
+        predicate("urgent"),
+        choice("team", &["payments", "frontend"]),
+        score("severity", &["low", "high"]),
+    ];
+    for (mass, expected) in [
+        (0.0, Some(0.0)),
+        (0.75, Some(0.75)),
+        (1.0, Some(1.0)),
+        (-0.1, None),
+        (1.1, None),
+    ] {
+        let complete = Scripted::answering(vec![systemone_reply(json!({
+            "answers": {
+                "urgent": {"type": "noul", "noul": 0.9, "legal_mass": mass},
+                "team": {"type": "choice", "choice": "payments", "confidence": 0.5, "legal_mass": mass},
+                "severity": {"type": "score", "score": 0.8, "legal_mass": mass}
+            }
+        }))]);
+        let decision = decide(&complete, call(&route, &questions)).unwrap();
+        assert!(decision
+            .answers
+            .iter()
+            .all(|answer| answer.legal_mass() == expected));
+        assert_eq!(decision.answers[0].pick(), Some("yes"));
+        assert_eq!(decision.answers[1].confidence(), Some(0.5));
+        assert_eq!(decision.answers[2].pick(), Some("high"));
+    }
 }
 
 #[test]
@@ -422,7 +460,13 @@ fn a_systemone_question_the_gateway_refused_is_a_refusal_with_its_sentence() {
                     reason: r#"OpenAI refused to answer question "declined""#.into(),
                 },
             ),
-            ("fine".to_string(), SystemOneAnswer::Noul { noul: 0.8 }),
+            (
+                "fine".to_string(),
+                SystemOneAnswer::Noul {
+                    noul: 0.8,
+                    legal_mass: None,
+                },
+            ),
         ]
         .into(),
         usage: None,
@@ -617,6 +661,8 @@ fn logprobs_answers_renormalize_the_label_mass_of_a_vllm_reply() {
     assert_eq!(pick, "shipping");
     let b = (-0.06122_f64).exp() + (-7.1083_f64).exp();
     let a = (-2.8541_f64).exp() + (-10.002_f64).exp();
+    assert!(a + b < 1.0);
+    assert!((decision.answers[0].legal_mass().unwrap() - (a + b)).abs() < 1e-12);
     let shipping = b / (a + b);
     assert!((probabilities[1].probability - shipping).abs() < 1e-12);
     assert!((confidence.unwrap() - (2.0 * shipping - 1.0)).abs() < 1e-12);
@@ -776,6 +822,8 @@ fn logprobs_measure_predicates_and_scores_one_request_per_question() {
     };
     let yes = (-0.2_f64).exp() + (-3.0_f64).exp();
     let no = (-2.0_f64).exp();
+    assert!(yes + no > 1.0);
+    assert_eq!(decision.answers[0].legal_mass(), Some(1.0));
     assert!((probability_yes - yes / (yes + no)).abs() < 1e-12);
     assert_eq!(*measured_by, MeasuredBy::Logprobs);
 
@@ -785,6 +833,7 @@ fn logprobs_measure_predicates_and_scores_one_request_per_question() {
     assert_eq!(pick, "high");
     let c = (-0.1_f64).exp();
     let b = (-2.5_f64).exp();
+    assert!((decision.answers[1].legal_mass().unwrap() - (b + c)).abs() < 1e-12);
     assert!((score - (b + 2.0 * c) / (b + c)).abs() < 1e-12);
 }
 

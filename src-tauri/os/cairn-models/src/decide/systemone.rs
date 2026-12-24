@@ -39,6 +39,10 @@ fn refusal(question: &DecisionQuestion, reason: String, measured_by: MeasuredBy)
     }
 }
 
+fn valid_legal_mass(legal_mass: Option<f64>) -> Option<f64> {
+    legal_mass.filter(|mass| (0.0..=1.0).contains(mass))
+}
+
 fn answer(
     question: &DecisionQuestion,
     answer: Option<SystemOneAnswer>,
@@ -59,8 +63,9 @@ fn answer(
             format!("it was answered in no shape Cairn recognises: {value}"),
             measured_by,
         )),
-        (QuestionKind::Predicate, SystemOneAnswer::Noul { noul }) => {
+        (QuestionKind::Predicate, SystemOneAnswer::Noul { noul, legal_mass }) => {
             Ok(DecisionAnswer::Predicate {
+                legal_mass: valid_legal_mass(legal_mass),
                 name,
                 measured_by,
                 probability_yes: noul,
@@ -70,6 +75,7 @@ fn answer(
             QuestionKind::Choice { options, .. },
             SystemOneAnswer::Choice {
                 choice,
+                legal_mass,
                 confidence,
                 probabilities,
             },
@@ -80,16 +86,26 @@ fn answer(
             confidence,
             probabilities,
             measured_by,
+            legal_mass,
         ),
         (
             QuestionKind::Score { levels },
             SystemOneAnswer::Score {
                 score,
+                legal_mass,
                 confidence,
                 probabilities,
                 ..
             },
-        ) => score_answer(name, levels, score, confidence, probabilities, measured_by),
+        ) => score_answer(
+            name,
+            levels,
+            score,
+            confidence,
+            probabilities,
+            measured_by,
+            legal_mass,
+        ),
         (kind, answer) => Err(invalid(format!(
             "'{name}' is a {} question but was answered as {answer:?}",
             match kind {
@@ -108,6 +124,7 @@ fn choice_answer(
     confidence: Option<f64>,
     probabilities: BTreeMap<String, f64>,
     measured_by: MeasuredBy,
+    legal_mass: Option<f64>,
 ) -> Result<DecisionAnswer, DecideError> {
     let declared = |value: &str| options.iter().any(|option| option.value == value);
     if !declared(&pick) {
@@ -138,6 +155,7 @@ fn choice_answer(
             .map(|entry| choice_confidence(entry.probability, options.len()))
     });
     Ok(DecisionAnswer::Choice {
+        legal_mass: valid_legal_mass(legal_mass),
         name,
         measured_by,
         pick,
@@ -153,6 +171,7 @@ fn score_answer(
     confidence: Option<f64>,
     probabilities: BTreeMap<String, f64>,
     measured_by: MeasuredBy,
+    legal_mass: Option<f64>,
 ) -> Result<DecisionAnswer, DecideError> {
     let mut by_level: Vec<Option<f64>> = vec![None; levels.len()];
     for (key, probability) in probabilities {
@@ -193,6 +212,7 @@ fn score_answer(
         })
         .collect();
     Ok(DecisionAnswer::Score {
+        legal_mass: valid_legal_mass(legal_mass),
         name,
         measured_by,
         score,

@@ -128,9 +128,10 @@ impl<'a> Ask<'a> {
         let name = self.question.name.clone();
         let measured_by = MeasuredBy::Logprobs;
         let total: f64 = mass.iter().sum();
-        if total <= 0.0 {
+        if !total.is_finite() || total <= 0.0 {
             return Err(not_answering());
         }
+        let legal_mass = Some(total.clamp(0.0, 1.0));
         let normalized: Vec<f64> = mass.iter().map(|mass| mass / total).collect();
         let values = self.question.answer_values();
         let probabilities: Vec<OptionProbability> = values
@@ -145,11 +146,13 @@ impl<'a> Ask<'a> {
         let best_probability = normalized[best];
         Ok(match &self.question.kind {
             QuestionKind::Predicate => DecisionAnswer::Predicate {
+                legal_mass,
                 name,
                 measured_by,
                 probability_yes: probabilities[0].probability,
             },
             QuestionKind::Choice { .. } => DecisionAnswer::Choice {
+                legal_mass,
                 name,
                 measured_by,
                 pick: probabilities[best].value.clone(),
@@ -157,6 +160,7 @@ impl<'a> Ask<'a> {
                 probabilities,
             },
             QuestionKind::Score { .. } => DecisionAnswer::Score {
+                legal_mass,
                 name,
                 measured_by,
                 score: probabilities

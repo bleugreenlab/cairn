@@ -74,6 +74,7 @@ pub(super) fn answers(
                 }),
                 (QuestionKind::Predicate, WireAnswer::Predicate { probability, .. }) => {
                     Ok(DecisionAnswer::Predicate {
+                        legal_mass: None,
                         name,
                         measured_by,
                         probability_yes: probability,
@@ -108,6 +109,7 @@ pub(super) fn answers(
                             .map(|entry| choice_confidence(entry.probability, options.len()))
                     });
                     Ok(DecisionAnswer::Choice {
+                        legal_mass: None,
                         name,
                         measured_by,
                         pick,
@@ -167,6 +169,7 @@ pub(super) fn answers(
                         }
                     };
                     Ok(DecisionAnswer::Score {
+                        legal_mass: None,
                         name,
                         measured_by,
                         score,

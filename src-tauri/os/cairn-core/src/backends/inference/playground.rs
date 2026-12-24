@@ -200,7 +200,7 @@ fn decision_shown(
     reply: &SystemOneResponse,
 ) -> Result<DecisionShown, String> {
     let shown = match reply.answers.get(QUESTION) {
-        Some(SystemOneAnswer::Noul { noul }) => vec![
+        Some(SystemOneAnswer::Noul { noul, .. }) => vec![
             OptionShown {
                 label: "yes".into(),
                 p: *noul,

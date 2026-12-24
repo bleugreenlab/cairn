@@ -760,6 +760,7 @@ mod tests {
         confidence: f64,
     ) -> Result<Decision, DecisionFailure> {
         answered(DecisionAnswer::Choice {
+            legal_mass: None,
             name: "thread".into(),
             measured_by: MeasuredBy::Native,
             pick: "devops".into(),
@@ -910,6 +911,7 @@ mod tests {
             (
                 predicate,
                 DecisionAnswer::Predicate {
+                    legal_mass: None,
                     name: "q".into(),
                     measured_by: MeasuredBy::Logprobs,
                     probability_yes: 0.8,
@@ -919,6 +921,7 @@ mod tests {
             (
                 score,
                 DecisionAnswer::Score {
+                    legal_mass: None,
                     name: "q".into(),
                     measured_by: MeasuredBy::Native,
                     score: 1.0,
@@ -953,6 +956,7 @@ mod tests {
         }
         let asked = node(question, Some(0.6));
         let result = answered(DecisionAnswer::Choice {
+            legal_mass: None,
             name: "target".into(),
             measured_by: MeasuredBy::Native,
             pick: "cairn://p/cairn/34".into(),
@@ -1000,6 +1004,7 @@ mod tests {
     fn below_threshold_refused_and_failed_are_named_outcomes_with_no_picks() {
         let asked = node(listed("q", &["a", "b"]), Some(0.9));
         let low = answered(DecisionAnswer::Choice {
+            legal_mass: None,
             name: "q".into(),
             measured_by: MeasuredBy::Native,
             pick: "a".into(),

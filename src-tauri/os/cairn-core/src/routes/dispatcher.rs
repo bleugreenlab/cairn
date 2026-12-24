@@ -1878,6 +1878,7 @@ mod tests {
 
     fn target_choice(pick: &str, confidence: f64) -> crate::models::decision::DecisionAnswer {
         crate::models::decision::DecisionAnswer::Choice {
+            legal_mass: None,
             name: "target".into(),
             measured_by: crate::models::decision::MeasuredBy::Native,
             pick: pick.into(),
@@ -2806,6 +2807,7 @@ mod tests {
         };
         let choice = |confidence, probability| {
             answered(DecisionAnswer::Choice {
+                legal_mass: None,
                 name: "thread".into(),
                 measured_by: MeasuredBy::Native,
                 pick: "devops".into(),
