@@ -1597,9 +1597,8 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
                            created_at, updated_at)
            VALUES ('review-run', '{REVIEWER}', '{ISSUE}', '{project}', 'review-session', 'live', 'fresh', 20, 20);
          INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
-           VALUES ('review-turn-1', 'review-session', 'review-run', '{REVIEWER}', 1, 'complete', 'initial', 20, 20),
-                  ('review-turn-2', 'review-session', NULL, '{REVIEWER}', 2, 'pending', 'resume', 21, 21);
-         UPDATE jobs SET status = 'running', current_session_id = 'review-session',
+           VALUES ('review-turn-1', 'review-session', 'review-run', '{REVIEWER}', 1, 'complete', 'initial', 20, 20);
+         UPDATE jobs SET status = 'idle', current_session_id = 'review-session',
                          current_turn_id = 'review-turn-1' WHERE id = '{REVIEWER}';",
         project = f.project_id,
     ))
@@ -1651,6 +1650,18 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
     assert!(direct.contains("Sent direct message"), "{direct}");
     assert_eq!(round().await, 2);
 
+    // WHY: The fixture, not a background nudge, starts round two. A nudge sees
+    // either the closed session or the running turn, neither of which it can resume.
+    f.db.execute_script(format!(
+        "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason,
+                            created_at, started_at, updated_at)
+           VALUES ('review-turn-2', 'review-session', 'review-run', '{REVIEWER}', 2, 'running',
+                   'resume', 21, 21, 21);
+         UPDATE jobs SET status = 'running', current_turn_id = 'review-turn-2' WHERE id = '{REVIEWER}';
+         UPDATE sessions SET status = 'open' WHERE id = 'review-session';"
+    ))
+    .await
+    .unwrap();
     cairn_core::artifacts::anchor_review_at_turn_start(&orch, &f.db, "review-turn-2")
         .await
         .unwrap();
@@ -1707,12 +1718,6 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
         "verdict": "changes_requested",
         "findings": [{"summary": "Another gap", "detail": "Cover non-empty inputs too"}]
     }))
-    .await
-    .unwrap();
-    f.db.execute(
-        "UPDATE jobs SET rounds_allowed = 2 WHERE id = ?1",
-        (REVIEWER,),
-    )
     .await
     .unwrap();
     let h3 = f.commit(&orch, "feature.txt", "h3\n").await;

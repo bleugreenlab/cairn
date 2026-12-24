@@ -55,6 +55,7 @@ nodes:
   position: 60@730
   config:
     agent: pr-review
+    rounds: 2
     branchMode: inherit
     constraints:
       sameBandAs: lead-1
