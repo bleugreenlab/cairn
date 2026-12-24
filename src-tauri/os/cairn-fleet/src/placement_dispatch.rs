@@ -2798,8 +2798,19 @@ pub fn horizon_outcome(
     request: &CellRequest,
     rejected: &[PlacementRejection],
 ) -> CellOutcome {
+    horizon_outcome_with_budget(connections, unattached, request, rejected, None)
+}
+
+fn horizon_outcome_with_budget(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    unattached: &[EnrolledRemote],
+    request: &CellRequest,
+    rejected: &[PlacementRejection],
+    wait_horizon: Option<crate::placement_record::WaitHorizon>,
+) -> CellOutcome {
     crate::placement_record::horizon_outcome(
         request,
+        wait_horizon,
         rejected,
         |id, selector| {
             connections
@@ -3705,7 +3716,16 @@ impl<H> FleetRuntime<H> {
             &rejected,
             unix_time_ms(),
         );
-        let outcome = horizon_outcome(&connections, &unattached, request, &rejected);
+        let wait_horizon = entry_id
+            .and_then(|id| self.queue.with_entry(id, |entry| entry.wait_horizon))
+            .flatten();
+        let outcome = horizon_outcome_with_budget(
+            &connections,
+            &unattached,
+            request,
+            &rejected,
+            wait_horizon,
+        );
         if let CellOutcome::Unavailable { diagnostic, .. } = &outcome {
             let mut decision = crate::placement_record::placement_decision(
                 request,
@@ -4007,6 +4027,100 @@ impl<H> FleetRuntime<H> {
 mod tests {
     use crate::testing::{fleet_entry, place, targeted_request};
     use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
+
+    #[test]
+    fn horizon_refusals_report_the_budget_in_each_placement_branch() {
+        use super::*;
+        use crate::placement_record::WaitHorizon;
+
+        let mut request = targeted_request("linux");
+        request.waiting_since_unix_ms = 10_000;
+        request.wait_horizon_unix_ms = 73_600;
+        request.timeout_ms = 500;
+        let decline = PlacementRejection {
+            executor_id: "local".into(),
+            executor_name: "local".into(),
+            reason: PlacementRejectionReason::WaitingForRoom {
+                account: "the room was occupied".into(),
+            },
+            unreadable_memory: Vec::new(),
+            drain_blockers: Vec::new(),
+            prediction: None,
+        };
+        for (targeted, verdict, declines, branch) in [
+            (true, false, false, "satisfying"),
+            (false, true, false, "platform(s)"),
+            (false, false, true, "Waited on:"),
+            (false, false, false, "no executor became usable"),
+        ] {
+            request.pinned_executor_id = targeted.then(|| "local".into());
+            request.executor = None;
+            request.verdict_platforms = if verdict {
+                vec!["linux".into()]
+            } else {
+                Vec::new()
+            };
+            let rejected = if declines {
+                std::slice::from_ref(&decline)
+            } else {
+                &[]
+            };
+            for (ms, duration) in [(3_600, "3.6s"), (900, "900ms")] {
+                let CellOutcome::Unavailable { diagnostic, .. } = horizon_outcome_with_budget(
+                    &HashMap::new(),
+                    &[],
+                    &request,
+                    rejected,
+                    Some(WaitHorizon::DeclaredTimeout(ms)),
+                ) else {
+                    panic!("expected a placement refusal");
+                };
+                assert!(diagnostic.contains(branch), "{diagnostic}");
+                assert!(diagnostic.contains(duration), "{diagnostic}");
+                assert!(
+                    diagnostic.contains(&format!("timeout: {ms} ms")),
+                    "{diagnostic}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn horizon_refusals_only_infer_finite_budgets_and_never_use_the_process_timeout() {
+        use super::*;
+
+        let mut request = targeted_request("linux");
+        request.timeout_ms = 900;
+        for (since, deadline, duration) in [
+            (100, 30_100, Some("30s")),
+            (100, 900_100, Some("15m")),
+            (100, 21_600_100, Some("6h")),
+            (0, 30_000, None),
+            (100, u64::MAX, None),
+            (100, 99, None),
+        ] {
+            request.waiting_since_unix_ms = since;
+            request.wait_horizon_unix_ms = deadline;
+            let CellOutcome::Unavailable { diagnostic, .. } =
+                horizon_outcome(&HashMap::new(), &[], &request, &[])
+            else {
+                panic!("expected a placement refusal");
+            };
+            assert!(!diagnostic.contains("timeout"), "{diagnostic}");
+            assert!(!diagnostic.contains("900ms"), "{diagnostic}");
+            if let Some(duration) = duration {
+                assert!(
+                    diagnostic.contains(&format!("wait horizon ({duration})")),
+                    "{diagnostic}"
+                );
+            } else {
+                assert!(
+                    diagnostic.contains("before this request's wait horizon."),
+                    "{diagnostic}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn an_assignment_delivered_before_a_strike_is_not_offered_into_its_cooldown() {

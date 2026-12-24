@@ -3695,11 +3695,12 @@ impl<H> FleetRuntime<H> {
         request: &cairn_common::executor_protocol::CellRequest,
         batch: Option<&cairn_common::executor_protocol::ProcessBatch>,
         seat: crate::seat::Seat,
+        wait_horizon: Option<crate::placement_record::WaitHorizon>,
     ) -> Option<(queue::EntryId, oneshot::Receiver<CellOutcome>)> {
         use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
         let enqueued = self
             .queue
-            .enqueue(
+            .enqueue_with_horizon(
                 queue::NewEntry {
                     request: request.clone(),
                     admission_kind: CellAdmissionKind::Command,
@@ -3709,6 +3710,7 @@ impl<H> FleetRuntime<H> {
                     seat,
                 },
                 unix_time_ms(),
+                wait_horizon,
             )
             .ok()?;
         self.preparing_leaders
@@ -5024,6 +5026,7 @@ impl<H> FleetRuntime<H> {
             db,
             cell_client_env,
             placement_policy: _,
+            wait_horizon,
             source_store,
             batch_compile_closures: _,
         } = prepared;
@@ -5043,7 +5046,9 @@ impl<H> FleetRuntime<H> {
         let batch_items_share_the_machine = plan.parallel_width > 1;
         let profile_identity = request.command_resource_identity.clone();
         let seat = join_host.seat(&key);
-        let Some((entry_id, rx)) = self.enqueue_command(&request, batch.as_ref(), seat) else {
+        let Some((entry_id, rx)) =
+            self.enqueue_command(&request, batch.as_ref(), seat, wait_horizon)
+        else {
             return executor_unavailable("duplicate cell request identity".into()).into();
         };
         let mut guard = EntryDropGuard {

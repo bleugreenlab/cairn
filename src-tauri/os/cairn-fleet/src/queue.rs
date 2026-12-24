@@ -111,6 +111,7 @@ pub struct QueueEntry {
     pub hosted_work: Option<HostedWork>,
     pub requesting_job_id: Option<String>,
     pub horizon_unix_ms: u64,
+    pub(crate) wait_horizon: Option<crate::placement_record::WaitHorizon>,
     queued_at_unix_ms: u64,
     sequence: u64,
     seat: Seat,
@@ -640,6 +641,15 @@ impl ExecutionQueue {
         new: NewEntry,
         now_unix_ms: u64,
     ) -> Result<(EntryId, oneshot::Receiver<CellOutcome>), DuplicateLiveEntry> {
+        self.enqueue_with_horizon(new, now_unix_ms, None)
+    }
+
+    pub(crate) fn enqueue_with_horizon(
+        &self,
+        new: NewEntry,
+        now_unix_ms: u64,
+        wait_horizon: Option<crate::placement_record::WaitHorizon>,
+    ) -> Result<(EntryId, oneshot::Receiver<CellOutcome>), DuplicateLiveEntry> {
         let identity = (
             new.request.request_id.clone(),
             new.request.attempt_id.clone(),
@@ -655,6 +665,7 @@ impl ExecutionQueue {
         let mut entry = QueueEntry {
             id: id.clone(),
             horizon_unix_ms: new.request.wait_horizon_unix_ms,
+            wait_horizon,
             queued_at_unix_ms: match new.request.waiting_since_unix_ms {
                 0 => now_unix_ms,
                 stated => stated.min(now_unix_ms),

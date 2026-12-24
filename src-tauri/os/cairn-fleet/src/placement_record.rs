@@ -269,13 +269,57 @@ pub fn describe_drain_blockers<'a>(rows: impl Iterator<Item = &'a PlacementRejec
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitHorizon {
+    Budget(u64),
+    DeclaredTimeout(u64),
+}
+
+impl WaitHorizon {
+    pub fn describe(self) -> String {
+        let ms = match self {
+            Self::Budget(ms) | Self::DeclaredTimeout(ms) => ms,
+        };
+        let duration = if ms < 1_000 {
+            format!("{ms}ms")
+        } else if ms.is_multiple_of(3_600_000) {
+            format!("{}h", ms / 3_600_000)
+        } else if ms.is_multiple_of(60_000) {
+            format!("{}m", ms / 60_000)
+        } else if ms.is_multiple_of(1_000) {
+            format!("{}s", ms / 1_000)
+        } else {
+            let fractional = format!("{:03}", ms % 1_000);
+            format!("{}.{}s", ms / 1_000, fractional.trim_end_matches('0'))
+        };
+        match self {
+            Self::Budget(_) => duration,
+            Self::DeclaredTimeout(_) => format!("{duration}, from timeout: {ms} ms"),
+        }
+    }
+
+    pub fn from_request(request: &CellRequest) -> Option<Self> {
+        if request.waiting_since_unix_ms == 0 || request.wait_horizon_unix_ms == u64::MAX {
+            return None;
+        }
+        request
+            .wait_horizon_unix_ms
+            .checked_sub(request.waiting_since_unix_ms)
+            .map(Self::Budget)
+    }
+}
+
 pub fn horizon_outcome(
     request: &CellRequest,
+    wait_horizon: Option<WaitHorizon>,
     rejected: &[PlacementRejection],
     matches_attached: impl Fn(&str, &ExecutorSelector) -> Option<bool>,
     known_inventory: impl FnOnce() -> String,
     absent_inventory: impl FnOnce() -> String,
 ) -> CellOutcome {
+    let horizon = wait_horizon
+        .or_else(|| WaitHorizon::from_request(request))
+        .map_or_else(String::new, |budget| format!(" ({})", budget.describe()));
     let targeted = request.pinned_executor_id.is_some()
         || request
             .executor
@@ -310,7 +354,7 @@ pub fn horizon_outcome(
             _ => "cairn://executors".to_string(),
         };
         format!(
-            "no executor satisfying {target} became usable before this request's wait horizon{account}{} Read {live} for live state.",
+            "no executor satisfying {target} became usable before this request's wait horizon{horizon}{account}{} Read {live} for live state.",
             describe_drain_blockers(bearing.iter().copied())
         )
     } else {
@@ -326,15 +370,15 @@ pub fn horizon_outcome(
         );
         if !request.verdict_platforms.is_empty() {
             format!(
-                "no executor on {} — the platform(s) this verdict counts from — became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state.",
+                "no executor on {} — the platform(s) this verdict counts from — became usable before this request's wait horizon{horizon}. Known executors: {inventory}.{declines} Read cairn://executors for live state.",
                 request.verdict_platforms.join(", ")
             )
         } else if !declines.is_empty() {
             format!(
-                "no executor became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state."
+                "no executor became usable before this request's wait horizon{horizon}. Known executors: {inventory}.{declines} Read cairn://executors for live state."
             )
         } else {
-            "no executor became usable before this request's wait horizon".to_string()
+            format!("no executor became usable before this request's wait horizon{horizon}")
         }
     };
     let outside = outside_target(&RequestTarget::of(request), rejected, matches_attached);

@@ -89,6 +89,7 @@ use types::RunPayload;
 use cairn_core::internal::callback::answer_timeline::{self, AnswerOutcome};
 use cairn_core::internal::orchestrator::acquire_store_lock;
 use cairn_core_base::storage::RowExt;
+use cairn_fleet::placement_record::WaitHorizon;
 use cairn_platform::stack::off_frame;
 
 async fn run_transcript_event_uri(
@@ -1662,20 +1663,22 @@ fn append_timeout_summary(reply: String, summary: &str) -> String {
     serde_json::to_string(&envelope).expect("run envelope serializes")
 }
 
-fn batch_ceiling_horizon_unix_ms() -> u64 {
-    cairn_fleet::unix_time_ms().saturating_add(RUN_BATCH_CEILING.as_millis() as u64)
+fn batch_ceiling_horizon_unix_ms(now: u64) -> u64 {
+    now.saturating_add(RUN_BATCH_CEILING.as_millis() as u64)
 }
 
-fn room_wait_horizon_unix_ms(
+fn room_wait_horizon(
+    now: u64,
     budget: Option<std::time::Duration>,
     ceiling_horizon_unix_ms: u64,
-) -> u64 {
-    match budget {
-        Some(budget) => cairn_fleet::unix_time_ms()
-            .saturating_add(budget.as_millis() as u64)
-            .min(ceiling_horizon_unix_ms),
-        None => ceiling_horizon_unix_ms,
+) -> (u64, Option<WaitHorizon>) {
+    if let Some(ms) = budget.map(|budget| budget.as_millis() as u64) {
+        let declared_horizon = now.saturating_add(ms);
+        if declared_horizon < ceiling_horizon_unix_ms {
+            return (declared_horizon, Some(WaitHorizon::DeclaredTimeout(ms)));
+        }
     }
+    (ceiling_horizon_unix_ms, None)
 }
 
 fn apply_run_item_timeouts(resolved: &mut [(String, Result<RunSpec, String>)]) {
@@ -3340,7 +3343,8 @@ async fn prepare_and_run_batch(
         if let Some((repository, base_commit, relative_cwd, mutation_policy)) = slot_target {
             let project_id = repository.project_id().to_string();
             let (command, command_class) = build_slot_command_parts(&resolved);
-            let ceiling_horizon_unix_ms = batch_ceiling_horizon_unix_ms();
+            let waiting_since_unix_ms = cairn_fleet::unix_time_ms();
+            let ceiling_horizon_unix_ms = batch_ceiling_horizon_unix_ms(waiting_since_unix_ms);
             let page_call_env = page_call.then(|| {
                 placed_process_env(
                     run_context.as_ref().map(|ctx| ctx.run_id.as_str()),
@@ -3444,7 +3448,7 @@ async fn prepare_and_run_batch(
                 },
                 priority: CellPriority::AgentInteractive,
                 wait_horizon_unix_ms: ceiling_horizon_unix_ms,
-                waiting_since_unix_ms: cairn_fleet::unix_time_ms(),
+                waiting_since_unix_ms,
                 timeout_ms: batch_execution_budget_ms(&resolved, sequential).into(),
                 mutation_policy,
                 requesting_job_id: run_context.as_ref().map(|ctx| ctx.job_id.clone()),
@@ -4061,10 +4065,14 @@ pub struct BatchPlacement {
 }
 
 impl BatchPlacement {
-    fn begin_waiting_for_room(&mut self) -> CapacityWait {
-        self.template.wait_horizon_unix_ms =
-            room_wait_horizon_unix_ms(self.capacity_wait_budget, self.ceiling_horizon_unix_ms);
-        CapacityWait::new(self.capacity_wait_budget)
+    fn begin_waiting_for_room(&mut self) -> (CapacityWait, Option<WaitHorizon>) {
+        let (deadline, horizon) = room_wait_horizon(
+            cairn_fleet::unix_time_ms(),
+            self.capacity_wait_budget,
+            self.ceiling_horizon_unix_ms,
+        );
+        self.template.wait_horizon_unix_ms = deadline;
+        (CapacityWait::new(self.capacity_wait_budget), horizon)
     }
 
     fn attempt(
@@ -4505,11 +4513,11 @@ impl CapacityWait {
         if let Some(budget) = self.budget {
             let elapsed = self.started.elapsed();
             if elapsed >= budget {
+                let horizon = WaitHorizon::DeclaredTimeout(budget.as_millis() as u64).describe();
                 return Err(format!(
-                    "{reason}, and the {}s this batch's own item timeouts allow for waiting elapsed while it queued: {diagnostic}
+                    "{reason}, and the wait budget ({horizon}) elapsed while the batch queued: {diagnostic}
 
 Lifecycle: `{handle}`.",
-                    budget.as_secs(),
                 ));
             }
         }
@@ -4559,6 +4567,7 @@ async fn place_and_run_attempts(
     }
     let mut provisioning = CapacityWait::new(None);
     let mut waiting_for_room: Option<CapacityWait> = None;
+    let mut wait_horizon = None;
     let mut home_ceiling: Option<CannotPlace> = None;
     let mut last_release: Option<(Option<String>, CannotPlace)> = None;
     let mut pending_unpin: Option<(String, &'static str)> = None;
@@ -4705,7 +4714,9 @@ async fn place_and_run_attempts(
             },
         };
         if waiting_for_room.is_none() {
-            waiting_for_room = Some(placement.begin_waiting_for_room());
+            let (wait, horizon) = placement.begin_waiting_for_room();
+            waiting_for_room = Some(wait);
+            wait_horizon = horizon;
         }
         let home = resolve_home_executor(orch, fence.as_ref());
         if let (Some(tenancy), Some(home)) = (tenancy.as_ref(), home.as_ref()) {
@@ -4843,6 +4854,7 @@ async fn place_and_run_attempts(
             attempt,
             cancelled,
             Some(&control.fleet_grant_binding(orch)),
+            wait_horizon,
         )
         .await;
         if let Some(diagnostic) = executed.grant_binding_retry.as_deref() {
@@ -7761,15 +7773,31 @@ mod tests {
         );
         assert!(!text.contains("machine had no room"), "{text}");
     }
+    #[tokio::test]
+    async fn exhausted_capacity_budgets_keep_millisecond_precision() {
+        use std::time::{Duration, Instant};
+
+        for (ms, duration) in [(900, "900ms"), (3_600, "3.6s")] {
+            let budget = Duration::from_millis(ms);
+            let mut wait = CapacityWait::new(Some(budget));
+            wait.started = Instant::now() - budget;
+            let text = wait.hold("cairn:~/batches/5", "full").await.unwrap_err();
+            assert!(text.contains(duration), "{text}");
+            assert!(text.contains(&format!("timeout: {ms} ms")), "{text}");
+        }
+    }
+
     #[test]
     fn a_declared_budget_counts_from_when_the_batch_starts_waiting_for_room() {
         let mut placement = test_placement(false);
         placement.capacity_wait_budget = Some(std::time::Duration::from_secs(1));
-        placement.ceiling_horizon_unix_ms = batch_ceiling_horizon_unix_ms();
+        placement.ceiling_horizon_unix_ms =
+            batch_ceiling_horizon_unix_ms(cairn_fleet::unix_time_ms());
         placement.template.wait_horizon_unix_ms = placement.ceiling_horizon_unix_ms;
         std::thread::sleep(std::time::Duration::from_millis(50));
         let before = cairn_fleet::unix_time_ms();
-        let wait = placement.begin_waiting_for_room();
+        let (wait, budget) = placement.begin_waiting_for_room();
+        assert_eq!(budget, Some(WaitHorizon::DeclaredTimeout(1_000)));
         let after = cairn_fleet::unix_time_ms();
         let horizon = placement.template.wait_horizon_unix_ms;
         assert!(
@@ -7785,16 +7813,19 @@ mod tests {
     }
     #[test]
     fn no_horizon_derived_for_a_batch_reaches_past_its_ceiling() {
-        let now = cairn_fleet::unix_time_ms();
+        use std::time::Duration;
+
+        let now = 1_000;
         let ceiling = now + 500;
         assert_eq!(
-            room_wait_horizon_unix_ms(Some(std::time::Duration::from_secs(60)), ceiling),
-            ceiling
+            room_wait_horizon(now, Some(Duration::from_secs(60)), ceiling),
+            (ceiling, None)
         );
-        assert_eq!(room_wait_horizon_unix_ms(None, ceiling), ceiling);
-        let declared =
-            room_wait_horizon_unix_ms(Some(std::time::Duration::from_millis(1)), now + 60_000);
-        assert!(declared < now + 60_000, "{declared}");
+        assert_eq!(room_wait_horizon(now, None, ceiling), (ceiling, None));
+        assert_eq!(
+            room_wait_horizon(now, Some(Duration::from_millis(3_600)), now + 60_000),
+            (now + 3_600, Some(WaitHorizon::DeclaredTimeout(3_600)))
+        );
     }
     #[test]
     fn short_timeouts_and_host_caps_are_visible_without_changing_the_envelope_verdict() {

@@ -686,6 +686,7 @@ use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
 pub const RUNTIME_CONFIG_WAIT_MS: u64 = 30_000;
 
 pub fn residency_runtime_config_request(residency: &CellResidency) -> CellRequest {
+    let now = unix_time_ms();
     residency_placement_request(&ResidencyAcquireRequest {
         dev_setup_memory_bytes: 0,
         dev_home_actor: None,
@@ -699,8 +700,8 @@ pub fn residency_runtime_config_request(residency: &CellResidency) -> CellReques
         footprint: residency.footprint,
         death_policy: residency.death_policy.clone(),
         priority: CellPriority::AgentInteractive,
-        wait_horizon_unix_ms: unix_time_ms().saturating_add(RUNTIME_CONFIG_WAIT_MS),
-        waiting_since_unix_ms: unix_time_ms(),
+        wait_horizon_unix_ms: now.saturating_add(RUNTIME_CONFIG_WAIT_MS),
+        waiting_since_unix_ms: now,
     })
 }
 

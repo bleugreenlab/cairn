@@ -2739,7 +2739,7 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
         let host = pool.placement_join_scope(&policy, take_snapshot_hook);
         let (entry, _waiter) = pool
             .queue
-            .enqueue(
+            .enqueue_with_horizon(
                 queue::NewEntry {
                     request: request.clone(),
                     admission_kind: CellAdmissionKind::Command,
@@ -2749,6 +2749,7 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
                     seat: crate::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),
+                Some(crate::placement_record::WaitHorizon::DeclaredTimeout(3_600)),
             )
             .unwrap();
         let mut receiver = pool
@@ -2790,6 +2791,11 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
         let CellOutcome::Unavailable { diagnostic, .. } = outcome else {
             panic!("{path}: {outcome:?}");
         };
+        assert!(diagnostic.contains("3.6s"), "{path}: {diagnostic}");
+        assert!(
+            diagnostic.contains("timeout: 3600 ms"),
+            "{path}: {diagnostic}"
+        );
         let text = serde_json::to_string(&diagnostic).unwrap();
         assert!(
             text.contains("deepseek-ai/DeepSeek-V4-Flash"),

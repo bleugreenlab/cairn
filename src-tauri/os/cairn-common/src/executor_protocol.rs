@@ -11896,6 +11896,10 @@ pub struct LearnedResourceEstimate {
 /// The runner stores check request answers separately from lifecycle rows and
 /// checks that stored answer before attaching a publication. Request and
 /// publication identities and executor messages are unchanged for older peers.
+///
+/// The orchestrator keeps the placement wait budget and its source in the
+/// local queue for refusal diagnostics. Older executors receive the same
+/// deadlines and process timeouts in the same fields and behave the same way.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]

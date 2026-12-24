@@ -102,8 +102,10 @@ pub async fn submit_run_batch(
     batch: ResolvedRunBatch,
     stop: &cairn_fleet::execution_lifetime::PlacementStop,
     binding: Option<&dyn cairn_fleet::host::GrantBinding>,
+    wait_horizon: Option<cairn_fleet::placement_record::WaitHorizon>,
 ) -> cairn_fleet::execution_lifetime::ExecutedRequest {
     let submission = cairn_fleet::preparation::ProcessBatchSubmission {
+        wait_horizon,
         request: batch.request.clone(),
         run_context: batch.run_context.clone(),
         tool_use_id: batch.tool_use_id.clone(),

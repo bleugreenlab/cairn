@@ -503,6 +503,7 @@ pub struct PreparedExecution {
     pub db: Arc<cairn_db::storage::LocalDb>,
     pub cell_client_env: Vec<(String, String)>,
     pub placement_policy: ActivePlacementPolicy,
+    pub wait_horizon: Option<crate::placement_record::WaitHorizon>,
     pub source_store: Option<PathBuf>,
     pub batch_compile_closures: Vec<crate::check_declaration::CompileClosure>,
 }
@@ -575,6 +576,7 @@ impl<H> FleetRuntime<H> {
             })?;
         if matches!(request.repository, RepositoryLocator::ScratchOnly { .. }) {
             return Ok(PreparedExecution {
+                wait_horizon: None,
                 cell_client_env: Vec::new(),
                 placement_policy: ActivePlacementPolicy {
                     name: config.active_placement_profile.clone(),
@@ -653,6 +655,7 @@ impl<H> FleetRuntime<H> {
             project_path,
         );
         Ok(PreparedExecution {
+            wait_horizon: None,
             cell_client_env: cell_build_service_env(host, &request.repository),
             placement_policy: ActivePlacementPolicy {
                 name: config.active_placement_profile.clone(),
@@ -1339,6 +1342,7 @@ type CompileClosures = for<'a> fn(
 >;
 
 pub struct ProcessBatchSubmission<'a> {
+    pub wait_horizon: Option<crate::placement_record::WaitHorizon>,
     pub request: cairn_common::protocol::CallbackRequest,
     pub run_context: Option<cairn_core_base::run_context::RunContext>,
     pub tool_use_id: String,

@@ -1047,6 +1047,7 @@ impl DispatchFleetExt for Fleet {
         let narrow_declaration = declared_checks
             .as_deref()
             .and_then(DeclaredCheckPolicy::narrow_memory_class);
+        let wait_horizon = batch.wait_horizon;
         let compile_closures = batch.compile_closures;
         let node_scratch = batch.node_scratch;
         let mut batch = match (batch.serialize)(
@@ -1077,6 +1078,7 @@ impl DispatchFleetExt for Fleet {
             .await
         {
             Some(Ok(mut prepared)) => {
+                prepared.wait_horizon = wait_horizon;
                 if let Some(declaration) = narrow_declaration.as_ref() {
                     prepared.batch_compile_closures = (compile_closures)(
                         orch.jj_environment(),
