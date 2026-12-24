@@ -487,28 +487,25 @@ mod tests {
         use cairn_config::library::{test_support, LibraryKind};
 
         test_support::install_pack_lock(&orch.config_dir, "core", &[]);
+        let core = test_support::pack_root(&orch.config_dir, "core");
         test_support::write_item(
-            &test_support::pack_root(&orch.config_dir, "core"),
+            &core,
             LibraryKind::Recipe,
             "queue-fix",
             include_str!("../../../../packs/core/recipes/queue-fix.yaml"),
         );
-        for (dir, file, text) in [
-            (
-                "agents",
-                "queue-fix.md",
-                include_str!("../../../../packs/core/agents/queue-fix.md"),
-            ),
-            (
-                "agents",
-                "pr-review.md",
-                include_str!("../../../../packs/core/agents/pr-review.md"),
-            ),
-        ] {
-            let dir = orch.config_dir.join(dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(file), text).unwrap();
-        }
+        test_support::write_item(
+            &core,
+            LibraryKind::Agent,
+            "queue-fix",
+            include_str!("../../../../packs/core/agents/queue-fix.md"),
+        );
+        test_support::write_item(
+            &orch.config_dir,
+            LibraryKind::Agent,
+            "pr-review",
+            include_str!("../../../../packs/core/agents/pr-review.md"),
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

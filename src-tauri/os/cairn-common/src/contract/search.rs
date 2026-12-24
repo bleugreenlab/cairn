@@ -11,7 +11,7 @@ pub enum AuthoredSearch {
 
 macro_rules! search_kinds {
     () => {
-        "issue, comment, artifact, chat_turn, message, post, tenet, thread_row, thread, question, request, notice, help, file, skill, agent, recipe, workflow, response, route, db_table"
+        "issue, comment, artifact, chat_turn, message, post, tenet, thread_row, thread, question, request, notice, help, file, skill, agent, addon, recipe, workflow, response, route, db_table"
     };
 }
 
