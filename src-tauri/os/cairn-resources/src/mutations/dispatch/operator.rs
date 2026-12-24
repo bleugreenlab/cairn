@@ -130,6 +130,7 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::super::dispatch_resource_change;
+    use super::agent_message;
     use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
     use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
     use cairn_core_base::db::DbState;
