@@ -566,6 +566,19 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         Some(replayed_head.as_str()),
         "and names the replayed head the landing consumed"
     );
+    let provenance = crate::actions::resolution::render_resolution_provenance(
+        &attribution,
+        &crate::actions::resolution::ProvenanceLinks::default(),
+    );
+    assert!(
+        provenance.contains(&format!(
+            "Landed commit: `{}` on `main`\nHead: `{}` (its branch was carried to `{}` for the landing)\n",
+            &commit[..12],
+            &original_head[..12],
+            &replayed_head[..12]
+        )),
+        "{provenance}"
+    );
     let recorded = |column: &'static str| {
         let db = fx.orch.db.local.clone();
         async move {

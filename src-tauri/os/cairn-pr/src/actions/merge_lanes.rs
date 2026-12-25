@@ -6,6 +6,8 @@ use cairn_core::merge_requests::lane_snapshot::{
 pub(super) struct MergeLaneContext<'a> {
     pub checks: Option<&'a str>,
     pub repairs_main: bool,
+    pub target: &'a str,
+    pub landed_commit: Option<&'a str>,
 }
 
 pub(super) fn merge_lanes_paragraph(
@@ -25,10 +27,15 @@ pub(super) fn merge_lanes_paragraph(
         .as_deref()
         .map(|head| format!("the merged head `{}`", short_head(head)))
         .unwrap_or_else(|| "the merged head".to_string());
-    if let Some(landed) = snapshot.landed_head.as_deref() {
+    if let Some(carried) = snapshot.landed_head.as_deref() {
+        let target = context.target;
+        let received = match context.landed_commit {
+            Some(commit) => format!("`{target}` received `{}`", short_head(commit)),
+            None => format!("the commit `{target}` received is not recorded"),
+        };
         head.push_str(&format!(
-            " (landed as `{}`, carried onto its target by the landing)",
-            short_head(landed)
+            " (its branch was carried to `{}` for the landing; {received})",
+            short_head(carried)
         ));
     }
     let applicable = snapshot
@@ -443,7 +450,29 @@ mod tests {
     const AGENT: MergeLaneContext<'static> = MergeLaneContext {
         checks: Some("cairn://p/cairn/1/1/builder/checks"),
         repairs_main: false,
+        target: "main",
+        landed_commit: Some("d58728ca0cccbeef"),
     };
+
+    #[test]
+    fn a_carried_head_is_never_presented_as_the_commit_the_target_received() {
+        let mut lanes = snapshot(vec![lane("rust-tests", "review", "passed", None)]);
+        lanes.landed_head = Some("72941292a8b0beef".to_string());
+        assert_eq!(
+            merge_lanes_paragraph(Ok(&lanes), &AGENT),
+            "Branch lanes: every lane that applies to this change (1) had a verdict on the merged head `060f1aee6d16` \
+             (its branch was carried to `72941292a8b0` for the landing; `main` received `d58728ca0ccc`)."
+        );
+        let unknown = MergeLaneContext {
+            landed_commit: None,
+            ..AGENT
+        };
+        assert_eq!(
+            merge_lanes_paragraph(Ok(&lanes), &unknown),
+            "Branch lanes: every lane that applies to this change (1) had a verdict on the merged head `060f1aee6d16` \
+             (its branch was carried to `72941292a8b0` for the landing; the commit `main` received is not recorded)."
+        );
+    }
 
     #[test]
     fn every_lane_with_a_verdict_is_one_line_counting_only_what_applies() {
@@ -677,6 +706,7 @@ mod tests {
         let repair = MergeLaneContext {
             checks: None,
             repairs_main: true,
+            ..AGENT
         };
         let reply = merge_lanes_paragraph(Ok(&lanes), &repair);
         assert!(
@@ -803,7 +833,7 @@ mod tests {
                 Err("the merge's resolution did not complete"),
                 &MergeLaneContext {
                     checks: None,
-                    repairs_main: false,
+                    ..AGENT
                 },
             ),
             "Branch lanes: could not be read for the merged head (the merge's resolution did not complete). The merge is unaffected."

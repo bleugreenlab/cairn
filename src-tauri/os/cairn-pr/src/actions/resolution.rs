@@ -28,6 +28,8 @@ pub struct StoredPrResolutionAttribution {
     pub surface: String,
     pub created_at: i64,
     pub lane_snapshot: LaneSnapshot,
+    pub target_branch: String,
+    pub merged_commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -99,10 +101,20 @@ pub fn render_resolution_provenance(
         "{verb} by {actor} at {at}\n\n<details><summary>Resolution provenance</summary>\n\nSurface: `{}`\n",
         attribution.surface
     );
+    if attribution.action == "merge" {
+        let target = &attribution.target_branch;
+        out.push_str(&match attribution.merged_commit.as_deref() {
+            Some(commit) => format!("Landed commit: `{}` on `{target}`\n", short_head(commit)),
+            None => format!("Landed commit: not recorded for `{target}`\n"),
+        });
+    }
     if let Some(head) = snapshot.head.as_deref() {
         out.push_str(&format!("Head: `{}`", short_head(head)));
-        if let Some(landed) = snapshot.landed_head.as_deref() {
-            out.push_str(&format!(" (landed as `{}`)", short_head(landed)));
+        if let Some(carried) = snapshot.landed_head.as_deref() {
+            out.push_str(&format!(
+                " (its branch was carried to `{}` for the landing)",
+                short_head(carried)
+            ));
         }
         out.push('\n');
     }
@@ -397,7 +409,33 @@ pub async fn latest_resolution_attribution(
 ) -> Option<StoredPrResolutionAttribution> {
     let mr_id = mr_id.to_string();
     // WHY: a same-second Cairn merge outranks a refresh's observation of it.
-    let mut attribution = db.query_opt("SELECT action, actor_kind, actor_identity, surface, created_at, lane_snapshot FROM pr_resolution_attributions WHERE merge_request_id = ?1 ORDER BY created_at DESC, CASE WHEN actor_kind = 'unjournaled' THEN 1 ELSE 0 END LIMIT 1", (mr_id,), |row| Ok(StoredPrResolutionAttribution { action: row.text(0)?, actor_kind: row.text(1)?, actor_identity: row.opt_text(2)?, surface: row.text(3)?, created_at: row.i64(4)?, lane_snapshot: LaneSnapshot::parse(&row.text(5)?) })).await.ok().flatten()?;
+    let mut attribution = db
+        .query_opt(
+            "SELECT a.action, a.actor_kind, a.actor_identity, a.surface, a.created_at,
+                    a.lane_snapshot, mr.target_branch, mr.merged_commit
+               FROM pr_resolution_attributions a
+               JOIN merge_requests mr ON mr.id = a.merge_request_id
+              WHERE a.merge_request_id = ?1
+              ORDER BY a.created_at DESC,
+                       CASE WHEN a.actor_kind = 'unjournaled' THEN 1 ELSE 0 END
+              LIMIT 1",
+            (mr_id,),
+            |row| {
+                Ok(StoredPrResolutionAttribution {
+                    action: row.text(0)?,
+                    actor_kind: row.text(1)?,
+                    actor_identity: row.opt_text(2)?,
+                    surface: row.text(3)?,
+                    created_at: row.i64(4)?,
+                    lane_snapshot: LaneSnapshot::parse(&row.text(5)?),
+                    target_branch: row.text(6)?,
+                    merged_commit: row.opt_text(7)?,
+                })
+            },
+        )
+        .await
+        .ok()
+        .flatten()?;
     hydrate_lane_failures(
         db,
         &mut attribution.lane_snapshot,
@@ -3603,7 +3641,38 @@ mod tests {
             surface: "operator-ui".to_string(),
             created_at: 1_700_000_000,
             lane_snapshot,
+            target_branch: "main".to_string(),
+            merged_commit: Some("d58728ca0cccbeef".to_string()),
         }
+    }
+
+    #[test]
+    fn provenance_names_the_landed_commit_apart_from_the_carried_head() {
+        let stored =
+            r#"{"head":"feedfacecafe0123","landedHead":"72941292a8b0beef","systematicChecks":[]}"#;
+        let render = |attribution: &StoredPrResolutionAttribution| {
+            render_resolution_provenance(attribution, &ProvenanceLinks::default())
+        };
+        let head =
+            "Head: `feedfacecafe` (its branch was carried to `72941292a8b0` for the landing)\n";
+
+        let mut attribution = attribution_with(LaneSnapshot::parse(stored));
+        let rendered = render(&attribution);
+        assert!(
+            rendered.contains(&format!("Landed commit: `d58728ca0ccc` on `main`\n{head}")),
+            "{rendered}"
+        );
+
+        attribution.merged_commit = None;
+        let rendered = render(&attribution);
+        assert!(
+            rendered.contains(&format!("Landed commit: not recorded for `main`\n{head}")),
+            "{rendered}"
+        );
+
+        attribution.action = "close".to_string();
+        let rendered = render(&attribution);
+        assert!(!rendered.contains("Landed commit"), "{rendered}");
     }
 
     #[test]
@@ -3661,6 +3730,8 @@ mod tests {
             &super::super::merge_lanes::MergeLaneContext {
                 checks: None,
                 repairs_main: false,
+                target: "main",
+                landed_commit: None,
             },
         );
         assert!(

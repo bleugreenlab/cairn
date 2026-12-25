@@ -845,11 +845,18 @@ async fn merge_pr_for_job_past_barrier(
             &super::merge_lanes::MergeLaneContext {
                 checks: checks.as_deref(),
                 repairs_main,
+                target: &merge_context.target_branch,
+                landed_commit: Some(&merged_commit),
             },
         ))
     } else {
         None
     };
+    let headline = format!(
+        "PR merged successfully: `{}` received `{}`.",
+        merge_context.target_branch,
+        super::resolution::short_head(&merged_commit)
+    );
 
     cairn_common::task::spawn(reconcile_after_merge(
         orch.clone(),
@@ -864,7 +871,7 @@ async fn merge_pr_for_job_past_barrier(
         "merge_pr_for_job[{job_id}]: synchronous merge path took {:?} (downstream reconcile deferred)",
         merge_started.elapsed()
     );
-        let mut reply = format!("PR merged successfully\n\n{settlement}");
+        let mut reply = format!("{headline}\n\n{settlement}");
         if let Some(paragraph) = lanes_paragraph {
             reply.truncate(reply.trim_end().len());
             reply.push_str("\n\n");

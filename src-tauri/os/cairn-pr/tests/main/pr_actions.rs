@@ -1531,7 +1531,75 @@ async fn merge_attributed(key: &str, agent: bool) -> (String, Vec<String>, Strin
     )
     .await
     .expect("the merge records its lanes");
+    let bin = common::jj_bin().unwrap();
+    let landed = jj_bookmark_commit(&bin, &cfg.path().join("config"), repo.path(), "main");
+    assert_reply_names_landing(&orch.db.local, &mr, &reply, "main", &landed).await;
     (reply, notices, stored, [temp, repo, cfg])
+}
+
+async fn assert_reply_names_landing(
+    db: &LocalDb,
+    mr: &str,
+    reply: &str,
+    target: &str,
+    landed: &str,
+) {
+    assert!(
+        reply.starts_with(&format!(
+            "PR merged successfully: `{target}` received `{}`.\n",
+            &landed[..12]
+        )),
+        "{target} is at {landed}: {reply}"
+    );
+    assert_eq!(
+        text_column(
+            db,
+            "SELECT merged_commit FROM merge_requests WHERE id = ?1",
+            mr
+        )
+        .await
+        .as_deref(),
+        Some(landed)
+    );
+}
+
+#[tokio::test]
+async fn a_fast_forward_merge_reply_names_the_commit_its_integration_branch_received() {
+    let Some(bin) = common::jj_bin() else {
+        eprintln!("skipping a_fast_forward_merge_reply_names_the_commit_its_integration_branch_received: jj not resolvable");
+        return;
+    };
+    let (_temp, db) = common::migrated_db().await;
+    let repo = temp_jj_project();
+    let project = create_project(&db, "mff", repo.path().to_str().unwrap()).await;
+    let issue = create_issue(&db, &project, 1).await;
+    insert_execution(&db, "exec-mff", &project, &issue).await;
+    let job = create_job_with_execution(&db, &project, &issue, Some("exec-mff")).await;
+    let mr = create_local_merge_request(&db, &job, &project, &issue).await;
+    db.execute(
+        "UPDATE merge_requests SET target_branch = 'agent/integration' WHERE id = ?1",
+        (mr.clone(),),
+    )
+    .await
+    .unwrap();
+    let (cfg, orch, _rx) = orchestrator_with_effect_channel(db, MockHttpClient::new()).await;
+    let config_dir = cfg.path().join("config");
+    provision_jj_merge(&config_dir, repo.path());
+    common::provision_jj_workspace(
+        &config_dir,
+        repo.path(),
+        &config_dir.join("integration-ws"),
+        "agent/integration",
+    );
+    let source = jj_bookmark_commit(&bin, &config_dir, repo.path(), "feature");
+
+    let reply = actions::merge_pr_for_job(&orch, &job, None, None, None)
+        .await
+        .unwrap();
+
+    let landed = jj_bookmark_commit(&bin, &config_dir, repo.path(), "agent/integration");
+    assert_eq!(landed, source, "the landing fast-forwards, not squashes");
+    assert_reply_names_landing(&orch.db.local, &mr, &reply, "agent/integration", &landed).await;
 }
 
 #[tokio::test]
