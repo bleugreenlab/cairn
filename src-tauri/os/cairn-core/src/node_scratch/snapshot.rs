@@ -74,7 +74,7 @@ pub async fn read(
         SnapshotBody::OpenEmpty
     } else {
         let tree = cas::ensure(orch, &mut head).await?;
-        read_tree(orch, tree, path.join("/").as_bytes(), may_read_private).await?
+        read_tree(orch, &tree, path.join("/").as_bytes(), may_read_private).await?
     };
     let current = owner::synced_head(orch, db, owner).await?;
     if current.is_none_or(|current| current.id != head.id) {
@@ -90,13 +90,13 @@ pub async fn read(
 
 async fn read_tree(
     orch: &Orchestrator,
-    tree: cairn_core_base::node_scratch::merge::Tree,
+    tree: &cairn_core_base::node_scratch::merge::Tree,
     path: &[u8],
     may_read_private: bool,
 ) -> Result<SnapshotBody, String> {
     let mut listing = Vec::new();
     for (raw, blob) in tree {
-        let exact = raw == path;
+        let exact = raw.as_slice() == path;
         if !exact
             && !path.is_empty()
             && !raw
@@ -106,11 +106,11 @@ async fn read_tree(
             continue;
         }
         let entry = Entry {
-            path: raw,
+            path: raw.clone(),
             size: blob.size,
             mode: blob.mode,
             private: blob.private,
-            digest: blob.oid,
+            digest: blob.oid.clone(),
         };
         if exact {
             check_private(&entry, may_read_private)?;

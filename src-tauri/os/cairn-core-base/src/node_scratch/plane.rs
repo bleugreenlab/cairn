@@ -5,10 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use cairn_common::executor_protocol::ScratchChange;
 
+use super::merge::Tree;
 use super::store;
 
 pub const UPLOAD_TTL_MS: i64 = 60 * 60 * 1000;
 const RETAINED_SNAPSHOTS: usize = 2;
+const MANIFEST_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MANIFEST_ENTRY_BYTES: usize = 192;
 type ScratchGrant = (String, u64, String);
 
 pub struct UploadSession {
@@ -79,12 +82,64 @@ impl CasSessions {
 
 pub struct CasUploadGrantRevoked;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotHold {
+    pub snapshot_id: String,
+    pub expires_at: i64,
+    pub digests: Vec<String>,
+}
+
+struct CachedManifest {
+    scratch_id: String,
+    digest: String,
+    tree: Arc<Tree>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct ManifestCache {
+    entries: VecDeque<CachedManifest>,
+    bytes: usize,
+}
+
+impl ManifestCache {
+    fn get(&mut self, scratch_id: &str, digest: &str) -> Option<Arc<Tree>> {
+        let position = self
+            .entries
+            .iter()
+            .position(|entry| entry.scratch_id == scratch_id && entry.digest == digest)?;
+        let entry = self.entries.remove(position)?;
+        let tree = Arc::clone(&entry.tree);
+        self.entries.push_back(entry);
+        Some(tree)
+    }
+
+    fn remove(&mut self, scratch_id: &str) {
+        self.entries.retain(|entry| entry.scratch_id != scratch_id);
+        self.bytes = self.entries.iter().map(|entry| entry.bytes).sum();
+    }
+
+    fn insert(&mut self, entry: CachedManifest, limit: usize) {
+        self.remove(&entry.scratch_id);
+        if entry.bytes > limit {
+            return;
+        }
+        self.bytes += entry.bytes;
+        self.entries.push_back(entry);
+        while self.bytes > limit {
+            let evicted = self.entries.pop_front().expect("an over-limit cache entry");
+            self.bytes -= evicted.bytes;
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ScratchPlaneState {
     grants: Arc<Mutex<HashSet<ScratchGrant>>>,
     uploads: Arc<Mutex<HashMap<String, UploadSession>>>,
     locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     cas_sessions: Arc<Mutex<CasSessions>>,
+    manifests: Arc<Mutex<ManifestCache>>,
     subscribed: Arc<AtomicBool>,
     throughput: Arc<Mutex<HashMap<String, f64>>>,
 }
@@ -168,6 +223,7 @@ impl ScratchPlaneState {
         sessions.retain_uploads(|binding| binding.scratch_id != scratch_id);
         drop(sessions);
         self.discard_uploads(|upload| upload.scratch_id == scratch_id);
+        self.manifests.lock().unwrap().remove(scratch_id);
         self.locks.lock().unwrap().remove(scratch_id);
     }
 
@@ -256,6 +312,55 @@ impl ScratchPlaneState {
             .flatten()
             .map(|snapshot| Arc::clone(&snapshot.hashes))
             .collect()
+    }
+
+    pub fn snapshots_holding(
+        &self,
+        scratch_id: &str,
+        digests: &[String],
+        now_ms: i64,
+    ) -> Vec<SnapshotHold> {
+        self.cas_sessions
+            .lock()
+            .unwrap()
+            .snapshots
+            .iter()
+            .filter(|((_, _, held), _)| held == scratch_id)
+            .flat_map(|(_, snapshots)| snapshots)
+            .filter(|snapshot| snapshot.expires_at > now_ms)
+            .filter_map(|snapshot| {
+                let digests: Vec<String> = digests
+                    .iter()
+                    .filter(|digest| snapshot.hashes.contains_key(*digest))
+                    .cloned()
+                    .collect();
+                (!digests.is_empty()).then(|| SnapshotHold {
+                    snapshot_id: snapshot.id.clone(),
+                    expires_at: snapshot.expires_at,
+                    digests,
+                })
+            })
+            .collect()
+    }
+
+    pub fn cached_manifest(&self, scratch_id: &str, digest: &str) -> Option<Arc<Tree>> {
+        self.manifests.lock().unwrap().get(scratch_id, digest)
+    }
+
+    pub fn cache_manifest(&self, scratch_id: &str, digest: &str, tree: Arc<Tree>) {
+        let bytes = tree
+            .keys()
+            .map(|path| path.len() + MANIFEST_ENTRY_BYTES)
+            .sum();
+        self.manifests.lock().unwrap().insert(
+            CachedManifest {
+                scratch_id: scratch_id.to_owned(),
+                digest: digest.to_owned(),
+                tree,
+                bytes,
+            },
+            MANIFEST_CACHE_BYTES,
+        );
     }
 
     pub fn replace_cas_upload(
@@ -354,4 +459,36 @@ impl ScratchPlaneState {
 
 pub fn uploads_root(config_dir: &Path) -> PathBuf {
     store::store_root(config_dir).join(".uploads")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(scratch: &str, digest: &str, bytes: usize) -> CachedManifest {
+        CachedManifest {
+            scratch_id: scratch.into(),
+            digest: digest.into(),
+            tree: Arc::default(),
+            bytes,
+        }
+    }
+
+    #[test]
+    fn manifest_cache_keeps_recent_heads_within_its_byte_limit() {
+        let mut cache = ManifestCache::default();
+        cache.insert(manifest("a", "1", 40), 100);
+        cache.insert(manifest("b", "1", 40), 100);
+        assert!(cache.get("a", "1").is_some());
+        cache.insert(manifest("c", "1", 40), 100);
+        assert!(cache.get("b", "1").is_none(), "least recently used");
+        cache.insert(manifest("a", "2", 60), 100);
+        assert!(cache.get("a", "1").is_none(), "superseded head");
+        assert!(cache.get("a", "2").is_some());
+        assert_eq!(cache.bytes, 100);
+        cache.insert(manifest("a", "3", 101), 100);
+        assert!(cache.get("a", "3").is_none());
+        assert!(cache.get("c", "1").is_some());
+        assert_eq!(cache.bytes, 40);
+    }
 }

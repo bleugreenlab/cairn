@@ -143,18 +143,7 @@ async fn manifest(
     let snapshot_id = state
         .cas_snapshot_id(&binding, &manifest_digest)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    if !cas::pin(
-        &orch,
-        &binding.scratch_id,
-        &snapshot_id,
-        &hashes,
-        binding.expires_at,
-    )
-    .await
-    .map_err(unavailable)?
-    {
-        return Err(pin_conflict());
-    }
+    // WHY: The head's references protect these digests, and cas::publish pins the ones it drops.
     if let Some(retired) = state.retain_cas_snapshot(
         snapshot_id.clone(),
         &binding,
@@ -887,9 +876,16 @@ async fn complete(
     upload_binding(&orch, id, &executor, generation)?;
     ensure_grant(&orch, &binding)?;
     let head = if plan.changed {
-        cas::publish(&orch, &scratch, &plan.result, &executor, added)
-            .await
-            .map_err(unavailable)?
+        cas::publish(
+            &orch,
+            &scratch,
+            &head,
+            Arc::new(plan.result),
+            &executor,
+            added,
+        )
+        .await
+        .map_err(unavailable)?
     } else {
         scratch.manifest_digest.expect("ensured scratch manifest")
     };

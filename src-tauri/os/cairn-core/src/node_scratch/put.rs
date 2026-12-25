@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use base64::Engine;
 use cairn_common::contract::ChangeMode;
@@ -52,19 +53,14 @@ pub async fn put(
     if !plan.changed {
         return Ok(());
     }
+    let written_bytes = plan.added_bytes(&head);
+    let tree = Arc::new(plan.result);
     let pin_id = uuid::Uuid::new_v4().to_string();
     let result = async {
         for file in files {
             cas::stage_bytes(orch, scratch_id, &pin_id, file.bytes.into()).await?;
         }
-        cas::publish(
-            orch,
-            &scratch,
-            &plan.result,
-            writer,
-            plan.added_bytes(&head),
-        )
-        .await?;
+        cas::publish(orch, &scratch, &head, tree, writer, written_bytes).await?;
         Ok(())
     }
     .await;
@@ -224,7 +220,7 @@ pub async fn put_checked(
     let ceiling = owner::ceiling_bytes(orch, &scratch.project_id).await;
     let head =
         if options.dry_run && scratch.manifest_digest.is_none() && scratch.head_commit.is_none() {
-            merge::Tree::new()
+            Arc::default()
         } else {
             cas::ensure(orch, &mut scratch).await?
         };
@@ -287,12 +283,14 @@ pub async fn put_checked(
             let plan = merge::plan(&head, &changes, writer);
             debug_assert!(plan.conflicts.is_empty(), "staging rejects path collisions");
             if plan.changed {
+                let written_bytes = plan.added_bytes(&head);
                 cas::publish(
                     orch,
                     &scratch,
-                    &plan.result,
+                    &head,
+                    Arc::new(plan.result),
                     writer,
-                    plan.added_bytes(&head),
+                    written_bytes,
                 )
                 .await?;
             }

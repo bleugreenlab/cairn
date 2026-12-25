@@ -1457,8 +1457,8 @@ async fn cas_http_requires_proof_of_unscoped_digests_and_scopes_snapshot_reads()
         .unwrap();
     assert_eq!(
         count,
-        Some(3),
-        "two snapshots here and one on the other connection"
+        Some(2),
+        "one replaced digest for a snapshot here and one on the other connection"
     );
     assert_eq!(
         client

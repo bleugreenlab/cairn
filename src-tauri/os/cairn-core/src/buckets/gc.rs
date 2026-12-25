@@ -52,6 +52,8 @@ fn references_sql(sha: &str, now: &str) -> String {
                         AND (u.state = 'open' OR u.expires_at + {LEASE_GRACE_MS} >= {now}))
           OR EXISTS (SELECT 1 FROM node_scratch_blob_refs r JOIN node_scratches s ON s.id = r.scratch_id
                       WHERE r.sha256 = {sha} AND s.closed_at IS NULL)
+          OR EXISTS (SELECT 1 FROM node_scratches s
+                      WHERE s.manifest_blob_sha256 = {sha} AND s.closed_at IS NULL)
           OR EXISTS (SELECT 1 FROM node_scratch_blob_pins p
                       WHERE p.sha256 = {sha} AND p.expires_at >= {now})
           OR EXISTS (SELECT 1 FROM bucket_projection_pins p

@@ -200,9 +200,9 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
                                     creator_appearance_json,created_at)
             VALUES('backup-fixture-object','backup-fixture-bucket','promoted','binding','shared',4,'{}','{}',1);
          INSERT INTO bucket_blobs(sha256,size_bytes,verified_at,state)
-            VALUES('shared',4,1,'present'),('scratch-only',4,1,'present'),('pin-only',4,1,'present');
-         INSERT INTO node_scratches(id,project_id,owner_uri,head_commit,manifest_digest,created_at)
-            VALUES('backup-fixture-scratch','backup-fixture-project','cairn://p/backup-fixture-project/1/1/builder','legacy-head','manifest-head',1);
+            VALUES('shared',4,1,'present'),('scratch-only',4,1,'present'),('pin-only',4,1,'present'),('manifest-only',4,1,'present');
+         INSERT INTO node_scratches(id,project_id,owner_uri,head_commit,manifest_digest,manifest_blob_sha256,created_at)
+            VALUES('backup-fixture-scratch','backup-fixture-project','cairn://p/backup-fixture-project/1/1/builder','legacy-head','manifest-head','manifest-only',1);
          INSERT INTO node_scratch_manifests VALUES('backup-fixture-scratch','[]');
          INSERT INTO node_scratch_blob_refs VALUES('backup-fixture-scratch','scratch-only'),('backup-fixture-scratch','shared');
          INSERT INTO node_scratch_blob_pins VALUES('backup-fixture-scratch','pin','pin-only',1000);

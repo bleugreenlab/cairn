@@ -11,6 +11,8 @@ pub mod report;
 pub mod snapshot;
 
 #[cfg(test)]
+mod content_tests;
+#[cfg(test)]
 mod sync_tests;
 #[cfg(test)]
 mod test_sync_fixture;

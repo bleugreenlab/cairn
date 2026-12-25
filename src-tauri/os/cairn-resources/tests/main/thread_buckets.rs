@@ -239,18 +239,25 @@ async fn scratch_promotion_binds_authorized_bytes_without_backend_transfer() {
     );
 
     let owner = format!("cairn://p/{PROJECT}/1/1/builder");
-    let (scratch_id, entries) = fixture.db.query_opt(
-        "SELECT id, entries_json FROM node_scratches JOIN node_scratch_manifests ON id = scratch_id
-         WHERE owner_uri = ?1",
-        (owner.clone(),),
-        |row| {
-            use cairn_core_base::storage::RowExt;
-            Ok((row.text(0)?, row.text(1)?))
-        },
-    ).await.unwrap().unwrap();
-    let mut entries: Vec<ScratchCasEntry> = serde_json::from_str(&entries).unwrap();
-    let public = entries[0].clone();
-    entries.extend([
+    let scratch_id = fixture
+        .db
+        .query_opt_text(
+            "SELECT id FROM node_scratches WHERE owner_uri = ?1",
+            (owner.clone(),),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let public = ScratchCasEntry {
+        path: ScratchPath(b"result.txt".to_vec()),
+        sha256: digest.clone(),
+        size: bytes.len() as u64,
+        mode: 0o100644,
+        private: false,
+        is_symlink: false,
+    };
+    let entries = [
+        public.clone(),
         ScratchCasEntry {
             path: ScratchPath(b"private.txt".to_vec()),
             private: true,
@@ -262,19 +269,19 @@ async fn scratch_promotion_binds_authorized_bytes_without_backend_transfer() {
             is_symlink: true,
             ..public
         },
-    ]);
+    ];
     let manifest = serde_json::to_string(&entries).unwrap();
     let manifest_digest = scratch_manifest_digest(&entries).unwrap();
     fixture
         .db
         .execute(
-            "UPDATE node_scratch_manifests SET entries_json = ?1 WHERE scratch_id = ?2",
+            "INSERT INTO node_scratch_manifests(entries_json, scratch_id) VALUES(?1, ?2)",
             (manifest, scratch_id.clone()),
         )
         .await
         .unwrap();
     fixture.db.execute(
-        "UPDATE node_scratches SET manifest_digest = ?1, head_bytes = 3 * head_bytes WHERE id = ?2",
+        "UPDATE node_scratches SET manifest_digest = ?1, manifest_blob_sha256 = NULL, head_bytes = 3 * head_bytes WHERE id = ?2",
         (manifest_digest, scratch_id),
     ).await.unwrap();
 

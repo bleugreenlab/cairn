@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use cairn_codec::codec;
 use cairn_codec::scratch_tree::{valid_oid, ScratchRepo, SYMLINK_MODE};
 use cairn_common::executor_protocol::{
-    scratch_manifest_digest, ScratchBlob, ScratchCasEntry, ScratchPath, NODE_SCRATCH_MAX_FILE_BYTES,
+    ScratchBlob, ScratchCasEntry, ScratchPath, NODE_SCRATCH_MAX_FILE_BYTES,
 };
 use cairn_core_base::node_scratch::merge::Tree;
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
+use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
 use cairn_db::turso::{params, Value};
 use cairn_storage::backend::ByteStream;
 use sha2::{Digest, Sha256};
@@ -35,20 +37,72 @@ pub(super) fn entries(tree: &Tree) -> Vec<ScratchCasEntry> {
         .collect()
 }
 
-pub(super) async fn load(orch: &Orchestrator, scratch: &NodeScratch) -> Result<Tree, String> {
-    let data = orch
+struct StoredManifest {
+    blob: Option<(String, u64)>,
+    inline: Option<String>,
+}
+
+pub(super) async fn load(orch: &Orchestrator, scratch: &NodeScratch) -> Result<Arc<Tree>, String> {
+    let missing = || format!("scratch {} has no manifest", scratch.id);
+    let manifest_digest = scratch.manifest_digest.clone().ok_or_else(missing)?;
+    let state = &orch.object_plane.scratch;
+    if let Some(tree) = state.cached_manifest(&scratch.id, &manifest_digest) {
+        return Ok(tree);
+    }
+    let stored = orch
         .db
         .local
         .query_opt(
-            "SELECT entries_json FROM node_scratch_manifests WHERE scratch_id = ?1",
-            (scratch.id.clone(),),
-            |row| row.text(0),
+            "SELECT s.manifest_blob_sha256, b.size_bytes, m.entries_json
+               FROM node_scratches s
+               LEFT JOIN bucket_blobs b ON b.sha256=s.manifest_blob_sha256
+               LEFT JOIN node_scratch_manifests m ON m.scratch_id=s.id
+              WHERE s.id=?1 AND s.manifest_digest=?2",
+            (scratch.id.clone(), manifest_digest.clone()),
+            |row| {
+                Ok(StoredManifest {
+                    blob: row
+                        .opt_text(0)?
+                        .map(|sha| Ok::<_, DbError>((sha, row.opt_i64(1)?.unwrap_or(0) as u64)))
+                        .transpose()?,
+                    inline: row.opt_text(2)?,
+                })
+            },
         )
         .await
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("scratch {} has no manifest", scratch.id))?;
+        .ok_or_else(missing)?;
+    let tree = match stored {
+        StoredManifest {
+            blob: Some((sha, size)),
+            ..
+        } => {
+            let compressed = get_bytes(orch, &sha, size).await?;
+            let expected = manifest_digest.clone();
+            let scratch_id = scratch.id.clone();
+            tokio::task::spawn_blocking(move || {
+                let json = codec::decompress(codec::CODEC_ZSTD_V1, &compressed)?;
+                if digest(&json) != expected {
+                    return Err(format!("scratch {scratch_id} manifest failed verification"));
+                }
+                parse_manifest(&json)
+            })
+            .await
+            .map_err(|error| error.to_string())??
+        }
+        StoredManifest {
+            inline: Some(json), ..
+        } => parse_manifest(json.as_bytes())?,
+        _ => return Err(missing()),
+    };
+    let tree = Arc::new(tree);
+    state.cache_manifest(&scratch.id, &manifest_digest, Arc::clone(&tree));
+    Ok(tree)
+}
+
+fn parse_manifest(json: &[u8]) -> Result<Tree, String> {
     let entries: Vec<ScratchCasEntry> =
-        serde_json::from_str(&data).map_err(|error| error.to_string())?;
+        serde_json::from_slice(json).map_err(|error| error.to_string())?;
     Ok(entries
         .into_iter()
         .map(|entry| {
@@ -229,109 +283,210 @@ pub(super) async fn get_stream(orch: &Orchestrator, sha: &str) -> Result<ByteStr
 pub(super) async fn publish(
     orch: &Orchestrator,
     scratch: &NodeScratch,
-    tree: &Tree,
+    head: &Tree,
+    tree: Arc<Tree>,
     writer: &str,
-    added: u64,
+    written_bytes: u64,
 ) -> Result<String, String> {
-    publish_manifest(orch, scratch, tree, writer, added, None).await
+    let pin = StagingPin::new(orch.db.local.clone(), scratch.id.clone());
+    let published =
+        publish_manifest(orch, scratch, head, tree, writer, written_bytes, pin.id()).await;
+    pin.settle(published).await
+}
+
+struct RefDelta {
+    added: BTreeMap<String, u64>,
+    removed: Vec<String>,
+}
+
+impl RefDelta {
+    fn between(head: &Tree, next: &Tree) -> Self {
+        let sizes = |tree: &Tree| -> BTreeMap<String, u64> {
+            tree.values()
+                .map(|blob| (blob.oid.clone(), blob.size))
+                .collect()
+        };
+        let (old, mut added) = (sizes(head), sizes(next));
+        let removed = old
+            .keys()
+            .filter(|sha| !added.contains_key(*sha))
+            .cloned()
+            .collect();
+        added.retain(|sha, size| old.get(sha) != Some(size));
+        Self { added, removed }
+    }
+}
+
+struct Publication {
+    scratch: NodeScratch,
+    writer: String,
+    manifest_digest: String,
+    manifest_blob: String,
+    head_bytes: u64,
+    written_bytes: u64,
+    pin_id: String,
+    added: String,
+    removed: Vec<String>,
+    holds: Vec<(String, i64, String)>,
 }
 
 async fn publish_manifest(
     orch: &Orchestrator,
     scratch: &NodeScratch,
-    tree: &Tree,
+    head: &Tree,
+    tree: Arc<Tree>,
     writer: &str,
-    added: u64,
-    migration_pin: Option<&str>,
+    written_bytes: u64,
+    pin_id: &str,
 ) -> Result<String, String> {
-    let migration_pin = migration_pin.map(str::to_owned);
-    let entries = entries(tree);
-    let digest = scratch_manifest_digest(&entries).map_err(|error| error.to_string())?;
-    let json = serde_json::to_string(&entries).map_err(|error| error.to_string())?;
-    let sizes: BTreeMap<_, _> = tree.values().map(|blob| (&blob.oid, blob.size)).collect();
-    let hashes = serde_json::to_string(&sizes).map_err(|error| error.to_string())?;
-    let bytes = tree.values().map(|blob| blob.size).sum::<u64>();
-    let (scratch, writer, new_digest) = (scratch.clone(), writer.to_owned(), digest.clone());
+    let state = &orch.object_plane.scratch;
+    let encoded = Arc::clone(&tree);
+    let (manifest_digest, compressed) = tokio::task::spawn_blocking(move || {
+        let json = serde_json::to_vec(&entries(&encoded)).map_err(|error| error.to_string())?;
+        Ok::<_, String>((digest(&json), codec::compress(&json)?))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let manifest_blob = stage_bytes(orch, &scratch.id, pin_id, compressed.into()).await?;
+    let delta = RefDelta::between(head, &tree);
+    let holds = state
+        .snapshots_holding(
+            &scratch.id,
+            &delta.removed,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .into_iter()
+        .map(|hold| {
+            let digests =
+                serde_json::to_string(&hold.digests).map_err(|error| error.to_string())?;
+            Ok((hold.snapshot_id, hold.expires_at, digests))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let publication = Arc::new(Publication {
+        scratch: scratch.clone(),
+        writer: writer.to_owned(),
+        manifest_digest: manifest_digest.clone(),
+        manifest_blob,
+        head_bytes: tree.values().map(|blob| blob.size).sum(),
+        written_bytes,
+        pin_id: pin_id.to_owned(),
+        added: serde_json::to_string(&delta.added).map_err(|error| error.to_string())?,
+        removed: delta.removed,
+        holds,
+    });
     orch.db
         .local
         .exclusive(move |conn| {
-            let (scratch, writer, new_digest, json, hashes) = (
-                scratch.clone(),
-                writer.clone(),
-                new_digest.clone(),
-                json.clone(),
-                hashes.clone(),
-            );
-            let migration_pin = migration_pin.clone();
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT key FROM json_each(?1) h LEFT JOIN bucket_blobs b ON b.sha256=h.key
-                 WHERE b.state IS NOT 'present' OR b.size_bytes<>h.value LIMIT 1",
-                        vec![Value::Text(hashes.clone())],
-                    )
-                    .await?;
-                if let Some(row) = rows.next().await? {
-                    return Err(DbError::Row(format!(
-                        "scratch blob {} is not verified",
-                        row.text(0)?
-                    )));
-                }
-                drop(rows);
-                let moved = conn
-                    .execute(
-                        "UPDATE node_scratches SET manifest_digest=?4, head_bytes=?5,
-                    head_seq=head_seq+?6, written_bytes=written_bytes+?7,
-                    head_executor_id=CASE WHEN ?6=0 THEN head_executor_id ELSE ?8 END,
-                    head_commit=CASE WHEN ?6=0 THEN head_commit ELSE NULL END
-                 WHERE id=?1 AND closed_at IS NULL
-                   AND head_seq=?2 AND manifest_digest IS ?3 AND head_commit IS ?9",
-                        vec![
-                            Value::Text(scratch.id.clone()),
-                            Value::Integer(scratch.head_seq as i64),
-                            scratch.manifest_digest.map_or(Value::Null, Value::Text),
-                            Value::Text(new_digest),
-                            Value::Integer(bytes as i64),
-                            Value::Integer(i64::from(migration_pin.is_none())),
-                            Value::Integer(added as i64),
-                            Value::Text(writer),
-                            scratch.head_commit.map_or(Value::Null, Value::Text),
-                        ],
-                    )
-                    .await?;
-                if moved != 1 {
-                    return Err(DbError::Row(
-                        "the scratch head moved before publication".into(),
-                    ));
-                }
-                conn.execute(
-                    "INSERT INTO node_scratch_manifests(scratch_id,entries_json) VALUES(?1,?2)
-                 ON CONFLICT(scratch_id) DO UPDATE SET entries_json=excluded.entries_json",
-                    vec![Value::Text(scratch.id.clone()), Value::Text(json)],
-                )
-                .await?;
-                conn.execute(
-                    "DELETE FROM node_scratch_blob_refs WHERE scratch_id=?1
-                   AND sha256 NOT IN (SELECT key FROM json_each(?2))",
-                    vec![Value::Text(scratch.id.clone()), Value::Text(hashes.clone())],
-                )
-                .await?;
-                conn.execute(
-                    "INSERT OR IGNORE INTO node_scratch_blob_refs(scratch_id,sha256)
-                 SELECT ?1,key FROM json_each(?2)",
-                    vec![Value::Text(scratch.id.clone()), Value::Text(hashes)],
-                )
-                .await?;
-                if let Some(pin_id) = migration_pin {
-                    conn.execute(DELETE_PIN, params![scratch.id, pin_id])
-                        .await?;
-                }
-                Ok(())
-            })
+            let publication = Arc::clone(&publication);
+            Box::pin(async move { commit_publication(conn, &publication).await })
         })
         .await
         .map_err(|error| error.to_string())?;
-    Ok(digest)
+    state.cache_manifest(&scratch.id, &manifest_digest, tree);
+    Ok(manifest_digest)
+}
+
+async fn commit_publication(
+    conn: &TrackedConnection,
+    publication: &Publication,
+) -> Result<(), DbError> {
+    let scratch = &publication.scratch;
+    let importing = scratch.manifest_digest.is_none();
+    let mut rows = conn
+        .query(
+            "SELECT key FROM json_each(?1) h LEFT JOIN bucket_blobs b ON b.sha256=h.key
+              WHERE b.state IS NOT 'present' OR b.size_bytes<>h.value LIMIT 1",
+            vec![Value::Text(publication.added.clone())],
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        return Err(DbError::Row(format!(
+            "scratch blob {} is not verified",
+            row.text(0)?
+        )));
+    }
+    drop(rows);
+    let moved = conn
+        .execute(
+            "UPDATE node_scratches SET manifest_digest=?4, head_bytes=?5,
+                    head_seq=head_seq+?6, written_bytes=written_bytes+?7,
+                    head_executor_id=CASE WHEN ?6=0 THEN head_executor_id ELSE ?8 END,
+                    head_commit=CASE WHEN ?6=0 THEN head_commit ELSE NULL END,
+                    manifest_blob_sha256=?10
+              WHERE id=?1 AND closed_at IS NULL
+                AND head_seq=?2 AND manifest_digest IS ?3 AND head_commit IS ?9",
+            vec![
+                Value::Text(scratch.id.clone()),
+                Value::Integer(scratch.head_seq as i64),
+                scratch
+                    .manifest_digest
+                    .clone()
+                    .map_or(Value::Null, Value::Text),
+                Value::Text(publication.manifest_digest.clone()),
+                Value::Integer(publication.head_bytes as i64),
+                Value::Integer(i64::from(!importing)),
+                Value::Integer(publication.written_bytes as i64),
+                Value::Text(publication.writer.clone()),
+                scratch.head_commit.clone().map_or(Value::Null, Value::Text),
+                Value::Text(publication.manifest_blob.clone()),
+            ],
+        )
+        .await?;
+    if moved != 1 {
+        return Err(DbError::Row(
+            "the scratch head moved before publication".into(),
+        ));
+    }
+    // WHY: GC takes no scratch lock, so a digest a live snapshot still promises must gain its pin
+    // in the transaction that drops its head reference.
+    for (snapshot_id, expires_at, digests) in &publication.holds {
+        conn.execute(
+            "INSERT INTO node_scratch_blob_pins(scratch_id,pin_id,sha256,expires_at)
+             SELECT ?1, ?2, value, ?3 FROM json_each(?4) WHERE true
+             ON CONFLICT(scratch_id,pin_id,sha256) DO UPDATE SET expires_at=excluded.expires_at",
+            vec![
+                Value::Text(scratch.id.clone()),
+                Value::Text(snapshot_id.clone()),
+                Value::Integer(*expires_at),
+                Value::Text(digests.clone()),
+            ],
+        )
+        .await?;
+    }
+    for chunk in publication.removed.chunks(IN_LIST_CHUNK) {
+        let mut values = vec![Value::Text(scratch.id.clone())];
+        values.extend(chunk.iter().cloned().map(Value::Text));
+        conn.execute(delete_refs_sql(chunk.len()), values).await?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO node_scratch_blob_refs(scratch_id,sha256)
+         SELECT ?1,key FROM json_each(?2)",
+        vec![
+            Value::Text(scratch.id.clone()),
+            Value::Text(publication.added.clone()),
+        ],
+    )
+    .await?;
+    conn.execute(
+        "DELETE FROM node_scratch_manifests WHERE scratch_id=?1",
+        vec![Value::Text(scratch.id.clone())],
+    )
+    .await?;
+    conn.execute(
+        DELETE_PIN,
+        params![scratch.id.as_str(), publication.pin_id.as_str()],
+    )
+    .await?;
+    Ok(())
+}
+
+// WHY: Turso seeks only the first column of the primary key for an IN list on the second, which
+// walks every reference of the scratch. The unary plus makes it seek each digest instead.
+fn delete_refs_sql(digests: usize) -> String {
+    format!(
+        "DELETE FROM node_scratch_blob_refs WHERE +scratch_id = ? AND sha256 IN ({})",
+        placeholders(digests)
+    )
 }
 
 fn original_repo(
@@ -359,46 +514,43 @@ async fn original_tree(
 pub(super) async fn preview_tree(
     orch: &Orchestrator,
     scratch: &NodeScratch,
-) -> Result<Tree, String> {
+) -> Result<Arc<Tree>, String> {
     if scratch.manifest_digest.is_some() {
         load(orch, scratch).await
     } else if let Some(commit) = &scratch.head_commit {
-        original_tree(original_repo(orch, scratch), commit.clone()).await
+        original_tree(original_repo(orch, scratch), commit.clone())
+            .await
+            .map(Arc::new)
     } else {
-        Ok(Tree::new())
+        Ok(Arc::default())
     }
 }
 
-pub(super) async fn ensure(orch: &Orchestrator, scratch: &mut NodeScratch) -> Result<Tree, String> {
+pub(super) async fn ensure(
+    orch: &Orchestrator,
+    scratch: &mut NodeScratch,
+) -> Result<Arc<Tree>, String> {
     if scratch.manifest_digest.is_some() {
         if scratch.head_commit.is_some() {
             retire_original(orch, scratch).await?;
         }
         return load(orch, scratch).await;
     }
-    let mut pin = MigrationPin::new(orch.db.local.clone(), scratch.id.clone());
-    let pin_id = pin.id.as_deref().expect("new migration pin");
-    let tree = match migrate(orch, scratch, pin_id).await {
-        Ok(tree) => tree,
-        Err(error) => {
-            release_pin(&pin.db, &pin.scratch_id, pin_id).await;
-            pin.id = None;
-            return Err(error);
-        }
-    };
-    pin.id = None;
+    let pin = StagingPin::new(orch.db.local.clone(), scratch.id.clone());
+    let migrated = migrate(orch, scratch, pin.id()).await;
+    let tree = pin.settle(migrated).await?;
     retire_original(orch, scratch).await?;
     Ok(tree)
 }
 
-struct MigrationPin {
+struct StagingPin {
     db: Arc<LocalDb>,
     scratch_id: String,
     id: Option<String>,
     runtime: tokio::runtime::Handle,
 }
 
-impl MigrationPin {
+impl StagingPin {
     fn new(db: Arc<LocalDb>, scratch_id: String) -> Self {
         Self {
             db,
@@ -407,9 +559,21 @@ impl MigrationPin {
             runtime: tokio::runtime::Handle::current(),
         }
     }
+
+    fn id(&self) -> &str {
+        self.id.as_deref().expect("an unsettled staging pin")
+    }
+
+    async fn settle<T>(mut self, published: Result<T, String>) -> Result<T, String> {
+        if published.is_err() {
+            release_pin(&self.db, &self.scratch_id, self.id()).await;
+        }
+        self.id = None;
+        published
+    }
 }
 
-impl Drop for MigrationPin {
+impl Drop for StagingPin {
     fn drop(&mut self) {
         if let Some(pin_id) = self.id.take() {
             let db = self.db.clone();
@@ -425,7 +589,7 @@ async fn migrate(
     orch: &Orchestrator,
     scratch: &mut NodeScratch,
     pin_id: &str,
-) -> Result<Tree, String> {
+) -> Result<Arc<Tree>, String> {
     let tree = if let Some(commit) = &scratch.head_commit {
         let repo = original_repo(orch, scratch);
         let mut tree = original_tree(repo.clone(), commit.clone()).await?;
@@ -439,7 +603,17 @@ async fn migrate(
     } else {
         Tree::new()
     };
-    let manifest_digest = publish_manifest(orch, scratch, &tree, "", 0, Some(pin_id)).await?;
+    let tree = Arc::new(tree);
+    let manifest_digest = publish_manifest(
+        orch,
+        scratch,
+        &Tree::new(),
+        Arc::clone(&tree),
+        "",
+        0,
+        pin_id,
+    )
+    .await?;
     scratch.manifest_digest = Some(manifest_digest);
     Ok(tree)
 }
@@ -786,16 +960,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let pin = MigrationPin::new(db.clone(), scratch.id.clone());
+        let pin = StagingPin::new(db.clone(), scratch.id.clone());
         db.execute(
             "INSERT INTO node_scratch_blob_pins(scratch_id,pin_id,sha256,expires_at)
              VALUES(?1,?2,?3,?4)",
-            params![
-                scratch.id.as_str(),
-                pin.id.as_deref().unwrap(),
-                digest(b"staged"),
-                i64::MAX
-            ],
+            params![scratch.id.as_str(), pin.id(), digest(b"staged"), i64::MAX],
         )
         .await
         .unwrap();
@@ -821,6 +990,21 @@ mod tests {
         })
         .await
         .expect("cancelled migration pin was not released");
+    }
+
+    #[tokio::test]
+    async fn removing_references_seeks_each_digest() {
+        let world = world(None).await;
+        let plan = cairn_db::storage::query_plan(
+            &world.orch.db.local,
+            &delete_refs_sql(3),
+            vec![Value::Text(String::new()); 4],
+        )
+        .await;
+        assert!(
+            plan.contains("idx_node_scratch_blob_refs_digest (sha256=?)"),
+            "{plan}"
+        );
     }
 
     #[tokio::test]
