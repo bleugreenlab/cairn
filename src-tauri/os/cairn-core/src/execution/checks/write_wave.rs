@@ -3,7 +3,8 @@ use cairn_fleet::placement_state::clock_utc;
 mod durable;
 mod shadow;
 
-pub(super) async fn rearm_at_boot(orch: &Orchestrator) {
+#[doc(hidden)]
+pub async fn rearm_at_boot(orch: &Orchestrator) {
     durable::rearm(orch).await;
 }
 
@@ -13,40 +14,44 @@ pub(super) async fn compact_delivered_backlog(orch: &Orchestrator, db: &Arc<Loca
 
 use super::*;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 static CRASH_AFTER_FOLD: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-#[cfg(test)]
-pub(super) fn crash_after_fold_for_test(id: &str) {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn crash_after_fold_for_test(id: &str) {
     CRASH_AFTER_FOLD.lock().unwrap().insert(id.to_string());
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 static CRASH_AFTER_RECORD: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-#[cfg(test)]
-pub(super) fn crash_after_record_for_test(id: &str) {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn crash_after_record_for_test(id: &str) {
     CRASH_AFTER_RECORD.lock().unwrap().insert(id.to_string());
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 static FOLD_ATTEMPTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(test)]
-pub(super) fn count_fold_attempts_for_test(job: &str, storage_failures: usize) {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn count_fold_attempts_for_test(job: &str, storage_failures: usize) {
     FOLD_ATTEMPTS
         .lock()
         .unwrap()
         .insert(job.to_string(), (0, storage_failures));
 }
 
-#[cfg(test)]
-pub(super) fn take_fold_attempts_for_test(job: &str) -> usize {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn take_fold_attempts_for_test(job: &str) -> usize {
     FOLD_ATTEMPTS
         .lock()
         .unwrap()
@@ -54,12 +59,13 @@ pub(super) fn take_fold_attempts_for_test(job: &str) -> usize {
         .map_or(0, |(attempts, _)| attempts)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 static CRASH_AFTER_RAW: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-#[cfg(test)]
-pub(super) fn crash_after_raw_for_test(id: &str) {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn crash_after_raw_for_test(id: &str) {
     CRASH_AFTER_RAW.lock().unwrap().insert(id.to_string());
 }
 
@@ -143,17 +149,16 @@ pub(super) fn delta_patch_excerpt(repo: &Path, delta: &crate::fleet::MutationDel
         .unwrap_or_else(|| "(delta patch unavailable)".into())
 }
 
-pub(super) fn fix_is_attributed_to_declared_fixers(
-    paths: &[String],
-    fixers: &[&InputSelector],
-) -> bool {
+#[doc(hidden)]
+pub fn fix_is_attributed_to_declared_fixers(paths: &[String], fixers: &[&InputSelector]) -> bool {
     !fixers.is_empty()
         && paths
             .iter()
             .all(|path| fixers.iter().any(|fixer| fixer.matches(path)))
 }
 
-pub(super) fn verdict_survives_fix(
+#[doc(hidden)]
+pub fn verdict_survives_fix(
     fix_landed_on_tested_base: bool,
     produced_fold: bool,
     fix_attributed: bool,
@@ -165,7 +170,8 @@ pub(super) fn verdict_survives_fix(
         || (!base_relative && fix_landed_on_tested_base && fix_attributed && produced_fold)
 }
 
-pub(super) fn split_write_check_batch_outcome(
+#[doc(hidden)]
+pub fn split_write_check_batch_outcome(
     outcome: CellOutcome,
     account: &cairn_fleet::execution_lifetime::CellAccount,
     expected: usize,
@@ -515,7 +521,8 @@ pub(super) fn write_wave_transport(
     Ok(transport)
 }
 
-pub(super) fn stamp_substrate_elapsed(
+#[doc(hidden)]
+pub fn stamp_substrate_elapsed(
     results: &mut HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>>,
     elapsed: std::time::Duration,
 ) {
@@ -640,13 +647,15 @@ impl WriteCheckTarget<'_> {
     }
 }
 
-pub(super) const WRITE_CHECK_INLINE_WAIT: std::time::Duration =
+#[doc(hidden)]
+pub const WRITE_CHECK_INLINE_WAIT: std::time::Duration =
     std::time::Duration::from_millis(cairn_common::write_contract::WRITE_CHECK_INLINE_WAIT_MS);
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct InlineWaitBounds {
-    pub(super) start: std::time::Duration,
-    pub(super) total: std::time::Duration,
+#[doc(hidden)]
+pub struct InlineWaitBounds {
+    pub start: std::time::Duration,
+    pub total: std::time::Duration,
 }
 
 pub(super) const WRITE_CHECK_INLINE_WAIT_BOUNDS: InlineWaitBounds = InlineWaitBounds {
@@ -689,7 +698,8 @@ pub(super) struct PendingWave {
     pub(super) progress: WaveProgress,
 }
 
-pub(super) async fn await_write_check_wave<F, D, DF>(
+#[doc(hidden)]
+pub async fn await_write_check_wave<F, D, DF>(
     guard: WriteChecksInFlightGuard,
     bounds: InlineWaitBounds,
     mut progress: tokio::sync::watch::Receiver<WaveProgress>,
@@ -887,10 +897,12 @@ pub(super) fn whole_ms(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-pub(super) type OfferedOutcome = (Option<String>, tokio::sync::oneshot::Sender<()>);
+#[doc(hidden)]
+pub type OfferedOutcome = (Option<String>, tokio::sync::oneshot::Sender<()>);
 
 // WHY: A successful send only buffers the summary; cancellation before receipt must still trigger late delivery.
-pub(super) async fn hand_off_wave_outcome<D, DF>(
+#[doc(hidden)]
+pub async fn hand_off_wave_outcome<D, DF>(
     offer: tokio::sync::oneshot::Sender<OfferedOutcome>,
     summary: Option<String>,
     deliver_late: D,
@@ -1013,17 +1025,19 @@ pub async fn deliver_late_write_check_summary(
     }
 }
 
-pub(super) struct LateWave<'a> {
-    pub(super) commit: Option<&'a str>,
-    pub(super) wave_id: &'a str,
-    pub(super) superseded: Option<&'a crate::execution::late_write_checks::SupersededWaves>,
+#[doc(hidden)]
+pub struct LateWave<'a> {
+    pub commit: Option<&'a str>,
+    pub wave_id: &'a str,
+    pub superseded: Option<&'a crate::execution::late_write_checks::SupersededWaves>,
 }
 
 pub(super) fn late_write_check_key(job_id: &str, wave_id: &str) -> String {
     format!("write-checks:{job_id}:{wave_id}")
 }
 
-pub(super) fn late_write_check_message(wave: &LateWave<'_>, summary: &str) -> String {
+#[doc(hidden)]
+pub fn late_write_check_message(wave: &LateWave<'_>, summary: &str) -> String {
     let subject = match wave.commit {
         Some(commit) => format!(
             "commit {}",
@@ -1130,13 +1144,15 @@ pub(super) fn stage_words(stage: WaveStage) -> &'static str {
     }
 }
 
-pub(super) struct WriteChecksInFlightGuard {
+#[doc(hidden)]
+pub struct WriteChecksInFlightGuard {
     pub(super) orch: Orchestrator,
     pub(super) job_id: String,
 }
 
 impl WriteChecksInFlightGuard {
-    pub(super) fn new(orch: &Orchestrator, job_id: &str) -> Self {
+    #[doc(hidden)]
+    pub fn new(orch: &Orchestrator, job_id: &str) -> Self {
         orch.begin_write_checks(job_id);
         let _ = orch.services.emitter.emit(
             "db-change",
@@ -1159,8 +1175,9 @@ impl Drop for WriteChecksInFlightGuard {
     }
 }
 
-#[cfg(test)]
-pub(super) async fn run_write_checks_after_seal_inner(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn run_write_checks_after_seal_inner(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
     cwd: &str,
@@ -1743,7 +1760,7 @@ pub(super) async fn drive_write_wave(
             let Some(delta) = delta else {
                 continue;
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             if CRASH_AFTER_RAW.lock().unwrap().remove(&wave_id) {
                 panic!("simulated runner loss after durable raw delta, before publication");
             }
@@ -1818,7 +1835,7 @@ pub(super) async fn drive_write_wave(
                     continue;
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             if CRASH_AFTER_FOLD.lock().unwrap().remove(&wave_id) {
                 panic!("simulated runner loss after a durable fold, before successor planning");
             }
@@ -2075,7 +2092,7 @@ pub(super) async fn drive_write_wave(
             }
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if CRASH_AFTER_RECORD.lock().unwrap().remove(&wave_id) {
         panic!("simulated runner loss after final fixer observations, before verifier successors");
     }
@@ -2277,27 +2294,28 @@ pub(super) async fn drive_write_wave(
     Some(format_fixed_batch_summary(&summary, &commits, &paths))
 }
 
-pub(super) struct WriteWaveRequests {
-    pub(super) cache_authority: crate::runs::branch::BranchResolution,
-    pub(super) run_context: RunContext,
-    pub(super) repository: String,
-    pub(super) store_dir: PathBuf,
-    pub(super) checks: HashMap<String, CheckCommand>,
-    pub(super) timeouts: Vec<u32>,
-    pub(super) governing_revision: ConfigRevision,
-    pub(super) sealed_workspace_check:
-        Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
-    pub(super) cell_env: Vec<(String, String)>,
-    pub(super) tool_use_id: String,
-    pub(super) board: CheckStatusBoard,
-    pub(super) seat: cairn_fleet::seat::CheckSeat,
+#[doc(hidden)]
+pub struct WriteWaveRequests {
+    pub cache_authority: crate::runs::branch::BranchResolution,
+    pub run_context: RunContext,
+    pub repository: String,
+    pub store_dir: PathBuf,
+    pub checks: HashMap<String, CheckCommand>,
+    pub timeouts: Vec<u32>,
+    pub governing_revision: ConfigRevision,
+    pub sealed_workspace_check: Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
+    pub cell_env: Vec<(String, String)>,
+    pub tool_use_id: String,
+    pub board: CheckStatusBoard,
+    pub seat: cairn_fleet::seat::CheckSeat,
 }
 
-pub(super) struct LaneAt<'a> {
-    pub(super) commit: &'a str,
-    pub(super) tree_hash: &'a str,
-    pub(super) keyed: &'a [(CheckPlan, String)],
-    pub(super) process_env: &'a [(String, String)],
+#[doc(hidden)]
+pub struct LaneAt<'a> {
+    pub commit: &'a str,
+    pub tree_hash: &'a str,
+    pub keyed: &'a [(CheckPlan, String)],
+    pub process_env: &'a [(String, String)],
 }
 
 impl WriteWaveRequests {
@@ -2307,7 +2325,8 @@ impl WriteWaveRequests {
         authority
     }
 
-    pub(super) fn request(
+    #[doc(hidden)]
+    pub fn request(
         &self,
         index: usize,
         at: &LaneAt<'_>,
@@ -2382,13 +2401,15 @@ impl WriteWaveRequests {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct WriteWaveSplit {
-    pub(super) fixers: Vec<usize>,
-    pub(super) verifiers: Vec<usize>,
-    pub(super) refused: Vec<(usize, String)>,
+#[doc(hidden)]
+pub struct WriteWaveSplit {
+    pub fixers: Vec<usize>,
+    pub verifiers: Vec<usize>,
+    pub refused: Vec<(usize, String)>,
 }
 
-pub(super) fn split_write_wave(
+#[doc(hidden)]
+pub fn split_write_wave(
     keyed: &[(CheckPlan, String)],
     checks: &HashMap<String, CheckCommand>,
     misses: &[usize],
@@ -2477,7 +2498,7 @@ pub async fn fold_fixer_delta(
     fold: FixerFold<'_>,
     since: i64,
 ) -> Result<crate::runs::publication::PublishedSlotDelta, FixerFoldFailure> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if let Some((attempts, storage_failures)) = FOLD_ATTEMPTS
         .lock()
         .unwrap()
@@ -2652,7 +2673,8 @@ pub(super) struct FixedWave {
 pub(super) const FOLD_HANDOFF_WAIT: std::time::Duration =
     std::time::Duration::from_millis(2 * DEFAULT_WRITE_CHECK_TIMEOUT_MS as u64);
 
-pub(super) fn lane_key(project_id: &str, (plan, input_hash): &(CheckPlan, String)) -> LaneKey {
+#[doc(hidden)]
+pub fn lane_key(project_id: &str, (plan, input_hash): &(CheckPlan, String)) -> LaneKey {
     LaneKey {
         project_id: project_id.to_string(),
         check_name: plan.name.clone(),
@@ -2660,7 +2682,8 @@ pub(super) fn lane_key(project_id: &str, (plan, input_hash): &(CheckPlan, String
     }
 }
 
-pub(super) async fn lanes_left_to_run(
+#[doc(hidden)]
+pub async fn lanes_left_to_run(
     db: Arc<LocalDb>,
     claims: &mut WaveClaims,
     scope: CheckReuseScope<'_>,

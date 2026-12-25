@@ -1,12 +1,18 @@
-use std::collections::HashMap;
-
-use cairn_db::turso::params;
-
-use super::projection::{FactTier, Owner};
-use super::store::{self, Lease};
-use crate::execution::queue::{self, Activity, ExecutionFact, PlacementSnapshot, StoredRow};
-use crate::orchestrator::Orchestrator;
+use cairn_core::deadline::Deadline;
+use cairn_core::execution::placement::filing::{
+    capture, capture_placement, enrich_admitted, persist_forecast, FilingSnapshot,
+};
+use cairn_core::execution::placement::projection::{FactTier, Owner};
+use cairn_core::execution::placement::store;
+use cairn_core::execution::placement::store::Lease;
+use cairn_core::execution::queue;
+use cairn_core::execution::queue::{Activity, ExecutionFact, PlacementSnapshot, StoredRow};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::judgment::token_forecast;
+use cairn_core::judgment::token_forecast::contract::ForecastOutcome;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_db::turso::params;
+use std::collections::HashMap;
 
 fn owner(project: &str) -> Owner {
     Owner {
@@ -16,7 +22,7 @@ fn owner(project: &str) -> Owner {
 }
 
 async fn fixture() -> Orchestrator {
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     seed_projects(&orch).await;
     orch
 }
@@ -36,7 +42,7 @@ async fn seed_projects(orch: &Orchestrator) {
 
 fn set_cap(orch: &Orchestrator, cap: i64) {
     // WHY: update_settings spawns a detached settle that races hand-seeded rows and held leases.
-    orch.store_settings_unchecked_for_test(crate::models::UpdateSettings {
+    orch.store_settings_unchecked_for_test(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(cap as _),
         ..Default::default()
     });
@@ -123,12 +129,12 @@ async fn pin_in_place(orch: &Orchestrator, id: &str) {
     };
     queue::apply_override_with_delta(
         orch,
-        super::protection::Actor {
+        cairn_core::execution::placement::protection::Actor {
             provenance: serde_json::json!({"source":"runner"}),
             project_id: None,
             thread_id: None,
         },
-        super::protection::Mutation::Move {
+        cairn_core::execution::placement::protection::Mutation::Move {
             execution_id: id.into(),
             position: at + 1,
         },
@@ -151,8 +157,8 @@ async fn placement_permutes_only_the_owners_movable_positions() {
     ] {
         file(&db, n, id, project).await;
     }
-    crate::execution::queue::tests::seed_job(&db, "a2", "j-a2", "running").await;
-    crate::execution::queue::tests::seed_stored_status(&db).await;
+    cairn_core::execution::queue::testing::seed_job(&db, "a2", "j-a2", "running").await;
+    cairn_core::execution::queue::testing::seed_stored_status(&db).await;
     queue::read(&orch).await.unwrap();
     db.execute(
         "INSERT INTO run_queue(execution_id,issue_id,rank,added_at,project_id,owner_key,membership_id)
@@ -391,7 +397,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     let thread_id = format!("placement-{}", uuid::Uuid::new_v4());
     db.execute("INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES(?1,'p','direction',1,1)",
         params![thread_id.as_str()]).await.unwrap();
-    crate::threads::testing::seed_record(&db, &thread_id).await;
+    cairn_core::threads::testing::seed_record(&db, &thread_id).await;
     queue::read(&orch).await.unwrap();
     let lease = lease(&orch, "a4").await;
 
@@ -480,7 +486,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     );
     assert_eq!(listed(&db).await, ["seat", "a1", "b1", "a4", "a3", "a2"]);
 
-    use crate::threads::db_store::{self, WriteScope, WriteStatement};
+    use cairn_core::threads::db_store::{self, WriteScope, WriteStatement};
     let scope = WriteScope {
         thread_id: thread_id.clone(),
         project_id: "p".into(),
@@ -620,8 +626,8 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     );
     assert_eq!(listed(&db).await, unchanged);
 
-    use crate::tenets::{self, Answer, Proposal, Proposer, TenetOrigin, Verdict};
     use cairn_common::identity::PrincipalRef;
+    use cairn_core::tenets::{self, Answer, Proposal, Proposer, TenetOrigin, Verdict};
     let proposer = Proposer {
         project_id: "p".into(),
         thread_id: thread_id.clone(),
@@ -686,7 +692,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     assert_eq!(listed(&db).await, unchanged);
 
     let ranked = reversed(&movable(&approved));
-    assert!(queue::apply_placement_with_precommit(&orch,&approved,&rescore,&ranked,async {
+    assert!(queue::apply_placement_at_boundary(&orch,&approved,&rescore,&ranked,"",async {
         write_direction(&orch,&scope,&["UPDATE intent SET current_intent='Persist every recovery obligation before acting' WHERE id=1"]).await.unwrap();
     }).await.unwrap());
     let latest = queue::placement_snapshot(&orch, &thread_owner)
@@ -697,7 +703,9 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     let applied=db.query_opt_text("SELECT context_version FROM queue_placements WHERE job_id=?1 AND status='applied' ORDER BY sequence DESC LIMIT 1",
         params![rescore_id.as_str()]).await.unwrap().unwrap();
     assert_eq!(applied, approved.context.version);
-    super::jobs::reconcile_contexts(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::reconcile_contexts(&orch)
+        .await
+        .unwrap();
     let pending=db.query_opt("SELECT state,context_version,next_attempt_at,last_rescore_started_at FROM queue_placement_jobs WHERE id=?1",
         params![rescore_id.as_str()],|r|Ok((r.text(0)?,r.text(1)?,r.i64(2)?,r.i64(3)?))).await.unwrap().unwrap();
     assert_eq!(
@@ -712,7 +720,9 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     )
     .await
     .unwrap();
-    super::jobs::reconcile_contexts(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::reconcile_contexts(&orch)
+        .await
+        .unwrap();
     assert_eq!(
         job_state(&db, &rescore_id).await.as_deref(),
         Some("cancelled")
@@ -725,7 +735,9 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
         &orch, &scope,
         &["UPDATE intent SET current_intent='Persist every recovery obligation before acting' WHERE id=1"],
     ).await.unwrap();
-    super::jobs::reconcile_contexts(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::reconcile_contexts(&orch)
+        .await
+        .unwrap();
     assert!(
         store::claim(&db, &rescore_id, orch.services.clock.now(), 30)
             .await
@@ -743,7 +755,9 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     let newest = queue::placement_snapshot(&orch, &thread_owner)
         .await
         .unwrap();
-    super::jobs::reconcile_contexts(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::reconcile_contexts(&orch)
+        .await
+        .unwrap();
     assert_eq!(
         db.query_opt_text(
             "SELECT context_version FROM queue_placement_jobs WHERE id=?1",
@@ -933,7 +947,9 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
         file(&db, n, id, "p").await;
     }
     queue::read(&orch).await.unwrap();
-    super::jobs::sweep(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::sweep(&orch)
+        .await
+        .unwrap();
     assert_eq!(listed(&db).await, ["seat", "a2", "a1"]);
     let p = owner("p").key();
     assert_eq!(
@@ -962,7 +978,7 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
     );
 
     let before = identities(&db).await;
-    crate::execution::jobs::parked_writes::journal_startup_writes_landed(&orch);
+    cairn_core::execution::jobs::parked_writes::journal_startup_writes_landed(&orch);
     let writes = db.write_transaction_count();
     queue::read(&orch).await.unwrap();
     assert_eq!(
@@ -1100,7 +1116,9 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
     .await
     .unwrap();
     queue::read(&orch).await.unwrap();
-    super::jobs::sweep(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::sweep(&orch)
+        .await
+        .unwrap();
     assert_eq!(listed(&db).await, ["seat", "seatr", "a2", "a2r", "a1"]);
     let job = insertion_job(&db, "seatr").await;
     assert_eq!(job_state(&db, &job).await.as_deref(), Some("completed"));
@@ -1257,7 +1275,8 @@ impl Complete for Recorder {
 }
 
 async fn transport_fixture(scorer: Arc<Inverted>) -> Orchestrator {
-    let orch = crate::orchestrator::decide_fixtures::with_openrouter_complete(scorer).await;
+    let orch =
+        cairn_core::internal::orchestrator::decide_fixtures::with_openrouter_complete(scorer).await;
     seed_projects(&orch).await;
     orch
 }
@@ -1283,7 +1302,7 @@ async fn lane(orch: &Orchestrator, held: &[(&str, usize)], new: (&str, usize)) {
         file(db, *n, id, "p").await;
         want(db, id).await;
     }
-    crate::execution::queue::tests::seed_stored_status(db).await;
+    cairn_core::execution::queue::testing::seed_stored_status(db).await;
     queue::read(orch).await.unwrap();
     db.execute(
         "UPDATE queue_placement_jobs SET state='completed' WHERE kind='insertion'",
@@ -1293,14 +1312,14 @@ async fn lane(orch: &Orchestrator, held: &[(&str, usize)], new: (&str, usize)) {
     .unwrap();
     file(db, new.1, new.0, "p").await;
     want(db, new.0).await;
-    crate::execution::queue::tests::seed_stored_status(db).await;
+    cairn_core::execution::queue::testing::seed_stored_status(db).await;
     queue::read(orch).await.unwrap();
 }
 
-fn unexpiring() -> crate::deadline::Deadline {
-    let (deadline, _never_fired) = crate::deadline::Deadline::injected(
-        Instant::now() + super::filing::BUDGET,
-        super::filing::BUDGET,
+fn unexpiring() -> cairn_core::deadline::Deadline {
+    let (deadline, _never_fired) = cairn_core::deadline::Deadline::injected(
+        Instant::now() + cairn_core::execution::placement::filing::BUDGET,
+        cairn_core::execution::placement::filing::BUDGET,
     );
     deadline
 }
@@ -1325,7 +1344,10 @@ where
 }
 
 async fn sweep_to_completion(orch: &Orchestrator) {
-    for worker in super::jobs::sweep_within(orch, unexpiring).await.unwrap() {
+    for worker in cairn_core::execution::placement::jobs::sweep_within(orch, unexpiring)
+        .await
+        .unwrap()
+    {
         worker.await.unwrap();
     }
 }
@@ -1338,15 +1360,15 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
         inner: scorer.clone(),
         prompts: std::sync::Mutex::new(Vec::new()),
     });
-    let orch = crate::orchestrator::decide_fixtures::with_openrouter_complete(sent.clone()).await;
+    let orch =
+        cairn_core::internal::orchestrator::decide_fixtures::with_openrouter_complete(sent.clone())
+            .await;
     seed_projects(&orch).await;
     let db = orch.db.local.clone();
     lane(&orch, &[("a1", 2), ("a2", 3), ("a3", 4)], ("new", 5)).await;
     assert_eq!(listed(&db).await, ["seat", "a1", "a2", "a3", "new"]);
 
-    let filed = super::filing::enrich(&orch, "new", "p", unexpiring())
-        .await
-        .unwrap();
+    let filed = enrich(&orch, "new", "p", unexpiring()).await.unwrap();
     assert_eq!(listed(&db).await, ["seat", "new", "a1", "a2", "a3"]);
     assert_eq!((filed.queued, filed.owner_ordinal), (Some(1), Some(1)));
     assert!(!filed.ranking_pending);
@@ -1402,7 +1424,7 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
             );
         }
     }
-    super::filing::assert_forecast_roundtrip(&orch, &filed, "p").await;
+    assert_forecast_roundtrip(&orch, &filed, "p").await;
 
     pin_in_place(&orch, "a1").await;
     let open_rescores = || {
@@ -1414,8 +1436,12 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
     };
     let before_baseline = listed(&db).await;
     let calls_before_baseline = scorer.calls.load(SeqCst);
-    super::jobs::reconcile_contexts(&orch).await.unwrap();
-    super::jobs::reconcile_contexts(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::reconcile_contexts(&orch)
+        .await
+        .unwrap();
+    cairn_core::execution::placement::jobs::reconcile_contexts(&orch)
+        .await
+        .unwrap();
     assert_eq!(listed(&db).await, before_baseline);
     assert_eq!(scorer.calls.load(SeqCst), calls_before_baseline);
     assert!(open_rescores().await.unwrap().is_empty());
@@ -1432,12 +1458,12 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
     queue::move_to(&orch, "a2", 3).await.unwrap();
     queue::apply_override(
         &orch,
-        super::protection::Actor {
+        cairn_core::execution::placement::protection::Actor {
             provenance: serde_json::json!({"source": "fixture"}),
             project_id: None,
             thread_id: None,
         },
-        super::protection::Mutation::Unpin {
+        cairn_core::execution::placement::protection::Mutation::Unpin {
             execution_ids: vec!["a2".into()],
             membership_ids: None,
         },
@@ -1525,7 +1551,7 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
         };
         let applied_before = receipts(db.clone(), job.clone()).await;
         for _ in 0..2 {
-            super::jobs::enrich(&orch, subject, unexpiring())
+            cairn_core::execution::placement::jobs::enrich(&orch, subject, unexpiring())
                 .await
                 .unwrap();
             assert_eq!(job_state(&db, &job).await.as_deref(), Some("completed"));
@@ -1572,11 +1598,11 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
         reads.fetch_add(1, SeqCst);
     }));
 
-    let (deadline, expire) = crate::deadline::Deadline::injected(
-        Instant::now() + super::filing::BUDGET,
-        super::filing::BUDGET,
+    let (deadline, expire) = cairn_core::deadline::Deadline::injected(
+        Instant::now() + cairn_core::execution::placement::filing::BUDGET,
+        cairn_core::execution::placement::filing::BUDGET,
     );
-    let pending = super::filing::enrich(&orch, "new", "p", deadline);
+    let pending = enrich(&orch, "new", "p", deadline);
     tokio::pin!(pending);
     let started = async {
         while scorer.calls.load(SeqCst) < 2 {
@@ -1665,7 +1691,7 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
     )
     .await
     .unwrap();
-    super::jobs::enrich(&orch, "new", unexpiring())
+    cairn_core::execution::placement::jobs::enrich(&orch, "new", unexpiring())
         .await
         .unwrap();
     assert_eq!(listed(&db).await, ["seat", "new", "a1", "a2"]);
@@ -1716,7 +1742,9 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
         assert_eq!(record["completed"], true);
     }
 
-    super::jobs::sweep(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::sweep(&orch)
+        .await
+        .unwrap();
     let calls = &scorer.calls;
     let (open, sent, accounted) = settles(
         "the swept owner's open work and the call ledger",
@@ -1751,7 +1779,9 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
         "baselining asks nothing"
     );
     assert_eq!(listed(&db).await, ["seat", "new", "a1", "a2"]);
-    super::jobs::sweep(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::sweep(&orch)
+        .await
+        .unwrap();
     assert_eq!(scorer.calls.load(SeqCst), 6);
     let applied = db
         .query_all(
@@ -1825,8 +1855,8 @@ async fn passive_summaries_merge_disjoint_pending_moves() {
 }
 
 async fn approve_direction(orch: &Orchestrator, statement: &str) {
-    use crate::tenets::{self, Answer, Proposal, Proposer, TenetOrigin, Verdict};
     use cairn_common::identity::PrincipalRef;
+    use cairn_core::tenets::{self, Answer, Proposal, Proposer, TenetOrigin, Verdict};
     let db = &orch.db.local;
     db.execute_script(
         "INSERT OR IGNORE INTO threads(id,project_id,name,created_at,updated_at) VALUES('dir','p','direction',1,1);",
@@ -1919,7 +1949,9 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
     )
     .await
     .unwrap();
-    super::jobs::reconcile_contexts(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::reconcile_contexts(&orch)
+        .await
+        .unwrap();
     let calls_before = scorer.calls.load(SeqCst);
     let comparisons = || {
         db.query_all(
@@ -1935,7 +1967,9 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
         .map(|(id, ..)| id)
         .collect();
     approve_direction(&orch, "Rank by value within factual equals.").await;
-    super::jobs::reconcile_contexts(&orch).await.unwrap();
+    cairn_core::execution::placement::jobs::reconcile_contexts(&orch)
+        .await
+        .unwrap();
     let rescore = format!("rescore:{}", owner("p").key());
     assert_eq!(job_state(&db, &rescore).await.as_deref(), Some("pending"));
     assert_eq!(
@@ -1943,7 +1977,7 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
         unranked,
         "nothing ranks before the rescore runs"
     );
-    super::jobs::run_job(&orch, &rescore, unexpiring())
+    cairn_core::execution::placement::jobs::run_job(&orch, &rescore, unexpiring())
         .await
         .unwrap();
     assert_eq!(job_state(&db, &rescore).await.as_deref(), Some("completed"));
@@ -1985,7 +2019,7 @@ async fn retry_record(db: &LocalDb, job: &str) -> (i64, Option<i64>, Option<Stri
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(placement_permits)]
 async fn only_a_provider_failure_or_repeated_slice_expiries_back_a_job_off() {
-    use super::jobs::{run_job, SLICE_EXPIRY_LIMIT, SLOW_COMPARISONS};
+    use cairn_core::execution::placement::jobs::{run_job, SLICE_EXPIRY_LIMIT, SLOW_COMPARISONS};
     let scorer = Inverted::new(&[("a1", 2), ("a2", 3), ("new", 4)]);
     let orch = transport_fixture(scorer.clone()).await;
     let db = orch.db.local.clone();
@@ -2010,9 +2044,9 @@ async fn only_a_provider_failure_or_repeated_slice_expiries_back_a_job_off() {
     let release = ReleaseProvider(scorer.clone());
     for expiry in 1..=SLICE_EXPIRY_LIMIT {
         due_now().await.unwrap();
-        let (deadline, expire) = crate::deadline::Deadline::injected(
-            Instant::now() + super::filing::BUDGET,
-            super::filing::BUDGET,
+        let (deadline, expire) = cairn_core::deadline::Deadline::injected(
+            Instant::now() + cairn_core::execution::placement::filing::BUDGET,
+            cairn_core::execution::placement::filing::BUDGET,
         );
         let calls = scorer.calls.load(SeqCst);
         let slice = run_job(&orch, &job, deadline);
@@ -2080,18 +2114,18 @@ async fn a_slice_that_runs_out_mid_apply_leaves_the_apply_to_commit_and_be_recor
     let job = insertion_job(&db, "new").await;
     let (entered, has_entered) = tokio::sync::oneshot::channel();
     let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
-    crate::execution::queue::mid_apply::pause(
+    cairn_core::execution::queue::mid_apply::pause(
         &job,
         Box::pin(async move {
             let _ = entered.send(());
             let _ = resumed.await;
         }),
     );
-    let (deadline, expire) = crate::deadline::Deadline::injected(
-        Instant::now() + super::filing::BUDGET,
-        super::filing::BUDGET,
+    let (deadline, expire) = cairn_core::deadline::Deadline::injected(
+        Instant::now() + cairn_core::execution::placement::filing::BUDGET,
+        cairn_core::execution::placement::filing::BUDGET,
     );
-    let slice = super::jobs::run_job(&orch, &job, deadline);
+    let slice = cairn_core::execution::placement::jobs::run_job(&orch, &job, deadline);
     tokio::pin!(slice);
     tokio::select! {
         biased;
@@ -2131,4 +2165,101 @@ async fn a_slice_that_runs_out_mid_apply_leaves_the_apply_to_commit_and_be_recor
     .await
     .expect("an insert into another AUTOINCREMENT table waited on the apply")
     .unwrap();
+}
+
+async fn assert_forecast_roundtrip(orch: &Orchestrator, filed: &FilingSnapshot, project_id: &str) {
+    let execution_id = filed.execution_id.as_str();
+    let stored = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT payload FROM queue_placements WHERE execution_id=?1 AND membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)",
+            params![execution_id],
+        )
+        .await
+        .unwrap()
+        .expect("the filing has a current placement");
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert!(filed.forecast.is_some(), "an unheld filing forecasts");
+    assert_eq!(
+        stored["forecast"],
+        serde_json::to_value(&filed.forecast).unwrap()
+    );
+    let outcomes: Vec<ForecastOutcome> =
+        serde_json::from_str(token_forecast::contract::VALID_OUTCOMES_FIXTURE).unwrap();
+    for outcome in outcomes {
+        persist_forecast(orch, execution_id, &outcome)
+            .await
+            .unwrap();
+        let snapshot = capture(orch, execution_id, project_id, Some(outcome.clone()))
+            .await
+            .unwrap();
+        let line = snapshot.line();
+        match &outcome {
+            ForecastOutcome::Available(forecast) => {
+                assert!(forecast.flags.p90_soft);
+                assert!(forecast.flags.p90_soft_basis.is_some());
+                assert!(
+                    line.contains(&format!(
+                        "Forecast: p50 {} billable tokens; p90 {} (soft).",
+                        forecast.p50_tokens, forecast.p90_tokens
+                    )),
+                    "{line}"
+                );
+            }
+            ForecastOutcome::Unavailable(unavailable) => {
+                assert!(
+                    line.contains(&format!("Forecast unavailable: {}.", unavailable.detail)),
+                    "{line}"
+                );
+                assert!(!line.contains("p50 0"));
+            }
+            ForecastOutcome::NotApplicable(not_applicable) => {
+                assert!(
+                    line.contains(&format!(
+                        "Forecast not applicable: {}.",
+                        not_applicable.detail
+                    )),
+                    "{line}"
+                );
+                assert!(!line.contains("p50 0"));
+            }
+        }
+        let (_, _, placement) = cairn_core::execution::queue::filing_snapshot(orch, execution_id)
+            .await
+            .unwrap();
+        let placement = placement.expect("a member has placement evidence");
+        let payload = orch
+            .db
+            .local
+            .query_opt_text(
+                "SELECT payload FROM queue_placements WHERE id=?1",
+                params![placement.id.as_str()],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        let expected = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(payload["forecast"], expected);
+        assert_eq!(payload["filing_snapshot"]["forecast"], expected);
+        assert_eq!(
+            payload["filing_snapshot"],
+            serde_json::to_value(snapshot).unwrap()
+        );
+    }
+}
+
+async fn enrich(
+    orch: &Orchestrator,
+    execution_id: &str,
+    project_id: &str,
+    deadline: impl Into<Deadline>,
+) -> Result<FilingSnapshot, String> {
+    let held = capture_placement(orch, execution_id, project_id, None)
+        .await?
+        .0
+        .state
+        == "held";
+    enrich_admitted(orch, execution_id, project_id, deadline.into(), held).await
 }

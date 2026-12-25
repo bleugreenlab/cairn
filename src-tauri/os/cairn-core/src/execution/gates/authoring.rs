@@ -501,7 +501,8 @@ pub async fn replace_gates(
     replace_gates_observed(orch, execution_id, gates, label, satisfied).await
 }
 
-pub(crate) async fn replace_gates_observed(
+#[doc(hidden)]
+pub async fn replace_gates_observed(
     orch: &crate::orchestrator::Orchestrator,
     execution_id: &str,
     gates: &[String],

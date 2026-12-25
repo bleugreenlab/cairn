@@ -10,10 +10,13 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::requests::{self, CheckRequestAnswer, CheckRequestRow, CheckRequestSpec, FiledRequest};
 
-pub(crate) const HANDOFF: &str = "handoff";
-pub(crate) const CARRIED: &str = "carried";
+#[doc(hidden)]
+pub const HANDOFF: &str = "handoff";
+#[doc(hidden)]
+pub const CARRIED: &str = "carried";
 
-fn requester_label(cadence: &str, home: &str) -> String {
+#[doc(hidden)]
+pub fn requester_label(cadence: &str, home: &str) -> String {
     format!("{cadence}:{home}")
 }
 
@@ -25,7 +28,8 @@ fn home_of(coords: &JobCoords) -> String {
         .unwrap_or(checks)
 }
 
-fn short(commit: &str) -> &str {
+#[doc(hidden)]
+pub fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
@@ -45,14 +49,16 @@ fn suites_of(
     names
 }
 
-pub(crate) fn handoff_suites(
+#[doc(hidden)]
+pub fn handoff_suites(
     checks: &HashMap<String, CheckCommand>,
     applicable: Option<&HashSet<String>>,
 ) -> Vec<String> {
     suites_of(checks, CheckWhen::Handoff, applicable)
 }
 
-pub(crate) fn carried_head_suites(
+#[doc(hidden)]
+pub fn carried_head_suites(
     checks: &HashMap<String, CheckCommand>,
     applicable: Option<&HashSet<String>>,
 ) -> Vec<String> {
@@ -150,7 +156,8 @@ pub(crate) fn arm_at_submission<'a>(
     Box::pin(arm(orch, job_id, CheckWhen::Handoff, Some(head)))
 }
 
-pub(crate) fn file_carried_head_lanes<'a>(
+#[doc(hidden)]
+pub fn file_carried_head_lanes<'a>(
     orch: &'a Orchestrator,
     job_id: &'a str,
 ) -> SendFuture<'a, Result<Armed, String>> {
@@ -247,7 +254,8 @@ async fn arm(
     Ok(armed)
 }
 
-pub(crate) fn owed_write_lanes(
+#[doc(hidden)]
+pub fn owed_write_lanes(
     statuses: &[crate::execution::checks_status::NodeCheckStatus],
     cadence: crate::execution::checks_status::WaveCadence,
 ) -> Vec<String> {
@@ -265,13 +273,15 @@ pub(crate) fn owed_write_lanes(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refile {
+#[doc(hidden)]
+pub enum Refile {
     Open,
     Recorded,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SuitePlan<'a> {
+#[doc(hidden)]
+pub enum SuitePlan<'a> {
     AlreadyAtHead,
     Keep {
         running: &'a CheckRequestRow,
@@ -282,7 +292,8 @@ pub(crate) enum SuitePlan<'a> {
     },
 }
 
-pub(crate) fn plan_suite<'a>(
+#[doc(hidden)]
+pub fn plan_suite<'a>(
     rows: &'a [CheckRequestRow],
     suite: &str,
     head: &str,
@@ -626,7 +637,3 @@ pub(crate) fn lane_notice(name: &str, standing: Option<&HandoffStanding>, head: 
         }
     }
 }
-
-#[cfg(test)]
-#[path = "handoff_tests.rs"]
-mod tests;

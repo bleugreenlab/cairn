@@ -15,6 +15,4 @@ pub mod overlap;
 pub mod passive;
 
 #[cfg(test)]
-mod authority_tests;
-#[cfg(test)]
 mod cost_fixture;

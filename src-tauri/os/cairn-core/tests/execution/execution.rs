@@ -1,11 +1,16 @@
 mod advancement;
 mod checks;
+mod checks_base;
 mod checks_main;
 mod checks_status;
 mod checks_turn_end;
+mod delegation;
+mod gates;
 mod jobs;
+mod main_incidents_store;
 mod pacing;
 mod placement;
 mod queue;
+mod recipe;
 mod report_resolution;
 mod resolution_cleanups;

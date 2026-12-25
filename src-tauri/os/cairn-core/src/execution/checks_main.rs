@@ -1388,7 +1388,8 @@ fn finish_adoption_slots(orch: &Orchestrator, claim: &Claim, indices: &[usize]) 
     }
 }
 
-pub(crate) async fn adopt_check_batch(orch: &Orchestrator, claim: &Claim, waiters: Vec<Waiter>) {
+#[doc(hidden)]
+pub async fn adopt_check_batch(orch: &Orchestrator, claim: &Claim, waiters: Vec<Waiter>) {
     let indices = match cadence_waiter_indices(claim, &waiters) {
         Ok(indices) => indices,
         Err(error) => {
@@ -1590,7 +1591,7 @@ async fn record_adopted_batch(
                     if let crate::execution::cache::ObservationWriteError::Refused(_) = &error {
                         return Err(error.to_string());
                     }
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-utils"))]
                     crate::execution::checks::notify_adoption_retry(
                         &observations[index],
                         &error.to_string(),
@@ -4383,10 +4384,10 @@ pub enum TestOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct Failure {
-    pub(crate) signature: String,
-    pub(crate) host_condition: Option<&'static HostCondition>,
-    pub(crate) ending: Option<BoundEnding>,
-    pub(crate) span: Option<Span>,
+    pub signature: String,
+    pub host_condition: Option<&'static HostCondition>,
+    pub ending: Option<BoundEnding>,
+    pub span: Option<Span>,
 }
 
 impl Failure {
@@ -4406,7 +4407,8 @@ impl Failure {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Span {
+#[doc(hidden)]
+pub struct Span {
     start_ms: i64,
     end_ms: i64,
 }
@@ -5183,7 +5185,8 @@ pub const CANDIDATE_READ_CONCURRENCY: usize = 4;
 pub static CANDIDATE_READS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(CANDIDATE_READ_CONCURRENCY);
 
-pub(crate) const BASE_CANDIDATE_SCAN: i64 = 256;
+#[doc(hidden)]
+pub const BASE_CANDIDATE_SCAN: i64 = 256;
 
 pub(crate) const PER_TEST_WHOLE_SUITE: &str = "selection = 'full' AND deferred_count = 0";
 const EXIT_WHOLE_SUITE: &str =
@@ -5489,12 +5492,14 @@ impl CandidateRead {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum BaseMatch {
+#[doc(hidden)]
+pub enum BaseMatch {
     Commit,
     Tree,
 }
 
-pub(crate) const TREE_CANDIDATE_SCAN: i64 = 16;
+#[doc(hidden)]
+pub const TREE_CANDIDATE_SCAN: i64 = 16;
 
 #[derive(Debug)]
 pub(crate) enum BaseRowRead {
@@ -5984,7 +5989,8 @@ pub fn failure_signature(excerpt: &str) -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct HostCondition {
+#[doc(hidden)]
+pub struct HostCondition {
     face: &'static str,
     spellings: &'static [&'static str],
     spread: Spread,

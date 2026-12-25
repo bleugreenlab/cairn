@@ -23,7 +23,8 @@ mod admission_renewal;
 pub(crate) use admission_renewal::AdmissionRenewal;
 mod branch_posture;
 pub(crate) use branch_posture::{branch_posture, unstarted_node_refusal};
-mod calls;
+#[doc(hidden)]
+pub mod calls;
 mod child_tasks;
 mod config_loading;
 pub(crate) use config_loading::load_job_prompt_pins;
@@ -65,14 +66,16 @@ pub fn promote_private_lanes_for_test(orch: &Orchestrator) {
     orch.private_lanes.wait_for_passes();
 }
 
-#[cfg(test)]
-pub(crate) mod parked_writes;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod parked_writes;
 
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use persistence::prepare_session_for_test;
 mod slash_commands;
-mod snapshots;
+#[doc(hidden)]
+pub mod snapshots;
 mod speech;
 mod stale_plan;
 mod status;
@@ -585,32 +588,33 @@ pub enum CallBranchPolicy {
     None,
 }
 
-pub(crate) struct CreateCallRunInput {
-    pub(crate) parent_job_id: String,
-    pub(crate) execution_id: Option<String>,
-    pub(crate) subagent_type: String,
-    pub(crate) description: String,
-    pub(crate) prompt: String,
-    pub(crate) models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
-    pub(crate) output_contract: crate::models::DelegatedOutputContract,
-    pub(crate) branch_policy: CallBranchPolicy,
-    pub(crate) label: Option<String>,
-    pub(crate) phase: Option<String>,
-    pub(crate) parent_tool_use_id: Option<String>,
-    pub(crate) task_index: Option<i32>,
-    pub(crate) workflow_journal_link: Option<crate::workflow_journal::CallLink>,
+#[doc(hidden)]
+pub struct CreateCallRunInput {
+    pub parent_job_id: String,
+    pub execution_id: Option<String>,
+    pub subagent_type: String,
+    pub description: String,
+    pub prompt: String,
+    pub models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
+    pub output_contract: crate::models::DelegatedOutputContract,
+    pub branch_policy: CallBranchPolicy,
+    pub label: Option<String>,
+    pub phase: Option<String>,
+    pub parent_tool_use_id: Option<String>,
+    pub task_index: Option<i32>,
+    pub workflow_journal_link: Option<crate::workflow_journal::CallLink>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PreparedCallRun {
-    pub(crate) job_id: String,
-    pub(crate) run_id: String,
-    session_id: String,
-    pub(crate) agent_config: AgentConfig,
-    selected_model: Option<Model>,
-    prompt: String,
-    output_schema: OutputSchemaInfo,
-    execution_id: Option<String>,
+    pub job_id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub agent_config: AgentConfig,
+    pub selected_model: Option<Model>,
+    pub prompt: String,
+    pub output_schema: OutputSchemaInfo,
+    pub execution_id: Option<String>,
 }
 
 pub struct PreparedJob {

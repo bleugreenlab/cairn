@@ -1,7 +1,14 @@
-pub use super::testing::*;
-use super::*;
-
-use std::collections::HashMap;
+use cairn_core::execution::queue::testing::*;
+use cairn_core::execution::queue::{
+    actor_owns, apply_override, bootstrap, decide, execution_facts, listed_ids, observe_coverage,
+    plan_membership, plan_park, plan_shown_move, plan_slice_move, read, recorded_state, settle,
+    shown, slice_positions, stored_rows, update_seats, verified_stop, write_rows, DecisionStamp,
+    ExecutionFact, QueueState, ShownTarget, SliceGoal, SliceOutcome, StoredRow,
+    LISTED_EXECUTIONS_SQL, PRESENT_EXECUTIONS_SQL, RUNNABLE_EXECUTIONS_SQL,
+};
+use cairn_core_base::storage::{LocalDb, RowExt as _};
+use cairn_workflow::queue::Activity;
+use std::collections::{HashMap, HashSet};
 
 fn joined(facts: &HashMap<String, ExecutionFact>) -> Vec<StoredRow> {
     plan_membership(Vec::new(), facts, &known(facts)).rows
@@ -417,7 +424,7 @@ async fn legacy_bootstrap_and_move_survive_an_actual_database_reopen() {
         Vec::new(),
         HashMap::new(),
         facts.clone(),
-        super::super::placement::demand::Effects::default(),
+        cairn_core::execution::placement::demand::Effects::default(),
         None,
         2,
     )
@@ -457,7 +464,7 @@ async fn queue_measurements_record_loss_and_wake_once() {
             Vec::new(),
             HashMap::new(),
             facts.clone(),
-            super::super::placement::demand::Effects::default(),
+            cairn_core::execution::placement::demand::Effects::default(),
             Some(DecisionStamp {
                 runner_id: "test".into(),
                 cause: "settle",
@@ -486,7 +493,7 @@ async fn queue_measurements_record_loss_and_wake_once() {
         Vec::new(),
         HashMap::new(),
         facts.clone(),
-        super::super::placement::demand::Effects::default(),
+        cairn_core::execution::placement::demand::Effects::default(),
         Some(DecisionStamp {
             runner_id: "test".into(),
             cause: "move",
@@ -521,7 +528,7 @@ async fn queue_measurements_record_loss_and_wake_once() {
             Vec::new(),
             HashMap::new(),
             facts.clone(),
-            super::super::placement::demand::Effects::default(),
+            cairn_core::execution::placement::demand::Effects::default(),
             Some(DecisionStamp {
                 runner_id: "test".into(),
                 cause: "settle",
@@ -554,7 +561,7 @@ async fn journal(
         Vec::new(),
         HashMap::new(),
         facts.clone(),
-        super::super::placement::demand::Effects::default(),
+        cairn_core::execution::placement::demand::Effects::default(),
         Some(DecisionStamp {
             runner_id: "test".into(),
             cause,
@@ -632,7 +639,7 @@ async fn only_seat_membership_and_waiter_counts_journal_a_decision() {
 
 #[tokio::test]
 async fn a_stop_takes_its_cause_and_waiters_from_the_losing_decision() {
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     let db = orch.db.local.clone();
     let mut facts = facts(&[
         ("waiter", Some("t"), Dormant),
@@ -656,9 +663,9 @@ async fn a_stop_takes_its_cause_and_waiters_from_the_losing_decision() {
     let stop = verified_stop(&orch, "self").await.unwrap().unwrap();
     assert_eq!((stop.cause.as_str(), stop.waiters), ("self_demotion", 1));
 
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     let db = orch.db.local.clone();
-    let mut facts = super::testing::facts(&[
+    let mut facts = cairn_core::execution::queue::testing::facts(&[
         ("one", Some("t"), Active),
         ("two", Some("t"), Active),
         ("claim", Some("t"), Wanting),
@@ -691,7 +698,7 @@ async fn a_stop_takes_its_cause_and_waiters_from_the_losing_decision() {
 #[tokio::test]
 async fn coverage_spans_gaps_up_to_the_stall_threshold() {
     let db = cairn_core_base::storage::migrated_test_db("queue-coverage.db").await;
-    let stall = super::super::gates::pulse::STALL_AFTER_S;
+    let stall = cairn_core::execution::gates::pulse::STALL_AFTER_S;
     let resumed = 1_060 + 2 * stall + 1;
     for now in [1_000, 1_060, 1_060 + stall, resumed] {
         observe_coverage(&db, "r".into(), now).await.unwrap();
@@ -715,7 +722,7 @@ fn an_own_slice_can_trade_only_the_seats_it_releases() {
         ("own-up", Some("own"), Wanting),
         ("foreign-runner", Some("foreign"), Active),
     ]);
-    let actor = super::super::placement::protection::Actor {
+    let actor = cairn_core::execution::placement::protection::Actor {
         project_id: Some("project".into()),
         thread_id: Some("own".into()),
         provenance: serde_json::json!({}),
@@ -792,7 +799,7 @@ fn the_front_is_where_a_seat_free_move_lands() {
     );
     let positions = slice_positions(&rows, &facts, CAP, "wait").unwrap();
     assert_eq!(positions.front(), Some(3), "{positions:?}");
-    let actor = super::super::placement::protection::Actor {
+    let actor = cairn_core::execution::placement::protection::Actor {
         project_id: Some("project".into()),
         thread_id: Some("own".into()),
         provenance: serde_json::json!({}),
@@ -849,7 +856,7 @@ fn an_own_slice_move_reads_its_position_in_the_shown_list() {
         ("foreign-next", Some("foreign"), Wanting),
         ("own-next", Some("own"), Wanting),
     ]);
-    let actor = super::super::placement::protection::Actor {
+    let actor = cairn_core::execution::placement::protection::Actor {
         project_id: Some("project".into()),
         thread_id: Some("own".into()),
         provenance: serde_json::json!({}),
@@ -1225,8 +1232,8 @@ async fn a_rolled_back_write_leaves_the_stored_activity_unchanged() {
                 cairn_workflow::advancement::recompute::write_job_status(
                     conn,
                     "j",
-                    &crate::models::JobStatus::Pending,
-                    &crate::models::JobStatus::Running,
+                    &cairn_core::models::JobStatus::Pending,
+                    &cairn_core::models::JobStatus::Running,
                 )
                 .await?;
                 conn.execute("INSERT INTO no_such_table VALUES (1)", ())
@@ -1241,7 +1248,7 @@ async fn a_rolled_back_write_leaves_the_stored_activity_unchanged() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn counts_survive_double_settles_cancels_after_resolution_and_job_deletion() {
-    use crate::runs::durable_suspend;
+    use cairn_core::runs::durable_suspend;
     let db = cairn_core_base::storage::migrated_test_db("run-queue-counts.db").await;
     seed_project(&db).await;
     for n in [1, 2] {
@@ -1294,7 +1301,7 @@ async fn counts_survive_double_settles_cancels_after_resolution_and_job_deletion
         assert_job_facts(&db, "e1", step).await;
     }
     for step in ["cancel holds", "cancel holds again"] {
-        crate::orchestrator::wakes::cancel_provider_limit_holds_for_job(&db, "j1")
+        cairn_core::internal::orchestrator::wakes::provider_limits::cancel_provider_limit_holds_for_job(&db, "j1")
             .await
             .unwrap();
         assert_job_facts(&db, "e1", step).await;
@@ -1324,8 +1331,8 @@ async fn counts_survive_double_settles_cancels_after_resolution_and_job_deletion
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-    orch.update_settings(crate::models::UpdateSettings {
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(1),
         ..Default::default()
     })
@@ -1378,11 +1385,11 @@ async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clean_idle_delivery_builder_is_a_dormant_incumbent_waiting_on_review() {
-    use crate::runs::queries::restart_resume_tests::{
+    use cairn_core::runs::queries::restart_resume_tests::{
         host, reboot, reconcile, seed_idle_delivery_builder, seed_node_job, seed_turn, status,
     };
-    let one_seat = |orch: &crate::orchestrator::Orchestrator| {
-        orch.update_settings(crate::models::UpdateSettings {
+    let one_seat = |orch: &cairn_core::internal::orchestrator::Orchestrator| {
+        orch.update_settings(cairn_core::models::UpdateSettings {
             max_concurrent_executions: Some(1),
             ..Default::default()
         })
@@ -1433,18 +1440,20 @@ async fn a_clean_idle_delivery_builder_is_a_dormant_incumbent_waiting_on_review(
 
     admit(&orch, "jd").await;
     assert_eq!(
-        crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "jq")
-            .await
-            .unwrap()
-            .as_deref(),
+        cairn_core::internal::orchestrator::wakes::provider_limits::queue_job_refusal(
+            &orch, &db, "jq"
+        )
+        .await
+        .unwrap()
+        .as_deref(),
         Some("Queued 1")
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message() {
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-    orch.update_settings(crate::models::UpdateSettings {
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(1),
         ..Default::default()
     })
@@ -1477,14 +1486,18 @@ async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message()
         .unwrap();
     }
     seed_stored_status(&db).await;
-    let refusal = crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-idle")
-        .await
-        .unwrap();
+    let refusal = cairn_core::internal::orchestrator::wakes::provider_limits::queue_job_refusal(
+        &orch, &db, "j-idle",
+    )
+    .await
+    .unwrap();
     assert_eq!(refusal.as_deref(), Some("Queued 1"));
     assert_eq!(
-        crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-busy")
-            .await
-            .unwrap(),
+        cairn_core::internal::orchestrator::wakes::provider_limits::queue_job_refusal(
+            &orch, &db, "j-busy"
+        )
+        .await
+        .unwrap(),
         None,
         "the first entry holds the seat"
     );
@@ -1495,9 +1508,11 @@ async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message()
     .await
     .unwrap();
     assert_eq!(
-        crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-idle")
-            .await
-            .unwrap(),
+        cairn_core::internal::orchestrator::wakes::provider_limits::queue_job_refusal(
+            &orch, &db, "j-idle"
+        )
+        .await
+        .unwrap(),
         None,
         "the operator's own message runs the addressed agent"
     );
@@ -1532,8 +1547,8 @@ async fn displaced_jobs(db: &LocalDb) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lowered_cap_displaces_from_the_bottom_and_spares_the_operators_turn() {
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-    orch.update_settings(crate::models::UpdateSettings {
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(3),
         ..Default::default()
     })
@@ -1584,7 +1599,7 @@ async fn a_lowered_cap_displaces_from_the_bottom_and_spares_the_operators_turn()
         .all(|id| wide.runs(id)));
     assert!(displaced_jobs(&db).await.is_empty());
 
-    orch.update_settings(crate::models::UpdateSettings {
+    orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(1),
         ..Default::default()
     })
@@ -1697,10 +1712,12 @@ async fn seed_shaped(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() {
-    use crate::execution::approvals::tests::{assert_index_only, query_plan, steps_reaching};
+    use cairn_core::execution::approvals::testing::{
+        assert_index_only, query_plan, steps_reaching,
+    };
     use cairn_db::turso::Value;
 
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     let db = orch.db.local.clone();
     let device = orch.anon_device_manager.device_id();
     seed_project(&db).await;
@@ -1825,8 +1842,8 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_queue_protection_is_atomic_and_membership_scoped() {
-    use crate::execution::placement::protection::{Actor, Mutation};
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    use cairn_core::execution::placement::protection::{Actor, Mutation};
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     let db = orch.db.local.clone();
     seed_project(&db).await;
     seed_execution(&db, 1, "a").await;

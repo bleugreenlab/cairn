@@ -1,13 +1,12 @@
+use cairn_core::execution::placement::demand::{demand_sql, read, refs_sql, root_threads_sql};
+use cairn_core::execution::placement::projection::{FactTier, Owner};
+use cairn_core::execution::queue;
+use cairn_core::execution::queue::{Activity, StoredRow};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_db::turso::params;
 use std::collections::HashMap;
 use std::sync::Arc;
-
-use cairn_db::turso::params;
-
-use super::*;
-use crate::execution::placement::projection::FactTier;
-use crate::execution::queue::{self, Activity};
-use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
 
 const THREADS: &[(&str, &str)] = &[
     ("ta", "alpha"),
@@ -41,8 +40,8 @@ async fn seed_project(db: &LocalDb, project: &str) {
 }
 
 async fn fixture(cap: i64) -> Orchestrator {
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-    orch.update_settings(crate::models::UpdateSettings {
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(cap as _),
         ..Default::default()
     })
@@ -585,7 +584,7 @@ async fn authoring_a_gate_records_its_demand_without_a_sweep() {
     .await;
     settle(&orch).await;
     assert_eq!(listed(&db).await, ["s", "a", "d"]);
-    crate::execution::gates::authoring::replace_gates(&orch, "w", &[on(3)], "execution w")
+    cairn_core::execution::gates::authoring::replace_gates(&orch, "w", &[on(3)], "execution w")
         .await
         .unwrap();
     assert_eq!(demand_of(&db, "d").await, 1);
@@ -1017,9 +1016,9 @@ async fn measure_demand(db: &LocalDb) -> Vec<Vec<Vec<String>>> {
 }
 
 async fn measurement_fixture(endorsed: bool) -> Vec<Vec<Vec<String>>> {
-    let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    let mut orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     // WHY: update_settings spawns a detached settle that races hand-seeded rows and held leases.
-    orch.store_settings_unchecked_for_test(crate::models::UpdateSettings {
+    orch.store_settings_unchecked_for_test(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(1),
         ..Default::default()
     });
@@ -1189,9 +1188,9 @@ async fn endorsement_receipts_preserve_every_8507_measurement() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn support_tier_change_reinserts_only_into_equal_support_bands() {
-    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     // WHY: update_settings spawns a detached settle that races hand-seeded rows and held leases.
-    orch.store_settings_unchecked_for_test(crate::models::UpdateSettings {
+    orch.store_settings_unchecked_for_test(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(1),
         ..Default::default()
     });

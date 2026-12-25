@@ -1,7 +1,5 @@
 use cairn_checks::cache::CheckReuseScope;
 pub(crate) use cairn_checks::cache::{head_verdicts, head_verdicts_conn};
-#[cfg(test)]
-use cairn_checks::cache::{reusable_verdict_for_check_conn, ReusableCheckLookup};
 pub use cairn_checks::check_identity::check_toolchain_identity;
 pub(crate) use cairn_checks::check_identity::{
     check_input_hash, check_platform_identity, check_result_key, is_base_relative,
@@ -34,18 +32,12 @@ use crate::execution::cache::{
 use crate::execution::inputs::{
     any_check_declares_inputs, InputSelector, ResolvedInputs, TreeBlobs, TreeSnapshot,
 };
-#[cfg(test)]
-use crate::execution::wire::{batch_command_class, check_resource_identity};
 use crate::execution::wire::{
     batch_placement_mobility, build_check_batch_wire, build_review_check_request,
     declared_check_reservation, CheckResourceIdentityInput, ReviewCheckWireInput,
 };
 use crate::fleet::{CellOutcome, CellPriority, CellRequest, MutationPolicy};
 use crate::runs::branch::{CapturedRevision, TypedRevision};
-#[cfg(test)]
-use cairn_common::executor_protocol::CellCommandClass;
-#[cfg(test)]
-use cairn_common::executor_protocol::ProjectCapability;
 use cairn_common::executor_protocol::{ExecutorSelector, PlacementMobility, RepositoryLocator};
 use cairn_platform::stack::off_frame;
 use cairn_vcs::PublicationIdentity;
@@ -60,23 +52,18 @@ pub mod manual;
 pub mod planning;
 #[cfg(test)]
 pub(crate) use planning::SUBMISSION_GATES;
-mod render;
+#[doc(hidden)]
+pub mod render;
 pub mod requests;
 #[doc(hidden)]
 pub mod write_wave;
 
-#[cfg(test)]
-use board::wave_progress;
-#[cfg(test)]
-use board::WavePhases;
 use board::{check_phase_status, wave_status_notify, WaveProgress, WaveStage};
 pub(crate) use board::{BatchProgress, CheckPhaseStatus, CheckStatusBoard, WriteWaveBoards};
 use cairn_checks::check_placement::unmet_placement;
 #[cfg(test)]
 pub(crate) use failure::main_compile_evidence;
 pub use failure::CheckFailureKind;
-#[cfg(test)]
-use failure::ImpliedRequirement;
 use failure::{
     active_build_service_failure, append_sandbox_denial_evidence,
     append_tracked_modification_evidence, check_result_from_delivery, classified_output_excerpt,
@@ -91,9 +78,6 @@ pub(crate) use failure::{
     CompileTargets, HostEnding, RustcSpan, StopEnding, StoredCompileEvidence, SubstrateFailure,
     SubstrateFailureShape, MAIN_COMPILE_LANES, OUTPUT_TAIL_CHARS,
 };
-#[cfg(test)]
-#[cfg(not(test))]
-pub(crate) use manual::ManualCaptureEvidence;
 pub(crate) use manual::{
     attach_integration_cache_capture, classify_manual_check_revision, execute_check_contract,
     immutable_read_jj, record_unowned_adoption, recordable_without_adopter,
@@ -104,8 +88,7 @@ pub(crate) use manual::{
 #[cfg(test)]
 use manual::{
     base_relative_transport, base_relative_transport_for, load_manual_run_row,
-    manual_check_no_verdict, manual_configured_check_result, manual_progress_update,
-    require_snapshot_command, resolve_base_relative_change, resolve_check_contract_at_commit,
+    resolve_base_relative_change,
 };
 #[doc(hidden)]
 pub use manual::{execute_adopted_check_item, CheckContractSnapshot, NO_VERDICT_SUPPRESSED};
@@ -114,14 +97,10 @@ pub use manual::{
     ManualCheckNoVerdict, ManualCheckProgressUpdate, ManualConfiguredCheckResult,
 };
 use manual::{uncached_retry_command, UNCACHED_RETRY_PREFIX};
-#[cfg(test)]
-pub(crate) use manual::{AdoptedAttempt, BaseRelativeChange, NO_VERDICT_LEFT_RUNNING};
 pub use planning::cancel_stale_review_on_branch_advance;
 pub(crate) use planning::cancel_stale_review_on_branch_advance_except;
 #[doc(hidden)]
 pub use planning::complete_each_member_once;
-#[cfg(test)]
-use planning::effective_verdict_environment_hash;
 pub(crate) use planning::execute_job_verdict;
 pub(crate) use planning::head_infra_scopes;
 pub(crate) use planning::jobs_sharing_branch;
@@ -138,17 +117,7 @@ pub use planning::BranchAdvance;
 pub(crate) use planning::CheckPlacementQuestion;
 pub(crate) use planning::CheckRunCommit;
 pub(crate) use planning::InfraScopeInputs;
-#[cfg(test)]
-use planning::{
-    attribute_capacity_wait, key_review_tree_plans, merge_batch_executor, record_cancelled_check,
-    review_tree_gate_result, run_planned_checks_at_commit, run_planned_checks_at_commit_with_env,
-};
 use planning::{holds_no_verdict, needs_execution, sealed_coordinates, slot_check_env, GroupWait};
-#[cfg(test)]
-pub(crate) use planning::{
-    refuse_unplaceable_items, reserve_batch_items, run_planned_checks,
-    run_planned_checks_at_commit_with_coordinates,
-};
 pub use planning::{verify_review_tree, ReviewTreeGateResult};
 use render::{
     check_dispatch, describe_ms, live_node_base, narrate_dispatch, summary_annotation,
@@ -162,23 +131,19 @@ pub use write_wave::run_write_checks_after_seal;
 pub use write_wave::WriteCheckTarget;
 #[cfg(test)]
 use write_wave::{
-    await_write_check_wave, fix_is_attributed_to_declared_fixers, hand_off_wave_outcome, lane_key,
-    lanes_left_to_run, late_write_check_message, plan_write_wave, replan_onto_fix,
-    run_write_checks_after_seal_inner, split_write_wave, verdict_survives_fix, FixReplanning,
-    InlineWaitBounds, LaneAt, LateWave, OfferedOutcome, WriteChecksInFlightGuard,
-    WriteWavePlanning, WriteWaveRequests, WriteWaveSplit, WRITE_CHECK_INLINE_WAIT,
+    await_write_check_wave, plan_write_wave, replan_onto_fix, run_write_checks_after_seal_inner,
+    FixReplanning, InlineWaitBounds, WriteChecksInFlightGuard, WriteWavePlanning,
 };
 use write_wave::{split_write_check_batch_outcome, stamp_substrate_elapsed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CheckExecMode {
+#[doc(hidden)]
+pub enum CheckExecMode {
     Isolated,
     Shared,
 }
 
 use cairn_checks::selection::manual_check_plan;
-#[cfg(test)]
-pub(crate) use cairn_checks::selection::not_applicable_to_change;
 
 use cairn_checks::failure::attach_executor_provenance;
 
@@ -226,7 +191,8 @@ pub enum CommitChecksContractError {
 }
 
 impl CommitChecksContractError {
-    pub(crate) fn manual_diagnostic(&self, commit: &str) -> String {
+    #[doc(hidden)]
+    pub fn manual_diagnostic(&self, commit: &str) -> String {
         match self {
             Self::Missing | Self::NoChecks => {
                 format!("commit {commit} declares no configured checks")
@@ -308,13 +274,14 @@ pub(crate) async fn resolve_check_repository(
     Ok((repo.to_string_lossy().into_owned(), store))
 }
 
-struct TemporaryCheckRef {
-    orch: Orchestrator,
-    repository: std::path::PathBuf,
-    store_dir: std::path::PathBuf,
-    reference: String,
-    commit: String,
-    armed: bool,
+#[doc(hidden)]
+pub struct TemporaryCheckRef {
+    pub orch: Orchestrator,
+    pub repository: std::path::PathBuf,
+    pub store_dir: std::path::PathBuf,
+    pub reference: String,
+    pub commit: String,
+    pub armed: bool,
 }
 
 impl std::fmt::Debug for TemporaryCheckRef {
@@ -333,7 +300,8 @@ impl std::fmt::Debug for TemporaryCheckRef {
 static HELD_CHECK_REFS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-pub(crate) fn hold_check_ref(reference: &str) {
+#[doc(hidden)]
+pub fn hold_check_ref(reference: &str) {
     HELD_CHECK_REFS
         .lock()
         .unwrap()
@@ -344,12 +312,14 @@ fn release_check_ref(reference: &str) {
     HELD_CHECK_REFS.lock().unwrap().remove(reference);
 }
 
-pub(crate) fn check_ref_is_held(reference: &str) -> bool {
+#[doc(hidden)]
+pub fn check_ref_is_held(reference: &str) -> bool {
     HELD_CHECK_REFS.lock().unwrap().contains(reference)
 }
 
 impl TemporaryCheckRef {
-    fn retire(&mut self) {
+    #[doc(hidden)]
+    pub fn retire(&mut self) {
         if !self.armed {
             return;
         }
@@ -374,16 +344,18 @@ impl Drop for TemporaryCheckRef {
 }
 
 #[derive(Debug, Clone)]
-struct CheckRefRetirement {
-    repository: std::path::PathBuf,
-    reference: String,
-    commit: String,
-    attempts: u32,
+#[doc(hidden)]
+pub struct CheckRefRetirement {
+    pub repository: std::path::PathBuf,
+    pub reference: String,
+    pub commit: String,
+    pub attempts: u32,
 }
 
 #[derive(Default)]
-struct PendingRetirements {
-    refs: Vec<CheckRefRetirement>,
+#[doc(hidden)]
+pub struct PendingRetirements {
+    pub refs: Vec<CheckRefRetirement>,
     sweep: std::sync::Weak<()>,
 }
 
@@ -391,7 +363,8 @@ static RETIRING_CHECK_REFS: std::sync::LazyLock<
     std::sync::Mutex<HashMap<std::path::PathBuf, PendingRetirements>>,
 > = std::sync::LazyLock::new(Default::default);
 
-fn retiring_check_refs(
+#[doc(hidden)]
+pub fn retiring_check_refs(
 ) -> std::sync::MutexGuard<'static, HashMap<std::path::PathBuf, PendingRetirements>> {
     RETIRING_CHECK_REFS
         .lock()
@@ -426,25 +399,29 @@ impl Drop for CheckRefSweepLease {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-utils")))]
 const CHECK_REF_RETIRE_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(3);
-#[cfg(test)]
-const CHECK_REF_RETIRE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub const CHECK_REF_RETIRE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
 
 const CHECK_REF_RETIRE_ATTEMPTS: u32 = 5;
 
-#[cfg(test)]
-static CHECK_REF_RETIRE_TRANSACTIONS: std::sync::LazyLock<
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub static CHECK_REF_RETIRE_TRANSACTIONS: std::sync::LazyLock<
     std::sync::Mutex<HashMap<std::path::PathBuf, usize>>,
 > = std::sync::LazyLock::new(Default::default);
 
-fn retire_check_ref(orch: &Orchestrator, store_dir: &Path, retirement: CheckRefRetirement) {
+#[doc(hidden)]
+pub fn retire_check_ref(orch: &Orchestrator, store_dir: &Path, retirement: CheckRefRetirement) {
     if let Some(sweep) = queue_check_ref_retirement(orch, store_dir, retirement) {
         orch.spawn_detached(sweep);
     }
 }
 
-fn queue_check_ref_retirement(
+#[doc(hidden)]
+pub fn queue_check_ref_retirement(
     orch: &Orchestrator,
     store_dir: &Path,
     retirement: CheckRefRetirement,
@@ -508,7 +485,7 @@ async fn sweep_retiring_check_refs(orch: Orchestrator, mut lease: CheckRefSweepL
             failed.extend(failures);
         }
         drop(guard);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         {
             *CHECK_REF_RETIRE_TRANSACTIONS
                 .lock()
@@ -545,7 +522,8 @@ async fn sweep_retiring_check_refs(orch: Orchestrator, mut lease: CheckRefSweepL
     }
 }
 
-async fn delete_check_refs(
+#[doc(hidden)]
+pub async fn delete_check_refs(
     repository: &Path,
     refs: Vec<CheckRefRetirement>,
 ) -> Vec<(CheckRefRetirement, String)> {
@@ -666,7 +644,8 @@ fn git_check_run(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-async fn publish_check_commit_ref(
+#[doc(hidden)]
+pub async fn publish_check_commit_ref(
     orch: &Orchestrator,
     repository: &Path,
     store_dir: &Path,
@@ -690,7 +669,8 @@ async fn publish_check_commit_ref(
     .await
 }
 
-async fn publish_check_commit_ref_with_verifier<F>(
+#[doc(hidden)]
+pub async fn publish_check_commit_ref_with_verifier<F>(
     orch: &Orchestrator,
     repository: &Path,
     store_dir: &Path,
@@ -765,7 +745,8 @@ pub enum CheckConsumer {
 }
 
 impl CheckConsumer {
-    pub(crate) fn as_str(self) -> &'static str {
+    #[doc(hidden)]
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Requested => "requested",
             Self::Write => "write",
@@ -786,9 +767,9 @@ impl CheckConsumer {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CheckProducer {
-    pub(crate) consumer: CheckConsumer,
-    pub(crate) consumer_ref: String,
-    pub(crate) request_id: Option<String>,
+    pub consumer: CheckConsumer,
+    pub consumer_ref: String,
+    pub request_id: Option<String>,
 }
 
 impl CheckProducer {
@@ -808,17 +789,17 @@ pub struct CheckAdoptionRecordingPlan {
     pub(crate) producer: CheckProducer,
     #[serde(default)]
     pub(crate) result_shape: CheckAdoptionResultShape,
-    pub(crate) plan: CheckPlan,
+    pub plan: CheckPlan,
     pub(crate) evaluated_commit: String,
-    pub(crate) governing_revision: cairn_config::project_source::ConfigRevision,
+    pub governing_revision: cairn_config::project_source::ConfigRevision,
     pub(crate) tree_hash: String,
-    pub(crate) input_hash: String,
-    pub(crate) job_id: String,
-    pub(crate) tool_use_id: String,
+    pub input_hash: String,
+    pub job_id: String,
+    pub tool_use_id: String,
     // WHY: process environments may carry credentials; the journal keeps only
     // the verdict-environment hash.
     #[serde(skip)]
-    pub(crate) effective_env: Vec<(String, String)>,
+    pub effective_env: Vec<(String, String)>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1023,7 +1004,8 @@ impl PlannedCheckBatchRequest {
     }
 }
 
-pub(crate) struct PlannedCheckBatchOutcome {
+#[doc(hidden)]
+pub struct PlannedCheckBatchOutcome {
     pub results: HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>>,
     pub request: Option<CellRequest>,
     pub delta: Option<crate::fleet::MutationDelta>,
@@ -1031,7 +1013,8 @@ pub(crate) struct PlannedCheckBatchOutcome {
 }
 
 impl PlannedCheckBatchOutcome {
-    fn failed(indices: Vec<usize>, failure: SubstrateFailure) -> Self {
+    #[doc(hidden)]
+    pub fn failed(indices: Vec<usize>, failure: SubstrateFailure) -> Self {
         Self {
             results: indices
                 .into_iter()
@@ -1064,8 +1047,6 @@ use cairn_core_base::jj::{
 use cairn_core_base::run_context::RunContext;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_fleet::check_declaration::RequestedSelection;
-#[cfg(test)]
-use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
 
 const DEFAULT_WRITE_CHECK_TIMEOUT_MS: u32 = 600_000;
 pub(crate) use cairn_checks::selection::{
@@ -1133,6 +1114,7 @@ fn executor_base_content_bundle(
 pub mod host_ended_compile_specimens;
 
 #[cfg(test)]
+#[allow(dead_code)]
 #[path = "../../../cairn-checks/src/failure/git_credential_fetch_specimens.rs"]
 pub(crate) mod git_credential_fetch_specimens;
 
@@ -1151,7 +1133,8 @@ pub struct CommitChecksContract {
 }
 
 impl CommitChecksContract {
-    pub(crate) fn workspace_check_config(
+    #[doc(hidden)]
+    pub fn workspace_check_config(
         &self,
     ) -> Option<cairn_common::executor_protocol::WorkspaceCheckConfig> {
         use cairn_config::project_source::ConfigRevision;
@@ -1255,7 +1238,8 @@ pub(crate) async fn seal_workspace_command(
     .map_err(|error| format!("Workspace seal task failed: {error}"))?
 }
 
-fn checks_contract_at_commit_detailed(
+#[doc(hidden)]
+pub fn checks_contract_at_commit_detailed(
     source: &ProjectConfigSource<'_>,
     object_repository: &Path,
     commit: &str,
@@ -1356,7 +1340,8 @@ pub async fn load_checks_contract_at_commit_detailed(
     .await
 }
 
-pub(crate) async fn load_checks_contract_at_revision(
+#[doc(hidden)]
+pub async fn load_checks_contract_at_revision(
     db: &LocalDb,
     home: &Path,
     project_id: &str,
@@ -1566,17 +1551,14 @@ impl CheckOutcome {
     }
 }
 
-fn check_environment_fingerprint(variable_names: impl IntoIterator<Item = String>) -> String {
+#[doc(hidden)]
+pub fn check_environment_fingerprint(variable_names: impl IntoIterator<Item = String>) -> String {
     cairn_checkenv::local_fingerprint(variable_names)
 }
 
-fn plan_environment_fingerprint(plan: &CheckPlan) -> String {
+#[doc(hidden)]
+pub fn plan_environment_fingerprint(plan: &CheckPlan) -> String {
     check_environment_fingerprint(plan.verdict_environment_names.clone())
-}
-
-#[cfg(test)]
-fn current_check_environment_fingerprint() -> String {
-    check_environment_fingerprint(Vec::new())
 }
 
 use cairn_checks::cache::{check_reuse_decision, CheckReuseDecision};
@@ -1584,7 +1566,8 @@ use cairn_checks::cache::{check_reuse_decision, CheckReuseDecision};
 use cairn_checks::check_placement::ObservedOn;
 
 #[allow(clippy::too_many_arguments)]
-fn fresh_observation_write(
+#[doc(hidden)]
+pub fn fresh_observation_write(
     project_id: &str,
     sealed_coordinate: &crate::execution::cache::SealedCheckCoordinate,
     plan: &CheckPlan,
@@ -1776,8 +1759,6 @@ pub(crate) fn key_base_entries(
         .flatten()
 }
 
-#[cfg(test)]
-use cairn_checks::check_identity::check_result_key_for_executed_command;
 pub(crate) use cairn_checks::check_identity::{
     check_input_hashes, check_input_hashes_under_semantics, whole_suite_input_hashes,
 };
@@ -1785,7 +1766,8 @@ pub(crate) use cairn_checks::check_identity::{
 #[doc(hidden)]
 pub use cairn_checks::cache::reusable_verdict_for_plan;
 
-fn unix_time_ms_for_checks() -> u64 {
+#[doc(hidden)]
+pub fn unix_time_ms_for_checks() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1795,33 +1777,50 @@ fn unix_time_ms_for_checks() -> u64 {
 // WHY: the per-test outcome ledger and open incidents key tests by full module
 // path, so these modules keep their pre-split names whatever file holds them.
 #[cfg(test)]
-mod tests;
-
-#[cfg(test)]
 mod manual_transport_tests;
 
 #[cfg(test)]
 mod write_wave_target_tests;
 
 #[cfg(test)]
-mod write_wave_requests_tests;
-
-#[cfg(test)]
 #[path = "checks/write_check_stack_headroom_tests.rs"]
 pub(crate) mod write_check_stack_headroom;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
+type RetryListeners = HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>;
+#[cfg(any(test, feature = "test-utils"))]
+static RECORDING_RETRIES: std::sync::LazyLock<std::sync::Mutex<RetryListeners>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn notify_adoption_retry(id: &str, error: &str) {
-    adoption_tests::notify_observation_retry(id, error);
+    if let Some(listener) = RECORDING_RETRIES.lock().unwrap().get(id) {
+        let _ = listener.send(error.to_string());
+    }
 }
 
-#[cfg(test)]
-#[path = "checks_adoption_tests.rs"]
-mod adoption_tests;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub struct RetryListener(String);
 
-#[cfg(test)]
-#[path = "checks_cross_commit_tests.rs"]
-mod cross_commit_tests;
+#[cfg(any(test, feature = "test-utils"))]
+impl Drop for RetryListener {
+    fn drop(&mut self) {
+        RECORDING_RETRIES.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn observe_retry(id: String) -> (RetryListener, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    assert!(RECORDING_RETRIES
+        .lock()
+        .unwrap()
+        .insert(id.clone(), sender)
+        .is_none());
+    (RetryListener(id), receiver)
+}
 
 #[cfg(test)]
 mod queued_capture_tests;

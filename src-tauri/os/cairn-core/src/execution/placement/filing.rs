@@ -15,7 +15,8 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-pub(super) const BUDGET: Duration = Duration::from_secs(3);
+#[doc(hidden)]
+pub const BUDGET: Duration = Duration::from_secs(3);
 static FOREGROUND: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
@@ -362,22 +363,8 @@ async fn filed_with_capture_mode(
     }
 }
 
-#[cfg(test)]
-pub async fn enrich(
-    orch: &Orchestrator,
-    execution_id: &str,
-    project_id: &str,
-    deadline: impl Into<Deadline>,
-) -> Result<FilingSnapshot, String> {
-    let held = capture_placement(orch, execution_id, project_id, None)
-        .await?
-        .0
-        .state
-        == "held";
-    enrich_admitted(orch, execution_id, project_id, deadline.into(), held).await
-}
-
-async fn enrich_admitted(
+#[doc(hidden)]
+pub async fn enrich_admitted(
     orch: &Orchestrator,
     execution_id: &str,
     project_id: &str,
@@ -516,7 +503,8 @@ async fn forecast(
     }
     outcome
 }
-async fn persist_forecast(
+#[doc(hidden)]
+pub async fn persist_forecast(
     orch: &Orchestrator,
     execution_id: &str,
     outcome: &ForecastOutcome,
@@ -552,7 +540,8 @@ pub async fn capture(
     Ok(snapshot)
 }
 
-async fn capture_placement(
+#[doc(hidden)]
+pub async fn capture_placement(
     orch: &Orchestrator,
     execution_id: &str,
     project_id: &str,
@@ -747,94 +736,6 @@ async fn persist_snapshot(
         })
         .await
         .map_err(|e| e.to_string())
-}
-
-#[cfg(test)]
-pub(super) async fn assert_forecast_roundtrip(
-    orch: &Orchestrator,
-    filed: &FilingSnapshot,
-    project_id: &str,
-) {
-    let execution_id = filed.execution_id.as_str();
-    let stored = orch
-        .db
-        .local
-        .query_opt_text(
-            "SELECT payload FROM queue_placements WHERE execution_id=?1 AND membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)",
-            params![execution_id],
-        )
-        .await
-        .unwrap()
-        .expect("the filing has a current placement");
-    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
-    assert!(filed.forecast.is_some(), "an unheld filing forecasts");
-    assert_eq!(
-        stored["forecast"],
-        serde_json::to_value(&filed.forecast).unwrap()
-    );
-    let outcomes: Vec<ForecastOutcome> =
-        serde_json::from_str(token_forecast::contract::VALID_OUTCOMES_FIXTURE).unwrap();
-    for outcome in outcomes {
-        persist_forecast(orch, execution_id, &outcome)
-            .await
-            .unwrap();
-        let snapshot = capture(orch, execution_id, project_id, Some(outcome.clone()))
-            .await
-            .unwrap();
-        let line = snapshot.line();
-        match &outcome {
-            ForecastOutcome::Available(forecast) => {
-                assert!(forecast.flags.p90_soft);
-                assert!(forecast.flags.p90_soft_basis.is_some());
-                assert!(
-                    line.contains(&format!(
-                        "Forecast: p50 {} billable tokens; p90 {} (soft).",
-                        forecast.p50_tokens, forecast.p90_tokens
-                    )),
-                    "{line}"
-                );
-            }
-            ForecastOutcome::Unavailable(unavailable) => {
-                assert!(
-                    line.contains(&format!("Forecast unavailable: {}.", unavailable.detail)),
-                    "{line}"
-                );
-                assert!(!line.contains("p50 0"));
-            }
-            ForecastOutcome::NotApplicable(not_applicable) => {
-                assert!(
-                    line.contains(&format!(
-                        "Forecast not applicable: {}.",
-                        not_applicable.detail
-                    )),
-                    "{line}"
-                );
-                assert!(!line.contains("p50 0"));
-            }
-        }
-        let (_, _, placement) = crate::execution::queue::filing_snapshot(orch, execution_id)
-            .await
-            .unwrap();
-        let placement = placement.expect("a member has placement evidence");
-        let payload = orch
-            .db
-            .local
-            .query_opt_text(
-                "SELECT payload FROM queue_placements WHERE id=?1",
-                params![placement.id.as_str()],
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        let expected = serde_json::to_value(&outcome).unwrap();
-        assert_eq!(payload["forecast"], expected);
-        assert_eq!(payload["filing_snapshot"]["forecast"], expected);
-        assert_eq!(
-            payload["filing_snapshot"],
-            serde_json::to_value(snapshot).unwrap()
-        );
-    }
 }
 
 async fn persist_forecast_accounting(

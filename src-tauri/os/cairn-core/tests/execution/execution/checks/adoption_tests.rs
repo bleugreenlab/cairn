@@ -1,22 +1,44 @@
-use super::*;
-use crate::execution::check_placement::EffectiveCheckPlacement;
-use crate::execution::selection::CheckScope;
-use crate::fleet::ColocatedFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt2 as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::fleet::DispatchFleetInternal as _;
-use crate::fleet::HealthFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::TestingFleetExt as _;
-#[cfg(test)]
-use crate::fleet::TestsFleetInternal as _;
-use crate::runs::batches::adopted::{adopt, Adoption};
-use cairn_common::executor_protocol::{ExecutorMessage, ProcessBatchItemOutcome};
+use super::tests::run_planned_checks;
+use cairn_checks::check_identity::check_toolchain_identity;
+use cairn_checks::failure::CheckExecutionFailure;
+use cairn_common::executor_protocol::{
+    CellOutcome, CellOwnerRef, ExecutorMessage, MutationPolicy, ProcessBatchItemOutcome,
+    RepositoryLocator,
+};
+use cairn_common::wire_vocabulary::CellPriority;
+use cairn_core::config::project_settings::CheckCommand;
+use cairn_core::execution::cache::{
+    record_fresh_check_observation, FreshCheckObservationWrite, InfraScopes,
+};
+use cairn_core::execution::check_placement::EffectiveCheckPlacement;
+use cairn_core::execution::checks::manual::{
+    execute_adopted_check_item, execute_check_contract, resolve_check_contract_at_commit,
+    AdoptedAttempt, BaseRelativeChange, CheckContractSnapshot, CheckRunProducer, CheckRunTarget,
+    ManualCheckCacheContext,
+};
+use cairn_core::execution::checks::observe_retry;
+use cairn_core::execution::checks::planning::{run_planned_checks_with_board, CheckRunCommit};
+use cairn_core::execution::checks::requests::planned::{Context, Snapshot, WriteLanePhase};
+use cairn_core::execution::checks::write_wave::split_write_check_batch_outcome;
+use cairn_core::execution::checks::{
+    plan_environment_fingerprint, CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode,
+    CheckProducer, PlannedCheckBatchItem,
+};
+use cairn_core::execution::selection::{CheckPlan, CheckScope};
+use cairn_core::internal::fleet::{
+    ColocatedFleetExt as _, CoreFleetExt2 as _, DispatchFleetExt as _, DispatchFleetInternal as _,
+    HealthFleetExt as _, TestingFleetExt as _,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::runs::batches::adopted::{adopt, Adoption};
+use cairn_core::runs::batches::checks::CheckExecResult;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{check_lane_adoptions as claims, RowExt, SearchIndex};
+use cairn_core_base::storage::{check_lane_adoptions as claims, LocalDb, RowExt, SearchIndex};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 const REMOTE: &str = "retained-check-remote";
@@ -89,11 +111,12 @@ pub(super) async fn boot(home: &Path, local: Arc<LocalDb>) -> Orchestrator {
         Arc::new(DbState::new(local, search)),
         Arc::new(TestServicesBuilder::new().build()),
         home.to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(cairn_core_base::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
     .build();
+    orch.fleet.enter_test_admission();
     orch.fleet.await_restart_adoptions_loaded().await;
     orch
 }
@@ -174,7 +197,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             cacheable: true,
             entry: None,
         },
-        sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
+        sealed_coordinate: cairn_core::execution::cache::SealedCheckCoordinate::new(
             "original-commit",
             cairn_config::project_source::ConfigRevision::InTreeCommit("original-commit".into()),
             "original-tree",
@@ -210,7 +233,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             applies: true,
             command: "echo smoke".into(),
             scope: CheckScope::Full,
-            resource_class: crate::config::project_settings::CheckResourceClass::Shared,
+            resource_class: cairn_core::config::project_settings::CheckResourceClass::Shared,
             verdict_environment_names: vec![],
             verdict_executor_ids: None,
             config_error: None,
@@ -713,8 +736,7 @@ async fn seeded_lane(
         .await
         .unwrap();
     if consumer == CheckConsumer::Write {
-        crate::execution::checks::requests::install_granted_write_for_test(&local, &id, &physical)
-            .await;
+        install_granted_write_for_test(&local, &id, &physical).await;
     }
     (boot(home, local).await, id)
 }
@@ -722,15 +744,15 @@ async fn seeded_lane(
 async fn request_row(
     orch: &Orchestrator,
     id: &str,
-) -> crate::execution::checks::requests::CheckRequestRow {
-    crate::execution::checks::requests::load_request(&orch.db.local, "project-a", id)
+) -> cairn_core::execution::checks::requests::CheckRequestRow {
+    cairn_core::execution::checks::requests::load_request(&orch.db.local, "project-a", id)
         .await
         .unwrap()
         .unwrap()
 }
 
 async fn until_settled(orch: &Orchestrator, id: &str) {
-    use crate::execution::checks::requests;
+    use cairn_core::execution::checks::requests;
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
             let mut settled = requests::subscribe_settlements();
@@ -761,15 +783,15 @@ async fn a_granted_request_with_no_evidence_stays_running_and_says_what_it_waits
     assert_eq!(
         orch.fleet
             .adoption_owner(&(REQUEST.to_string(), ATTEMPT.to_string())),
-        Some(crate::fleet::AdoptionOwner::CheckRequest)
+        Some(cairn_fleet::check_recovery::AdoptionOwner::CheckRequest)
     );
-    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    cairn_core::execution::checks::requests::rearm_at_boot(&orch).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let row = request_row(&orch, &id).await;
     assert_eq!(row.state, "running");
     let waiting = row.waiting_to_learn.clone().unwrap();
     assert_eq!(
-        crate::execution::checks::requests::standing(&row),
+        cairn_core::execution::checks::requests::standing(&row),
         waiting,
         "every surface says the same thing"
     );
@@ -785,7 +807,7 @@ async fn a_granted_request_with_no_evidence_stays_running_and_says_what_it_waits
 
 #[tokio::test]
 async fn a_runner_shutting_down_leaves_an_adopted_request_running_for_the_next() {
-    use crate::execution::checks::requests;
+    use cairn_core::execution::checks::requests;
     let home = tempfile::tempdir().unwrap();
     let (orch, id) = requested_lane(home.path()).await;
     let legacy_context = r#"{"sealed":"legacy context"}"#;
@@ -849,7 +871,7 @@ async fn a_granted_request_whose_machine_reports_it_gone_settles_lost_for(consum
     let home = tempfile::tempdir().unwrap();
     let (orch, id) = durable_lane(home.path(), consumer).await;
     let _frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
-    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    cairn_core::execution::checks::requests::rearm_at_boot(&orch).await;
     orch.fleet
         .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
     until_settled(&orch, &id).await;
@@ -886,7 +908,7 @@ async fn a_granted_request_adopts_its_retained_result_and_records_once_for(
     assert_eq!(adopt(&orch, retained).await, Adoption::HeldForCheckLane);
     orch.fleet
         .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
-    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    cairn_core::execution::checks::requests::rearm_at_boot(&orch).await;
     until_settled(&orch, &id).await;
     let row = request_row(&orch, &id).await;
     assert_eq!(row.state, "recorded", "{:?}", row.evidence);
@@ -932,7 +954,7 @@ async fn a_retained_result_naming_a_retired_handle_records_unattached_without_re
     assert_eq!(adopt(&orch, retained).await, Adoption::HeldForCheckLane);
     orch.fleet
         .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
-    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    cairn_core::execution::checks::requests::rearm_at_boot(&orch).await;
     until_settled(&orch, &id).await;
     let row = request_row(&orch, &id).await;
     assert_eq!(row.state, "recorded", "{:?}", row.evidence);
@@ -1037,7 +1059,7 @@ async fn a_refused_recording_settles_the_request_lost_without_retrying_for(
     assert_eq!(adopt(&orch, retained).await, Adoption::HeldForCheckLane);
     orch.fleet
         .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
-    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    cairn_core::execution::checks::requests::rearm_at_boot(&orch).await;
     until_settled(&orch, &id).await;
     let row = request_row(&orch, &id).await;
     assert_eq!(
@@ -1121,11 +1143,11 @@ async fn a_lane_whose_request_already_settled_is_released_at_boot_for(
         physical.state = "joined".into();
     })
     .await;
-    crate::runs::batches::adopted::start(&orch);
+    cairn_core::runs::batches::adopted::start(&orch);
     let key = (REQUEST.to_string(), ATTEMPT.to_string());
     assert_eq!(
         orch.fleet.adoption_owner(&key),
-        Some(crate::fleet::AdoptionOwner::CheckRequest),
+        Some(cairn_fleet::check_recovery::AdoptionOwner::CheckRequest),
         "the reloaded waiter still claims the lane"
     );
     let mut frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
@@ -1134,7 +1156,7 @@ async fn a_lane_whose_request_already_settled_is_released_at_boot_for(
         orch.fleet
             .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
     }
-    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    cairn_core::execution::checks::requests::rearm_at_boot(&orch).await;
     assert_eq!(orch.fleet.adoption_owner(&key), None, "{consumer:?}");
     if !result_first {
         resend(&orch);
@@ -1177,12 +1199,12 @@ async fn an_adopted_request_that_fails_to_record_releases_its_lane() {
         |physical| physical.input_hashes = vec!["drifted-input".into()],
     )
     .await;
-    crate::runs::batches::adopted::start(&orch);
+    cairn_core::runs::batches::adopted::start(&orch);
     let mut frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
     resend(&orch);
     orch.fleet
         .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
-    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    cairn_core::execution::checks::requests::rearm_at_boot(&orch).await;
     until_settled(&orch, &id).await;
     let row = request_row(&orch, &id).await;
     assert_eq!(row.state, "failed", "{:?}", row.evidence);
@@ -1251,7 +1273,7 @@ async fn a_retained_result_with_no_consumer_left_is_recorded_unattached_and_ackn
         },
     );
     assert_eq!(adopt(&orch, retained).await, Adoption::HeldForCheckLane);
-    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    cairn_core::execution::checks::requests::rearm_at_boot(&orch).await;
     let settled = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
             let claim = claims::lookup(&local, REQUEST, ATTEMPT)
@@ -1325,7 +1347,7 @@ fn recording_plan(
         applies: true,
         command: format!("echo {name}"),
         scope: CheckScope::Full,
-        resource_class: crate::config::project_settings::CheckResourceClass::Shared,
+        resource_class: cairn_core::config::project_settings::CheckResourceClass::Shared,
         verdict_environment_names: vec![],
         verdict_executor_ids: None,
         config_error: None,
@@ -1335,7 +1357,7 @@ fn recording_plan(
         memory_class: Default::default(),
         fixes: false,
     };
-    let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+    let coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
         "original-commit",
         cairn_config::project_source::ConfigRevision::InTreeCommit("original-commit".into()),
         "original-tree",
@@ -1356,9 +1378,9 @@ pub(super) fn batch_item(
     name: &str,
     input: &str,
     stream: &str,
-) -> crate::fleet::PureVerdictBatchItem {
+) -> cairn_core::internal::fleet::PureVerdictBatchItem {
     use cairn_common::executor_protocol::{ProcessBatchExecution, ProcessBatchItem};
-    crate::fleet::PureVerdictBatchItem {
+    cairn_core::internal::fleet::PureVerdictBatchItem {
         manual_request_id: None,
         result_identity: cairn_domain::CheckResultIdentity::new("p", name, input),
         process: ProcessBatchItem {
@@ -1456,7 +1478,7 @@ async fn shared_manual_grant(
         )
         .await
         .unwrap();
-    crate::projects::library_trust::trust_for_test(&local, "p").await;
+    cairn_core::projects::library_trust::trust_for_test(&local, "p").await;
     local.execute_script(
         "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
            VALUES('testing','p','testing','active','none',1,1);
@@ -1522,7 +1544,8 @@ async fn shared_manual_grant(
             owner_id: "p".into(),
         };
         request.pinned_executor_id = Some(REMOTE.into());
-        request.placement_work_class = crate::fleet::PlacementWorkClass::ReviewChecks;
+        request.placement_work_class =
+            cairn_common::executor_protocol::PlacementWorkClass::ReviewChecks;
         request.requesting_job_id = Some(job.into());
         request.wait_horizon_unix_ms = u64::MAX;
         request
@@ -1875,7 +1898,7 @@ async fn shared_manual_grant(
         let waiters = claims::waiters(&local, REQUEST, ATTEMPT).await.unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            crate::execution::checks_main::adopt_check_batch(&restarted, &physical, waiters),
+            cairn_core::execution::checks_main::adopt_check_batch(&restarted, &physical, waiters),
         )
         .await
         .expect("hash mismatch must durably settle and release the retained result");
@@ -1959,7 +1982,7 @@ async fn shared_manual_grant(
     let driver_orch = restarted.clone();
     let driver_claim = physical.clone();
     let driver = cairn_common::task::spawn(async move {
-        crate::execution::checks_main::adopt_check_batch(&driver_orch, &driver_claim, waiters)
+        cairn_core::execution::checks_main::adopt_check_batch(&driver_orch, &driver_claim, waiters)
             .await;
     });
     let request_drivers = cairn_common::task::spawn(deliver_recorded_request_waiters(
@@ -2072,7 +2095,7 @@ async fn shared_manual_grant(
             "the withdrawn sibling's receipt stays terminal across the second boot"
         );
         assert_eq!(withdrawn.observation_id, sibling_observation);
-        let outcomes = crate::execution::checks_main::last_outcomes(&restarted, "p");
+        let outcomes = cairn_core::execution::checks_main::last_outcomes(&restarted, "p");
         assert_eq!(
             outcomes
                 .iter()
@@ -2365,7 +2388,7 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
     for item in items.iter_mut() {
         let parked = item.as_mut().expect("the remote item outcome is usable");
         parked.publication = Some(
-            crate::fleet::PublicationCoordination::for_request(key.clone())
+            cairn_core::internal::fleet::PublicationCoordination::for_request(key.clone())
                 .with_consumer_guard(guard.clone()),
         );
     }
@@ -2386,16 +2409,18 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
         applies: true,
         command: "echo smoke".into(),
         scope: CheckScope::Full,
-        resource_class: crate::config::project_settings::CheckResourceClass::Shared,
-        verdict_environment_names: crate::execution::check_identity::verdict_environment_names(
+        resource_class: cairn_core::config::project_settings::CheckResourceClass::Shared,
+        verdict_environment_names: cairn_core::execution::check_identity::verdict_environment_names(
             &configured,
         ),
         verdict_executor_ids: None,
         config_error: None,
-        verdict_platforms: vec![crate::execution::check_identity::gating_platform().to_string()],
+        verdict_platforms: vec![
+            cairn_core::execution::check_identity::gating_platform().to_string()
+        ],
         reuse_refusal: None,
-        verdict_runtime: crate::execution::check_identity::expected_verdict_runtime(
-            &crate::execution::check_identity::verdict_runtime(&configured),
+        verdict_runtime: cairn_core::execution::check_identity::expected_verdict_runtime(
+            &cairn_core::execution::check_identity::verdict_runtime(&configured),
             check_toolchain_identity(),
         ),
         memory_class: Default::default(),
@@ -2532,7 +2557,7 @@ fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshChe
         executor_protocol_version: None,
         manual_handle: None,
         publication_id: None,
-        sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
+        sealed_coordinate: cairn_core::execution::cache::SealedCheckCoordinate::new(
             "commit-source",
             cairn_config::project_source::ConfigRevision::InTreeCommit("commit-source".into()),
             "tree-source",
@@ -2570,8 +2595,9 @@ fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshChe
         complete: true,
         reusable: true,
         non_reusable_reason: None,
-        parser_version: crate::execution::check_identity::CHECK_PARSER_VERSION as i64,
-        result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+        parser_version: cairn_core::execution::check_identity::CHECK_PARSER_VERSION as i64,
+        result_schema_version: cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
+            as i64,
         ran_at: 100,
         duration_ms: 1,
         job_id: Some("review-job".into()),
@@ -2590,29 +2616,14 @@ fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshChe
         output_tail: "cached".into(),
         target_results_json: None,
         tests: Vec::new(),
-        verdict_platform: Some(crate::execution::check_identity::gating_platform().to_string()),
+        verdict_platform: Some(
+            cairn_core::execution::check_identity::gating_platform().to_string(),
+        ),
         verdict_arch: Some(std::env::consts::ARCH.to_string()),
         verdict_environment_hash: Some(cairn_checkenv::verdict_environment_with_runtime(
             &cairn_checkenv::verdict_environment_hash(Vec::<String>::new(), |_| None),
             &cairn_checkenv::runtime_versions(["bun", "rustc"], Some(check_toolchain_identity())),
         )),
-    }
-}
-
-type RetryListeners = std::collections::HashMap<String, mpsc::UnboundedSender<String>>;
-static RECORDING_RETRIES: std::sync::LazyLock<std::sync::Mutex<RetryListeners>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-pub(super) fn notify_observation_retry(id: &str, error: &str) {
-    if let Some(listener) = RECORDING_RETRIES.lock().unwrap().get(id) {
-        let _ = listener.send(error.to_string());
-    }
-}
-
-pub(super) struct RetryListener(String);
-impl Drop for RetryListener {
-    fn drop(&mut self) {
-        RECORDING_RETRIES.lock().unwrap().remove(&self.0);
     }
 }
 
@@ -2642,16 +2653,6 @@ impl HeldConflict {
     }
 }
 
-pub(super) fn observe_retry(id: String) -> (RetryListener, mpsc::UnboundedReceiver<String>) {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    assert!(RECORDING_RETRIES
-        .lock()
-        .unwrap()
-        .insert(id.clone(), sender)
-        .is_none());
-    (RetryListener(id), receiver)
-}
-
 #[tokio::test]
 async fn explicit_turn_end_producer_ignores_a_misleading_requested_stream_label() {
     let home = tempfile::tempdir().unwrap();
@@ -2659,7 +2660,7 @@ async fn explicit_turn_end_producer_ignores_a_misleading_requested_stream_label(
     let physical = claim("running", "main_cadence");
     let recording: CheckAdoptionRecordingPlan =
         serde_json::from_value(physical.recording_plans[0].clone()).unwrap();
-    let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+    let coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
         "head",
         cairn_config::project_source::ConfigRevision::InTreeCommit("head".into()),
         "tree",
@@ -2729,7 +2730,7 @@ pub(super) async fn next_submission_frame(
     frames: &mut mpsc::UnboundedReceiver<ExecutorMessage>,
     identity: &(String, String),
     boundary: &str,
-    submission: &mut tokio::task::JoinHandle<crate::fleet::CoalescedDelivery>,
+    submission: &mut tokio::task::JoinHandle<cairn_core::internal::fleet::CoalescedDelivery>,
 ) -> ExecutorMessage {
     let received = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         tokio::select! {
@@ -2759,7 +2760,7 @@ pub(super) async fn next_submission_frame(
 
 #[tokio::test]
 async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_regrant() {
-    use crate::execution::checks::requests;
+    use cairn_core::execution::checks::requests;
     let home = tempfile::tempdir().unwrap();
     let (first, id) = durable_lane(home.path(), CheckConsumer::Write).await;
     first.db.local.execute(
@@ -2778,7 +2779,7 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
     let mut frames = first.fleet.attach_unreported_machine_for_test(REMOTE);
     let mut retained = result(&first);
     if let CellOutcome::Completed { mutation_delta, .. } = &mut retained.outcome {
-        *mutation_delta = Some(Box::new(crate::fleet::MutationDelta {
+        *mutation_delta = Some(Box::new(cairn_common::executor_protocol::MutationDelta {
             base_commit: "original-commit".into(),
             delta_commit: "retained-fixer-delta".into(),
             upload_receipt: None,
@@ -2841,16 +2842,17 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
         db,
         Arc::new(TestServicesBuilder::new().build()),
         home.path().to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(cairn_core_base::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
     .build();
+    second.fleet.enter_test_admission();
     second.fleet.await_restart_adoptions_loaded().await;
     let mut frames = second.fleet.attach_unreported_machine_for_test(REMOTE);
     let mut retained = result(&second);
     if let CellOutcome::Completed { mutation_delta, .. } = &mut retained.outcome {
-        *mutation_delta = Some(Box::new(crate::fleet::MutationDelta {
+        *mutation_delta = Some(Box::new(cairn_common::executor_protocol::MutationDelta {
             base_commit: "original-commit".into(),
             delta_commit: "retained-fixer-delta".into(),
             upload_receipt: None,
@@ -2905,4 +2907,83 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
     );
     second.fleet.begin_runner_shutdown();
     requests::forget_driver_for_test(&id);
+}
+
+async fn install_granted_write_for_test(
+    db: &LocalDb,
+    id: &str,
+    claim: &cairn_core_base::storage::check_lane_adoptions::Claim,
+) {
+    let recording: cairn_core::execution::checks::CheckAdoptionRecordingPlan =
+        serde_json::from_value(claim.recording_plans[0].clone()).unwrap();
+    let plan = &recording.plan;
+    let item = PlannedCheckBatchItem {
+        explicit_executor_name: None,
+        sealed_workspace_check: None,
+        recording_plan: Some(recording.clone()),
+        index: 0,
+        name: plan.name.clone(),
+        input_hash: recording.input_hash.clone(),
+        resource_identity: cairn_core::execution::wire::CheckResourceIdentityInput::Checkpoint {
+            name: plan.name.clone(),
+            command: plan.command.clone(),
+        },
+        command: plan.command.clone(),
+        stream_id: recording.tool_use_id.clone(),
+        env: Vec::new(),
+        verdict_environment_names: plan.verdict_environment_names.clone(),
+        timeout_ms: 0,
+        executor: None,
+        verdict_platforms: plan.verdict_platforms.clone(),
+        resource_class: plan.resource_class,
+        infra_scopes: cairn_core::execution::cache::InfraScopes::head_only(
+            &recording.job_id,
+            &claim.commit_sha,
+        ),
+        avoid_executor_ids: Vec::new(),
+    };
+    let snapshot = Snapshot {
+        project_caches: None,
+        project_id: claim.project_id.clone(),
+        project_key: "PA".into(),
+        repository: "/fixture".into(),
+        store_dir: PathBuf::from("/fixture"),
+        sealed_commit: claim.commit_sha.clone(),
+        requesting_job_id: recording.job_id.clone(),
+        owner: CellOwnerRef {
+            project_id: claim.project_id.clone(),
+            project_key: Some("PA".into()),
+            issue_number: None,
+            job_id: Some(recording.job_id.clone()),
+            execution_seq: None,
+            node_kind: None,
+        },
+        priority: CellPriority::WriteCheck,
+        item,
+        run_context: None,
+        transport: Vec::new(),
+        transport_ref: None,
+        phase: WriteLanePhase::Verifier,
+        deferred: false,
+    };
+    let c = Context {
+        write_lane: snapshot,
+        returned: None,
+        recorded: false,
+        local_observation: None,
+        fold: None,
+        final_recording: None,
+        terminal: None,
+        delivery_refused: None,
+    };
+    db.execute(
+        "UPDATE check_requests SET context_json=?2,commit_sha=?3 WHERE id=?1",
+        cairn_db::turso::params![
+            id,
+            serde_json::to_string(&c).unwrap(),
+            claim.commit_sha.clone()
+        ],
+    )
+    .await
+    .unwrap();
 }

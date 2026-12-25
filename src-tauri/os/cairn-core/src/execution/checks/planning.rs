@@ -5,92 +5,8 @@ use crate::fleet::RequirementsFleetInternal as _;
 use crate::fleet::SelectionFleetInternal as _;
 use cairn_config::project_source::ConfigRevision;
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_planned_checks_at_commit<F, Fut, N, E>(
-    db: Arc<LocalDb>,
-    project_id: &str,
-    commit: CheckRunCommit<'_>,
-    tree_hash: &str,
-    job_id: &str,
-    plans: &[(CheckPlan, String)],
-    tool_use_id: &str,
-    mode: CheckExecMode,
-    diagnostic_orch: Option<&Orchestrator>,
-    execute: F,
-    notify: N,
-) -> Vec<CheckOutcome>
-where
-    F: Fn(usize, String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
-    E: Into<CheckExecutionFailure>,
-    N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
-{
-    let coordinates = sealed_coordinates(commit, tree_hash, plans);
-    let infra_scopes = head_infra_scopes(plans.len(), job_id, commit.evaluated);
-    run_planned_checks_at_commit_with_coordinates(
-        db,
-        project_id,
-        commit,
-        tree_hash,
-        job_id,
-        plans,
-        &coordinates,
-        &infra_scopes,
-        tool_use_id,
-        mode,
-        diagnostic_orch,
-        execute,
-        notify,
-    )
-    .await
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_planned_checks_at_commit_with_env<F, Fut, N, E>(
-    db: Arc<LocalDb>,
-    project_id: &str,
-    commit: CheckRunCommit<'_>,
-    tree_hash: &str,
-    job_id: &str,
-    plans: &[(CheckPlan, String)],
-    tool_use_id: &str,
-    mode: CheckExecMode,
-    diagnostic_orch: Option<&Orchestrator>,
-    effective_env: &[(String, String)],
-    execute: F,
-    notify: N,
-) -> Vec<CheckOutcome>
-where
-    F: Fn(usize, String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
-    E: Into<CheckExecutionFailure>,
-    N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
-{
-    let coordinates = sealed_coordinates(commit, tree_hash, plans);
-    let infra_scopes = head_infra_scopes(plans.len(), job_id, commit.evaluated);
-    run_planned_checks_at_commit_with_env_and_coordinates(
-        db,
-        project_id,
-        commit,
-        tree_hash,
-        job_id,
-        plans,
-        &coordinates,
-        &infra_scopes,
-        tool_use_id,
-        &CheckProducer::new(CheckConsumer::Write, job_id),
-        mode,
-        diagnostic_orch,
-        effective_env,
-        execute,
-        notify,
-    )
-    .await
-}
-
-pub(super) fn sealed_coordinates(
+#[doc(hidden)]
+pub fn sealed_coordinates(
     commit: CheckRunCommit<'_>,
     tree_hash: &str,
     plans: &[(CheckPlan, String)],
@@ -121,102 +37,15 @@ pub(super) fn slot_check_env(mut env: Vec<(String, String)>) -> Vec<(String, Str
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CheckRunCommit<'a> {
-    pub(crate) evaluated: &'a str,
-    pub(crate) governing_revision: &'a ConfigRevision,
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_planned_checks<F, Fut, N, E>(
-    db: Arc<LocalDb>,
-    project_id: &str,
-    tree_hash: &str,
-    job_id: &str,
-    plans: &[(CheckPlan, String)],
-    tool_use_id: &str,
-    mode: CheckExecMode,
-    diagnostic_orch: Option<&Orchestrator>,
-    execute: F,
-    notify: N,
-) -> Vec<CheckOutcome>
-where
-    F: Fn(usize, String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
-    E: Into<CheckExecutionFailure>,
-    N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
-{
-    let commit = CheckRunCommit {
-        evaluated: tree_hash,
-        governing_revision: &ConfigRevision::InTreeCommit(tree_hash.to_string()),
-    };
-    let coordinates = sealed_coordinates(commit, tree_hash, plans);
-    let infra_scopes = head_infra_scopes(plans.len(), job_id, commit.evaluated);
-    run_planned_checks_at_commit_with_coordinates(
-        db,
-        project_id,
-        commit,
-        tree_hash,
-        job_id,
-        plans,
-        &coordinates,
-        &infra_scopes,
-        tool_use_id,
-        mode,
-        diagnostic_orch,
-        execute,
-        notify,
-    )
-    .await
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_planned_checks_at_commit_with_coordinates<F, Fut, N, E>(
-    db: Arc<LocalDb>,
-    project_id: &str,
-    commit: CheckRunCommit<'_>,
-    tree_hash: &str,
-    job_id: &str,
-    plans: &[(CheckPlan, String)],
-    sealed_coordinates: &[crate::execution::cache::SealedCheckCoordinate],
-    infra_scopes: &[InfraScopes],
-    tool_use_id: &str,
-    mode: CheckExecMode,
-    diagnostic_orch: Option<&Orchestrator>,
-    execute: F,
-    notify: N,
-) -> Vec<CheckOutcome>
-where
-    F: Fn(usize, String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
-    E: Into<CheckExecutionFailure>,
-    N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
-{
-    run_planned_checks_with_board(
-        db,
-        project_id,
-        commit,
-        tree_hash,
-        job_id,
-        plans,
-        sealed_coordinates,
-        infra_scopes,
-        tool_use_id,
-        &CheckProducer::new(CheckConsumer::Write, job_id),
-        mode,
-        diagnostic_orch,
-        None,
-        &[],
-        false,
-        execute,
-        notify,
-    )
-    .await
+#[doc(hidden)]
+pub struct CheckRunCommit<'a> {
+    pub evaluated: &'a str,
+    pub governing_revision: &'a ConfigRevision,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_planned_checks_at_commit_with_env_and_coordinates<F, Fut, N, E>(
+#[doc(hidden)]
+pub async fn run_planned_checks_at_commit_with_env_and_coordinates<F, Fut, N, E>(
     db: Arc<LocalDb>,
     project_id: &str,
     commit: CheckRunCommit<'_>,
@@ -261,7 +90,8 @@ where
     .await
 }
 
-pub(super) fn merge_batch_executor(
+#[doc(hidden)]
+pub fn merge_batch_executor(
     items: &[PlannedCheckBatchItem],
 ) -> Result<Option<ExecutorSelector>, String> {
     cairn_checks::check_placement::merge_executor_selectors(
@@ -675,13 +505,15 @@ pub(crate) fn review_placement_occupancy(
         })
 }
 
-pub(crate) fn head_infra_scopes(count: usize, job_id: &str, commit_sha: &str) -> Vec<InfraScopes> {
+#[doc(hidden)]
+pub fn head_infra_scopes(count: usize, job_id: &str, commit_sha: &str) -> Vec<InfraScopes> {
     (0..count)
         .map(|_| InfraScopes::head_only(job_id, commit_sha))
         .collect()
 }
 
-pub(crate) fn reserve_batch_items(
+#[doc(hidden)]
+pub fn reserve_batch_items(
     db: Arc<LocalDb>,
     project_id: &str,
     items: Vec<PlannedCheckBatchItem>,
@@ -728,7 +560,8 @@ pub(crate) fn reserve_batch_items(
     (admitted, refused)
 }
 
-pub(crate) fn refuse_unplaceable_items(
+#[doc(hidden)]
+pub fn refuse_unplaceable_items(
     fleet: &crate::fleet::Fleet,
     items: &mut Vec<PlannedCheckBatchItem>,
     allows_cross: bool,
@@ -814,7 +647,8 @@ pub(super) struct CheckPatience {
 }
 
 #[derive(Clone)]
-pub(super) struct GroupWait {
+#[doc(hidden)]
+pub struct GroupWait {
     pub(super) description: String,
     pub(super) relief_ms: Option<u64>,
     pub(super) unforecastable: bool,
@@ -894,7 +728,8 @@ impl CheckPatience {
 }
 
 impl GroupWait {
-    pub(super) fn from_occupancy(occupancy: cairn_fleet::occupancy::MachineOccupancy) -> Self {
+    #[doc(hidden)]
+    pub fn from_occupancy(occupancy: cairn_fleet::occupancy::MachineOccupancy) -> Self {
         match occupancy {
             cairn_fleet::occupancy::MachineOccupancy::Predicted(forecast) => {
                 let others = match forecast.occupant_count.saturating_sub(1) {
@@ -1116,7 +951,8 @@ async fn submit_check_batch(
     Ok(outcome)
 }
 
-pub(super) fn attribute_capacity_wait(outcome: &mut PlannedCheckBatchOutcome, wait: &GroupWait) {
+#[doc(hidden)]
+pub fn attribute_capacity_wait(outcome: &mut PlannedCheckBatchOutcome, wait: &GroupWait) {
     for result in outcome.results.values_mut() {
         if let Err(CheckExecutionFailure::Substrate(failure)) = result {
             if failure.shape() == SubstrateFailureShape::Capacity {
@@ -1848,7 +1684,8 @@ pub(crate) async fn jobs_sharing_branch(db: &LocalDb, job_id: &str) -> Vec<Strin
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_planned_checks_with_board<F, Fut, N, E>(
+#[doc(hidden)]
+pub async fn run_planned_checks_with_board<F, Fut, N, E>(
     db: Arc<LocalDb>,
     project_id: &str,
     commit: CheckRunCommit<'_>,
@@ -2749,11 +2586,8 @@ where
                                         "remote check observation {} could not commit: {error}; retaining its result and retrying the same immutable write",
                                         observation.id
                                     );
-                                    #[cfg(test)]
-                                    adoption_tests::notify_observation_retry(
-                                        &observation.id,
-                                        error,
-                                    );
+                                    #[cfg(any(test, feature = "test-utils"))]
+                                    notify_adoption_retry(&observation.id, error);
                                     tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                                     continue;
                                 }
@@ -2860,8 +2694,8 @@ where
                                     "check observation {} is durable, but consumer projection failed: {error}; retaining the result and retrying",
                                     source.id
                                 );
-                                #[cfg(test)]
-                                adoption_tests::notify_observation_retry(&source.id, &error);
+                                #[cfg(any(test, feature = "test-utils"))]
+                                notify_adoption_retry(&source.id, &error);
                                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                             }
                             Err(error) => {
@@ -2938,8 +2772,8 @@ where
                                     "check observation {} committed, but claim settlement failed: {error}; retaining the result and retrying without acknowledgement",
                                     recorded.id
                                 );
-                                #[cfg(test)]
-                                adoption_tests::notify_observation_retry(&recorded.id, &error);
+                                #[cfg(any(test, feature = "test-utils"))]
+                                notify_adoption_retry(&recorded.id, &error);
                                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                             }
                             Err(crate::execution::cache::ObservationWriteError::Refused(error)) => {
@@ -3064,7 +2898,8 @@ where
 
 pub(super) use cairn_checks::selection::effective_verdict_environment_hash;
 
-pub(super) fn needs_execution(
+#[doc(hidden)]
+pub fn needs_execution(
     db: Arc<LocalDb>,
     project_id: &str,
     governing_revision: &ConfigRevision,
@@ -3220,7 +3055,8 @@ pub(super) fn record_unreadable_config_check(
     )
 }
 
-pub(crate) fn unknown_executor_name_warning(
+#[doc(hidden)]
+pub fn unknown_executor_name_warning(
     fleet: &crate::fleet::Fleet,
     selector: Option<&ExecutorSelector>,
 ) -> Option<String> {
@@ -3304,7 +3140,8 @@ pub(super) fn record_unattempted_check(
     }
 }
 
-pub(super) fn record_cancelled_check(
+#[doc(hidden)]
+pub fn record_cancelled_check(
     job_id: &str,
     check_name: &str,
     cause: cairn_fleet::execution_lifetime::CancelCause,
@@ -3368,7 +3205,8 @@ pub(super) fn record_left_running_check(
     }
 }
 
-pub(super) fn holds_no_verdict(outcome: &CheckOutcome) -> bool {
+#[doc(hidden)]
+pub fn holds_no_verdict(outcome: &CheckOutcome) -> bool {
     outcome.left_running.is_some()
         || outcome
             .failure_kind
@@ -3899,7 +3737,8 @@ pub(super) async fn run_prospective_tree_checks(
     Ok(outcomes)
 }
 
-pub(super) fn review_tree_gate_result(outcomes: Vec<CheckOutcome>) -> ReviewTreeGateResult {
+#[doc(hidden)]
+pub fn review_tree_gate_result(outcomes: Vec<CheckOutcome>) -> ReviewTreeGateResult {
     let mut cancelled = None;
     for outcome in outcomes {
         if outcome.passed {

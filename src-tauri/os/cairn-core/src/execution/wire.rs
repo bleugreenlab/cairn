@@ -85,7 +85,8 @@ fn memory_class_hint(input: &CheckResourceIdentityInput) -> Option<(String, Stri
     }
 }
 
-fn resource_identity(input: &CheckResourceIdentityInput) -> CommandResourceIdentity {
+#[doc(hidden)]
+pub fn resource_identity(input: &CheckResourceIdentityInput) -> CommandResourceIdentity {
     let (key, name) = match input {
         CheckResourceIdentityInput::Configured {
             name,
@@ -115,15 +116,6 @@ fn resource_identity(input: &CheckResourceIdentityInput) -> CommandResourceIdent
         key,
         suite: Some(name.clone()).filter(|name| !name.is_empty()),
     }
-}
-
-#[cfg(test)]
-pub(crate) fn check_resource_identity(name: &str, check: &CheckCommand) -> CommandResourceIdentity {
-    resource_identity(&CheckResourceIdentityInput::Configured {
-        name: name.to_string(),
-        check: check.clone(),
-        memory_class: MemoryClass::Heavy,
-    })
 }
 
 use cairn_common::executor_protocol::{
@@ -440,7 +432,8 @@ pub(crate) fn declared_batch_reservation(items: &[PlannedCheckBatchItem]) -> Res
     declared_check_reservation(compatibility_class)
 }
 
-pub(crate) fn batch_command_class(items: &[PlannedCheckBatchItem]) -> CellCommandClass {
+#[doc(hidden)]
+pub fn batch_command_class(items: &[PlannedCheckBatchItem]) -> CellCommandClass {
     heaviest_command_class(
         items
             .iter()

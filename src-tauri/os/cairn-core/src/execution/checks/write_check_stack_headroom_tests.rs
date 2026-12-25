@@ -1,4 +1,4 @@
-pub(super) use super::requests::testing::passed_batch;
+pub(super) use super::requests::testing::{commit, passed_batch};
 use super::*;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::fleet::CoreFleetExt as _;
@@ -7,21 +7,10 @@ use crate::runs::branch::BranchResolution;
 use crate::stack_headroom::{assert_state, within_budget};
 use cairn_common::executor_protocol::ExecutorMessage;
 use cairn_core_base::db::DbState;
-use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+use cairn_core_base::jj::tests::{git, init_project, jj_bin};
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::SearchIndex;
 use tokio::sync::mpsc;
-
-pub(super) fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
-    for (path, content) in files {
-        let path = repo.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, content).unwrap();
-    }
-    git(repo, &["add", "-A"]);
-    git(repo, &["commit", "-q", "-m", message]);
-    git_stdout(repo, &["rev-parse", "HEAD"])
-}
 
 #[test]
 #[serial_test::serial(jj)]

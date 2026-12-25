@@ -585,7 +585,7 @@ mod tests {
             assert!(source_identity::touches_check_semantics(path), "{path}");
         }
         for path in [
-            "os/cairn-core/src/execution/checks/tests.rs",
+            "os/cairn-core/src/execution/checks/requests/planned/tests.rs",
             "os/cairn-checks/src/check_identity/base_relative_key_tests.rs",
             "os/cairn-checks/src/failure/host_ended_compile_specimens.rs",
             "os/cairn-core/src/execution/impact_slice/tests.rs",

@@ -119,7 +119,8 @@ struct Blocker {
     thread: Option<String>,
 }
 
-struct Waiter {
+#[doc(hidden)]
+pub struct Waiter {
     uri: String,
     edge: Edge,
     thread: Option<String>,
@@ -841,7 +842,3 @@ pub async fn record_conn(conn: &TrackedConnection, effects: &Effects, now: i64) 
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "demand_tests.rs"]
-mod tests;

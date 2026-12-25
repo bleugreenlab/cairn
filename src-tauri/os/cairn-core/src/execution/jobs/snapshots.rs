@@ -343,13 +343,15 @@ pub(super) async fn load_agent_snapshot_data(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SnapshotFreshness {
+#[doc(hidden)]
+pub enum SnapshotFreshness {
     Tracking,
     Frozen,
 }
 
 impl SnapshotFreshness {
-    pub(crate) fn for_job(job: &DbJob) -> Self {
+    #[doc(hidden)]
+    pub fn for_job(job: &DbJob) -> Self {
         match crate::threads::owner_of_job(job) {
             crate::threads::JobOwner::Thread => SnapshotFreshness::Tracking,
             crate::threads::JobOwner::Issue | crate::threads::JobOwner::Unknown => {
@@ -360,7 +362,8 @@ impl SnapshotFreshness {
 }
 
 // WHY: Fence and sandbox resolution already traverse run, job, execution and snapshot; seed that path for standing threads too.
-pub(crate) async fn ensure_host_agent_snapshot(
+#[doc(hidden)]
+pub async fn ensure_host_agent_snapshot(
     orch: &Orchestrator,
     job: &DbJob,
     freshness: SnapshotFreshness,

@@ -1,16 +1,24 @@
-use super::*;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::runs::branch::BranchResolution;
+use cairn_checks::board::WaveProgress;
 use cairn_common::executor_protocol::{
-    CellExecutionMeta, ExecutorMessage, ProcessBatchItemOutcome, TrackedModificationEvidence,
+    CellExecutionMeta, CellOutcome, CellRequest, ExecutorMessage, MutationPolicy,
+    ProcessBatchItemOutcome, TrackedModificationEvidence,
 };
+use cairn_core::execution::checks::write_wave::{
+    await_write_check_wave, run_write_checks_after_seal_inner, InlineWaitBounds,
+    WriteChecksInFlightGuard,
+};
+use cairn_core::execution::checks::{requests, write_wave};
+use cairn_core::internal::fleet::{CoreFleetExt as _, DispatchFleetExt as _};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::runs::branch::BranchResolution;
 use cairn_core_base::db::DbState;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+use cairn_core_base::run_context::RunContext;
 use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::SearchIndex;
-use std::path::PathBuf;
+use cairn_core_base::storage::{LocalDb, RowExt as _, SearchIndex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -114,7 +122,7 @@ fn answered(
     header: &str,
     generation: u64,
     tracked_modifications: Option<TrackedModificationEvidence>,
-    mutation_delta: Option<crate::fleet::MutationDelta>,
+    mutation_delta: Option<cairn_common::executor_protocol::MutationDelta>,
 ) -> CellOutcome {
     let item = ProcessBatchItemOutcome {
         teardown: None,
@@ -158,7 +166,7 @@ fn answered(
             executor_protocol_version: None,
             warmth: None,
             load_context: None,
-            executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.into(),
+            executor_id: cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into(),
             executor_device_id: "local-device".into(),
             executor_connection_generation: generation,
             cell_id: "cell".into(),
@@ -216,7 +224,7 @@ fn connect_machine(
     cairn_common::task::spawn(async move {
         let answer = |request: &CellRequest, outcome: CellOutcome| {
             fleet.handle_executor_message(
-                crate::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Result {
                     request_id: request.request_id.clone(),
@@ -230,7 +238,7 @@ fn connect_machine(
             match executor.recv().await {
                 Some(ExecutorMessage::Offer { entry_id, .. }) => {
                     fleet.handle_executor_message(
-                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim { entry_id },
                     );
@@ -258,7 +266,7 @@ fn connect_machine(
                     if request.mutation_policy == MutationPolicy::AllowDelta {
                         let path = if suite == "fmt-a" { "a.txt" } else { "b.txt" };
                         let delta = rewrite(&machine_repo, &request.base_commit, path).map(
-                            |delta_commit| crate::fleet::MutationDelta {
+                            |delta_commit| cairn_common::executor_protocol::MutationDelta {
                                 base_commit: request.base_commit.clone(),
                                 delta_commit,
                                 upload_receipt: None,
@@ -331,11 +339,12 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
+    first.fleet.enter_test_admission();
     let old = Arc::new(first.late_write_checks.open(JOB, "summary-old"));
     old.planned("old-commit");
     let newest = first.late_write_checks.open(JOB, "summary-new");
@@ -365,11 +374,12 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
+    second.fleet.enter_test_admission();
     write_wave::rearm_at_boot(&second).await;
     tokio::time::timeout(DEADLINE,async {
         loop {
@@ -416,11 +426,12 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
+    third.fleet.enter_test_admission();
     write_wave::rearm_at_boot(&third).await;
     tokio::time::timeout(DEADLINE, async {
         loop {
@@ -541,7 +552,7 @@ async fn project(bin: &str, job: &str, contract: &str) -> Project {
         )
         .await
         .unwrap();
-    crate::projects::library_trust::trust_for_test(&local, "proj").await;
+    cairn_core::projects::library_trust::trust_for_test(&local, "proj").await;
     local
         .execute(
             "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
@@ -579,11 +590,12 @@ async fn project(bin: &str, job: &str, contract: &str) -> Project {
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.clone(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
+    orch.fleet.enter_test_admission();
     let run_context = RunContext {
         run_id: "run".into(),
         job_id: job.into(),
@@ -725,11 +737,12 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.clone(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.clone())
     .build();
+    orch.fleet.enter_test_admission();
     machine = connect_machine(&orch, &repo, grants_tx.clone(), release_held.clone());
     write_wave::crash_after_record_for_test("write:job:tool-use");
     let resume_orch = orch.clone();
@@ -771,11 +784,12 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.clone(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.clone())
     .build();
+    orch.fleet.enter_test_admission();
     machine = connect_machine(&orch, &repo, grants_tx.clone(), release_held.clone());
     let resume_orch = orch.clone();
     let resume_run = replay_run.clone();
@@ -820,11 +834,12 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         orch.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.clone(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.clone())
     .build();
+    orch.fleet.enter_test_admission();
     machine = connect_machine(&orch, &repo, grants_tx, release_held.clone());
     let resume_orch = orch.clone();
     let resume_run = replay_run.clone();
@@ -1142,7 +1157,9 @@ fn one_fixer_contract() -> String {
 
 fn answer_fixers(
     orch: &Orchestrator,
-    delta: impl Fn(&CellRequest, u64) -> Option<crate::fleet::MutationDelta> + Send + 'static,
+    delta: impl Fn(&CellRequest, u64) -> Option<cairn_common::executor_protocol::MutationDelta>
+        + Send
+        + 'static,
 ) -> tokio::task::JoinHandle<()> {
     let (sender, mut executor) = mpsc::unbounded_channel();
     let generation = orch.fleet.attach_announced_executor(sender);
@@ -1152,7 +1169,7 @@ fn answer_fixers(
             match message {
                 ExecutorMessage::Offer { entry_id, .. } => {
                     fleet.handle_executor_message(
-                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim { entry_id },
                     );
@@ -1170,7 +1187,7 @@ fn answer_fixers(
                         delta(&request, generation),
                     );
                     fleet.handle_executor_message(
-                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Result {
                             request_id: request.request_id.clone(),
@@ -1261,7 +1278,7 @@ async fn a_fold_whose_upload_receipt_is_spent_is_refused_once_and_the_wave_finis
     let repo = project.repo.clone();
     let machine = answer_fixers(&project.orch, move |request, generation| {
         let delta_commit = rewrite(&repo, &request.base_commit, "a.txt")?;
-        Some(crate::fleet::MutationDelta {
+        Some(cairn_common::executor_protocol::MutationDelta {
             base_commit: request.base_commit.clone(),
             delta_commit: delta_commit.clone(),
             upload_receipt: Some(cairn_common::executor_protocol::DeltaUploadReceipt {
@@ -1270,7 +1287,7 @@ async fn a_fold_whose_upload_receipt_is_spent_is_refused_once_and_the_wave_finis
                     repository: request.repository.identity(),
                     request_id: request.request_id.clone(),
                     attempt_id: request.attempt_id.clone(),
-                    executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.into(),
+                    executor_id: cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into(),
                     connection_generation: generation,
                 },
                 base_commit: request.base_commit.clone(),
@@ -1328,7 +1345,7 @@ async fn a_fold_retries_a_storage_failure_and_lands_once_it_clears() {
     let repo = project.repo.clone();
     let machine = answer_fixers(&project.orch, move |request, _| {
         rewrite(&repo, &request.base_commit, "a.txt").map(|delta_commit| {
-            crate::fleet::MutationDelta {
+            cairn_common::executor_protocol::MutationDelta {
                 base_commit: request.base_commit.clone(),
                 delta_commit,
                 upload_receipt: None,
@@ -1382,7 +1399,7 @@ async fn a_fix_withheld_for_a_pending_conflict_fails_the_commit_it_did_not_fix()
     let repo = project.repo.clone();
     let machine = answer_fixers(&project.orch, move |request, _| {
         rewrite(&repo, &request.base_commit, "a.txt").map(|delta_commit| {
-            crate::fleet::MutationDelta {
+            cairn_common::executor_protocol::MutationDelta {
                 base_commit: request.base_commit.clone(),
                 delta_commit,
                 upload_receipt: None,

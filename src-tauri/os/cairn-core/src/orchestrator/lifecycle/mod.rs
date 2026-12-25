@@ -19,9 +19,11 @@ pub mod process_lifetime;
 pub mod review_push;
 #[doc(hidden)]
 pub mod stop;
-mod turn_end_tail;
-#[cfg(test)]
-pub(crate) use turn_end_tail::TailOrder;
+#[doc(hidden)]
+pub mod turn_end_tail;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use turn_end_tail::TailOrder;
 #[doc(hidden)]
 pub use turn_end_tail::TurnEndTails;
 pub(crate) use turn_end_tail::{emit_step as emit_turn_end_step, replay_owed_turn_end_tails};

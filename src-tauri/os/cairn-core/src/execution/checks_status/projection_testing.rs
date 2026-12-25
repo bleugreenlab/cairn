@@ -13,9 +13,8 @@ use cairn_core_base::storage::SearchIndex;
 
 pub(super) const TOOLS: &str = "rustc=fixture;bun=fixture";
 
-pub(crate) fn test_rows_for(
-    results_json: &str,
-) -> Vec<crate::execution::cache::CheckTestResultRow> {
+#[doc(hidden)]
+pub fn test_rows_for(results_json: &str) -> Vec<crate::execution::cache::CheckTestResultRow> {
     let parsed: ParsedCheckResult = serde_json::from_str(results_json).unwrap();
     if !parsed.is_test_runner() {
         return Vec::new();

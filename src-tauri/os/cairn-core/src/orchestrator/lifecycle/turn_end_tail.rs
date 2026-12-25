@@ -23,7 +23,7 @@ const RETRY_DELAYS: [Duration; 3] = if cfg!(any(test, feature = "test-utils")) {
 };
 
 #[derive(Debug, Clone)]
-pub(crate) struct TailOrder {
+pub struct TailOrder {
     pub(crate) run_id: String,
     pub(crate) job_id: Option<String>,
     pub(crate) turn_id: Option<String>,
@@ -38,7 +38,8 @@ pub(crate) struct TailOrder {
 pub(crate) type StepTiming = (&'static str, u64, usize);
 
 impl TailOrder {
-    pub(crate) fn settled_now(run_id: &str, job_id: Option<String>, turn_id: Option<&str>) -> Self {
+    #[doc(hidden)]
+    pub fn settled_now(run_id: &str, job_id: Option<String>, turn_id: Option<&str>) -> Self {
         Self {
             run_id: run_id.to_string(),
             job_id,
@@ -368,7 +369,8 @@ impl TurnEndTails {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(crate) fn submit(&self, orch: &Orchestrator, mut order: TailOrder) {
+    #[doc(hidden)]
+    pub fn submit(&self, orch: &Orchestrator, mut order: TailOrder) {
         if self.inline.load(Ordering::Relaxed) {
             run_tail(orch, &order);
             return;
@@ -589,14 +591,16 @@ pub(super) fn delete_owed(orch: &Orchestrator, turn_id: &str) {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct OwedReplay {
+#[doc(hidden)]
+pub struct OwedReplay {
     pub(crate) replayed: usize,
     pub(crate) dropped_unsettled: usize,
     pub(crate) dropped_stale: usize,
 }
 
 // WHY: Replay only ordinarily settled turns; cut-turn recovery owns interrupted or unsettled turns.
-pub(crate) fn replay_owed_turn_end_tails(orch: &Orchestrator) -> OwedReplay {
+#[doc(hidden)]
+pub fn replay_owed_turn_end_tails(orch: &Orchestrator) -> OwedReplay {
     let db = orch.db.local.clone();
     let owed = run_db_blocking(move || async move {
         db.query_all(

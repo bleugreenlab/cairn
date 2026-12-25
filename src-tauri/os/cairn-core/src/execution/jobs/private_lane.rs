@@ -190,7 +190,8 @@ impl PrivateLaneLedger {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn wait_for_passes(&self) {
+    #[doc(hidden)]
+    pub fn wait_for_passes(&self) {
         self.passes.wait_idle(Duration::from_secs(30));
     }
 

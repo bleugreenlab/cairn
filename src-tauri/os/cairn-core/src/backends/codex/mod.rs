@@ -380,7 +380,8 @@ pub fn fake_goal_control_for_test(
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-pub(crate) fn scripted_delegated_wait_stdin_for_test(
+#[doc(hidden)]
+pub fn scripted_delegated_wait_stdin_for_test(
     thread_id: &str,
     provider_turn_id: &str,
 ) -> ScriptedStdinFixture {

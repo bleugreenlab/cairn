@@ -34,7 +34,7 @@ pub struct FleetRuntime<H = ()> {
     pub host_runtime: Option<tokio::runtime::Handle>,
 
     deferred_acks: Mutex<HashMap<String, Vec<(String, String)>>>,
-    pub(crate) test_admission_open: bool,
+    pub(crate) test_admission_open: std::sync::atomic::AtomicBool,
     pub models: Arc<crate::models::state::ModelPlacement>,
     pub(crate) listener_rotation_control:
         Arc<Mutex<Option<Arc<dyn crate::enrollment::ListenerRotationControl>>>>,
@@ -169,7 +169,7 @@ pub struct FleetRuntime<H = ()> {
 impl<H> Default for FleetRuntime<H> {
     fn default() -> Self {
         Self {
-            test_admission_open: false,
+            test_admission_open: Default::default(),
             models: Default::default(),
             listener_rotation_control: Default::default(),
             disconnect_origins: Default::default(),
@@ -763,10 +763,15 @@ impl<H> FleetRuntime<H> {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl<H> FleetRuntime<H> {
-    pub fn open_admission_for_test(mut self) -> Self {
-        self.test_admission_open = true;
-        self.drain_projection.lock().unwrap().initialized = true;
+    pub fn open_admission_for_test(self) -> Self {
+        self.enter_test_admission();
         self
+    }
+
+    pub fn enter_test_admission(&self) {
+        self.test_admission_open
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.drain_projection.lock().unwrap().initialized = true;
     }
 }
 

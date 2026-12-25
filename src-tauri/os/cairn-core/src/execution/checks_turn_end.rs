@@ -3499,7 +3499,8 @@ pub(crate) async fn review_infra_scopes(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn hold_back_suppressed(
+#[doc(hidden)]
+pub fn hold_back_suppressed(
     db: &std::sync::Arc<LocalDb>,
     project_id: &str,
     tree_hash: &str,

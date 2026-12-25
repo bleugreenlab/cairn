@@ -258,7 +258,8 @@ pub(super) const DISPATCH_PROGRESS_INTERVAL: std::time::Duration =
 
 pub(super) const PARKED_FORECAST_REFRESH_MS: u64 = 30_000;
 
-pub(super) struct DispatchNarrator {
+#[doc(hidden)]
+pub struct DispatchNarrator {
     pub(super) wait: GroupWait,
     pub(super) wait_read_at_unix_ms: u64,
     pub(super) first_forecast: Option<FirstForecast>,
@@ -274,7 +275,8 @@ pub(super) struct FirstForecast {
 }
 
 impl DispatchNarrator {
-    pub(super) fn new(wait: GroupWait, now_unix_ms: u64) -> Self {
+    #[doc(hidden)]
+    pub fn new(wait: GroupWait, now_unix_ms: u64) -> Self {
         let mut narrator = Self {
             wait: wait.clone(),
             wait_read_at_unix_ms: now_unix_ms,
@@ -329,7 +331,8 @@ impl DispatchNarrator {
         Some(status)
     }
 
-    pub(super) fn render(
+    #[doc(hidden)]
+    pub fn render(
         &mut self,
         dispatch: &cairn_fleet::coalescing::CheckDispatch,
         now_unix_ms: u64,
@@ -449,7 +452,8 @@ pub(super) fn check_dispatch(
     fleet.check_dispatch_phase(subscriber)
 }
 
-pub(super) async fn narrate_dispatch<T>(
+#[doc(hidden)]
+pub async fn narrate_dispatch<T>(
     submission: impl std::future::Future<Output = T>,
     wait: &GroupWait,
     read_dispatch: impl Fn() -> Option<cairn_fleet::coalescing::CheckDispatch>,

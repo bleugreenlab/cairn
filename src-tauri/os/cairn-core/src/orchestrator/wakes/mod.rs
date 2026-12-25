@@ -10,7 +10,8 @@ pub mod matching;
 pub mod measures;
 pub mod metrics;
 mod posts;
-mod provider_limits;
+#[doc(hidden)]
+pub mod provider_limits;
 mod rebuild;
 mod routing;
 mod schedules;

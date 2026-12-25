@@ -12052,6 +12052,11 @@ pub struct LearnedResourceEstimate {
 /// Operator request tests reach runner-side fleet helpers from their own test
 /// binary, so those helpers and one interpreter constant have wider Rust
 /// visibility. What a runner sends an executor of any age is unchanged.
+///
+/// More runner-side check and placement declarations are visible to the execution
+/// test binary, and the crash, pause and retry fixtures beside them are compiled
+/// only for tests or the test-utils feature. Every request and result is built by
+/// the same code, so an older executor receives the frames it always did.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

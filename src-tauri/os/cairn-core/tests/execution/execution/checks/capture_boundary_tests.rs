@@ -19,8 +19,8 @@ fn no_stage_after_the_capture_resolves_a_name_again() {
         "exactly one capture per manual check"
     );
     for start in [
-        "pub(crate) async fn resolve_check_contract_at_commit(",
-        "pub(crate) async fn execute_check_contract(",
+        "pub async fn resolve_check_contract_at_commit(",
+        "pub async fn execute_check_contract(",
         "pub(super) async fn resolve_base_relative_change(",
     ] {
         let stage = body(start);

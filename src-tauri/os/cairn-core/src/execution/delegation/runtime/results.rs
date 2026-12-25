@@ -400,7 +400,8 @@ pub(super) fn render_task_result(
     }
 }
 
-pub(super) async fn build_task_callback_response(
+#[doc(hidden)]
+pub async fn build_task_callback_response(
     db: &LocalDb,
     job_id: &str,
     title: &str,

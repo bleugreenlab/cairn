@@ -418,7 +418,8 @@ pub(crate) fn plain_launch_refusal() -> cairn_core_base::storage::DbError {
     )
 }
 
-pub(crate) async fn admit_plain_launch(db: &LocalDb, issue_id: &str) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn admit_plain_launch(db: &LocalDb, issue_id: &str) -> Result<(), String> {
     if remembered_for_issue(db, issue_id)
         .await
         .map_err(|error| error.to_string())?

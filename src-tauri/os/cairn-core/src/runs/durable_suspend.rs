@@ -8,8 +8,6 @@ use crate::execution::jobs::ResumeContext;
 use crate::execution::terminal_refs as terminal_ref;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::fleet::CoreFleetExt2 as _;
-#[cfg(test)]
-use crate::fleet::TestsFleetInternal as _;
 use crate::models::{TurnState, TurnYieldReason};
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::types::TerminalWaitEvent;
@@ -4151,7 +4149,7 @@ mod activity_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn wait_writers_store_the_activity_they_leave() {
-        use crate::execution::queue::tests::{assert_activity, seed_project, seed_turn_job};
+        use crate::execution::queue::testing::{assert_activity, seed_project, seed_turn_job};
         let db = std::sync::Arc::new(
             cairn_core_base::storage::migrated_test_db("wait-activity.db").await,
         );
@@ -4163,7 +4161,7 @@ mod activity_tests {
         )
         .await
         .unwrap();
-        crate::execution::queue::tests::seed_stored_status(&db).await;
+        crate::execution::queue::testing::seed_stored_status(&db).await;
         assert_activity(&db, "e1", "active", "seeding").await;
 
         let store = |condition: Condition| {
@@ -4974,7 +4972,7 @@ mod tests {
     const ELAPSED: &str = r#"{"outcome":"elapsed","elapsedMs":1,"deadlineMs":1}"#;
     #[tokio::test]
     async fn durable_duration_resolves_once_with_single_successor_and_resumes_warm() {
-        use crate::execution::queue::tests::{admit, assert_a_claim_spares, seed_stored_status};
+        use crate::execution::queue::testing::{admit, assert_a_claim_spares, seed_stored_status};
         let (orch, record, _) = durable_env().await;
         seed_stored_status(&orch.db.local).await;
         admit(&orch, "job-1").await;
@@ -5019,7 +5017,7 @@ mod tests {
             )
             .await
             .unwrap();
-        crate::execution::queue::tests::seed_stored_status(&orch.db.local).await;
+        crate::execution::queue::testing::seed_stored_status(&orch.db.local).await;
 
         resolve(&orch, &orch.db.local, &record, ELAPSED, true)
             .await
@@ -5048,7 +5046,7 @@ mod tests {
             )
             .await
             .unwrap();
-        crate::execution::queue::tests::seed_stored_status(&orch.db.local).await;
+        crate::execution::queue::testing::seed_stored_status(&orch.db.local).await;
 
         let next = Record {
             id: "wait-2".into(),

@@ -1439,8 +1439,8 @@ pub struct Orchestrator {
     pub(crate) page_renders: Arc<crate::pages::RenderSlots>,
     pub host_scratch: Arc<crate::scratch::residences::ResidenceState>,
     pub relay: Arc<crate::ingress::channel::RelaySignals>,
-    pub(crate) private_lanes: Arc<crate::execution::jobs::PrivateLaneLedger>,
-    pub(crate) admission_renewal: Arc<crate::execution::jobs::AdmissionRenewal>,
+    pub private_lanes: Arc<crate::execution::jobs::PrivateLaneLedger>,
+    pub admission_renewal: Arc<crate::execution::jobs::AdmissionRenewal>,
     pub(crate) pipe_health: cairn_common::pipe_health::PipeHealthMonitor,
     pub(crate) pipe_floor: Arc<pipe_floor::PipeFloorShared>,
     #[doc(hidden)]
@@ -1513,7 +1513,7 @@ pub struct Orchestrator {
     pub main_cadence: Arc<Mutex<crate::execution::checks_main::CadenceSlots>>,
     pub(crate) artifact_revisions: Arc<crate::execution::artifact_revisions::RevisionDeliveries>,
     write_checks_in_flight: Arc<Mutex<HashMap<String, usize>>>,
-    pub(crate) lane_claims: Arc<crate::execution::lane_claims::LaneClaims>,
+    pub lane_claims: Arc<crate::execution::lane_claims::LaneClaims>,
     #[doc(hidden)]
     pub late_write_checks: Arc<crate::execution::late_write_checks::LateWriteChecks>,
     pub(crate) write_wave_boards: Arc<crate::execution::checks::WriteWaveBoards>,
@@ -1623,7 +1623,7 @@ pub struct Orchestrator {
     // guard cannot cross, so this claim carries admission across that gap; it is
     // in memory and RAII-released so no crash can leave a job unable to resume.
     job_launch_claims: Arc<Mutex<HashMap<String, String>>>,
-    pub(crate) parent_resumes_in_flight:
+    pub parent_resumes_in_flight:
         crate::execution::delegation::runtime::resume::ParentResumesInFlight,
 
     // WHY: keyed by store path, not execution, because concurrent jj ops on one
@@ -2736,7 +2736,8 @@ impl Orchestrator {
         self.invalidate_node_check_status(job_id, "write-check-settlement-or-result");
     }
 
-    pub(crate) fn write_checks_in_flight(&self, job_id: &str) -> bool {
+    #[doc(hidden)]
+    pub fn write_checks_in_flight(&self, job_id: &str) -> bool {
         self.write_checks_in_flight
             .lock()
             .map(|jobs| jobs.contains_key(job_id))

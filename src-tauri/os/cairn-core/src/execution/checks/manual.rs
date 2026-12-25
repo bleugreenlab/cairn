@@ -14,17 +14,19 @@ pub struct ManualCheckCacheContext {
     pub commit_sha: String,
     pub tree_hash: String,
     pub input_hash: String,
-    pub(super) cacheable: bool,
-    pub(super) entry: Option<crate::execution::cache::CheckResultCacheEntry>,
+    pub cacheable: bool,
+    pub entry: Option<crate::execution::cache::CheckResultCacheEntry>,
 }
 
-pub(super) const UNCACHED_RETRY_PREFIX: &str = "export CAIRN_BUILD_SERVICE_UNFIT=1\n";
+#[doc(hidden)]
+pub const UNCACHED_RETRY_PREFIX: &str = "export CAIRN_BUILD_SERVICE_UNFIT=1\n";
 
 pub(super) fn uncached_retry_command(command: &str) -> String {
     format!("{UNCACHED_RETRY_PREFIX}{command}")
 }
 
-pub(super) fn require_snapshot_command(
+#[doc(hidden)]
+pub fn require_snapshot_command(
     expected: &str,
     submitted: &str,
 ) -> Result<(), CheckExecutionFailure> {
@@ -41,21 +43,20 @@ pub(super) fn require_snapshot_command(
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct CheckContractSnapshot {
-    pub(crate) context: ManualCheckCacheContext,
-    pub(super) sealed_coordinate: crate::execution::cache::SealedCheckCoordinate,
-    pub(super) repository_path: String,
-    pub(super) change: BaseRelativeChange,
-    pub(super) governing_revision: ConfigRevision,
-    pub(super) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
-    pub(super) sealed_workspace_check:
-        Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
-    pub(super) configured_check: CheckCommand,
-    pub(super) placement: crate::execution::check_placement::EffectiveCheckPlacement,
-    pub(super) plan: CheckPlan,
-    pub(super) related: Option<RelatedSelection>,
-    pub(super) timeout_ms: u64,
-    pub(super) capture: Option<CheckCapture>,
-    pub(crate) project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
+    pub context: ManualCheckCacheContext,
+    pub sealed_coordinate: crate::execution::cache::SealedCheckCoordinate,
+    pub repository_path: String,
+    pub change: BaseRelativeChange,
+    pub governing_revision: ConfigRevision,
+    pub workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
+    pub sealed_workspace_check: Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
+    pub configured_check: CheckCommand,
+    pub placement: crate::execution::check_placement::EffectiveCheckPlacement,
+    pub plan: CheckPlan,
+    pub related: Option<RelatedSelection>,
+    pub timeout_ms: u64,
+    pub capture: Option<CheckCapture>,
+    pub project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -111,13 +112,15 @@ impl CheckCapture {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RelatedSelection {
-    pub(crate) files: usize,
-    pub(crate) base: String,
+#[doc(hidden)]
+pub struct RelatedSelection {
+    pub files: usize,
+    pub base: String,
 }
 
 impl RelatedSelection {
-    pub(crate) fn label(&self, parsed: Option<&ParsedCheckResult>) -> String {
+    #[doc(hidden)]
+    pub fn label(&self, parsed: Option<&ParsedCheckResult>) -> String {
         let base: String = self.base.chars().take(12).collect();
         let files = match self.files {
             1 => "1 changed file".to_string(),
@@ -146,7 +149,8 @@ pub(super) fn thread_session_coordinate_refusal(check_name: &str) -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct ManualRunRow {
+#[doc(hidden)]
+pub struct ManualRunRow {
     pub(super) job_id: String,
     pub(super) project_id: String,
     pub(super) project_key: String,
@@ -174,10 +178,8 @@ pub(crate) async fn job_of_run(db: &LocalDb, run_id: &str) -> Result<String, Str
     .ok_or_else(|| format!("run {run_id} has no resolvable job coordinate"))
 }
 
-pub(super) async fn load_manual_job_row(
-    db: &LocalDb,
-    job_id: &str,
-) -> Result<ManualRunRow, String> {
+#[doc(hidden)]
+pub async fn load_manual_job_row(db: &LocalDb, job_id: &str) -> Result<ManualRunRow, String> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
         let job_id = job_id.clone();
@@ -214,22 +216,25 @@ pub(super) async fn load_manual_job_row(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum ManualCheckRevision {
+#[doc(hidden)]
+pub enum ManualCheckRevision {
     OwnHead,
     OwnHeadLiteral,
     Captured(Box<CapturedRevision>),
     Managed(Box<TypedRevision>),
 }
 
-pub(super) struct ManualCheckCoordinate {
+#[doc(hidden)]
+pub struct ManualCheckCoordinate {
     pub(super) commit: String,
-    pub(super) attribution_label: String,
-    pub(super) attribution_commit: Option<String>,
+    pub attribution_label: String,
+    pub attribution_commit: Option<String>,
     pub(super) capture: Option<CheckCapture>,
 }
 
 #[derive(Debug)]
-pub(crate) enum ManualCheckError {
+#[doc(hidden)]
+pub enum ManualCheckError {
     Capture(crate::runs::branch::RevisionCaptureError),
     RequestClosed,
     Other(String),
@@ -251,7 +256,8 @@ impl std::fmt::Display for ManualCheckError {
     }
 }
 
-pub(super) async fn capture_manual_check_coordinate(
+#[doc(hidden)]
+pub async fn capture_manual_check_coordinate(
     orch: &Orchestrator,
     row: &ManualRunRow,
     revision: ManualCheckRevision,
@@ -620,7 +626,8 @@ pub(super) const MANUAL_CHECK_BRANCH_FORMS: &str = "--branch takes a branch name
      `agent/cairn-123-builder-0`), a commit id, or a node URI \
      (`cairn://p/PROJECT/ISSUE/EXEC/NODE`), the same forms `read ?branch=` and `run branch:` take";
 
-pub(crate) async fn classify_manual_check_revision(
+#[doc(hidden)]
+pub async fn classify_manual_check_revision(
     orch: &Orchestrator,
     job_id: &str,
     branch: &str,
@@ -667,17 +674,19 @@ pub(super) fn manual_check_branch_refusal(
     }
 }
 
-pub(crate) struct CheckRunTarget {
-    pub(crate) job_id: String,
-    pub(crate) project_id: String,
-    pub(crate) project_key: String,
-    pub(crate) repository_path: String,
-    pub(crate) attribution_target: String,
-    pub(crate) attribution_commit: Option<String>,
+#[doc(hidden)]
+pub struct CheckRunTarget {
+    pub job_id: String,
+    pub project_id: String,
+    pub project_key: String,
+    pub repository_path: String,
+    pub attribution_target: String,
+    pub attribution_commit: Option<String>,
 }
 
-#[cfg(test)]
-pub(crate) async fn resolve_check_contract_at_commit(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn resolve_check_contract_at_commit(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     target: CheckRunTarget,
@@ -1021,15 +1030,16 @@ pub(super) async fn base_relative_transport(
 }
 
 #[derive(Clone)]
-pub(crate) struct BaseRelativeChange {
-    pub(super) jj: JjEnv,
-    pub(super) repository: PathBuf,
-    pub(super) base: String,
-    pub(super) head: String,
-    pub(super) target: String,
-    pub(super) changed: Vec<GraphFileChange>,
-    pub(super) base_entries: Option<Vec<(String, Option<String>)>>,
-    pub(super) base_findings: Option<crate::execution::lint_baseline::LintBaselines>,
+#[doc(hidden)]
+pub struct BaseRelativeChange {
+    pub jj: JjEnv,
+    pub repository: PathBuf,
+    pub base: String,
+    pub head: String,
+    pub target: String,
+    pub changed: Vec<GraphFileChange>,
+    pub base_entries: Option<Vec<(String, Option<String>)>>,
+    pub base_findings: Option<crate::execution::lint_baseline::LintBaselines>,
 }
 
 impl std::fmt::Debug for BaseRelativeChange {
@@ -1286,7 +1296,7 @@ pub struct ManualConfiguredCheckResult {
     #[serde(skip)]
     pub(crate) stop_ending: super::StopEnding,
     #[serde(skip)]
-    pub(crate) cancelled: Option<cairn_fleet::execution_lifetime::CancelCause>,
+    pub cancelled: Option<cairn_fleet::execution_lifetime::CancelCause>,
     pub output_tail: String,
     pub executor: Option<CheckMachine>,
     pub verdict_platform: Option<String>,
@@ -1309,9 +1319,11 @@ pub struct ManualCheckNoVerdict {
 #[doc(hidden)]
 pub const NO_VERDICT_SUPPRESSED: &str = "suppressed";
 
-pub(crate) const NO_VERDICT_LEFT_RUNNING: &str = "awaiting_adoption";
+#[doc(hidden)]
+pub const NO_VERDICT_LEFT_RUNNING: &str = "awaiting_adoption";
 
-pub(super) fn manual_configured_check_result(
+#[doc(hidden)]
+pub fn manual_configured_check_result(
     check_name: &str,
     project_key: &str,
     commit_sha: String,
@@ -1401,7 +1413,8 @@ pub(super) fn manual_configured_check_result(
     }
 }
 
-pub(super) fn manual_check_no_verdict(outcome: &CheckOutcome) -> Option<ManualCheckNoVerdict> {
+#[doc(hidden)]
+pub fn manual_check_no_verdict(outcome: &CheckOutcome) -> Option<ManualCheckNoVerdict> {
     use crate::execution::checks_status::{row_existence, LaneExistence};
     if let Some(
         kind @ (CheckFailureKind::BaseCompileHeld | CheckFailureKind::UnknownExecutorName),
@@ -1462,7 +1475,8 @@ pub struct ManualCheckProgressUpdate {
 
 pub(crate) type ManualCheckProgress = Arc<dyn Fn(ManualCheckProgressUpdate) + Send + Sync>;
 
-pub(super) fn manual_progress_update(
+#[doc(hidden)]
+pub fn manual_progress_update(
     checks: &[CheckStatusEntry],
     phase: CheckPhaseStatus,
     request_id: Option<String>,
@@ -1778,12 +1792,13 @@ fn request_pin_refused_result(
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct AdoptedAttempt {
-    pub(crate) request_id: String,
-    pub(crate) attempt_id: String,
-    pub(crate) executor_id: String,
-    pub(crate) item_index: usize,
-    pub(crate) item_count: usize,
+#[doc(hidden)]
+pub struct AdoptedAttempt {
+    pub request_id: String,
+    pub attempt_id: String,
+    pub executor_id: String,
+    pub item_index: usize,
+    pub item_count: usize,
 }
 
 #[doc(hidden)]
@@ -2039,13 +2054,14 @@ pub(crate) async fn record_unowned_adoption(
     }
 }
 
-pub(crate) struct CheckRunProducer {
-    pub(crate) identity: CheckProducer,
-    pub(crate) adopt: Option<AdoptedAttempt>,
-    pub(crate) tool_use_id: String,
-    pub(crate) node_kind: String,
-    pub(crate) owner_job_id: Option<String>,
-    pub(crate) seat: cairn_fleet::seat::CheckSeat,
+#[doc(hidden)]
+pub struct CheckRunProducer {
+    pub identity: CheckProducer,
+    pub adopt: Option<AdoptedAttempt>,
+    pub tool_use_id: String,
+    pub node_kind: String,
+    pub owner_job_id: Option<String>,
+    pub seat: cairn_fleet::seat::CheckSeat,
 }
 
 #[derive(Clone)]
@@ -2196,7 +2212,8 @@ pub(super) async fn contract_submission(
     })
 }
 
-pub(crate) async fn execute_check_contract(
+#[doc(hidden)]
+pub async fn execute_check_contract(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     contract: CheckContractSnapshot,

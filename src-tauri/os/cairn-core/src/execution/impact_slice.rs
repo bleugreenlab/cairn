@@ -59,7 +59,8 @@ fn selector_admits_runner(selector: Option<&ExecutorSelector>) -> bool {
             .is_none_or(|os| os == std::env::consts::OS)
 }
 
-pub(crate) async fn run_lanes(
+#[doc(hidden)]
+pub async fn run_lanes(
     batch: &PlannedCheckBatchRequest,
     lanes: Vec<(PlannedCheckBatchItem, Vec<String>)>,
 ) -> HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>> {

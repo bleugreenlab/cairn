@@ -10312,7 +10312,7 @@ mod tests {
         ).await.unwrap();
         crate::execution::queue::testing::seed_stored_status(&db).await;
         crate::execution::queue::settle(&orch).await.unwrap();
-        crate::execution::queue::tests::assert_a_claim_spares(&orch, "ex", "before displacement")
+        crate::execution::queue::testing::assert_a_claim_spares(&orch, "ex", "before displacement")
             .await;
         crate::execution::queue::set_parked(&orch, "ex", true)
             .await
@@ -10337,7 +10337,7 @@ mod tests {
         crate::execution::queue::set_parked(&orch, "ex", false)
             .await
             .unwrap();
-        crate::execution::queue::tests::assert_a_claim_spares(
+        crate::execution::queue::testing::assert_a_claim_spares(
             &orch,
             "ex",
             "after reseat with a stale displacement hold",
@@ -10418,7 +10418,7 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::execution::queue::tests::seed_stored_status(&db).await;
+        crate::execution::queue::testing::seed_stored_status(&db).await;
         assert!(orch.process_state.begin_turn("r1", "t"));
         let call = serde_json::json!({
             "eventType": "assistant", "isError": false,
@@ -10515,7 +10515,7 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::execution::queue::tests::seed_stored_status(&db).await;
+        crate::execution::queue::testing::seed_stored_status(&db).await;
         let line = crate::execution::queue::settle(&orch).await.unwrap();
         assert!(line.runs("ex") && line.runs("busy") && !line.runs("moved"));
         assert_eq!(line.item("ex").unwrap().external_wait, Some("review"));
@@ -10687,7 +10687,7 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::execution::queue::tests::seed_stored_status(&db).await;
+        crate::execution::queue::testing::seed_stored_status(&db).await;
         assert!(orch.process_state.begin_turn("r1", "t"));
         let call = serde_json::json!({
             "eventType": "assistant", "isError": false,

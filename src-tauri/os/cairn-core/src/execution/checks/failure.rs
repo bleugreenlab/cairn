@@ -3,7 +3,8 @@ pub use cairn_checks::failure::CheckFailureKind;
 pub(crate) use cairn_checks::failure::{RustcSpan, SubstrateFailureShape};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum StopEnding {
+#[doc(hidden)]
+pub enum StopEnding {
     #[default]
     NotTheStop,
     CancelledByStop,
@@ -11,7 +12,8 @@ pub(crate) enum StopEnding {
 }
 
 impl StopEnding {
-    pub(crate) fn of(outcome: &CheckOutcome) -> Self {
+    #[doc(hidden)]
+    pub fn of(outcome: &CheckOutcome) -> Self {
         if let Some(cause) = &outcome.cancelled {
             return if matches!(
                 cause,
@@ -37,7 +39,8 @@ impl StopEnding {
         }
     }
 
-    pub(crate) fn of_result<T>(result: &Result<T, CheckExecutionFailure>) -> Self {
+    #[doc(hidden)]
+    pub fn of_result<T>(result: &Result<T, CheckExecutionFailure>) -> Self {
         match result {
             Err(CheckExecutionFailure::Cancelled(
                 cairn_fleet::execution_lifetime::CancelCause::RunnerStopping,
@@ -46,7 +49,8 @@ impl StopEnding {
         }
     }
 
-    pub(crate) fn ended_by_stop(self, runner_stopping: bool) -> bool {
+    #[doc(hidden)]
+    pub fn ended_by_stop(self, runner_stopping: bool) -> bool {
         match self {
             Self::NotTheStop => false,
             Self::CancelledByStop => true,
@@ -95,7 +99,8 @@ pub fn active_build_service_failure(
 
 pub(crate) use cairn_checks::failure::fail_unapplied_fix;
 
-pub(super) fn check_result_from_delivery(
+#[doc(hidden)]
+pub fn check_result_from_delivery(
     delivery: crate::fleet::CoalescedDelivery,
 ) -> Result<CheckExecResult, CheckExecutionFailure> {
     use crate::fleet::CoalescedWaitError;
@@ -157,8 +162,6 @@ pub fn check_result_from_cell_outcome(
     })
 }
 
-#[cfg(test)]
-pub(crate) use cairn_checks::failure::ImpliedRequirement;
 pub(crate) use cairn_checks::failure::{
     classified_output_excerpt, classify_check_failure, failure_cause_and_evidence,
     infrastructure_failure_log_line, FailureClassification, OUTPUT_TAIL_CHARS,

@@ -1,10 +1,21 @@
-use super::*;
-use crate::execution::checks::requests::{load_request, subscribe_settlements};
-use crate::execution::checks::write_check_stack_headroom::{commit, passed_batch};
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::fleet::ListenerFleetExt as _;
+use cairn_core::config::project_settings::CheckCommand;
+use cairn_core::execution::checks::handoff::{
+    arm_on_pr_artifact, carried_head_suites, file_carried_head_lanes, handoff_suites,
+    owed_write_lanes, plan_suite, requester_label, short, Armed, Refile, SuitePlan, CARRIED,
+    HANDOFF,
+};
+use cairn_core::execution::checks::requests;
+use cairn_core::execution::checks::requests::testing::{commit, passed_batch};
+use cairn_core::execution::checks::requests::{
+    load_request, subscribe_settlements, CheckRequestAnswer, CheckRequestRow, FiledRequest,
+};
+use cairn_core::internal::fleet::{
+    CoreFleetExt as _, DispatchFleetExt as _, ListenerFleetExt as _,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::storage::{LocalDb, RowExt as _};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const AGENT_BRANCH: &str = "agent/proj-7-builder-0";
 const HOME: &str = "cairn://p/proj/7/1/builder";
@@ -117,7 +128,7 @@ fn a_lane_owed_at_the_head_refiles_over_a_recorded_lane_but_not_an_open_one() {
 
 #[test]
 fn a_handoff_owes_only_the_write_lanes_its_head_reads_as_absent() {
-    use crate::execution::checks_status::{test_status, NodeCheckState, WaveCadence};
+    use cairn_core::execution::checks_status::{test_status, NodeCheckState, WaveCadence};
     let statuses = [
         test_status("w-absent", "advisory", "write", NodeCheckState::Pending),
         test_status("w-passed", "advisory", "write", NodeCheckState::Passed),
@@ -273,7 +284,7 @@ async fn fixture_with(bin: &str, contract: &str) -> Fixture {
         ))
         .await
         .unwrap();
-    crate::projects::library_trust::trust_for_test(&local, "p").await;
+    cairn_core::projects::library_trust::trust_for_test(&local, "p").await;
     local
         .execute(
             "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,snapshot,started_at,seq)
@@ -297,11 +308,12 @@ async fn fixture_with(bin: &str, contract: &str) -> Fixture {
         Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
         Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
         config_dir,
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
+    orch.fleet.enter_test_admission();
     let fixture = Fixture {
         _home: home,
         _project: project,
@@ -500,16 +512,17 @@ fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
         return;
     };
-    crate::stack_headroom::within_budget("carried head lanes", move || async move {
+    cairn_core::stack_headroom::within_budget("carried head lanes", move || async move {
         let f = fixture(&bin).await;
         let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
         let generation = f
             .orch
             .fleet
             .attach_executor_with_toolchains(sender, &["bun"]);
-        f.orch
-            .fleet
-            .announce_room_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, generation);
+        f.orch.fleet.announce_room_for_test(
+            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+            generation,
+        );
         let fleet = f.orch.fleet.clone();
         let runs = Arc::new(AtomicUsize::new(0));
         let offers = Arc::new(AtomicUsize::new(0));
@@ -521,7 +534,7 @@ fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
                     ExecutorMessage::Offer { entry_id, .. } => {
                         offered.fetch_add(1, Ordering::SeqCst);
                         fleet.handle_executor_message(
-                            crate::fleet::COLOCATED_EXECUTOR_ID,
+                            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                             generation,
                             ExecutorMessage::Claim { entry_id },
                         );
@@ -534,7 +547,7 @@ fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
                         counted.fetch_add(1, Ordering::SeqCst);
                         let outcome = passed_batch(&request, &batch.items[0].header, generation);
                         fleet.handle_executor_message(
-                            crate::fleet::COLOCATED_EXECUTOR_ID,
+                            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                             generation,
                             ExecutorMessage::Result {
                                 request_id: request.request_id.clone(),
@@ -613,7 +626,7 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
         return;
     };
-    crate::stack_headroom::within_budget("base-relative handoff lanes", move || async move {
+    cairn_core::stack_headroom::within_budget("base-relative handoff lanes", move || async move {
         for (stacked, own_files) in [(true, "a/z"), (false, "a/x\nb/y")] {
             let f = fixture_with(&bin, BASE_RELATIVE_CONTRACT).await;
             let (target, base, judged) = if stacked {
@@ -645,9 +658,10 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
                 .orch
                 .fleet
                 .attach_executor_with_toolchains(sender, &["bun"]);
-            f.orch
-                .fleet
-                .announce_room_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, generation);
+            f.orch.fleet.announce_room_for_test(
+                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                generation,
+            );
             let fleet = f.orch.fleet.clone();
             let shipped = Arc::new(std::sync::Mutex::new(Vec::new()));
             let received = shipped.clone();
@@ -656,7 +670,7 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
                     match message {
                         ExecutorMessage::Offer { entry_id, .. } => {
                             fleet.handle_executor_message(
-                                crate::fleet::COLOCATED_EXECUTOR_ID,
+                                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                                 generation,
                                 ExecutorMessage::Claim { entry_id },
                             );
@@ -676,7 +690,7 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
                             let outcome =
                                 passed_batch(&request, &batch.items[0].header, generation);
                             fleet.handle_executor_message(
-                                crate::fleet::COLOCATED_EXECUTOR_ID,
+                                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                                 generation,
                                 ExecutorMessage::Result {
                                     request_id: request.request_id.clone(),
@@ -715,10 +729,11 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
 
             f.orch
                 .invalidate_node_check_status("j", "test-base-relative-lanes-settled");
-            let statuses =
-                crate::execution::checks_status::node_check_statuses_at_head(&f.orch, "j", &head)
-                    .await
-                    .unwrap();
+            let statuses = cairn_core::execution::checks_status::node_check_statuses_at_head(
+                &f.orch, "j", &head,
+            )
+            .await
+            .unwrap();
             for request in &requests {
                 let row = load_request(&f.local, "p", &request.id)
                     .await
@@ -736,7 +751,7 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
                     .unwrap();
                 assert_eq!(
                     lane.state,
-                    crate::execution::checks_status::NodeCheckState::Passed,
+                    cairn_core::execution::checks_status::NodeCheckState::Passed,
                     "{} at {}: the request keyed {} ({lane:?})",
                     request.suite,
                     short(&head),
@@ -744,7 +759,7 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
                 );
             }
 
-            let snapshot = crate::merge_requests::lane_snapshot::lane_snapshot_for_test(
+            let snapshot = cairn_core::merge_requests::lane_snapshot::lane_snapshot_for_test(
                 &f.orch, &f.local, "j", &head, &head,
             )
             .await;
@@ -769,7 +784,7 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn only_a_commit_the_node_owns_is_measured_from_the_nodes_base() {
-    use crate::execution::checks::{classify_manual_check_revision, manual};
+    use cairn_core::execution::checks::manual::{self, classify_manual_check_revision};
     use cairn_core_base::jj::testing::git;
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
         return;

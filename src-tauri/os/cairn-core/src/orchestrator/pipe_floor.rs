@@ -25,9 +25,10 @@ use cairn_core_base::storage::run_db_blocking;
 const CENSUS_DEADLINE: Duration = Duration::from_secs(3);
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
 impl Orchestrator {
-    pub(crate) fn measure_pipe_floor_for_test(&mut self) {
+    pub fn measure_pipe_floor_for_test(&mut self) {
         self.pipe_health = cairn_common::pipe_health::PipeHealthMonitor::with_evidence(
             cairn_common::pipe_health::PipeHealth::new(true),
         );
@@ -44,12 +45,12 @@ impl Orchestrator {
             ));
     }
 
-    pub(crate) fn engage_pipe_floor_for_test(&self) {
+    pub fn engage_pipe_floor_for_test(&self) {
         let now = chrono::Utc::now().timestamp_millis() as u64;
         self.observe_pipe_capacity_for_test(now, 512);
     }
 
-    pub(crate) fn clear_pipe_floor_for_test(&self) {
+    pub fn clear_pipe_floor_for_test(&self) {
         use cairn_common::pipe_health::{RECOVERED_AT_BYTES, RECOVERY_SPACING_MS};
         let now = chrono::Utc::now().timestamp_millis() as u64 + 1;
         self.observe_pipe_capacity_for_test(now, RECOVERED_AT_BYTES);

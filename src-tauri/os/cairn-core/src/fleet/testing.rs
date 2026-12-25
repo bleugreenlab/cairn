@@ -5,6 +5,7 @@ pub(super) use cairn_fleet::testing::{
 };
 
 pub trait TestingFleetExt {
+    fn cell_request_for_test(&self, request_id: &str) -> CellRequest;
     fn seed_host_for_test(
         &self,
         name: &str,
@@ -39,6 +40,12 @@ pub trait TestingFleetExt {
 }
 
 impl TestingFleetExt for Fleet {
+    fn cell_request_for_test(&self, request_id: &str) -> CellRequest {
+        let mut request = cairn_fleet::testing::targeted_request("linux");
+        request.request_id = request_id.into();
+        request
+    }
+
     fn seed_host_for_test(
         &self,
         name: &str,

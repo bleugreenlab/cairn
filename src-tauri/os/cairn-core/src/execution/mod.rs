@@ -34,11 +34,13 @@ pub mod dispatch;
 pub mod filing;
 pub mod gates;
 pub mod handoff_followup;
-pub(crate) mod impact_slice;
+#[doc(hidden)]
+pub mod impact_slice;
 pub use cairn_checks::inputs;
 pub mod jobs;
 pub use cairn_checks::lane_breaker;
-pub(crate) mod lane_claims;
+#[doc(hidden)]
+pub mod lane_claims;
 pub(crate) use cairn_checks::late_write_checks;
 pub mod launch_preview;
 #[doc(hidden)]

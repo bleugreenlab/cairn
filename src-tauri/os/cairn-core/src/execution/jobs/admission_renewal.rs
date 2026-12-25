@@ -16,7 +16,8 @@ pub(crate) struct RenewedLease {
     pub still_current: Option<String>,
 }
 
-pub(crate) struct AdmissionRenewal {
+#[doc(hidden)]
+pub struct AdmissionRenewal {
     db: Arc<LocalDb>,
     process_state: Arc<AgentProcessState>,
     leases: Mutex<HashMap<(String, i64), RenewedLease>>,
@@ -131,8 +132,9 @@ impl AdmissionRenewal {
         self.leases().len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_registered(&self, request_id: &str, generation: i64) -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn is_registered(&self, request_id: &str, generation: i64) -> bool {
         self.leases()
             .contains_key(&(request_id.to_string(), generation))
     }

@@ -1,18 +1,23 @@
-use super::adoption_tests::{
-    assert_no_release, batch_item, boot, claim, observe_retry, result, HeldConflict,
+use super::adoption_tests::{assert_no_release, batch_item, boot, claim, result, HeldConflict};
+use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, RepositoryLocator};
+use cairn_core::execution::cache::InfraScopes;
+use cairn_core::execution::checks::failure::check_result_from_delivery;
+use cairn_core::execution::checks::manual::{
+    execute_check_contract, resolve_check_contract_at_commit, CheckRunProducer, CheckRunTarget,
 };
-use super::*;
-use crate::fleet::ColocatedFleetExt as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::fleet::DispatchFleetInternal as _;
-use crate::fleet::HealthFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::TestingFleetExt as _;
-#[cfg(test)]
-use crate::fleet::TestsFleetInternal as _;
-use cairn_common::executor_protocol::ExecutorMessage;
-use cairn_core_base::storage::{check_lane_adoptions as claims, RowExt};
+use cairn_core::execution::checks::observe_retry;
+use cairn_core::execution::checks::planning::{run_planned_checks_with_board, CheckRunCommit};
+use cairn_core::execution::checks::{
+    CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckProducer,
+};
+use cairn_core::internal::fleet::{
+    ColocatedFleetExt as _, DispatchFleetExt as _, DispatchFleetInternal as _, HealthFleetExt as _,
+    TestingFleetExt as _,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::storage::{check_lane_adoptions as claims, LocalDb, RowExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 const REMOTE: &str = "retained-check-remote";
 const REQUEST: &str = "cross-commit-physical";
@@ -122,7 +127,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
          VALUES('p','default','P','P',?1,'main',1,1)",
         (repo.to_string_lossy().into_owned(),),
     ).await.unwrap();
-    crate::projects::library_trust::trust_for_test(&db, "p").await;
+    cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
     if crash {
         db.execute_script(
             "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
@@ -219,7 +224,8 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     request.pinned_executor_id = Some(REMOTE.into());
     request.verdict_platforms = ca.plan.verdict_platforms.clone();
     request.executor = ca.placement.selector.clone();
-    request.placement_work_class = crate::fleet::PlacementWorkClass::ReviewChecks;
+    request.placement_work_class =
+        cairn_common::executor_protocol::PlacementWorkClass::ReviewChecks;
     request.requesting_job_id = Some("manual-a".into());
     request.wait_horizon_unix_ms = u64::MAX;
     let mut item = batch_item("smoke", &input, &streams[0]);
@@ -289,7 +295,8 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
             owner_id: "p".into(),
         };
         request.pinned_executor_id = Some(REMOTE.into());
-        request.placement_work_class = crate::fleet::PlacementWorkClass::ReviewChecks;
+        request.placement_work_class =
+            cairn_common::executor_protocol::PlacementWorkClass::ReviewChecks;
         request.requesting_job_id = Some("main:p".into());
         request.executor = ca.placement.selector.clone();
         request.wait_horizon_unix_ms = u64::MAX;
@@ -582,7 +589,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     assert_eq!(waiters.len(), 3);
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        crate::execution::checks_main::adopt_check_batch(&restarted, &physical, waiters),
+        cairn_core::execution::checks_main::adopt_check_batch(&restarted, &physical, waiters),
     )
     .await
     .expect("fresh replay must finish observation and cadence delivery");
@@ -666,7 +673,7 @@ fn assert_one_ack(frames: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutorMess
 async fn next_physical_frame(
     orch: &Orchestrator,
     frames: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutorMessage>,
-    submitting: &mut tokio::task::JoinHandle<crate::fleet::CoalescedDelivery>,
+    submitting: &mut tokio::task::JoinHandle<cairn_core::internal::fleet::CoalescedDelivery>,
     stage: &str,
 ) -> ExecutorMessage {
     super::adoption_tests::next_submission_frame(

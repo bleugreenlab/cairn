@@ -1,6 +1,8 @@
-mod common;
+#[doc(hidden)]
+pub mod common;
 pub mod operator_park;
-mod results;
+#[doc(hidden)]
+pub mod results;
 pub mod resume;
 mod return_followup;
 pub mod spawn;

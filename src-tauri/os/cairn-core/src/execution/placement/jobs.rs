@@ -18,8 +18,10 @@ use std::{
 const SLICE: Duration = Duration::from_secs(5);
 pub(super) const MAX_COMPARISONS: usize = 32;
 const BACKOFF_SECS: i64 = 60;
-pub(super) const SLICE_EXPIRY_LIMIT: i64 = 3;
-pub(super) const SLOW_COMPARISONS: &str = "its comparisons take longer than the placement slice";
+#[doc(hidden)]
+pub const SLICE_EXPIRY_LIMIT: i64 = 3;
+#[doc(hidden)]
+pub const SLOW_COMPARISONS: &str = "its comparisons take longer than the placement slice";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Retry {
@@ -179,11 +181,8 @@ pub(super) enum Step {
         progress: String,
     },
 }
-pub(super) async fn run_job(
-    orch: &Orchestrator,
-    id: &str,
-    deadline: Deadline,
-) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn run_job(orch: &Orchestrator, id: &str, deadline: Deadline) -> Result<(), String> {
     if deadline.expired() {
         return Ok(());
     }
@@ -695,7 +694,8 @@ async fn ranked_or_baseline_context(
     .map_err(|e| e.to_string())
 }
 
-pub(super) async fn reconcile_contexts(orch: &Orchestrator) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn reconcile_contexts(orch: &Orchestrator) -> Result<(), String> {
     for (owner, db) in queue::placement_context_owners(orch).await? {
         let context = async {
             let project_key = db
@@ -759,7 +759,8 @@ pub async fn sweep(orch: &Orchestrator) -> Result<(), String> {
         .map(drop)
 }
 
-pub(super) async fn sweep_within(
+#[doc(hidden)]
+pub async fn sweep_within(
     orch: &Orchestrator,
     slice: impl Fn() -> Deadline,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {

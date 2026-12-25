@@ -1423,7 +1423,6 @@ pub(crate) trait TestsFleetInternal {
         id: &str,
         change: impl FnOnce(&mut cairn_common::executor_protocol::ExecutorCapabilities),
     );
-    fn cell_request_for_test(&self, request_id: &str) -> CellRequest;
 }
 
 impl TestsFleetInternal for Fleet {
@@ -1435,12 +1434,6 @@ impl TestsFleetInternal for Fleet {
         let mut connections = self.lock_connections();
         let connection = connections.get_mut(id).expect("the executor is attached");
         change(&mut Arc::make_mut(&mut connection.advertisement).capabilities);
-    }
-
-    fn cell_request_for_test(&self, request_id: &str) -> CellRequest {
-        let mut request = targeted_request("linux");
-        request.request_id = request_id.into();
-        request
     }
 }
 

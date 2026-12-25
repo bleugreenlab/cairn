@@ -3,16 +3,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct LaneKey {
-    pub(crate) project_id: String,
-    pub(crate) check_name: String,
-    pub(crate) input_hash: String,
+#[doc(hidden)]
+pub struct LaneKey {
+    pub project_id: String,
+    pub check_name: String,
+    pub input_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ClaimedElsewhere {
-    pub(crate) check_name: String,
-    pub(crate) commit: String,
+#[doc(hidden)]
+pub struct ClaimedElsewhere {
+    pub check_name: String,
+    pub commit: String,
 }
 
 #[derive(Debug, Default)]
@@ -34,7 +36,8 @@ impl State {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct LaneClaims {
+#[doc(hidden)]
+pub struct LaneClaims {
     state: Mutex<State>,
     changed: tokio::sync::Notify,
 }
@@ -45,7 +48,8 @@ impl LaneClaims {
         self.lock().next_wave
     }
 
-    pub(crate) fn open_wave(self: &Arc<Self>, job_id: &str) -> WaveClaims {
+    #[doc(hidden)]
+    pub fn open_wave(self: &Arc<Self>, job_id: &str) -> WaveClaims {
         let mut state = self.lock();
         let wave = state.next_wave;
         state.next_wave += 1;
@@ -68,7 +72,8 @@ impl LaneClaims {
     }
 }
 
-pub(crate) struct WaveClaims {
+#[doc(hidden)]
+pub struct WaveClaims {
     registry: Arc<LaneClaims>,
     wave: u64,
     job_id: String,
@@ -76,7 +81,8 @@ pub(crate) struct WaveClaims {
 }
 
 impl WaveClaims {
-    pub(crate) fn claim(&mut self, keys: impl IntoIterator<Item = LaneKey>, commit: &str) {
+    #[doc(hidden)]
+    pub fn claim(&mut self, keys: impl IntoIterator<Item = LaneKey>, commit: &str) {
         let mut state = self.registry.lock();
         for key in keys {
             state

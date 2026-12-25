@@ -13,7 +13,8 @@ use cairn_fleet::check_declaration::RequestedSelection;
 
 mod answered;
 mod delivery;
-mod planned;
+#[doc(hidden)]
+pub mod planned;
 pub(super) mod seat;
 mod supersession;
 pub use answered::reuse_note;
@@ -21,8 +22,6 @@ pub(crate) use answered::{note_at_resolution, observation_recorded, NOT_PLACED_B
 pub(crate) use delivery::Unplaced;
 pub(crate) use delivery::REQUESTED_CADENCE;
 pub use delivery::{request_at, watch_request, AddressedRequest, RequestWatch};
-#[cfg(test)]
-pub(crate) use planned::install_granted_write_for_test;
 pub(crate) use planned::{
     file_planned_check_request, finalize_planned_check_request, load_planned_fold, planned_filing,
     record_planned_fold, retire_settled_requests, supersede_planned_check_request, WriteLanePhase,
@@ -74,7 +73,7 @@ pub struct CheckRequestRow {
     pub state: String,
     pub commit_sha: Option<String>,
     pub filing_sha: Option<String>,
-    pub(super) queued_replacement_reason: Option<String>,
+    pub queued_replacement_reason: Option<String>,
     pub request_id: Option<String>,
     pub executor: Option<String>,
     pub diagnostic: Option<String>,
@@ -539,7 +538,8 @@ async fn requests_of_requester_in(
     Ok(rows)
 }
 
-pub(crate) async fn requests_of_cadence(
+#[doc(hidden)]
+pub async fn requests_of_cadence(
     db: &LocalDb,
     requester_job_id: &str,
     cadence: &str,
@@ -1348,7 +1348,7 @@ async fn attach_transport(
 use cairn_fleet::execution_lifetime::{CancelCause, PlacementStop};
 
 struct RequestDriver {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     abort: tokio::task::AbortHandle,
     stop: Arc<PlacementStop>,
 }
@@ -1375,15 +1375,17 @@ fn driving(id: &str) -> bool {
     DRIVERS.lock().unwrap().contains_key(id)
 }
 
-#[cfg(test)]
-pub(crate) fn forget_driver_for_test(id: &str) {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn forget_driver_for_test(id: &str) {
     if let Some(driver) = DRIVERS.lock().unwrap().remove(id) {
         driver.abort.abort();
     }
 }
 
-#[cfg(test)]
-pub(crate) fn driving_for_test(id: &str) -> bool {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn driving_for_test(id: &str) -> bool {
     driving(id)
 }
 
@@ -1433,7 +1435,7 @@ fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive) {
     drivers.insert(
         id,
         RequestDriver {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             abort: _task.abort_handle(),
             stop,
         },
@@ -2454,7 +2456,8 @@ pub(crate) async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: 
     }
 }
 
-pub(crate) async fn rearm_at_boot(orch: &Orchestrator) {
+#[doc(hidden)]
+pub async fn rearm_at_boot(orch: &Orchestrator) {
     orch.fleet.await_restart_adoptions_loaded().await;
     for db in orch.db.all_dbs().await {
         let rows = match db
@@ -3175,6 +3178,18 @@ pub mod testing {
             .await
             .unwrap();
         id
+    }
+
+    pub fn commit(repo: &std::path::Path, files: &[(&str, &str)], message: &str) -> String {
+        for (path, content) in files {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        use cairn_core_base::jj::tests::{git, git_stdout};
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", message]);
+        git_stdout(repo, &["rev-parse", "HEAD"])
     }
 
     pub fn passed_batch(

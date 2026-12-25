@@ -9,12 +9,13 @@ use crate::execution::delegation::{
     CreateDelegatedPacketInput, DelegatedTaskPayload,
 };
 
-pub(super) struct ParentRunContext {
-    pub(super) run_id: String,
-    pub(super) job_id: String,
-    pub(super) execution_id: Option<String>,
-    pub(super) project_id: String,
-    pub(super) project_key: String,
+#[doc(hidden)]
+pub struct ParentRunContext {
+    pub run_id: String,
+    pub job_id: String,
+    pub execution_id: Option<String>,
+    pub project_id: String,
+    pub project_key: String,
 }
 
 pub(super) fn block_on<T>(
@@ -313,7 +314,8 @@ pub(super) async fn latest_run_for_job(
     .map_err(|e| format!("Failed to load delegated run: {}", e))
 }
 
-pub(super) async fn refresh_packet_state(
+#[doc(hidden)]
+pub async fn refresh_packet_state(
     db: &LocalDb,
     execution_id: &str,
     packet_id: &str,

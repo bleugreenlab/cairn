@@ -15,8 +15,9 @@ use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
 static QUEUE_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-#[cfg(test)]
-pub(crate) async fn seeded_under_lock<T>(seed: impl std::future::Future<Output = T>) -> T {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn seeded_under_lock<T>(seed: impl std::future::Future<Output = T>) -> T {
     let _guard = QUEUE_LOCK.lock().await;
     seed.await
 }
@@ -342,7 +343,8 @@ pub fn decide(
     }
 }
 
-fn bootstrap(rows: &mut [StoredRow], facts: &HashMap<String, ExecutionFact>, cap: usize) {
+#[doc(hidden)]
+pub fn bootstrap(rows: &mut [StoredRow], facts: &HashMap<String, ExecutionFact>, cap: usize) {
     let mut place = 0;
     for row in rows.iter_mut().filter(|row| row.seat_place < 0) {
         row.seat_place = if !row.parked && place < cap && facts.contains_key(&row.execution_id) {
@@ -354,7 +356,8 @@ fn bootstrap(rows: &mut [StoredRow], facts: &HashMap<String, ExecutionFact>, cap
     }
 }
 
-fn shown(rows: &[StoredRow], facts: &HashMap<String, ExecutionFact>, cap: usize) -> QueueState {
+#[doc(hidden)]
+pub fn shown(rows: &[StoredRow], facts: &HashMap<String, ExecutionFact>, cap: usize) -> QueueState {
     let mut state = decide(rows, facts, cap);
     let seat_count = state.items.iter().take_while(|item| item.runs).count();
     state.items[..seat_count].sort_by_key(|item| (item.activity == Activity::Dormant, item.rank));
@@ -367,7 +370,8 @@ fn shown(rows: &[StoredRow], facts: &HashMap<String, ExecutionFact>, cap: usize)
     state
 }
 
-fn update_seats(
+#[doc(hidden)]
+pub fn update_seats(
     rows: &mut [StoredRow],
     facts: &HashMap<String, ExecutionFact>,
     cap: usize,
@@ -541,9 +545,10 @@ pub fn nearest_free_position(free: &[usize], position: usize) -> Option<usize> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SlicePlan {
-    target: usize,
-    place: usize,
+#[doc(hidden)]
+pub struct SlicePlan {
+    pub target: usize,
+    pub place: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -820,7 +825,8 @@ impl<'a> Slice<'a> {
     }
 }
 
-fn actor_owns<'a>(
+#[doc(hidden)]
+pub fn actor_owns<'a>(
     actor: &'a super::placement::protection::Actor,
     facts: &'a HashMap<String, ExecutionFact>,
 ) -> impl Fn(&str) -> bool + 'a {
@@ -849,7 +855,8 @@ pub fn slice_positions(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SliceOutcome {
+#[doc(hidden)]
+pub enum SliceOutcome {
     Planned(SlicePlan),
     NotFree,
     WouldTakeSeat {
@@ -866,8 +873,8 @@ enum SliceOutcome {
 }
 
 impl SliceOutcome {
-    #[cfg(test)]
-    fn planned(self) -> Option<SlicePlan> {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn planned(self) -> Option<SlicePlan> {
         match self {
             Self::Planned(plan) => Some(plan),
             _ => None,
@@ -876,7 +883,8 @@ impl SliceOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_slice_move(
+#[doc(hidden)]
+pub fn plan_slice_move(
     rows: &mut Vec<StoredRow>,
     facts: &HashMap<String, ExecutionFact>,
     cap: usize,
@@ -1117,11 +1125,12 @@ const SLICE_MOVE: &str = "slice_move";
 const SLICE_MOVE_TAKE_SEAT: &str = "slice_move_take_seat";
 
 #[derive(Clone)]
-struct DecisionStamp {
-    runner_id: String,
-    cause: &'static str,
-    state: QueueState,
-    moved: Option<String>,
+#[doc(hidden)]
+pub struct DecisionStamp {
+    pub runner_id: String,
+    pub cause: &'static str,
+    pub state: QueueState,
+    pub moved: Option<String>,
 }
 
 impl StoredMembership {
@@ -1330,7 +1339,8 @@ async fn record_queue_decision_conn(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_rows(
+#[doc(hidden)]
+pub async fn write_rows(
     db: &LocalDb,
     rows: Vec<StoredRow>,
     dropped: Vec<String>,
@@ -1362,7 +1372,8 @@ async fn write_rows(
     .await
 }
 
-pub(super) async fn write_rows_conn(
+#[doc(hidden)]
+pub async fn write_rows_conn(
     conn: &TrackedConnection,
     rows: &[StoredRow],
     dropped: &[String],
@@ -1992,16 +2003,18 @@ impl std::ops::Deref for QueueChange {
 }
 
 #[derive(Clone)]
-pub(crate) struct VerifiedQueueStop {
+#[doc(hidden)]
+pub struct VerifiedQueueStop {
     runner_id: String,
     project_id: String,
     membership_id: String,
     decision: i64,
-    cause: String,
-    waiters: i64,
+    pub cause: String,
+    pub waiters: i64,
 }
 
-pub(crate) async fn verified_stop(
+#[doc(hidden)]
+pub async fn verified_stop(
     orch: &Orchestrator,
     execution_id: &str,
 ) -> Result<Option<VerifiedQueueStop>, String> {
@@ -2090,7 +2103,8 @@ async fn prune_queue_measurements(db: &LocalDb, cutoff: i64) -> DbResult<()> {
     })).await
 }
 
-async fn observe_coverage(db: &LocalDb, runner: String, now: i64) -> DbResult<()> {
+#[doc(hidden)]
+pub async fn observe_coverage(db: &LocalDb, runner: String, now: i64) -> DbResult<()> {
     let tolerance = super::gates::pulse::STALL_AFTER_S;
     db.write(move |conn| {
         let runner = runner.clone();
@@ -2877,10 +2891,6 @@ async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts
     }
 }
 
-#[cfg(test)]
-#[path = "queue_tests.rs"]
-pub(crate) mod tests;
-
 #[derive(Debug, Clone)]
 pub struct PlacementSnapshot {
     pub owner: super::placement::projection::Owner,
@@ -2937,7 +2947,8 @@ pub(crate) const PLACEMENT_CONTEXT_OWNERS_SQL: &str =
      WHERE q.owner_key>'' AND q.parked_at IS NULL AND NOT EXISTS
        (SELECT 1 FROM queue_position_locks l WHERE l.execution_id=q.execution_id AND l.membership_id=q.membership_id)";
 
-pub(crate) async fn placement_context_owners(
+#[doc(hidden)]
+pub async fn placement_context_owners(
     orch: &Orchestrator,
 ) -> Result<Vec<(super::placement::projection::Owner, Arc<LocalDb>)>, String> {
     use super::placement::projection::Owner;
@@ -3094,18 +3105,8 @@ pub async fn apply_placement(
     .await
 }
 
-#[cfg(test)]
-pub(crate) async fn apply_placement_with_precommit(
-    orch: &Orchestrator,
-    snapshot: &PlacementSnapshot,
-    lease: &super::placement::store::Lease,
-    ordered: &[String],
-    before_commit: impl std::future::Future<Output = ()>,
-) -> Result<bool, String> {
-    apply_placement_at_boundary(orch, snapshot, lease, ordered, "", before_commit).await
-}
-
-async fn apply_placement_at_boundary(
+#[doc(hidden)]
+pub async fn apply_placement_at_boundary(
     orch: &Orchestrator,
     snapshot: &PlacementSnapshot,
     lease: &super::placement::store::Lease,
@@ -3220,7 +3221,7 @@ async fn apply_placement_at_boundary(
                 conn.execute("UPDATE run_queue SET rank=?2,version=version+CASE WHEN rank<>?2 THEN 1 ELSE 0 END WHERE execution_id=?1",
                     params![row.execution_id.as_str(),row.rank]).await?;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             mid_apply::reached(&lease.id).await;
             let mut totals=conn.query(
                 "SELECT decide_calls,input_tokens,output_tokens,payload FROM queue_placement_jobs WHERE id=?1",
@@ -3361,14 +3362,15 @@ pub async fn filing_snapshot(
     Ok((state, positions, placement))
 }
 
-#[cfg(test)]
-pub(crate) mod mid_apply {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod mid_apply {
     use std::{future::Future, pin::Pin, sync::Mutex};
 
-    type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
+    pub type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
     static PAUSES: Mutex<Vec<(String, Pause)>> = Mutex::new(Vec::new());
 
-    pub(crate) fn pause(job: &str, pause: Pause) {
+    pub fn pause(job: &str, pause: Pause) {
         PAUSES.lock().unwrap().push((job.to_owned(), pause));
     }
 

@@ -26,27 +26,28 @@ impl WriteLanePhase {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Snapshot {
+#[doc(hidden)]
+pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
-    project_id: String,
-    project_key: String,
-    repository: String,
-    store_dir: PathBuf,
-    sealed_commit: String,
-    requesting_job_id: String,
-    owner: CellOwnerRef,
-    priority: CellPriority,
-    item: PlannedCheckBatchItem,
+    pub project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
+    pub project_id: String,
+    pub project_key: String,
+    pub repository: String,
+    pub store_dir: PathBuf,
+    pub sealed_commit: String,
+    pub requesting_job_id: String,
+    pub owner: CellOwnerRef,
+    pub priority: CellPriority,
+    pub item: PlannedCheckBatchItem,
     #[serde(skip)]
-    run_context: Option<cairn_core_base::run_context::RunContext>,
+    pub run_context: Option<cairn_core_base::run_context::RunContext>,
     #[serde(default, skip_serializing)]
-    transport: Vec<(String, String)>,
+    pub transport: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    transport_ref: Option<String>,
-    phase: WriteLanePhase,
+    pub transport_ref: Option<String>,
+    pub phase: WriteLanePhase,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    deferred: bool,
+    pub deferred: bool,
 }
 
 impl Snapshot {
@@ -210,7 +211,8 @@ impl Snapshot {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Returned {
+#[doc(hidden)]
+pub struct Returned {
     #[serde(default)]
     results: CheckGroupResults,
     identity: Option<(String, String)>,
@@ -264,22 +266,23 @@ impl Returned {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Context {
-    write_lane: Snapshot,
+#[doc(hidden)]
+pub struct Context {
+    pub write_lane: Snapshot,
     #[serde(default)]
-    returned: Option<Returned>,
+    pub returned: Option<Returned>,
     #[serde(default)]
-    recorded: bool,
+    pub recorded: bool,
     #[serde(default)]
-    local_observation: Option<cairn_domain::RecordedCheckObservation>,
+    pub local_observation: Option<cairn_domain::RecordedCheckObservation>,
     #[serde(default)]
-    fold: Option<Result<Fold, String>>,
+    pub fold: Option<Result<Fold, String>>,
     #[serde(default)]
-    final_recording: Option<super::super::CheckAdoptionRecordingPlan>,
+    pub final_recording: Option<super::super::CheckAdoptionRecordingPlan>,
     #[serde(default)]
-    terminal: Option<super::super::ManualConfiguredCheckResult>,
+    pub terminal: Option<super::super::ManualConfiguredCheckResult>,
     #[serde(default)]
-    delivery_refused: Option<String>,
+    pub delivery_refused: Option<String>,
 }
 
 impl Context {
@@ -331,7 +334,8 @@ impl Context {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Fold {
+#[doc(hidden)]
+pub struct Fold {
     commit: String,
     patch: String,
     paths: Vec<String>,
@@ -1710,83 +1714,3 @@ fn report_progress(
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-pub(crate) async fn install_granted_write_for_test(
-    db: &LocalDb,
-    id: &str,
-    claim: &cairn_core_base::storage::check_lane_adoptions::Claim,
-) {
-    let recording: super::super::CheckAdoptionRecordingPlan =
-        serde_json::from_value(claim.recording_plans[0].clone()).unwrap();
-    let plan = &recording.plan;
-    let item = PlannedCheckBatchItem {
-        explicit_executor_name: None,
-        sealed_workspace_check: None,
-        recording_plan: Some(recording.clone()),
-        index: 0,
-        name: plan.name.clone(),
-        input_hash: recording.input_hash.clone(),
-        resource_identity: crate::execution::wire::CheckResourceIdentityInput::Checkpoint {
-            name: plan.name.clone(),
-            command: plan.command.clone(),
-        },
-        command: plan.command.clone(),
-        stream_id: recording.tool_use_id.clone(),
-        env: Vec::new(),
-        verdict_environment_names: plan.verdict_environment_names.clone(),
-        timeout_ms: 0,
-        executor: None,
-        verdict_platforms: plan.verdict_platforms.clone(),
-        resource_class: plan.resource_class,
-        infra_scopes: crate::execution::cache::InfraScopes::head_only(
-            &recording.job_id,
-            &claim.commit_sha,
-        ),
-        avoid_executor_ids: Vec::new(),
-    };
-    let snapshot = Snapshot {
-        project_caches: None,
-        project_id: claim.project_id.clone(),
-        project_key: "PA".into(),
-        repository: "/fixture".into(),
-        store_dir: PathBuf::from("/fixture"),
-        sealed_commit: claim.commit_sha.clone(),
-        requesting_job_id: recording.job_id.clone(),
-        owner: CellOwnerRef {
-            project_id: claim.project_id.clone(),
-            project_key: Some("PA".into()),
-            issue_number: None,
-            job_id: Some(recording.job_id.clone()),
-            execution_seq: None,
-            node_kind: None,
-        },
-        priority: CellPriority::WriteCheck,
-        item,
-        run_context: None,
-        transport: Vec::new(),
-        transport_ref: None,
-        phase: WriteLanePhase::Verifier,
-        deferred: false,
-    };
-    let c = Context {
-        write_lane: snapshot,
-        returned: None,
-        recorded: false,
-        local_observation: None,
-        fold: None,
-        final_recording: None,
-        terminal: None,
-        delivery_refused: None,
-    };
-    db.execute(
-        "UPDATE check_requests SET context_json=?2,commit_sha=?3 WHERE id=?1",
-        cairn_db::turso::params![
-            id,
-            serde_json::to_string(&c).unwrap(),
-            claim.commit_sha.clone()
-        ],
-    )
-    .await
-    .unwrap();
-}

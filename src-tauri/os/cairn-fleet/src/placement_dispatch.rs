@@ -298,7 +298,10 @@ impl<H> FleetRuntime<H> {
         self.counters
             .placement_work(work.passes, work.fit_evaluations);
         #[cfg(any(test, feature = "internal-api"))]
-        if self.test_admission_open {
+        if self
+            .test_admission_open
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             let stranded = placing.core.stranded(now);
             assert!(
                 stranded.is_empty(),
@@ -1549,7 +1552,7 @@ impl<H> FleetRuntime<H> {
                 () = self.placing_deadline.notified() => {}
                 _ = shared_history.tick() => tick(),
                 () = deadline => {
-                    if self.test_admission_open && std::mem::take(&mut self.lock_placing().panic_at_deadline) {
+                    if self.test_admission_open.load(std::sync::atomic::Ordering::Relaxed) && std::mem::take(&mut self.lock_placing().panic_at_deadline) {
                         panic!("injected into the placement deadline task");
                     }
                     self.expire_placing(unix_time_ms(), &refused);

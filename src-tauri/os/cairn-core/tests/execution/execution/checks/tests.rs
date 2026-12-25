@@ -1,6 +1,95 @@
+use cairn_checks::board::{
+    check_phase_status, wave_progress, wave_status_notify, CheckPhaseStatus, CheckStatusBoard,
+    WavePhases, WaveProgress, WaveStage,
+};
+use cairn_checks::cache::{
+    check_reuse_decision, head_verdicts, reusable_verdict_for_check_conn,
+    reusable_verdict_for_plan, CheckReuseDecision, CheckReuseScope, ReusableCheckLookup,
+};
+use cairn_checks::check_identity::{
+    check_input_hash, check_result_key, check_result_key_for_executed_command,
+    check_toolchain_identity, ChangeBasis, CheckChange,
+};
+use cairn_checks::check_placement::ObservedOn;
+use cairn_checks::failure::{
+    attach_executor_provenance, classified_output_excerpt, classify_check_failure,
+    failure_cause_and_evidence, stopped_command_failure, CheckExecutionFailure, ImpliedRequirement,
+    SubstrateFailure, SubstrateFailureShape, OUTPUT_TAIL_CHARS,
+};
+use cairn_checks::selection::{
+    applicable_write_checks, effective_verdict_environment_hash, key_review_tree_plans,
+    manual_check_plan, not_applicable_to_change, observed_verdict_environment_hash,
+};
+use cairn_common::executor_protocol::CommandResourceIdentity;
+use cairn_common::executor_protocol::{
+    CellCommandClass, CellOutcome, ExecutorSelector, MutationPolicy, ProjectCapability,
+};
+use cairn_common::wire_vocabulary::CellPriority;
+use cairn_config::project_source::ConfigRevision;
+use cairn_core::config::project_settings::{CheckCommand, CheckWhen, ChecksContract};
+use cairn_core::config::project_source::ProjectConfigSource;
+use cairn_core::execution::cache::{
+    get_check_result, get_reusable_check_result, infra_suppression_scope,
+    record_fresh_check_observation, store_check_result, CheckResultCacheEntry,
+    CheckResultCacheWrite, FreshCheckObservationWrite, InfraScopes,
+};
+use cairn_core::execution::check_parsers::ParsedCheckResult;
+use cairn_core::execution::checks::failure::{
+    active_build_service_failure, check_result_from_cell_outcome, check_result_from_delivery,
+    CheckFailureKind, StopEnding,
+};
+use cairn_core::execution::checks::manual::{
+    manual_check_no_verdict, manual_configured_check_result, manual_progress_update,
+    require_snapshot_command, ManualCheckProgressUpdate, NO_VERDICT_LEFT_RUNNING,
+    UNCACHED_RETRY_PREFIX,
+};
+use cairn_core::execution::checks::planning::{
+    attribute_capacity_wait, complete_each_member_once, head_infra_scopes, holds_no_verdict,
+    merge_batch_executor, needs_execution, record_cancelled_check, refuse_unplaceable_items,
+    reserve_batch_items, review_tree_gate_result,
+    run_planned_checks_at_commit_with_env_and_coordinates, run_planned_checks_with_board,
+    sealed_coordinates, unknown_executor_name_warning, CheckRunCommit, GroupWait,
+    ReviewTreeGateResult,
+};
+use cairn_core::execution::checks::render::{format_check_summary, narrate_dispatch};
+use cairn_core::execution::checks::write_wave::{
+    await_write_check_wave, fix_is_attributed_to_declared_fixers, hand_off_wave_outcome, lane_key,
+    lanes_left_to_run, late_write_check_message, split_write_check_batch_outcome, split_write_wave,
+    stamp_substrate_elapsed, verdict_survives_fix, InlineWaitBounds, LaneAt, LateWave,
+    OfferedOutcome, WriteChecksInFlightGuard, WriteWaveRequests, WriteWaveSplit,
+    WRITE_CHECK_INLINE_WAIT,
+};
+use cairn_core::execution::checks::{
+    check_environment_fingerprint, check_ref_is_held, checks_contract_at_commit,
+    checks_contract_at_commit_detailed, delete_check_refs, fresh_observation_write, hold_check_ref,
+    load_checks_contract_at_commit_detailed, load_checks_contract_at_revision,
+    plan_environment_fingerprint, publish_check_commit_ref, publish_check_commit_ref_with_verifier,
+    queue_check_ref_retirement, retire_check_ref, retiring_check_refs, unix_time_ms_for_checks,
+    CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckGroupCompletion,
+    CheckGroupResults, CheckGroupUnrecorded, CheckOutcome, CheckProducer, CheckRefRetirement,
+    CommitChecksContract, CommitChecksContractError, PlannedCheckBatchItem,
+    PlannedCheckBatchOutcome, PlannedCheckBatchRequest, PlannedCheckRequest, TemporaryCheckRef,
+    CHECK_REF_RETIRE_DEBOUNCE, CHECK_REF_RETIRE_TRANSACTIONS,
+};
+use cairn_core::execution::inputs::{InputSelector, ResolvedInputs, TreeBlobs, TreeSnapshot};
+use cairn_core::execution::lane_claims::{ClaimedElsewhere, LaneKey};
+use cairn_core::execution::selection::{plan_checks, CheckPlan};
+use cairn_core::execution::wire::{
+    batch_command_class, resource_identity, CheckResourceIdentityInput,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::runs::batches::checks::CheckExecResult;
+use cairn_core::runs::batches::types::CheckStatusEntry;
+use cairn_core_base::jj::{GraphFileChange, JjEnv};
+use cairn_core_base::run_context::RunContext;
+use cairn_core_base::storage::RowExt as _;
+use cairn_fleet::check_declaration::MemoryClass;
+use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
 #[test]
 fn contradictory_selectors_within_a_group_refuse_before_dispatch() {
-    use super::{merge_batch_executor, PlannedCheckBatchItem};
     use cairn_common::executor_protocol::ExecutorSelector;
 
     let named = |name: &str| ExecutorSelector {
@@ -9,20 +98,20 @@ fn contradictory_selectors_within_a_group_refuse_before_dispatch() {
     };
     let item = |name: &str| PlannedCheckBatchItem {
         executor: Some(named(name)),
-        ..batch_item("true", super::CheckResourceClass::Shared)
+        ..batch_item(
+            "true",
+            cairn_core::config::project_settings::CheckResourceClass::Shared,
+        )
     };
     merge_batch_executor(&[item("bglab-ub"), item("bglab-mac")]).unwrap_err();
 }
-
-use super::*;
-use cairn_config::project_source::ConfigRevision;
 
 fn inputs(checks: &HashMap<String, CheckCommand>) -> ResolvedInputs {
     ResolvedInputs::resolve(checks, &HashMap::new(), &TreeSnapshot::empty())
 }
 
 fn selector(check: &CheckCommand) -> InputSelector {
-    crate::execution::inputs::resolve_one(check, &HashMap::new(), &TreeSnapshot::empty())
+    cairn_core::execution::inputs::resolve_one(check, &HashMap::new(), &TreeSnapshot::empty())
 }
 
 #[test]
@@ -50,7 +139,7 @@ fn manual_contract_snapshot_refuses_command_changed_at_execution_seam() {
 #[test]
 fn manual_producer_uses_the_same_observation_shape_with_manual_provenance() {
     let plan = plan("rust-tests", "bun run test:rust");
-    let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+    let coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
         "commit",
         ConfigRevision::InTreeCommit(("commit").into()),
         "tree",
@@ -85,7 +174,7 @@ fn manual_producer_uses_the_same_observation_shape_with_manual_provenance() {
 #[test]
 fn every_producer_records_the_executor_protocol_its_work_was_placed_at() {
     let plan = plan("rust-tests", "bun run test:rust");
-    let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+    let coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
         "commit",
         ConfigRevision::InTreeCommit(("commit").into()),
         "tree",
@@ -137,8 +226,8 @@ fn every_producer_records_the_executor_protocol_its_work_was_placed_at() {
     }
 }
 
-use crate::config::project_settings::{CheckPolicy, CheckResourceClass};
-use crate::execution::selection::CheckScope;
+use cairn_core::config::project_settings::{CheckPolicy, CheckResourceClass};
+use cairn_core::execution::selection::CheckScope;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
@@ -152,13 +241,15 @@ async fn test_orchestrator(config_dir: &Path) -> Orchestrator {
         .await
         .unwrap();
     let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
-    Orchestrator::builder(
+    let orch = Orchestrator::builder(
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
-    .build()
+    .build();
+    orch.fleet.enter_test_admission();
+    orch
 }
 
 #[tokio::test]
@@ -711,8 +802,8 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
     let temp = TempDir::new().unwrap();
     let request = PlannedCheckBatchRequest {
         project_caches: None,
-        producer: crate::execution::checks::CheckProducer::new(
-            crate::execution::checks::CheckConsumer::Write,
+        producer: cairn_core::execution::checks::CheckProducer::new(
+            cairn_core::execution::checks::CheckConsumer::Write,
             "job",
         ),
         project_id: "project".into(),
@@ -739,7 +830,7 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
         publication: None,
     };
 
-    let results = crate::execution::impact_slice::run_lanes(
+    let results = cairn_core::execution::impact_slice::run_lanes(
         &request,
         vec![(
             batch_item("true", CheckResourceClass::Shared),
@@ -932,7 +1023,7 @@ fn check_ref_exists(repo: &Path, reference: &str) -> bool {
 fn committed_git_repo(temp: &TempDir) -> (std::path::PathBuf, String) {
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    crate::config::trust_for_test(&repo, "repo");
+    cairn_core::config::trust_for_test(&repo, "repo");
     git(&repo, &["init", "-b", "main", "-q"]);
     std::fs::write(repo.join("checked.txt"), "sealed").unwrap();
     git(&repo, &["add", "checked.txt"]);
@@ -1051,7 +1142,7 @@ async fn dirty_checkout_cannot_change_a_sealed_check_coordinate() {
 
     let db = cache_db().await;
     let plans = vec![(clean.3.clone(), clean.2.clone())];
-    let coordinates = vec![crate::execution::cache::SealedCheckCoordinate::new(
+    let coordinates = vec![cairn_core::execution::cache::SealedCheckCoordinate::new(
         &sealed_commit,
         ConfigRevision::InTreeCommit((&clean.0).into()),
         &clean.1,
@@ -1199,7 +1290,7 @@ async fn manual_selector_check_executes_its_whole_suite_with_nonzero_tests() {
     .expect("a selector check is runnable manually");
 
     let db = cache_db().await;
-    let coordinates = vec![crate::execution::cache::SealedCheckCoordinate::new(
+    let coordinates = vec![cairn_core::execution::cache::SealedCheckCoordinate::new(
         &commit,
         governing_revision.clone(),
         &tree_hash,
@@ -1280,7 +1371,7 @@ fn scoped_lane_verdicts(
         db,
         "project-a",
         &checks,
-        crate::execution::cache::HeadVerdictKeys {
+        cairn_core::execution::cache::HeadVerdictKeys {
             base_lint: None,
             tree_hash: "tree-source",
             input_hashes: &input_hashes,
@@ -1314,7 +1405,7 @@ fn whole_suite_observation(
     write.public_handle = format!("handle-{id}");
     write.cadence = "manual".to_string();
     write.target_results_json = Some(results.to_string());
-    write.tests = crate::execution::checks_status::projection_testing::test_rows_for(results);
+    write.tests = cairn_core::execution::checks_status::projection_testing::test_rows_for(results);
     if !passed {
         write.exit_code = 1;
         write.verdict = "failed".to_string();
@@ -1409,7 +1500,7 @@ async fn only_a_complete_full_selection_green_answers_a_scoped_lane() {
 
 #[test]
 fn related_selection_label_never_reads_as_the_whole_suite() {
-    let related = super::manual::RelatedSelection {
+    let related = cairn_core::execution::checks::manual::RelatedSelection {
         files: 2,
         base: "0123456789abcdef0123".into(),
     };
@@ -1440,9 +1531,9 @@ fn main_impact_moves_mains_full_key_and_a_partial_verdict_never_stands_in() {
                   fullCommand: bun run test:rust:full\n    when: review\n    impact: [src/**]\n    \
                   mainImpact: [docs/**]\n    mainCadence:\n      platforms: [linux]\n      \
                   notify: testing\n";
-    let (settings, _) = crate::config::project_settings::parse_project_settings(config)
+    let (settings, _) = cairn_core::config::project_settings::parse_project_settings(config)
         .expect("a mainImpact check parses");
-    let checks = crate::config::project_settings::checks_contract_from(settings)
+    let checks = cairn_core::config::project_settings::checks_contract_from(settings)
         .expect("declares checks")
         .checks;
     let resolved = inputs(&checks);
@@ -1544,7 +1635,7 @@ async fn publishing_a_check_ref_does_not_wait_for_the_store_lock() {
     let _held = orch
         .acquire_jj_store_lock(
             &store,
-            crate::orchestrator::StoreLockClass::Foreground,
+            cairn_core::internal::orchestrator::StoreLockClass::Foreground,
             "long publication",
         )
         .await;
@@ -1706,7 +1797,7 @@ async fn dropped_temporary_check_ref_retries_cleanup_under_store_lock() {
     let held = orch
         .acquire_jj_store_lock(
             &store,
-            crate::orchestrator::StoreLockClass::Background,
+            cairn_core::internal::orchestrator::StoreLockClass::Background,
             "hold cancellation cleanup test",
         )
         .await;
@@ -1798,7 +1889,7 @@ async fn a_sweep_dropped_mid_batch_hands_its_batch_to_the_next_sweep() {
     let held = orch
         .acquire_jj_store_lock(
             &store,
-            crate::orchestrator::StoreLockClass::Background,
+            cairn_core::internal::orchestrator::StoreLockClass::Background,
             "hold the sweep mid-batch",
         )
         .await;
@@ -2006,7 +2097,7 @@ fn check(command: &str, impact: Option<&[&str]>, when: CheckWhen) -> CheckComman
 }
 
 fn write_checks_config(dir: &Path, check_name: &str) {
-    let path = crate::config::project_source::live_config_path(dir);
+    let path = cairn_core::config::project_source::live_config_path(dir);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,
@@ -2018,7 +2109,7 @@ fn write_checks_config(dir: &Path, check_name: &str) {
 }
 
 fn write_checkless_config(dir: &Path) {
-    let path = crate::config::project_source::live_config_path(dir);
+    let path = cairn_core::config::project_source::live_config_path(dir);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "setupCommands: []\n").unwrap();
 }
@@ -2044,7 +2135,7 @@ fn commit_at(repo: &Path, message: &str) -> String {
 fn sibling_definitions(temp: &TempDir) -> (std::path::PathBuf, String, String) {
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
-    crate::config::trust_for_test(&repo, "repo");
+    cairn_core::config::trust_for_test(&repo, "repo");
     git(&repo, &["init", "-q", "-b", "main"]);
     std::fs::write(repo.join("src").join("lib.rs"), "fn base() {}").unwrap();
     let base = commit_at(&repo, "base");
@@ -2114,7 +2205,7 @@ fn a_sibling_commit_neither_reads_nor_feeds_the_project_projection() {
     .unwrap();
 
     let project =
-        crate::config::project_settings::load_checks_contract(&ProjectConfigSource::InTree {
+        cairn_core::config::project_settings::load_checks_contract(&ProjectConfigSource::InTree {
             checkout: &repo,
         })
         .expect("the project checkout declares checks");
@@ -2133,7 +2224,7 @@ fn adding_and_removing_a_check_takes_effect_only_from_its_own_commit() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    crate::config::trust_for_test(&repo, "repo");
+    cairn_core::config::trust_for_test(&repo, "repo");
     git(&repo, &["init", "-q", "-b", "main"]);
     write_checkless_config(&repo);
     let before = commit_at(&repo, "no checks yet");
@@ -2176,7 +2267,7 @@ fn detailed_commit_config_outcomes_preserve_their_diagnostics() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    crate::config::trust_for_test(&repo, "repo");
+    cairn_core::config::trust_for_test(&repo, "repo");
     git(&repo, &["init", "-q", "-b", "main"]);
     std::fs::write(repo.join("README.md"), "no config here").unwrap();
     let missing = commit_at(&repo, "missing config");
@@ -2184,7 +2275,7 @@ fn detailed_commit_config_outcomes_preserve_their_diagnostics() {
     write_checkless_config(&repo);
     let checkless = commit_at(&repo, "checkless config");
 
-    let config_path = crate::config::project_source::live_config_path(&repo);
+    let config_path = cairn_core::config::project_source::live_config_path(&repo);
     std::fs::write(&config_path, [0xff, 0xfe]).unwrap();
     let invalid_utf8 = commit_at(&repo, "invalid utf8");
 
@@ -2300,7 +2391,7 @@ fn an_off_pin_green_reads_unverified_inline_and_is_never_reused() {
     let output = "Ran 716 tests across 56 files.\nCAIRN_CHECK_RESULT_JSON={\"schemaVersion\":1,\"parser\":\"bun-test\",\"unverified\":\"runtime bun 1.3.13 ≠ pinned 1.4.4\"}\n";
     let mut off_pin = outcome("api", true, Some(0));
     off_pin.parsed =
-        crate::execution::check_parsers::parse_check_output("bun run test:api", output);
+        cairn_core::execution::check_parsers::parse_check_output("bun run test:api", output);
     assert!(!check_reuse_decision("bun run test:api", None, off_pin.parsed.as_ref()).reusable);
 
     assert!(check_reuse_decision("bun run test:api", None, None).reusable);
@@ -2308,7 +2399,7 @@ fn an_off_pin_green_reads_unverified_inline_and_is_never_reused() {
 
 #[test]
 fn summary_appends_failing_test_names_and_excerpt() {
-    let parsed = crate::execution::check_parsers::parse_check_output(
+    let parsed = cairn_core::execution::check_parsers::parse_check_output(
         "bunx tsc --noEmit",
         "a.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.",
     );
@@ -2382,7 +2473,7 @@ fn write_wave() -> (HashMap<String, CheckCommand>, Vec<(CheckPlan, String)>) {
 #[test]
 fn a_write_wave_splits_fixers_from_verdicts_and_refuses_a_fixer_off_the_write_cell() {
     let (mut checks, keyed) = write_wave();
-    let here = crate::execution::check_identity::gating_platform();
+    let here = cairn_core::execution::check_identity::gating_platform();
     let elsewhere = if here == "linux" { "macos" } else { "linux" };
     checks.get_mut("api").unwrap().verdict_platforms = Some(vec![elsewhere.to_string()]);
     checks.get_mut("lockfile").unwrap().verdict_platforms =
@@ -2469,11 +2560,11 @@ fn write_checks_pinned_to_different_machines_are_separate_requests() {
         .into_iter()
         .map(|name| (plan(name, &checks[name].command), format!("key-{name}")))
         .collect();
-    let here = crate::execution::check_identity::gating_platform();
+    let here = cairn_core::execution::check_identity::gating_platform();
     let split = split_write_wave(&keyed, &checks, &[0, 1], here, "local");
     assert_eq!(split.verifiers, vec![0, 1]);
     let requests = WriteWaveRequests {
-        cache_authority: crate::runs::branch::BranchResolution {
+        cache_authority: cairn_core::runs::branch::BranchResolution {
             project_id: "project".into(),
             repository_path: "/store".into(),
             object_repository_path: "/repo".into(),
@@ -2617,7 +2708,7 @@ fn an_earlier_fixer_never_carries_a_later_fixers_rewrite() {
         (plan("eslint", "bunx eslint --fix src/"), "e".to_string()),
         (plan("typecheck", "bunx tsc --noEmit"), "t".to_string()),
     ];
-    let here = crate::execution::check_identity::gating_platform();
+    let here = cairn_core::execution::check_identity::gating_platform();
     let split = split_write_wave(&keyed, &checks, &[0, 1, 2], here, "bgsrv-mac");
     assert_eq!(split.fixers, vec![0, 1], "both fixers chain, in plan order");
     assert_eq!(split.verifiers, vec![2], "the verdict waits for the chain");
@@ -2637,7 +2728,7 @@ fn an_earlier_fixer_never_carries_a_later_fixers_rewrite() {
 
 #[test]
 fn a_compiler_output_write_the_os_refused_outside_a_build_slot_is_not_a_verdict() {
-    use super::host_ended_compile_specimens::*;
+    use cairn_core::execution::checks::host_ended_compile_specimens::*;
     let command = "bun run check:external-host";
     let classify =
         |output: &str| classify_check_failure(command, Some(101), false, false, None, output);
@@ -2671,7 +2762,7 @@ fn a_compiler_output_write_the_os_refused_outside_a_build_slot_is_not_a_verdict(
     let signature = |output: &str| {
         let classification = classify(output).expect("classified");
         let (cause, evidence) = failure_cause_and_evidence(None, Some(&classification), output);
-        crate::execution::lane_breaker::failure_signature(
+        cairn_core::execution::lane_breaker::failure_signature(
             classification.kind.as_str(),
             &cause,
             101,
@@ -3098,7 +3189,7 @@ async fn a_stalled_command_is_a_named_non_verdict_on_both_paths() {
 
 #[tokio::test]
 async fn three_macos_stalls_leave_a_linux_request_runnable() {
-    use crate::execution::cache::{claim_check_execution, get_suppressed_check_result};
+    use cairn_core::execution::cache::{claim_check_execution, get_suppressed_check_result};
     let db = cache_db().await;
     let stop = cairn_common::executor_protocol::CommandStop::Silent {
         quiet_ms: 1_800_000,
@@ -3154,10 +3245,10 @@ async fn three_macos_stalls_leave_a_linux_request_runnable() {
         platform_heads: InfraScopes::platform_heads_for("job-a", "commit-a", &platforms),
         ..InfraScopes::head_only("job-a", "commit-a")
     };
-    for _ in 0..crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
+    for _ in 0..cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
         assert!(matches!(
             claim_check_execution(db.clone(), "project-a", &lane.name, "ih-rust", &scopes).unwrap(),
-            crate::execution::cache::CheckExecutionClaim::Clear { .. }
+            cairn_core::execution::cache::CheckExecutionClaim::Clear { .. }
         ));
         let coordinates = sealed_coordinates(commit, "tree-a", &plans);
         let failure = failure.clone();
@@ -3197,7 +3288,7 @@ async fn three_macos_stalls_leave_a_linux_request_runnable() {
 
     let claim =
         claim_check_execution(db.clone(), "project-a", &lane.name, "ih-rust", &scopes).unwrap();
-    let crate::execution::cache::CheckExecutionClaim::Clear {
+    let cairn_core::execution::cache::CheckExecutionClaim::Clear {
         avoid_platforms, ..
     } = claim
     else {
@@ -3265,7 +3356,8 @@ fn a_check_held_behind_a_cancelled_run_says_so_and_where() {
         joined: None,
     };
     let wait = GroupWait::from_occupancy(predicted(292_000, 1));
-    let status = super::render::DispatchNarrator::new(wait, PARKED_AT).render(&dispatch, PARKED_AT);
+    let status = cairn_core::execution::checks::render::DispatchNarrator::new(wait, PARKED_AT)
+        .render(&dispatch, PARKED_AT);
     assert_eq!(status.phase.as_deref(), Some("queued"));
     let line = status.diagnostic.unwrap();
     assert!(
@@ -3477,7 +3569,7 @@ async fn the_agent_facing_verdict_and_cache_row_carry_the_failing_step() {
         Some(CheckFailureKind::Infrastructure),
         "an infrastructure failure keeps its classification"
     );
-    let row = crate::execution::cache::list_check_results(db, "project-a", "tree-specimen")
+    let row = cairn_core::execution::cache::list_check_results(db, "project-a", "tree-specimen")
         .unwrap()
         .into_iter()
         .find(|row| row.check_name == "rust")
@@ -3562,7 +3654,7 @@ async fn remote_executor_without_environment_identity_is_not_reusable() {
                 check_name: "rust",
                 input_hash: "input-provenance",
                 verdict_platforms: &[
-                    crate::execution::check_identity::gating_platform().to_string()
+                    cairn_core::execution::check_identity::gating_platform().to_string()
                 ],
                 executor_ids: None,
                 check_semantics_id: cairn_checkenv::check_semantics_identity(),
@@ -3570,8 +3662,8 @@ async fn remote_executor_without_environment_identity_is_not_reusable() {
                     Vec::<String>::new(),
                     |_| None,
                 ),
-                result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
-                    as i64,
+                result_schema_version:
+                    cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
             }
         )
         .unwrap()
@@ -3648,7 +3740,7 @@ fn adoption_recording_plan_never_serializes_process_credentials() {
     selected.scope = CheckScope::Partial;
     let recording = CheckAdoptionRecordingPlan::new(
         &selected,
-        &crate::execution::cache::SealedCheckCoordinate::new(
+        &cairn_core::execution::cache::SealedCheckCoordinate::new(
             "commit",
             ConfigRevision::InTreeCommit(("definition").into()),
             "tree",
@@ -3705,7 +3797,7 @@ async fn a_remote_lane_left_running_records_no_failure_or_cancellation() {
         NO_VERDICT_LEFT_RUNNING
     );
     assert!(
-        crate::execution::cache::list_check_results(db, "project-a", "tree-left-running")
+        cairn_core::execution::cache::list_check_results(db, "project-a", "tree-left-running")
             .unwrap()
             .is_empty()
     );
@@ -3713,7 +3805,7 @@ async fn a_remote_lane_left_running_records_no_failure_or_cancellation() {
 
 #[test]
 fn every_cancellation_shape_maps_to_a_cancellation_with_its_cause() {
-    use crate::fleet::CoalescedWaitError;
+    use cairn_fleet::coalescing::CoalescedWaitError;
     use cairn_fleet::execution_lifetime::{CancelCause, CellAccount};
     let stopped = CellAccount {
         cancel_cause: Some(CancelCause::JobStopped),
@@ -3888,7 +3980,7 @@ async fn an_unclaimed_substrate_failure_records_no_platform() {
 
 #[test]
 fn a_lost_coalesced_result_is_a_runner_fault_not_a_lost_machine() {
-    use crate::fleet::CoalescedWaitError;
+    use cairn_fleet::coalescing::CoalescedWaitError;
     for error in [
         CoalescedWaitError::LeaderVanished,
         CoalescedWaitError::Orphaned,
@@ -3925,15 +4017,17 @@ fn plan(name: &str, command: &str) -> CheckPlan {
         command: command.to_string(),
         scope: CheckScope::Full,
         resource_class: CheckResourceClass::Shared,
-        verdict_environment_names: crate::execution::check_identity::verdict_environment_names(
+        verdict_environment_names: cairn_core::execution::check_identity::verdict_environment_names(
             &configured,
         ),
         verdict_executor_ids: None,
         config_error: None,
-        verdict_platforms: vec![crate::execution::check_identity::gating_platform().to_string()],
+        verdict_platforms: vec![
+            cairn_core::execution::check_identity::gating_platform().to_string()
+        ],
         reuse_refusal: None,
-        verdict_runtime: crate::execution::check_identity::expected_verdict_runtime(
-            &crate::execution::check_identity::verdict_runtime(&configured),
+        verdict_runtime: cairn_core::execution::check_identity::expected_verdict_runtime(
+            &cairn_core::execution::check_identity::verdict_runtime(&configured),
             test_expected_toolchain(),
         ),
         memory_class: Default::default(),
@@ -4007,7 +4101,7 @@ fn reusable_observation_for(
         executor_protocol_version: None,
         manual_handle: None,
         publication_id: None,
-        sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
+        sealed_coordinate: cairn_core::execution::cache::SealedCheckCoordinate::new(
             "commit-source",
             ConfigRevision::InTreeCommit(("commit-source").into()),
             "tree-source",
@@ -4043,8 +4137,9 @@ fn reusable_observation_for(
         complete: true,
         reusable: true,
         non_reusable_reason: None,
-        parser_version: crate::execution::check_identity::CHECK_PARSER_VERSION as i64,
-        result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+        parser_version: cairn_core::execution::check_identity::CHECK_PARSER_VERSION as i64,
+        result_schema_version: cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
+            as i64,
         ran_at: 100,
         duration_ms: 1,
         job_id: Some("job-a".to_string()),
@@ -4063,7 +4158,9 @@ fn reusable_observation_for(
         output_tail: "cached".to_string(),
         target_results_json: None,
         tests: Vec::new(),
-        verdict_platform: Some(crate::execution::check_identity::gating_platform().to_string()),
+        verdict_platform: Some(
+            cairn_core::execution::check_identity::gating_platform().to_string(),
+        ),
         verdict_arch: Some(std::env::consts::ARCH.to_string()),
         verdict_environment_hash: Some(test_verdict_environment(
             &cairn_checkenv::verdict_environment_hash(Vec::<String>::new(), |_| None),
@@ -4110,7 +4207,7 @@ fn exec_on_executor(
             measurement_quality: None,
             environment_fingerprint,
             verdict_platform: reports
-                .then(|| crate::execution::check_identity::gating_platform().to_string()),
+                .then(|| cairn_core::execution::check_identity::gating_platform().to_string()),
             verdict_arch: reports.then(|| std::env::consts::ARCH.to_string()),
             verdict_environment_hash: reports.then(|| {
                 cairn_checkenv::verdict_environment_hash(Vec::<String>::new(), |name| {
@@ -4171,9 +4268,9 @@ async fn a_remotely_executed_check_returns_the_observation_it_recorded() {
         "a remote verdict must never suppress a later execution"
     );
 
-    let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
+    let schema = cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
     assert!(
-        crate::execution::cache::get_check_result_observation(
+        cairn_core::execution::cache::get_check_result_observation(
             db.clone(),
             "project-a",
             "commit-target",
@@ -4191,7 +4288,7 @@ async fn a_remotely_executed_check_returns_the_observation_it_recorded() {
              the reply cannot be derived from a second lookup"
     );
     assert_eq!(
-        crate::execution::cache::get_check_result_observation(
+        cairn_core::execution::cache::get_check_result_observation(
             db,
             "project-a",
             "commit-target",
@@ -4391,18 +4488,18 @@ async fn run_rust_lint(
 fn observation_of(
     db: Arc<LocalDb>,
     outcome: &CheckOutcome,
-) -> crate::execution::cache::CheckResultObservationProjection {
+) -> cairn_core::execution::cache::CheckResultObservationProjection {
     let recorded = outcome
         .recorded
         .as_ref()
         .expect("the run records its observation");
-    crate::execution::cache::get_check_result_observation(
+    cairn_core::execution::cache::get_check_result_observation(
         db,
         "project-a",
         "commit-target",
         "rust-lint",
         &recorded.environment_fingerprint,
-        crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+        cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
         None,
         None,
         Some(0),
@@ -4416,7 +4513,7 @@ fn observation_of(
 async fn a_rust_lint_red_stores_its_findings_ahead_of_the_compile_chatter() {
     let db = cache_db().await;
     let fixture = compact_json(include_str!(
-        "../../../../cairn-checks/src/fixtures/rust_lint_result.json"
+        "../../../../../cairn-checks/src/fixtures/rust_lint_result.json"
     ));
     let outcome = run_rust_lint(
         db.clone(),
@@ -4446,7 +4543,7 @@ async fn a_rust_lint_red_stores_its_findings_ahead_of_the_compile_chatter() {
     }
     assert!(observation.complete);
 
-    let row = crate::execution::cache::list_check_results(db, "project-a", "tree-target")
+    let row = cairn_core::execution::cache::list_check_results(db, "project-a", "tree-target")
         .unwrap()
         .into_iter()
         .find(|row| row.check_name == "rust-lint")
@@ -4531,13 +4628,13 @@ fn stored_tail(db: Arc<LocalDb>, outcome: &CheckOutcome) -> String {
         .recorded
         .as_ref()
         .expect("the run records its observation");
-    crate::execution::cache::get_check_result_observation(
+    cairn_core::execution::cache::get_check_result_observation(
         db,
         "project-a",
         "commit-target",
         "external-host",
         &recorded.environment_fingerprint,
-        crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+        cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
         None,
         None,
         Some(0),
@@ -4559,7 +4656,7 @@ async fn a_stdout_failure_block_survives_the_stderr_chatter_after_it() {
         cargo_chatter()
     );
     assert!(
-        !crate::execution::check_parsers::anchored_tail(&body, OUTPUT_TAIL_CHARS)
+        !cairn_core::execution::check_parsers::anchored_tail(&body, OUTPUT_TAIL_CHARS)
             .contains("panicked"),
         "the single-window tail loses the failure block, which is the defect"
     );
@@ -4671,14 +4768,14 @@ async fn observation_cited_by(
     db: &Arc<LocalDb>,
     project_id: &str,
     reference: &str,
-) -> Option<crate::execution::cache::CheckResultObservationProjection> {
+) -> Option<cairn_core::execution::cache::CheckResultObservationProjection> {
     use cairn_db::storage::address_numbers::{id_for_number, parse_number, Numbered};
     let number = parse_number(reference.rsplit('/').next().unwrap())
         .unwrap_or_else(|| panic!("{reference} cites no number"));
     let id = id_for_number(db, Numbered::CheckObservation, Some(project_id), number)
         .await
         .unwrap()?;
-    crate::execution::cache::get_check_result_observation_by_id(db.clone(), project_id, &id)
+    cairn_core::execution::cache::get_check_result_observation_by_id(db.clone(), project_id, &id)
         .unwrap()
 }
 
@@ -5220,7 +5317,7 @@ async fn missing_or_unkeyable_toolchains_refuse_to_write_and_read_reusable_evide
         let yaml = format!("command: 'true'\n{suffix}");
         let configured: CheckCommand = serde_yaml::from_str(&yaml).unwrap();
         let planned = runtime_plan(&yaml, BUN_1_4_4);
-        let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+        let coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
             "commit-target",
             governing.clone(),
             "tree-target",
@@ -5308,7 +5405,7 @@ async fn the_head_listing_and_commit_alias_borrow_only_same_runtime_verdicts() {
             db.clone(),
             "project-a",
             &checks,
-            crate::execution::cache::HeadVerdictKeys {
+            cairn_core::execution::cache::HeadVerdictKeys {
                 base_lint: None,
                 tree_hash: "tree-other",
                 input_hashes: &input_hashes,
@@ -5376,7 +5473,7 @@ async fn configured_verdict_environment_requires_an_exact_cache_hit() {
     .unwrap();
     let mut rust = plan("rust", &configured.command);
     rust.verdict_environment_names =
-        crate::execution::check_identity::verdict_environment_names(&configured);
+        cairn_core::execution::check_identity::verdict_environment_names(&configured);
 
     let old_optional = std::env::var_os("CAIRN_SYNC_TESTS_OPTIONAL");
     let old_custom = std::env::var_os("CAIRN_CUSTOM_VERDICT_MODE");
@@ -5463,13 +5560,13 @@ async fn a_verdict_carrying_its_executor_protocol_is_reused_like_any_other() {
     assert!(results[0].cached);
     let reused = results[0].recorded.clone().expect("the hit names its row");
     assert_eq!(reused.id, "obs-frontend");
-    let alias = crate::execution::cache::get_check_result_observation(
+    let alias = cairn_core::execution::cache::get_check_result_observation(
         db.clone(),
         "project-a",
         "commit-target",
         "frontend",
         &environment,
-        crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+        cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
         None,
         None,
         Some(0),
@@ -5479,7 +5576,7 @@ async fn a_verdict_carrying_its_executor_protocol_is_reused_like_any_other() {
     .expect("the hit aliases the target commit");
     assert_eq!(alias.disposition, "cached");
     assert_eq!(alias.executor_protocol_version, Some(185));
-    let source = crate::execution::cache::get_check_result_observation_by_id(
+    let source = cairn_core::execution::cache::get_check_result_observation_by_id(
         db,
         "project-a",
         "obs-frontend",
@@ -5534,13 +5631,13 @@ async fn manual_observation_is_reused_by_review_without_spawning() {
     assert_eq!(reused.id, "obs-frontend");
     assert_eq!(reused.environment_fingerprint, environment);
     assert!(reused.reusable);
-    let alias = crate::execution::cache::get_check_result_observation(
+    let alias = cairn_core::execution::cache::get_check_result_observation(
         db.clone(),
         "project-a",
         "commit-target",
         "frontend",
         &environment,
-        crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+        cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
         None,
         None,
         Some(100),
@@ -5682,7 +5779,7 @@ fn frontend_head_verdicts(
         db,
         "project-a",
         &checks,
-        crate::execution::cache::HeadVerdictKeys {
+        cairn_core::execution::cache::HeadVerdictKeys {
             base_lint: None,
             tree_hash,
             input_hashes: &input_hashes,
@@ -5709,7 +5806,7 @@ async fn retry_bypasses_a_reusable_verdict_and_dispatches() {
     original.commit_sha = "commit-target".to_string();
     original.governing_revision = ConfigRevision::InTreeCommit("commit-target".to_string());
     original.tree_hash = "tree-target".to_string();
-    original.sealed_coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+    original.sealed_coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
         "commit-target",
         ConfigRevision::InTreeCommit(("commit-target").into()),
         "tree-target",
@@ -5778,8 +5875,8 @@ async fn retry_bypasses_a_reusable_verdict_and_dispatches() {
             executor_ids: None,
             check_semantics_id: cairn_checkenv::check_semantics_identity(),
             verdict_environment_hash: &effective_verdict_environment_hash(&check, &[]),
-            result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
-                as i64,
+            result_schema_version:
+                cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
         },
     )
     .unwrap()
@@ -5802,7 +5899,7 @@ async fn count_rows(db: &LocalDb, sql: &'static str) -> i64 {
 #[tokio::test]
 async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_enrolls() {
     let db = cache_db().await;
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     let platform = if std::env::consts::OS == "windows" {
         "linux"
     } else {
@@ -5927,7 +6024,7 @@ async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_
 #[tokio::test]
 async fn unknown_executor_pin_refuses_before_reservation_and_recovers_after_correction() {
     let db = cache_db().await;
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     let mut item = batch_item("bunx tsc --noEmit", CheckResourceClass::Shared);
     let lane = plan("frontend", &item.command);
     let governing = ConfigRevision::InTreeCommit("commit-target".into());
@@ -6073,7 +6170,7 @@ async fn unknown_executor_pin_refuses_before_reservation_and_recovers_after_corr
 
 #[tokio::test]
 async fn a_bounded_fleet_suppression_yields_to_not_placeable_without_losing_its_evidence() {
-    use crate::execution::cache::{
+    use cairn_core::execution::cache::{
         claim_check_execution, get_suppressed_check_result, infra_fleet_scope,
         infra_suppression_scope, InfraRepairDomain,
     };
@@ -6146,7 +6243,7 @@ async fn a_bounded_fleet_suppression_yields_to_not_placeable_without_losing_its_
     let input_hashes = HashMap::from([(lane.name.clone(), "ih-windows".to_string())]);
     let wave_scopes = HashMap::from([(lane.name.clone(), scopes.clone())]);
     let hold = |unplaceable: std::collections::HashSet<String>| {
-        crate::execution::checks_turn_end::hold_back_suppressed(
+        cairn_core::execution::checks_turn_end::hold_back_suppressed(
             &db,
             "project-a",
             "tree-target",
@@ -6475,15 +6572,15 @@ async fn repeated_infrastructure_failure_stops_being_executed_at_the_bound() {
     let launches = Arc::new(AtomicUsize::new(0));
 
     let mut last = Vec::new();
-    for evaluation in 1..=(crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND + 1) {
+    for evaluation in 1..=(cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND + 1) {
         last = evaluate_infra_suite(&db, &plans, "commit-test", &launches).await;
         let expected_launches =
-            evaluation.min(crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND) as usize;
+            evaluation.min(cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND) as usize;
         assert_eq!(
             launches.load(Ordering::SeqCst),
             expected_launches,
             "evaluation {evaluation} must {} launch the command",
-            if evaluation > crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
+            if evaluation > cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
                 "NOT"
             } else {
                 "still"
@@ -6495,16 +6592,16 @@ async fn repeated_infrastructure_failure_stops_being_executed_at_the_bound() {
     assert!(!last[0].passed, "a suppression is not a pass");
     assert_eq!(
         last[0].suppressed_after,
-        Some(crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND)
+        Some(cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND)
     );
     assert!(!last[0].is_genuine_failure(), "and it is not a red either");
 
     let listed =
-        crate::execution::cache::list_check_results(db.clone(), "project-a", "commit-test")
+        cairn_core::execution::cache::list_check_results(db.clone(), "project-a", "commit-test")
             .unwrap();
     assert!(
         listed.iter().any(|entry| {
-            entry.infra_failure_streak == crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND
+            entry.infra_failure_streak == cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND
         }),
         "the re-stamped result must retain the bounded infrastructure streak"
     );
@@ -6516,12 +6613,12 @@ async fn concurrent_submissions_admit_the_item_to_only_one_batch() {
     let plans = vec![(plan("rust", "cargo test"), "ih-rust".to_string())];
     let launches = Arc::new(AtomicUsize::new(0));
 
-    for _ in 1..crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
+    for _ in 1..cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
         evaluate_infra_suite(&db, &plans, "commit-test", &launches).await;
     }
     assert_eq!(
         launches.load(Ordering::SeqCst),
-        (crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND - 1) as usize
+        (cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND - 1) as usize
     );
 
     let item = PlannedCheckBatchItem {
@@ -6570,8 +6667,8 @@ async fn concurrent_submissions_admit_the_item_to_only_one_batch() {
 async fn a_genuine_verdict_restores_execution() {
     let db = cache_db().await;
     // WHY: A retry is counted on admission; recording failures alone leaves the streak at one.
-    for _ in 0..crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
-        let _ = crate::execution::cache::claim_check_execution(
+    for _ in 0..cairn_core::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
+        let _ = cairn_core::execution::cache::claim_check_execution(
             db.clone(),
             "project-a",
             "rust",
@@ -6715,7 +6812,7 @@ async fn abandoning_a_running_miss_stores_nothing() {
     task.abort();
     let _ = task.await;
     assert!(
-        crate::execution::cache::list_check_results(db, "project-a", "tree-cancelled")
+        cairn_core::execution::cache::list_check_results(db, "project-a", "tree-cancelled")
             .unwrap()
             .is_empty()
     );
@@ -6761,7 +6858,8 @@ async fn cache_miss_runs_then_stores() {
             .is_none(),
         "a failed verdict is stored for visibility but is not reusable"
     );
-    let stored = crate::execution::cache::list_check_results(db, "project-a", "tree-b").unwrap();
+    let stored =
+        cairn_core::execution::cache::list_check_results(db, "project-a", "tree-b").unwrap();
     assert_eq!(stored.len(), 1, "a miss stores exactly one visible result");
     let stored = &stored[0];
     assert_eq!(stored.input_hash, "ih-b");
@@ -6810,7 +6908,8 @@ async fn cache_miss_persists_structured_results() {
     assert_eq!(parsed.failed, 2);
 
     let stored =
-        crate::execution::cache::list_check_results(db, "project-a", "tree-structured").unwrap();
+        cairn_core::execution::cache::list_check_results(db, "project-a", "tree-structured")
+            .unwrap();
     let stored = &stored[0];
     let json = stored
         .target_results_json
@@ -6825,7 +6924,7 @@ async fn cache_miss_persists_structured_results() {
 async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_running_it() {
     for (fix_commit, fix_tree) in [("commit-h2", "tree-h2"), ("commit-fix", "tree-fix")] {
         let db = cache_db().await;
-        let registry = Arc::new(crate::execution::lane_claims::LaneClaims::default());
+        let registry = Arc::new(cairn_core::execution::lane_claims::LaneClaims::default());
         let keyed = vec![(
             plan("migrations", "bun run check:migrations"),
             "IH2".to_string(),
@@ -6849,7 +6948,7 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
         observation.commit_sha = "commit-h2".into();
         observation.governing_revision = ConfigRevision::InTreeCommit("commit-h2".into());
         observation.tree_hash = "tree-h2".into();
-        observation.sealed_coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+        observation.sealed_coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
             "commit-h2",
             ConfigRevision::InTreeCommit(("commit-h2").into()),
             "tree-h2",
@@ -6922,13 +7021,13 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
             outcomes[0].output_tail
         );
 
-        let row = crate::execution::cache::get_check_result_observation(
+        let row = cairn_core::execution::cache::get_check_result_observation(
             db,
             "project-a",
             fix_commit,
             "migrations",
             &environment,
-            crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+            cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
             None,
             None,
             Some(1),
@@ -6947,7 +7046,7 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
 #[serial_test::serial]
 async fn a_fold_runs_the_lane_another_wave_left_without_a_verdict() {
     let db = cache_db().await;
-    let registry = Arc::new(crate::execution::lane_claims::LaneClaims::default());
+    let registry = Arc::new(cairn_core::execution::lane_claims::LaneClaims::default());
     let keyed = vec![(
         plan("migrations", "bun run check:migrations"),
         "IH2".to_string(),
@@ -7028,7 +7127,8 @@ async fn miss_classifies_and_persists_timeout_spawn_and_signal() {
     assert!(results.iter().all(|o| !o.passed));
 
     let stored =
-        crate::execution::cache::list_check_results(db.clone(), "project-a", "tree-cls").unwrap();
+        cairn_core::execution::cache::list_check_results(db.clone(), "project-a", "tree-cls")
+            .unwrap();
     let kind_of = |name: &str| {
         stored
             .iter()
@@ -7340,22 +7440,24 @@ async fn isolated_misses_run_concurrently() {
 #[test]
 fn active_build_service_failure_preflights_without_relabeling_spawn_outcomes() {
     let config_fingerprint = "active-config".to_string();
-    let snapshot = crate::orchestrator::build_services::BuildServiceDiagnosticSnapshot {
-        name: "sccache".to_string(),
-        configured: true,
-        enabled: true,
-        supervised_child: false,
-        config_fingerprint: Some(config_fingerprint.clone()),
-        state_dir: None,
-        error_log_tail: Some("historical log entry".to_string()),
-        runtime: crate::orchestrator::build_services::BuildServiceRuntimeDiagnostic {
-            current_failure: Some(
-                "sccache: error: Address already in use (os error 48)".to_string(),
-            ),
-            failure_config: Some(config_fingerprint),
-            ..Default::default()
-        },
-    };
+    let snapshot =
+        cairn_core::internal::orchestrator::build_services::BuildServiceDiagnosticSnapshot {
+            name: "sccache".to_string(),
+            configured: true,
+            enabled: true,
+            supervised_child: false,
+            config_fingerprint: Some(config_fingerprint.clone()),
+            state_dir: None,
+            error_log_tail: Some("historical log entry".to_string()),
+            runtime:
+                cairn_core::internal::orchestrator::build_services::BuildServiceRuntimeDiagnostic {
+                    current_failure: Some(
+                        "sccache: error: Address already in use (os error 48)".to_string(),
+                    ),
+                    failure_config: Some(config_fingerprint),
+                    ..Default::default()
+                },
+        };
     assert_eq!(
         active_build_service_failure(&snapshot).as_deref(),
         Some("sccache port conflict: sccache: error: Address already in use (os error 48)")
@@ -7492,7 +7594,7 @@ async fn workspace_contract_seals_one_snapshot_and_recovery_never_uses_head_or_c
 #[test]
 fn retained_recording_requires_known_immutable_governing_revision() {
     use cairn_config::project_source::ConfigRevision;
-    let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+    let coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
         "code",
         ConfigRevision::InTreeCommit("definition".into()),
         "tree",
@@ -7528,14 +7630,18 @@ fn retained_recording_requires_known_immutable_governing_revision() {
 #[test]
 fn a_cancelled_run_carries_its_cause_to_the_reply() {
     use cairn_fleet::execution_lifetime::CancelCause;
-    let reply = super::manual::manual_configured_check_result(
+    let reply = cairn_core::execution::checks::manual::manual_configured_check_result(
         "rust-tests",
         "cairn",
         "commit".into(),
         "tree".into(),
         "inputs".into(),
         Some("bun run test:rust"),
-        super::record_cancelled_check("job", "rust-tests", CancelCause::OperatorRetracted),
+        cairn_core::execution::checks::planning::record_cancelled_check(
+            "job",
+            "rust-tests",
+            CancelCause::OperatorRetracted,
+        ),
     );
     assert_eq!(
         reply
@@ -7787,4 +7893,186 @@ async fn a_pass_recorded_before_fixers_were_judged_is_not_reused() {
     };
     assert!(!runs(&before), "the old pass is reusable under its own key");
     assert!(runs(&now), "and never answers a fixer keyed by this build");
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_planned_checks_at_commit<F, Fut, N, E>(
+    db: Arc<LocalDb>,
+    project_id: &str,
+    commit: CheckRunCommit<'_>,
+    tree_hash: &str,
+    job_id: &str,
+    plans: &[(CheckPlan, String)],
+    tool_use_id: &str,
+    mode: CheckExecMode,
+    diagnostic_orch: Option<&Orchestrator>,
+    execute: F,
+    notify: N,
+) -> Vec<CheckOutcome>
+where
+    F: Fn(usize, String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
+    E: Into<CheckExecutionFailure>,
+    N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
+{
+    let coordinates = sealed_coordinates(commit, tree_hash, plans);
+    let infra_scopes = head_infra_scopes(plans.len(), job_id, commit.evaluated);
+    run_planned_checks_at_commit_with_coordinates(
+        db,
+        project_id,
+        commit,
+        tree_hash,
+        job_id,
+        plans,
+        &coordinates,
+        &infra_scopes,
+        tool_use_id,
+        mode,
+        diagnostic_orch,
+        execute,
+        notify,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_planned_checks_at_commit_with_env<F, Fut, N, E>(
+    db: Arc<LocalDb>,
+    project_id: &str,
+    commit: CheckRunCommit<'_>,
+    tree_hash: &str,
+    job_id: &str,
+    plans: &[(CheckPlan, String)],
+    tool_use_id: &str,
+    mode: CheckExecMode,
+    diagnostic_orch: Option<&Orchestrator>,
+    effective_env: &[(String, String)],
+    execute: F,
+    notify: N,
+) -> Vec<CheckOutcome>
+where
+    F: Fn(usize, String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
+    E: Into<CheckExecutionFailure>,
+    N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
+{
+    let coordinates = sealed_coordinates(commit, tree_hash, plans);
+    let infra_scopes = head_infra_scopes(plans.len(), job_id, commit.evaluated);
+    run_planned_checks_at_commit_with_env_and_coordinates(
+        db,
+        project_id,
+        commit,
+        tree_hash,
+        job_id,
+        plans,
+        &coordinates,
+        &infra_scopes,
+        tool_use_id,
+        &CheckProducer::new(CheckConsumer::Write, job_id),
+        mode,
+        diagnostic_orch,
+        effective_env,
+        execute,
+        notify,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_planned_checks<F, Fut, N, E>(
+    db: Arc<LocalDb>,
+    project_id: &str,
+    tree_hash: &str,
+    job_id: &str,
+    plans: &[(CheckPlan, String)],
+    tool_use_id: &str,
+    mode: CheckExecMode,
+    diagnostic_orch: Option<&Orchestrator>,
+    execute: F,
+    notify: N,
+) -> Vec<CheckOutcome>
+where
+    F: Fn(usize, String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
+    E: Into<CheckExecutionFailure>,
+    N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
+{
+    let commit = CheckRunCommit {
+        evaluated: tree_hash,
+        governing_revision: &ConfigRevision::InTreeCommit(tree_hash.to_string()),
+    };
+    let coordinates = sealed_coordinates(commit, tree_hash, plans);
+    let infra_scopes = head_infra_scopes(plans.len(), job_id, commit.evaluated);
+    run_planned_checks_at_commit_with_coordinates(
+        db,
+        project_id,
+        commit,
+        tree_hash,
+        job_id,
+        plans,
+        &coordinates,
+        &infra_scopes,
+        tool_use_id,
+        mode,
+        diagnostic_orch,
+        execute,
+        notify,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_planned_checks_at_commit_with_coordinates<F, Fut, N, E>(
+    db: Arc<LocalDb>,
+    project_id: &str,
+    commit: CheckRunCommit<'_>,
+    tree_hash: &str,
+    job_id: &str,
+    plans: &[(CheckPlan, String)],
+    sealed_coordinates: &[cairn_core::execution::cache::SealedCheckCoordinate],
+    infra_scopes: &[InfraScopes],
+    tool_use_id: &str,
+    mode: CheckExecMode,
+    diagnostic_orch: Option<&Orchestrator>,
+    execute: F,
+    notify: N,
+) -> Vec<CheckOutcome>
+where
+    F: Fn(usize, String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
+    E: Into<CheckExecutionFailure>,
+    N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
+{
+    run_planned_checks_with_board(
+        db,
+        project_id,
+        commit,
+        tree_hash,
+        job_id,
+        plans,
+        sealed_coordinates,
+        infra_scopes,
+        tool_use_id,
+        &CheckProducer::new(CheckConsumer::Write, job_id),
+        mode,
+        diagnostic_orch,
+        None,
+        &[],
+        false,
+        execute,
+        notify,
+    )
+    .await
+}
+
+fn current_check_environment_fingerprint() -> String {
+    check_environment_fingerprint(Vec::new())
+}
+
+fn check_resource_identity(name: &str, check: &CheckCommand) -> CommandResourceIdentity {
+    resource_identity(&CheckResourceIdentityInput::Configured {
+        name: name.to_string(),
+        check: check.clone(),
+        memory_class: MemoryClass::Heavy,
+    })
 }
