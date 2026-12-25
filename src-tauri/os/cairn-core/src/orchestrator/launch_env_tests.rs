@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cairn_common::auth::launch_canary;
@@ -53,17 +54,20 @@ struct Launched {
     orch: Orchestrator,
     claude: PathBuf,
     codex: PathBuf,
+    work: PathBuf,
     _temp: tempfile::TempDir,
 }
 
 async fn orchestrator() -> Launched {
     let temp = tempfile::tempdir().unwrap();
-    let (claude, codex) = (
+    let (claude, codex, work) = (
         temp.path().join("claude-launch"),
         temp.path().join("codex-launch"),
+        temp.path().join("work"),
     );
     std::fs::create_dir_all(&claude).unwrap();
     std::fs::create_dir_all(&codex).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
     let managed = cairn_models::managed::testing::tools_planted(
         &temp.path().join("managed"),
         &stand_in(&claude),
@@ -86,6 +90,7 @@ async fn orchestrator() -> Launched {
         orch,
         claude,
         codex,
+        work,
         _temp: temp,
     }
 }
@@ -102,10 +107,14 @@ async fn seed_run(orch: &Orchestrator, run_id: &str, session_id: &str) {
         .unwrap();
 }
 
-async fn launch(orch: &Orchestrator, backend: &'static str, ephemeral: bool) -> String {
+type Start = JoinHandle<Result<(), String>>;
+
+async fn launch(launched: &Launched, backend: &'static str, ephemeral: bool) -> (String, Start) {
+    let orch = &launched.orch;
     let (run_id, session_id) = (format!("run-{backend}"), format!("session-{backend}"));
     seed_run(orch, &run_id, &session_id).await;
     let mut launch_config = config(&run_id, &session_id, "sonnet", ephemeral);
+    launch_config.working_dir = launched.work.display().to_string();
     if backend == "codex" {
         launch_config.model = Some(crate::models::Model::new("gpt-coverage"));
     }
@@ -125,21 +134,35 @@ async fn launch(orch: &Orchestrator, backend: &'static str, ephemeral: bool) -> 
     launch_config.mcp_bearer = Some(bearer);
     let launch_orch = orch.clone();
     let runtime = tokio::runtime::Handle::current();
-    std::thread::spawn(move || {
+    let start = std::thread::spawn(move || {
         let _entered = runtime.enter();
-        let _ = launch::start_session(
+        launch::start_session(
             &launch_orch,
             backend,
             backend_for_name(Some(backend)).as_ref(),
             launch_config,
-        );
+        )
     });
-    bearer_value
+    (bearer_value, start)
 }
 
-async fn recorded(dir: &Path) -> (String, String) {
+async fn recorded(dir: &Path, start: Start) -> (String, String) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !dir.join("env").is_file() {
+    let mut start = Some(start);
+    loop {
+        // WHY: The stand-in exits without a handshake, so a start may fail after a good recording; settle the start before looking for one.
+        let settled = start.take_if(|start| start.is_finished());
+        if dir.join("env").is_file() {
+            break;
+        }
+        match settled.map(JoinHandle::join) {
+            Some(Ok(Err(error))) => panic!(
+                "the stand-in in {} never ran: start_session failed: {error}",
+                dir.display()
+            ),
+            Some(Err(panic)) => std::panic::resume_unwind(panic),
+            Some(Ok(Ok(()))) | None => {}
+        }
         assert!(
             Instant::now() < deadline,
             "the stand-in in {} never ran",
@@ -174,8 +197,8 @@ async fn a_claude_session_leader_and_its_shim_carry_no_callback_credential() {
         return;
     }
     let launched = orchestrator().await;
-    let bearer = launch(&launched.orch, "claude", false).await;
-    let (args, env) = recorded(&launched.claude).await;
+    let (bearer, start) = launch(&launched, "claude", false).await;
+    let (args, env) = recorded(&launched.claude, start).await;
     assert!(args.contains("--mcp-config"), "{args}");
     assert_launch_clean(
         "a Claude process",
@@ -195,8 +218,8 @@ async fn a_codex_session_and_its_shim_carry_no_callback_credential() {
         return;
     }
     let launched = orchestrator().await;
-    let bearer = launch(&launched.orch, "codex", false).await;
-    let (args, env) = recorded(&launched.codex).await;
+    let (bearer, start) = launch(&launched, "codex", false).await;
+    let (args, env) = recorded(&launched.codex, start).await;
     assert!(args.contains("mcp_servers.cairn"), "{args}");
     assert_launch_clean(
         "a Codex app-server",
@@ -216,8 +239,8 @@ async fn the_pooled_codex_server_and_its_shim_carry_no_callback_credential() {
         return;
     }
     let launched = orchestrator().await;
-    let _run_bearer = launch(&launched.orch, "codex", true).await;
-    let (args, env) = recorded(&launched.codex).await;
+    let (_run_bearer, start) = launch(&launched, "codex", true).await;
+    let (args, env) = recorded(&launched.codex, start).await;
     assert!(
         env.lines().any(|line| line
             == format!(
