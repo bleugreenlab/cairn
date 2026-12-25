@@ -1018,7 +1018,10 @@ async fn successor_turns(orch: &Orchestrator) -> Vec<(String, Option<String>)> {
         .unwrap()
 }
 
-async fn lose_a_turn_in_flight(orch: &Orchestrator, scripted: &ScriptedAppServer) -> usize {
+async fn lose_a_turn_in_flight(
+    orch: &Orchestrator,
+    scripted: &ScriptedAppServer,
+) -> (usize, String) {
     start_pooled(
         orch,
         cairn_core::internal::backends::codex::pool::AttachmentKind::Session,
@@ -1035,18 +1038,28 @@ async fn lose_a_turn_in_flight(orch: &Orchestrator, scripted: &ScriptedAppServer
     let on_lost_server = scripted.sent_to(0).len();
 
     scripted.streams.lock().unwrap().clear();
-    assert!(eventually(|| orch
-        .process_state
-        .pooled_attachment("run-pool")
-        .is_some_and(
-            |current| current.identity().server_id != lost.server_id
-        )));
+    let sent_to_successors = || {
+        (1..scripted.servers_started())
+            .map(|server| thread_lifecycle(&scripted.sent_to(server)))
+            .collect::<Vec<_>>()
+    };
+    let successor_turn_started = || {
+        sent_to_successors()
+            .iter()
+            .flatten()
+            .any(|(method, _)| method == "turn/start")
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while successor_turns(orch).await.is_empty() && std::time::Instant::now() < deadline {
+    while !successor_turn_started() && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert!(
+        successor_turn_started(),
+        "no successor server was sent a turn: {:?}",
+        sent_to_successors()
+    );
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    on_lost_server
+    (on_lost_server, lost.server_id)
 }
 
 async fn turn_end_reason(orch: &Orchestrator, turn: &str) -> Option<String> {
@@ -1065,7 +1078,7 @@ async fn turn_end_reason(orch: &Orchestrator, turn: &str) -> Option<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_in_flight_on_a_lost_server_continues_warm_on_the_successor() {
     let (orch, _requests, scripted) = pooled_fixture().await;
-    let on_lost_server = lose_a_turn_in_flight(&orch, &scripted).await;
+    let (on_lost_server, lost_server) = lose_a_turn_in_flight(&orch, &scripted).await;
 
     let successors = successor_turns(&orch).await;
     let successor = scripted.sent_to(1);
@@ -1110,6 +1123,11 @@ async fn a_turn_in_flight_on_a_lost_server_continues_warm_on_the_successor() {
         .unwrap()
         .server()
         .clone();
+    assert_ne!(
+        server.id(),
+        lost_server,
+        "the run is attached to the successor server"
+    );
     let stopped = orch.clone();
     tokio::task::spawn_blocking(move || {
         cairn_core::internal::orchestrator::lifecycle::kill_session_with_reason(
