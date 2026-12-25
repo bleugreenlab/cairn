@@ -1318,7 +1318,7 @@ checks:
   # tests assume POSIX paths or LF checkouts, and cairn-sandbox has no Windows
   # implementation, so they were never Windows-clean (cairn/7578).
   windows-tests:
-    command: "bun run test:rust suite -p cairn-procmem -p cairn-common -p cairn-platform --lib --no-fail-fast -- platform::windows:: service::windows_task:: process_identity:: spawn:: env::windows_tests::"
+    command: "bun run test:rust suite -p cairn-procmem -p cairn-common -p cairn-platform --lib --no-fail-fast -- platform::windows:: service::windows_task:: process_identity:: redirection_guard:: spawn:: env::windows_tests::"
     executor:
       os: windows
       requiredToolchains:

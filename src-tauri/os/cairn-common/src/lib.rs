@@ -70,6 +70,7 @@ pub mod process_identity;
 pub mod protocol;
 pub mod query;
 pub mod read;
+pub mod redirection_guard;
 pub mod references;
 pub mod remote_gui;
 pub mod requests;
