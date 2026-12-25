@@ -53,3 +53,4 @@ mod wakes_measures;
 mod wakes_metrics;
 mod web_providers;
 mod workspace_bundle;
+mod write_syntax_warnings;

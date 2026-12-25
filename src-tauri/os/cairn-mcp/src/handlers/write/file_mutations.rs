@@ -200,7 +200,7 @@ pub(super) fn apply_prepared_logical(
     })
 }
 
-fn snapshot_text<'a>(snapshot: &'a LogicalSnapshot, target: &str) -> Option<&'a str> {
+pub(super) fn snapshot_text<'a>(snapshot: &'a LogicalSnapshot, target: &str) -> Option<&'a str> {
     snapshot
         .get(target)
         .and_then(Option::as_deref)

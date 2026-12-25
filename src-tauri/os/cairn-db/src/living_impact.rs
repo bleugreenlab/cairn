@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::storage::{DbResult, LocalDb, RowExt};
 use turso::params;
@@ -180,6 +180,69 @@ pub async fn ranked_adjacent(
     .await
 }
 
+const MAX_SIBLING_READS: i64 = 1024;
+
+const SIBLING_READS: &str = "
+    SELECT a.file_path, a.job_id, MAX(a.created_at) AS read_at
+    FROM jobs j
+    JOIN job_file_activity a ON a.job_id = j.id
+    WHERE j.issue_id = (SELECT issue_id FROM jobs WHERE id = ?1)
+      AND j.id <> ?1 AND a.action = 'read' AND a.created_at > ?2
+    GROUP BY a.file_path, a.job_id
+    ORDER BY read_at DESC, a.file_path, a.job_id
+    LIMIT ?3";
+
+#[derive(Debug, PartialEq)]
+pub struct SiblingRead {
+    pub path: String,
+    pub job_id: String,
+    pub weight: f64,
+}
+
+pub async fn sibling_reads(
+    db: &LocalDb,
+    job_id: &str,
+    now: i64,
+    keep: &(dyn Fn(&str) -> bool + Sync),
+) -> DbResult<Vec<SiblingRead>> {
+    let binds = params![job_id, now.saturating_sub(TTL_SECONDS), MAX_SIBLING_READS];
+    let rows: Vec<(String, String, i64)> = db
+        .read(move |conn| {
+            Box::pin(async move {
+                let mut rows = conn.query(SIBLING_READS, binds).await?;
+                let mut reads = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    reads.push((row.text(0)?, row.text(1)?, row.i64(2)?));
+                }
+                Ok(reads)
+            })
+        })
+        .await?;
+    let mut reads = BTreeMap::<String, SiblingRead>::new();
+    for (path, job_id, read_at) in rows {
+        if !keep(&path) {
+            continue;
+        }
+        let weight = decayed(1.0, read_at, now);
+        reads
+            .entry(path.clone())
+            .and_modify(|read| read.weight = (read.weight + weight).min(MAX_WEIGHT))
+            .or_insert(SiblingRead {
+                path,
+                job_id,
+                weight,
+            });
+    }
+    let mut reads: Vec<_> = reads.into_values().collect();
+    reads.sort_by(|a, b| {
+        b.weight
+            .total_cmp(&a.weight)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    reads.truncate(MAX_RANKED_EDGES);
+    Ok(reads)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +322,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(edges[0].weight, 1.0);
+    }
+
+    #[tokio::test]
+    async fn sibling_reads_stay_in_the_issue_decay_and_are_bounded() {
+        let db = migrated_test_db("living-impact-siblings").await;
+        let now = 2 * TTL_SECONDS;
+        let week_ago = now - HALF_LIFE_SECONDS;
+        let expired = now - TTL_SECONDS;
+        let many = (0..MAX_RANKED_EDGES + 5)
+            .map(|i| format!("('many-{i}','explore','z/{i:03}.rs','read',{expired} + 1)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        db.execute_script(format!(
+            "{TEST_PROJECT_SQL}
+             INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+             VALUES ('one', 'project', 101, 'One', 'active', 1, 1),
+                    ('two', 'project', 102, 'Two', 'active', 1, 1);
+             INSERT INTO jobs (id, issue_id, project_id, status, created_at, updated_at)
+             VALUES ('builder', 'one', 'project', 'running', 1, 1),
+                    ('explore', 'one', 'project', 'complete', 1, 1),
+                    ('planner', 'one', 'project', 'complete', 1, 1),
+                    ('foreign', 'two', 'project', 'complete', 1, 1),
+                    ('loose', NULL, 'project', 'complete', 1, 1),
+                    ('adrift', NULL, 'project', 'complete', 1, 1);
+             INSERT INTO job_file_activity (id, job_id, file_path, action, created_at)
+             VALUES ('1', 'explore', 'both.rs', 'read', {now}),
+                    ('2', 'explore', 'both.rs', 'read', {week_ago}),
+                    ('3', 'planner', 'both.rs', 'read', {week_ago}),
+                    ('4', 'planner', 'old.rs', 'read', {week_ago}),
+                    ('5', 'explore', 'expired.rs', 'read', {expired}),
+                    ('6', 'explore', 'edited.rs', 'edit', {now}),
+                    ('7', 'builder', 'own.rs', 'read', {now}),
+                    ('8', 'foreign', 'foreign.rs', 'read', {now}),
+                    ('9', 'loose', 'loose.rs', 'read', {now}),
+                    ('10', 'explore', 'refused.rs', 'read', {now}),
+                    {many};"
+        ))
+        .await
+        .unwrap();
+
+        let reads = sibling_reads(&db, "builder", now, &|path| path != "refused.rs")
+            .await
+            .unwrap();
+        assert_eq!(reads.len(), MAX_RANKED_EDGES);
+        assert_eq!(
+            reads[0],
+            SiblingRead {
+                path: "both.rs".into(),
+                job_id: "explore".into(),
+                weight: 1.5
+            }
+        );
+        assert_eq!((reads[1].path.as_str(), reads[1].weight), ("old.rs", 0.5));
+        assert!(reads[2..].iter().all(|read| read.path.starts_with("z/")));
+        assert_eq!(
+            sibling_reads(&db, "adrift", now, &|_| true).await.unwrap(),
+            [],
+            "jobs without an issue have no siblings"
+        );
+
+        let plan = query_plan(
+            &db,
+            SIBLING_READS,
+            vec![
+                turso::Value::Text("builder".into()),
+                turso::Value::Integer(0),
+                turso::Value::Integer(MAX_SIBLING_READS),
+            ],
+        )
+        .await;
+        assert!(plan.contains("idx_jobs_issue_id"), "{plan}");
+        assert!(plan.contains("idx_job_file_activity_job"), "{plan}");
     }
 
     #[tokio::test]

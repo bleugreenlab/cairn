@@ -5,6 +5,7 @@ mod logical_snapshot;
 pub(crate) mod outcome;
 mod preview;
 mod scratch;
+mod syntax;
 use cairn_core::internal::callback::write_replay as replay;
 use cairn_core::internal::callback::write_report as types;
 mod workspace_store;
@@ -2630,6 +2631,7 @@ async fn handle_write_attempt(
             }
             expected_scratch_seq = scratch.head_seq();
         }
+        let syntax_baselines = syntax::baselines(&payload.changes, &logical_snapshot);
         let mut applied: Vec<AppliedChange> = Vec::new();
         let mut failures: Vec<ChangeFailure> = Vec::new();
         let mut uncommitted: Vec<types::UnsettledChange> = Vec::new();
@@ -3077,6 +3079,7 @@ async fn handle_write_attempt(
             }
         }
 
+        syntax::note_introduced_errors(&mut applied, &syntax_baselines, &logical_snapshot);
         cairn_core::internal::execution::placement::filing::finish().await;
         for change in &mut applied {
             change.summary =

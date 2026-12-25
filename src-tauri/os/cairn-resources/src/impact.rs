@@ -240,7 +240,16 @@ pub(super) async fn read_project_impact(
     } else {
         Some(project_change(orch, request, project, &project_id, query.to.as_deref()).await?)
     };
-    answer(orch, request, db, (project, &project_id), query, change).await
+    answer(
+        orch,
+        request,
+        db,
+        (project, &project_id),
+        query,
+        change,
+        None,
+    )
+    .await
 }
 
 async fn project_change(
@@ -345,6 +354,7 @@ pub(super) async fn read_node_impact(
         (project, &project_id),
         query,
         Some(change),
+        Some(&job.id),
     )
     .await
 }
@@ -356,6 +366,7 @@ async fn answer(
     (project, project_id): (&str, &str),
     query: ImpactQuery,
     change: Option<Change>,
+    node_job: Option<&str>,
 ) -> Result<String, String> {
     let adjustments = query.adjustments.clone();
     let json = query.json;
@@ -409,6 +420,7 @@ async fn answer(
                     &graph,
                     &visible,
                     limit,
+                    node_job,
                     &mut answer,
                 )
                 .await?;
@@ -610,12 +622,27 @@ fn exploration_seeds(answer: &Answer) -> Vec<String> {
     }
 }
 
+fn cut_to_limit(files: &mut Vec<ImpactedFile>, limit: usize, sibling_reads: &BTreeSet<String>) {
+    let reserved = sibling_reads.len().min(limit / 4);
+    let (mut kept, mut others) = (0, 0);
+    files.retain(|file| {
+        let sibling = sibling_reads.contains(&file.path);
+        if kept == limit || (!sibling && others == limit - reserved) {
+            return false;
+        }
+        kept += 1;
+        others += usize::from(!sibling);
+        true
+    });
+}
+
 async fn enrich(
     db: &LocalDb,
     (project, project_id): (&str, &str),
     graph: &cairn_impact::ImpactGraph,
     visible: &(dyn Fn(&str) -> bool + Sync),
     limit: usize,
+    node_job: Option<&str>,
     answer: &mut Answer,
 ) -> Result<(), String> {
     let now = chrono::Utc::now().timestamp();
@@ -644,12 +671,39 @@ async fn enrich(
             support.insert(target, (from, edge.weight));
         }
     }
-    for (path, (from, weight)) in support {
+    let mut gaps: Vec<_> = support
+        .into_iter()
+        .map(|(path, (from, weight))| (path, Some(from), None, weight))
+        .collect();
+    let mut sibling_reads = BTreeSet::new();
+    if let Some(job) = node_job {
+        let keep = |path: &str| {
+            visible(path)
+                && graph.contains_code(path)
+                && !answer.deleted.contains(path)
+                && !answer.seeds.iter().any(|seed| seed == path)
+        };
+        let mut readers = BTreeMap::<String, Option<String>>::new();
+        for read in cairn_db::living_impact::sibling_reads(db, job, now, &keep)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            if !readers.contains_key(&read.job_id) {
+                let uri = cairn_db::lineage::home_uri_for_job(db, &read.job_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                readers.insert(read.job_id.clone(), uri);
+            }
+            sibling_reads.insert(read.path.clone());
+            gaps.push((read.path, None, readers[&read.job_id].clone(), read.weight));
+        }
+    }
+    for (path, from, via, weight) in gaps {
         let gain = 0.15 * baseline * weight / (1.0 + weight);
         let reason = Reason {
             kind: ReasonKind::GapFill,
-            from: Some(from),
-            via: None,
+            from,
+            via,
         };
         if let Some(file) = answer.files.iter_mut().find(|file| file.path == path) {
             file.score += gain;
@@ -668,7 +722,7 @@ async fn enrich(
             .total_cmp(&a.score)
             .then_with(|| a.path.cmp(&b.path))
     });
-    answer.files.truncate(limit);
+    cut_to_limit(&mut answer.files, limit, &sibling_reads);
 
     let mut symbols = BTreeMap::<String, f64>::new();
     for file in &answer.files {
@@ -909,6 +963,12 @@ fn render(answer: &Answer) -> String {
                     return match &reason.from {
                         Some(path) => format!("{}: `{symbol}` from `{path}`", reason.kind.label()),
                         None => format!("{}: `{symbol}`", reason.kind.label()),
+                    };
+                }
+                if let (ReasonKind::GapFill, None) = (reason.kind, &reason.from) {
+                    return match &reason.via {
+                        Some(reader) => format!("read by `{reader}`"),
+                        None => "read by another job on this issue".to_string(),
                     };
                 }
                 let via = reason
