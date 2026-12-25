@@ -1,6 +1,5 @@
 use super::repair;
 use super::TurnToolCall;
-use crate::backends::SessionConfig;
 use crate::callback::dispatch_types::DispatchOutput;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::run_db_blocking;
@@ -88,7 +87,7 @@ pub(super) fn prepare_tool_call(
 
 pub(super) fn execute_tool_call(
     orch: &Orchestrator,
-    config: &SessionConfig,
+    (working_dir, run_id): (&str, &str),
     tool_call: &TurnToolCall,
     suspected_truncated: bool,
 ) -> Result<(DispatchOutput, bool), String> {
@@ -108,35 +107,42 @@ pub(super) fn execute_tool_call(
         }
         PreparedCall::Reject(output) => return Ok((output, true)),
     };
-    let request = model_callback_request(
-        &config.working_dir,
-        &config.run_id,
-        tool_call,
-        tool_name,
-        payload,
-    );
-    let collapse_envelope = matches!(request.tool.as_str(), "read_batch" | "search" | "run");
-    let sent_js = collapse_envelope && request.payload.get("js").is_some();
+    let request = model_callback_request(working_dir, run_id, tool_call, tool_name, payload);
+    let tool = request.tool.clone();
+    let sent_js =
+        matches!(tool.as_str(), "read_batch" | "run") && request.payload.get("js").is_some();
     let observed =
         run_db_blocking(
             || async move { Ok(orch.callbacks().dispatch_tool(orch, &request).await) },
         )?;
     // WHY: Extracting only text from the sanitized envelope cannot reintroduce unsanitized content.
     let mut output = observed.into_inner();
-    let mut is_error = false;
-    if collapse_envelope {
-        (output.content, is_error) = text_only_result(output.content, sent_js);
-    }
+    let (content, failed) = text_only_result(&tool, output.content, sent_js);
+    output.content = content;
+    let is_error = failed || output.refusal.is_some();
     Ok((output, is_error))
 }
 
 // WHY: a replayed cell is known only by its answer, since its call carries `from`, not `js`.
-pub(super) fn text_only_result(content: String, sent_js: bool) -> (String, bool) {
-    let is_cell = serde_json::from_str::<cairn_common::js_call::CellEnvelope>(&content).is_ok();
+// WHY: What counts as an error matches `cairn-mcp-server`, so failure rates compare across providers.
+pub(super) fn text_only_result(tool: &str, content: String, sent_js: bool) -> (String, bool) {
+    let is_cell = matches!(tool, "read_batch" | "run")
+        && serde_json::from_str::<cairn_common::js_call::CellEnvelope>(&content).is_ok();
     if sent_js || is_cell {
-        text_only_cell_result(content)
-    } else {
-        (collapse_envelope_text(content), false)
+        return text_only_cell_result(content);
+    }
+    let failed = match tool {
+        "write" => cairn_common::delivery::change_result_text(&content).is_error,
+        "search" => {
+            serde_json::from_str::<cairn_common::read::ReadBatchEnvelope>(&content).is_err()
+        }
+        "run" => serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&content)
+            .is_ok_and(|envelope| envelope.is_error()),
+        _ => false,
+    };
+    match tool {
+        "read_batch" | "search" | "run" => (collapse_envelope_text(content), failed),
+        _ => (content, failed),
     }
 }
 

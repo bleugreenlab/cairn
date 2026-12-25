@@ -570,7 +570,8 @@ async fn serve_tool(
     let execute = async {
         match js {
             Some((profile, source)) => {
-                off_frame(|| js::execute_js_cell(orch, &checked, profile, source)).await
+                let cell = off_frame(|| js::execute_js_cell(orch, &checked, profile, source));
+                (cell.await, None)
             }
             None => execute_tool(orch, &checked, shape_notes).await,
         }
@@ -593,12 +594,12 @@ async fn serve_tool(
             ),
         )
     });
-    let (content, reminders) = match &final_delivery {
+    let ((content, refusal), reminders) = match &final_delivery {
         Some(slot) => {
-            let content = slot.scope(execute).await;
-            slot.claim(orch, final_structure_bytes(&request.tool, &content))
+            let answer = slot.scope(execute).await;
+            slot.claim(orch, final_structure_bytes(&request.tool, &answer.0))
                 .await;
-            (content, slot.take_reminders().await)
+            (answer, slot.take_reminders().await)
         }
         None => (execute.await, Vec::new()),
     };
@@ -614,7 +615,7 @@ async fn serve_tool(
         DispatchOutput {
             content,
             reminders,
-            refusal: None,
+            refusal,
         },
         Crossing::FinalResponse,
     );
@@ -1089,9 +1090,9 @@ async fn execute_tool(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     checked: &CheckedInvocation<'_, cairn_core::internal::callback::types::McpCallbackRequest>,
     notes: Vec<cairn_common::call_shape::Note>,
-) -> String {
+) -> (String, Option<cairn_common::protocol::RefusalClass>) {
     let request = checked.request();
-    match request.tool.as_str() {
+    let content = match request.tool.as_str() {
         // WHY: type-erased so the write subtree's `Send` proof happens once; its concrete
         // type overflowed the trait solver's recursion limit on Windows.
         "write" if request.api_client().is_some() => {
@@ -1105,10 +1106,13 @@ async fn execute_tool(
             crate::handlers::write::attach_adjustments(write.await, &notes)
         }
         "read" => off_frame(|| crate::handlers::read::handle_read_file(orch, request)).await,
-        "read_batch" => noted_read(
-            off_frame(|| crate::handlers::read::handle_read_batch(orch, request)).await,
-            &notes,
-        ),
+        // WHY: a read refuses in bare text, which no carrier can tell from a result.
+        "read_batch" => {
+            use crate::handlers::read::{batch::answer_read_batch, read_budget_for};
+            let budget = read_budget_for(orch, request);
+            let answer = off_frame(|| answer_read_batch(orch, request, budget)).await;
+            return (noted_read(answer.content, &notes), answer.refusal);
+        }
 
         "search" => noted_read(
             off_frame(|| crate::handlers::search_verb::handle_search(orch, request)).await,
@@ -1137,7 +1141,8 @@ async fn execute_tool(
         }
 
         _ => format!("Unknown tool: {}", request.tool),
-    }
+    };
+    (content, None)
 }
 
 pub(crate) fn hash_content(content: &str) -> u64 {

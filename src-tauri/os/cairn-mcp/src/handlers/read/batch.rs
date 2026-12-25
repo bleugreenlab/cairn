@@ -1,3 +1,4 @@
+use cairn_common::protocol::RefusalClass;
 use cairn_common::query::{encode_query_params, split_target_query, QueryParam};
 use cairn_common::read::{NaturalUnit, ReadBatchEnvelope, ReadSegment, SegmentKind, SegmentMeta};
 use cairn_core::internal::callback::read_policy::{is_cairn_resource_target, target_refusal};
@@ -15,6 +16,27 @@ struct ReadBatchPayload {
     paths: Vec<String>,
     #[serde(default)]
     include_bodies: bool,
+}
+
+pub(crate) struct ReadAnswer {
+    pub(crate) content: String,
+    pub(crate) refusal: Option<RefusalClass>,
+}
+
+impl ReadAnswer {
+    fn served(content: String) -> Self {
+        Self {
+            content,
+            refusal: None,
+        }
+    }
+
+    fn refused(content: String, class: RefusalClass) -> Self {
+        Self {
+            content,
+            refusal: Some(class),
+        }
+    }
 }
 
 pub async fn handle_read_batch(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
@@ -39,13 +61,29 @@ pub async fn read_batch(
     request: &McpCallbackRequest,
     budget: view::ReadBudget,
 ) -> String {
-    let payload: ReadBatchPayload = match crate::handlers::parse_payload(request) {
-        Ok(payload) => payload,
-        Err(error) => return error,
-    };
-    if payload.paths.is_empty() {
-        return "read requires a non-empty `paths` array, `js`, or `from`.".to_string();
+    answer_read_batch(orch, request, budget).await.content
+}
+
+fn parse_read(request: &McpCallbackRequest) -> Result<ReadBatchPayload, String> {
+    if let Some(refusal) = cairn_common::call_shape::unread_string("read", &request.payload) {
+        return Err(refusal);
     }
+    let payload: ReadBatchPayload = crate::handlers::parse_payload(request)?;
+    if payload.paths.is_empty() {
+        return Err("read requires a non-empty `paths` array, `js`, or `from`.".to_string());
+    }
+    Ok(payload)
+}
+
+pub(crate) async fn answer_read_batch(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    budget: view::ReadBudget,
+) -> ReadAnswer {
+    let payload = match parse_read(request) {
+        Ok(payload) => payload,
+        Err(refusal) => return ReadAnswer::refused(refusal, RefusalClass::InvalidRequest),
+    };
 
     let options = ReadOptions {
         budget,
@@ -53,12 +91,12 @@ pub async fn read_batch(
         fence_ask: FenceAsk::Ask,
     };
     match compose_read(orch, request, &payload.paths, options).await {
-        Composed::Envelope(envelope) => serde_json::to_string(&envelope)
-            .unwrap_or_else(|error| format!("Failed to serialize read batch: {error}")),
-        Composed::Suspended(message)
-        | Composed::Declined {
-            reason: message, ..
-        } => message,
+        Composed::Envelope(envelope) => ReadAnswer::served(
+            serde_json::to_string(&envelope)
+                .unwrap_or_else(|error| format!("Failed to serialize read batch: {error}")),
+        ),
+        Composed::Suspended(message) => ReadAnswer::served(message),
+        Composed::Declined { reason, .. } => ReadAnswer::refused(reason, RefusalClass::OutOfScope),
     }
 }
 

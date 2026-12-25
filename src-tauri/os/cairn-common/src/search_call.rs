@@ -269,7 +269,8 @@ pub fn parse_search_call(input: &Value) -> Result<Vec<Result<SearchItem, String>
             Ok(items.iter().map(parse_search_item).collect())
         }
         Some(item @ Value::Object(_)) => Ok(vec![parse_search_item(item)]),
-        Some(_) => Err(NEEDS_ITEMS.into()),
+        Some(_) => Err(crate::call_shape::unread_string("search", &input)
+            .unwrap_or_else(|| NEEDS_ITEMS.into())),
         None => {
             let bare: Map<String, Value> = input
                 .as_object()

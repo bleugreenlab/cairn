@@ -33,6 +33,13 @@ pub async fn handle_search(orch: &Orchestrator, request: &McpCallbackRequest) ->
         Ok(items) => items,
         Err(refusal) => return refusal,
     };
+    if items.iter().all(Result::is_err) {
+        let refusals = items.into_iter().enumerate();
+        return refusals
+            .filter_map(|(index, item)| Some(format!("items[{index}]: {}", item.err()?)))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     let call = SearchCall {
         carrier: Carrier::Search,
         batch_size: items.len(),

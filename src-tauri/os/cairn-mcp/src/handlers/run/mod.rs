@@ -2408,6 +2408,9 @@ async fn handle_normalized_run(
     nested: Option<&NestedCall>,
 ) -> String {
     let arrival = tokio::time::Instant::now();
+    if let Some(refusal) = cairn_common::call_shape::unread_string("run", &request.payload) {
+        return run_input_refusal(refusal);
+    }
     let mut payload: RunPayload = match super::parse_payload(request) {
         Ok(payload) => payload,
         Err(error) => return run_input_refusal(error),

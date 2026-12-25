@@ -69,20 +69,22 @@ fn native_cells_preserve_completion_status_when_projecting_text() {
         };
         let raw = serde_json::to_string(&cell).unwrap();
         for sent_js in [true, false] {
-            assert_eq!(
-                text_only_result(raw.clone(), sent_js),
-                ("emitted text".into(), js_failed),
-                "a replayed cell sends no js of its own"
-            );
+            for tool in ["read_batch", "run"] {
+                assert_eq!(
+                    text_only_result(tool, raw.clone(), sent_js),
+                    ("emitted text".into(), js_failed),
+                    "a replayed cell sends no js of its own"
+                );
+            }
         }
     }
     assert_eq!(
-        text_only_result("refused".into(), true),
+        text_only_result("run", "refused".into(), true),
         ("refused".into(), true)
     );
     let batch = cairn_common::read::RunBatchEnvelope::text("ok".into());
     assert_eq!(
-        text_only_result(serde_json::to_string(&batch).unwrap(), false),
+        text_only_result("run", serde_json::to_string(&batch).unwrap(), false),
         ("ok".into(), false)
     );
 }

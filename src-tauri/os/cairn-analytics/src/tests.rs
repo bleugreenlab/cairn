@@ -438,6 +438,73 @@ async fn live_tool_maintenance_sets_result_timestamp() {
     assert_eq!(row, (1, Some(92009)));
 }
 
+#[tokio::test]
+async fn a_repaired_call_keeps_what_was_wrong_with_it() {
+    let db = fixture_db().await;
+    let healed =
+        r#"[{"target":"file:a.js","mode":"patch","payload":{"old_string":"a","new_string":"b"}]"#;
+    let uses = serde_json::json!([
+        {"id": "healed", "name": "mcp__cairn__write", "input": {"changes": healed}},
+        {"id": "unwrapped", "name": "mcp__cairn__read", "input": {"paths": "[\"file:a.js\"]"}},
+        {"id": "unparsed", "name": "mcp__cairn__run", "input": {"commands": "[{\"command\": \"ls"}},
+        {"id": "plain", "name": "mcp__cairn__read", "input": {"paths": ["file:a.js"]}},
+    ]);
+    let data = serde_json::json!({"eventType": "assistant", "isError": false, "toolUses": uses})
+        .to_string();
+    db.execute_script(format!(
+        "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at)
+         VALUES ('repair-a', 'run-claude', 'sess-claude', 900, 95000, 'assistant', '{data}', 95000);"
+    ))
+    .await
+    .unwrap();
+    let recorded = || async {
+        db.query_all(
+            "SELECT tool_use_id, call_repairs FROM tool_invocations
+             WHERE event_id = 'repair-a' ORDER BY tool_use_id",
+            (),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .unwrap()
+    };
+    let expected = [
+        ("healed", Some("closers_inserted:changes")),
+        ("plain", None),
+        ("unparsed", Some("unparsed:commands")),
+        ("unwrapped", Some("unwrapped:paths")),
+    ]
+    .map(|(id, codes)| (id.to_string(), codes.map(str::to_string)));
+
+    backfill_tool_invocations(&db).await.unwrap();
+    assert_eq!(recorded().await, expected);
+
+    db.execute(
+        "DELETE FROM tool_invocations WHERE event_id = 'repair-a'",
+        (),
+    )
+    .await
+    .unwrap();
+    let live = data.clone();
+    db.write(move |conn| {
+        let live = live.clone();
+        Box::pin(async move {
+            queries::maintain_rollups_on_insert(
+                conn,
+                "repair-a",
+                "run-claude",
+                95000,
+                "assistant",
+                &live,
+                None,
+            )
+            .await
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(recorded().await, expected);
+}
+
 fn tool_result_data(tool_use_id: &str, text: &str, is_error: bool) -> String {
     serde_json::json!({
         "eventType": "tool_result",

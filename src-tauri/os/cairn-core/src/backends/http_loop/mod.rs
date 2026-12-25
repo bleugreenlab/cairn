@@ -43,6 +43,34 @@ use std::any::Any;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "test-utils")]
+pub fn serve_provider_tool_call_for_test(
+    orch: &Orchestrator,
+    (working_dir, run_id, session_id): (&str, &str, &str),
+    (id, name, arguments): (&str, &str, &str),
+) -> Result<(), String> {
+    let call = TurnToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    };
+    let run_db = &orch.db.local;
+    let calls = std::slice::from_ref(&call);
+    store_assistant_tool_call(
+        orch, run_db, run_id, session_id, None, "", calls, None, None, None, None, "test",
+    )?;
+    let place = host::CallPlace {
+        orch,
+        run_db,
+        working_dir,
+        run_id,
+        session_id,
+        turn_id: None,
+        backend_key: "test",
+    };
+    place.execute_tool(&call, false).map(|_| ())
+}
+
 pub(super) trait HttpUsageExt {
     fn token_counts(&self) -> TokenCounts;
 }

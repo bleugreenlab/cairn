@@ -54,6 +54,7 @@ pub struct ToolInvocation {
     pub(crate) is_error: bool,
     pub(crate) result_ts: Option<i64>,
     pub(crate) failure: Option<ToolFailure>,
+    pub(crate) call_repairs: Option<String>,
 }
 
 impl ToolInvocation {
@@ -119,6 +120,7 @@ pub(crate) fn extract_event_invocations(
         let base = normalize_base(&use_info.name);
         let verb = verb_for(&base).to_string();
         let (scheme, kind, path) = classify(&base, &use_info.input);
+        let call_repairs = call_repairs(&base, &use_info.input);
         out.push(ToolInvocation {
             event_id: event_id.to_string(),
             tool_use_id: use_info.id.clone(),
@@ -132,6 +134,7 @@ pub(crate) fn extract_event_invocations(
             is_error: false,
             result_ts: None,
             failure: None,
+            call_repairs,
         });
     }
     out
@@ -155,6 +158,14 @@ pub(crate) fn tool_result_link(data: &str) -> Option<ToolResultLink> {
         is_error: parsed.is_error,
         failure,
     })
+}
+
+fn call_repairs(base: &str, input: &Value) -> Option<String> {
+    let codes: Vec<String> = cairn_common::call_shape::repairs(base, input)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    (!codes.is_empty()).then(|| codes.join(","))
 }
 
 fn normalize_base(name: &str) -> String {

@@ -1,4 +1,5 @@
 use crate::adjustment::Adjustment;
+use crate::call_shape::{parse_refusal, Container};
 use crate::contract::ChangeMode;
 use serde_json::Value;
 
@@ -315,10 +316,15 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
             errors.push(ChangeValidationError {
                 index: None,
                 field: "changes",
-                message: format!(
-                    "'changes' must be an array of change items; got {}",
-                    json_type_name(changes)
-                ),
+                message: changes
+                    .as_str()
+                    .and_then(|text| parse_refusal("changes", text, Container::Array))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "'changes' must be an array of change items; got {}",
+                            json_type_name(changes)
+                        )
+                    }),
             });
             return errors;
         }
@@ -395,6 +401,24 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
                 None
             }
         };
+
+        if let Some(message) = item_obj
+            .get("payload")
+            .and_then(Value::as_str)
+            .and_then(|text| {
+                parse_refusal(
+                    &format!("changes[{index}].payload"),
+                    text,
+                    Container::Object,
+                )
+            })
+        {
+            errors.push(ChangeValidationError {
+                index: Some(index),
+                field: "payload",
+                message,
+            });
+        }
 
         for message in crate::adjustment::quoted_key_collisions(item, &format!("changes[{index}]"))
         {

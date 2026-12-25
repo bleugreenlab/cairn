@@ -573,8 +573,9 @@ async fn maintain_tool_rollup_event(
             conn.execute(
                 "INSERT OR REPLACE INTO tool_invocations
                     (id, event_id, tool_use_id, run_id, ts, verb, tool_name,
-                     target_scheme, target_kind, target_path, is_error, result_ts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     target_scheme, target_kind, target_path, is_error, result_ts,
+                     call_repairs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     row.id(),
                     row.event_id.as_str(),
@@ -587,7 +588,8 @@ async fn maintain_tool_rollup_event(
                     row.target_kind.as_str(),
                     row.target_path.as_deref(),
                     row.is_error as i64,
-                    row.result_ts
+                    row.result_ts,
+                    row.call_repairs.as_deref()
                 ],
             )
             .await?;
@@ -1625,13 +1627,14 @@ async fn upsert_run_invocations(
                     "INSERT INTO tool_invocations
                         (id, event_id, tool_use_id, run_id, ts, verb, tool_name,
                          target_scheme, target_kind, target_path, is_error, result_ts,
-                         error_excerpt, error_shape)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                         error_excerpt, error_shape, call_repairs)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                      ON CONFLICT(id) DO UPDATE SET
                        is_error = excluded.is_error,
                        result_ts = excluded.result_ts,
                        error_excerpt = excluded.error_excerpt,
-                       error_shape = excluded.error_shape",
+                       error_shape = excluded.error_shape,
+                       call_repairs = excluded.call_repairs",
                     params![
                         row.id(),
                         row.event_id.as_str(),
@@ -1646,7 +1649,8 @@ async fn upsert_run_invocations(
                         row.is_error as i64,
                         row.result_ts,
                         row.error_excerpt(),
-                        row.error_shape()
+                        row.error_shape(),
+                        row.call_repairs.as_deref()
                     ],
                 )
                 .await?;

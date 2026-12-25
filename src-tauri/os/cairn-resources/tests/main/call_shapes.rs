@@ -84,8 +84,8 @@ async fn a_plan_sent_in_each_mistaken_shape_is_written_and_says_so() {
     for (call, said) in [
         (json!({"changes": "foo"}), "got string"),
         (
-            json!({"changes": "[{\"target\": \"cairn:~/plan\", \"mode\": \"create\""}),
-            "got string",
+            json!({"changes": "[{\"target\": \"cairn:~/plan\", \"mode\": \"create"}),
+            "does not parse: EOF while parsing a string at line 1 column",
         ),
         (json!({ "changes": [twice] }), "`title` is given twice"),
         (
@@ -106,20 +106,182 @@ async fn a_plan_sent_in_each_mistaken_shape_is_written_and_says_so() {
 #[tokio::test]
 async fn a_replay_that_completes_a_string_is_put_in_shape_before_it_is_judged() {
     let (_temp, agent) = agent("run-shape-replay").await;
-    let cut = r#"[{"target":"cairn:~/plan","mode":"create","payload":{"title":"T","content":"repaired"}}"#;
+    let cut =
+        r#"[{"target":"cairn:~/plan","mode":"create","payload":{"title":"T","content":"repaired"#;
     let refused = agent.call("write", json!({ "changes": cut })).await;
-    assert!(refused.contains("got string"), "{refused}");
+    assert!(refused.contains("does not parse"), "{refused}");
     assert!(refused.ends_with("Call cairn:~/calls/1."), "{refused}");
     let fixed = agent
         .call(
             "write",
             json!({"from": "cairn:~/calls/1",
-                   "patch": [{"old_string": "\"repaired\"}}", "new_string": "\"repaired\"}}]"}]}),
+                   "patch": [{"old_string": "\"repaired", "new_string": "\"repaired\"}}]"}]}),
         )
         .await;
     assert!(!fixed.contains("\"failures\""), "{fixed}");
     assert_eq!(fixed.matches(ARRAY_NOTE).count(), 1, "{fixed}");
     assert!(agent.plan().await.contains("repaired"));
+}
+
+#[tokio::test]
+async fn a_write_missing_a_closing_brace_is_written_and_says_so() {
+    let (_temp, agent) = agent("run-shape-heal").await;
+    let sent =
+        r#"[{"target":"cairn:~/plan","mode":"create","payload":{"title":"T","content":"healed"}]"#;
+    let reply = agent.call("write", json!({ "changes": sent })).await;
+    assert!(!reply.contains("\"failures\""), "{reply}");
+    assert_eq!(reply.matches("Adjusted:").count(), 1, "{reply}");
+    assert!(reply.contains("missing closing `}`"), "{reply}");
+    assert!(agent.plan().await.contains("healed"));
+}
+
+#[tokio::test]
+async fn a_string_whose_json_stays_broken_says_where_on_every_verb() {
+    let (_temp, agent) = agent("run-shape-broken").await;
+    for (tool, key) in [
+        ("read_batch", "paths"),
+        ("search", "items"),
+        ("write", "changes"),
+        ("run", "commands"),
+    ] {
+        let refused = agent
+            .call(tool, json!({ key: "[\"uri1\"], \"uri2\"]" }))
+            .await;
+        assert!(
+            refused.contains("trailing characters at line 1 column 9")
+                && refused.contains(&format!("Send `{key}` as a JSON array")),
+            "{tool}: {refused}"
+        );
+        let plain = agent.call(tool, json!({ key: "git status" })).await;
+        assert!(
+            plain.contains("got a string") || plain.contains("got string"),
+            "{tool}: {plain}"
+        );
+        assert!(!plain.contains("line 1 column"), "{tool}: {plain}");
+    }
+}
+
+#[tokio::test]
+async fn a_local_models_calls_record_their_repair_and_whether_they_worked() {
+    let run = "run-shape-outcome";
+    let (_temp, agent) = agent(run).await;
+    let healed =
+        r#"[{"target":"cairn:~/plan","mode":"create","payload":{"title":"T","content":"C"}]"#;
+    let missing = r#"[{"target":"file:absent.js","mode":"patch","payload":{"old_string":"a","new_string":"b"}]"#;
+    let modeless = r#"[{"target":"cairn:~/plan","payload":{"content":"C"}]"#;
+    let calls = [
+        (
+            "write",
+            "changes",
+            json!(healed),
+            Some("closers_inserted:changes"),
+            0,
+        ),
+        (
+            "write",
+            "changes",
+            json!(missing),
+            Some("closers_inserted:changes"),
+            1,
+        ),
+        (
+            "write",
+            "changes",
+            json!(modeless),
+            Some("unparsed:changes"),
+            1,
+        ),
+        ("read", "paths", json!(["cairn:~/plan"]), None, 0),
+        (
+            "read",
+            "paths",
+            json!("[\"cairn:~/plan\""),
+            Some("closers_inserted:paths"),
+            0,
+        ),
+        (
+            "read",
+            "paths",
+            json!("[\"cairn:~/plan"),
+            Some("unparsed:paths"),
+            1,
+        ),
+        (
+            "search",
+            "items",
+            json!("[{\"glob\":\"README.md\"]"),
+            Some("closers_inserted:items"),
+            0,
+        ),
+        (
+            "search",
+            "items",
+            json!("[{\"glob\":\"README.md"),
+            Some("unparsed:items"),
+            1,
+        ),
+        (
+            "run",
+            "commands",
+            json!("[{\"command\":\"true"),
+            Some("unparsed:commands"),
+            1,
+        ),
+        (
+            "read",
+            "paths",
+            json!("[42"),
+            Some("closers_inserted:paths"),
+            1,
+        ),
+        ("read", "paths", json!([]), None, 1),
+        (
+            "search",
+            "items",
+            json!("[42"),
+            Some("closers_inserted:items"),
+            1,
+        ),
+        (
+            "run",
+            "commands",
+            json!("[42"),
+            Some("closers_inserted:commands"),
+            1,
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (index, (verb, key, sent, codes, failed)) in calls.into_iter().enumerate() {
+        let id = format!("call-{index:02}");
+        expected.push((id.clone(), codes.map(str::to_string), failed));
+        let (orch, cwd) = (agent.orch.clone(), agent.base.cwd.clone());
+        let arguments = json!({ key: sent }).to_string();
+        tokio::task::spawn_blocking(move || {
+            cairn_core::internal::backends::serve_provider_tool_call_for_test(
+                &orch,
+                (&cwd, run, "session-shape-outcome"),
+                (&id, verb, &arguments),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let recorded = agent
+        .orch
+        .db
+        .local
+        .query_all(
+            "SELECT tool_use_id, call_repairs, is_error FROM tool_invocations ORDER BY tool_use_id",
+            (),
+            |row| {
+                use cairn_db::storage::RowExt;
+                Ok((row.text(0)?, row.opt_text(1)?, row.i64(2)?))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded, expected);
 }
 
 #[tokio::test]

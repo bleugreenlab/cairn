@@ -17,6 +17,42 @@ pub(super) struct CairnEffects<'a, A: WireAdapter> {
     pub context_window: Option<i64>,
 }
 
+pub(super) struct CallPlace<'a> {
+    pub orch: &'a Orchestrator,
+    pub run_db: &'a Arc<LocalDb>,
+    pub working_dir: &'a str,
+    pub run_id: &'a str,
+    pub session_id: &'a str,
+    pub turn_id: Option<&'a str>,
+    pub backend_key: &'a str,
+}
+
+impl CallPlace<'_> {
+    pub(super) fn execute_tool(
+        &self,
+        call: &TurnToolCall,
+        truncated: bool,
+    ) -> Result<ToolDispatch, String> {
+        let place = (self.working_dir, self.run_id);
+        let (result, is_error) = execute_tool_call(self.orch, place, call, truncated)?;
+        if let Some(kind) = self.orch.process_state.take_suspend(self.run_id) {
+            return Ok(ToolDispatch::Suspend(kind));
+        }
+        store_tool_result(
+            self.orch,
+            self.run_db,
+            self.run_id,
+            self.session_id,
+            self.turn_id,
+            &call.id,
+            &result,
+            is_error,
+            self.backend_key,
+        )?;
+        Ok(ToolDispatch::Result(render_tool_result(result)))
+    }
+}
+
 impl<A: WireAdapter> TurnEffects for CairnEffects<'_, A> {
     fn stream_sink(&mut self) -> Box<dyn StreamSink + '_> {
         Box::new(TranscriptSink::new(
@@ -34,22 +70,16 @@ impl<A: WireAdapter> TurnEffects for CairnEffects<'_, A> {
         call: &TurnToolCall,
         truncated: bool,
     ) -> Result<ToolDispatch, String> {
-        let (result, is_error) = execute_tool_call(self.orch, &self.config, call, truncated)?;
-        if let Some(kind) = self.orch.process_state.take_suspend(&self.config.run_id) {
-            return Ok(ToolDispatch::Suspend(kind));
-        }
-        store_tool_result(
-            self.orch,
-            &self.run_db,
-            &self.config.run_id,
-            &self.session_id,
-            self.turn_id.as_deref(),
-            &call.id,
-            &result,
-            is_error,
-            &self.backend_key,
-        )?;
-        Ok(ToolDispatch::Result(render_tool_result(result)))
+        let place = CallPlace {
+            orch: self.orch,
+            run_db: &self.run_db,
+            working_dir: &self.config.working_dir,
+            run_id: &self.config.run_id,
+            session_id: &self.session_id,
+            turn_id: self.turn_id.as_deref(),
+            backend_key: &self.backend_key,
+        };
+        place.execute_tool(call, truncated)
     }
 
     fn explain_error(&self, error: CompletionError) -> String {
