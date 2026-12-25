@@ -1,8 +1,6 @@
 use super::types::*;
 use crate::models::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-#[cfg(test)]
-pub(super) use cairn_attention::wakes::routing::child_attention_message;
 pub fn route_child_attention(
     orch: &Orchestrator,
     _child_issue_id: &str,

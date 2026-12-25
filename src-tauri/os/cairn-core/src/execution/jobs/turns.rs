@@ -243,7 +243,8 @@ pub(crate) fn consecutive_retry_turn_count(
     })
 }
 
-pub(crate) fn claim_retry_successor_if_head_matches(
+#[doc(hidden)]
+pub fn claim_retry_successor_if_head_matches(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     job_id: &str,

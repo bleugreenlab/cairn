@@ -6,7 +6,8 @@ use std::time::Duration;
 use cairn_core_base::storage::LocalDb;
 
 pub const PROVIDER_ADMISSION_PROJECTION: &str = "provider_admission";
-pub(crate) const PROVIDER_ADMISSION_KEY: &str = "runner";
+#[doc(hidden)]
+pub const PROVIDER_ADMISSION_KEY: &str = "runner";
 pub(crate) type ProviderAdmissionCache =
     crate::orchestrator::generation_cache::CadencedCache<EncodedProviderAdmissionSnapshot>;
 

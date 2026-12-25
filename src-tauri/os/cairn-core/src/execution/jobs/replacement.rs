@@ -6,7 +6,8 @@ use cairn_session::agent_process::stream::TranscriptJson as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum ReplacementContinuation {
+#[doc(hidden)]
+pub enum ReplacementContinuation {
     Native {
         #[serde(rename = "conversationId")]
         conversation_id: String,
@@ -36,7 +37,8 @@ impl ReplacementContinuation {
         }
     }
 
-    pub(crate) fn launch_start(
+    #[doc(hidden)]
+    pub fn launch_start(
         self,
         session_id: &str,
         starts_prepared_run: bool,
@@ -246,10 +248,14 @@ pub(crate) async fn install(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) struct ReplacementLaunch {
-    pub(crate) run_id: Option<String>,
-    pub(crate) message: super::speech::ResumeMessage<'static>,
-    pub(crate) continuation: ReplacementContinuation,
+#[doc(hidden)]
+pub struct ReplacementLaunch {
+    #[doc(hidden)]
+    pub run_id: Option<String>,
+    #[doc(hidden)]
+    pub message: super::speech::ResumeMessage<'static>,
+    #[doc(hidden)]
+    pub continuation: ReplacementContinuation,
     pub(crate) recovered: bool,
 }
 
@@ -337,7 +343,8 @@ pub(crate) fn settle_stale_recovery_head(db: &Arc<LocalDb>, job_id: &str) -> Res
     })
 }
 
-pub(crate) fn launch_for_turn(
+#[doc(hidden)]
+pub fn launch_for_turn(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     turn_id: &str,

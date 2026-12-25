@@ -42,7 +42,8 @@ pub mod persistence;
 mod private_lane;
 pub(crate) mod refusal_failover;
 pub(crate) use refusal_failover::handle_provider_refusal;
-pub(crate) mod replacement;
+#[doc(hidden)]
+pub mod replacement;
 pub use private_lane::{
     boot_ramp_active, call_lane_budgets, describe_call_lane, describe_job_launch, describe_lane,
     describe_shortfall, private_lane_budgets, private_lane_budgets_from,

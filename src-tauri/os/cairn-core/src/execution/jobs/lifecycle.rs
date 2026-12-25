@@ -116,7 +116,8 @@ pub enum GoalReactivation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum JobRunnable {
+#[doc(hidden)]
+pub enum JobRunnable {
     Attested,
     Unknown,
 }

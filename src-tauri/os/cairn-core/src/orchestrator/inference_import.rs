@@ -488,7 +488,7 @@ pub async fn preview(
 
 #[cfg(test)]
 mod tests {
-    use super::super::inference_models::tests::FakeHub;
+    use super::super::inference_models::testing::FakeHub;
     use super::super::inference_models::HUGGING_FACE;
     use super::*;
     use cairn_core_base::storage::RowExt;

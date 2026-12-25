@@ -10,12 +10,15 @@ pub mod child_unresumed;
 pub mod common;
 #[doc(hidden)]
 pub mod dead_air;
-mod finalize;
-mod pooled_loss;
+#[doc(hidden)]
+pub mod finalize;
+#[doc(hidden)]
+pub mod pooled_loss;
 #[doc(hidden)]
 pub mod process_lifetime;
 pub mod review_push;
-mod stop;
+#[doc(hidden)]
+pub mod stop;
 mod turn_end_tail;
 #[cfg(test)]
 pub(crate) use turn_end_tail::TailOrder;
@@ -29,8 +32,10 @@ pub use watchdog_recovery::test_hooks;
 pub mod unanswered_calls;
 #[doc(hidden)]
 pub mod unowned_running;
-mod watchdog_notice;
-mod watchdog_recovery;
+#[doc(hidden)]
+pub mod watchdog_notice;
+#[doc(hidden)]
+pub mod watchdog_recovery;
 
 pub use pooled_loss::recover_pooled_sessions;
 
@@ -129,17 +134,22 @@ pub(crate) use unowned_running::{render_unowned_push_body, sweep_unowned_running
 pub(crate) use unowned_running::{
     sweep_unowned_running_in, UnownedSweep, CANDIDATE_SQL as UNOWNED_CANDIDATE_SQL,
 };
-#[cfg(test)]
-pub(crate) use watchdog_notice::{deliver_owed_filer_notices, deliver_owed_filer_notices_at};
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use watchdog_notice::{deliver_owed_filer_notices, deliver_owed_filer_notices_at};
+#[doc(hidden)]
+pub use watchdog_recovery::hand_over_dead_recovery_claims;
 pub(crate) use watchdog_recovery::notify_watchdog_successor_started;
 pub use watchdog_recovery::record_late_callback;
+#[doc(hidden)]
+pub use watchdog_recovery::sweep_give_up_notices;
+pub(crate) use watchdog_recovery::sweep_missing_callbacks;
 pub(crate) use watchdog_recovery::sweep_stranded_watchdog_jobs;
-pub(crate) use watchdog_recovery::{hand_over_dead_recovery_claims, STRANDED_WATCHDOG_LEASE_SQL};
+pub(crate) use watchdog_recovery::STRANDED_WATCHDOG_LEASE_SQL;
 pub(crate) use watchdog_recovery::{
     recover_provider_watchdog, recover_provider_watchdog_at_deadline, ProviderWatchdogRecovery,
     ALREADY_TERMINAL_RECONCILED_REASON,
 };
-pub(crate) use watchdog_recovery::{sweep_give_up_notices, sweep_missing_callbacks};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use finalize::{handle_session_crash, run_digest_reseed_fallback};
@@ -148,8 +158,6 @@ pub use stop::{stop_session_internal, StopReason};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod handoff_followup_tests;
-#[cfg(test)]
-mod watchdog_recovery_tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod reseed_fallback_tests;

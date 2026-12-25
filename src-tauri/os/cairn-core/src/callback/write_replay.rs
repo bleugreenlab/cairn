@@ -1277,7 +1277,8 @@ impl WriteStops {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn enter(
+    #[doc(hidden)]
+    pub fn enter(
         self: &std::sync::Arc<Self>,
         run_id: &str,
         tool_use_id: &str,

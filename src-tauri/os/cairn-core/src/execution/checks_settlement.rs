@@ -131,8 +131,10 @@ pub struct ChecksSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct Retirement {
-    pub(crate) outcome: String,
-    pub(crate) head: Option<String>,
+    #[doc(hidden)]
+    pub outcome: String,
+    #[doc(hidden)]
+    pub head: Option<String>,
 }
 
 impl From<&RetiredNode> for Retirement {
@@ -204,7 +206,8 @@ impl ChecksSnapshot {
         })
     }
 
-    pub(crate) fn settlement_identity(&self) -> String {
+    #[doc(hidden)]
+    pub fn settlement_identity(&self) -> String {
         let mut lanes: Vec<String> = self
             .statuses
             .iter()

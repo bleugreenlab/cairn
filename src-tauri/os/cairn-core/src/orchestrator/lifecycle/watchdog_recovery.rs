@@ -121,7 +121,8 @@ fn await_turn_settled(
     }
 }
 
-pub(super) fn still_owns_recovery_target(
+#[doc(hidden)]
+pub fn still_owns_recovery_target(
     db: Arc<LocalDb>,
     identity: &WatchdogIdentity,
     target: &CurrentRecoveryTarget,
@@ -156,7 +157,8 @@ pub(super) fn still_owns_recovery_target(
     })
 }
 
-pub(super) fn finish_settled_recovery(
+#[doc(hidden)]
+pub fn finish_settled_recovery(
     db: Arc<LocalDb>,
     identity: &WatchdogIdentity,
     target: &CurrentRecoveryTarget,
@@ -250,17 +252,21 @@ fn recovery_claim_is_owned(
     })
 }
 
-pub(super) struct CurrentRecoveryTarget {
+#[doc(hidden)]
+pub struct CurrentRecoveryTarget {
     pub(super) job_id: String,
     pub(super) cairn_turn_id: String,
-    pub(super) turn_state: String,
-    pub(super) job_status: String,
+    #[doc(hidden)]
+    pub turn_state: String,
+    #[doc(hidden)]
+    pub job_status: String,
     pub(super) lease_turn_state: Option<String>,
 }
 
-pub(crate) const ALREADY_TERMINAL_RECONCILED_REASON: &str =
-    "provider_silence_already_terminal_reconciled";
-pub(crate) const TARGET_TURN_COMPLETED_REASON: &str = "target_turn_completed";
+#[doc(hidden)]
+pub const ALREADY_TERMINAL_RECONCILED_REASON: &str = "provider_silence_already_terminal_reconciled";
+#[doc(hidden)]
+pub const TARGET_TURN_COMPLETED_REASON: &str = "target_turn_completed";
 pub(super) const RECOVERY_SUCCESSOR_BUDGET: i64 = 3;
 pub(super) const RECOVERY_SUCCESSOR_WINDOW_SECS: i64 = 30 * 60;
 
@@ -275,7 +281,8 @@ pub(super) const PENDING_RESUME_TRIGGER_SQL: &str = "SELECT 1 WHERE
                )
              LIMIT 1";
 
-pub(crate) fn has_pending_resume_trigger(db: Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
+#[doc(hidden)]
+pub fn has_pending_resume_trigger(db: Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
         db.query_opt(PENDING_RESUME_TRIGGER_SQL, (job_id,), |_| Ok(()))
@@ -375,7 +382,8 @@ fn settle_job_released_by_recovery(
     }
 }
 
-pub(crate) async fn sweep_give_up_notices(orch: &Orchestrator, db: &LocalDb) -> usize {
+#[doc(hidden)]
+pub async fn sweep_give_up_notices(orch: &Orchestrator, db: &LocalDb) -> usize {
     let now = chrono::Utc::now().timestamp();
     match super::watchdog_notice::unready_give_ups(db, now).await {
         Ok(pending) => {
@@ -471,7 +479,7 @@ pub(crate) fn recover_provider_watchdog_at_deadline(
     observed_deadline: Option<i64>,
 ) -> Result<ProviderWatchdogRecovery, String> {
     let recovery = recover_claimed_watchdog_turn(orch, identity, now, observed_deadline);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if let Ok(db) = owning_db_for_identity(orch, identity) {
         test_hooks::reach(&db, test_hooks::Seam::OutcomeRecorded);
     }
@@ -1135,7 +1143,7 @@ fn continue_after_exact_interrupt(
             reason: reason.to_string(),
         });
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     test_hooks::reach(&db, test_hooks::Seam::BeforeSuccessorOwnershipCheck);
     let launch_lock = orch.job_launch_lock(&target.job_id);
     let launch_guard = launch_lock
@@ -1207,13 +1215,15 @@ fn continue_after_exact_interrupt(
 const POOLED_INTERRUPT_EVIDENCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum TerminalEvidence {
+#[doc(hidden)]
+pub enum TerminalEvidence {
     Exact(i64),
     OtherOwner,
     None,
 }
 
-pub(super) fn await_exact_terminal(
+#[doc(hidden)]
+pub fn await_exact_terminal(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     run_id: &str,
@@ -1724,7 +1734,8 @@ fn owning_db_for_identity(
     })
 }
 
-pub(super) fn current_recovery_target(
+#[doc(hidden)]
+pub fn current_recovery_target(
     db: Arc<LocalDb>,
     identity: &WatchdogIdentity,
     claimed_at: i64,
@@ -1820,11 +1831,8 @@ pub(crate) fn sweep_missing_callbacks(orch: &Orchestrator) {
     }
 }
 
-pub(super) fn detect_missing_callback(
-    orch: &Orchestrator,
-    run_id: &str,
-    now: i64,
-) -> Result<(), String> {
+#[doc(hidden)]
+pub fn detect_missing_callback(orch: &Orchestrator, run_id: &str, now: i64) -> Result<(), String> {
     use cairn_session::agent_process::{
         host_calls::CALLBACK_ARRIVAL_BOUND_SECS, process::CallbackArrival,
     };
@@ -2002,7 +2010,8 @@ pub(crate) const STRANDED_WATCHDOG_LEASE_SQL: &str = "w.state = 'terminalized'
                        WHERE latest_run.job_id = j.id
                        ORDER BY latest.updated_at DESC LIMIT 1)";
 
-pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
+#[doc(hidden)]
+pub fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
     const STRANDED_GRACE_SECS: i64 = 120;
     static CANDIDATES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
@@ -2152,7 +2161,8 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
     recovered
 }
 
-pub(crate) fn hand_over_dead_recovery_claims(orch: &Orchestrator, boot_at: i64, now: i64) -> usize {
+#[doc(hidden)]
+pub fn hand_over_dead_recovery_claims(orch: &Orchestrator, boot_at: i64, now: i64) -> usize {
     let db = orch.db.local.clone();
     let candidates = match dead_recovery_claims(db.clone(), boot_at, None) {
         Ok(candidates) => candidates,

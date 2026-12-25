@@ -538,7 +538,8 @@ async fn gate_facts(db: &LocalDb, job_id: &str) -> Result<GateFacts, ConfirmErro
     .map_err(|error| ConfirmError::Failed(error.to_string()))
 }
 
-pub(crate) async fn gate_owner_conn(
+#[doc(hidden)]
+pub async fn gate_owner_conn(
     conn: &TrackedConnection,
     issue_id: &str,
 ) -> DbResult<(GateOwner, Option<String>)> {

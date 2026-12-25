@@ -16,7 +16,8 @@ fn fmt_runtime(secs: i64) -> String {
     }
 }
 
-pub(crate) fn format_terminal_exit_message(
+#[doc(hidden)]
+pub fn format_terminal_exit_message(
     slug: &str,
     terminal_uri: &str,
     exit_code: Option<i32>,
@@ -94,8 +95,9 @@ fn terminal_exit_event(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn terminal_exit_event_for_test(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn terminal_exit_event_for_test(
     slug: &str,
     terminal_uri: &str,
     retained: Option<&RetainedNotice>,

@@ -692,7 +692,7 @@ mod tests {
         use crate::orchestrator::inference_generate::{
             get_generation, insert_generation, write_generated, RUNNING,
         };
-        use crate::orchestrator::inference_models::tests::FakeHub;
+        use crate::orchestrator::inference_models::testing::FakeHub;
         use crate::orchestrator::inference_models::{register, HUGGING_FACE};
         use cairn_core_base::db::DbState;
         use cairn_core_base::services::testing::TestServicesBuilder;

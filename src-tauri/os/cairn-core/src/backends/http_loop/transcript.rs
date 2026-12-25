@@ -270,7 +270,7 @@ mod tests {
             ]
         };
         let mut config =
-            crate::orchestrator::launch_coverage_tests::config("run-2", "sess-1", "gpt", false);
+            crate::orchestrator::models::testing::config("run-2", "sess-1", "gpt", false);
         config.message_content = MessageContent::text("THIS-TURN");
         for wire in build(&config) {
             assert!(!wire.contains(RELAYED_LABEL), "{wire}");

@@ -46,7 +46,8 @@ pub struct UnhandedNode {
     pub(crate) issue_uri: String,
     pub(crate) node_uri: String,
     pub(crate) turn_id: String,
-    pub(crate) reason: UnwrittenReason,
+    #[doc(hidden)]
+    pub reason: UnwrittenReason,
 }
 
 pub fn settle_missing_handoff(
@@ -498,7 +499,8 @@ async fn awaited_beyond_its_rows(
     Ok(armed_wake_outstanding(conn, job_id).await? || live_child_routed_here(conn, job_id).await?)
 }
 
-pub(crate) const LIVE_CHILD_CANDIDATES_SQL: &str = concat!(
+#[doc(hidden)]
+pub const LIVE_CHILD_CANDIDATES_SQL: &str = concat!(
     "SELECT child.id FROM jobs me
        CROSS JOIN issues child INDEXED BY idx_issues_parent_id ON child.parent_issue_id = me.issue_id
       WHERE me.id = ?1
@@ -566,25 +568,38 @@ async fn owes_delivery(
         .is_some())
 }
 
-pub(crate) const STRANDED_YIELD_SECS: i64 = 600;
+#[doc(hidden)]
+pub const STRANDED_YIELD_SECS: i64 = 600;
 
-pub(crate) const STRANDED_YIELD_EVENT: &str = "yielded_head_stranded";
+#[doc(hidden)]
+pub const STRANDED_YIELD_EVENT: &str = "yielded_head_stranded";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StrandedYield {
-    pub(crate) job_id: String,
-    pub(crate) predecessor_turn_id: String,
-    pub(crate) yield_reason: String,
-    pub(crate) run_id: Option<String>,
-    pub(crate) run_status: Option<String>,
-    pub(crate) run_exit_reason: Option<String>,
-    pub(crate) successor_turn_id: Option<String>,
-    pub(crate) owed_since: i64,
-    pub(crate) undelivered: bool,
+#[doc(hidden)]
+pub struct StrandedYield {
+    #[doc(hidden)]
+    pub job_id: String,
+    #[doc(hidden)]
+    pub predecessor_turn_id: String,
+    #[doc(hidden)]
+    pub yield_reason: String,
+    #[doc(hidden)]
+    pub run_id: Option<String>,
+    #[doc(hidden)]
+    pub run_status: Option<String>,
+    #[doc(hidden)]
+    pub run_exit_reason: Option<String>,
+    #[doc(hidden)]
+    pub successor_turn_id: Option<String>,
+    #[doc(hidden)]
+    pub owed_since: i64,
+    #[doc(hidden)]
+    pub undelivered: bool,
 }
 
 impl StrandedYield {
-    pub(crate) fn exit_class(&self) -> String {
+    #[doc(hidden)]
+    pub fn exit_class(&self) -> String {
         match (&self.run_status, &self.run_exit_reason) {
             (None, _) => "no_run".to_string(),
             (Some(_), Some(reason)) => format!("exited:{reason}"),
@@ -597,14 +612,14 @@ const UNSETTLED_JOB_STATUSES: [&str; 5] = ["pending", "running", "blocked", "idl
 
 // WHY: Turso seeks the status index only for a positive list, and without
 // CROSS JOIN it drives this join from a scan of every turn.
-pub(crate) static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        let statuses = quoted(&UNSETTLED_JOB_STATUSES);
-        let reasons = crate::messages::delivery::SELF_SUSPEND_REASONS
-            .map(|reason| format!("'{reason}'"))
-            .join(", ");
-        format!(
-            "SELECT j.id, p.id, p.yield_reason, p.run_id, r.status, r.exit_reason,
+#[doc(hidden)]
+pub static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let statuses = quoted(&UNSETTLED_JOB_STATUSES);
+    let reasons = crate::messages::delivery::SELF_SUSPEND_REASONS
+        .map(|reason| format!("'{reason}'"))
+        .join(", ");
+    format!(
+        "SELECT j.id, p.id, p.yield_reason, p.run_id, r.status, r.exit_reason,
                 CASE WHEN head.id <> p.id THEN head.id END,
                 max(COALESCE(p.ended_at, p.updated_at),
                     CASE WHEN head.id <> p.id THEN head.created_at ELSE 0 END,
@@ -632,10 +647,11 @@ pub(crate) static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> =
             AND NOT EXISTS (SELECT 1 FROM task_parks tp
                              WHERE tp.job_id = j.id AND tp.turn_id IN (p.id, head.id))
           ORDER BY j.id"
-        )
-    });
+    )
+});
 
-pub(crate) async fn stranded_yielded_heads(
+#[doc(hidden)]
+pub async fn stranded_yielded_heads(
     db: &cairn_core_base::storage::LocalDb,
     claimed: &std::collections::HashSet<String>,
     now: i64,
@@ -676,7 +692,8 @@ pub(crate) async fn stranded_yielded_heads(
     .await
 }
 
-pub(crate) async fn record_stranded_yields(
+#[doc(hidden)]
+pub async fn record_stranded_yields(
     db: &cairn_core_base::storage::LocalDb,
     runner_incarnation: &str,
     stranded: Vec<StrandedYield>,

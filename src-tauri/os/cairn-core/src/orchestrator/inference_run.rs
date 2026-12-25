@@ -781,7 +781,8 @@ pub async fn views(orch: &Orchestrator) -> Result<Vec<RunView>, String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RunChoice {
+#[doc(hidden)]
+pub enum RunChoice {
     Load { profile: String },
     Materialize { profile: String },
     Generate,

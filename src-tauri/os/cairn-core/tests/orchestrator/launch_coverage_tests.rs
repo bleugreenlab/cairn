@@ -1,5 +1,4 @@
-#[cfg(test)]
-use crate::fleet::TestsFleetInternal as _;
+use cairn_core::internal::fleet::TestingFleetExt as _;
 use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -23,26 +22,24 @@ use cairn_models::wire::MessageContent;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use serde_json::{json, Value};
 
-use super::decide::DecisionFailure;
-use super::models::testing::seeded_orchestrator;
-use super::models::ModelRuntime;
-use super::Orchestrator;
-use crate::agent_process::process::PauseIntent;
-use crate::backends::{
+use cairn_core::credentials::{ActualTargetKind, ApiProvider, ProviderAuth};
+use cairn_core::internal::agent_process::process::PauseIntent;
+use cairn_core::internal::backends::{
     backend_for_name, launch, AgentPermissions, CompletionMessage, CompletionRequest,
-    CompletionRole, SessionConfig, SessionStart,
+    CompletionRole, SessionStart,
 };
-use crate::credentials::{ActualTargetKind, ApiProvider, ClaudeAuth, CodexAuth, ProviderAuth};
-use crate::models::{Fence, Model};
-use cairn_core_base::identity::UserIdentity;
+use cairn_core::internal::orchestrator::decide::DecisionFailure;
+use cairn_core::internal::orchestrator::models::testing::{
+    config, identity, seeded_orchestrator, InertHost, CLAUDE_KEY, CODEX_KEY, PROJECT_DOCTRINE,
+};
+use cairn_core::internal::orchestrator::models::ModelRuntime;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::models::{Fence, Model};
 
-const CLAUDE_KEY: &str = "sk-ant-coverage-claude-key";
-const CODEX_KEY: &str = "sk-coverage-codex-key";
 const OPENROUTER_KEY: &str = "sk-or-coverage-key";
 const OPENCODE_KEY: &str = "sk-oc-coverage-key";
 const TYPESAFE_KEY: &str = "ts-coverage-key";
 const WAIT: Duration = Duration::from_secs(20);
-const PROJECT_DOCTRINE: &str = "Coverage project doctrine, read from the store at launch.";
 
 const INFERENCE_MODEL: &str = "coverage/Coverage-Chat";
 const INFERENCE_SERVED_NAME: &str = "coverage-engine-chat";
@@ -536,34 +533,6 @@ impl CodexSessionProvider for RecordingCodex {
     }
 }
 
-pub(crate) struct InertHost;
-
-impl SessionHost for InertHost {
-    fn name(&self) -> &str {
-        "coverage-host"
-    }
-    fn resolve_cli(&self, cli: Cli) -> Result<String, SessionError> {
-        Ok(format!("/coverage/{cli:?}"))
-    }
-    fn spawn(
-        &self,
-        _config: cairn_platform::services::process::SpawnConfig,
-    ) -> Result<Box<dyn cairn_platform::services::process::ChildProcess>, String> {
-        Err("a coverage launch must not spawn a process".to_string())
-    }
-    fn place_file(&self, dir: &str, name: &str, _contents: &[u8]) -> Result<String, String> {
-        Ok(format!("{dir}/{name}"))
-    }
-    fn prepare_codex_home(&self, models: CodexModels<'_>) -> Result<String, SessionError> {
-        match models {
-            CodexModels::Refresh { login: Some(_) } => Ok("/coverage/codex-home".to_string()),
-            _ => Err(SessionError::Setup(
-                "Codex did not produce a model catalog for hardening".to_string(),
-            )),
-        }
-    }
-}
-
 struct Plan {
     model: &'static str,
     launch: Vec<String>,
@@ -658,6 +627,7 @@ fn plan(key: &str) -> Plan {
 
 async fn orchestrator(recorder: &Arc<Recorder>) -> (Orchestrator, String) {
     let mut orch = seeded_orchestrator().await;
+    orch.turn_end_tails.set_inline(true);
     orch.models_runtime = ModelRuntime {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(RecordingClaude(recorder.clone())),
@@ -711,7 +681,7 @@ async fn orchestrator(recorder: &Arc<Recorder>) -> (Orchestrator, String) {
     }
     let mut enabled = orch.enabled_providers();
     enabled.push("typesafe".to_string());
-    orch.update_settings(crate::models::UpdateSettings {
+    orch.update_settings(cairn_core::models::UpdateSettings {
         enabled_providers: Some(enabled),
         ..Default::default()
     })
@@ -735,7 +705,7 @@ async fn orchestrator(recorder: &Arc<Recorder>) -> (Orchestrator, String) {
         "typesafe".to_string(),
         ProviderModelCatalog {
             backend: "typesafe".to_string(),
-            models: crate::backends::typesafe::declared_models(),
+            models: cairn_core::internal::backends::typesafe::declared_models(),
             options: Vec::new(),
             refreshed_at: Some(1),
             error: None,
@@ -866,75 +836,12 @@ machines:
     .await
     .unwrap();
 
-    assert!(!orch.provider_enabled(crate::backends::inference::INFERENCE_BACKEND_KEY));
-    orch.refresh_provider_model_catalog_blocking(crate::backends::inference::INFERENCE_BACKEND_KEY);
-}
-
-fn identity() -> UserIdentity {
-    UserIdentity {
-        user_id: "coverage-user".into(),
-        email: "coverage@example.com".into(),
-        name: "Coverage".into(),
-        claude_auth: Some(ClaudeAuth::ApiKey(CLAUDE_KEY.into())),
-        codex_auth: Some(CodexAuth::ApiKey(CODEX_KEY.into())),
-        github_token: None,
-    }
-}
-
-pub(crate) fn config(
-    run_id: &str,
-    session_id: &str,
-    model: &str,
-    ephemeral: bool,
-) -> SessionConfig {
-    SessionConfig {
-        run_id: run_id.to_string(),
-        working_dir: "/tmp".to_string(),
-        project_id: "project-coverage".to_string(),
-        project_key: "COVERAGE".to_string(),
-        prompt: "hi".to_string(),
-        goal_objective: None,
-        clear_native_goal: false,
-        message_content: MessageContent::text("hi"),
-        opening_author: cairn_models::interface::session::InputAuthor::Operator,
-        system_prompt_content: None,
-        system_prompt_dynamic_tail: None,
-        project_instructions: Some(PROJECT_DOCTRINE.to_string()),
-        model: Some(Model::new(model)),
-        session_start: SessionStart::New {
-            session_id: session_id.to_string(),
-        },
-        mcp: crate::config::mcp_setup::stdio_attachment(
-            "cairn-cmd",
-            3849,
-            None,
-            "dev",
-            None,
-            "standard",
-        ),
-        mcp_bearer: Some(
-            crate::callback::run_bearer::RunBearerBook::default()
-                .mint(
-                    run_id,
-                    "cairn://p/COVERAGE/1/1/builder",
-                    crate::callback::run_bearer::audience_for_host("127.0.0.1"),
-                )
-                .unwrap(),
-        ),
-        home_uri: "cairn://p/COVERAGE/1/1/builder".to_string(),
-        max_thinking_tokens: None,
-        reasoning_effort: None,
-        service_tier: None,
-        permissions: AgentPermissions::new(Fence::Allow),
-        bidirectional: true,
-        identity: Some(identity()),
-        account_id: None,
-        output_schema: None,
-        prompt_profile: Default::default(),
-        prepared_turn: None,
-        is_ephemeral_call: ephemeral,
-        held_at_gate: false,
-    }
+    assert!(
+        !orch.provider_enabled(cairn_core::internal::backends::inference::INFERENCE_BACKEND_KEY)
+    );
+    orch.refresh_provider_model_catalog_blocking(
+        cairn_core::internal::backends::inference::INFERENCE_BACKEND_KEY,
+    );
 }
 
 async fn seed_run(orch: &Orchestrator, run_id: &str, session_id: &str) {
@@ -1056,7 +963,7 @@ async fn every_catalog_provider_launches_through_the_facet() {
             let state = orch.process_state.clone();
             let (run, session) = (run_id.clone(), session_id.clone());
             tokio::task::spawn_blocking(move || {
-                crate::backends::stdin::send_user_message(
+                cairn_core::internal::backends::stdin::send_user_message(
                     &state,
                     &run,
                     &MessageContent::text("warm"),
@@ -1065,7 +972,7 @@ async fn every_catalog_provider_launches_through_the_facet() {
                     cairn_models::interface::session::InputAuthor::Operator,
                 )
                 .unwrap();
-                crate::backends::stdin::send_interrupt(
+                cairn_core::internal::backends::stdin::send_interrupt(
                     &state,
                     &run,
                     PauseIntent::Reassert,
@@ -1135,7 +1042,7 @@ async fn every_catalog_provider_launches_through_the_facet() {
         }
     }
 
-    let requests = crate::fleet::models::store::load_every_request(&orch.db.local)
+    let requests = cairn_core::internal::fleet::models::store::load_every_request(&orch.db.local)
         .await
         .unwrap();
     let requesters: Vec<&str> = requests
@@ -1158,7 +1065,7 @@ async fn every_catalog_provider_launches_through_the_facet() {
         assert!(
             matches!(
                 request.state,
-                crate::fleet::models::requests::RequestState::Ready { .. }
+                cairn_core::internal::fleet::models::requests::RequestState::Ready { .. }
             ),
             "{request:?}"
         );
@@ -1329,7 +1236,7 @@ async fn complete_on(
     orch: &Orchestrator,
     key: &'static str,
     request: CompletionRequest,
-) -> Result<crate::backends::CompletionOutcome, launch::LaunchError> {
+) -> Result<cairn_core::internal::backends::CompletionOutcome, launch::LaunchError> {
     let orch = orch.clone();
     tokio::task::spawn_blocking(move || {
         launch::complete(&orch, key, backend_for_name(Some(key)).as_ref(), request)
@@ -1357,7 +1264,8 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
     use cairn_models::subscription::testing::TempHomes;
 
     let recorder = Arc::new(Recorder::default());
-    let mut orch = super::models::testing::bare_orchestrator().await;
+    let mut orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    orch.turn_end_tails.set_inline(true);
     orch.models_runtime = ModelRuntime {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(RecordingClaude(recorder.clone())),
@@ -1368,7 +1276,7 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
     };
     let homes = TempHomes::new(orch.config_dir.join("claude-profiles"));
     orch.subscriptions = Arc::new(homes.clone());
-    orch.update_settings(crate::models::UpdateSettings {
+    orch.update_settings(cairn_core::models::UpdateSettings {
         enabled_providers: Some(vec!["claude".to_string(), "codex".to_string()]),
         ..Default::default()
     })
@@ -1384,16 +1292,16 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
             .await
             .is_err());
     }
-    let era = crate::responses::parse_definition(
+    let era = cairn_core::responses::parse_definition(
         "---\nname: Coverage\ndescription: a coverage response\ntimeout: 30s\n---\nSay hi",
     )
     .unwrap();
-    let refused = crate::responses::invoke_definition(
+    let refused = cairn_core::responses::invoke_definition(
         &orch,
         &era,
         &json!({}),
         "builtin:coverage",
-        crate::responses::ResponseCaller::Internal {
+        cairn_core::responses::ResponseCaller::Internal {
             label: "coverage".into(),
         },
     )
@@ -1402,7 +1310,7 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
     assert!(
         matches!(
             refused,
-            crate::responses::ResponseError::BackendUnavailable(_)
+            cairn_core::responses::ResponseError::BackendUnavailable(_)
         ),
         "{refused:?}"
     );
@@ -1446,7 +1354,7 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
         refreshed_at: Some(1),
         error: None,
     });
-    let capabilities = crate::responses::model_capabilities(&orch, None, None, None);
+    let capabilities = cairn_core::responses::model_capabilities(&orch, None, None, None);
     let claude = capabilities
         .backends
         .iter()
@@ -1523,12 +1431,12 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
         "a one-shot binds no run"
     );
 
-    let journaled = crate::responses::invoke_definition(
+    let journaled = cairn_core::responses::invoke_definition(
         &orch,
         &era,
         &json!({}),
         "builtin:coverage",
-        crate::responses::ResponseCaller::Internal {
+        cairn_core::responses::ResponseCaller::Internal {
             label: "coverage".into(),
         },
     )
@@ -1579,14 +1487,17 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
     recorder.release();
 }
 
-fn terms_hold(orch: &Orchestrator, account_id: &str) -> Option<crate::credentials::AccountHold> {
+fn terms_hold(
+    orch: &Orchestrator,
+    account_id: &str,
+) -> Option<cairn_core::credentials::AccountHold> {
     orch.get_credential_store()?
         .accounts
         .into_iter()
         .find(|account| account.id == account_id)?
         .health?
         .held
-        .filter(|hold| hold.kind == crate::credentials::AccountHoldKind::TermsAcceptance)
+        .filter(|hold| hold.kind == cairn_core::credentials::AccountHoldKind::TermsAcceptance)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1594,7 +1505,8 @@ async fn a_refused_claude_one_shot_names_the_account_it_ran_on() {
     use cairn_models::subscription::testing::TempHomes;
 
     let recorder = Arc::new(Recorder::default());
-    let mut orch = super::models::testing::bare_orchestrator().await;
+    let mut orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    orch.turn_end_tails.set_inline(true);
     orch.models_runtime = ModelRuntime {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(TermsRefusingClaude(recorder.clone(), None)),
@@ -1605,7 +1517,7 @@ async fn a_refused_claude_one_shot_names_the_account_it_ran_on() {
     };
     let homes = TempHomes::new(orch.config_dir.join("claude-profiles"));
     orch.subscriptions = Arc::new(homes.clone());
-    orch.update_settings(crate::models::UpdateSettings {
+    orch.update_settings(cairn_core::models::UpdateSettings {
         enabled_providers: Some(vec!["claude".to_string()]),
         ..Default::default()
     })
@@ -1633,16 +1545,16 @@ async fn a_refused_claude_one_shot_names_the_account_it_ran_on() {
     let hold = terms_hold(&orch, &profile.id).expect("the refusal held the account");
     assert_eq!(hold.detail, TERMS_SENTENCE);
 
-    let definition = crate::responses::parse_definition(
+    let definition = cairn_core::responses::parse_definition(
         "---\nname: Refused\ndescription: a refused response\nmodels: [claude/haiku]\ntimeout: 30s\n---\nSay hi",
     )
     .unwrap();
-    let refused = crate::responses::invoke_definition(
+    let refused = cairn_core::responses::invoke_definition(
         &orch,
         &definition,
         &json!({}),
         "builtin:refused",
-        crate::responses::ResponseCaller::Internal {
+        cairn_core::responses::ResponseCaller::Internal {
             label: "coverage".into(),
         },
     )
@@ -1680,10 +1592,11 @@ async fn a_terms_refused_claude_one_shot_is_served_on_the_next_account() {
     use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
 
     let recorder = Arc::new(Recorder::default());
-    let mut orch = super::models::testing::bare_orchestrator().await;
+    let mut orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    orch.turn_end_tails.set_inline(true);
     let homes = TempHomes::new(orch.config_dir.join("claude-profiles"));
     orch.subscriptions = Arc::new(homes.clone());
-    orch.update_settings(crate::models::UpdateSettings {
+    orch.update_settings(cairn_core::models::UpdateSettings {
         enabled_providers: Some(vec!["claude".to_string()]),
         ..Default::default()
     })
@@ -1752,13 +1665,14 @@ async fn a_terms_refused_claude_one_shot_is_served_on_the_next_account() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn decisions_launch_only_on_a_decision_capable_offer() {
-    use crate::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling};
-    use crate::models::decision::{DecisionNode, MeasuredBy};
+    use cairn_core::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling};
+    use cairn_core::models::decision::{DecisionNode, MeasuredBy};
     use cairn_models::interface::OfferQuery;
     use cairn_models::subscription::testing::TempHomes;
 
     let recorder = Arc::new(Recorder::default());
-    let mut orch = super::models::testing::bare_orchestrator().await;
+    let mut orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    orch.turn_end_tails.set_inline(true);
     orch.models_runtime = ModelRuntime {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(RecordingClaude(recorder.clone())),
@@ -1769,7 +1683,7 @@ async fn decisions_launch_only_on_a_decision_capable_offer() {
     };
     let homes = TempHomes::new(orch.config_dir.join("claude-profiles"));
     orch.subscriptions = Arc::new(homes.clone());
-    orch.update_settings(crate::models::UpdateSettings {
+    orch.update_settings(cairn_core::models::UpdateSettings {
         enabled_providers: Some(vec!["claude".to_string()]),
         ..Default::default()
     })
@@ -2347,7 +2261,7 @@ async fn codex_launch_during_first_install_waits_then_resolves() {
     let resolve = tokio::task::spawn_blocking({
         let (orch, host) = (orch.clone(), host.clone());
         move || {
-            super::models::resolve_managed_cli(
+            cairn_core::internal::orchestrator::models::resolve_managed_cli(
                 &orch,
                 host.as_ref(),
                 Cli::Codex,
@@ -2659,7 +2573,7 @@ async fn installed_held_replacement(
     }))
     .unwrap();
     let continuation = serde_json::to_string(
-        &crate::execution::jobs::replacement::ReplacementContinuation::Held {
+        &cairn_core::execution::jobs::replacement::ReplacementContinuation::Held {
             run_id: held_run.to_string(),
             rewind: rewind.clone(),
             fallback_seed: fallback_seed.to_string(),
@@ -2725,7 +2639,7 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
     orch.models_runtime.host = host.clone();
 
     let open_held = |job: &str, operation: &str, run: &str, rewind| {
-        let open = crate::backends::claude::ClaudeOpenConfig {
+        let open = cairn_core::internal::backends::claude::ClaudeOpenConfig {
             run_id: run.to_string(),
             working_dir: "/tmp".to_string(),
             session_start: SessionStart::Rewind {
@@ -2746,7 +2660,7 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
             system_prompt_dynamic_tail: None,
             project_instructions: None,
         };
-        let key = crate::backends::claude_held::HeldKey {
+        let key = cairn_core::internal::backends::claude_held::HeldKey {
             operation_id: operation.to_string(),
             job_id: job.to_string(),
             run_id: run.to_string(),
@@ -2754,7 +2668,7 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
         let orch = orch.clone();
         tokio::task::spawn_blocking(move || {
             let segments = open.prompt_segments();
-            crate::backends::claude_held::open(&orch, key, open, segments)
+            cairn_core::internal::backends::claude_held::open(&orch, key, open, segments)
         })
     };
 
@@ -2839,7 +2753,7 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
     let launch = {
         let orch = orch.clone();
         tokio::task::spawn_blocking(move || {
-            crate::execution::jobs::replacement::launch_for_turn(
+            cairn_core::execution::jobs::replacement::launch_for_turn(
                 &orch,
                 &orch.db.local,
                 "turn-other",
@@ -2871,9 +2785,9 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
             session_id: "sess-other".to_string()
         }
     );
-    let seeded = crate::execution::jobs::lifecycle::apply_reseed_seed(
+    let seeded = cairn_core::execution::jobs::lifecycle::apply_reseed_seed(
         launch.message.text(),
-        Some(&crate::execution::jobs::lifecycle::ReseedOutcome {
+        Some(&cairn_core::execution::jobs::lifecycle::ReseedOutcome {
             new_session_id: "sess-other".to_string(),
             seed_content: seed.expect("a launch on another run is seeded"),
         }),
@@ -2906,10 +2820,10 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
     {
         let orch = orch.clone();
         tokio::task::spawn_blocking(move || {
-            crate::orchestrator::lifecycle::operator_stop_job(
+            cairn_core::internal::orchestrator::lifecycle::operator_stop_job(
                 &orch,
                 "job-stop",
-                crate::orchestrator::lifecycle::StopOrigin::StopButton,
+                cairn_core::internal::orchestrator::lifecycle::StopOrigin::StopButton,
             )
         })
         .await
@@ -2934,9 +2848,9 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
         .unwrap()
         .expect("a later hold on the stopped job is accepted");
     assert_eq!(host.count(), 8);
-    crate::backends::claude_held::discard(&orch, "job-stop", "op-stop-next");
-    crate::backends::claude_held::discard(&orch, "job-other", "op-other-next");
-    crate::backends::claude_held::discard(&orch, "job-unrelated", "op-unrelated");
+    cairn_core::internal::backends::claude_held::discard(&orch, "job-stop", "op-stop-next");
+    cairn_core::internal::backends::claude_held::discard(&orch, "job-other", "op-other-next");
+    cairn_core::internal::backends::claude_held::discard(&orch, "job-unrelated", "op-unrelated");
 
     host.outputs.lock().unwrap().clear();
     recorder.release();
@@ -2992,6 +2906,7 @@ impl Complete for SystemOneServer {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     let mut orch = seeded_orchestrator().await;
+    orch.turn_end_tails.set_inline(true);
     let server = Arc::new(SystemOneServer::default());
     orch.models_runtime = ModelRuntime {
         complete: server.clone(),
@@ -3004,7 +2919,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     .await;
     let warm = orch.clone();
     tokio::task::spawn_blocking(move || {
-        super::inference_route::ready_blocking(
+        cairn_core::internal::orchestrator::inference_route::ready_blocking(
             &warm,
             INFERENCE_MODEL,
             VerbKind::Decide,
@@ -3018,9 +2933,9 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     .unwrap()
     .unwrap();
     let request = || {
-        serde_json::from_value::<super::decide::DecideRequest>(json!({
+        serde_json::from_value::<cairn_core::internal::orchestrator::decide::DecideRequest>(json!({
             "model": INFERENCE_MODEL,
-            "provider": crate::backends::inference::INFERENCE_BACKEND_KEY,
+            "provider": cairn_core::internal::backends::inference::INFERENCE_BACKEND_KEY,
             "input": "Did the layout break?",
             "questions": [{"name": "broken", "type": "predicate",
                            "instructions": "Is the layout broken?", "adapter": "layout-v1"}],
@@ -3032,7 +2947,9 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
         .unwrap()
     };
     let first = orch.decide_named(None, request()).await.unwrap();
-    orch.segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
+    orch.segment_ids = Arc::new(
+        cairn_core::internal::orchestrator::decide::decision_segment_cache(&orch.config_dir),
+    );
     let second = orch.decide_named(None, request()).await.unwrap();
 
     let sent = server.sent.lock().unwrap().clone();
@@ -3075,7 +2992,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     assert_eq!(reply["inputTokens"], 1000);
     assert_eq!(reply["offer"]["wire"], "systemone");
 
-    let formatted = |codec: &str| super::decide::DecideRequest {
+    let formatted = |codec: &str| cairn_core::internal::orchestrator::decide::DecideRequest {
         segment_codec: Some(codec.into()),
         segment_frame: Some("frame/1".into()),
         ..request()
@@ -3106,7 +3023,9 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
 
     let legacy = orch.config_dir.join("instinct-segment-ids-v1.json");
     std::fs::write(&legacy, b"obsolete").unwrap();
-    orch.segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
+    orch.segment_ids = Arc::new(
+        cairn_core::internal::orchestrator::decide::decision_segment_cache(&orch.config_dir),
+    );
     assert!(!legacy.exists());
 
     let shadow_model = "shadow-coverage/Coverage-Chat";
@@ -3119,7 +3038,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     .await;
     let warm = orch.clone();
     tokio::task::spawn_blocking(move || {
-        super::inference_route::ready_blocking(
+        cairn_core::internal::orchestrator::inference_route::ready_blocking(
             &warm,
             shadow_model,
             VerbKind::Decide,
@@ -3137,7 +3056,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     let shadow_offer = orch
         .resident_shadow_offer(project, shadow_model, "codec-a", "frame/1")
         .unwrap();
-    let shadow_request = super::decide::DecideRequest {
+    let shadow_request = cairn_core::internal::orchestrator::decide::DecideRequest {
         model: Some(shadow_model.into()),
         adapter: None,
         images: Vec::new(),
@@ -3164,7 +3083,9 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     let (_, cold) = shadow(orch.clone()).await.unwrap().unwrap();
     assert_eq!(cold.built, 1);
     assert_eq!(cold.checked_hits, 0);
-    orch.segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
+    orch.segment_ids = Arc::new(
+        cairn_core::internal::orchestrator::decide::decision_segment_cache(&orch.config_dir),
+    );
     let (_, warm) = shadow(orch.clone()).await.unwrap().unwrap();
     assert_eq!(warm.checked_hits, 1);
     assert_eq!(warm.built, 0);
@@ -3199,6 +3120,7 @@ async fn shadow_decide_does_not_request_a_load_when_residency_is_lost() {
     use cairn_core_base::storage::RowExt;
 
     let mut orch = seeded_orchestrator().await;
+    orch.turn_end_tails.set_inline(true);
     let server = Arc::new(SystemOneServer::default());
     orch.models_runtime = ModelRuntime {
         complete: server.clone(),
@@ -3215,7 +3137,7 @@ async fn shadow_decide_does_not_request_a_load_when_residency_is_lost() {
     .await;
     let warm = orch.clone();
     tokio::task::spawn_blocking(move || {
-        super::inference_route::ready_blocking(
+        cairn_core::internal::orchestrator::inference_route::ready_blocking(
             &warm,
             INFERENCE_MODEL,
             VerbKind::Decide,
@@ -3252,7 +3174,7 @@ async fn shadow_decide_does_not_request_a_load_when_residency_is_lost() {
             .unwrap()
     };
     let before = count().await;
-    let request = serde_json::from_value::<super::decide::DecideRequest>(json!({
+    let request = serde_json::from_value::<cairn_core::internal::orchestrator::decide::DecideRequest>(json!({
         "input": "Check this sealed change",
         "questions": [{"name": "broken", "type": "predicate", "instructions": "Does it break?"}],
         "segments": [{"content": "fn main() {}", "path": "src/main.rs"}],

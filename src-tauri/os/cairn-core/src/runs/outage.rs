@@ -4,7 +4,8 @@ use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 pub(crate) const RUNNER_OUTAGE_RECOVERY: &str = "runner_outage_recovery";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RunnerOutage {
+#[doc(hidden)]
+pub struct RunnerOutage {
     pub last_observed_activity_at_ms: Option<i64>,
     pub restarted_at_ms: i64,
 }

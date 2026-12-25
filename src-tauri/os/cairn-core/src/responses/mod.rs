@@ -108,7 +108,8 @@ pub struct ResponseModelSelection {
     pub unavailable_reason: Option<String>,
 }
 
-pub(crate) fn model_capabilities(
+#[doc(hidden)]
+pub fn model_capabilities(
     orch: &Orchestrator,
     project_id: Option<&str>,
     _project_path: Option<&std::path::Path>,

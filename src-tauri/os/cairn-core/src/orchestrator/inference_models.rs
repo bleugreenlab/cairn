@@ -619,14 +619,15 @@ pub async fn weight_file(
     })
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod testing {
     use super::*;
     use std::collections::BTreeMap;
 
     #[derive(Default)]
-    pub(crate) struct FakeHub {
-        pub(crate) bodies: BTreeMap<String, String>,
+    pub struct FakeHub {
+        pub bodies: BTreeMap<String, String>,
     }
 
     macro_rules! fixture {
@@ -654,7 +655,7 @@ pub(crate) mod tests {
     }
 
     impl FakeHub {
-        pub(crate) fn add(&mut self, repo: &str, api: &str, config: Option<&str>) {
+        pub fn add(&mut self, repo: &str, api: &str, config: Option<&str>) {
             let sha = revision_of(api);
             for revision in ["main".to_string(), sha.clone()] {
                 self.bodies.insert(
@@ -670,7 +671,7 @@ pub(crate) mod tests {
             }
         }
 
-        pub(crate) fn fixtures() -> Self {
+        pub fn fixtures() -> Self {
             let mut hub = Self::default();
             hub.add(
                 "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
@@ -738,6 +739,13 @@ pub(crate) mod tests {
             Box::pin(async move { Ok(body) })
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::*;
+    use super::*;
+    use std::collections::BTreeMap;
 
     #[derive(Default)]
     struct ListingHub {

@@ -28,13 +28,15 @@ impl Admitted {
 }
 
 #[derive(Debug)]
-pub(crate) enum LaunchError {
+#[doc(hidden)]
+pub enum LaunchError {
     Unserved(NoOffer),
     Retention(String),
     Completion(CompletionFailure),
 }
 
-pub(crate) fn start_session(
+#[doc(hidden)]
+pub fn start_session(
     orch: &Orchestrator,
     provider: &str,
     backend: &dyn AgentBackend,
@@ -56,7 +58,8 @@ pub(crate) fn start_session(
     backend.start_session(config, orch, admitted)
 }
 
-pub(crate) fn complete(
+#[doc(hidden)]
+pub fn complete(
     orch: &Orchestrator,
     provider: &str,
     backend: &dyn AgentBackend,
@@ -85,7 +88,8 @@ pub(crate) fn complete(
         .map_err(LaunchError::Completion)
 }
 
-pub(crate) fn admit_route(
+#[doc(hidden)]
+pub fn admit_route(
     orch: &Orchestrator,
     offer: &SelectedOffer,
     requirements: &Requirements,
@@ -108,7 +112,8 @@ pub(crate) fn admit_route(
     })
 }
 
-pub(crate) fn admit_probe(orch: &Orchestrator, offer: &SelectedOffer) -> Result<Admitted, String> {
+#[doc(hidden)]
+pub fn admit_probe(orch: &Orchestrator, offer: &SelectedOffer) -> Result<Admitted, String> {
     admit_route(
         orch,
         offer,
@@ -175,8 +180,8 @@ mod tests {
     use super::*;
     use crate::backends::CompletionError;
     use crate::backends::{CompletionMessage, CompletionRole};
-    use crate::orchestrator::launch_coverage_tests::config;
     use crate::orchestrator::models::testing::bare_orchestrator;
+    use crate::orchestrator::models::testing::config;
 
     const IMAGE_MODEL: &str = cairn_models::image::codex::CODEX_IMAGE_MODEL;
 

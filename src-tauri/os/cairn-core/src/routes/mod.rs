@@ -42,8 +42,6 @@ pub use worker::{
 #[cfg(any(test, feature = "test-utils"))]
 pub use worker::{drain_fact_log, drain_fact_log_within, fixture};
 pub use worker::{event_uri, spawn_fact_log_worker};
-#[cfg(test)]
-pub(crate) use worker::{flush_due_wakes, index_pass, EventLogPolicy};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

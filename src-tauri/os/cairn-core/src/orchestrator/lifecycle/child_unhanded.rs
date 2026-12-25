@@ -48,7 +48,8 @@ pub async fn tell_watchers_again(
     .await
 }
 
-pub(crate) fn tell_parent_unhanded(orch: &Orchestrator, job_id: &str, node: &UnhandedNode) {
+#[doc(hidden)]
+pub fn tell_parent_unhanded(orch: &Orchestrator, job_id: &str, node: &UnhandedNode) {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     let owned = node.clone();

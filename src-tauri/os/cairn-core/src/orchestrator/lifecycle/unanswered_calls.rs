@@ -13,7 +13,8 @@ use cairn_session::agent_process::stream::{ToolUseInfo, TranscriptJson};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum InterruptCause {
+#[doc(hidden)]
+pub enum InterruptCause {
     UserStop,
     HostRestart,
     RunnerOutage(crate::runs::outage::RunnerOutage),
@@ -1106,7 +1107,8 @@ pub(crate) fn pending_tool_result_ids(
         .map(|pending| pending.into_iter().map(|call| call.tool_use_id).collect())
 }
 
-pub(crate) fn settle_unanswered_calls(
+#[doc(hidden)]
+pub fn settle_unanswered_calls(
     orch: &Orchestrator,
     run_id: &str,
     turn_id: &str,
@@ -1240,9 +1242,9 @@ pub(crate) fn settle_calls_cut_off_by_process_end(
     }
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-utils")))]
 const TURN_END_SET_ASIDE_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 const TURN_END_SET_ASIDE_DRAIN: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub async fn settle_late_set_aside(

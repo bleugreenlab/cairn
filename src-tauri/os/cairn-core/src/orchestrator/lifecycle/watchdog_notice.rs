@@ -194,7 +194,8 @@ async fn gave_up_turn(
     }))
 }
 
-pub(super) async fn announce_recovery_gave_up_conn(
+#[doc(hidden)]
+pub async fn announce_recovery_gave_up_conn(
     conn: &TrackedConnection,
     identity: &WatchdogIdentity,
     target_turn_id: Option<&str>,
@@ -235,7 +236,8 @@ pub(super) async fn announce_recovery_gave_up_conn(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Settlement {
+#[doc(hidden)]
+pub enum Settlement {
     Settled,
     NothingToSettle,
 }
@@ -350,15 +352,13 @@ async fn deliver_owed_filer_notices_conn(
     Ok(told)
 }
 
-pub(crate) async fn deliver_owed_filer_notices(orch: &Orchestrator, db: &LocalDb) -> usize {
+#[doc(hidden)]
+pub async fn deliver_owed_filer_notices(orch: &Orchestrator, db: &LocalDb) -> usize {
     deliver_owed_filer_notices_at(orch, db, chrono::Utc::now().timestamp()).await
 }
 
-pub(crate) async fn deliver_owed_filer_notices_at(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    now: i64,
-) -> usize {
+#[doc(hidden)]
+pub async fn deliver_owed_filer_notices_at(orch: &Orchestrator, db: &LocalDb, now: i64) -> usize {
     match db
         .write(|conn| {
             Box::pin(async move { deliver_owed_filer_notices_conn(conn, now, &Pass::Retry).await })
@@ -424,7 +424,8 @@ pub(super) async fn unready_give_ups(db: &LocalDb, now: i64) -> DbResult<Vec<Wat
     .await
 }
 
-pub(super) fn tell_filer_after_settlement(
+#[doc(hidden)]
+pub fn tell_filer_after_settlement(
     orch: &Orchestrator,
     db: std::sync::Arc<LocalDb>,
     identity: &WatchdogIdentity,

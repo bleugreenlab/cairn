@@ -1,9 +1,12 @@
 mod addressed;
-mod checks;
-mod child;
+#[doc(hidden)]
+pub mod checks;
+#[doc(hidden)]
+pub mod child;
 pub mod conditions;
 mod launch_admission;
-mod matching;
+#[doc(hidden)]
+pub mod matching;
 pub mod measures;
 pub mod metrics;
 mod posts;
@@ -12,12 +15,12 @@ mod rebuild;
 mod routing;
 mod schedules;
 mod side_channel;
-mod store;
-mod terminal;
-mod types;
-
-#[cfg(test)]
-mod tests;
+#[doc(hidden)]
+pub mod store;
+#[doc(hidden)]
+pub mod terminal;
+#[doc(hidden)]
+pub mod types;
 
 pub(crate) use addressed::*;
 pub use checks::*;

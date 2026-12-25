@@ -1005,7 +1005,8 @@ pub(crate) struct PooledSessionRecovery {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Reattached {
+#[doc(hidden)]
+pub enum Reattached {
     Resumed {
         goal_paused: bool,
         attachment: super::pool::AttachmentIdentity,
@@ -1014,7 +1015,8 @@ pub(crate) enum Reattached {
 }
 
 #[derive(Default)]
-pub(crate) struct AttemptGate {
+#[doc(hidden)]
+pub struct AttemptGate {
     state: Mutex<AttemptState>,
 }
 
@@ -1027,7 +1029,8 @@ enum AttemptState {
 }
 
 impl AttemptGate {
-    pub(crate) fn commit(&self, publish: impl FnOnce() -> bool) -> bool {
+    #[doc(hidden)]
+    pub fn commit(&self, publish: impl FnOnce() -> bool) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if *state != AttemptState::Open || !publish() {
             return false;
@@ -1697,7 +1700,7 @@ mod tests {
     fn codex_removes_native_tools_exactly_for_a_gate_held_session() {
         assert!(CodexBackend.native_tools_removed().is_ok());
         for ephemeral in [false, true] {
-            let mut config = crate::orchestrator::launch_coverage_tests::config(
+            let mut config = crate::orchestrator::models::testing::config(
                 "run-1",
                 "session-1",
                 "gpt-test",
@@ -2068,7 +2071,7 @@ mod tests {
     }
 
     async fn start_pooled(orch: &Orchestrator, kind: super::super::pool::AttachmentKind) {
-        let mut config = crate::orchestrator::launch_coverage_tests::config(
+        let mut config = crate::orchestrator::models::testing::config(
             "run-pool",
             "session-pool",
             "gpt-coverage",
@@ -2194,7 +2197,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let mut config = crate::orchestrator::launch_coverage_tests::config(
+            let mut config = crate::orchestrator::models::testing::config(
                 "run-pool",
                 "session-pool",
                 "gpt-5.4",
@@ -2807,7 +2810,7 @@ mod tests {
         let config = |orch: &Orchestrator| {
             let orch = orch.clone();
             async move {
-                let mut config = crate::orchestrator::launch_coverage_tests::config(
+                let mut config = crate::orchestrator::models::testing::config(
                     "run-pool",
                     "session-pool",
                     "gpt-coverage",
@@ -3465,12 +3468,8 @@ mod tests {
         .unwrap();
 
         let start = |run: &str, session: &str, text: &str| {
-            let mut config = crate::orchestrator::launch_coverage_tests::config(
-                run,
-                session,
-                "gpt-coverage",
-                false,
-            );
+            let mut config =
+                crate::orchestrator::models::testing::config(run, session, "gpt-coverage", false);
             config.session_start = SessionStart::Resume {
                 session_id: session.to_string(),
                 backend_id: "thread-s".to_string(),

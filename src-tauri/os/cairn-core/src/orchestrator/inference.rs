@@ -17,7 +17,8 @@ const PROFILES: &str = "inference_profiles";
 const DEPLOYMENTS: &str = "inference_deployments";
 const MACHINES: &str = "inference_machines";
 
-pub(crate) static INVENTORY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[doc(hidden)]
+pub static INVENTORY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -96,7 +97,8 @@ async fn load_stored(db: &LocalDb) -> Result<Inventory, String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RowChange {
+#[doc(hidden)]
+pub struct RowChange {
     table: &'static str,
     id: String,
     source: &'static str,
@@ -132,7 +134,8 @@ fn diff_kind<K: Ord + ToString, T: Serialize + PartialEq>(
     }
 }
 
-pub(crate) fn diff_rows(current: &Inventory, next: &Inventory) -> Vec<RowChange> {
+#[doc(hidden)]
+pub fn diff_rows(current: &Inventory, next: &Inventory) -> Vec<RowChange> {
     let mut changes = Vec::new();
     diff_kind(
         MODELS,
@@ -165,11 +168,8 @@ pub(crate) fn diff_rows(current: &Inventory, next: &Inventory) -> Vec<RowChange>
     changes
 }
 
-pub(crate) async fn save_rows(
-    db: &LocalDb,
-    changes: Vec<RowChange>,
-    at: i64,
-) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn save_rows(db: &LocalDb, changes: Vec<RowChange>, at: i64) -> Result<(), String> {
     db.write(move |conn| {
         let changes = changes.clone();
         Box::pin(async move { save_rows_in(conn, changes, at, None).await })
@@ -494,7 +494,8 @@ pub async fn write_inventory(db: &LocalDb, authoring: &Authoring) -> Result<Stri
     Ok(write_checked(db, |_| Ok(authoring.clone())).await?)
 }
 
-pub(crate) async fn write_inventory_held(
+#[doc(hidden)]
+pub async fn write_inventory_held(
     db: &LocalDb,
     authoring: &Authoring,
     held: &tokio::sync::MutexGuard<'_, ()>,

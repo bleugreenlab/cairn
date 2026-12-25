@@ -5,12 +5,8 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{run_db_blocking, DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-pub(crate) fn emit_job_event(
-    orch: &Orchestrator,
-    job_id: &str,
-    run_id: Option<&str>,
-    event: JobEvent,
-) {
+#[doc(hidden)]
+pub fn emit_job_event(orch: &Orchestrator, job_id: &str, run_id: Option<&str>, event: JobEvent) {
     // WHY: Team lifecycle messages must be written to the same replica as the job.
     let Some(db) = owning_db_for_job(orch, job_id) else {
         return;

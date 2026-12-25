@@ -743,7 +743,8 @@ enum Refusal {
     Job(String),
 }
 
-pub(crate) async fn admit_launch(
+#[doc(hidden)]
+pub async fn admit_launch(
     orch: &Orchestrator,
     execution_id: &str,
     job_id: &str,
@@ -1004,7 +1005,8 @@ where
     ended
 }
 
-pub(super) async fn settle_starting(
+#[doc(hidden)]
+pub async fn settle_starting(
     orch: &Orchestrator,
     generation: &GenerationRow,
 ) -> Result<bool, String> {

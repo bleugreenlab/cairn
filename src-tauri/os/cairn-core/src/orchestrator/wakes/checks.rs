@@ -95,7 +95,8 @@ pub(crate) fn checks_settled_fact_key(uri: &str, snapshot: &ChecksSnapshot) -> S
     format!("condition:{uri}:{}", snapshot.settlement_identity())
 }
 
-pub(crate) async fn route_checks_settled(
+#[doc(hidden)]
+pub async fn route_checks_settled(
     orch: &Orchestrator,
     label: &str,
     uri: &str,
@@ -160,7 +161,8 @@ pub(crate) async fn route_checks_settled_edge(
         .map(|_| ())
 }
 
-pub(crate) async fn route_checks_settled_edges_for_issue(
+#[doc(hidden)]
+pub async fn route_checks_settled_edges_for_issue(
     orch: &Orchestrator,
     issue_id: &str,
 ) -> Result<(), String> {
@@ -210,31 +212,43 @@ pub(crate) async fn route_checks_settled_edges_for_issue(
 const FACT_KIND_REVIEW: &str = "review";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HandoffWave {
-    pub(crate) issue_uri: String,
-    pub(crate) checks_uri: String,
-    pub(crate) head: String,
-    pub(crate) kept_across: Vec<String>,
-    pub(crate) declined_onto: Option<String>,
-    pub(crate) conflict: Option<crate::execution::checks_turn_end::WaveConflict>,
+#[doc(hidden)]
+pub struct HandoffWave {
+    #[doc(hidden)]
+    pub issue_uri: String,
+    #[doc(hidden)]
+    pub checks_uri: String,
+    #[doc(hidden)]
+    pub head: String,
+    #[doc(hidden)]
+    pub kept_across: Vec<String>,
+    #[doc(hidden)]
+    pub declined_onto: Option<String>,
+    #[doc(hidden)]
+    pub conflict: Option<crate::execution::checks_turn_end::WaveConflict>,
 }
 
-pub(crate) fn handoff_wave_due(snapshot: &ChecksSnapshot) -> bool {
+#[doc(hidden)]
+pub fn handoff_wave_due(snapshot: &ChecksSnapshot) -> bool {
     snapshot.settlement.is_settled() && snapshot.retired.is_none() && !snapshot.statuses.is_empty()
 }
 
 // WHY: kept on the attempt at first routing because the live lanes change under a rebuild
 // (build-scoped reuse) and a carried head; re-read, they would re-word and re-key a told notice.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct HandoffSettlement {
-    pub(crate) identity: String,
+#[doc(hidden)]
+pub struct HandoffSettlement {
+    #[doc(hidden)]
+    pub identity: String,
     pub(crate) verdict: String,
     pub(crate) tally: String,
-    pub(crate) body: String,
+    #[doc(hidden)]
+    pub body: String,
 }
 
 impl HandoffSettlement {
-    pub(crate) fn of(snapshot: &ChecksSnapshot) -> Self {
+    #[doc(hidden)]
+    pub fn of(snapshot: &ChecksSnapshot) -> Self {
         let mut lanes = snapshot.clone();
         for status in &mut lanes.statuses {
             status.notice = status.notice.take().and_then(|notice| {
@@ -252,10 +266,8 @@ impl HandoffSettlement {
     }
 }
 
-pub(crate) fn format_handoff_checks_message(
-    wave: &HandoffWave,
-    settlement: &HandoffSettlement,
-) -> String {
+#[doc(hidden)]
+pub fn format_handoff_checks_message(wave: &HandoffWave, settlement: &HandoffSettlement) -> String {
     let issue = wave
         .issue_uri
         .strip_prefix("cairn://p/")
@@ -328,7 +340,8 @@ pub(crate) fn handoff_checks_fact_key(
 }
 
 // WHY: bounds rather than LIKE, so the (fact_key, recipient) unique index serves the range.
-pub(crate) const ANNOUNCED_HANDOFF_KEYS_SQL: &str = "SELECT fact_key FROM delivery_receipts
+#[doc(hidden)]
+pub const ANNOUNCED_HANDOFF_KEYS_SQL: &str = "SELECT fact_key FROM delivery_receipts
   WHERE fact_key >= ?1 AND fact_key < ?2 AND created_at >= ?3
   ORDER BY created_at DESC";
 
@@ -362,7 +375,8 @@ pub(crate) async fn announced_handoff_identity(
     }))
 }
 
-pub(crate) async fn handoff_settlement<F, Fut>(
+#[doc(hidden)]
+pub async fn handoff_settlement<F, Fut>(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
     attempt_id: &str,
@@ -412,7 +426,8 @@ where
     }
 }
 
-pub(crate) async fn route_handoff_checks(
+#[doc(hidden)]
+pub async fn route_handoff_checks(
     orch: &Orchestrator,
     wave: &HandoffWave,
     settlement: &HandoffSettlement,
@@ -523,9 +538,11 @@ pub(crate) async fn route_handoff_checks_edge(
     }
 }
 
-pub(crate) const NOT_PLACED_SETTLE_WAKE_BY: &str = "system";
+#[doc(hidden)]
+pub const NOT_PLACED_SETTLE_WAKE_BY: &str = "system";
 
-pub(crate) async fn subscribe_settle_wake(
+#[doc(hidden)]
+pub async fn subscribe_settle_wake(
     orch: &Orchestrator,
     job_id: &str,
     uri: &str,
@@ -575,7 +592,8 @@ pub(crate) async fn check_request_watched(orch: &Orchestrator, uri: &str) -> boo
     }
 }
 
-pub(crate) async fn route_check_request_settled(orch: &Orchestrator, uri: &str, notice: String) {
+#[doc(hidden)]
+pub async fn route_check_request_settled(orch: &Orchestrator, uri: &str, notice: String) {
     let routed = route_wake(
         orch,
         WakeEvent {
@@ -668,7 +686,8 @@ pub enum ChecksSubscribeOutcome {
     Subscribed,
 }
 
-pub(super) fn immediate_fire(settlement: &crate::execution::checks_settlement::Settlement) -> bool {
+#[doc(hidden)]
+pub fn immediate_fire(settlement: &crate::execution::checks_settlement::Settlement) -> bool {
     matches!(
         settlement,
         crate::execution::checks_settlement::Settlement::Settled { verdictless }

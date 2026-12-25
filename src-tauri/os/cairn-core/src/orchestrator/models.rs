@@ -70,7 +70,8 @@ impl Orchestrator {
 }
 
 impl ModelRuntime {
-    pub(crate) fn local(
+    #[doc(hidden)]
+    pub fn local(
         process: Arc<dyn cairn_core_base::services::ProcessSpawner>,
         managed: ManagedTools,
     ) -> Self {
@@ -98,7 +99,8 @@ impl ModelRuntime {
 
 pub(crate) const MANAGED_CLI_SWAP_EXIT_REASON: &str = "managed_cli_swap";
 
-pub(crate) fn resolve_managed_cli(
+#[doc(hidden)]
+pub fn resolve_managed_cli(
     orch: &Orchestrator,
     host: &dyn SessionHost,
     cli: Cli,
@@ -442,7 +444,8 @@ async fn run_facts(dbs: &DbState, run_id: &str) -> Result<RunFacts, String> {
 }
 
 impl Orchestrator {
-    pub(crate) fn provider_serves(&self, key: &str, project_id: Option<&str>) -> Vec<ServedVerb> {
+    #[doc(hidden)]
+    pub fn provider_serves(&self, key: &str, project_id: Option<&str>) -> Vec<ServedVerb> {
         if !catalog::is_supported(key) {
             return Vec::new();
         }
@@ -748,16 +751,21 @@ impl Models for Orchestrator {
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
+    use crate::backends::{AgentPermissions, SessionConfig, SessionStart};
     use crate::credentials::{
-        ApiProvider, CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth,
+        ApiProvider, ClaudeAuth, CodexAuth, CustomModelPolicy, CustomProtocol, CustomSampling,
+        ProviderAuth,
     };
-    use crate::models::UpdateSettings;
+    use crate::models::{Fence, Model, UpdateSettings};
     use crate::orchestrator::OrchestratorBuilder;
     use cairn_core_base::db::DbState;
+    use cairn_core_base::identity::UserIdentity;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use cairn_models::interface::session::{Cli, CodexModels, SessionError, SessionHost};
     use cairn_models::types::catalog::{claude_models, DiscoveredModel, ProviderModelCatalog};
     use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
+    use cairn_models::wire::MessageContent;
     use std::sync::Arc;
 
     pub const API_KEY_SECRET: &str = "sk-ant-secret-api-key-value";
@@ -932,6 +940,108 @@ pub mod testing {
             resets_at: Some(i64::MAX),
             reset_at_text: None,
             window_duration_mins: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub const CLAUDE_KEY: &str = "sk-ant-coverage-claude-key";
+
+    #[doc(hidden)]
+    pub const CODEX_KEY: &str = "sk-coverage-codex-key";
+
+    #[doc(hidden)]
+    pub const PROJECT_DOCTRINE: &str = "Coverage project doctrine, read from the store at launch.";
+
+    #[doc(hidden)]
+    pub struct InertHost;
+
+    impl SessionHost for InertHost {
+        fn name(&self) -> &str {
+            "coverage-host"
+        }
+        fn resolve_cli(&self, cli: Cli) -> Result<String, SessionError> {
+            Ok(format!("/coverage/{cli:?}"))
+        }
+        fn spawn(
+            &self,
+            _config: cairn_platform::services::process::SpawnConfig,
+        ) -> Result<Box<dyn cairn_platform::services::process::ChildProcess>, String> {
+            Err("a coverage launch must not spawn a process".to_string())
+        }
+        fn place_file(&self, dir: &str, name: &str, _contents: &[u8]) -> Result<String, String> {
+            Ok(format!("{dir}/{name}"))
+        }
+        fn prepare_codex_home(&self, models: CodexModels<'_>) -> Result<String, SessionError> {
+            match models {
+                CodexModels::Refresh { login: Some(_) } => Ok("/coverage/codex-home".to_string()),
+                _ => Err(SessionError::Setup(
+                    "Codex did not produce a model catalog for hardening".to_string(),
+                )),
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn identity() -> UserIdentity {
+        UserIdentity {
+            user_id: "coverage-user".into(),
+            email: "coverage@example.com".into(),
+            name: "Coverage".into(),
+            claude_auth: Some(ClaudeAuth::ApiKey(CLAUDE_KEY.into())),
+            codex_auth: Some(CodexAuth::ApiKey(CODEX_KEY.into())),
+            github_token: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn config(run_id: &str, session_id: &str, model: &str, ephemeral: bool) -> SessionConfig {
+        SessionConfig {
+            run_id: run_id.to_string(),
+            working_dir: "/tmp".to_string(),
+            project_id: "project-coverage".to_string(),
+            project_key: "COVERAGE".to_string(),
+            prompt: "hi".to_string(),
+            goal_objective: None,
+            clear_native_goal: false,
+            message_content: MessageContent::text("hi"),
+            opening_author: cairn_models::interface::session::InputAuthor::Operator,
+            system_prompt_content: None,
+            system_prompt_dynamic_tail: None,
+            project_instructions: Some(PROJECT_DOCTRINE.to_string()),
+            model: Some(Model::new(model)),
+            session_start: SessionStart::New {
+                session_id: session_id.to_string(),
+            },
+            mcp: crate::config::mcp_setup::stdio_attachment(
+                "cairn-cmd",
+                3849,
+                None,
+                "dev",
+                None,
+                "standard",
+            ),
+            mcp_bearer: Some(
+                crate::callback::run_bearer::RunBearerBook::default()
+                    .mint(
+                        run_id,
+                        "cairn://p/COVERAGE/1/1/builder",
+                        crate::callback::run_bearer::audience_for_host("127.0.0.1"),
+                    )
+                    .unwrap(),
+            ),
+            home_uri: "cairn://p/COVERAGE/1/1/builder".to_string(),
+            max_thinking_tokens: None,
+            reasoning_effort: None,
+            service_tier: None,
+            permissions: AgentPermissions::new(Fence::Allow),
+            bidirectional: true,
+            identity: Some(identity()),
+            account_id: None,
+            output_schema: None,
+            prompt_profile: Default::default(),
+            prepared_turn: None,
+            is_ephemeral_call: ephemeral,
+            held_at_gate: false,
         }
     }
 }

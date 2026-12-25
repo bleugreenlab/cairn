@@ -2112,7 +2112,7 @@ async fn accounts_after_sign_in(orch: &Orchestrator, id: &str) -> OperatorReques
 #[cfg(unix)]
 #[tokio::test]
 async fn accounts_confirmation_enables_codex_and_waits_for_its_cli_before_sign_in() {
-    use crate::orchestrator::identity::tests::fixture_codex_credentials;
+    use crate::orchestrator::identity::fixture_codex_credentials;
     use cairn_models::managed::{
         codex::CODEX,
         testing::{installed_tools, package_for, pin_for},

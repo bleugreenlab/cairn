@@ -264,7 +264,7 @@ pub(crate) async fn generate_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orchestrator::inference_models::tests::FakeHub;
+    use crate::orchestrator::inference_models::testing::FakeHub;
     use crate::orchestrator::inference_models::{read_repo, weight_sources};
     use cairn_inference::fit::{Arch, HwMemory, MachineHw};
     use cairn_inference::{hf, AcceleratorFamily};

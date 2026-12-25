@@ -186,7 +186,8 @@ pub(crate) fn arm_reserved_compile_recovery(orch: &Orchestrator, job_id: &str, a
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum WaveTrigger<'a> {
+#[doc(hidden)]
+pub enum WaveTrigger<'a> {
     TurnEnd(Option<&'a str>),
     Recovery,
     CompileRecovery(&'a str),
@@ -242,7 +243,8 @@ fn arm_review_wave(orch: &Orchestrator, job_id: &str, trigger: WaveTrigger<'_>) 
     launch_review_wave(orch, job_id, attempt_id, slot);
 }
 
-pub(super) fn claim_review_wave(
+#[doc(hidden)]
+pub fn claim_review_wave(
     orch: &Orchestrator,
     job_id: &str,
     trigger: WaveTrigger<'_>,

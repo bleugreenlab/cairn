@@ -17,7 +17,8 @@ pub(crate) const CODEX_SERVER_LOST_REASON: &str = "codex_server_lost";
 const TOOL_OUTSTANDING_NOTICE: &str = "a tool call was in flight when its shared Codex server was lost, so whether it took effect is unknown. It waits for Continue; check what the call touched first.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Interrupted {
+#[doc(hidden)]
+pub enum Interrupted {
     Idle,
     Turn {
         turn_id: String,
@@ -26,7 +27,8 @@ pub(crate) enum Interrupted {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SessionRecovery {
+#[doc(hidden)]
+pub enum SessionRecovery {
     Stale,
     Resumed {
         interrupted: Interrupted,
@@ -82,8 +84,9 @@ pub fn recover_pooled_sessions(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn recover_session_with(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn recover_session_with(
     orch: &Orchestrator,
     cause: ServerLossCause,
     lost: &LostAttachment,

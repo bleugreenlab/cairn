@@ -7,7 +7,7 @@ use cairn_models::interface::session::{Cli, CodexModels, SessionError, SessionHo
 use cairn_models::session::local::LocalSessionHost;
 use cairn_platform::services::process::{ChildProcess, RealProcessSpawner, SpawnConfig};
 
-use super::launch_coverage_tests::config;
+use super::models::testing::config;
 use super::models::testing::seeded_orchestrator;
 use super::models::ModelRuntime;
 use super::Orchestrator;

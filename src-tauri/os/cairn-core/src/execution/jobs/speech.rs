@@ -101,8 +101,9 @@ impl<'a> ResumeMessage<'a> {
             .join("\n\n")
     }
 
-    #[cfg(test)]
-    pub(crate) fn text(&self) -> String {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn text(&self) -> String {
         self.parts()
             .map(|part| part.text.as_ref())
             .collect::<Vec<_>>()

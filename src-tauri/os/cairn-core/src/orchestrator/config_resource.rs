@@ -952,7 +952,8 @@ type ContextListKey = (&'static str, String, bool, String, PathBuf);
 const SLOW_CONTEXT_LIST: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
-pub(crate) struct ContextListCache {
+#[doc(hidden)]
+pub struct ContextListCache {
     sources: Mutex<HashMap<String, ProjectSourceContext>>,
     sources_generation: AtomicU64,
     migrated: Mutex<HashSet<String>>,

@@ -3,7 +3,8 @@ pub mod agy;
 mod anthropic_messages;
 use cairn_models::types::catalog;
 pub mod claude;
-pub(crate) mod claude_held;
+#[doc(hidden)]
+pub mod claude_held;
 pub(crate) mod claude_transcript;
 pub(crate) mod claude_transcript_retention;
 pub mod codex;
@@ -23,7 +24,8 @@ mod openai_responses;
 pub mod opencode;
 pub mod openrouter;
 pub mod relay;
-pub(crate) mod retention;
+#[doc(hidden)]
+pub mod retention;
 pub(crate) mod rewind_checkpoint;
 mod run_state;
 pub(crate) use run_state::is_task_spawned_run;
@@ -132,7 +134,8 @@ pub struct SessionConfig {
     pub(crate) working_dir: String,
     pub(crate) project_id: String,
     pub(crate) project_key: String,
-    pub(crate) prompt: String,
+    #[doc(hidden)]
+    pub prompt: String,
     pub(crate) goal_objective: Option<String>,
     pub(crate) clear_native_goal: bool,
     #[doc(hidden)]
@@ -146,8 +149,10 @@ pub struct SessionConfig {
     pub(crate) project_instructions: Option<String>,
     pub(crate) model: Option<Model>,
     pub(crate) session_start: SessionStart,
-    pub(crate) mcp: McpServer,
-    pub(crate) mcp_bearer: Option<crate::callback::run_bearer::RunBearer>,
+    #[doc(hidden)]
+    pub mcp: McpServer,
+    #[doc(hidden)]
+    pub mcp_bearer: Option<crate::callback::run_bearer::RunBearer>,
     pub(crate) home_uri: String,
     pub(crate) max_thinking_tokens: Option<i32>,
     pub(crate) reasoning_effort: Option<String>,
@@ -162,7 +167,8 @@ pub struct SessionConfig {
     pub prompt_profile: crate::system_prompt::PromptProfile,
     // WHY: A caller setting this flag must own the pooled thread's lifecycle.
     pub(crate) is_ephemeral_call: bool,
-    pub(crate) held_at_gate: bool,
+    #[doc(hidden)]
+    pub held_at_gate: bool,
 }
 
 #[cfg(feature = "test-utils")]

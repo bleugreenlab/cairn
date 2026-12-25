@@ -1,18 +1,92 @@
-use super::warm_completion_tests::{register_warm_process, test_orchestrator};
-use super::watchdog_recovery::{
+use cairn_core::internal::agent_process::process::RunHandle;
+use cairn_core::internal::backends::codex::ScriptedStdinFixture;
+use cairn_core::internal::orchestrator::lifecycle::warm_completion_tests::register_warm_process;
+use cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::{
     current_recovery_target, finish_settled_recovery, has_pending_resume_trigger,
     recover_provider_watchdog, still_owns_recovery_target, ProviderWatchdogRecovery,
     ALREADY_TERMINAL_RECONCILED_REASON, TARGET_TURN_COMPLETED_REASON,
 };
-use crate::agent_process::process::RunHandle;
-use crate::orchestrator::Orchestrator;
-use crate::runs::watchdog_ledger::{
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::runs::watchdog_ledger::{
     append_watchdog_lifecycle, arm_watchdog, claim_watchdog_recovery, get_watchdog_lease,
     list_watchdog_lifecycle, NewWatchdogLease, NewWatchdogLifecycle, WatchdogIdentity,
     WatchdogLeaseState, WatchdogLifecycleKind, WatchdogPhase,
 };
-use cairn_core_base::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
+use cairn_core_base::storage::{migrated_test_db, LocalDb, RowExt, TEST_PROJECT_SQL};
 use std::sync::{Arc, Mutex};
+
+fn test_orchestrator(db: LocalDb) -> Orchestrator {
+    let orch =
+        cairn_core::internal::orchestrator::lifecycle::warm_completion_tests::test_orchestrator(db);
+    orch.turn_end_tails.set_inline(true);
+    orch
+}
+
+fn scripted_active_stdin_for_test(thread_id: &str, provider_turn_id: &str) -> ScriptedStdinFixture {
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client = std::sync::Arc::new(
+        cairn_models::codex::app_server::AppServerClient::for_test_scripted(
+            vec![
+                Ok(serde_json::json!({
+                    "result": {
+                        "goal": {
+                            "threadId": thread_id,
+                            "objective": "finish work",
+                            "status": "active",
+                            "tokenBudget": null,
+                            "tokensUsed": 0,
+                            "timeUsedSeconds": 0,
+                            "createdAt": 1,
+                            "updatedAt": 2
+                        }
+                    }
+                })),
+                Ok(serde_json::Value::Null),
+                Ok(serde_json::json!({
+                    "result": {
+                        "goal": {
+                            "threadId": thread_id,
+                            "objective": "finish work",
+                            "status": "active",
+                            "tokenBudget": null,
+                            "tokensUsed": 0,
+                            "timeUsedSeconds": 0,
+                            "createdAt": 1,
+                            "updatedAt": 2
+                        }
+                    }
+                })),
+                Ok(serde_json::json!({
+                    "result": {
+                        "goal": {
+                            "threadId": thread_id,
+                            "objective": "finish work",
+                            "status": "active",
+                            "tokenBudget": null,
+                            "tokensUsed": 0,
+                            "timeUsedSeconds": 0,
+                            "createdAt": 1,
+                            "updatedAt": 2
+                        }
+                    }
+                })),
+            ],
+            requests.clone(),
+        ),
+    );
+    let current_turn_id =
+        std::sync::Arc::new(std::sync::Mutex::new(Some(provider_turn_id.to_string())));
+    let stdin = cairn_models::session::codex::CodexControl::new(
+        client,
+        thread_id.to_string(),
+        "/tmp/project".to_string(),
+        None,
+        None,
+        None,
+        current_turn_id.clone(),
+    );
+    (Box::new(stdin), requests, current_turn_id)
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn post_tool_lease_on_an_advanced_provider_turn_interrupts_nothing() {
@@ -50,7 +124,7 @@ async fn post_tool_lease_on_an_advanced_provider_turn_interrupts_nothing() {
     .unwrap();
     let orch = test_orchestrator(db);
     let (stdin, requests, provider_turn) =
-        crate::backends::codex::scripted_active_stdin_for_test("native-thread", "provider-turn");
+        scripted_active_stdin_for_test("native-thread", "provider-turn");
     let mut handle = RunHandle::new(
         Arc::new(Mutex::new(None)),
         Arc::new(Mutex::new(Some(stdin))),
@@ -78,7 +152,9 @@ async fn post_tool_lease_on_an_advanced_provider_turn_interrupts_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_watchdog_hears_a_settled_handoff_before_the_warm_tail_runs() {
-    use super::watchdog_recovery::test_hooks::{self, Seam};
+    use cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::test_hooks::{
+        self, Seam,
+    };
     use cairn_session::agent_process::host_calls::TurnSettleWitness;
 
     struct Told {
@@ -94,7 +170,7 @@ async fn the_watchdog_hears_a_settled_handoff_before_the_warm_tail_runs() {
                 .push((cairn_turn_id.into(), reason.into()));
             let (db, lease, reason) = (self.db.clone(), self.lease.clone(), reason.to_string());
             cairn_core_base::storage::run_db_blocking(move || async move {
-                crate::runs::watchdog_ledger::disarm_watchdog(&db, &lease, &reason, 200)
+                cairn_core::runs::watchdog_ledger::disarm_watchdog(&db, &lease, &reason, 200)
                     .await
                     .map_err(|e| e.to_string())
             })
@@ -145,13 +221,13 @@ async fn the_watchdog_hears_a_settled_handoff_before_the_warm_tail_runs() {
     assert!(owner.is_some());
 
     assert!(
-        crate::orchestrator::lifecycle::transition_owned_completion_to_warm(
+        cairn_core::internal::orchestrator::lifecycle::transition_owned_completion_to_warm(
             &orch,
             &identity,
             owner.as_ref(),
             Some((
-                crate::models::TurnState::Complete,
-                Some(crate::models::TurnEndReason::ArtifactHandoff),
+                cairn_core::models::TurnState::Complete,
+                Some(cairn_core::models::TurnEndReason::ArtifactHandoff),
             )),
         )
     );
@@ -305,8 +381,8 @@ async fn assert_codex_retry_expiry(category: &str, deadline: i64, reason: &str, 
         .await
         .unwrap();
     assert_eq!(counts, Some((1, 1)));
-    let automatic = crate::execution::jobs::continue_job_impl(
-        crate::execution::jobs::WakeCause::System,
+    let automatic = cairn_core::execution::jobs::continue_job_impl(
+        cairn_core::execution::jobs::WakeCause::System,
         &orch,
         "job",
         None,
@@ -579,7 +655,7 @@ async fn a_give_up_on_a_turn_that_already_completed_says_nothing() {
         .write(|conn| {
             let identity = identity.clone();
             Box::pin(async move {
-                super::watchdog_notice::announce_recovery_gave_up_conn(
+                cairn_core::internal::orchestrator::lifecycle::watchdog_notice::announce_recovery_gave_up_conn(
                     conn,
                     &identity,
                     None,
@@ -672,7 +748,12 @@ async fn a_give_up_notice_waits_for_an_addressable_filer_and_arrives_once() {
     };
     let before = standing().await;
     assert_eq!(
-        super::deliver_owed_filer_notices_at(&orch, &orch.db.local, later).await,
+        cairn_core::internal::orchestrator::lifecycle::deliver_owed_filer_notices_at(
+            &orch,
+            &orch.db.local,
+            later
+        )
+        .await,
         0
     );
     assert_eq!(
@@ -694,11 +775,20 @@ async fn a_give_up_notice_waits_for_an_addressable_filer_and_arrives_once() {
         .await
         .unwrap();
     assert_eq!(
-        super::deliver_owed_filer_notices(&orch, &orch.db.local).await,
+        cairn_core::internal::orchestrator::lifecycle::deliver_owed_filer_notices(
+            &orch,
+            &orch.db.local
+        )
+        .await,
         1
     );
     assert_eq!(
-        super::deliver_owed_filer_notices_at(&orch, &orch.db.local, later).await,
+        cairn_core::internal::orchestrator::lifecycle::deliver_owed_filer_notices_at(
+            &orch,
+            &orch.db.local,
+            later
+        )
+        .await,
         0
     );
     assert_eq!(standing().await, before, "a delivery pass settled nothing");
@@ -748,7 +838,8 @@ async fn the_restart_sweep_settles_only_a_job_still_resting_on_the_cut_turn() {
         .await
         .unwrap();
     let before = standing().await;
-    super::sweep_give_up_notices(&orch, &orch.db.local).await;
+    cairn_core::internal::orchestrator::lifecycle::sweep_give_up_notices(&orch, &orch.db.local)
+        .await;
     assert_eq!(
         notice_readiness(&orch).await,
         vec![("nothing_to_settle".to_string(), true)]
@@ -768,7 +859,8 @@ async fn the_restart_sweep_settles_only_a_job_still_resting_on_the_cut_turn() {
         ))
         .await
         .unwrap();
-    super::sweep_give_up_notices(&orch, &orch.db.local).await;
+    cairn_core::internal::orchestrator::lifecycle::sweep_give_up_notices(&orch, &orch.db.local)
+        .await;
     assert_eq!(
         notice_readiness(&orch).await,
         vec![("settled".to_string(), true)]
@@ -812,8 +904,16 @@ async fn a_failed_first_delivery_is_retried_by_the_sweep() {
         .execute_batch("DROP TRIGGER reject_filer_notice;")
         .await
         .unwrap();
-    assert_eq!(super::sweep_give_up_notices(&orch, &orch.db.local).await, 1);
-    assert_eq!(super::sweep_give_up_notices(&orch, &orch.db.local).await, 0);
+    assert_eq!(
+        cairn_core::internal::orchestrator::lifecycle::sweep_give_up_notices(&orch, &orch.db.local)
+            .await,
+        1
+    );
+    assert_eq!(
+        cairn_core::internal::orchestrator::lifecycle::sweep_give_up_notices(&orch, &orch.db.local)
+            .await,
+        0
+    );
     let notices = give_up_notices(&orch).await;
     assert_eq!(notices.len(), 2, "{notices:?}");
     assert_eq!(
@@ -1014,7 +1114,9 @@ fn register_warm_codex_process(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn callback_diagnostic_distinguishes_serial_delivery_from_nondelivery() {
-    use super::watchdog_recovery::{detect_missing_callback, record_late_callback};
+    use cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::{
+        detect_missing_callback, record_late_callback,
+    };
 
     let (orch, _) = active_watchdog_fixture("callback-diagnostic").await;
     let db = &orch.db.local;
@@ -1075,9 +1177,11 @@ async fn callback_diagnostic_distinguishes_serial_delivery_from_nondelivery() {
         Some("turn")
     );
     assert_eq!(
-        super::unanswered_calls::open_call_names(db, "run", "turn")
-            .await
-            .unwrap(),
+        cairn_core::internal::orchestrator::lifecycle::unanswered_calls::open_call_names(
+            db, "run", "turn"
+        )
+        .await
+        .unwrap(),
         ["run"]
     );
     record_late_callback(db, "run", "run", "second", answered + 477)
@@ -1112,8 +1216,12 @@ async fn rebound_callback_tracking_cannot_diagnose_an_existing_assistant_event()
     .unwrap();
     register_warm_codex_process(&orch, Some("provider-turn"));
     orch.process_state.begin_turn("run", "turn");
-    super::watchdog_recovery::detect_missing_callback(&orch, "run", chrono::Utc::now().timestamp())
-        .unwrap();
+    cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::detect_missing_callback(
+        &orch,
+        "run",
+        chrono::Utc::now().timestamp(),
+    )
+    .unwrap();
     assert_eq!(
         db.query_opt(
             "SELECT count(*) FROM runner_events WHERE kind = 'tool_call_not_received'",
@@ -1128,7 +1236,7 @@ async fn rebound_callback_tracking_cannot_diagnose_an_existing_assistant_event()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_claimed_after_its_turn_completed_kills_nothing() {
-    use crate::runs::watchdog_reconciler::{
+    use cairn_core::runs::watchdog_reconciler::{
         reconcile_watchdog_leases, ReconcileScope, DEFAULT_HEARTBEAT_GRACE_SECS,
     };
 
@@ -1291,7 +1399,7 @@ async fn recovery_kill_keeps_the_jobs_background_terminals() {
 
 struct NoExactInterrupt;
 
-impl crate::agent_process::process::SessionControl for NoExactInterrupt {
+impl cairn_core::internal::agent_process::process::SessionControl for NoExactInterrupt {
     fn open_turn(
         &mut self,
         _content: &cairn_models::wire::MessageContent,
@@ -1338,11 +1446,11 @@ fn delivery_node_snapshot() -> String {
     pr["nodeType"] = "pr".into();
     pr["name"] = "PR".into();
     snapshot["recipe"]["nodes"].as_array_mut().unwrap().push(pr);
-    snapshot["recipe"]["edges"] = serde_json::json!([crate::models::RecipeEdge {
+    snapshot["recipe"]["edges"] = serde_json::json!([cairn_core::models::RecipeEdge {
         id: "builder-pr".into(),
-        edge_type: crate::models::RecipeEdgeType::Control,
+        edge_type: cairn_core::models::RecipeEdgeType::Control,
         source_node_id: "builder-node".into(),
-        source_handle: crate::models::PUBLISH_HANDLE.into(),
+        source_handle: cairn_core::models::PUBLISH_HANDLE.into(),
         target_node_id: "pr-node".into(),
         target_handle: "control-in".into(),
     }]);
@@ -1378,16 +1486,16 @@ fn contract_satisfied_node_snapshot() -> String {
         })
     };
     let mut plan = node("plan-node", "artifact", "Plan");
-    plan["artifactConfig"] = serde_json::to_value(crate::models::ArtifactNodeConfig {
+    plan["artifactConfig"] = serde_json::to_value(cairn_core::models::ArtifactNodeConfig {
         name: "plan".into(),
         schema: Some(serde_json::json!({"type": "object"})),
-        confirm_policy: crate::models::ConfirmPolicy::Auto,
+        confirm_policy: cairn_core::models::ConfirmPolicy::Auto,
         content: None,
     })
     .unwrap();
-    let edge = serde_json::to_value(crate::models::RecipeEdge {
+    let edge = serde_json::to_value(cairn_core::models::RecipeEdge {
         id: "builder-plan".into(),
-        edge_type: crate::models::RecipeEdgeType::Context,
+        edge_type: cairn_core::models::RecipeEdgeType::Context,
         source_node_id: "builder-node".into(),
         source_handle: "context-out".into(),
         target_node_id: "plan-node".into(),
@@ -1411,14 +1519,14 @@ fn contract_satisfied_node_snapshot() -> String {
 
 async fn claude_post_tool_fixture(
     name: &str,
-    control: Box<dyn crate::agent_process::process::SessionControl>,
+    control: Box<dyn cairn_core::internal::agent_process::process::SessionControl>,
 ) -> (Orchestrator, WatchdogIdentity) {
     claude_post_tool_fixture_for(name, control, CutJob::Standalone).await
 }
 
 async fn claude_post_tool_fixture_for(
     name: &str,
-    control: Box<dyn crate::agent_process::process::SessionControl>,
+    control: Box<dyn cairn_core::internal::agent_process::process::SessionControl>,
     shape: CutJob,
 ) -> (Orchestrator, WatchdogIdentity) {
     let db = migrated_test_db(name).await;
@@ -1681,7 +1789,7 @@ struct InterruptRun {
     turns: Vec<(String, String, Option<String>)>,
     job: Option<(String, Option<String>)>,
     execution: Option<String>,
-    lifecycle: Vec<crate::runs::watchdog_ledger::WatchdogLifecycle>,
+    lifecycle: Vec<cairn_core::runs::watchdog_ledger::WatchdogLifecycle>,
     interrupts: usize,
     interlude: Option<String>,
     told_before_settle: usize,
@@ -1797,17 +1905,21 @@ async fn assert_released_interrupt_settles_the_node(
     if !matches!(obstacle, Obstacle::LaunchRefused) {
         assert_eq!(runs, 1, "{state}");
     }
-    crate::runs::watchdog_reconciler::reconcile_watchdog_leases(
+    cairn_core::runs::watchdog_reconciler::reconcile_watchdog_leases(
         &run.orch.db.local,
-        crate::runs::watchdog_reconciler::ReconcileScope::Periodic,
+        cairn_core::runs::watchdog_reconciler::ReconcileScope::Periodic,
         chrono::Utc::now().timestamp(),
-        crate::runs::watchdog_reconciler::DEFAULT_HEARTBEAT_GRACE_SECS,
+        cairn_core::runs::watchdog_reconciler::DEFAULT_HEARTBEAT_GRACE_SECS,
         &run.orch,
     )
     .await
     .unwrap();
     assert_eq!(
-        super::deliver_owed_filer_notices(&run.orch, &run.orch.db.local).await,
+        cairn_core::internal::orchestrator::lifecycle::deliver_owed_filer_notices(
+            &run.orch,
+            &run.orch.db.local
+        )
+        .await,
         0
     );
     assert_told(give_up_notices(&run.orch).await);
@@ -1907,7 +2019,11 @@ async fn a_cut_review_whose_recovery_gave_up_tells_its_parent_once() {
         "{state}: {notices:?}"
     );
     assert_eq!(
-        super::deliver_owed_filer_notices(&run.orch, &run.orch.db.local).await,
+        cairn_core::internal::orchestrator::lifecycle::deliver_owed_filer_notices(
+            &run.orch,
+            &run.orch.db.local
+        )
+        .await,
         0
     );
     assert_eq!(cut_notices_to_parent(&run.orch).await.len(), 1, "{state}");
@@ -1936,7 +2052,7 @@ async fn a_cut_review_with_no_give_up_tells_its_parent_once() {
     let settle = |orch: &Orchestrator| {
         let orch = orch.clone();
         tokio::task::spawn_blocking(move || {
-            crate::execution::advancement::recompute_job(&orch, "job").unwrap();
+            cairn_core::execution::advancement::recompute_job(&orch, "job").unwrap();
         })
     };
     settle(&orch).await.unwrap();
@@ -1956,11 +2072,11 @@ async fn a_cut_review_with_no_give_up_tells_its_parent_once() {
     );
     let replay = orch.clone();
     tokio::task::spawn_blocking(move || {
-        crate::messages::system::emit_job_event(
+        cairn_core::messages::system::emit_job_event(
             &replay,
             "job",
             None,
-            crate::messages::system::JobEvent::Completed,
+            cairn_core::messages::system::JobEvent::Completed,
         );
     })
     .await
@@ -1977,9 +2093,13 @@ async fn run_claude_post_tool_interrupt(
     race: InterruptRace,
     obstacle: Obstacle,
 ) -> InterruptRun {
-    use super::watchdog_recovery::test_hooks::{self, Seam};
-    use crate::agent_process::completion::ClaudeTurnOutcome;
-    use crate::orchestrator::lifecycle::{apply_claude_turn_completion, ClaudeTurnContext};
+    use cairn_core::internal::agent_process::completion::ClaudeTurnOutcome;
+    use cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::test_hooks::{
+        self, Seam,
+    };
+    use cairn_core::internal::orchestrator::lifecycle::{
+        apply_claude_turn_completion, ClaudeTurnContext,
+    };
     use std::sync::mpsc;
 
     let turn_ends = cairn_models::session::claude::ClaudeTurnEnds::default();
@@ -2108,10 +2228,10 @@ async fn run_claude_post_tool_interrupt(
                         .expect("the reader's completion returns before recovery's check");
                     let observed = match obstacle {
                         Obstacle::RetireAttempted => {
-                            let retired = super::process_lifetime::retire_unowned_idle(
+                            let retired = cairn_core::internal::orchestrator::lifecycle::process_lifetime::retire_unowned_idle(
                                 &hook_orch,
                                 "run",
-                                super::process_lifetime::RetireGrounds::CliReplaced,
+                                cairn_core::internal::orchestrator::lifecycle::process_lifetime::RetireGrounds::CliReplaced,
                             );
                             format!("retire={retired:?}")
                         }
@@ -2122,10 +2242,10 @@ async fn run_claude_post_tool_interrupt(
                                 .lock()
                                 .unwrap()
                                 .remove("run");
-                            super::finalize_run(
+                            cairn_core::internal::orchestrator::lifecycle::finalize_run(
                                 &hook_orch,
                                 "run",
-                                crate::models::RunStatus::Exited,
+                                cairn_core::models::RunStatus::Exited,
                             );
                             "run exited".to_string()
                         }
@@ -2163,11 +2283,11 @@ async fn run_claude_post_tool_interrupt(
                 let retried = cairn_core_base::storage::run_db_blocking({
                     let orch = orch.clone();
                     move || async move {
-                        Ok(super::deliver_owed_filer_notices_at(&orch, &orch.db.local, aged).await)
+                        Ok(cairn_core::internal::orchestrator::lifecycle::deliver_owed_filer_notices_at(&orch, &orch.db.local, aged).await)
                     }
                 })
                 .unwrap();
-                let other_recovery = super::watchdog_notice::tell_filer_after_settlement(
+                let other_recovery = cairn_core::internal::orchestrator::lifecycle::watchdog_notice::tell_filer_after_settlement(
                     &orch,
                     orch.db.local.clone(),
                     &WatchdogIdentity {
@@ -2176,7 +2296,7 @@ async fn run_claude_post_tool_interrupt(
                         provider_turn_id: "another-turn".into(),
                         generation: "generation".into(),
                     },
-                    super::watchdog_notice::Settlement::Settled,
+                    cairn_core::internal::orchestrator::lifecycle::watchdog_notice::Settlement::Settled,
                 );
                 told.fetch_add(
                     retried + other_recovery,
@@ -2186,7 +2306,7 @@ async fn run_claude_post_tool_interrupt(
                     cairn_core_base::storage::run_db_blocking({
                         let orch = orch.clone();
                         move || async move {
-                            Ok(super::sweep_give_up_notices(&orch, &orch.db.local).await)
+                            Ok(cairn_core::internal::orchestrator::lifecycle::sweep_give_up_notices(&orch, &orch.db.local).await)
                         }
                     })
                     .unwrap();
@@ -2416,11 +2536,11 @@ async fn claim_left_by_a_restart(
 async fn boot(orch: &Orchestrator) {
     let boot = orch.clone();
     tokio::task::spawn_blocking(move || {
-        crate::runs::queries::reconcile_stale_runs(
+        cairn_core::runs::queries::reconcile_stale_runs(
             &boot,
             boot.services.emitter.as_ref(),
             boot.boot_at,
-            &crate::agent_process::orphan::RecordingProcessTable::default(),
+            &cairn_core::internal::agent_process::orphan::RecordingProcessTable::default(),
         )
     })
     .await
@@ -2430,7 +2550,11 @@ async fn boot(orch: &Orchestrator) {
 async fn hand_over(orch: &Orchestrator, now: i64) -> usize {
     let orch = orch.clone();
     tokio::task::spawn_blocking(move || {
-        crate::orchestrator::lifecycle::hand_over_dead_recovery_claims(&orch, orch.boot_at, now)
+        cairn_core::internal::orchestrator::lifecycle::hand_over_dead_recovery_claims(
+            &orch,
+            orch.boot_at,
+            now,
+        )
     })
     .await
     .unwrap()
@@ -2439,7 +2563,7 @@ async fn hand_over(orch: &Orchestrator, now: i64) -> usize {
 async fn lease_of(
     orch: &Orchestrator,
     identity: &WatchdogIdentity,
-) -> crate::runs::watchdog_ledger::WatchdogLease {
+) -> cairn_core::runs::watchdog_ledger::WatchdogLease {
     get_watchdog_lease(
         &orch.db.local,
         &identity.run_id,
@@ -2785,7 +2909,7 @@ async fn a_claude_lease_on_a_completed_turn_of_an_idle_delivery_builder_stands_d
         Some("idle")
     );
     assert_eq!(
-        super::watchdog_recovery::sweep_stranded_watchdog_jobs(&orch),
+        cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::sweep_stranded_watchdog_jobs(&orch),
         0
     );
 }
@@ -3076,10 +3200,12 @@ fn register_codex_process(
     goal: CodexGoal,
     reply: CodexInterruptReply,
 ) -> ScriptedCodexProcess {
-    use crate::agent_process::completion::{
+    use cairn_core::internal::agent_process::completion::{
         ProviderInterruption, SessionLifetime, SessionTurnCompletion, SessionTurnOutcome,
     };
-    use crate::orchestrator::lifecycle::{apply_codex_turn_completion, CodexTurnContext};
+    use cairn_core::internal::orchestrator::lifecycle::{
+        apply_codex_turn_completion, CodexTurnContext,
+    };
     use cairn_models::codex::app_server::AppServerClient;
     use cairn_session::agent_process::completion::TurnFailureDisposition;
 
@@ -3099,7 +3225,7 @@ fn register_codex_process(
                         provider_reason: Some("interrupted".into()),
                         cause,
                     }),
-                    usage: crate::agent_process::stream::TokenCounts::default(),
+                    usage: cairn_core::internal::agent_process::stream::TokenCounts::default(),
                     session_lifetime: SessionLifetime::Persistent,
                 },
                 CodexTurnContext {
@@ -3422,12 +3548,12 @@ async fn codex_post_tool_fixture(
 
 fn pool_the_run(orch: &Orchestrator) -> Arc<Mutex<Vec<serde_json::Value>>> {
     let (server, stream, requests) =
-        crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
+        cairn_core::internal::backends::codex::pool::testing::recording_server(&orch.codex_pool);
     std::mem::forget(stream);
     let (attachment, notifications) = server
         .attach_for_test(
             "native-thread",
-            crate::backends::codex::pool::AttachmentKind::Session,
+            cairn_core::internal::backends::codex::pool::AttachmentKind::Session,
             Some("run"),
             Some("session"),
             Arc::new(Mutex::new(Some("provider-turn".into()))),
@@ -3504,11 +3630,11 @@ async fn a_stop_during_the_pooled_evidence_window_stands_the_watchdog_down() {
     let pool = pool_the_run(&orch);
 
     let recovery = recover_racing(&orch, &identity, |orch| {
-        crate::orchestrator::lifecycle::kill_session_with_reason(
+        cairn_core::internal::orchestrator::lifecycle::kill_session_with_reason(
             &orch,
             "run",
             "user_stop",
-            crate::orchestrator::lifecycle::TerminalPolicy::Finalize,
+            cairn_core::internal::orchestrator::lifecycle::TerminalPolicy::Finalize,
         )
         .unwrap();
     });

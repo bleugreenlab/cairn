@@ -1,14 +1,14 @@
-use super::child::{issue_recipients, issue_watchers};
-use super::matching::matching_subscription;
-use super::routing::child_attention_message;
-use super::types::FACT_KIND_MESSAGE;
+use cairn_attention::wakes::routing::child_attention_message;
+use cairn_core::internal::orchestrator::wakes::child::{issue_recipients, issue_watchers};
+use cairn_core::internal::orchestrator::wakes::matching::matching_subscription;
+use cairn_core::internal::orchestrator::wakes::types::FACT_KIND_MESSAGE;
 
-use crate::messages::queued::DeliveryUrgency;
-use crate::orchestrator::attention_push::Wake;
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::attention_push::Wake;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::messages::queued::DeliveryUrgency;
 use cairn_db::turso::params;
 
-use super::*;
+use cairn_core::internal::orchestrator::wakes::*;
 use std::sync::Arc;
 
 use cairn_core_base::db::DbState;
@@ -27,7 +27,7 @@ async fn write_thread_definition(
 ) -> Result<String, String> {
     update_thread(
         db,
-        crate::models::UpdateThread {
+        cairn_core::models::UpdateThread {
             id: thread_id.to_string(),
             name: None,
             jurisdiction: None,
@@ -37,11 +37,14 @@ async fn write_thread_definition(
         },
     )
     .await?;
-    crate::threads::ensure_thread_session(db, thread_id).await
+    cairn_core::threads::ensure_thread_session(db, thread_id).await
 }
 
-async fn update_thread(db: &LocalDb, input: crate::models::UpdateThread) -> Result<(), String> {
-    crate::threads::crud::update(db, input)
+async fn update_thread(
+    db: &LocalDb,
+    input: cairn_core::models::UpdateThread,
+) -> Result<(), String> {
+    cairn_core::threads::crud::update(db, input)
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -84,18 +87,18 @@ async fn a_thread_child_establishes_and_reaches_its_thread_session() {
         "the /wakes inverse projection lists thread-parented children"
     );
 
-    crate::orchestrator::attention_delivery::push_to_issue_watchers(
+    cairn_core::internal::orchestrator::attention_delivery::push_to_issue_watchers(
         &db,
         CHILD_URI,
         None,
         "cairn://p/p/2/1/builder/questions",
         Wake::Wake,
-        crate::orchestrator::attention_push::Boundary::Event,
+        cairn_core::internal::orchestrator::attention_push::Boundary::Event,
         "question:q1",
     )
     .await
     .unwrap();
-    let pushes = crate::orchestrator::attention_push::list_pending(&db, &recipient)
+    let pushes = cairn_core::internal::orchestrator::attention_push::list_pending(&db, &recipient)
         .await
         .unwrap();
     assert_eq!(pushes.len(), 1);
@@ -114,7 +117,7 @@ async fn a_thread_childs_recorded_filer_never_steers_its_attention() {
     )
     .await
     .unwrap();
-    let session = crate::threads::ensure_thread_session(&db, "thread")
+    let session = cairn_core::threads::ensure_thread_session(&db, "thread")
         .await
         .unwrap();
 
@@ -198,27 +201,34 @@ async fn a_closed_thread_stops_coordinating_its_children_without_silencing_them(
         "and resolving that answer establishes no session behind the closure"
     );
 
-    super::store::subscribe(&db, "j-watcher", "issue", Some(CHILD_URI), None, "agent")
-        .await
-        .unwrap();
+    cairn_core::internal::orchestrator::wakes::store::subscribe(
+        &db,
+        "j-watcher",
+        "issue",
+        Some(CHILD_URI),
+        None,
+        "agent",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         issue_watchers(&db, CHILD_URI).await.unwrap(),
         vec!["j-watcher".to_string()],
         "the child's own watchers keep receiving what it produces"
     );
-    crate::orchestrator::attention_delivery::push_to_issue_watchers(
+    cairn_core::internal::orchestrator::attention_delivery::push_to_issue_watchers(
         &db,
         CHILD_URI,
         None,
         "cairn://p/p/2/1/builder/questions",
         Wake::Wake,
-        crate::orchestrator::attention_push::Boundary::Event,
+        cairn_core::internal::orchestrator::attention_push::Boundary::Event,
         "question:q1",
     )
     .await
     .unwrap();
     assert_eq!(
-        crate::orchestrator::attention_push::list_pending(&db, "j-watcher")
+        cairn_core::internal::orchestrator::attention_push::list_pending(&db, "j-watcher")
             .await
             .unwrap()
             .len(),
@@ -227,12 +237,12 @@ async fn a_closed_thread_stops_coordinating_its_children_without_silencing_them(
 
     update_thread(
         &db,
-        crate::models::UpdateThread {
+        cairn_core::models::UpdateThread {
             id: "thread".into(),
             name: None,
             jurisdiction: None,
             definition: None,
-            status: Some(crate::models::ThreadStatus::Active),
+            status: Some(cairn_core::models::ThreadStatus::Active),
             model: None,
         },
     )
@@ -263,11 +273,11 @@ async fn a_targeted_wake_to_a_closed_thread_is_dropped_and_spends_nothing() {
     )
     .await
     .unwrap();
-    let job_id = crate::threads::ensure_thread_session(&db, "thread")
+    let job_id = cairn_core::threads::ensure_thread_session(&db, "thread")
         .await
         .unwrap();
     seed_run(&db, &job_id).await;
-    super::store::subscribe_one_shot(
+    cairn_core::internal::orchestrator::wakes::store::subscribe_one_shot(
         &db,
         &job_id,
         "process",
@@ -487,7 +497,7 @@ async fn thread_definition_triggers_rebuild_and_route_to_a_new_session() {
         .unwrap();
     assert!(update_thread(
         &orch.db.local,
-        crate::models::UpdateThread {
+        cairn_core::models::UpdateThread {
             id: "thread".into(),
             name: Some("taken".into()),
             jurisdiction: None,
@@ -560,13 +570,15 @@ fn test_orchestrator_with_services(
         Arc::new(db),
         Arc::new(SearchIndex::open_or_create(index_path).unwrap()),
     ));
-    Orchestrator::builder(
+    let orch = Orchestrator::builder(
         db_state,
         Arc::new(services),
         config_dir,
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
-    .build()
+    .build();
+    orch.turn_end_tails.set_inline(true);
+    orch
 }
 
 async fn seed_run(db: &LocalDb, job_id: &str) {
@@ -653,7 +665,12 @@ async fn gate_owner_of(db: &LocalDb, issue_id: &str) -> cairn_attention::wakes::
     let issue_id = issue_id.to_string();
     db.read(move |conn| {
         let issue_id = issue_id.clone();
-        Box::pin(async move { super::child::gate_owner_for_child_conn(conn, &issue_id).await })
+        Box::pin(async move {
+            cairn_core::internal::orchestrator::wakes::child::gate_owner_for_child_conn(
+                conn, &issue_id,
+            )
+            .await
+        })
     })
     .await
     .unwrap()
@@ -679,7 +696,7 @@ async fn seed_thread_parent_chain(db: &LocalDb) -> String {
     .unwrap();
     seed_child_issue(db).await;
     stamp_spawning_node(db, "j").await;
-    crate::threads::ensure_thread_session(db, "thread")
+    cairn_core::threads::ensure_thread_session(db, "thread")
         .await
         .unwrap()
 }
@@ -764,9 +781,9 @@ async fn a_resolved_parents_child_is_owned_by_the_thread_above_it() {
 
     let (owner, label) = db
         .read(|conn| {
-            Box::pin(
-                async move { crate::execution::checkpoints::gate_owner_conn(conn, "child").await },
-            )
+            Box::pin(async move {
+                cairn_core::execution::checkpoints::gate_owner_conn(conn, "child").await
+            })
         })
         .await
         .unwrap();
@@ -850,7 +867,7 @@ async fn an_ancestry_with_no_live_owner_ends_at_the_operator() {
         .open
         .is_empty());
     assert_eq!(
-        super::child::hand_off_child_attention(&db, "i")
+        cairn_core::internal::orchestrator::wakes::child::hand_off_child_attention(&db, "i")
             .await
             .unwrap(),
         Default::default()
@@ -886,17 +903,18 @@ async fn resolving_a_parent_hands_its_childs_owed_attention_up() {
     set_issue_status(&db, "i", "merged").await;
 
     assert_eq!(
-        super::child::hand_off_child_attention(&db, "i")
+        cairn_core::internal::orchestrator::wakes::child::hand_off_child_attention(&db, "i")
             .await
             .unwrap(),
         handoff(&[&session], &["child"])
     );
-    let keys: Vec<String> = crate::orchestrator::attention_push::list_pending(&db, &session)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|push| push.key)
-        .collect();
+    let keys: Vec<String> =
+        cairn_core::internal::orchestrator::attention_push::list_pending(&db, &session)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|push| push.key)
+            .collect();
     assert_eq!(keys, vec![CHILD_QUESTION_KEY.to_string()]);
     assert_eq!(
         push_count(&db, "delivered_event_id IS NULL", "j").await,
@@ -910,7 +928,7 @@ async fn resolving_a_parent_hands_its_childs_owed_attention_up() {
     );
 
     assert_eq!(
-        super::child::hand_off_child_attention(&db, "i")
+        cairn_core::internal::orchestrator::wakes::child::hand_off_child_attention(&db, "i")
             .await
             .unwrap(),
         handoff(&[], &["child"])
@@ -969,12 +987,13 @@ async fn a_handoff_re_emits_the_childs_current_review_at_the_new_owners_level() 
     let orch = test_orchestrator(db);
     let db = &orch.db.local;
 
-    let owed = super::child::hand_off_child_attention(db, "i")
+    let owed = cairn_core::internal::orchestrator::wakes::child::hand_off_child_attention(db, "i")
         .await
         .unwrap();
     assert_eq!(owed.reviews_owed, vec!["child".to_string()]);
     for child in &owed.reviews_owed {
-        crate::orchestrator::lifecycle::evaluate_review_readiness(&orch, child).await;
+        cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, child)
+            .await;
     }
     assert_eq!(
         review_rows(db, &session).await,
@@ -999,7 +1018,7 @@ async fn a_question_the_new_owner_already_holds_is_not_handed_again() {
     set_issue_status(&db, "i", "merged").await;
 
     assert_eq!(
-        super::child::hand_off_child_attention(&db, "i")
+        cairn_core::internal::orchestrator::wakes::child::hand_off_child_attention(&db, "i")
             .await
             .unwrap(),
         handoff(&[], &["child"])
@@ -1023,13 +1042,13 @@ async fn a_passive_question_wakes_an_unmuted_new_owner() {
     set_issue_status(&db, "i", "merged").await;
 
     assert_eq!(
-        super::child::hand_off_child_attention(&db, "i")
+        cairn_core::internal::orchestrator::wakes::child::hand_off_child_attention(&db, "i")
             .await
             .unwrap()
             .woken,
         vec![session.clone()]
     );
-    let pending = crate::orchestrator::attention_push::list_pending(&db, &session)
+    let pending = cairn_core::internal::orchestrator::attention_push::list_pending(&db, &session)
         .await
         .unwrap();
     assert_eq!(pending.len(), 1);
@@ -1047,11 +1066,13 @@ async fn a_handoff_respects_the_new_owners_unsubscribe() {
         .unwrap();
     set_issue_status(&db, "i", "merged").await;
 
-    assert!(super::child::hand_off_child_attention(&db, "i")
-        .await
-        .unwrap()
-        .woken
-        .is_empty());
+    assert!(
+        cairn_core::internal::orchestrator::wakes::child::hand_off_child_attention(&db, "i")
+            .await
+            .unwrap()
+            .woken
+            .is_empty()
+    );
     assert_eq!(push_count(&db, "1", &session).await, 0);
     assert_eq!(push_count(&db, "delivered_event_id IS NULL", "j").await, 1);
 }
@@ -1088,11 +1109,11 @@ async fn resolving_an_ancestor_hands_off_attention_stranded_below_it() {
     );
 
     set_issue_status(&db, "g", "merged").await;
-    let session = crate::threads::ensure_thread_session(&db, "thread")
+    let session = cairn_core::threads::ensure_thread_session(&db, "thread")
         .await
         .unwrap();
     assert_eq!(
-        super::child::hand_off_child_attention(&db, "g")
+        cairn_core::internal::orchestrator::wakes::child::hand_off_child_attention(&db, "g")
             .await
             .unwrap(),
         handoff(&[&session], &["child"])
@@ -1282,9 +1303,9 @@ fn terminal_exit_message_carries_slug_code_runtime_uri_and_tail() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed() {
-    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
-    use crate::execution::checks_status::{NodeCheckState, NodeCheckStatus};
-    use crate::messages::delivery::HeadTurn;
+    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
+    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
+    use cairn_core::messages::delivery::HeadTurn;
 
     let db = migrated_db().await;
     seed_job(&db).await;
@@ -1392,10 +1413,10 @@ async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed()
 
 fn handoff_lane(
     name: &str,
-    state: crate::execution::checks_status::NodeCheckState,
+    state: cairn_core::execution::checks_status::NodeCheckState,
     observation: Option<&str>,
-) -> crate::execution::checks_status::NodeCheckStatus {
-    crate::execution::checks_status::NodeCheckStatus {
+) -> cairn_core::execution::checks_status::NodeCheckStatus {
+    cairn_core::execution::checks_status::NodeCheckStatus {
         observation_id: observation.map(str::to_string),
         citation: None,
         job_id: "b".to_string(),
@@ -1433,14 +1454,14 @@ fn handoff_lane(
 }
 
 fn handoff_snapshot(
-    statuses: Vec<crate::execution::checks_status::NodeCheckStatus>,
+    statuses: Vec<cairn_core::execution::checks_status::NodeCheckStatus>,
     wave_in_flight: bool,
-) -> crate::execution::checks_settlement::ChecksSnapshot {
-    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
+) -> cairn_core::execution::checks_settlement::ChecksSnapshot {
+    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
     ChecksSnapshot {
         settlement: classify(
             &statuses,
-            crate::messages::delivery::HeadTurn::Idle,
+            cairn_core::messages::delivery::HeadTurn::Idle,
             wave_in_flight,
         ),
         statuses,
@@ -1467,14 +1488,14 @@ fn handoff_wave(head: &str) -> HandoffWave {
 async fn route_handoff_snapshot(
     orch: &Orchestrator,
     wave: &HandoffWave,
-    snapshot: &crate::execution::checks_settlement::ChecksSnapshot,
+    snapshot: &cairn_core::execution::checks_settlement::ChecksSnapshot,
 ) -> Result<WakeRouteAction, String> {
     route_handoff_checks(orch, wave, &HandoffSettlement::of(snapshot)).await
 }
 
 fn reading(
-    snapshot: crate::execution::checks_settlement::ChecksSnapshot,
-) -> impl FnOnce() -> std::future::Ready<Option<crate::execution::checks_settlement::ChecksSnapshot>>
+    snapshot: cairn_core::execution::checks_settlement::ChecksSnapshot,
+) -> impl FnOnce() -> std::future::Ready<Option<cairn_core::execution::checks_settlement::ChecksSnapshot>>
 {
     move || std::future::ready(Some(snapshot))
 }
@@ -1509,7 +1530,7 @@ async fn handoff_messages(db: &LocalDb) -> Vec<String> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
-    use crate::execution::checks_status::NodeCheckState::{NotApplicable, Passed, Pending};
+    use cairn_core::execution::checks_status::NodeCheckState::{NotApplicable, Passed, Pending};
 
     let db = migrated_db().await;
     seed_job(&db).await;
@@ -1552,7 +1573,9 @@ async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_handoff_wave_is_told_from_its_kept_settlement_whatever_its_lanes_later_read() {
-    use crate::execution::checks_status::NodeCheckState::{Failed, NotApplicable, Passed, Pending};
+    use cairn_core::execution::checks_status::NodeCheckState::{
+        Failed, NotApplicable, Passed, Pending,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     const HEAD: &str = "67dc390a1894a5e1c0de";
 
@@ -1630,7 +1653,7 @@ async fn a_handoff_wave_is_told_from_its_kept_settlement_whatever_its_lanes_late
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_wave_announced_before_its_settlement_was_kept_reaches_only_reviewers_it_missed() {
-    use crate::execution::checks_status::NodeCheckState::{Failed, Pending};
+    use cairn_core::execution::checks_status::NodeCheckState::{Failed, Pending};
     const HEAD: &str = "41120e742198a5e1c0de";
 
     let db = migrated_db().await;
@@ -1696,7 +1719,7 @@ async fn a_wave_announced_before_its_settlement_was_kept_reaches_only_reviewers_
 
 #[test]
 fn a_handoff_notice_leaves_the_earlier_build_sentence_to_the_checks_page() {
-    use crate::execution::checks_status::NodeCheckState::Passed;
+    use cairn_core::execution::checks_status::NodeCheckState::Passed;
     let earlier = "recorded at this head by an earlier Cairn build (source-v1:37564ffaf8752a17); a \
                    verdict is reused only by the build that recorded it, so a new wave on this head \
                    runs the lane again";
@@ -1730,7 +1753,7 @@ async fn the_announced_handoff_lookup_seeks_the_receipt_key_index() {
         .query_all(
             format!(
                 "EXPLAIN QUERY PLAN {}",
-                super::checks::ANNOUNCED_HANDOFF_KEYS_SQL
+                cairn_core::internal::orchestrator::wakes::checks::ANNOUNCED_HANDOFF_KEYS_SQL
             ),
             ("a".to_string(), "b".to_string(), 0_i64),
             |row| row.text(3),
@@ -1753,8 +1776,8 @@ async fn the_announced_handoff_lookup_seeks_the_receipt_key_index() {
 
 #[test]
 fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
-    use crate::execution::checks_status::NodeCheckState::{Failed, Passed, Unverified};
-    use crate::execution::lint_baseline::{ShownLintFinding, UnattributedLintFindings};
+    use cairn_checks::lint_baseline::{ShownLintFinding, UnattributedLintFindings};
+    use cairn_core::execution::checks_status::NodeCheckState::{Failed, Passed, Unverified};
     let finding = |file: &str, in_branch_diff: bool| ShownLintFinding {
         file: file.to_string(),
         rule: Some("rule".to_string()),
@@ -1791,7 +1814,7 @@ fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
         ],
         false,
     );
-    let message = super::checks::format_handoff_checks_message(
+    let message = cairn_core::internal::orchestrator::wakes::checks::format_handoff_checks_message(
         &handoff_wave("af7994f8892eb430e9b4d8928adb98677a9755aa"),
         &HandoffSettlement::of(&snapshot),
     );
@@ -1823,7 +1846,7 @@ fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_red_wave_and_each_new_head_are_their_own_wake() {
-    use crate::execution::checks_status::NodeCheckState::{Failed, Passed};
+    use cairn_core::execution::checks_status::NodeCheckState::{Failed, Passed};
 
     let db = migrated_db().await;
     seed_job(&db).await;
@@ -1869,7 +1892,7 @@ async fn a_red_wave_and_each_new_head_are_their_own_wake() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
-    use crate::execution::checks_status::NodeCheckState::Passed;
+    use cairn_core::execution::checks_status::NodeCheckState::Passed;
 
     let db = migrated_db().await;
     seed_job(&db).await;
@@ -1944,7 +1967,7 @@ async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_handoff_wave_that_conflicts_with_base_tells_its_reviewer_once_per_conflict() {
-    use crate::execution::checks_status::NodeCheckState::Pending;
+    use cairn_core::execution::checks_status::NodeCheckState::Pending;
     const PATH: &str = "src-tauri/os/cairn-workspace-hack/Cargo.toml";
 
     let db = migrated_db().await;
@@ -1953,7 +1976,7 @@ async fn a_handoff_wave_that_conflicts_with_base_tells_its_reviewer_once_per_con
     let orch = test_orchestrator(db);
 
     let wave = |base: &str| HandoffWave {
-        conflict: Some(crate::execution::checks_turn_end::WaveConflict {
+        conflict: Some(cairn_core::execution::checks_turn_end::WaveConflict {
             head: "e19aaa2f9b5487122fb1".to_string(),
             base_branch: "main".to_string(),
             base: base.to_string(),
@@ -2051,9 +2074,9 @@ async fn a_handoff_wave_that_conflicts_with_base_tells_its_reviewer_once_per_con
 
 #[tokio::test(flavor = "current_thread")]
 async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
-    use crate::execution::checks_settlement::{classify, ChecksSnapshot, Settlement};
-    use crate::execution::checks_status::{NodeCheckState, NodeCheckStatus};
-    use crate::messages::delivery::HeadTurn;
+    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot, Settlement};
+    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
+    use cairn_core::messages::delivery::HeadTurn;
 
     let db = migrated_db().await;
     seed_job(&db).await;
@@ -2147,10 +2170,10 @@ async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
 
 #[test]
 fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
-    use super::checks::immediate_fire;
-    use crate::execution::checks_settlement::{classify, Settlement};
-    use crate::execution::checks_status::{NodeCheckState, NodeCheckStatus};
-    use crate::messages::delivery::HeadTurn;
+    use cairn_core::execution::checks_settlement::{classify, Settlement};
+    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
+    use cairn_core::internal::orchestrator::wakes::checks::immediate_fire;
+    use cairn_core::messages::delivery::HeadTurn;
 
     let lane = |name: &str, state: NodeCheckState| NodeCheckStatus {
         observation_id: None,
@@ -2208,9 +2231,9 @@ fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
 
 #[test]
 fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
-    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
-    use crate::execution::checks_status::{NodeCheckState, NodeCheckStatus};
-    use crate::messages::delivery::HeadTurn;
+    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
+    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
+    use cairn_core::messages::delivery::HeadTurn;
 
     let lane = |name: &str, state: NodeCheckState| NodeCheckStatus {
         observation_id: None,
@@ -2267,11 +2290,11 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
 
 #[test]
 fn compile_hold_settlement_reports_no_review_yet_only_for_an_all_held_wave() {
-    use crate::execution::checks::CheckFailureKind;
-    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
-    use crate::execution::checks_status::{test_status, NodeCheckState, WaveCadence};
-    use crate::execution::checks_turn_end::format_checks_section;
-    use crate::messages::delivery::HeadTurn;
+    use cairn_core::execution::checks::CheckFailureKind;
+    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
+    use cairn_core::execution::checks_status::{test_status, NodeCheckState, WaveCadence};
+    use cairn_core::execution::checks_turn_end::format_checks_section;
+    use cairn_core::messages::delivery::HeadTurn;
 
     let mut held = test_status(
         "rust-tests",
@@ -2318,10 +2341,10 @@ fn compile_hold_settlement_reports_no_review_yet_only_for_an_all_held_wave() {
 
 #[test]
 fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
-    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
-    use crate::execution::checks_status::{observation_citation, test_status, NodeCheckState};
-    use crate::execution::checks_turn_end::format_checks_section;
-    use crate::messages::delivery::HeadTurn;
+    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
+    use cairn_core::execution::checks_status::{observation_citation, test_status, NodeCheckState};
+    use cairn_core::execution::checks_turn_end::format_checks_section;
+    use cairn_core::messages::delivery::HeadTurn;
 
     let passed_citation = observation_citation("cairn", "api", &"0a".repeat(20), 269245);
     let failed_citation = observation_citation(
@@ -2350,7 +2373,7 @@ fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
 
     let block = format_checks_section(
         &statuses,
-        crate::execution::checks_status::WaveCadence::default(),
+        cairn_core::execution::checks_status::WaveCadence::default(),
     )
     .unwrap();
     let snapshot = ChecksSnapshot {
@@ -2394,9 +2417,9 @@ fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
 
 #[test]
 fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_run() {
-    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
-    use crate::execution::checks_status::{main_only_notice, NodeCheckState, NodeCheckStatus};
-    use crate::messages::delivery::HeadTurn;
+    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
+    use cairn_core::execution::checks_status::{main_only_notice, NodeCheckState, NodeCheckStatus};
+    use cairn_core::messages::delivery::HeadTurn;
 
     let lane = |name: &str, state: NodeCheckState, when: &str| NodeCheckStatus {
         observation_id: None,
@@ -2486,9 +2509,9 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         );
     }
 
-    let gap = crate::execution::platform_gaps::PlatformGap {
+    let gap = cairn_core::execution::platform_gaps::PlatformGap {
         os: "macos".to_string(),
-        files: vec![crate::execution::platform_gaps::GapFile {
+        files: vec![cairn_core::execution::platform_gaps::GapFile {
             file: "src-tauri/os/cairn-core/src/rebuilds.rs".to_string(),
             module: "rebuilds::relaunch".to_string(),
             target: "lib".to_string(),
@@ -2558,7 +2581,7 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
 
 #[test]
 fn a_reason_every_lane_shares_is_said_once() {
-    use crate::execution::checks_status::NodeCheckState::Pending;
+    use cairn_core::execution::checks_status::NodeCheckState::Pending;
 
     const NAMES: [&str; 46] = [
         "agy-pin",
@@ -2647,7 +2670,7 @@ fn a_reason_every_lane_shares_is_said_once() {
 
 #[test]
 fn a_mixed_wave_rolls_up_only_the_lanes_that_share_an_account() {
-    use crate::execution::checks_status::NodeCheckState::{Failed, Passed, Pending};
+    use cairn_core::execution::checks_status::NodeCheckState::{Failed, Passed, Pending};
 
     let mut statuses = Vec::new();
     for name in ["rust-tests", "frontend-tests"] {
@@ -2698,8 +2721,8 @@ fn a_mixed_wave_rolls_up_only_the_lanes_that_share_an_account() {
 
 #[test]
 fn a_node_merged_before_any_plan_wakes_with_one_line() {
-    use crate::execution::checks_settlement::{classify, ChecksSnapshot, Retirement};
-    use crate::messages::delivery::HeadTurn;
+    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot, Retirement};
+    use cairn_core::messages::delivery::HeadTurn;
 
     let snapshot = ChecksSnapshot {
         settlement: classify(&[], HeadTurn::Idle, false),
@@ -2831,7 +2854,7 @@ fn terminal_exit_wake_matches_the_terminal_and_details_the_record() {
         retention: "kept for 7 days after its issue resolves".to_string(),
         disclosure: None,
     };
-    let event = super::terminal::terminal_exit_event_for_test(
+    let event = cairn_core::internal::orchestrator::wakes::terminal::terminal_exit_event_for_test(
         "tests",
         "cairn://p/p/1/1/builder/terminal/tests",
         Some(&notice),
@@ -3964,8 +3987,8 @@ async fn mute_downgrade_lowers_wake_for_muted_source_only() {
 
 mod rebuild {
     use super::*;
-    use crate::orchestrator::build_change::BuildChange;
-    use crate::runs::branch::CommitRefusal;
+    use cairn_core::internal::orchestrator::build_change::BuildChange;
+    use cairn_core::runs::branch::CommitRefusal;
     use futures_util::future::BoxFuture;
     use std::time::Duration;
 
@@ -4070,7 +4093,7 @@ mod rebuild {
     }
 
     async fn delivered(orch: &Orchestrator, run_id: &str) -> Vec<String> {
-        crate::routes::drain_fact_log(orch).await;
+        cairn_core::routes::drain_fact_log(orch).await;
         orch.db
             .local
             .query_all(
@@ -4486,7 +4509,7 @@ mod rebuild {
         )
         .await
         .unwrap();
-        let job_id = crate::threads::ensure_thread_session(&db, "thread")
+        let job_id = cairn_core::threads::ensure_thread_session(&db, "thread")
             .await
             .unwrap();
         super::seed_run(&db, &job_id).await;
@@ -4501,12 +4524,16 @@ mod rebuild {
         assert_eq!(armed(&orch, &job_id).await, 0, "never re-armed");
         let now = || chrono::Utc::now().timestamp_millis();
         assert_eq!(
-            crate::routes::flush_due_wakes(&orch, now()).await.unwrap(),
+            cairn_core::routes::worker::flush_due_wakes(&orch, now())
+                .await
+                .unwrap(),
             1
         );
         assert!(delivered_now(&orch, &run_id).await.is_empty());
         assert_eq!(
-            crate::routes::flush_due_wakes(&orch, now()).await.unwrap(),
+            cairn_core::routes::worker::flush_due_wakes(&orch, now())
+                .await
+                .unwrap(),
             0,
             "held, it is parked until its horizon, not polled"
         );
@@ -4521,7 +4548,7 @@ mod rebuild {
             .unwrap()
             .unwrap();
         assert!(
-            parked >= now() + crate::routes::HELD_HORIZON_MS - 60_000,
+            parked >= now() + cairn_core::routes::HELD_HORIZON_MS - 60_000,
             "{parked}"
         );
         let thread = cairn_attention::wakes::StableRecipient::Thread("thread".into());
@@ -4538,7 +4565,9 @@ mod rebuild {
         reopen(&orch, "thread").await;
         assert_eq!(pass(&orch, Some(CONTAINING)).await, RebuildPass::default());
         assert_eq!(
-            crate::routes::flush_due_wakes(&orch, now()).await.unwrap(),
+            cairn_core::routes::worker::flush_due_wakes(&orch, now())
+                .await
+                .unwrap(),
             1,
             "reopening re-arms the held wake"
         );
@@ -4563,18 +4592,18 @@ mod rebuild {
     }
 
     async fn reopen(orch: &Orchestrator, thread_id: &str) {
-        crate::threads::crud::update_with_lifecycle(
+        cairn_core::threads::crud::update_with_lifecycle(
             orch,
             &orch.db.local,
-            crate::models::UpdateThread {
+            cairn_core::models::UpdateThread {
                 id: thread_id.to_string(),
                 name: None,
                 jurisdiction: None,
                 definition: None,
-                status: Some(crate::models::ThreadStatus::Active),
+                status: Some(cairn_core::models::ThreadStatus::Active),
                 model: None,
             },
-            crate::threads::crud::ThreadEditor::Agent,
+            cairn_core::threads::crud::ThreadEditor::Agent,
         )
         .await
         .unwrap();
@@ -4592,7 +4621,7 @@ mod rebuild {
         )
         .await
         .unwrap();
-        let job_id = crate::threads::ensure_thread_session(&db, "thread")
+        let job_id = cairn_core::threads::ensure_thread_session(&db, "thread")
             .await
             .unwrap();
         super::seed_run(&db, &job_id).await;
@@ -4604,19 +4633,23 @@ mod rebuild {
         set_thread_status(&orch.db.local, "closed").await;
         assert_eq!(pass(&orch, Some(CONTAINING)).await.fired, 1);
         let now = || chrono::Utc::now().timestamp_millis();
-        crate::routes::flush_due_wakes(&orch, now()).await.unwrap();
+        cairn_core::routes::worker::flush_due_wakes(&orch, now())
+            .await
+            .unwrap();
 
         orch.db
             .local
             .execute_batch(&format!(
                 "UPDATE delivery_receipts SET created_at = created_at - {};
                  UPDATE fact_log_wakes SET deliver_after = 0 WHERE delivered_at IS NULL;",
-                crate::routes::HELD_HORIZON_MS + 1_000
+                cairn_core::routes::HELD_HORIZON_MS + 1_000
             ))
             .await
             .unwrap();
         assert_eq!(
-            crate::routes::flush_due_wakes(&orch, now()).await.unwrap(),
+            cairn_core::routes::worker::flush_due_wakes(&orch, now())
+                .await
+                .unwrap(),
             1
         );
         let (state, why) = orch
@@ -4639,7 +4672,7 @@ mod rebuild {
             &orch.db.local,
             &cairn_attention::wakes::StableRecipient::Thread("thread".into()),
             REBUILD_WAKE_KEY_PREFIX,
-            now() - crate::routes::HELD_HORIZON_MS,
+            now() - cairn_core::routes::HELD_HORIZON_MS,
         )
         .await
         .unwrap();
@@ -4653,7 +4686,7 @@ mod rebuild {
     }
 
     async fn notice_fixture(temp: &std::path::Path) -> (Orchestrator, Arc<LocalDb>) {
-        let (orch, db) = crate::routes::fixture::orchestrator(temp, &[]).await;
+        let (orch, db) = cairn_core::routes::fixture::orchestrator(temp, &[]).await;
         db.execute_batch(
             "INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('n0','p','n0','active',1,1);
              INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('n0-job','n0','p','running','thread',1,1);
@@ -4697,7 +4730,7 @@ mod rebuild {
         cairn_core_base::storage::recover_fact_log(db, i64::MAX / 2, 0)
             .await
             .unwrap();
-        crate::routes::drain_fact_log(orch).await;
+        cairn_core::routes::drain_fact_log(orch).await;
         db.execute(
             "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at, one_shot)
              VALUES(?1, 'n0-job', ?2, ?3, ?4, 'active', 'agent', 1, 1, 1)",
@@ -4715,7 +4748,7 @@ mod rebuild {
             RebuildPass::default(),
             "the unique firing key refuses a second receipt"
         );
-        crate::routes::drain_fact_log(orch).await;
+        cairn_core::routes::drain_fact_log(orch).await;
         assert_eq!(told(db, "n0-run").await.len(), 1, "nothing more");
     }
 
@@ -4750,11 +4783,13 @@ mod rebuild {
         .await
         .unwrap();
         let change = rebuilt_boot().build_change.unwrap();
-        crate::orchestrator::build_change::announce_project(&orch, &change, "p", "cairn")
-            .await
-            .unwrap()
-            .expect("the notice is new");
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::internal::orchestrator::build_change::announce_project(
+            &orch, &change, "p", "cairn",
+        )
+        .await
+        .unwrap()
+        .expect("the notice is new");
+        cairn_core::routes::drain_fact_log(&orch).await;
 
         let wakes = db
             .query_all(
@@ -4793,11 +4828,13 @@ mod rebuild {
         .await
         .unwrap();
         let change = rebuilt_boot().build_change.unwrap();
-        crate::orchestrator::build_change::announce_project(&orch, &change, "p", "cairn")
-            .await
-            .unwrap()
-            .expect("the notice is new");
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::internal::orchestrator::build_change::announce_project(
+            &orch, &change, "p", "cairn",
+        )
+        .await
+        .unwrap()
+        .expect("the notice is new");
+        cairn_core::routes::drain_fact_log(&orch).await;
         assert_eq!(
             count(
                 &db,
@@ -4842,11 +4879,13 @@ mod rebuild {
         .await
         .unwrap();
         let change = rebuilt_boot().build_change.unwrap();
-        crate::orchestrator::build_change::announce_project(&orch, &change, "p", "cairn")
-            .await
-            .unwrap()
-            .expect("the notice is new");
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::internal::orchestrator::build_change::announce_project(
+            &orch, &change, "p", "cairn",
+        )
+        .await
+        .unwrap()
+        .expect("the notice is new");
+        cairn_core::routes::drain_fact_log(&orch).await;
         let reached = db
             .query_all(
                 "SELECT recipient_id FROM delivery_receipts
@@ -4876,7 +4915,7 @@ mod rebuild {
         )
         .await
         .unwrap();
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::routes::drain_fact_log(&orch).await;
         assert_eq!(
             db.query_opt_text(
                 "SELECT route_state FROM fact_log WHERE source = 'camp_notice'",
@@ -4896,16 +4935,21 @@ mod rebuild {
         let (orch, db) = notice_fixture(temp.path()).await;
         let subscription = subscribe_n0(&orch, None).await;
         let change = rebuilt_boot().build_change.unwrap();
-        crate::orchestrator::build_change::announce_project(&orch, &change, "p", "cairn")
-            .await
-            .unwrap()
-            .expect("the notice is new");
-        crate::routes::index_pass(&orch, &crate::routes::EventLogPolicy::default())
-            .await
-            .unwrap();
+        cairn_core::internal::orchestrator::build_change::announce_project(
+            &orch, &change, "p", "cairn",
+        )
+        .await
+        .unwrap()
+        .expect("the notice is new");
+        cairn_core::routes::worker::index_pass(
+            &orch,
+            &cairn_core::routes::worker::EventLogPolicy::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(pass_on(&orch, &rebuilt_boot()).await.fired, 1);
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::routes::drain_fact_log(&orch).await;
         let messages = told(&db, "n0-run").await;
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert_eq!(messages[0].0, "system");
@@ -4937,10 +4981,10 @@ mod rebuild {
             1,
             "the subscriber's project is told though it took no turns"
         );
-        crate::routes::flush_due_wakes(&orch, i64::MAX)
+        cairn_core::routes::worker::flush_due_wakes(&orch, i64::MAX)
             .await
             .unwrap();
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::routes::drain_fact_log(&orch).await;
         let messages = told(&db, "n0-run").await;
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert_eq!(
@@ -4960,15 +5004,17 @@ mod rebuild {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = notice_fixture(temp.path()).await;
         let change = rebuilt_boot().build_change.unwrap();
-        crate::orchestrator::build_change::announce_project(&orch, &change, "p", "cairn")
-            .await
-            .unwrap();
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::internal::orchestrator::build_change::announce_project(
+            &orch, &change, "p", "cairn",
+        )
+        .await
+        .unwrap();
+        cairn_core::routes::drain_fact_log(&orch).await;
         let passive = told(&db, "n0-run").await;
         assert_eq!(passive.len(), 1);
 
         let subscription = subscribe_n0(&orch, Some(&rebuilt_boot())).await;
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::routes::drain_fact_log(&orch).await;
         let messages = told(&db, "n0-run").await;
         assert_eq!(messages.len(), 2, "{messages:?}");
         assert_eq!(
@@ -4986,7 +5032,7 @@ mod rebuild {
         cairn_core_base::storage::recover_fact_log(&db, i64::MAX / 2, 0)
             .await
             .unwrap();
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::routes::drain_fact_log(&orch).await;
         assert_eq!(told(&db, "n0-run").await.len(), after);
         assert!(!subscription.is_empty());
     }
@@ -4996,7 +5042,7 @@ mod rebuild {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = notice_fixture(temp.path()).await;
         subscribe_n0(&orch, Some(&boot(Some(CONTAINING)))).await;
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::routes::drain_fact_log(&orch).await;
         let messages = told(&db, "n0-run").await;
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert_eq!(messages[0].0, "system");
@@ -5021,7 +5067,7 @@ mod rebuild {
             pass_on(&orch, &boot(Some(CONTAINING))).await,
             RebuildPass::default()
         );
-        crate::routes::drain_fact_log(&orch).await;
+        cairn_core::routes::drain_fact_log(&orch).await;
         assert_eq!(told(&db, "n0-run").await.len(), 1);
     }
 
@@ -5063,7 +5109,7 @@ mod rebuild {
     async fn a_rebuild_is_one_notice_beside_its_firings_at_any_size() {
         for threads in [1usize, 3, 25] {
             let temp = tempfile::tempdir().unwrap();
-            let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
+            let (orch, db) = cairn_core::routes::fixture::orchestrator(temp.path(), &[]).await;
             let mut seed = String::new();
             for n in 0..threads {
                 seed.push_str(&format!(
@@ -5086,7 +5132,7 @@ mod rebuild {
                 .unwrap();
             }
             assert_eq!(pass_on(&orch, &rebuilt_boot()).await.fired, threads);
-            crate::routes::drain_fact_log(&orch).await;
+            cairn_core::routes::drain_fact_log(&orch).await;
             assert_eq!(
                 count(
                     &db,
@@ -5106,7 +5152,7 @@ mod rebuild {
 
 mod settled_endings {
     use super::*;
-    use crate::orchestrator::TurnEndCancelReason;
+    use cairn_core::internal::orchestrator::TurnEndCancelReason;
 
     const WATCHED: &str = "cairn://p/p/1/1/builder/checks";
     const TARGET: &str = "target";
@@ -5242,9 +5288,10 @@ mod settled_endings {
         let orch = fixture().await;
         watch(&orch).await;
         let attempt =
-            crate::execution::checks_turn_end::request_turn_end_attempt(&orch, TARGET).unwrap();
+            cairn_core::execution::checks_turn_end::request_turn_end_attempt(&orch, TARGET)
+                .unwrap();
         let slot = orch.try_begin_turn_end_checks(TARGET, &attempt).unwrap();
-        crate::execution::checks_turn_end::transition_turn_end_attempt(
+        cairn_core::execution::checks_turn_end::transition_turn_end_attempt(
             &orch,
             TARGET,
             &attempt,
@@ -5371,7 +5418,7 @@ mod settled_endings {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_handed_off_builder_is_woken_by_the_settle_wakes_it_armed() {
-        use crate::execution::checks_settlement::{classify, ChecksSnapshot};
+        use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
         const REQUEST: &str = "cairn://p/p/check-requests/7";
         let orch = fixture().await;
         orch.db
@@ -5400,7 +5447,7 @@ mod settled_endings {
         );
 
         let snapshot = ChecksSnapshot {
-            settlement: classify(&[], crate::messages::delivery::HeadTurn::Idle, false),
+            settlement: classify(&[], cairn_core::messages::delivery::HeadTurn::Idle, false),
             statuses: Vec::new(),
             terminal_reason: None,
             wave_state: Some("completed".to_string()),
@@ -5502,12 +5549,12 @@ mod settled_endings {
 
     #[test]
     fn a_wave_that_did_not_answer_says_how_it_ended() {
-        use crate::execution::checks_settlement::{classify, ChecksSnapshot};
-        use crate::execution::checks_status::NodeCheckState;
-        use crate::messages::delivery::HeadTurn;
+        use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
+        use cairn_core::execution::checks_status::NodeCheckState;
+        use cairn_core::messages::delivery::HeadTurn;
 
         let snapshot = |state: NodeCheckState, wave: &str, reason: &str| {
-            let lane = crate::execution::checks_status::NodeCheckStatus {
+            let lane = cairn_core::execution::checks_status::NodeCheckStatus {
                 observation_id: None,
                 citation: None,
                 job_id: TARGET.to_string(),

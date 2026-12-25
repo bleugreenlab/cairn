@@ -30,7 +30,8 @@ use cairn_fleet::pools::PoolKey;
 const MEASURE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Route {
+#[doc(hidden)]
+pub struct Route {
     pub deployment: DeploymentId,
     pub pool: PoolKey,
     pub api_base: String,
@@ -459,7 +460,8 @@ pub(crate) fn renew(deployment: &DeploymentId) {
     }
 }
 
-pub(crate) fn ready_blocking(
+#[doc(hidden)]
+pub fn ready_blocking(
     orch: &Orchestrator,
     model: &str,
     verb: VerbKind,

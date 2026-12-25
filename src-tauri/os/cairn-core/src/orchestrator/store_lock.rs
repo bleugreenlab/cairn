@@ -43,7 +43,8 @@ fn store_busy_message(status: Option<&StoreLockStatus>) -> String {
 }
 
 pub(super) const JJ_STORE_LOCK_WARN_AFTER: Duration = Duration::from_secs(5);
-pub(super) const JJ_STORE_LOCK_SAMPLE_CAPACITY: usize = 256;
+#[doc(hidden)]
+pub const JJ_STORE_LOCK_SAMPLE_CAPACITY: usize = 256;
 
 #[doc(hidden)]
 pub const HOLD_LEDGER_CAPACITY: usize = 64;
@@ -74,7 +75,8 @@ pub struct JjStoreLockMetrics {
     pub held_since: Option<Instant>,
     pub(super) waits_ms: VecDeque<u64>,
     pub(super) holds_ms: VecDeque<u64>,
-    pub(super) phase_ms: HashMap<String, VecDeque<u64>>,
+    #[doc(hidden)]
+    pub phase_ms: HashMap<String, VecDeque<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,7 +259,8 @@ pub(super) fn record_bounded(samples: &mut VecDeque<u64>, value: u64) {
     samples.push_back(value);
 }
 
-pub(super) fn summarize_bounded(
+#[doc(hidden)]
+pub fn summarize_bounded(
     samples: &VecDeque<u64>,
 ) -> cairn_common::executor_protocol::BoundedDurationSummary {
     let mut sorted: Vec<_> = samples.iter().copied().collect();
@@ -534,7 +537,8 @@ pub fn describe_preparation_wait(status: &StoreLockStatus, position: usize, sinc
     )
 }
 
-pub(crate) fn branch_preparation_operation(job_id: &str) -> String {
+#[doc(hidden)]
+pub fn branch_preparation_operation(job_id: &str) -> String {
     format!("branch preparation for job {job_id}")
 }
 

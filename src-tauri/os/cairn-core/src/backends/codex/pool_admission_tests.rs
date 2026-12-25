@@ -2,7 +2,7 @@ use super::*;
 use crate::backends::{backend_for_name, launch};
 
 async fn config_as(orch: &Orchestrator, start: SessionStart) -> SessionConfig {
-    let mut config = crate::orchestrator::launch_coverage_tests::config(
+    let mut config = crate::orchestrator::models::testing::config(
         "run-pool",
         "session-pool",
         "gpt-coverage",

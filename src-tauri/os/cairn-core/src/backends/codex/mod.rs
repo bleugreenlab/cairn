@@ -3,9 +3,11 @@ mod backend_impl;
 pub(crate) use backend_impl::BEFORE_ACQUIRE_SHARD;
 
 pub(crate) const THREAD_OWNERSHIP_HOLD_PREFIX: &str = "codex/thread ownership/";
+#[doc(hidden)]
+pub use backend_impl::Reattached;
 pub(crate) use backend_impl::{
     codex_image_transport, discover_catalog_blocking, reattach_pooled_session, AttemptGate,
-    Reattached, POOL_KEY_DRIFT,
+    POOL_KEY_DRIFT,
 };
 mod events;
 mod permissions;
@@ -39,7 +41,8 @@ use crate::agent_process::process::{GoalPause, GoalPauseClaim, GoalPauseOwner, P
 use crate::execution::jobs::{GoalIntent, GoalReactivation, GoalReconciliation, JobRunnable};
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum GoalPauseCause {
+#[doc(hidden)]
+pub enum GoalPauseCause {
     Paused(GoalPause),
     OperatorOff,
     Unattributed,
@@ -107,7 +110,8 @@ fn pause_goal_before_first_turn(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum GoalReactivationResult {
+#[doc(hidden)]
+pub enum GoalReactivationResult {
     Lifted {
         kind: &'static str,
         id: Option<String>,
@@ -438,55 +442,6 @@ pub(crate) fn pause_goal_and_interrupt_provider_turn(
     Ok(true)
 }
 
-#[cfg(test)]
-pub(crate) fn scripted_user_stop_stdin_for_test(
-    thread_id: &str,
-    provider_turn_id: &str,
-) -> ScriptedStdinFixture {
-    let goal = |status: &str| {
-        serde_json::json!({
-            "result": { "goal": {
-                "threadId": thread_id,
-                "objective": "finish assigned issue",
-                "status": status,
-                "tokenBudget": null,
-                "tokensUsed": 0,
-                "timeUsedSeconds": 0,
-                "createdAt": 1,
-                "updatedAt": 2
-            }}
-        })
-    };
-    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let client = std::sync::Arc::new(
-        cairn_models::codex::app_server::AppServerClient::for_test_scripted(
-            vec![
-                Ok(goal("active")),
-                Ok(goal("paused")),
-                Ok(serde_json::Value::Null),
-                Ok(goal("paused")),
-                Ok(serde_json::json!({
-                    "result": { "turn": { "id": "provider-resumed" } }
-                })),
-                Ok(goal("active")),
-            ],
-            requests.clone(),
-        ),
-    );
-    let current_turn_id =
-        std::sync::Arc::new(std::sync::Mutex::new(Some(provider_turn_id.to_string())));
-    let stdin = cairn_models::session::codex::CodexControl::new(
-        client,
-        thread_id.to_string(),
-        "/tmp/project".to_string(),
-        None,
-        None,
-        None,
-        current_turn_id.clone(),
-    );
-    (Box::new(stdin), requests, current_turn_id)
-}
-
 // WHY: An interrupted turn can immediately continue its goal; serialize the pause before the interrupt.
 pub(crate) fn pause_goal_and_interrupt_app_server_turn(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
@@ -529,76 +484,6 @@ pub(crate) fn set_app_server_goal_objective(
         return Err("Codex goal objective refresh returned unexpected state".to_string());
     }
     Ok(true)
-}
-
-#[cfg(test)]
-pub(crate) fn scripted_active_stdin_for_test(
-    thread_id: &str,
-    provider_turn_id: &str,
-) -> ScriptedStdinFixture {
-    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let client = std::sync::Arc::new(
-        cairn_models::codex::app_server::AppServerClient::for_test_scripted(
-            vec![
-                Ok(serde_json::json!({
-                    "result": {
-                        "goal": {
-                            "threadId": thread_id,
-                            "objective": "finish work",
-                            "status": "active",
-                            "tokenBudget": null,
-                            "tokensUsed": 0,
-                            "timeUsedSeconds": 0,
-                            "createdAt": 1,
-                            "updatedAt": 2
-                        }
-                    }
-                })),
-                Ok(serde_json::Value::Null),
-                Ok(serde_json::json!({
-                    "result": {
-                        "goal": {
-                            "threadId": thread_id,
-                            "objective": "finish work",
-                            "status": "active",
-                            "tokenBudget": null,
-                            "tokensUsed": 0,
-                            "timeUsedSeconds": 0,
-                            "createdAt": 1,
-                            "updatedAt": 2
-                        }
-                    }
-                })),
-                Ok(serde_json::json!({
-                    "result": {
-                        "goal": {
-                            "threadId": thread_id,
-                            "objective": "finish work",
-                            "status": "active",
-                            "tokenBudget": null,
-                            "tokensUsed": 0,
-                            "timeUsedSeconds": 0,
-                            "createdAt": 1,
-                            "updatedAt": 2
-                        }
-                    }
-                })),
-            ],
-            requests.clone(),
-        ),
-    );
-    let current_turn_id =
-        std::sync::Arc::new(std::sync::Mutex::new(Some(provider_turn_id.to_string())));
-    let stdin = cairn_models::session::codex::CodexControl::new(
-        client,
-        thread_id.to_string(),
-        "/tmp/project".to_string(),
-        None,
-        None,
-        None,
-        current_turn_id.clone(),
-    );
-    (Box::new(stdin), requests, current_turn_id)
 }
 
 pub(crate) fn app_server_serves_turn(

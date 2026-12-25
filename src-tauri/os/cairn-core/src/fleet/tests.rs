@@ -1425,11 +1425,6 @@ pub(crate) trait TestsFleetInternal {
     );
     fn advertise_containment_for_test(&self, id: &str);
     fn cell_request_for_test(&self, request_id: &str) -> CellRequest;
-    fn seed_host_for_test(
-        &self,
-        name: &str,
-        host: cairn_common::executor_protocol::HostHealth,
-    ) -> String;
 }
 
 impl TestsFleetInternal for Fleet {
@@ -1461,17 +1456,6 @@ impl TestsFleetInternal for Fleet {
         let mut request = targeted_request("linux");
         request.request_id = request_id.into();
         request
-    }
-
-    fn seed_host_for_test(
-        &self,
-        name: &str,
-        host: cairn_common::executor_protocol::HostHealth,
-    ) -> String {
-        let (id, mut connection) = fleet_entry(name, "linux", 0, &[]);
-        Arc::make_mut(&mut connection.health).host = host;
-        self.lock_connections().insert(id.clone(), connection);
-        id
     }
 }
 

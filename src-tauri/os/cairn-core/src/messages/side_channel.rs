@@ -149,7 +149,8 @@ pub struct SideChannelNotice {
 }
 
 impl SideChannelNotice {
-    pub(crate) fn render(&self) -> String {
+    #[doc(hidden)]
+    pub fn render(&self) -> String {
         match &self.origin {
             SideChannelOrigin::UserChild => format!(
                 "[Side-channel] the user messaged your child {}:\n{}",

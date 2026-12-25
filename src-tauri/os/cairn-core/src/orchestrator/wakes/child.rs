@@ -22,7 +22,8 @@ pub(crate) async fn coordinating_job_for_child(
     .await
 }
 
-pub(crate) async fn gate_owner_for_child_conn(
+#[doc(hidden)]
+pub async fn gate_owner_for_child_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     child_issue_id: &str,
 ) -> cairn_core_base::storage::DbResult<cairn_attention::wakes::GateOwner> {
@@ -34,7 +35,8 @@ pub(crate) async fn gate_owner_for_child_conn(
     .await
 }
 
-pub(crate) async fn hand_off_child_attention(
+#[doc(hidden)]
+pub async fn hand_off_child_attention(
     db: &cairn_core_base::storage::LocalDb,
     resolved_issue_id: &str,
 ) -> Result<cairn_attention::wakes::ChildAttentionHandoff, String> {

@@ -2610,7 +2610,8 @@ fn assemble_statuses(
         .collect()
 }
 
-pub(crate) fn main_only_notice(name: &str) -> String {
+#[doc(hidden)]
+pub fn main_only_notice(name: &str) -> String {
     format!(
         "main cadence only: runs on the default branch after merges; \
          a check request answers it on demand: append {{suite:\"{name}\",revision:\"<ref>\"}} \
@@ -2963,7 +2964,8 @@ impl NodeCheckStatus {
     }
 }
 
-pub(crate) fn observation_citation(
+#[doc(hidden)]
+pub fn observation_citation(
     project_key: &str,
     check_name: &str,
     commit_sha: &str,

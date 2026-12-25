@@ -11,10 +11,14 @@ use crate::backends::SessionStart;
 use crate::orchestrator::Orchestrator;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct HeldKey {
-    pub(crate) operation_id: String,
-    pub(crate) job_id: String,
-    pub(crate) run_id: String,
+#[doc(hidden)]
+pub struct HeldKey {
+    #[doc(hidden)]
+    pub operation_id: String,
+    #[doc(hidden)]
+    pub job_id: String,
+    #[doc(hidden)]
+    pub run_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -146,7 +150,8 @@ fn registry() -> std::sync::MutexGuard<'static, Registry<OpenedClaude>> {
 }
 
 // WHY: Do not revoke the bearers on failure: the same successor run may still install and start cold.
-pub(crate) fn open(
+#[doc(hidden)]
+pub fn open(
     orch: &Orchestrator,
     key: HeldKey,
     open: ClaudeOpenConfig,
@@ -194,7 +199,8 @@ pub(crate) fn launch(
     registry().launch(start, run_id, composed, author)
 }
 
-pub(crate) fn discard(orch: &Orchestrator, job_id: &str, operation_id: &str) -> bool {
+#[doc(hidden)]
+pub fn discard(orch: &Orchestrator, job_id: &str, operation_id: &str) -> bool {
     let Some((key, opened)) = registry().remove(job_id, operation_id) else {
         return false;
     };

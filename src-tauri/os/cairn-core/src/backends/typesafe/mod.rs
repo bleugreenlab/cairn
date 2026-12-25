@@ -130,7 +130,8 @@ fn jev(id: &str, name: &str, description: Option<String>, priced: bool) -> Disco
     }
 }
 
-pub(crate) fn declared_models() -> Vec<DiscoveredModel> {
+#[doc(hidden)]
+pub fn declared_models() -> Vec<DiscoveredModel> {
     DECLARED
         .iter()
         .map(|(id, name, description)| jev(id, name, Some(description.to_string()), true))

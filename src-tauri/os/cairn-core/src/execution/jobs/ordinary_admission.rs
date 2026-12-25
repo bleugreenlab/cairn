@@ -9909,7 +9909,7 @@ mod tests {
         let token = codex_subscription(Some("chatgpt-pool"));
         let mut orch = codex_route_fixture(name, &token).await;
         let mut runtime = orch.models_runtime().clone();
-        runtime.host = Arc::new(crate::orchestrator::launch_coverage_tests::InertHost);
+        runtime.host = Arc::new(crate::orchestrator::models::testing::InertHost);
         orch.set_models_runtime_for_test(runtime);
         orch.run_bearers.mark_callback_socket_live();
         orch.db

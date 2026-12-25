@@ -21,7 +21,8 @@ use cairn_models::types::decision::DecideCapabilities;
 use cairn_models::types::embedding::EmbeddingCapabilities;
 use cairn_models::types::tokenizers::tokenizer_for;
 
-pub(crate) use cairn_models::types::catalog::INFERENCE_BACKEND_KEY;
+#[doc(hidden)]
+pub use cairn_models::types::catalog::INFERENCE_BACKEND_KEY;
 
 use crate::backends::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,

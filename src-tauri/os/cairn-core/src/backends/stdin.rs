@@ -36,7 +36,8 @@ pub(crate) fn prepare_rewind(
 }
 
 pub use super::codex::GoalObservation;
-pub(crate) use super::codex::{GoalPauseCause, GoalReactivationResult};
+#[doc(hidden)]
+pub use super::codex::{GoalPauseCause, GoalReactivationResult};
 use crate::agent_process::process::{GoalPause, JobPauseState};
 use crate::execution::jobs::{GoalIntent, GoalReactivation, GoalReconciliation, JobRunnable};
 
@@ -88,7 +89,8 @@ pub(crate) fn restore_goal_after_failed_durable_wait(
     })
 }
 
-pub(crate) fn defer_codex_goal_turn(
+#[doc(hidden)]
+pub fn defer_codex_goal_turn(
     process_state: &AgentProcessState,
     run_id: &str,
     provider_turn_id: &str,
@@ -199,7 +201,8 @@ pub fn send_user_message(
 
 // WHY: Hold the same claim across delivery and lift so a stop cannot stake its own claim between them.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn send_user_message_reactivating_goal(
+#[doc(hidden)]
+pub fn send_user_message_reactivating_goal(
     process_state: &AgentProcessState,
     run_id: &str,
     content: &crate::agent_process::stdin::MessageContent,
@@ -239,7 +242,8 @@ pub(crate) fn delivery_receipt(
     .flatten()
 }
 
-pub(crate) fn reactivate_goal(
+#[doc(hidden)]
+pub fn reactivate_goal(
     process_state: &AgentProcessState,
     run_id: &str,
     trigger: Option<&GoalReactivation>,
@@ -294,7 +298,8 @@ pub(crate) fn reconcile_goal(
     })
 }
 
-pub(crate) fn send_interrupt(
+#[doc(hidden)]
+pub fn send_interrupt(
     process_state: &AgentProcessState,
     run_id: &str,
     intent: PauseIntent,

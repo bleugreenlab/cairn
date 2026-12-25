@@ -51,13 +51,15 @@ pub use cairn_session::backends::claude::{
 pub const NO_CLAUDE_CREDENTIAL: &str = "No Claude account is configured. Sign in to a Claude account, or add an Anthropic API key, in Settings → Providers.";
 
 #[derive(Debug)]
-pub(crate) struct ClaudeLaunchCredential {
+#[doc(hidden)]
+pub struct ClaudeLaunchCredential {
     pub(crate) secrets: SecretEnv,
     pub(crate) generation: Option<u64>,
     pub(crate) config_dir: std::path::PathBuf,
 }
 
-pub(crate) fn claude_launch_credential(
+#[doc(hidden)]
+pub fn claude_launch_credential(
     orch: &Orchestrator,
     user: &cairn_core_base::identity::UserIdentity,
 ) -> Result<ClaudeLaunchCredential, String> {
@@ -1234,23 +1236,40 @@ fn hook_settings_file(mcp_callback_port: u16) -> cairn_models::interface::sessio
 pub struct ClaudeBackend;
 
 #[derive(Debug, Clone)]
-pub(crate) struct ClaudeOpenConfig {
-    pub(crate) run_id: String,
-    pub(crate) working_dir: String,
-    pub(crate) session_start: crate::backends::SessionStart,
-    pub(crate) model: Option<crate::models::Model>,
-    pub(crate) reasoning_effort: Option<String>,
-    pub(crate) max_thinking_tokens: Option<i32>,
-    pub(crate) permissions: super::AgentPermissions,
-    pub(crate) output_schema: Option<serde_json::Value>,
-    pub(crate) mcp: cairn_models::session::mcp::McpServer,
-    pub(crate) mcp_bearer: Option<crate::callback::run_bearer::RunBearer>,
-    pub(crate) identity: Option<cairn_core_base::identity::UserIdentity>,
-    pub(crate) one_shot_prompt: Option<String>,
-    pub(crate) prompt_profile: crate::system_prompt::PromptProfile,
-    pub(crate) system_prompt_content: Option<String>,
-    pub(crate) system_prompt_dynamic_tail: Option<String>,
-    pub(crate) project_instructions: Option<String>,
+#[doc(hidden)]
+pub struct ClaudeOpenConfig {
+    #[doc(hidden)]
+    pub run_id: String,
+    #[doc(hidden)]
+    pub working_dir: String,
+    #[doc(hidden)]
+    pub session_start: crate::backends::SessionStart,
+    #[doc(hidden)]
+    pub model: Option<crate::models::Model>,
+    #[doc(hidden)]
+    pub reasoning_effort: Option<String>,
+    #[doc(hidden)]
+    pub max_thinking_tokens: Option<i32>,
+    #[doc(hidden)]
+    pub permissions: super::AgentPermissions,
+    #[doc(hidden)]
+    pub output_schema: Option<serde_json::Value>,
+    #[doc(hidden)]
+    pub mcp: cairn_models::session::mcp::McpServer,
+    #[doc(hidden)]
+    pub mcp_bearer: Option<crate::callback::run_bearer::RunBearer>,
+    #[doc(hidden)]
+    pub identity: Option<cairn_core_base::identity::UserIdentity>,
+    #[doc(hidden)]
+    pub one_shot_prompt: Option<String>,
+    #[doc(hidden)]
+    pub prompt_profile: crate::system_prompt::PromptProfile,
+    #[doc(hidden)]
+    pub system_prompt_content: Option<String>,
+    #[doc(hidden)]
+    pub system_prompt_dynamic_tail: Option<String>,
+    #[doc(hidden)]
+    pub project_instructions: Option<String>,
 }
 
 impl ClaudeOpenConfig {
@@ -1275,7 +1294,8 @@ impl ClaudeOpenConfig {
         }
     }
 
-    pub(crate) fn prompt_segments(&self) -> Vec<crate::orchestrator::session::PromptSegment> {
+    #[doc(hidden)]
+    pub fn prompt_segments(&self) -> Vec<crate::orchestrator::session::PromptSegment> {
         let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
         assemble_prompt_segments(
             &crate::system_prompt::cairn_system_prompt(self.prompt_profile),
@@ -2011,9 +2031,8 @@ fn serve_one_shot(
     })
 }
 
-pub(crate) fn discover_catalog_blocking(
-    orch: &Orchestrator,
-) -> (Vec<DiscoveredModel>, Option<String>) {
+#[doc(hidden)]
+pub fn discover_catalog_blocking(orch: &Orchestrator) -> (Vec<DiscoveredModel>, Option<String>) {
     match usable_claude_credential(orch) {
         Ok(()) => (cairn_models::types::catalog::claude_models(), None),
         Err(error) => (Vec::new(), Some(error)),

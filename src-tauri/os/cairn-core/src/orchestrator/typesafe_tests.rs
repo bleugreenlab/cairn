@@ -61,12 +61,8 @@ async fn without_a_key_typesafe_offers_nothing() {
 async fn sessions_and_completions_are_refused() {
     let (orch, server) = workspace(true, false).await;
     let backend = backend_for_name(Some(TYPESAFE_BACKEND_KEY));
-    let config = super::launch_coverage_tests::config(
-        "run-typesafe",
-        "session-typesafe",
-        "jev-1.14.0",
-        false,
-    );
+    let config =
+        super::models::testing::config("run-typesafe", "session-typesafe", "jev-1.14.0", false);
     let refused =
         launch::start_session(&orch, TYPESAFE_BACKEND_KEY, backend.as_ref(), config).unwrap_err();
     assert!(refused.contains("jev-1.14.0"), "{refused}");
