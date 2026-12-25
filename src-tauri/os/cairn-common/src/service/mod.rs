@@ -638,6 +638,12 @@ fn cgroup_is_unit(proc_self_cgroup: &str, unit_name: &str) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub fn this_process_is_the_executor_unit() -> bool {
+    std::fs::read_to_string("/proc/self/cgroup")
+        .is_ok_and(|cgroup| cgroup_is_unit(&cgroup, EXECUTOR_UNIT))
+}
+
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemdRefresh {

@@ -100,6 +100,16 @@ pub fn withheld_from_fenced_runs() -> Vec<&'static SignedInTool> {
 pub struct PolicyReach {
     pub reads: ReadScope,
     pub network: NetworkScope,
+    pub own_thread_names: bool,
+}
+
+impl PolicyReach {
+    fn for_agent_work() -> Self {
+        Self {
+            own_thread_names: true,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -349,7 +359,7 @@ impl SandboxPolicy {
             readable_extra: Vec::new(),
             readonly_projections: Vec::new(),
             violation_tag: ViolationTag::fresh(),
-            reach: Default::default(),
+            reach: PolicyReach::for_agent_work(),
             withheld_logins: crate::withheld_from_fenced_runs(),
         }
     }
@@ -381,7 +391,7 @@ impl SandboxPolicy {
             readable_extra: Vec::new(),
             readonly_projections: Vec::new(),
             violation_tag: ViolationTag::fresh(),
-            reach: Default::default(),
+            reach: PolicyReach::for_agent_work(),
             withheld_logins: crate::withheld_from_fenced_runs(),
         }
     }
@@ -435,6 +445,7 @@ impl SandboxPolicy {
             reach: PolicyReach {
                 reads: ReadScope::Allowlist { roots },
                 network: NetworkScope::Ambient,
+                own_thread_names: false,
             },
             withheld_logins: withheld_from_fenced_runs(),
         })
@@ -486,6 +497,7 @@ impl SandboxPolicy {
             reach: PolicyReach {
                 reads: ReadScope::Allowlist { roots },
                 network: NetworkScope::RelayOnly { port: relay_port },
+                own_thread_names: false,
             },
             withheld_logins: withheld_from_fenced_runs(),
         }

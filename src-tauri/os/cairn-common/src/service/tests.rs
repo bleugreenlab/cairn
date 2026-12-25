@@ -310,6 +310,20 @@ fn the_units_own_cgroup_is_recognized_on_v2_and_v1() {
 }
 
 #[test]
+fn the_executor_is_told_apart_from_the_commands_in_its_unit() {
+    let unit = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/cairn-exec.service";
+    assert!(cgroup_is_unit(&format!("{unit}\n"), EXECUTOR_UNIT));
+    assert!(cgroup_is_unit(
+        &format!("{unit}/supervisor\n"),
+        EXECUTOR_UNIT
+    ));
+    assert!(!cgroup_is_unit(
+        &format!("{unit}/work/normal\n"),
+        EXECUTOR_UNIT
+    ));
+}
+
+#[test]
 fn a_drifted_unit_is_rewritten_and_reloaded_only_by_its_own_process() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cairn-test.service");

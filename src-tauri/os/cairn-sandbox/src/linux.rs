@@ -1,4 +1,5 @@
 pub(crate) mod seccomp;
+mod thread_names;
 pub(crate) mod user_runtime;
 
 use super::{NetworkScope, ReadScope, SandboxPolicy};
@@ -122,7 +123,7 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
         format!("refused-on-linux[{}]", policy.writable_regex.len())
     };
     format!(
-        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] write-globs={write_globs} resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] user-runtime={} kernel-floor={}",
+        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] write-globs={write_globs} resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] user-runtime={} kernel-floor={} own-thread-names={}",
         version.map_or_else(|| "none".to_string(), |v| v.to_string()),
         if abstract_scoped { "AbstractUnixSocket" } else { "" },
         is_available(),
@@ -136,6 +137,7 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
             .join(","),
         user_runtime::host().summary(),
         seccomp::KERNEL_FLOOR_DESCRIPTION,
+        thread_names::describe(policy, thread_names::Host::measure()),
     )
 }
 
@@ -155,13 +157,19 @@ pub(crate) fn fence_unavailable() -> Option<String> {
 }
 
 pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy) -> io::Result<()> {
-    install_pre_exec_given(cmd, policy, fence_unavailable())
+    install_pre_exec_given(
+        cmd,
+        policy,
+        fence_unavailable(),
+        thread_names::Host::measure(),
+    )
 }
 
 fn install_pre_exec_given(
     cmd: &mut std::process::Command,
     policy: &SandboxPolicy,
     unavailable: Option<String>,
+    host: thread_names::Host,
 ) -> io::Result<()> {
     cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
     cmd.env_remove("XDG_RUNTIME_DIR");
@@ -203,6 +211,14 @@ fn install_pre_exec_given(
             restrict(&writable, &resolvable, readable.as_deref(), relay)?;
             seccomp::install(kernel_floor)
         });
+    }
+    if thread_names::withheld(policy, host).is_none() {
+        if let Err(error) = thread_names::install(cmd) {
+            tracing::warn!(
+                %error,
+                "a fenced command cannot name its own threads through /proc, so CUDA will not start in it"
+            );
+        }
     }
     Ok(())
 }
@@ -356,6 +372,7 @@ mod tests {
             &mut command,
             &policy,
             crate::landlock_floor_shortfall(None, false),
+            thread_names::Host::measure(),
         )
         .expect_err("no fence, no spawn");
         assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
@@ -372,8 +389,9 @@ mod tests {
             Vec::new(),
         );
         let mut command = std::process::Command::new("/bin/true");
-        let refused = install_pre_exec_given(&mut command, &policy, None)
-            .expect_err("a glob grant Landlock cannot express is refused");
+        let refused =
+            install_pre_exec_given(&mut command, &policy, None, thread_names::Host::measure())
+                .expect_err("a glob grant Landlock cannot express is refused");
         assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
         assert_eq!(refused.raw_os_error(), None);
         assert!(
@@ -390,7 +408,7 @@ mod tests {
     fn a_service_policy_without_glob_grants_installs() {
         let policy = SandboxPolicy::for_service(Path::new("/svc/state"), &[], Vec::new());
         let mut command = std::process::Command::new("/bin/true");
-        install_pre_exec_given(&mut command, &policy, None).unwrap();
+        install_pre_exec_given(&mut command, &policy, None, thread_names::Host::measure()).unwrap();
     }
 
     #[test]
