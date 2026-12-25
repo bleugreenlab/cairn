@@ -12057,6 +12057,11 @@ pub struct LearnedResourceEstimate {
 /// test binary, and the crash, pause and retry fixtures beside them are compiled
 /// only for tests or the test-utils feature. Every request and result is built by
 /// the same code, so an older executor receives the frames it always did.
+///
+/// An executor keeps a scratch file's hash only once the file's timestamps can no
+/// longer be repeated. The rule and its cache file stay on that machine, and the
+/// manifests, digests and uploads it sends keep their form. An older executor may
+/// still miss a same-size rewrite within one clock tick, as it did before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]
