@@ -795,9 +795,6 @@ fn same_band(
     nearest.or_else(|| served.top().map(|band| band.id.clone()))
 }
 
-#[cfg(test)]
-pub(crate) mod tests;
-
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;

@@ -152,8 +152,9 @@ pub(crate) async fn displace_at_tool_boundary(orch: &Orchestrator, run_id: &str,
     });
 }
 
-#[cfg(test)]
-pub(crate) fn park_queue_boundary(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn park_queue_boundary(
     orch: &Orchestrator,
     run_id: &str,
     job_id: &str,

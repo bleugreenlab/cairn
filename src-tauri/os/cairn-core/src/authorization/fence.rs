@@ -699,10 +699,8 @@ fn a_fenced_replay_selects_by_stream_not_command_and_withholds_batch_publication
     }
 }
 
-pub(crate) async fn resolve_fence_policy(
-    orch: &Orchestrator,
-    run_id: Option<&str>,
-) -> Option<Fence> {
+#[doc(hidden)]
+pub async fn resolve_fence_policy(orch: &Orchestrator, run_id: Option<&str>) -> Option<Fence> {
     fence_policy_for_run(orch, run_id?).await.ok()
 }
 

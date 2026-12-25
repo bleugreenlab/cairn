@@ -1028,7 +1028,7 @@ pub const PROCESS_LOST_REASON: &str = "process_lost";
 pub(crate) const TURN_ENDED_REASON: &str = "turn_ended";
 #[doc(hidden)]
 pub const USER_STOP_REASON: &str = "user_stop";
-pub(crate) const USER_STOP_AFTER_WRITE_EFFECT_REASON: &str = "user_stop_after_write_effect";
+pub const USER_STOP_AFTER_WRITE_EFFECT_REASON: &str = "user_stop_after_write_effect";
 
 fn pending_tool_results(
     orch: &Orchestrator,

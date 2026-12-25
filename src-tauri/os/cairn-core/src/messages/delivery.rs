@@ -317,12 +317,14 @@ pub async fn delivery_refusal(
     Ok(None)
 }
 
-pub(crate) fn head_turn_active_sync(db: &LocalDb, job_id: &str) -> bool {
+#[doc(hidden)]
+pub fn head_turn_active_sync(db: &LocalDb, job_id: &str) -> bool {
     let job_id = job_id.to_string();
     run_db_blocking(move || async move { head_turn_active(db, &job_id).await }).unwrap_or(false)
 }
 
-pub(crate) const SELF_SUSPEND_REASONS: [&str; 5] = [
+#[doc(hidden)]
+pub const SELF_SUSPEND_REASONS: [&str; 5] = [
     "user_input",
     "permission",
     "dependency_wait",

@@ -267,37 +267,38 @@ pub(super) fn batch_failure_results(
     ((0..expected).map(|_| Err(failure.clone())).collect(), None)
 }
 
-pub(super) struct WriteWavePlanning {
-    pub(super) jj: JjEnv,
-    pub(super) repository: PathBuf,
-    pub(super) object_repository: PathBuf,
-    pub(super) head: String,
-    pub(super) base: String,
-    pub(super) contract: ChecksContract,
-    pub(super) governing_revision: ConfigRevision,
-    pub(super) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
-    pub(super) db: Arc<LocalDb>,
-    pub(super) project_id: String,
-    pub(super) job_id: String,
+#[doc(hidden)]
+pub struct WriteWavePlanning {
+    pub jj: JjEnv,
+    pub repository: PathBuf,
+    pub object_repository: PathBuf,
+    pub head: String,
+    pub base: String,
+    pub contract: ChecksContract,
+    pub governing_revision: ConfigRevision,
+    pub workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
+    pub db: Arc<LocalDb>,
+    pub project_id: String,
+    pub job_id: String,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(super) struct PlannedWriteWave {
-    pub(super) keyed: Vec<(CheckPlan, String)>,
-    pub(super) tree_hash: String,
-    pub(super) sealed_commit: String,
+#[doc(hidden)]
+pub struct PlannedWriteWave {
+    pub keyed: Vec<(CheckPlan, String)>,
+    pub tree_hash: String,
+    pub sealed_commit: String,
     #[serde(default)]
     pub(super) governing_revision: Option<ConfigRevision>,
     #[serde(default, skip_serializing)]
-    pub(super) transport: Vec<(String, String)>,
+    pub transport: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) transport_ref: Option<String>,
 }
 
 // WHY: VCS inspection and cache reads block on subprocesses and joined threads; async callers must offload planning.
-pub(super) fn plan_write_wave(
-    planning: WriteWavePlanning,
-) -> Option<Result<PlannedWriteWave, String>> {
+#[doc(hidden)]
+pub fn plan_write_wave(planning: WriteWavePlanning) -> Option<Result<PlannedWriteWave, String>> {
     let WriteWavePlanning {
         jj,
         repository,
@@ -636,7 +637,8 @@ pub enum WriteCheckTarget<'a> {
 }
 
 impl WriteCheckTarget<'_> {
-    pub(super) fn sealed_resolution(&self) -> Option<crate::runs::branch::BranchResolution> {
+    #[doc(hidden)]
+    pub fn sealed_resolution(&self) -> Option<crate::runs::branch::BranchResolution> {
         match self {
             Self::Sealed { branch, commit } => Some(crate::runs::branch::BranchResolution {
                 commit_id: (*commit).to_string(),
@@ -2773,27 +2775,29 @@ pub(super) type Replan = (
     Vec<(String, String)>,
 );
 
-pub(super) struct FixReplanning {
-    pub(super) jj: JjEnv,
-    pub(super) repository: PathBuf,
-    pub(super) object_repository: PathBuf,
-    pub(super) base: String,
-    pub(super) head: String,
-    pub(super) checks: HashMap<String, CheckCommand>,
-    pub(super) extra_inputs: HashMap<String, Vec<String>>,
-    pub(super) governing_revision: ConfigRevision,
-    pub(super) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
-    pub(super) plans: Vec<CheckPlan>,
-    pub(super) keys_before: Vec<String>,
-    pub(super) folded_by: usize,
-    pub(super) fixed_paths: Vec<String>,
-    pub(super) fix_landed_on_tested_base: bool,
-    pub(super) db: Arc<LocalDb>,
-    pub(super) project_id: String,
+#[doc(hidden)]
+pub struct FixReplanning {
+    pub jj: JjEnv,
+    pub repository: PathBuf,
+    pub object_repository: PathBuf,
+    pub base: String,
+    pub head: String,
+    pub checks: HashMap<String, CheckCommand>,
+    pub extra_inputs: HashMap<String, Vec<String>>,
+    pub governing_revision: ConfigRevision,
+    pub workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
+    pub plans: Vec<CheckPlan>,
+    pub keys_before: Vec<String>,
+    pub folded_by: usize,
+    pub fixed_paths: Vec<String>,
+    pub fix_landed_on_tested_base: bool,
+    pub db: Arc<LocalDb>,
+    pub project_id: String,
 }
 
 // WHY: VCS inspection and store reads block, so re-planning also runs off the async workers.
-pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String> {
+#[doc(hidden)]
+pub fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String> {
     let FixReplanning {
         jj,
         repository,

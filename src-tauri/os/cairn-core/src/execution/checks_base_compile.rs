@@ -1,11 +1,12 @@
 mod advisory;
-mod evaluator;
+#[doc(hidden)]
+pub mod evaluator;
 
 #[doc(hidden)]
 pub use advisory::launch_advisory;
 pub(crate) use advisory::run_advisory;
 mod policy;
-mod review;
+pub mod review;
 #[doc(hidden)]
 pub mod store;
 

@@ -659,7 +659,8 @@ pub(super) async fn create_successor_turn_conn(
     .await
 }
 
-pub(crate) fn create_followup_turn(
+#[doc(hidden)]
+pub fn create_followup_turn(
     orch: &Orchestrator,
     session_id: &str,
     job_id: &str,

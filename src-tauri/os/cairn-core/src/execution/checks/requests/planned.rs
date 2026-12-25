@@ -70,7 +70,8 @@ impl Snapshot {
             }
         }
     }
-    fn capture(
+    #[doc(hidden)]
+    pub fn capture(
         request: &PlannedCheckRequest,
         phase: WriteLanePhase,
     ) -> Result<(Self, TransportPayload), String> {
@@ -137,7 +138,8 @@ impl Snapshot {
         self.transport_ref.is_some() || !self.transport.is_empty()
     }
 
-    async fn launch_transport(
+    #[doc(hidden)]
+    pub async fn launch_transport(
         &self,
         db: &LocalDb,
         project_id: &str,
@@ -148,7 +150,8 @@ impl Snapshot {
         }
     }
 
-    fn restore(
+    #[doc(hidden)]
+    pub fn restore(
         &self,
         orch: &Orchestrator,
         id: &str,
@@ -214,13 +217,14 @@ impl Snapshot {
 #[doc(hidden)]
 pub struct Returned {
     #[serde(default)]
-    results: CheckGroupResults,
-    identity: Option<(String, String)>,
-    delta: Option<crate::fleet::MutationDelta>,
+    pub results: CheckGroupResults,
+    pub identity: Option<(String, String)>,
+    pub delta: Option<crate::fleet::MutationDelta>,
 }
 
 impl Returned {
-    fn capture(outcome: &PlannedCheckBatchOutcome) -> Self {
+    #[doc(hidden)]
+    pub fn capture(outcome: &PlannedCheckBatchOutcome) -> Self {
         Self {
             results: outcome.results.clone(),
             identity: outcome
@@ -238,7 +242,8 @@ impl Returned {
             delta: outcome.delta.clone(),
         }
     }
-    fn outcome(
+    #[doc(hidden)]
+    pub fn outcome(
         &self,
         orch: &Orchestrator,
         id: &str,
@@ -417,7 +422,8 @@ async fn retire_context(
     Ok(())
 }
 
-pub(crate) async fn retire_settled_requests(
+#[doc(hidden)]
+pub async fn retire_settled_requests(
     conn: &cairn_core_base::storage::TrackedConnection,
     job: &str,
 ) -> cairn_core_base::storage::DbResult<u64> {
@@ -445,7 +451,8 @@ pub(crate) async fn retire_settled_requests(
 
 const BACKLOG_WRITE_ROWS: usize = 2;
 
-pub(crate) async fn compact_settled_backlog(orch: Orchestrator) {
+#[doc(hidden)]
+pub async fn compact_settled_backlog(orch: Orchestrator) {
     for db in orch.db.all_dbs().await {
         let mut rewritten = 0u64;
         let mut after = 0i64;
@@ -527,7 +534,8 @@ async fn compact_settled_rows(db: &LocalDb, rowids: &[i64]) -> Result<u64, Strin
     .map_err(|error| error.to_string())
 }
 
-fn filing_id(_project_id: &str, key: &str) -> String {
+#[doc(hidden)]
+pub fn filing_id(_project_id: &str, key: &str) -> String {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(key.as_bytes());
     let mut bytes = [0u8; 16];
@@ -537,7 +545,8 @@ fn filing_id(_project_id: &str, key: &str) -> String {
     uuid::Uuid::from_bytes(bytes).to_string()
 }
 
-async fn context(db: &LocalDb, id: &str) -> Result<Option<Context>, String> {
+#[doc(hidden)]
+pub async fn context(db: &LocalDb, id: &str) -> Result<Option<Context>, String> {
     let value = payloads::read_context(db, id)
         .await
         .map_err(|error| error.to_string())?;
@@ -559,14 +568,16 @@ fn parse_context(id: &str, value: Option<&str>) -> Result<Option<Context>, Strin
     }
 }
 
-struct Lane {
+#[doc(hidden)]
+pub struct Lane {
     context: Context,
-    state: String,
+    pub state: String,
     evidence: Option<String>,
 }
 
 impl Lane {
-    fn answer(&self) -> Option<Result<&Returned, String>> {
+    #[doc(hidden)]
+    pub fn answer(&self) -> Option<Result<&Returned, String>> {
         let c = &self.context;
         if c.recorded || (c.write_lane.phase != WriteLanePhase::Verifier && c.returned.is_some()) {
             return Some(
@@ -584,7 +595,8 @@ impl Lane {
     }
 }
 
-async fn lane_state(db: &LocalDb, id: &str) -> Result<Option<Lane>, String> {
+#[doc(hidden)]
+pub async fn lane_state(db: &LocalDb, id: &str) -> Result<Option<Lane>, String> {
     let row = db
         .query_opt(
             format!(
@@ -616,7 +628,8 @@ async fn lane_state(db: &LocalDb, id: &str) -> Result<Option<Lane>, String> {
     }))
 }
 
-async fn checkpoint(
+#[doc(hidden)]
+pub async fn checkpoint(
     db: &LocalDb,
     id: &str,
     field: &str,
@@ -691,7 +704,8 @@ pub(crate) async fn planned_filing(
     Ok((id, row.accepted_at_ms))
 }
 
-pub(crate) async fn load_planned_fold(
+#[doc(hidden)]
+pub async fn load_planned_fold(
     orch: &Orchestrator,
     project_id: &str,
     key: &str,
@@ -712,7 +726,8 @@ pub(crate) async fn load_planned_fold(
         }))
 }
 
-pub(crate) async fn record_planned_fold(
+#[doc(hidden)]
+pub async fn record_planned_fold(
     orch: &Orchestrator,
     project_id: &str,
     key: &str,
@@ -767,7 +782,8 @@ pub(crate) async fn file_planned_check_request(
     }
 }
 
-pub(super) async fn file(
+#[doc(hidden)]
+pub async fn file(
     orch: &Orchestrator,
     key: String,
     request: PlannedCheckRequest,
@@ -896,7 +912,8 @@ async fn file_inner(
     })
 }
 
-async fn launch_as_filed(
+#[doc(hidden)]
+pub async fn launch_as_filed(
     live: &mut PlannedCheckRequest,
     filed: &Snapshot,
     db: &LocalDb,
@@ -997,16 +1014,18 @@ pub(super) async fn withdraw_cancelled_write(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 static DRIVE_PASSES: LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
     LazyLock::new(Default::default);
 
-#[cfg(test)]
-pub(crate) fn drive_passes_for_test(id: &str) -> usize {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn drive_passes_for_test(id: &str) -> usize {
     DRIVE_PASSES.lock().unwrap().get(id).copied().unwrap_or(0)
 }
 
-pub(super) async fn drive(
+#[doc(hidden)]
+pub async fn drive(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: &str,
@@ -1014,7 +1033,7 @@ pub(super) async fn drive(
 ) {
     let mut retained: Option<String> = None;
     loop {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         {
             *DRIVE_PASSES
                 .lock()
@@ -1048,7 +1067,8 @@ pub(super) async fn drive(
     }
 }
 
-async fn drive_inner(
+#[doc(hidden)]
+pub async fn drive_inner(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: &str,
@@ -1543,7 +1563,8 @@ async fn withdraw_refused(
 static FINALIZERS: LazyLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
-pub(crate) async fn finalize_planned_check_request(
+#[doc(hidden)]
+pub async fn finalize_planned_check_request(
     orch: &Orchestrator,
     key: &str,
     request: &PlannedCheckRequest,
@@ -1663,7 +1684,8 @@ pub(super) async fn rearm_deliveries(orch: &Orchestrator, db: &Arc<LocalDb>) {
     }
 }
 
-async fn submit_with_progress(
+#[doc(hidden)]
+pub async fn submit_with_progress(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: &str,
@@ -1694,7 +1716,8 @@ async fn submit_with_progress(
     result
 }
 
-fn report_progress(
+#[doc(hidden)]
+pub fn report_progress(
     board: &mut super::super::CheckStatusBoard,
     progress: super::super::manual::ManualCheckProgress,
 ) {
@@ -1711,6 +1734,3 @@ fn report_progress(
         previous(checks, phase);
     });
 }
-
-#[cfg(test)]
-mod tests;

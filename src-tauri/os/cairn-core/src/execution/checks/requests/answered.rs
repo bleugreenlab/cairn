@@ -2,7 +2,8 @@ use super::*;
 use cairn_core_base::duration::human_duration;
 use cairn_db::storage::check_request_payloads::context_base;
 
-pub(crate) const NOT_PLACED_BOUND_MS: i64 = 20 * 60 * 1000;
+#[doc(hidden)]
+pub const NOT_PLACED_BOUND_MS: i64 = 20 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Relation {
@@ -343,13 +344,15 @@ pub async fn reuse_note(db: &LocalDb, project_id: &str, id: &str) -> Option<(Str
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Noted {
+#[doc(hidden)]
+pub enum Noted {
     Written,
     Already,
     NotOpen,
 }
 
-async fn write_note(db: &LocalDb, id: &str, note: &str) -> Noted {
+#[doc(hidden)]
+pub async fn write_note(db: &LocalDb, id: &str, note: &str) -> Noted {
     let written = cairn_db::storage::check_request_writes::write_check_request_change(
         db,
         format!(
@@ -391,7 +394,8 @@ async fn same_key_answer(
         .ok_or(KeyDifference::NotReusable)
 }
 
-pub(crate) async fn note_at_resolution(orch: &Orchestrator, db: &Arc<LocalDb>, id: &str) {
+#[doc(hidden)]
+pub async fn note_at_resolution(orch: &Orchestrator, db: &Arc<LocalDb>, id: &str) {
     let Ok(Some(row)) = load_request_by_id(db, id).await else {
         return;
     };
@@ -429,7 +433,8 @@ pub(crate) fn observation_recorded(orch: &Orchestrator, project_id: &str, observ
     });
 }
 
-pub(crate) async fn on_observation(
+#[doc(hidden)]
+pub async fn on_observation(
     orch: &Orchestrator,
     project_id: &str,
     observation_id: &str,
@@ -661,10 +666,12 @@ async fn settle_from_record(
     }
 }
 
-static TOLD_NOT_PLACED: LazyLock<Mutex<std::collections::HashSet<String>>> =
+#[doc(hidden)]
+pub static TOLD_NOT_PLACED: LazyLock<Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
-pub(crate) async fn on_refusal(orch: &Orchestrator, db: &LocalDb, id: &str, now: i64) {
+#[doc(hidden)]
+pub async fn on_refusal(orch: &Orchestrator, db: &LocalDb, id: &str, now: i64) {
     if TOLD_NOT_PLACED.lock().unwrap().contains(id) {
         return;
     }
@@ -718,7 +725,3 @@ fn not_placed_notice(
     }
     notice
 }
-
-#[cfg(test)]
-#[path = "answered_tests.rs"]
-mod tests;

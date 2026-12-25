@@ -340,7 +340,8 @@ pub async fn arm_supply_resume_hold(
     arm_job_hold(db, refused, None, Some(resume_json), None).await
 }
 
-pub(crate) async fn arm_operator_supply_hold(
+#[doc(hidden)]
+pub async fn arm_operator_supply_hold(
     db: &LocalDb,
     refused: SupplyRefusal,
     resume_json: Option<String>,

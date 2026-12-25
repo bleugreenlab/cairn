@@ -10,13 +10,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-pub(crate) const WORKSPACE: &str = "private-runtime";
+#[doc(hidden)]
+pub const WORKSPACE: &str = "private-runtime";
 
 const MEMORY_EVICTION_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub const BOOT_RAMP_HORIZON: Duration = Duration::from_secs(10 * 60);
 pub(crate) const BOOT_RAMP_WINDOW: u32 = 4;
-pub(crate) const BOOT_RAMP_WARMING_TIMEOUT: Duration = Duration::from_secs(120);
+#[doc(hidden)]
+pub const BOOT_RAMP_WARMING_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrivateLaneBudget {
@@ -88,7 +90,7 @@ pub struct PrivateLaneLedger {
     boot_ramp: Mutex<BootRamp>,
     ramp_admission: Mutex<()>,
     passes: LaneSingleFlight,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     room_requests: Mutex<Vec<bool>>,
 }
 
@@ -147,7 +149,8 @@ impl Drop for StartInFlight {
     }
 }
 
-pub(crate) struct LanePass<'a> {
+#[doc(hidden)]
+pub struct LanePass<'a> {
     flight: &'a LaneSingleFlight,
     key: (String, String),
     ended: bool,
@@ -180,7 +183,8 @@ impl Drop for LanePass<'_> {
 }
 
 impl PrivateLaneLedger {
-    pub(crate) fn enter_pass(&self, workspace: &str, lane: &str) -> Option<LanePass<'_>> {
+    #[doc(hidden)]
+    pub fn enter_pass(&self, workspace: &str, lane: &str) -> Option<LanePass<'_>> {
         self.passes.enter(workspace, lane)
     }
 
@@ -195,14 +199,15 @@ impl PrivateLaneLedger {
         self.passes.wait_idle(Duration::from_secs(30));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn note_room_request(&self) {
         let free = self.ramp_admission.try_lock().is_ok();
         self.room_requests.lock().unwrap().push(free);
     }
 
-    #[cfg(test)]
-    pub(crate) fn room_requests(&self) -> Vec<bool> {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn room_requests(&self) -> Vec<bool> {
         self.room_requests.lock().unwrap().clone()
     }
 
@@ -223,7 +228,8 @@ impl PrivateLaneLedger {
         }
     }
 
-    pub(crate) fn begin_warming(&self, run_id: &str, lane: &str, request_id: &str, urgent: bool) {
+    #[doc(hidden)]
+    pub fn begin_warming(&self, run_id: &str, lane: &str, request_id: &str, urgent: bool) {
         let Some(mut ramp) = self.ramp() else {
             return;
         };
@@ -260,7 +266,8 @@ impl PrivateLaneLedger {
         }
     }
 
-    pub(crate) fn release_warming(&self, run_id: &str, mode: &str) -> Option<String> {
+    #[doc(hidden)]
+    pub fn release_warming(&self, run_id: &str, mode: &str) -> Option<String> {
         let spawn = self.ramp()?.warming.remove(run_id)?;
         let mut event = ResumeTimingEvent::new("boot_ramp_release").elapsed(spawn.leased_at);
         event.run_id = Some(run_id);
@@ -315,15 +322,17 @@ impl PrivateLaneLedger {
         );
     }
 
-    #[cfg(test)]
-    pub(crate) fn warming_runs(&self) -> HashSet<String> {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn warming_runs(&self) -> HashSet<String> {
         self.ramp()
             .map(|ramp| ramp.warming.keys().cloned().collect())
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
-    pub(crate) fn backdate_warming(&self, run_id: &str, by: Duration) {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn backdate_warming(&self, run_id: &str, by: Duration) {
         if let Some(spawn) = self
             .ramp()
             .as_mut()
@@ -441,7 +450,7 @@ pub fn spawn_produced_first_output(orch: &Orchestrator, run_id: &str) {
 }
 
 pub(super) fn make_room_for_head(orch: &Orchestrator, lane: &str, shortfall: &LaneShortfall) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     orch.private_lanes.note_room_request();
     let evicted = match shortfall {
         LaneShortfall::Memory {

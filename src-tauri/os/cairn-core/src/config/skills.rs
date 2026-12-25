@@ -374,7 +374,8 @@ pub fn resolve_skill(
     resolve_with(|load| roots.resolve(LibraryKind::Skill, &parsed, load))
 }
 
-pub(crate) fn capture_execution_skill(
+#[doc(hidden)]
+pub fn capture_execution_skill(
     roots: &LibraryRoots,
     name: &str,
     source: cairn_domain::ExecutionSource,
@@ -559,7 +560,8 @@ pub async fn pinned_skill_for_job(
     Ok(index.map(|index| skills.remove(index)))
 }
 
-pub(crate) fn pinned_skill_prompt(
+#[doc(hidden)]
+pub fn pinned_skill_prompt(
     pin: &cairn_domain::ExecutionSkillPin,
     package: &cairn_domain::PinnedSkillPackage,
 ) -> Result<String, String> {

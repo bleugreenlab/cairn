@@ -11,7 +11,8 @@ use cairn_core_base::storage::LocalDb;
 use super::evaluator::{evaluate, CompileHoldReason, CompileMatch, Evaluation, LaneProof};
 use super::store::HoldOrigin;
 
-pub(crate) fn hold_line(record: &super::store::HoldRecord) -> Option<String> {
+#[doc(hidden)]
+pub fn hold_line(record: &super::store::HoldRecord) -> Option<String> {
     let evidence = &record.evidence;
     Some(
         CompileHoldReason {
@@ -26,7 +27,8 @@ pub(crate) fn hold_line(record: &super::store::HoldRecord) -> Option<String> {
     )
 }
 
-pub(crate) fn review_compile_proofs(
+#[doc(hidden)]
+pub fn review_compile_proofs(
     plans: &[CheckPlan],
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
@@ -58,18 +60,20 @@ pub(crate) fn review_compile_proofs(
 }
 
 #[derive(Clone)]
-pub(crate) struct ReviewCompileGate {
-    pub(crate) db: Arc<LocalDb>,
-    pub(crate) project: String,
-    pub(crate) project_key: String,
-    pub(crate) jj: JjEnv,
-    pub(crate) repository: PathBuf,
-    pub(crate) head: String,
-    pub(crate) proofs: HashMap<String, LaneProof>,
+#[doc(hidden)]
+pub struct ReviewCompileGate {
+    pub db: Arc<LocalDb>,
+    pub project: String,
+    pub project_key: String,
+    pub jj: JjEnv,
+    pub repository: PathBuf,
+    pub head: String,
+    pub proofs: HashMap<String, LaneProof>,
 }
 
 impl ReviewCompileGate {
-    pub(crate) async fn settle(
+    #[doc(hidden)]
+    pub async fn settle(
         &self,
         job: &str,
         attempt: &str,
@@ -110,12 +114,14 @@ impl ReviewCompileGate {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) async fn refresh(&self) -> HashMap<String, CompileHoldReason> {
+    #[doc(hidden)]
+    pub async fn refresh(&self) -> HashMap<String, CompileHoldReason> {
         self.evaluate(&self.proofs, CompileMatch::Admission(None))
             .await
     }
 
-    pub(crate) async fn for_lane(&self, lane: &str) -> Option<CompileHoldReason> {
+    #[doc(hidden)]
+    pub async fn for_lane(&self, lane: &str) -> Option<CompileHoldReason> {
         let proof = self.proofs.get(lane)?.clone();
         self.evaluate(
             &HashMap::from([(lane.to_string(), proof)]),
@@ -250,7 +256,8 @@ pub(crate) async fn attribute_review_compile(
     }
 }
 
-pub(crate) async fn recheck_compile_holds(
+#[doc(hidden)]
+pub async fn recheck_compile_holds(
     orch: &crate::orchestrator::Orchestrator,
     project: Option<&str>,
     only_job: Option<&str>,

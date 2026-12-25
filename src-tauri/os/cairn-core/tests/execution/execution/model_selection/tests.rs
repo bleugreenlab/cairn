@@ -1,9 +1,17 @@
-pub use super::testing::*;
-use super::*;
-use cairn_config::allotment::{parse_allotment, parse_model_ref, ExpandedAllotment, ModelsConfig};
+use cairn_config::allotment::{
+    model_ref, parse_allotment, parse_model_ref, ExpandedAllotment, ModelsConfig,
+};
+pub use cairn_core::execution::model_selection::testing::*;
+use cairn_core::execution::model_selection::{
+    select, LaunchRequirements, NoLaunchRequirements, Requirement, RequirementResolver,
+    RequirementSource, ResolvedConstraints, RuledOut, SelectionContext, SelectionRecord,
+    SelectionRefusal, SelectionSubject, TopOfAllotment,
+};
+use cairn_core::models::RuntimeExtras;
 use cairn_models::supply::SupplyInputs;
 use cairn_models::types::catalog::{ServedVerb, VerbKind, Wire};
 use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
+
 struct TopAtEffort(f64);
 impl RequirementResolver for TopAtEffort {
     fn requirement(&self, allotment: &ExpandedAllotment) -> Requirement {
@@ -490,7 +498,7 @@ impl LaunchRequirements for CliOnDisk {
         None
     }
     fn unready(&self, provider: &str, wire: cairn_models::types::catalog::Wire) -> Option<String> {
-        crate::orchestrator::model_selection::unready_cli(&self.0, provider, wire)
+        cairn_core::internal::orchestrator::model_selection::unready_cli(&self.0, provider, wire)
     }
 }
 

@@ -969,12 +969,13 @@ pub enum CapturePurpose {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PreparedCapture {
+#[doc(hidden)]
+pub struct PreparedCapture {
     pub(crate) branch: String,
     pub(crate) head_before: String,
-    pub(crate) head_after: String,
+    pub head_after: String,
     pub(crate) base_branch: String,
-    pub(crate) base_commit: String,
+    pub base_commit: String,
     pub(crate) git_tree: String,
     pub(crate) advanced: bool,
     pub(crate) attempts: u32,
@@ -1056,6 +1057,12 @@ pub struct CapturedRevision {
 }
 
 impl CapturedRevision {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn prepared_for_test(&self) -> Option<&PreparedCapture> {
+        self.prepared.as_ref()
+    }
+
     pub fn rev(&self) -> &str {
         self.revision.authority.rev()
     }

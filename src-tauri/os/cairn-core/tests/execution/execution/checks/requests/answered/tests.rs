@@ -1,5 +1,14 @@
-use super::*;
-use crate::execution::checks::requests::testing::{insert_request, row, row_fixture};
+use crate::execution::checks::requests::tests::row_fixture;
+use cairn_core::execution::checks::requests::answered::{
+    note_at_resolution, on_observation, on_refusal, reuse_note, write_note, Noted,
+    NOT_PLACED_BOUND_MS, TOLD_NOT_PLACED,
+};
+use cairn_core::execution::checks::requests::testing::{insert_request, row};
+use cairn_core::execution::checks::requests::{
+    delivery, now_ms, request_value, CheckRequestAnswer,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::storage::RowExt;
 
 fn context(commit: &str) -> String {
     format!(
@@ -37,7 +46,7 @@ async fn queued(orch: &Orchestrator, suite: &str, tree: &str, input: &str, set: 
     )
     .await;
     let uri = row(orch, &id).await.uri("proj");
-    crate::orchestrator::wakes::hand_settle_wake_to(orch, "j", &uri)
+    cairn_core::internal::orchestrator::wakes::hand_settle_wake_to(orch, "j", &uri)
         .await
         .unwrap();
     id
@@ -173,7 +182,7 @@ async fn observe_reusable(
     environment: &str,
 ) -> String {
     let id = format!("observation-{number}");
-    let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
+    let schema = cairn_core::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
     orch.db
         .local
         .execute(
@@ -418,7 +427,7 @@ async fn a_verdict_on_the_filers_later_head_tells_it_once() {
         0,
         "no notice to a parked filer"
     );
-    use crate::runs::durable_suspend::{Condition, Record};
+    use cairn_core::runs::durable_suspend::{Condition, Record};
     let record = Record {
         id: "wait-1".into(),
         job_id: "j".into(),
@@ -436,7 +445,7 @@ async fn a_verdict_on_the_filers_later_head_tells_it_once() {
     };
     let answer = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        crate::runs::owned_wait::trigger(orch.clone(), orch.db.local.clone(), record),
+        cairn_core::runs::owned_wait::trigger(orch.clone(), orch.db.local.clone(), record),
     )
     .await
     .expect("the wait resumes on the note")

@@ -376,7 +376,8 @@ pub async fn sync_pending_recipe_models(
     .map_err(|error| format!("Failed to sync pending recipe models: {error}"))
 }
 
-pub(crate) async fn load_execution_snapshot(
+#[doc(hidden)]
+pub async fn load_execution_snapshot(
     db: &LocalDb,
     execution_id: &str,
 ) -> Result<Option<crate::models::ExecutionSnapshot>, String> {

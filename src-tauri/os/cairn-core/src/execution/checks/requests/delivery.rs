@@ -184,7 +184,8 @@ fn summary(answer: &CheckRequestAnswer) -> String {
     }
 }
 
-pub(crate) async fn settled_notice(
+#[doc(hidden)]
+pub async fn settled_notice(
     db: &LocalDb,
     uri: &str,
     row: &CheckRequestRow,
@@ -317,7 +318,8 @@ async fn recorded_tests(
     parsed.is_test_runner().then_some(parsed)
 }
 
-pub(crate) struct Unplaced {
+#[doc(hidden)]
+pub struct Unplaced {
     uri: String,
     suite: String,
     state: String,
@@ -329,7 +331,8 @@ pub(crate) struct Unplaced {
 }
 
 impl Unplaced {
-    pub(crate) fn of(row: &CheckRequestRow, project_key: &str, now: i64) -> Self {
+    #[doc(hidden)]
+    pub fn of(row: &CheckRequestRow, project_key: &str, now: i64) -> Self {
         use cairn_core_base::duration::human_duration;
         let ago = |at: i64| human_duration(now.saturating_sub(at).max(0) as u64);
         Self {
@@ -348,7 +351,8 @@ impl Unplaced {
         &self.uri
     }
 
-    pub(crate) fn json(&self) -> serde_json::Value {
+    #[doc(hidden)]
+    pub fn json(&self) -> serde_json::Value {
         let mut entry = serde_json::json!({
             "uri": self.uri,
             "suite": self.suite,
@@ -367,7 +371,8 @@ impl Unplaced {
         entry
     }
 
-    pub(crate) fn sentence(&self) -> String {
+    #[doc(hidden)]
+    pub fn sentence(&self) -> String {
         let pinned = self
             .pinned_to
             .as_deref()
@@ -441,7 +446,8 @@ pub async fn watch_request(
     Ok(RequestWatch::AlreadySettled)
 }
 
-pub(super) async fn announce_cut_off_settlements(orch: &Orchestrator) {
+#[doc(hidden)]
+pub async fn announce_cut_off_settlements(orch: &Orchestrator) {
     let addresses = match orch
         .db
         .local

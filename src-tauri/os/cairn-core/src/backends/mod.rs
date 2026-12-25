@@ -13,8 +13,6 @@ pub mod codex;
 pub mod custom;
 #[doc(hidden)]
 pub mod http_loop;
-#[cfg(test)]
-pub(crate) use http_loop::scripted as http_loop_scripted;
 #[cfg(feature = "test-utils")]
 pub use http_loop::serve_provider_tool_call_for_test;
 pub mod inference;
@@ -37,7 +35,8 @@ pub mod rewind_checkpoint;
 #[doc(hidden)]
 pub mod run_state;
 pub(crate) use run_state::is_task_spawned_run;
-pub(crate) mod start_attempt;
+#[doc(hidden)]
+pub mod start_attempt;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn transition_recording_run_to_live(

@@ -41,7 +41,8 @@ mod launch_tests;
 
 pub struct AgyBackend;
 
-pub(crate) fn register_launched_process(
+#[doc(hidden)]
+pub fn register_launched_process(
     state: &crate::agent_process::process::AgentProcessState,
     run_id: &str,
     mut process: crate::agent_process::process::ActiveProcess,

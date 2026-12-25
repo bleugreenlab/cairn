@@ -81,7 +81,8 @@ pub struct CheckCapture {
 }
 
 impl CheckCapture {
-    pub(crate) fn of(captured: &CapturedRevision) -> Self {
+    #[doc(hidden)]
+    pub fn of(captured: &CapturedRevision) -> Self {
         let prepared = captured.prepared.as_ref();
         Self {
             authority: if prepared.is_some() {
@@ -155,20 +156,12 @@ pub struct ManualRunRow {
     pub(super) project_id: String,
     pub(super) project_key: String,
     pub(super) repository_path: String,
-    pub(super) integration_target: String,
-    pub(super) branch: Option<String>,
+    pub integration_target: String,
+    pub branch: Option<String>,
 }
 
-#[cfg(test)]
-pub(super) async fn load_manual_run_row(
-    db: &LocalDb,
-    run_id: &str,
-) -> Result<ManualRunRow, String> {
-    let job_id = job_of_run(db, run_id).await?;
-    load_manual_job_row(db, &job_id).await
-}
-
-pub(crate) async fn job_of_run(db: &LocalDb, run_id: &str) -> Result<String, String> {
+#[doc(hidden)]
+pub async fn job_of_run(db: &LocalDb, run_id: &str) -> Result<String, String> {
     db.query_opt_text(
         "SELECT job_id FROM runs WHERE id = ?1 AND job_id IS NOT NULL",
         (run_id.to_string(),),
@@ -226,10 +219,10 @@ pub enum ManualCheckRevision {
 
 #[doc(hidden)]
 pub struct ManualCheckCoordinate {
-    pub(super) commit: String,
+    pub commit: String,
     pub attribution_label: String,
     pub attribution_commit: Option<String>,
-    pub(super) capture: Option<CheckCapture>,
+    pub capture: Option<CheckCapture>,
 }
 
 #[derive(Debug)]
@@ -475,7 +468,8 @@ pub(super) async fn manual_check_store(
     .map_err(|error| format!("manual check coordinate repository task failed: {error}"))?
 }
 
-pub(super) async fn resolve_manual_check_contract_snapshot(
+#[doc(hidden)]
+pub async fn resolve_manual_check_contract_snapshot(
     orch: &Orchestrator,
     job_id: &str,
     check_name: &str,
@@ -1000,35 +994,6 @@ pub(super) async fn resolve_revision_contract(
     })
 }
 
-#[cfg(test)]
-pub(super) async fn base_relative_transport(
-    jj_binary_path: &str,
-    config_dir: &Path,
-    project_repository: &Path,
-    head: &str,
-    target: &str,
-    check_name: &str,
-    baseline_store: Option<(Arc<LocalDb>, String)>,
-) -> Result<Vec<(String, String)>, String> {
-    let change = resolve_base_relative_change(
-        jj_binary_path,
-        config_dir,
-        project_repository,
-        head,
-        target,
-        target,
-        check_name,
-        baseline_store,
-        crate::execution::lint_baseline::BaselineGoverning::InTree,
-        false,
-    )
-    .await?;
-    let check_name = check_name.to_string();
-    tokio::task::spawn_blocking(move || base_relative_transport_for(&change, &check_name))
-        .await
-        .map_err(|error| format!("manual check transport task failed: {error}"))?
-}
-
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct BaseRelativeChange {
@@ -1055,7 +1020,8 @@ impl std::fmt::Debug for BaseRelativeChange {
 }
 
 impl BaseRelativeChange {
-    pub(super) fn basis(&self) -> ChangeBasis<'_> {
+    #[doc(hidden)]
+    pub fn basis(&self) -> ChangeBasis<'_> {
         ChangeBasis::Against {
             changed: &self.changed,
             base_entries: self.base_entries.as_deref(),
@@ -1082,7 +1048,8 @@ pub(crate) fn immutable_read_jj(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn resolve_base_relative_change(
+#[doc(hidden)]
+pub async fn resolve_base_relative_change(
     jj_binary_path: &str,
     config_dir: &Path,
     project_repository: &Path,
@@ -1180,7 +1147,8 @@ pub(super) async fn resolve_base_relative_change(
     .map_err(|error| format!("manual check change task failed: {error}"))?
 }
 
-pub(super) fn base_relative_transport_for(
+#[doc(hidden)]
+pub fn base_relative_transport_for(
     change: &BaseRelativeChange,
     check_name: &str,
 ) -> Result<Vec<(String, String)>, String> {
@@ -1290,7 +1258,7 @@ pub struct ManualConfiguredCheckResult {
     pub exit_code: Option<i32>,
     pub no_verdict: Option<ManualCheckNoVerdict>,
     #[serde(skip)]
-    pub(crate) left_running: Option<cairn_fleet::execution_lifetime::LeftRunningAttempt>,
+    pub left_running: Option<cairn_fleet::execution_lifetime::LeftRunningAttempt>,
     #[serde(skip)]
     pub(crate) consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
     #[serde(skip)]
@@ -1473,7 +1441,8 @@ pub struct ManualCheckProgressUpdate {
     pub held_by: Option<String>,
 }
 
-pub(crate) type ManualCheckProgress = Arc<dyn Fn(ManualCheckProgressUpdate) + Send + Sync>;
+#[doc(hidden)]
+pub type ManualCheckProgress = Arc<dyn Fn(ManualCheckProgressUpdate) + Send + Sync>;
 
 #[doc(hidden)]
 pub fn manual_progress_update(
@@ -1503,7 +1472,8 @@ pub fn manual_progress_update(
     }
 }
 
-pub(crate) struct ManualCheckRequest<'a> {
+#[doc(hidden)]
+pub struct ManualCheckRequest<'a> {
     pub check_name: &'a str,
     pub revision: ManualCheckRevision,
     pub placement: Option<crate::execution::check_placement::CheckPlacementOverride>,
@@ -1513,13 +1483,15 @@ pub(crate) struct ManualCheckRequest<'a> {
     pub seat: ManualSeat<'a>,
 }
 
-pub(crate) enum ManualSeat<'a> {
+#[doc(hidden)]
+pub enum ManualSeat<'a> {
     Chosen(cairn_fleet::seat::CheckSeat),
     Requested(&'a super::requests::seat::SeatJudge),
 }
 
 impl ManualSeat<'_> {
-    pub(super) async fn resolve(
+    #[doc(hidden)]
+    pub async fn resolve(
         self,
         orch: &Orchestrator,
         judged_commit: &str,
@@ -1535,12 +1507,14 @@ impl ManualSeat<'_> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ManualCheckRequestRow<'a> {
+#[doc(hidden)]
+pub struct ManualCheckRequestRow<'a> {
     pub id: &'a str,
     pub number: u64,
 }
 
-pub(super) async fn record_request_resolution(
+#[doc(hidden)]
+pub async fn record_request_resolution(
     db: &LocalDb,
     handle: &str,
     contract: &CheckContractSnapshot,
@@ -1643,7 +1617,8 @@ pub(super) async fn record_request_resolution(
     Ok(())
 }
 
-pub(crate) async fn recorded_request_capture(
+#[doc(hidden)]
+pub async fn recorded_request_capture(
     db: &LocalDb,
     project_id: &str,
     handle: &str,
@@ -1664,7 +1639,8 @@ pub(crate) async fn recorded_request_capture(
         .capture
 }
 
-pub(crate) async fn run_manual_configured_check_with_progress(
+#[doc(hidden)]
+pub async fn run_manual_configured_check_with_progress(
     orch: &Orchestrator,
     job_id: &str,
     request: ManualCheckRequest<'_>,

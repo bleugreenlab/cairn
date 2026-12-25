@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StartPhase {
+#[doc(hidden)]
+pub enum StartPhase {
     Preparing,
     Handshake,
     InputDelivery,
@@ -19,10 +20,11 @@ impl StartPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StartAttempt {
-    pub(crate) phase: StartPhase,
-    pub(crate) handshake_started_at: Option<i64>,
-    pub(crate) handshake_timeout_reaped: Option<bool>,
+#[doc(hidden)]
+pub struct StartAttempt {
+    pub phase: StartPhase,
+    pub handshake_started_at: Option<i64>,
+    pub handshake_timeout_reaped: Option<bool>,
 }
 
 impl StartAttempt {
@@ -34,7 +36,8 @@ impl StartAttempt {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct StartAttempts(Mutex<HashMap<String, StartAttempt>>);
+#[doc(hidden)]
+pub struct StartAttempts(Mutex<HashMap<String, StartAttempt>>);
 
 impl StartAttempts {
     fn with(&self, run_id: &str, mark: impl FnOnce(&mut StartAttempt)) {
@@ -61,7 +64,8 @@ impl StartAttempts {
             );
     }
 
-    pub(crate) fn handshake_began(&self, run_id: &str) {
+    #[doc(hidden)]
+    pub fn handshake_began(&self, run_id: &str) {
         let now = chrono::Utc::now().timestamp();
         self.with(run_id, |attempt| {
             if attempt.phase == StartPhase::Preparing {
@@ -71,7 +75,8 @@ impl StartAttempts {
         });
     }
 
-    pub(crate) fn handshake_timed_out(&self, run_id: &str, process_reaped: bool) {
+    #[doc(hidden)]
+    pub fn handshake_timed_out(&self, run_id: &str, process_reaped: bool) {
         self.with(run_id, |attempt| {
             if attempt.phase == StartPhase::Handshake {
                 attempt.handshake_timeout_reaped = Some(process_reaped);
@@ -80,7 +85,8 @@ impl StartAttempts {
     }
 
     // WHY: A failed transport write can already have reached the provider; replay could duplicate input.
-    pub(crate) fn delivering_input(&self, run_id: &str) {
+    #[doc(hidden)]
+    pub fn delivering_input(&self, run_id: &str) {
         self.with(run_id, |attempt| {
             attempt.phase = StartPhase::InputDelivery;
             attempt.handshake_timeout_reaped = None;

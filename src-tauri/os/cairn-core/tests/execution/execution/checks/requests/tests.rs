@@ -1,10 +1,33 @@
-pub use super::testing::*;
-use super::*;
-use crate::fleet::ColocatedFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt as _;
-use crate::fleet::DispatchFleetExt as _;
+use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
+use cairn_core::execution::check_placement::CheckPlacementOverride;
+use cairn_core::execution::checks::manual::{ManualCheckError, ManualCheckRevision};
+use cairn_core::execution::checks::requests::planned::WriteLanePhase;
+pub use cairn_core::execution::checks::requests::testing::*;
+use cairn_core::execution::checks::requests::{
+    accept, accepted_revision, cancel_check_request, cancel_requests_of_stopped_job, conclude,
+    delivery, drive_fresh, driving, file_check_request, forget_driver_for_test, load_request,
+    now_ms, open_cadence_requests_of_issue, open_key, pending_carry, rearm, rearm_at_boot,
+    record_progress, request_answer, request_at, request_placement_stop, request_uri,
+    requests_of_requester, requests_pinned_to, revision_for_redrive, seat, settle,
+    settle_requests_for_resolution, settle_row, standing, subscribe_settlements, watch_request,
+    CheckRequestAnswer, CheckRequestInput, CheckRequestRow, Coordinate, RequestDriver,
+    RequestWatch, DRIVERS,
+};
+use cairn_core::execution::checks::ManualCheckProgressUpdate;
+use cairn_core::internal::fleet::{
+    ColocatedFleetExt as _, CoreFleetExt as _, DispatchFleetExt as _,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
+use cairn_fleet::check_declaration::RequestedSelection;
+use cairn_fleet::execution_lifetime::{CancelCause, PlacementStop};
+use std::sync::Arc;
+
+pub(super) async fn row_fixture() -> (tempfile::TempDir, Orchestrator) {
+    let (root, orch) = cairn_core::execution::checks::requests::testing::row_fixture().await;
+    (root, crate::execution::armed(orch))
+}
+
 const AGENT_BRANCH: &str = "agent/proj-7-builder-0";
 const FOREIGN_NODE_URI: &str = "cairn://p/other/8/1/builder";
 // WHY: Use the same branch name in both projects so name-only resolution cannot mask a cross-project lookup.
@@ -85,22 +108,24 @@ async fn branch_fixture_from(
     ))
     .await
     .unwrap();
-    crate::projects::library_trust::trust_for_test(&db, "p").await;
+    cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
 
     let config_dir = root.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let search = Arc::new(
         cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
     );
-    let orch = Orchestrator::builder(
-        Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search)),
-        Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
-        config_dir,
-        crate::surface_testing::surface_ports(),
-    )
-    .fixture_compute_budgets()
-    .jj_binary_path(bin.to_string())
-    .build();
+    let orch = crate::execution::armed(
+        Orchestrator::builder(
+            Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search)),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            config_dir,
+            cairn_core::surface_testing::surface_ports(),
+        )
+        .fixture_compute_budgets()
+        .jj_binary_path(bin.to_string())
+        .build(),
+    );
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
     cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
@@ -116,19 +141,23 @@ async fn branch_fixture_from(
 async fn captured(
     orch: &Orchestrator,
     requested: &str,
-) -> Result<crate::runs::branch::CapturedRevision, String> {
-    match crate::execution::checks::classify_manual_check_revision(orch, SUBJECT_JOB, requested)
-        .await?
+) -> Result<cairn_core::runs::branch::CapturedRevision, String> {
+    match cairn_core::execution::checks::manual::classify_manual_check_revision(
+        orch,
+        SUBJECT_JOB,
+        requested,
+    )
+    .await?
     {
         ManualCheckRevision::Captured(captured) => Ok(*captured),
         ManualCheckRevision::Managed(revision) => {
             let store =
                 cairn_core_base::jj::project_store_dir(&orch.config_dir, &revision.project_path);
-            crate::runs::branch::capture_revision(
+            cairn_core::runs::branch::capture_revision(
                 orch,
                 *revision,
                 store,
-                crate::runs::branch::CapturePurpose::Check,
+                cairn_core::runs::branch::CapturePurpose::Check,
             )
             .await
             .map_err(|error| error.to_string())
@@ -157,7 +186,7 @@ async fn branch_takes_a_branch_name_a_commit_id_and_a_node_uri() {
 }
 #[tokio::test]
 async fn only_a_managed_name_or_node_authorizes_preparation() {
-    use crate::runs::branch::{ExactRevisionKind, RevisionAuthority};
+    use cairn_core::runs::branch::{ExactRevisionKind, RevisionAuthority};
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
         return;
     };
@@ -168,7 +197,10 @@ async fn only_a_managed_name_or_node_authorizes_preparation() {
         (fixture.agent.as_str(), ExactRevisionKind::Commit),
     ] {
         let resolved = captured(&fixture.orch, requested).await.unwrap();
-        assert!(resolved.prepared.is_none(), "{requested:?} was prepared");
+        assert!(
+            resolved.prepared_for_test().is_none(),
+            "{requested:?} was prepared"
+        );
         assert!(
             matches!(resolved.revision.authority, RevisionAuthority::Exact { kind: k, .. } if k == kind),
             "{requested:?}: {:?}",
@@ -191,8 +223,7 @@ async fn only_a_managed_name_or_node_authorizes_preparation() {
             "{requested:?}"
         );
         let prepared = resolved
-            .prepared
-            .as_ref()
+            .prepared_for_test()
             .expect("a managed capture is prepared");
         assert_eq!(prepared.base_commit, fixture.main);
         assert_eq!(prepared.head_after, fixture.agent);
@@ -225,7 +256,7 @@ async fn a_node_of_another_project_is_refused() {
         return;
     };
     let fixture = branch_fixture(&bin).await;
-    crate::execution::checks::classify_manual_check_revision(
+    cairn_core::execution::checks::manual::classify_manual_check_revision(
         &fixture.orch,
         SUBJECT_JOB,
         FOREIGN_NODE_URI,
@@ -413,7 +444,7 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         .unwrap();
     assert_eq!(row(orch, &accepted.id).await.commit_sha, None);
 
-    let contract = super::super::manual::resolve_manual_check_contract_snapshot(
+    let contract = cairn_core::execution::checks::manual::resolve_manual_check_contract_snapshot(
         orch,
         SUBJECT_JOB,
         "unit",
@@ -443,9 +474,14 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         "an owner's own request leaves only the one carry note"
     );
 
-    super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract, None)
-        .await
-        .unwrap();
+    cairn_core::execution::checks::manual::record_request_resolution(
+        &orch.db.local,
+        &accepted.id,
+        &contract,
+        None,
+    )
+    .await
+    .unwrap();
     let pinned = row(orch, &accepted.id).await;
     assert_eq!(pinned.commit_sha.as_deref(), Some(carried.as_str()));
     let tree = orch
@@ -459,7 +495,12 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         .unwrap();
     assert_eq!(tree.as_deref(), Some(contract.context.tree_hash.as_str()));
     assert_eq!(
-        super::super::manual::recorded_request_capture(&orch.db.local, "p", &accepted.id).await,
+        cairn_core::execution::checks::manual::recorded_request_capture(
+            &orch.db.local,
+            "p",
+            &accepted.id
+        )
+        .await,
         Some(capture)
     );
 
@@ -532,7 +573,7 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         .output()
         .unwrap();
     assert!(moved.status.success(), "{moved:?}");
-    let head_now = crate::execution::cache::resolve_job_logical_head(orch, SUBJECT_JOB)
+    let head_now = cairn_core::execution::cache::resolve_job_logical_head(orch, SUBJECT_JOB)
         .await
         .unwrap();
     assert_ne!(head_now, carried, "the job's head moved on");
@@ -566,7 +607,10 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
                 captured.commit_id, carried,
                 "a re-drive judges the carried head"
             );
-            assert!(captured.prepared.is_none(), "a re-drive prepares nothing");
+            assert!(
+                captured.prepared_for_test().is_none(),
+                "a re-drive prepares nothing"
+            );
         }
         other => panic!("a re-drive did not judge the recorded commit: {other:?}"),
     }
@@ -590,7 +634,7 @@ async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
     match &revision {
         ManualCheckRevision::Captured(captured) => {
             assert!(
-                captured.prepared.is_none(),
+                captured.prepared_for_test().is_none(),
                 "an exact commit is never prepared"
             );
         }
@@ -665,7 +709,9 @@ async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
             "an abbreviated id (redrive: {redrive})"
         );
     }
-    use super::super::manual::{capture_manual_check_coordinate, load_manual_job_row};
+    use cairn_core::execution::checks::manual::{
+        capture_manual_check_coordinate, load_manual_job_row,
+    };
     let job = load_manual_job_row(&orch.db.local, SUBJECT_JOB)
         .await
         .unwrap();
@@ -799,7 +845,7 @@ impl HeadBusy {
         orch: &Orchestrator,
         head: &str,
         base: &str,
-    ) -> Option<crate::orchestrator::TurnEndSlot> {
+    ) -> Option<cairn_core::internal::orchestrator::TurnEndSlot> {
         let attempt = format!("{self:?}-{}", &head[..12]);
         let attempt_row = |state: &'static str| {
             orch.db.local.execute(
@@ -824,7 +870,7 @@ impl HeadBusy {
                     .unwrap();
                 slot.cancel().set_runtime_status(
                     &attempt,
-                    Arc::new(crate::execution::checks_turn_end::WavePlan {
+                    Arc::new(cairn_core::execution::checks_turn_end::WavePlan {
                         head: head.into(),
                         governing_revision: None,
                         base: base.into(),
@@ -841,14 +887,14 @@ impl HeadBusy {
                     }),
                 );
                 slot.cancel()
-                    .set_wave_board(crate::execution::checks::CheckStatusBoard::observed(
+                    .set_wave_board(cairn_checks::board::CheckStatusBoard::observed(
                         "unit",
                         Arc::new(|_| {}),
                     ));
                 Some(slot)
             }
             Self::Held => {
-                use crate::execution::checks_base_compile::store::{
+                use cairn_core::execution::checks_base_compile::store::{
                     self, HoldEvidence, HoldKey, HoldOrigin,
                 };
                 attempt_row("completed").await.unwrap();
@@ -923,7 +969,7 @@ async fn carried_request_seat(bin: &str, busy: HeadBusy) {
         "{busy:?}: judged before the carry, the request would be deferred"
     );
 
-    let contract = super::super::manual::resolve_manual_check_contract_snapshot(
+    let contract = cairn_core::execution::checks::manual::resolve_manual_check_contract_snapshot(
         orch,
         SUBJECT_JOB,
         "unit",
@@ -944,9 +990,10 @@ async fn carried_request_seat(bin: &str, busy: HeadBusy) {
     let carried = contract.context.commit_sha.clone();
     assert_ne!(carried, fixture.agent);
 
-    let (dispatched, decision) = super::super::ManualSeat::Requested(&judge)
-        .resolve(orch, &carried)
-        .await;
+    let (dispatched, decision) =
+        cairn_core::execution::checks::manual::ManualSeat::Requested(&judge)
+            .resolve(orch, &carried)
+            .await;
     let decision = decision.expect("a requested seat is judged");
     assert_eq!(decision.reason, MissingVerdictOnHandedOffHead, "{busy:?}");
     assert_eq!(
@@ -954,7 +1001,7 @@ async fn carried_request_seat(bin: &str, busy: HeadBusy) {
         CheckSeat::Ordinary,
         "{busy:?}: placement gets the recorded seat"
     );
-    super::super::manual::record_request_resolution(
+    cairn_core::execution::checks::manual::record_request_resolution(
         &orch.db.local,
         &accepted.id,
         &contract,
@@ -1019,7 +1066,7 @@ async fn uncarried_request_seat(bin: &str, busy: HeadBusy) {
         .await
         .unwrap();
     let judge = seat::judge_for(orch, &row(orch, &accepted.id).await, &revision, false).await;
-    let contract = super::super::manual::resolve_manual_check_contract_snapshot(
+    let contract = cairn_core::execution::checks::manual::resolve_manual_check_contract_snapshot(
         orch,
         SUBJECT_JOB,
         "unit",
@@ -1053,7 +1100,7 @@ async fn uncarried_request_seat(bin: &str, busy: HeadBusy) {
         )
         .await
         .unwrap();
-    let refused = super::super::manual::record_request_resolution(
+    let refused = cairn_core::execution::checks::manual::record_request_resolution(
         &orch.db.local,
         &accepted.id,
         &contract,
@@ -1180,7 +1227,7 @@ async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
         .await
         .unwrap();
     let uri = request_uri("proj", accepted.number);
-    let contract = super::super::manual::resolve_manual_check_contract_snapshot(
+    let contract = cairn_core::execution::checks::manual::resolve_manual_check_contract_snapshot(
         orch,
         SUBJECT_JOB,
         "unit",
@@ -1194,9 +1241,14 @@ async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
     let capture = contract.capture.clone().expect("a managed capture");
     assert!(capture.advanced);
     let (before, after) = (fixture.agent.clone(), capture.head_after.clone());
-    super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract, None)
-        .await
-        .unwrap();
+    cairn_core::execution::checks::manual::record_request_resolution(
+        &orch.db.local,
+        &accepted.id,
+        &contract,
+        None,
+    )
+    .await
+    .unwrap();
 
     let notes = carry_notes(orch).await;
     assert_eq!(notes.len(), 1, "{notes:?}");
@@ -1215,7 +1267,7 @@ async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
     }
 
     let pinned = row(orch, &accepted.id).await;
-    let notice = super::delivery::settled_notice(
+    let notice = cairn_core::execution::checks::requests::delivery::settled_notice(
         &orch.db.local,
         &uri,
         &pinned,
@@ -1236,7 +1288,7 @@ async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
     let again = revision_for_redrive(orch, &pinned, SUBJECT_JOB)
         .await
         .unwrap();
-    let redriven = super::super::manual::resolve_manual_check_contract_snapshot(
+    let redriven = cairn_core::execution::checks::manual::resolve_manual_check_contract_snapshot(
         orch,
         SUBJECT_JOB,
         "unit",
@@ -1274,10 +1326,11 @@ async fn an_own_head_request_at_its_base_rewrites_nothing() {
         "a branch level with its base says nothing new"
     );
     assert_eq!(coordinate, Coordinate::FiledAt(fixture.agent.clone()));
-    let job = super::super::manual::load_manual_job_row(&orch.db.local, SUBJECT_JOB)
-        .await
-        .unwrap();
-    let captured = super::super::manual::capture_manual_check_coordinate(
+    let job =
+        cairn_core::execution::checks::manual::load_manual_job_row(&orch.db.local, SUBJECT_JOB)
+            .await
+            .unwrap();
+    let captured = cairn_core::execution::checks::manual::capture_manual_check_coordinate(
         orch,
         &job,
         revision,
@@ -1307,7 +1360,7 @@ async fn a_lane_left_running_at_shutdown_keeps_its_request_open() {
         &format!("context_json='{RECOVERY_CONTEXT}'"),
     )
     .await;
-    crate::execution::cache::attach_manual_check_observation(
+    cairn_core::execution::cache::attach_manual_check_observation(
         &orch.db.local,
         "p",
         &recorded,
@@ -1373,7 +1426,7 @@ async fn an_attached_ledger_source_recovers_without_a_written_answer() {
             &format!("context_json='{RECOVERY_CONTEXT}'"),
         )
         .await;
-        crate::execution::cache::attach_manual_check_observation(
+        cairn_core::execution::cache::attach_manual_check_observation(
             &orch.db.local,
             "p",
             &id,
@@ -1538,11 +1591,11 @@ async fn a_driver_snapshot_cannot_settle_over_a_durable_cancel() {
         )
         .await
         .unwrap();
-    let outcome = super::super::CheckOutcome::base_compile_held(
+    let outcome = cairn_core::execution::checks::CheckOutcome::base_compile_held(
         "rust-tests".into(),
         "base compile held".into(),
     );
-    let result = super::super::manual::manual_configured_check_result(
+    let result = cairn_core::execution::checks::manual::manual_configured_check_result(
         "rust-tests",
         "proj",
         "commit".into(),
@@ -1601,10 +1654,10 @@ async fn an_operator_stop_cancels_its_requesters_queued_request() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     };
 
-    let _ = crate::orchestrator::lifecycle::stop_session_internal(
+    let _ = cairn_core::internal::orchestrator::lifecycle::stop_session_internal(
         &orch,
         "j-run",
-        crate::orchestrator::lifecycle::StopReason::OperatorStop,
+        cairn_core::internal::orchestrator::lifecycle::StopReason::OperatorStop,
     );
     settle_spawned().await;
     let stopped = row(&orch, &id).await;
@@ -1623,7 +1676,7 @@ async fn an_operator_stop_cancels_its_requesters_queued_request() {
 async fn a_request_the_fleet_cancelled_settles_cancelled() {
     let (_root, orch) = row_fixture().await;
     let id = insert_request(&orch, "queued", "cadence='requested'").await;
-    let outcome = super::super::planning::record_cancelled_check(
+    let outcome = cairn_core::execution::checks::planning::record_cancelled_check(
         "j",
         "rust-tests",
         cairn_fleet::execution_lifetime::CancelCause::JobStopped,
@@ -1633,7 +1686,7 @@ async fn a_request_the_fleet_cancelled_settles_cancelled() {
         "{}",
         outcome.output_tail
     );
-    let result = super::super::manual::manual_configured_check_result(
+    let result = cairn_core::execution::checks::manual::manual_configured_check_result(
         "rust-tests",
         "proj",
         "commit".into(),
@@ -1728,8 +1781,8 @@ fn an_edit_or_an_interrupt_leaves_a_request_to_its_verdict() {
     }
 }
 fn request_survives_session_act(act: SessionAct, at: LaneAt) {
-    use crate::execution::checks::write_check_stack_headroom::{commit, passed_batch};
     use cairn_common::executor_protocol::ExecutorMessage;
+    use cairn_core::execution::checks::requests::testing::{commit, passed_batch};
     use cairn_core_base::jj::tests::{init_project, jj_bin};
     let Some(bin) = jj_bin() else {
         return;
@@ -1746,7 +1799,7 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
         )],
         "declare unit",
     );
-    crate::stack_headroom::within_budget(
+    cairn_core::stack_headroom::within_budget(
         "check request across a session act",
         move || async move {
             let config_dir = home.path().to_path_buf();
@@ -1768,20 +1821,24 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
             ))
             .await
             .unwrap();
-            crate::projects::library_trust::trust_for_test(&local, "p").await;
+            cairn_core::projects::library_trust::trust_for_test(&local, "p").await;
             let search = Arc::new(
                 cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search"))
                     .unwrap(),
             );
-            let orch = Orchestrator::builder(
-                Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
-                Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
-                config_dir.clone(),
-                crate::surface_testing::surface_ports(),
-            )
-            .fixture_compute_budgets()
-            .jj_binary_path(bin.clone())
-            .build();
+            let orch = crate::execution::armed(
+                Orchestrator::builder(
+                    Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
+                    Arc::new(
+                        cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+                    ),
+                    config_dir.clone(),
+                    cairn_core::surface_testing::surface_ports(),
+                )
+                .fixture_compute_budgets()
+                .jj_binary_path(bin.clone())
+                .build(),
+            );
             let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
             let generation = orch.fleet.attach_announced_executor(sender);
             seed_waiting_node(&orch).await;
@@ -1800,7 +1857,7 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
             macro_rules! claim {
                 () => {{
                     orch.fleet.handle_executor_message(
-                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim {
                             entry_id: entry_id.clone(),
@@ -1829,14 +1886,14 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
 
             let _ = match act {
                 SessionAct::Edit => {
-                    crate::orchestrator::lifecycle::stop_session_with_confirmed_call_settlement(
+                    cairn_core::internal::orchestrator::lifecycle::stop_session_with_confirmed_call_settlement(
                         &orch, "j-run", None,
                     )
                 }
-                SessionAct::Interrupt => crate::orchestrator::lifecycle::stop_session_internal(
+                SessionAct::Interrupt => cairn_core::internal::orchestrator::lifecycle::stop_session_internal(
                     &orch,
                     "j-run",
-                    crate::orchestrator::lifecycle::StopReason::Message,
+                    cairn_core::internal::orchestrator::lifecycle::StopReason::Message,
                 ),
             };
             let mut cancels = Vec::new();
@@ -1865,7 +1922,7 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
                 None => claim!(),
             };
             orch.fleet.handle_executor_message(
-                crate::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Result {
                     request_id: request.request_id.clone(),
@@ -1915,7 +1972,7 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
 #[serial_test::serial(jj)]
 fn a_placement_stop_that_beats_the_withdrawal_retires_the_run_with_its_cause() {
     filed_request_restart_before_grant_for(
-        super::super::CheckConsumer::Write,
+        cairn_core::execution::checks::CheckConsumer::Write,
         RunnerEnd::PlacementStopFirst,
     );
 }
@@ -1932,7 +1989,7 @@ enum RunnerEnd {
 #[test]
 #[serial_test::serial(jj)]
 fn a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant() {
-    use super::super::CheckConsumer::{Requested, Write};
+    use cairn_core::execution::checks::CheckConsumer::{Requested, Write};
     for (consumer, end) in [
         (Requested, RunnerEnd::Crash),
         (Write, RunnerEnd::Crash),
@@ -1946,9 +2003,12 @@ fn a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant() {
         filed_request_restart_before_grant_for(consumer, end);
     }
 }
-fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer, end: RunnerEnd) {
-    use crate::execution::checks::write_check_stack_headroom::{commit, passed_batch};
+fn filed_request_restart_before_grant_for(
+    consumer: cairn_core::execution::checks::CheckConsumer,
+    end: RunnerEnd,
+) {
     use cairn_common::executor_protocol::ExecutorMessage;
+    use cairn_core::execution::checks::requests::testing::{commit, passed_batch};
     use cairn_core_base::jj::tests::{init_project, jj_bin};
     let Some(bin) = jj_bin() else {
         return;
@@ -1961,7 +2021,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
         &repo,
         &[(
             ".cairn/config.yaml",
-            if consumer == super::super::CheckConsumer::Requested {
+            if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
                 "checks:\n  unit:\n    command: echo ok\n    when: main\n    mainCadence: {platforms: [linux], notify: testing, minInterval: 2h}\n"
             } else {
                 "checks:\n  unit:\n    command: echo ok\n    when: review\n"
@@ -1970,10 +2030,10 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
         "declare unit",
     );
     let previous = cairn_core_base::jj::tests::git_stdout(&repo, &["rev-parse", "HEAD"]);
-    if consumer == super::super::CheckConsumer::Requested {
+    if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
         commit(&repo, &[("new.txt", "new head")], "advance main");
     }
-    crate::stack_headroom::within_budget("check request end to end", move || async move {
+    cairn_core::stack_headroom::within_budget("check request end to end", move || async move {
         let config_dir = home.path().to_path_buf();
         let local = Arc::new(
             cairn_core_base::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
@@ -1991,24 +2051,28 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
             ))
             .await
             .unwrap();
-        crate::projects::library_trust::trust_for_test(&local, "p").await;
+        cairn_core::projects::library_trust::trust_for_test(&local, "p").await;
         let runner = |search: &str| {
             let search = Arc::new(
                 cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join(search))
                     .unwrap(),
             );
-            Orchestrator::builder(
-                Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
-                Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
-                config_dir.clone(),
-                crate::surface_testing::surface_ports(),
+            crate::execution::armed(
+                Orchestrator::builder(
+                    Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
+                    Arc::new(
+                        cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+                    ),
+                    config_dir.clone(),
+                    cairn_core::surface_testing::surface_ports(),
+                )
+                .fixture_compute_budgets()
+                .jj_binary_path(bin.clone())
+                .build(),
             )
-            .fixture_compute_budgets()
-            .jj_binary_path(bin.clone())
-            .build()
         };
 
-        if consumer == super::super::CheckConsumer::Requested {
+        if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
             let now = chrono::Utc::now().timestamp_millis();
             local
                 .execute_script(format!(
@@ -2026,30 +2090,31 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
         let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
         let first_generation = first.fleet.attach_announced_executor(sender);
         seed_waiting_node(&first).await;
-        let filed = if consumer == super::super::CheckConsumer::Requested {
+        let filed = if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
             file_check_request(&first, spec("unit", Some("main")))
                 .await
                 .unwrap()
         } else {
-            let contract = super::super::manual::resolve_manual_check_contract_snapshot(
-                &first,
-                SUBJECT_JOB,
-                "unit",
-                accepted_revision(&first, SUBJECT_JOB, Some("main"))
-                    .await
-                    .unwrap()
-                    .0,
-                None,
-                None,
-                RequestedSelection::Related,
-            )
-            .await
-            .unwrap();
-            let producer = super::super::CheckProducer::new(
-                super::super::CheckConsumer::Write,
+            let contract =
+                cairn_core::execution::checks::manual::resolve_manual_check_contract_snapshot(
+                    &first,
+                    SUBJECT_JOB,
+                    "unit",
+                    accepted_revision(&first, SUBJECT_JOB, Some("main"))
+                        .await
+                        .unwrap()
+                        .0,
+                    None,
+                    None,
+                    RequestedSelection::Related,
+                )
+                .await
+                .unwrap();
+            let producer = cairn_core::execution::checks::CheckProducer::new(
+                cairn_core::execution::checks::CheckConsumer::Write,
                 "never-granted-wave",
             );
-            let mut item = super::super::manual::manual_check_batch_item(
+            let mut item = cairn_core::execution::checks::manual::manual_check_batch_item(
                 "unit",
                 &contract.context.input_hash,
                 &contract.configured_check,
@@ -2057,21 +2122,23 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
                 contract.plan.resource_class,
                 contract.plan.memory_class,
                 contract.timeout_ms,
-                crate::execution::cache::InfraScopes::head_only(
+                cairn_core::execution::cache::InfraScopes::head_only(
                     SUBJECT_JOB,
                     &contract.context.commit_sha,
                 ),
                 Vec::new(),
             );
-            item.recording_plan = Some(super::super::CheckAdoptionRecordingPlan::new(
-                &contract.plan,
-                &contract.sealed_coordinate,
-                SUBJECT_JOB,
-                "never-granted-write",
-                &[],
-                &producer,
-            ));
-            let planned = super::super::PlannedCheckRequest {
+            item.recording_plan = Some(
+                cairn_core::execution::checks::CheckAdoptionRecordingPlan::new(
+                    &contract.plan,
+                    &contract.sealed_coordinate,
+                    SUBJECT_JOB,
+                    "never-granted-write",
+                    &[],
+                    &producer,
+                ),
+            );
+            let planned = cairn_core::execution::checks::PlannedCheckRequest {
                 producer,
                 project_id: "p".into(),
                 repository: contract.repository_path.clone(),
@@ -2089,7 +2156,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
                     execution_seq: Some(1),
                     node_kind: Some("builder".into()),
                 },
-                priority: crate::fleet::CellPriority::WriteCheck,
+                priority: cairn_common::wire_vocabulary::CellPriority::WriteCheck,
                 env: Vec::new(),
                 item,
                 run_context: None,
@@ -2147,7 +2214,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
 
         if end == RunnerEnd::PlacementStopFirst {
             first.fleet.handle_executor_message(
-                crate::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                 first_generation,
                 ExecutorMessage::Claim { entry_id: offered },
             );
@@ -2186,7 +2253,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
         }
         if end == RunnerEnd::StopWhileGranted {
             first.fleet.handle_executor_message(
-                crate::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                 first_generation,
                 ExecutorMessage::Claim { entry_id: offered },
             );
@@ -2220,7 +2287,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
                     cut.state, "cancelled",
                     "{consumer:?}: a cancel made before the stop settles in the stopping runner"
                 );
-                if consumer == super::super::CheckConsumer::Requested {
+                if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
                     assert_eq!(
                         settle_notices(&first).await.len(),
                         1,
@@ -2259,7 +2326,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
                 }
             };
             fleet.handle_executor_message(
-                crate::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Claim { entry_id },
             );
@@ -2276,7 +2343,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
             };
             let outcome = passed_batch(&request, &batch.items[0].header, generation);
             fleet.handle_executor_message(
-                crate::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Result {
                     request_id: request.request_id.clone(),
@@ -2319,7 +2386,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
         );
         assert!(!observation.is_empty());
         assert_eq!(count("SELECT COUNT(*) FROM run_batch_detached").await, 0);
-        if consumer == super::super::CheckConsumer::Requested {
+        if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
             assert_eq!(
                 settle_notices(&second).await.len(),
                 1,
@@ -2330,8 +2397,8 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
 }
 #[tokio::test]
 async fn resolution_cancels_completed_producers_queued_requests_idempotently() {
-    use crate::issues::status::SettlementOutcome;
-    use crate::transitions::Resolution;
+    use cairn_core::issues::status::SettlementOutcome;
+    use cairn_core::transitions::Resolution;
 
     let (_root, orch) = row_fixture().await;
     orch.db
@@ -2369,8 +2436,8 @@ async fn resolution_cancels_completed_producers_queued_requests_idempotently() {
 }
 #[tokio::test]
 async fn resolution_cancels_a_request_without_waiting_for_its_driver() {
-    use crate::issues::status::SettlementOutcome;
-    use crate::transitions::Resolution;
+    use cairn_core::issues::status::SettlementOutcome;
+    use cairn_core::transitions::Resolution;
 
     let (_root, orch) = row_fixture().await;
     let id = insert_request(&orch, "running", "request_id='resolution-lane'").await;
@@ -2467,7 +2534,7 @@ async fn wait_on_requests(
     armed_ago_ms: i64,
     patience: std::time::Duration,
 ) -> Option<serde_json::Value> {
-    use crate::runs::durable_suspend::{Condition, Record};
+    use cairn_core::runs::durable_suspend::{Condition, Record};
     let record = Record {
         id: "wait-1".into(),
         job_id: "j".into(),
@@ -2485,7 +2552,7 @@ async fn wait_on_requests(
     };
     let answer = tokio::time::timeout(
         patience,
-        crate::runs::owned_wait::trigger(orch.clone(), orch.db.local.clone(), record),
+        cairn_core::runs::owned_wait::trigger(orch.clone(), orch.db.local.clone(), record),
     )
     .await
     .ok()?;
@@ -2506,7 +2573,7 @@ async fn settle_wakes_told(orch: &Orchestrator) -> i64 {
 
 #[tokio::test]
 async fn an_unplaced_request_resumes_its_waiter_and_its_verdict_still_wakes_it_once() {
-    use super::NOT_PLACED_BOUND_MS;
+    use cairn_core::execution::checks::requests::answered::NOT_PLACED_BOUND_MS;
     let (_root, orch) = row_fixture().await;
     seed_waiting_node(&orch).await;
     let id = insert_request(
@@ -2603,7 +2670,7 @@ async fn an_unplaced_request_resumes_its_waiter_and_its_verdict_still_wakes_it_o
 
 #[tokio::test]
 async fn a_running_request_never_resumes_its_waiter_early() {
-    use super::NOT_PLACED_BOUND_MS;
+    use cairn_core::execution::checks::requests::answered::NOT_PLACED_BOUND_MS;
     let (_root, orch) = row_fixture().await;
     seed_waiting_node(&orch).await;
     let id = insert_request(&orch, "running", "executor='bgsrv-ub', held_count=3").await;
@@ -2672,7 +2739,7 @@ async fn a_requester_that_ends_its_turn_is_woken_once_with_the_outcome() {
         "filing armed the requester"
     );
 
-    crate::execution::cache::attach_manual_check_observation(
+    cairn_core::execution::cache::attach_manual_check_observation(
         &orch.db.local,
         "p",
         &id,
@@ -2708,7 +2775,7 @@ async fn a_requester_that_ends_its_turn_is_woken_once_with_the_outcome() {
 
     settle(&orch, &orch.db.local, &open, recorded).await;
     delivery::announce_cut_off_settlements(&orch).await;
-    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &filed.uri)
+    cairn_core::internal::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &filed.uri)
         .await
         .unwrap();
     delivery::announce_cut_off_settlements(&orch).await;
@@ -2727,7 +2794,7 @@ async fn a_parked_requester_is_answered_by_its_wait_and_a_subscriber_by_the_noti
     )
     .await;
     let uri = row(&orch, &id).await.uri("proj");
-    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &uri)
+    cairn_core::internal::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &uri)
         .await
         .unwrap();
     let condition = serde_json::json!({
@@ -2840,7 +2907,7 @@ async fn a_subscription_to_a_settled_request_fires_at_once() {
 
 #[tokio::test]
 async fn an_ending_requester_leaves_no_settle_wake_behind() {
-    use crate::transitions::Resolution;
+    use cairn_core::transitions::Resolution;
     let (_root, orch) = row_fixture().await;
     seed_waiting_node(&orch).await;
     let armed = |uri: String| {
@@ -2860,7 +2927,7 @@ async fn an_ending_requester_leaves_no_settle_wake_behind() {
 
     let merged = insert_request(&orch, "queued", "cadence='requested'").await;
     let merged_uri = row(&orch, &merged).await.uri("proj");
-    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &merged_uri)
+    cairn_core::internal::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &merged_uri)
         .await
         .unwrap();
     orch.db
@@ -2876,7 +2943,7 @@ async fn an_ending_requester_leaves_no_settle_wake_behind() {
 
     let stopped = insert_request(&orch, "queued", "cadence='requested'").await;
     let stopped_uri = row(&orch, &stopped).await.uri("proj");
-    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &stopped_uri)
+    cairn_core::internal::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &stopped_uri)
         .await
         .unwrap();
     cancel_requests_of_stopped_job(&orch, "j").await;
@@ -2888,8 +2955,8 @@ async fn an_ending_requester_leaves_no_settle_wake_behind() {
 #[test]
 #[serial_test::serial(jj)]
 fn exact_and_managed_requests_never_share_a_different_input_hash() {
-    use crate::execution::checks::write_check_stack_headroom::commit;
     use cairn_common::executor_protocol::ExecutorMessage;
+    use cairn_core::execution::checks::requests::testing::commit;
     use cairn_core_base::jj::tests::{git, init_project, jj_bin};
     let Some(bin) = jj_bin() else {
         return;
@@ -2909,14 +2976,18 @@ fn exact_and_managed_requests_never_share_a_different_input_hash() {
     git(&repo, &["checkout", "-q", "-b", "agent/requester"]);
     let head = commit(&repo, &[("shared.rs", "change")], "change");
     git(&repo, &["checkout", "-q", "main"]);
-    crate::stack_headroom::within_budget("check request against the record", move || async move {
-        let config_dir = home.path().to_path_buf();
-        let local = Arc::new(
-            cairn_core_base::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
+    cairn_core::stack_headroom::within_budget(
+        "check request against the record",
+        move || async move {
+            let config_dir = home.path().to_path_buf();
+            let local = Arc::new(
+                cairn_core_base::storage::LocalDb::open_migrated_for_test(
+                    config_dir.join("checks.db"),
+                )
                 .await
                 .unwrap(),
-        );
-        local
+            );
+            local
             .execute_script(format!(
                 "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('ws','w',1,1);
                  INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
@@ -2927,95 +2998,102 @@ fn exact_and_managed_requests_never_share_a_different_input_hash() {
             ))
             .await
             .unwrap();
-        crate::projects::library_trust::trust_for_test(&local, "p").await;
-        let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search"))
-                .unwrap(),
-        );
-        let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
-            config_dir.clone(),
-            crate::surface_testing::surface_ports(),
-        )
-        .fixture_compute_budgets()
-        .jj_binary_path(bin.clone())
-        .build();
-        let exact = super::super::manual::resolve_manual_check_contract_snapshot(
-            &orch,
-            "j",
-            "unit",
-            super::super::manual::classify_manual_check_revision(&orch, "j", &head)
+            cairn_core::projects::library_trust::trust_for_test(&local, "p").await;
+            let search = Arc::new(
+                cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search"))
+                    .unwrap(),
+            );
+            let orch = crate::execution::armed(
+                Orchestrator::builder(
+                    Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
+                    Arc::new(
+                        cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+                    ),
+                    config_dir.clone(),
+                    cairn_core::surface_testing::surface_ports(),
+                )
+                .fixture_compute_budgets()
+                .jj_binary_path(bin.clone())
+                .build(),
+            );
+            let exact =
+                cairn_core::execution::checks::manual::resolve_manual_check_contract_snapshot(
+                    &orch,
+                    "j",
+                    "unit",
+                    cairn_core::execution::checks::manual::classify_manual_check_revision(
+                        &orch, "j", &head,
+                    )
+                    .await
+                    .unwrap(),
+                    None,
+                    None,
+                    RequestedSelection::Related,
+                )
                 .await
-                .unwrap(),
-            None,
-            None,
-            RequestedSelection::Related,
-        )
-        .await
-        .unwrap();
-        let input_hash = &exact.context.input_hash;
-        local
+                .unwrap();
+            let input_hash = &exact.context.input_hash;
+            local
             .execute_script(format!(
                 "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
                      environment_fingerprint,exit_code,verdict,failure_kind,complete,reusable,parser_version,
                      result_schema_version,ran_at,duration_ms,cadence,output_tail,verdict_platform,selection)
                    VALUES('turn-end-red','p','{head}','tree','unit','{input_hash}','env',1,'failed',
                      NULL,1,1,1,1,1000,10,'review','unit failed','{}','filtered');",
-                crate::execution::check_identity::gating_platform(),
+                cairn_core::execution::check_identity::gating_platform(),
             ))
             .await
             .unwrap();
-        let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
-        orch.fleet.attach_announced_executor(sender);
-        let mut request = spec("unit", Some("agent/requester"));
-        request.selection = RequestedSelection::Full;
-        let filed = file_check_request(&orch, request).await.unwrap();
-        {
-            tokio::time::timeout(std::time::Duration::from_secs(120), async {
-                loop {
-                    if let Some(ExecutorMessage::Offer { .. }) = machine.recv().await {
-                        return;
-                    }
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the managed request runs the suite afresh"));
-            let open = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-            assert!(open.is_open(), "{:?}", open.evidence);
-            assert!(open.observation_id.is_none());
+            let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+            orch.fleet.attach_announced_executor(sender);
+            let mut request = spec("unit", Some("agent/requester"));
+            request.selection = RequestedSelection::Full;
+            let filed = file_check_request(&orch, request).await.unwrap();
             {
-                let (hash, context) = local
-                    .query_one(
-                        format!(
-                            "SELECT input_hash, {} FROM check_requests WHERE id=?1",
-                            cairn_db::storage::check_request_payloads::context_base(
-                                "check_requests"
-                            )
-                        ),
-                        (filed.id.clone(),),
-                        |row| Ok((row.text(0)?, row.text(1)?)),
-                    )
-                    .await
-                    .unwrap();
-                assert_ne!(hash, exact.context.input_hash);
-                assert!(exact.capture.unwrap().base_commit.is_none());
-                let context: serde_json::Value = serde_json::from_str(&context).unwrap();
-                assert_eq!(
-                    context["capture"]["baseCommit"].as_str(),
-                    Some(main.as_str())
-                );
-                assert_eq!(open.commit_sha.as_deref(), Some(head.as_str()));
+                tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                    loop {
+                        if let Some(ExecutorMessage::Offer { .. }) = machine.recv().await {
+                            return;
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("the managed request runs the suite afresh"));
+                let open = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
+                assert!(open.is_open(), "{:?}", open.evidence);
+                assert!(open.observation_id.is_none());
+                {
+                    let (hash, context) = local
+                        .query_one(
+                            format!(
+                                "SELECT input_hash, {} FROM check_requests WHERE id=?1",
+                                cairn_db::storage::check_request_payloads::context_base(
+                                    "check_requests"
+                                )
+                            ),
+                            (filed.id.clone(),),
+                            |row| Ok((row.text(0)?, row.text(1)?)),
+                        )
+                        .await
+                        .unwrap();
+                    assert_ne!(hash, exact.context.input_hash);
+                    assert!(exact.capture.unwrap().base_commit.is_none());
+                    let context: serde_json::Value = serde_json::from_str(&context).unwrap();
+                    assert_eq!(
+                        context["capture"]["baseCommit"].as_str(),
+                        Some(main.as_str())
+                    );
+                    assert_eq!(open.commit_sha.as_deref(), Some(head.as_str()));
 
-                let mut exact_request = spec("unit", Some(&head));
-                exact_request.retry = true;
-                let exact_filed = file_check_request(&orch, exact_request).await.unwrap();
-                assert!(!exact_filed.joined);
-                assert_ne!(exact_filed.id, filed.id);
-                let queued_identity = |id: String| {
-                    let local = local.clone();
-                    async move {
-                        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    let mut exact_request = spec("unit", Some(&head));
+                    exact_request.retry = true;
+                    let exact_filed = file_check_request(&orch, exact_request).await.unwrap();
+                    assert!(!exact_filed.joined);
+                    assert_ne!(exact_filed.id, filed.id);
+                    let queued_identity = |id: String| {
+                        let local = local.clone();
+                        async move {
+                            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                             loop {
                                 let row = local.query_one(
                                     "SELECT input_hash,publication_id,observation_id FROM check_requests WHERE id=?1",
@@ -3029,49 +3107,50 @@ fn exact_and_managed_requests_never_share_a_different_input_hash() {
                                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                             }
                         }).await.expect("the overlapping request registers a publication")
-                    }
-                };
-                let (exact_identity, managed_identity) = tokio::join!(
-                    queued_identity(exact_filed.id.clone()),
-                    queued_identity(filed.id.clone())
-                );
-                assert_eq!(exact_identity.0, exact.context.input_hash);
-                assert_eq!(managed_identity.0, hash);
-                assert_ne!(exact_identity.1, managed_identity.1);
+                        }
+                    };
+                    let (exact_identity, managed_identity) = tokio::join!(
+                        queued_identity(exact_filed.id.clone()),
+                        queued_identity(filed.id.clone())
+                    );
+                    assert_eq!(exact_identity.0, exact.context.input_hash);
+                    assert_eq!(managed_identity.0, hash);
+                    assert_ne!(exact_identity.1, managed_identity.1);
 
-                crate::execution::cache::attach_manual_check_observation(
-                    &local,
-                    "p",
-                    &exact_filed.id,
-                    "turn-end-red",
-                    &head,
-                    &exact.context.tree_hash,
-                    &exact_identity.0,
-                    "recorded",
-                )
-                .await
-                .unwrap();
-                let exact_row = row(&orch, &exact_filed.id).await;
-                let exact_answer = request_answer(&orch, local.clone(), &exact_row)
+                    cairn_core::execution::cache::attach_manual_check_observation(
+                        &local,
+                        "p",
+                        &exact_filed.id,
+                        "turn-end-red",
+                        &head,
+                        &exact.context.tree_hash,
+                        &exact_identity.0,
+                        "recorded",
+                    )
                     .await
                     .unwrap();
-                assert!(
-                    matches!(&exact_answer, CheckRequestAnswer::Complete { result }
+                    let exact_row = row(&orch, &exact_filed.id).await;
+                    let exact_answer = request_answer(&orch, local.clone(), &exact_row)
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(&exact_answer, CheckRequestAnswer::Complete { result }
                     if result.observation_id.as_deref() == Some("turn-end-red"))
-                );
-                assert!(!settle_row(&orch, &local, &open, exact_answer.clone()).await);
-                let managed_row = row(&orch, &filed.id).await;
-                assert!(managed_row.is_open());
-                conclude(&orch, &local, &filed.id, managed_row, exact_answer.clone()).await;
-                let managed_row = row(&orch, &filed.id).await;
-                assert!(!managed_row.is_open());
-                assert!(managed_row.observation_id.is_none());
-                assert!(managed_row.evidence.unwrap().contains("did not match"));
-                settle(&orch, &local, &exact_row, exact_answer).await;
-                assert_eq!(row(&orch, &exact_filed.id).await.state, "recorded");
+                    );
+                    assert!(!settle_row(&orch, &local, &open, exact_answer.clone()).await);
+                    let managed_row = row(&orch, &filed.id).await;
+                    assert!(managed_row.is_open());
+                    conclude(&orch, &local, &filed.id, managed_row, exact_answer.clone()).await;
+                    let managed_row = row(&orch, &filed.id).await;
+                    assert!(!managed_row.is_open());
+                    assert!(managed_row.observation_id.is_none());
+                    assert!(managed_row.evidence.unwrap().contains("did not match"));
+                    settle(&orch, &local, &exact_row, exact_answer).await;
+                    assert_eq!(row(&orch, &exact_filed.id).await.state, "recorded");
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 #[test]
@@ -3081,103 +3160,109 @@ fn newer_own_head_filing_withdraws_an_unclaimed_offer() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
         return;
     };
-    crate::stack_headroom::within_budget("supersede a queued check request", move || async move {
-        let os = std::env::consts::OS;
-        let other = if os == "linux" { "macos" } else { "linux" };
-        let fixture = behind_base_fixture_with_platforms(&bin, os, other).await;
-        let orch = &fixture.orch;
-        let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
-        let generation = orch.fleet.attach_announced_executor(sender);
+    cairn_core::stack_headroom::within_budget(
+        "supersede a queued check request",
+        move || async move {
+            let os = std::env::consts::OS;
+            let other = if os == "linux" { "macos" } else { "linux" };
+            let fixture = behind_base_fixture_with_platforms(&bin, os, other).await;
+            let orch = &fixture.orch;
+            let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+            let generation = orch.fleet.attach_announced_executor(sender);
 
-        let old = file_check_request(orch, spec("unit", None)).await.unwrap();
-        let (entry_id, queued) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            let entry = loop {
-                if let ExecutorMessage::Offer { entry_id, .. } = machine.recv().await.unwrap() {
-                    break entry_id;
-                }
-            };
-            loop {
-                let queued = row(orch, &old.id).await;
-                assert!(queued.is_open(), "{queued:?}");
-                if queued.state == "queued" && queued.request_id.is_some() {
-                    break (entry, queued);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("an unclaimed offer and durable queued progress");
-        assert_eq!(queued.filing_sha.as_deref(), Some(fixture.agent.as_str()));
-        let judged = queued.commit_sha.unwrap();
-        assert_ne!(judged, fixture.agent, "the check carried the head");
+            let old = file_check_request(orch, spec("unit", None)).await.unwrap();
+            let (entry_id, queued) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    let entry = loop {
+                        if let ExecutorMessage::Offer { entry_id, .. } =
+                            machine.recv().await.unwrap()
+                        {
+                            break entry_id;
+                        }
+                    };
+                    loop {
+                        let queued = row(orch, &old.id).await;
+                        assert!(queued.is_open(), "{queued:?}");
+                        if queued.state == "queued" && queued.request_id.is_some() {
+                            break (entry, queued);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("an unclaimed offer and durable queued progress");
+            assert_eq!(queued.filing_sha.as_deref(), Some(fixture.agent.as_str()));
+            let judged = queued.commit_sha.unwrap();
+            assert_ne!(judged, fixture.agent, "the check carried the head");
 
-        orch.db
-            .local
-            .execute(
-                "UPDATE check_requests SET state='accepted',request_id=NULL WHERE id=?1",
-                (old.id.clone(),),
-            )
-            .await
-            .unwrap();
-
-        let next = file_check_request(orch, spec("unit", None)).await.unwrap();
-        assert_eq!(next.replacements.len(), 1);
-        assert_eq!(next.replacements[0].uri, old.uri);
-        assert_eq!(next.replacements[0].filing_sha, fixture.agent);
-        let joined = file_check_request(orch, spec("unit", None)).await.unwrap();
-        assert!(joined.joined);
-        assert_eq!(joined.uri, next.uri);
-        assert!(joined.replacements.is_empty());
-
-        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let mut settlements = subscribe_settlements();
-            loop {
-                let current = row(orch, &old.id).await;
-                if !current.is_open() {
-                    break request_answer(orch, orch.db.local.clone(), &current)
-                        .await
-                        .unwrap();
-                }
-                settlements.changed().await.unwrap();
-            }
-        })
-        .await
-        .unwrap();
-        assert!(matches!(cancelled, CheckRequestAnswer::Cancelled { reason }
-            if reason.contains(&next.uri)));
-        assert_eq!(
             orch.db
                 .local
-                .query_opt(
-                    "SELECT open_check_requests FROM jobs WHERE id=?1",
-                    (SUBJECT_JOB,),
-                    |row| row.i64(0),
+                .execute(
+                    "UPDATE check_requests SET state='accepted',request_id=NULL WHERE id=?1",
+                    (old.id.clone(),),
                 )
                 .await
-                .unwrap(),
-            Some(1)
-        );
+                .unwrap();
 
-        orch.fleet.handle_executor_message(
-            crate::fleet::COLOCATED_EXECUTOR_ID,
-            generation,
-            ExecutorMessage::Claim {
-                entry_id: entry_id.clone(),
-            },
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                match machine.recv().await.unwrap() {
-                    ExecutorMessage::Lost { entry_id: lost } if lost == entry_id => break,
-                    ExecutorMessage::Granted { .. } => panic!("the obsolete offer was granted"),
-                    _ => {}
+            let next = file_check_request(orch, spec("unit", None)).await.unwrap();
+            assert_eq!(next.replacements.len(), 1);
+            assert_eq!(next.replacements[0].uri, old.uri);
+            assert_eq!(next.replacements[0].filing_sha, fixture.agent);
+            let joined = file_check_request(orch, spec("unit", None)).await.unwrap();
+            assert!(joined.joined);
+            assert_eq!(joined.uri, next.uri);
+            assert!(joined.replacements.is_empty());
+
+            let cancelled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut settlements = subscribe_settlements();
+                loop {
+                    let current = row(orch, &old.id).await;
+                    if !current.is_open() {
+                        break request_answer(orch, orch.db.local.clone(), &current)
+                            .await
+                            .unwrap();
+                    }
+                    settlements.changed().await.unwrap();
                 }
-            }
-        })
-        .await
-        .expect("the stale claim is rejected");
-        forget_driver_for_test(&next.id);
-    });
+            })
+            .await
+            .unwrap();
+            assert!(matches!(cancelled, CheckRequestAnswer::Cancelled { reason }
+            if reason.contains(&next.uri)));
+            assert_eq!(
+                orch.db
+                    .local
+                    .query_opt(
+                        "SELECT open_check_requests FROM jobs WHERE id=?1",
+                        (SUBJECT_JOB,),
+                        |row| row.i64(0),
+                    )
+                    .await
+                    .unwrap(),
+                Some(1)
+            );
+
+            orch.fleet.handle_executor_message(
+                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                generation,
+                ExecutorMessage::Claim {
+                    entry_id: entry_id.clone(),
+                },
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    match machine.recv().await.unwrap() {
+                        ExecutorMessage::Lost { entry_id: lost } if lost == entry_id => break,
+                        ExecutorMessage::Granted { .. } => panic!("the obsolete offer was granted"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("the stale claim is rejected");
+            forget_driver_for_test(&next.id);
+        },
+    );
 }
 
 #[tokio::test]
@@ -3224,7 +3309,7 @@ async fn a_retried_check_replays_the_original_name_authority() {
             .unwrap();
         let restored = row(&orch, &accepted.id).await;
         assert!(restored.retry);
-        let placement = crate::execution::check_placement::resolve_check_placement(
+        let placement = cairn_core::execution::check_placement::resolve_check_placement(
             "unit",
             &check,
             restored.placement().as_ref(),
@@ -3350,7 +3435,7 @@ async fn ordinary_demand_joining_a_paced_request_makes_it_ordinary() {
 
 #[tokio::test]
 async fn check_request_drive_futures_stay_small() {
-    use crate::stack_headroom::assert_state;
+    use cairn_core::stack_headroom::assert_state;
 
     // WHY: Linux debug state, measured: 3,920 drive_fresh, 736 filing,
     // 1,760 file_requested, 7,784 manual run (24,288 / 9,952 / 9,240 / 21,592 uncut).
@@ -3373,23 +3458,25 @@ async fn check_request_drive_futures_stay_small() {
     assert_state(
         "file_requested",
         FILE_REQUESTED_STATE,
-        &file_requested(&orch, spec("unit", None), "unit".to_string(), None),
+        &file_requested_without_caller(&orch, spec("unit", None), "unit".to_string()),
     );
-    let progress: super::super::manual::ManualCheckProgress = Arc::new(|_| {});
+    let progress: cairn_core::execution::checks::manual::ManualCheckProgress = Arc::new(|_| {});
     assert_state(
         "run_manual_configured_check_with_progress",
         MANUAL_STATE,
-        &super::super::run_manual_configured_check_with_progress(
+        &cairn_core::execution::checks::manual::run_manual_configured_check_with_progress(
             &orch,
             SUBJECT_JOB,
-            super::super::ManualCheckRequest {
+            cairn_core::execution::checks::manual::ManualCheckRequest {
                 check_name: "unit",
                 revision: ManualCheckRevision::OwnHead,
                 placement: None,
                 retry: false,
                 selection: RequestedSelection::Related,
                 check_request: None,
-                seat: super::super::ManualSeat::Chosen(cairn_fleet::seat::CheckSeat::Ordinary),
+                seat: cairn_core::execution::checks::manual::ManualSeat::Chosen(
+                    cairn_fleet::seat::CheckSeat::Ordinary,
+                ),
             },
             progress,
         ),
@@ -3422,21 +3509,15 @@ async fn requested_cache_provenance_survives_exact_commit_redrive() {
     let db = &orch.db.local;
     let filing = spec("unit", Some("main"));
     let legacy = accept(db, &filing, "unit", &coordinate).await.unwrap();
-    let provenance = RequestCacheProvenance {
-        caller: crate::runs::branch::RequestedCacheCaller::Operator {
-            device_id: "filing-device".into(),
-        },
-        filing_capture: Some(super::super::manual::CheckCapture::of(&captured)),
-    };
-    let authenticated = accept_row(
+    let authenticated = accept_filed_by_operator(
         db,
         &filing,
         "unit",
         &coordinate,
-        None,
-        None,
-        false,
-        Some(&provenance),
+        "filing-device",
+        Some(cairn_core::execution::checks::manual::CheckCapture::of(
+            &captured,
+        )),
     )
     .await
     .unwrap();
@@ -3447,7 +3528,7 @@ async fn requested_cache_provenance_survives_exact_commit_redrive() {
         let raw = revision_for_redrive(orch, &stored, SUBJECT_JOB)
             .await
             .unwrap();
-        let result = super::super::manual::resolve_manual_check_contract_snapshot(
+        let result = cairn_core::execution::checks::manual::resolve_manual_check_contract_snapshot(
             orch,
             SUBJECT_JOB,
             "unit",

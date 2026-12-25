@@ -1,13 +1,36 @@
-use super::*;
+use cairn_common::executor_protocol::{CellOwnerRef, MutationPolicy};
+use cairn_common::wire_vocabulary::CellPriority;
+use cairn_core::execution::checks::requests::planned::{
+    checkpoint, compact_settled_backlog, context, drive, drive_inner, drive_passes_for_test, file,
+    filing_id, finalize_planned_check_request, lane_state, launch_as_filed, load_planned_fold,
+    record_planned_fold, report_progress, retire_settled_requests, submit_with_progress, Context,
+    Returned, Snapshot, WriteLanePhase,
+};
+use cairn_core::execution::checks::requests::{
+    accept_with_context, load_request_by_id, progress_writer, settle, subscribe_settlements,
+    CheckRequestAnswer, CheckRequestSpec, Coordinate,
+};
+use cairn_core::execution::checks::{
+    CheckConsumer, CheckProducer, PlannedCheckBatchItem, PlannedCheckBatchOutcome,
+    PlannedCheckRequest,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::storage::RowExt;
+use cairn_db::storage::{check_request_payloads as payloads, check_transports};
+use cairn_fleet::execution_lifetime::CancelCause;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 fn request() -> PlannedCheckRequest {
-    let plan = crate::execution::selection::CheckPlan {
+    let plan = cairn_core::execution::selection::CheckPlan {
         workspace_inputs_reusable: true,
         name: "fix".into(),
         applies: true,
         command: "echo ok".into(),
-        scope: crate::execution::selection::CheckScope::Full,
-        resource_class: crate::config::project_settings::CheckResourceClass::Shared,
+        scope: cairn_core::execution::selection::CheckScope::Full,
+        resource_class: cairn_core::config::project_settings::CheckResourceClass::Shared,
         verdict_environment_names: vec!["SECRET".into()],
         verdict_platforms: vec!["macos".into()],
         reuse_refusal: None,
@@ -18,13 +41,13 @@ fn request() -> PlannedCheckRequest {
         fixes: false,
     };
     let producer = CheckProducer::new(CheckConsumer::Write, "wave");
-    let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+    let coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
         "commit",
         cairn_config::project_source::ConfigRevision::InTreeCommit("commit".into()),
         "tree",
         "input",
     );
-    let recording = crate::execution::checks::CheckAdoptionRecordingPlan::new(
+    let recording = cairn_core::execution::checks::CheckAdoptionRecordingPlan::new(
         &plan,
         &coordinate,
         "j",
@@ -56,10 +79,11 @@ fn request() -> PlannedCheckRequest {
             index: 0,
             name: plan.name.clone(),
             input_hash: "input".into(),
-            resource_identity: crate::execution::wire::CheckResourceIdentityInput::Checkpoint {
-                name: "fix".into(),
-                command: plan.command.clone(),
-            },
+            resource_identity:
+                cairn_core::execution::wire::CheckResourceIdentityInput::Checkpoint {
+                    name: "fix".into(),
+                    command: plan.command.clone(),
+                },
             command: plan.command.clone(),
             stream_id: "opaque".into(),
             env: vec![
@@ -71,7 +95,7 @@ fn request() -> PlannedCheckRequest {
             executor: None,
             verdict_platforms: plan.verdict_platforms,
             resource_class: plan.resource_class,
-            infra_scopes: crate::execution::cache::InfraScopes::head_only("j", "commit"),
+            infra_scopes: cairn_core::execution::cache::InfraScopes::head_only("j", "commit"),
             avoid_executor_ids: Vec::new(),
         },
         run_context: None,
@@ -102,7 +126,7 @@ fn only_requested_checks_carry_name_authority_to_dispatch() {
         for direct_name in [false, true] {
             planned.item.explicit_executor_name = direct_name.then(|| "h100-burst".to_string());
             let batch = planned.clone().into_batch(MutationPolicy::PureVerdict);
-            let wire = super::super::super::build_check_batch_wire(
+            let wire = cairn_core::execution::wire::build_check_batch_wire(
                 &batch,
                 "request".into(),
                 "attempt".into(),
@@ -125,7 +149,7 @@ fn returned() -> Returned {
     Returned {
         results: HashMap::from([(
             0,
-            Ok(crate::runs::batches::checks::CheckExecResult {
+            Ok(cairn_core::runs::batches::checks::CheckExecResult {
                 exit_code: Some(0),
                 output: "ok".into(),
                 timed_out: false,
@@ -136,7 +160,7 @@ fn returned() -> Returned {
             }),
         )]),
         identity: Some(("physical".into(), "attempt".into())),
-        delta: Some(crate::fleet::MutationDelta {
+        delta: Some(cairn_common::executor_protocol::MutationDelta {
             base_commit: "commit".into(),
             delta_commit: "rewrite".into(),
             upload_receipt: None,
@@ -155,7 +179,7 @@ fn base_content() -> (String, String) {
     )
 }
 
-fn terminal() -> crate::execution::checks::ManualConfiguredCheckResult {
+fn terminal() -> cairn_core::execution::checks::ManualConfiguredCheckResult {
     serde_json::from_value(serde_json::json!({
         "checkName":"fix","commitSha":"commit","treeHash":"tree","inputHash":"input","environmentFingerprint":"",
         "observationRef":null,"ranAt":null,"reusable":false,"notRecorded":"no verdict","disposition":"fresh",
@@ -267,7 +291,7 @@ async fn file_fixture(
 
 #[tokio::test]
 async fn durable_write_phase_identity_is_a_resource_uuid_and_never_joins_another_phase() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let first = accepted(&orch, "wave:fixer", WriteLanePhase::Fixer).await;
     let convergence = accepted(&orch, "wave:convergence", WriteLanePhase::Convergence).await;
     assert_eq!(filing_id("rekeyed-project", "wave:fixer"), first);
@@ -305,7 +329,7 @@ async fn durable_write_phase_identity_is_a_resource_uuid_and_never_joins_another
 
 #[tokio::test]
 async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_phase() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "wave:fixer", WriteLanePhase::Fixer).await;
     let serialized = orch
         .db
@@ -360,7 +384,7 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
             .state,
         "accepted"
     );
-    let fold = Ok(crate::runs::publication::PublishedSlotDelta {
+    let fold = Ok(cairn_core::runs::publication::PublishedSlotDelta {
         commit: "folded".into(),
         patch: "patch".into(),
         paths: vec!["file.rs".into()],
@@ -410,7 +434,7 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
 
 #[tokio::test]
 async fn relocated_checkpoints_replay_despite_different_object_key_order() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "wave:fixer", WriteLanePhase::Fixer).await;
     let db = &orch.db.local;
     let raw = payloads::read_context(db, &id).await.unwrap().unwrap();
@@ -467,7 +491,7 @@ async fn relocated_checkpoints_replay_despite_different_object_key_order() {
 
 #[tokio::test]
 async fn a_recorded_checkpoint_finishes_settlement_without_executing_or_recording_again() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "wave:fixer", WriteLanePhase::Fixer).await;
     checkpoint(&orch.db.local, &id, "returned", &returned())
         .await
@@ -507,7 +531,7 @@ async fn a_recorded_checkpoint_finishes_settlement_without_executing_or_recordin
 
 #[tokio::test]
 async fn a_verifier_recorded_and_settled_answers_its_result_not_its_settlement() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let db = orch.db.local.clone();
     let id = accepted(&orch, "wave:verifier", WriteLanePhase::Verifier).await;
     checkpoint(&db, &id, "returned", &returned()).await.unwrap();
@@ -540,7 +564,7 @@ async fn a_verifier_recorded_and_settled_answers_its_result_not_its_settlement()
 
 #[tokio::test]
 async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let mut request = request();
     request.item.env.push(base_content());
     let id = accepted_inline(&orch, "wave:verdict", WriteLanePhase::Fixer, request).await;
@@ -611,7 +635,7 @@ async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
 
 #[tokio::test]
 async fn the_boot_sweep_strips_settled_rows_and_leaves_open_ones_whole() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let db = &orch.db.local;
     db.execute(
         "INSERT INTO runs(id, job_id, status, created_at, updated_at) VALUES('r','j','exited',1,1)",
@@ -666,7 +690,7 @@ async fn the_boot_sweep_strips_settled_rows_and_leaves_open_ones_whole() {
 
 #[tokio::test]
 async fn granted_write_without_grant_evidence_settles_lost_and_is_not_replaced() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "missing-grant", WriteLanePhase::Fixer).await;
     orch.db.local.execute("UPDATE check_requests SET state='running',request_id='missing-physical',executor='offline-host' WHERE id=?1",
         (id.clone(),)).await.unwrap();
@@ -705,7 +729,7 @@ async fn granted_write_without_grant_evidence_settles_lost_and_is_not_replaced()
 
 #[tokio::test]
 async fn a_write_row_bound_to_another_suites_lane_settles_lost() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "cross-wired", WriteLanePhase::Verifier).await;
     let sibling = cairn_core_base::storage::check_lane_adoptions::Claim {
         request_id: "sibling-physical".into(),
@@ -745,11 +769,12 @@ async fn a_write_row_bound_to_another_suites_lane_settles_lost() {
 
 #[tokio::test]
 async fn a_queued_lane_records_its_own_progress_not_a_running_siblings() {
-    use crate::execution::checks::{CheckPhaseStatus, CheckStatusBoard};
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    use cairn_checks::board::CheckPhaseStatus;
+    use cairn_checks::board::CheckStatusBoard;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "own-lane", WriteLanePhase::Verifier).await;
     let plan = request().item.recording_plan.unwrap().plan;
-    let sibling_plan = crate::execution::selection::CheckPlan {
+    let sibling_plan = cairn_core::execution::selection::CheckPlan {
         workspace_inputs_reusable: true,
         name: "git-init-branch".into(),
         ..plan.clone()
@@ -788,7 +813,7 @@ async fn a_queued_lane_records_its_own_progress_not_a_running_siblings() {
 
 #[tokio::test]
 async fn returned_delta_checkpoint_rejects_a_different_second_result() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "immutable-return", WriteLanePhase::Fixer).await;
     let first = returned();
     checkpoint(&orch.db.local, &id, "returned", &first)
@@ -818,7 +843,7 @@ async fn returned_delta_checkpoint_rejects_a_different_second_result() {
 
 #[tokio::test]
 async fn write_request_settles_lost_only_from_its_granted_death_evidence() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "death-evidence", WriteLanePhase::Fixer).await;
     let claim = cairn_core_base::storage::check_lane_adoptions::Claim {
         executor_protocol_version: None,
@@ -937,7 +962,7 @@ async fn recorded_verifier(orch: &Orchestrator, key: &str) -> String {
     )
     .await
     .unwrap();
-    crate::execution::cache::attach_manual_check_observation(
+    cairn_core::execution::cache::attach_manual_check_observation(
         db,
         "p",
         &id,
@@ -963,7 +988,7 @@ async fn drive_to_completion(orch: &Orchestrator, id: &str) {
 
 #[tokio::test]
 async fn a_request_whose_lane_consumer_is_already_terminal_is_driven_once() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "terminal-consumer").await;
     let lane = lane();
     cairn_core_base::storage::check_lane_adoptions::insert_grant(
@@ -993,7 +1018,7 @@ async fn a_request_whose_lane_consumer_is_already_terminal_is_driven_once() {
 
 #[tokio::test]
 async fn a_refused_delivery_ends_the_request_instead_of_retrying_it() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "refused-consumer").await;
     let lane = lane();
     cairn_core_base::storage::check_lane_adoptions::insert_grant(
@@ -1047,7 +1072,7 @@ async fn consumer_of(
 
 #[tokio::test]
 async fn a_result_recorded_without_its_lane_identity_still_reaches_its_consumer() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "unstamped-consumer").await;
     let lane = running_lane();
     let consumer = cairn_core_base::storage::check_lane_adoptions::Waiter {
@@ -1072,7 +1097,7 @@ async fn a_result_recorded_without_its_lane_identity_still_reaches_its_consumer(
 
 #[tokio::test]
 async fn cancelling_a_granted_fixer_withdraws_its_waiter_before_the_result() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "cancel-granted-fixer", WriteLanePhase::Fixer).await;
     let lane = running_lane();
     let consumer = lane_consumer(&lane, &id, "running");
@@ -1092,18 +1117,21 @@ async fn cancelling_a_granted_fixer_withdraws_its_waiter_before_the_result() {
         .await
         .unwrap();
     let driver = cairn_common::task::spawn(std::future::pending::<()>());
-    super::super::DRIVERS.lock().unwrap().insert(
-        id.clone(),
-        super::super::RequestDriver {
-            abort: driver.abort_handle(),
-            stop: Arc::new(super::super::PlacementStop::default()),
-        },
-    );
+    cairn_core::execution::checks::requests::DRIVERS
+        .lock()
+        .unwrap()
+        .insert(
+            id.clone(),
+            cairn_core::execution::checks::requests::RequestDriver {
+                abort: driver.abort_handle(),
+                stop: Arc::new(cairn_fleet::execution_lifetime::PlacementStop::default()),
+            },
+        );
     let row = load_request_by_id(&orch.db.local, &id)
         .await
         .unwrap()
         .unwrap();
-    let cancel = super::super::cancel_check_request(
+    let cancel = cairn_core::execution::checks::requests::cancel_check_request(
         &orch,
         &orch.db.local,
         &row,
@@ -1111,7 +1139,7 @@ async fn cancelling_a_granted_fixer_withdraws_its_waiter_before_the_result() {
         CancelCause::OperatorRetracted,
     )
     .await;
-    super::super::forget_driver_for_test(&id);
+    cairn_core::execution::checks::requests::forget_driver_for_test(&id);
     cancel.unwrap();
     let row = load_request_by_id(&orch.db.local, &id)
         .await
@@ -1129,7 +1157,7 @@ async fn cancelling_a_granted_fixer_withdraws_its_waiter_before_the_result() {
 
 #[tokio::test]
 async fn a_refused_delivery_withdraws_its_lane_consumer() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "refused-own-consumer").await;
     let lane = running_lane();
     let consumer = cairn_core_base::storage::check_lane_adoptions::Waiter {
@@ -1159,7 +1187,7 @@ async fn a_refused_delivery_withdraws_its_lane_consumer() {
 
 #[tokio::test]
 async fn a_refused_requests_withdrawal_is_retried_until_its_lane_settles() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "refused-settlement-retry").await;
     let lane = running_lane();
     let consumer = cairn_core_base::storage::check_lane_adoptions::Waiter {
@@ -1207,7 +1235,7 @@ async fn a_refused_requests_withdrawal_is_retried_until_its_lane_settles() {
 
 #[tokio::test]
 async fn an_already_refused_request_withdraws_its_running_consumer() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "previously-refused").await;
     checkpoint(
         &orch.db.local,
@@ -1237,7 +1265,7 @@ async fn an_already_refused_request_withdraws_its_running_consumer() {
 
 #[tokio::test]
 async fn a_transient_error_is_retried_until_a_pass_succeeds() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "transient-driver", WriteLanePhase::Fixer).await;
     let readable = orch
         .db
@@ -1305,10 +1333,12 @@ async fn a_transient_error_is_retried_until_a_pass_succeeds() {
 #[test]
 fn coalesced_return_checkpoint_retains_the_physical_publication_not_subscriber_identity() {
     let mut result = returned().results.remove(&0).unwrap().unwrap();
-    result.publication = Some(crate::fleet::PublicationCoordination::for_request((
-        "leader".into(),
-        "grant".into(),
-    )));
+    result.publication = Some(
+        cairn_core::internal::fleet::PublicationCoordination::for_request((
+            "leader".into(),
+            "grant".into(),
+        )),
+    );
     let outcome = PlannedCheckBatchOutcome {
         results: HashMap::from([(0, Ok(result))]),
         request: None,
@@ -1358,7 +1388,7 @@ async fn assert_rows_small(orch: &Orchestrator, ids: &[String], step: &str) {
 
 #[tokio::test]
 async fn a_waves_requests_store_its_bundle_once_and_stay_small_in_flight() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let mut ids = Vec::new();
     for suite in ["executor-protocol", "rust-lint", "typecheck", "frontend"] {
         let mut request = request();
@@ -1420,7 +1450,7 @@ fn exact_transport() -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn an_open_request_relaunches_with_the_exact_bytes_it_was_filed_with() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let db = &orch.db.local;
     let mut filing = request();
     filing.item.env = std::iter::once(("SECRET".into(), "credential-must-not-persist".into()))
@@ -1489,7 +1519,7 @@ async fn an_open_request_relaunches_with_the_exact_bytes_it_was_filed_with() {
 
 #[tokio::test]
 async fn a_refiling_launches_the_filed_transport_not_its_recomputation() {
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let db = &orch.db.local;
     let mut filing = request();
     filing.item.env = std::iter::once(("SECRET".into(), "credential-must-not-persist".into()))
@@ -1565,7 +1595,7 @@ fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
         cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV.into(),
         "unsealed override".into(),
     ));
-    let wire = super::super::super::build_check_batch_wire(
+    let wire = cairn_core::execution::wire::build_check_batch_wire(
         &request.into_batch(MutationPolicy::PureVerdict),
         "request".into(),
         "attempt".into(),
@@ -1587,19 +1617,19 @@ fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
 #[test]
 fn cross_verdict_declaration_is_wired_for_branch_but_not_main_cadence() {
     let mut request = request();
-    let check: crate::config::project_settings::CheckCommand = serde_yaml::from_str(
+    let check: cairn_core::config::project_settings::CheckCommand = serde_yaml::from_str(
         "command: bun run check:rust\nverdictPlatforms: [linux]\ncrossTargets:\n  - hostOs: macos\n    triple: aarch64-unknown-linux-gnu\n    sysrootDigest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
     ).unwrap();
     request.item.resource_identity =
-        crate::execution::wire::CheckResourceIdentityInput::Configured {
+        cairn_core::execution::wire::CheckResourceIdentityInput::Configured {
             name: "rust-lint".into(),
             check,
             memory_class: Default::default(),
         };
     request.item.verdict_platforms = vec!["linux".into()];
     let mut batch = request.into_batch(MutationPolicy::PureVerdict);
-    let wire = |batch: &crate::execution::checks::PlannedCheckBatchRequest| {
-        super::super::super::build_check_batch_wire(
+    let wire = |batch: &cairn_core::execution::checks::PlannedCheckBatchRequest| {
+        cairn_core::execution::wire::build_check_batch_wire(
             batch,
             "request".into(),
             "attempt".into(),
@@ -1621,12 +1651,12 @@ fn cross_verdict_declaration_is_wired_for_branch_but_not_main_cadence() {
 
 #[tokio::test]
 async fn write_check_submission_futures_stay_small() {
-    use crate::stack_headroom::assert_state;
+    use cairn_core::stack_headroom::assert_state;
 
     const FILE_STATE: usize = 14 * 1024;
     const DRIVE_STATE: usize = 23 * 1024;
     const SUBMIT_STATE: usize = 13 * 1024;
-    let (_root, orch) = super::super::tests::row_fixture().await;
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let db = orch.db.local.clone();
     assert_state(
         "planned::file",

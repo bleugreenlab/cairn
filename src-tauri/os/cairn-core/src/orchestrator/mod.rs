@@ -1234,7 +1234,8 @@ impl TurnEndCancel {
         }
     }
 
-    pub(crate) fn set_wave_board(&self, board: crate::execution::checks::CheckStatusBoard) {
+    #[doc(hidden)]
+    pub fn set_wave_board(&self, board: crate::execution::checks::CheckStatusBoard) {
         if let Ok(mut status) = self.inner.status.lock() {
             if let Some(status) = status.as_mut() {
                 status.board = Some(board);
@@ -1449,7 +1450,7 @@ pub struct Orchestrator {
     pub startup_readiness: startup_readiness::StartupReadiness,
     pub host_network: Arc<cairn_core_base::services::host_network::HostNetwork>,
     runner_storage: Arc<runner_storage::RunnerStorage>,
-    pub(crate) start_attempts: Arc<crate::backends::start_attempt::StartAttempts>,
+    pub start_attempts: Arc<crate::backends::start_attempt::StartAttempts>,
     restart_resume_boot_pass_over: Arc<std::sync::atomic::AtomicBool>,
 
     #[doc(hidden)]
@@ -1516,7 +1517,7 @@ pub struct Orchestrator {
     pub lane_claims: Arc<crate::execution::lane_claims::LaneClaims>,
     #[doc(hidden)]
     pub late_write_checks: Arc<crate::execution::late_write_checks::LateWriteChecks>,
-    pub(crate) write_wave_boards: Arc<crate::execution::checks::WriteWaveBoards>,
+    pub write_wave_boards: Arc<crate::execution::checks::WriteWaveBoards>,
     #[doc(hidden)]
     pub node_check_status_cache: Arc<crate::execution::checks_status::NodeCheckStatusCache>,
     pr_refresh_cache: Arc<

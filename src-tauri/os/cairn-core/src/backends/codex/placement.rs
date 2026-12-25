@@ -87,7 +87,7 @@ pub(crate) fn codex_placement(
         host,
         RuntimeHostRequirement::ResidentOn(RuntimeHostKind::Executor)
     );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     let (unix, runner_resident) = test_host::facts(orch).unwrap_or((unix, runner_resident));
     decide(PlacementFacts {
         unix,
@@ -100,8 +100,9 @@ pub(crate) fn codex_placement(
 }
 
 // WHY: Admission tests override host facts to exercise Windows and executor placement on a Unix runner.
-#[cfg(test)]
-pub(crate) mod test_host {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod test_host {
     use crate::orchestrator::Orchestrator;
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
@@ -112,7 +113,8 @@ pub(crate) mod test_host {
         std::sync::Arc::as_ptr(&orch.db) as *const () as usize
     }
 
-    pub(crate) struct Override(usize);
+    #[doc(hidden)]
+    pub struct Override(usize);
 
     impl Drop for Override {
         fn drop(&mut self) {
@@ -123,7 +125,8 @@ pub(crate) mod test_host {
         }
     }
 
-    pub(crate) fn set(orch: &Orchestrator, unix: bool, runner_resident: bool) -> Override {
+    #[doc(hidden)]
+    pub fn set(orch: &Orchestrator, unix: bool, runner_resident: bool) -> Override {
         let key = key(orch);
         FACTS
             .lock()

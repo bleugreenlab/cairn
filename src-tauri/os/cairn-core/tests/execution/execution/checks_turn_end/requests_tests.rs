@@ -1,18 +1,20 @@
-use super::*;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::fleet::ListenerFleetExt as _;
-use crate::fleet::TestingFleetExt as _;
-use crate::fleet::{CellOutcome, CellRequest};
 use cairn_common::executor_protocol::{
-    CellExecutionMeta, ExecutorMessage, ProcessBatchItemOutcome,
+    CellExecutionMeta, CellOutcome, CellRequest, ExecutorMessage, ProcessBatchItemOutcome,
 };
+use cairn_core::execution::checks_turn_end::{
+    current_turn_end_attempt, request_turn_end_attempt, run_turn_end_checks,
+    transition_turn_end_attempt,
+};
+use cairn_core::internal::fleet::{
+    CoreFleetExt as _, DispatchFleetExt as _, ListenerFleetExt as _, TestingFleetExt as _,
+};
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{RowExt, SearchIndex};
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -45,7 +47,7 @@ fn review_contract() -> String {
 }
 
 fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOutcome {
-    let toolchain = crate::execution::checks::check_toolchain_identity();
+    let toolchain = cairn_core::execution::checks::check_toolchain_identity();
     let item = ProcessBatchItemOutcome {
         teardown: None,
         header: header.into(),
@@ -88,7 +90,7 @@ fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOut
             executor_protocol_version: None,
             warmth: None,
             load_context: None,
-            executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.into(),
+            executor_id: cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into(),
             executor_device_id: "local-device".into(),
             executor_connection_generation: generation,
             cell_id: "cell".into(),
@@ -219,7 +221,7 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
         )
         .await
         .unwrap();
-    crate::projects::library_trust::trust_for_test(&local, "proj").await;
+    cairn_core::projects::library_trust::trust_for_test(&local, "proj").await;
     local
         .execute_script(
             "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
@@ -232,27 +234,31 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
         .await
         .unwrap();
     let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
-    let orch = Orchestrator::builder(
-        Arc::new(DbState::new(Arc::new(local), search)),
-        Arc::new(TestServicesBuilder::new().build()),
-        config_dir.clone(),
-        crate::surface_testing::surface_ports(),
-    )
-    .fixture_compute_budgets()
-    .jj_binary_path(bin.clone())
-    .build();
+    let orch = crate::execution::armed(
+        Orchestrator::builder(
+            Arc::new(DbState::new(Arc::new(local), search)),
+            Arc::new(TestServicesBuilder::new().build()),
+            config_dir.clone(),
+            cairn_core::surface_testing::surface_ports(),
+        )
+        .fixture_compute_budgets()
+        .jj_binary_path(bin.clone())
+        .build(),
+    );
 
     let (sender, mut executor) = mpsc::unbounded_channel();
     let generation = orch.fleet.attach_executor_with_toolchains(sender, &["bun"]);
-    orch.fleet
-        .announce_room_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, generation);
+    orch.fleet.announce_room_for_test(
+        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+        generation,
+    );
     let fleet = orch.fleet.clone();
     let (grants_tx, mut grants) = mpsc::unbounded_channel::<Grant>();
     let (release_held, held_released) = oneshot::channel::<()>();
     let machine = cairn_common::task::spawn(async move {
         let answer = |request: &CellRequest, outcome: CellOutcome| {
             fleet.handle_executor_message(
-                crate::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Result {
                     request_id: request.request_id.clone(),
@@ -267,7 +273,7 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
             match executor.recv().await {
                 Some(ExecutorMessage::Offer { entry_id, .. }) => {
                     fleet.handle_executor_message(
-                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim { entry_id },
                     );
@@ -400,8 +406,10 @@ fn base_relative_contract() -> String {
 fn passing_machine(orch: &Orchestrator) -> mpsc::UnboundedReceiver<String> {
     let (sender, mut executor) = mpsc::unbounded_channel();
     let generation = orch.fleet.attach_executor_with_toolchains(sender, &["bun"]);
-    orch.fleet
-        .announce_room_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, generation);
+    orch.fleet.announce_room_for_test(
+        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+        generation,
+    );
     let fleet = orch.fleet.clone();
     let (grants_tx, grants) = mpsc::unbounded_channel::<String>();
     cairn_common::task::spawn(async move {
@@ -409,7 +417,7 @@ fn passing_machine(orch: &Orchestrator) -> mpsc::UnboundedReceiver<String> {
             match message {
                 ExecutorMessage::Offer { entry_id, .. } => {
                     fleet.handle_executor_message(
-                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim { entry_id },
                     );
@@ -422,7 +430,7 @@ fn passing_machine(orch: &Orchestrator) -> mpsc::UnboundedReceiver<String> {
                     let suite = batch.items[0].header.clone();
                     let _ = grants_tx.send(suite.clone());
                     fleet.handle_executor_message(
-                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Result {
                             request_id: request.request_id.clone(),
@@ -493,12 +501,15 @@ fn drain(grants: &mut mpsc::UnboundedReceiver<String>) -> BTreeSet<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
-    use crate::orchestrator::base_advance::preparation::testing::{harness, BRANCH, JOB};
+    use cairn_core::internal::orchestrator::base_advance::preparation::testing::{
+        harness, BRANCH, JOB,
+    };
     let Some(bin) = jj_bin() else {
         return;
     };
     let h = harness(&bin, "turn_end_handed_off_head").await;
-    crate::projects::library_trust::trust_for_test(&h.db, "proj-1").await;
+    crate::execution::arm(&h.orch);
+    cairn_core::projects::library_trust::trust_for_test(&h.db, "proj-1").await;
     std::fs::create_dir_all(h.branch_ws.join(".cairn")).unwrap();
     h.commit(
         &h.branch_ws,
@@ -566,20 +577,23 @@ async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_them() {
-    use crate::execution::checks::requests::{driving_for_test, pin_bump_requests_at};
-    use crate::execution::checks::SUBMISSION_GATES;
-    use crate::orchestrator::base_advance::preparation::testing::{harness, BRANCH, JOB};
+    use cairn_core::execution::checks::planning::SUBMISSION_GATES;
+    use cairn_core::execution::checks::requests::{driving_for_test, pin_bump_requests_at};
+    use cairn_core::internal::orchestrator::base_advance::preparation::testing::{
+        harness, BRANCH, JOB,
+    };
 
     let Some(bin) = jj_bin() else {
         return;
     };
     let h = harness(&bin, "turn_end_pin_bump_requests").await;
+    crate::execution::arm(&h.orch);
     let (sender, _colocated) = mpsc::unbounded_channel();
     h.orch.fleet.attach_announced_executor(sender);
     h.orch
         .fleet
-        .set_update_hold_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, true);
-    crate::projects::library_trust::trust_for_test(&h.db, "proj-1").await;
+        .set_update_hold_for_test(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID, true);
+    cairn_core::projects::library_trust::trust_for_test(&h.db, "proj-1").await;
     std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
     h.advance_main(
         ".cairn/config.yaml",
@@ -652,16 +666,16 @@ async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_t
     let next = h.commit(&h.branch_ws, BRANCH, "next.rs", "fn next() {}\n");
     assert_ne!(head, next);
     assert_eq!(
-        crate::execution::cache::resolve_job_logical_head(&h.orch, JOB)
+        cairn_core::execution::cache::resolve_job_logical_head(&h.orch, JOB)
             .await
             .unwrap(),
         next
     );
-    let mut events = crate::execution::checks::requests::subscribe_settlements();
-    crate::execution::checks::cancel_stale_review_on_branch_advance(
+    let mut events = cairn_core::execution::checks::requests::subscribe_settlements();
+    cairn_core::execution::checks::cancel_stale_review_on_branch_advance(
         &h.orch,
         JOB,
-        crate::execution::checks::BranchAdvance::Commit,
+        cairn_core::execution::checks::BranchAdvance::Commit,
     )
     .await;
     SUBMISSION_GATES.lock().unwrap().remove(&h.orch.config_dir);

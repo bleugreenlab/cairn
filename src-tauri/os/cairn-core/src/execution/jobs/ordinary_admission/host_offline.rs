@@ -27,7 +27,8 @@ pub(super) fn attributable_outage(orch: &Orchestrator, attempt: &StartAttempt) -
     }
 }
 
-pub(super) fn owe_successor(
+#[doc(hidden)]
+pub fn owe_successor(
     orch: &Orchestrator,
     launch: &PreparedOrdinaryLaunch,
     episode_id: &str,
@@ -172,7 +173,8 @@ pub(in crate::execution::jobs) fn launch_owed_successors(orch: &Orchestrator) {
     }
 }
 
-pub(super) fn launch_owed_successor(orch: &Orchestrator, predecessor_run_id: &str) {
+#[doc(hidden)]
+pub fn launch_owed_successor(orch: &Orchestrator, predecessor_run_id: &str) {
     if let Err(error) = try_launch_owed_successor(orch, predecessor_run_id) {
         log::warn!("the successor owed to run {predecessor_run_id} did not launch: {error}");
     }

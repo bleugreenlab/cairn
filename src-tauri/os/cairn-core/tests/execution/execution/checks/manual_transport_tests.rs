@@ -1,4 +1,59 @@
-use super::*;
+use cairn_checks::check_identity::{
+    check_input_hash, CheckChange, EXECUTOR_PROTOCOL_CHECK, EXECUTOR_PROTOCOL_SOURCE,
+    EXECUTOR_WIRE_POLICY_FILE,
+};
+use cairn_core::config::project_settings::CheckCommand;
+use cairn_core::execution::checks::manual::{
+    base_relative_transport_for, job_of_run, load_manual_job_row, resolve_base_relative_change,
+    ManualRunRow,
+};
+use cairn_core::execution::checks::{executor_base_content_bundle, executor_base_content_entries};
+use cairn_core::execution::inputs::InputSelector;
+use cairn_core_base::jj::GraphFileChange;
+use cairn_core_base::storage::LocalDb;
+use cairn_fleet::check_declaration::{BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+const TEST_WIRE_POLICY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../scripts/executor-wire-paths.json"
+));
+
+async fn load_manual_run_row(db: &LocalDb, run_id: &str) -> Result<ManualRunRow, String> {
+    let job_id = job_of_run(db, run_id).await?;
+    load_manual_job_row(db, &job_id).await
+}
+
+async fn base_relative_transport(
+    jj_binary_path: &str,
+    config_dir: &Path,
+    project_repository: &Path,
+    head: &str,
+    target: &str,
+    check_name: &str,
+    baseline_store: Option<(Arc<LocalDb>, String)>,
+) -> Result<Vec<(String, String)>, String> {
+    let change = resolve_base_relative_change(
+        jj_binary_path,
+        config_dir,
+        project_repository,
+        head,
+        target,
+        target,
+        check_name,
+        baseline_store,
+        cairn_checks::lint_baseline::BaselineGoverning::InTree,
+        false,
+    )
+    .await?;
+    let check_name = check_name.to_string();
+    tokio::task::spawn_blocking(move || base_relative_transport_for(&change, &check_name))
+        .await
+        .map_err(|error| format!("manual check transport task failed: {error}"))?
+}
+
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 
 const WIRE_FILE: &str = "src-tauri/cairn-exec/src/lib.rs";
@@ -17,13 +72,13 @@ fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
 #[test]
 #[serial_test::serial(jj)]
 fn commit_owned_policy_selects_new_paths_falls_back_and_fails_closed() {
-    use crate::execution::check_identity::change_fingerprint;
+    use cairn_core::execution::check_identity::change_fingerprint;
     let Some(bin) = jj_bin() else { return };
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
+    cairn_core::config::trust_for_test(repo, "PA");
     let jj = cairn_core_base::jj::environment(&bin, home.path());
     let missing = git_stdout(repo, &["rev-parse", "HEAD"]);
     let changes = [
@@ -104,7 +159,7 @@ fn executor_bundle_ignores_replaced_base_blobs() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
+    cairn_core::config::trust_for_test(repo, "PA");
     let jj = cairn_core_base::jj::environment(&bin, home.path());
     let base = commit(
         repo,
@@ -169,7 +224,7 @@ async fn explicit_revision_is_measured_from_its_fork_point_not_the_advanced_targ
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
+    cairn_core::config::trust_for_test(repo, "PA");
     commit(
         repo,
         &[
@@ -238,7 +293,7 @@ async fn stacked_child_is_measured_against_its_parent_branch() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
+    cairn_core::config::trust_for_test(repo, "PA");
     git(repo, &["checkout", "-q", "-b", "agent/parent"]);
     commit(repo, &[("parent.rs", "parent work\n")], "parent");
     git(repo, &["checkout", "-q", "-b", "agent/child"]);
@@ -276,7 +331,7 @@ fn lint_entry(env: &[(String, String)], parser: &str) -> serde_json::Value {
     .unwrap();
     assert_eq!(
         document["version"],
-        crate::execution::lint_baseline::LINT_BASELINE_TRANSPORT_VERSION
+        cairn_checks::lint_baseline::LINT_BASELINE_TRANSPORT_VERSION
     );
     document["bases"]
         .get(parser)
@@ -296,7 +351,7 @@ fn lint_row(baseline: &serde_json::Value, check: &str, parser: &str, findings: &
              VALUES ('project-a', '{tree}', '{input}', '{check}', 'env-{parser}', 1, 0, '', 1, 1, '{document}', '{platform}');",
         tree = baseline["tree"].as_str().unwrap(),
         input = baseline["inputHash"].as_str().unwrap(),
-        platform = crate::execution::check_identity::gating_platform(),
+        platform = cairn_core::execution::check_identity::gating_platform(),
     )
 }
 
@@ -313,7 +368,7 @@ async fn a_branch_rust_lint_lane_reads_rust_lint_rows_only() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
+    cairn_core::config::trust_for_test(repo, "PA");
     commit(
         repo,
         &[
@@ -415,7 +470,7 @@ async fn a_branch_lint_lane_carries_its_fork_points_recorded_findings() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
+    cairn_core::config::trust_for_test(repo, "PA");
     let base = commit(
         repo,
         &[
@@ -472,7 +527,7 @@ async fn a_branch_lint_lane_carries_its_fork_points_recorded_findings() {
              VALUES ('project-a', '{tree}', '{input}', 'lint', 1, 0, '', 1, 1, '{document}', '{platform}');",
         tree = missing["tree"].as_str().unwrap(),
         input = missing["inputHash"].as_str().unwrap(),
-        platform = crate::execution::check_identity::gating_platform(),
+        platform = cairn_core::execution::check_identity::gating_platform(),
     );
     db.execute_script(&insert).await.unwrap();
 
@@ -492,7 +547,7 @@ async fn a_lint_run_of_the_base_itself_ships_the_own_base_document() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
+    cairn_core::config::trust_for_test(repo, "PA");
     let head = commit(repo, &[(".cairn/config.yaml", LINT_CONFIG)], "main");
     let db = Arc::new(cairn_core_base::storage::migrated_test_db("lint-baseline-self.db").await);
 
@@ -518,7 +573,7 @@ async fn a_lint_run_of_the_base_itself_ships_the_own_base_document() {
     assert_eq!(
         document,
         serde_json::json!({
-            "version": crate::execution::lint_baseline::LINT_BASELINE_TRANSPORT_VERSION,
+            "version": cairn_checks::lint_baseline::LINT_BASELINE_TRANSPORT_VERSION,
             "self": true,
         })
     );
@@ -541,7 +596,7 @@ async fn lint_lane(
         target,
         "lint",
         Some((db, "project-a".to_string())),
-        crate::execution::lint_baseline::BaselineGoverning::InTree,
+        cairn_checks::lint_baseline::BaselineGoverning::InTree,
         false,
     )
     .await
@@ -581,7 +636,7 @@ async fn a_lint_lane_ships_its_bases_set_under_one_measurement_key() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
+    cairn_core::config::trust_for_test(repo, "PA");
     commit(
         repo,
         &[
@@ -653,7 +708,7 @@ async fn unresolvable_integration_target_refuses() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
+    cairn_core::config::trust_for_test(repo, "PA");
     let head = git_stdout(repo, &["rev-parse", "HEAD"]);
 
     base_relative_transport(
@@ -706,7 +761,7 @@ async fn a_stale_local_default_bookmark_does_not_widen_an_exact_revisions_change
     let repo = project.path();
     git(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
+    cairn_core::config::trust_for_test(repo, "PA");
     let stale = commit(repo, &[("base.rs", "base")], "base");
     git(
         repo,

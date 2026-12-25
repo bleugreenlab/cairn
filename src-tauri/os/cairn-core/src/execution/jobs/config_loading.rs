@@ -14,7 +14,8 @@ pub(crate) fn load_job_prompt_pins(
 }
 
 // WHY: Pin writers take this execution lock; read the job model and agent snapshot together to avoid combining two pin revisions.
-pub(super) fn load_launch_agent_config(
+#[doc(hidden)]
+pub fn load_launch_agent_config(
     orch: &Orchestrator,
     job: &mut DbJob,
 ) -> Result<Option<AgentConfig>, String> {
@@ -37,10 +38,8 @@ pub(super) fn load_launch_agent_config(
     })
 }
 
-pub(super) fn load_agent_config(
-    orch: &Orchestrator,
-    job: &DbJob,
-) -> Result<Option<AgentConfig>, String> {
+#[doc(hidden)]
+pub fn load_agent_config(orch: &Orchestrator, job: &DbJob) -> Result<Option<AgentConfig>, String> {
     let Some(mut agent) = load_agent_definition(orch, job)? else {
         return Ok(None);
     };

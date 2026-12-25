@@ -12,4 +12,15 @@ mod tests;
 mod write_wave {
     mod fold_publication_tests;
 }
+mod manual_transport_tests;
 mod write_wave_requests_tests;
+mod requests {
+    mod answered {
+        mod tests;
+    }
+    mod planned {
+        mod tests;
+    }
+    mod tests;
+}
+mod write_wave_target_tests;

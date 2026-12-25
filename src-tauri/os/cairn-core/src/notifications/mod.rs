@@ -2,7 +2,8 @@ mod derive;
 pub mod holds;
 #[cfg(test)]
 mod oracle;
-pub(crate) mod parent_wakes;
+#[doc(hidden)]
+pub mod parent_wakes;
 #[cfg(test)]
 mod stored_tests;
 #[cfg(test)]

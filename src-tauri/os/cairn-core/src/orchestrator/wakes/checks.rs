@@ -560,7 +560,8 @@ pub async fn subscribe_settle_wake(
     .map(|_| ())
 }
 
-pub(crate) async fn hand_settle_wake_to(
+#[doc(hidden)]
+pub async fn hand_settle_wake_to(
     orch: &Orchestrator,
     job_id: &str,
     uri: &str,

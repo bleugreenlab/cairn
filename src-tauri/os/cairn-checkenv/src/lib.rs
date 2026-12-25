@@ -533,7 +533,7 @@ mod tests {
                 "src-tauri/os/cairn-config/src/project_settings.rs",
                 "src-tauri/os/cairn-checks/src/check_identity.rs",
                 "src-tauri/os/cairn-core/src/execution/checks/requests/answered.rs",
-                "src-tauri/os/cairn-core/src/execution/checks/requests/answered_tests.rs",
+                "src-tauri/os/cairn-core/tests/execution/execution/checks/requests/answered/tests.rs",
                 "src-tauri/os/cairn-core/src/execution/checks_status.rs",
                 "src-tauri/os/cairn-models/src/lib.rs",
             ]),
@@ -585,7 +585,7 @@ mod tests {
             assert!(source_identity::touches_check_semantics(path), "{path}");
         }
         for path in [
-            "os/cairn-core/src/execution/checks/requests/planned/tests.rs",
+            "os/cairn-core/tests/execution/execution/checks/requests/planned/tests.rs",
             "os/cairn-checks/src/check_identity/base_relative_key_tests.rs",
             "os/cairn-checks/src/failure/host_ended_compile_specimens.rs",
             "os/cairn-core/src/execution/impact_slice/tests.rs",

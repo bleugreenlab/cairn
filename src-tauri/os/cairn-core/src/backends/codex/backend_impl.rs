@@ -841,9 +841,10 @@ pub(crate) fn codex_image_transport(
 
 pub(crate) const POOL_KEY_DRIFT: &str = "Codex pool placement changed before launch";
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 thread_local! {
-    pub(crate) static BEFORE_ACQUIRE_SHARD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    #[doc(hidden)]
+    pub static BEFORE_ACQUIRE_SHARD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
 }
 
@@ -875,7 +876,7 @@ pub fn acquire_shard(
 
     let codex_auth = codex_auth.clone();
     let key_drifted = || admitted && super::placement::pool_key(orch, &codex_auth) != pool_key;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if let Some(before_start) = BEFORE_ACQUIRE_SHARD.with(|hook| hook.borrow_mut().take()) {
         before_start();
     }

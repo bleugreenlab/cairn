@@ -31,7 +31,7 @@ pub(crate) enum StepPick {
 
 #[derive(Debug, Clone)]
 pub struct StepPreview {
-    pub(crate) node_id: String,
+    pub node_id: String,
     pub(crate) agent_id: Option<String>,
     pub(crate) name: String,
     pub(crate) addons: Vec<String>,
@@ -49,14 +49,16 @@ impl StepPreview {
         }
     }
 
-    pub(crate) fn model(&self) -> Option<String> {
+    #[doc(hidden)]
+    pub fn model(&self) -> Option<String> {
         self.pin
             .as_ref()
             .map(model_ref)
             .or_else(|| self.record().map(|record| model_ref(&record.chosen)))
     }
 
-    pub(crate) fn line(&self) -> String {
+    #[doc(hidden)]
+    pub fn line(&self) -> String {
         let name = &self.name;
         match (&self.pick, &self.pin) {
             (Ok(StepPick::Chosen(record)), _) => format!("{name} chose: {}", record.pick_line()),

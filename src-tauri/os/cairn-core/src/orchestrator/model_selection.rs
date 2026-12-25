@@ -805,7 +805,8 @@ impl Orchestrator {
         Ok(record)
     }
 
-    pub(crate) fn node_selection(
+    #[doc(hidden)]
+    pub fn node_selection(
         &self,
         execution_id: &str,
         recipe_node_id: &str,
@@ -978,7 +979,8 @@ impl crate::execution::model_selection::LaunchRequirements for WorkspaceLaunchRe
     }
 }
 
-pub(crate) fn unready_cli(
+#[doc(hidden)]
+pub fn unready_cli(
     managed: &cairn_models::managed::ManagedTools,
     provider: &str,
     wire: cairn_models::types::catalog::Wire,

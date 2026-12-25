@@ -11,11 +11,13 @@ use cairn_platform::stack::off_frame;
 use super::{ManualCheckError, ManualCheckProgressUpdate, ManualCheckRevision};
 use cairn_fleet::check_declaration::RequestedSelection;
 
-mod answered;
-mod delivery;
+#[doc(hidden)]
+pub mod answered;
+#[doc(hidden)]
+pub mod delivery;
 #[doc(hidden)]
 pub mod planned;
-pub(super) mod seat;
+pub mod seat;
 mod supersession;
 pub use answered::reuse_note;
 pub(crate) use answered::{note_at_resolution, observation_recorded, NOT_PLACED_BOUND_MS};
@@ -177,7 +179,8 @@ impl CheckRequestRow {
         }
     }
 
-    pub(crate) fn placement(&self) -> Option<CheckPlacementOverride> {
+    #[doc(hidden)]
+    pub fn placement(&self) -> Option<CheckPlacementOverride> {
         let stored: StoredPlacement = serde_json::from_str(self.selector_json.as_deref()?).ok()?;
         CheckPlacementOverride::new(stored.selector, stored.source).ok()
     }
@@ -364,7 +367,8 @@ pub fn wait_line(uri: &str) -> String {
     format!("run({{commands:[{{waitFor:{{kind:\"checks\",ref:\"{uri}\",on:\"verdict\"}}}}]}})")
 }
 
-fn now_ms() -> i64 {
+#[doc(hidden)]
+pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -439,7 +443,8 @@ pub(crate) async fn open_request_for_fleet_request(
     .map_err(|error| error.to_string())
 }
 
-async fn load_request_by_id(db: &LocalDb, id: &str) -> Result<Option<CheckRequestRow>, String> {
+#[doc(hidden)]
+pub async fn load_request_by_id(db: &LocalDb, id: &str) -> Result<Option<CheckRequestRow>, String> {
     db.query_opt(
         format!("SELECT {ROW_COLUMNS} FROM check_requests WHERE id=?1"),
         (id.to_string(),),
@@ -562,7 +567,8 @@ pub async fn requests_of_cadence(
     .map_err(|error| format!("read the {cadence} requests of job {requester_job_id}: {error}"))
 }
 
-pub(crate) async fn open_cadence_requests_of_issue(
+#[doc(hidden)]
+pub async fn open_cadence_requests_of_issue(
     db: &LocalDb,
     issue_id: &str,
 ) -> Result<Vec<CheckRequestRow>, String> {
@@ -607,7 +613,7 @@ pub async fn requests_pinned_to(
 #[doc(hidden)]
 pub const PIN_BUMP_CADENCE: &str = "pin-bump";
 
-pub(crate) async fn pin_bump_requests_at(
+pub async fn pin_bump_requests_at(
     db: &LocalDb,
     job_id: &str,
     head: &str,
@@ -967,7 +973,8 @@ async fn validate_filing_placement(
 const CARRY_COUNT_CAP: usize = 1000;
 const CARRY_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-pub(crate) async fn pending_carry(
+#[doc(hidden)]
+pub async fn pending_carry(
     orch: &Orchestrator,
     subject_job_id: &str,
     revision: &ManualCheckRevision,
@@ -1049,7 +1056,8 @@ async fn carry_clause(orch: &Orchestrator, db: &LocalDb, owner: &str) -> Option<
     ))
 }
 
-pub(crate) async fn accepted_revision(
+#[doc(hidden)]
+pub async fn accepted_revision(
     orch: &Orchestrator,
     subject_job_id: &str,
     revision: Option<&str>,
@@ -1114,7 +1122,8 @@ async fn accepted(db: &LocalDb, id: String, joined: bool) -> Result<Accepted, St
     Ok(Accepted { id, number, joined })
 }
 
-pub(crate) fn open_key(spec: &CheckRequestSpec, suite: &str, coordinate: &Coordinate) -> String {
+#[doc(hidden)]
+pub fn open_key(spec: &CheckRequestSpec, suite: &str, coordinate: &Coordinate) -> String {
     let coordinate = match coordinate {
         Coordinate::Commit(commit) | Coordinate::FiledAt(commit) => Some(commit.as_str()),
         Coordinate::Unresolved => None,
@@ -1145,7 +1154,8 @@ pub async fn accept(
     accept_row(db, spec, suite, coordinate, None, None, false, None).await
 }
 
-async fn accept_with_context(
+#[doc(hidden)]
+pub async fn accept_with_context(
     db: &LocalDb,
     spec: &CheckRequestSpec,
     suite: &str,
@@ -1347,13 +1357,15 @@ async fn attach_transport(
 
 use cairn_fleet::execution_lifetime::{CancelCause, PlacementStop};
 
-struct RequestDriver {
+#[doc(hidden)]
+pub struct RequestDriver {
     #[cfg(any(test, feature = "test-utils"))]
-    abort: tokio::task::AbortHandle,
-    stop: Arc<PlacementStop>,
+    pub abort: tokio::task::AbortHandle,
+    pub stop: Arc<PlacementStop>,
 }
 
-pub(super) fn request_placement_stop(id: &str) -> Option<Arc<PlacementStop>> {
+#[doc(hidden)]
+pub fn request_placement_stop(id: &str) -> Option<Arc<PlacementStop>> {
     DRIVERS
         .lock()
         .unwrap()
@@ -1361,7 +1373,8 @@ pub(super) fn request_placement_stop(id: &str) -> Option<Arc<PlacementStop>> {
         .map(|driver| driver.stop.clone())
 }
 
-static DRIVERS: LazyLock<Mutex<HashMap<String, RequestDriver>>> =
+#[doc(hidden)]
+pub static DRIVERS: LazyLock<Mutex<HashMap<String, RequestDriver>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static SETTLED: LazyLock<tokio::sync::watch::Sender<u64>> =
@@ -1371,7 +1384,8 @@ pub fn subscribe_settlements() -> tokio::sync::watch::Receiver<u64> {
     SETTLED.subscribe()
 }
 
-fn driving(id: &str) -> bool {
+#[doc(hidden)]
+pub fn driving(id: &str) -> bool {
     DRIVERS.lock().unwrap().contains_key(id)
 }
 
@@ -1458,7 +1472,8 @@ async fn load_for_drive(db: &LocalDb, id: &str) -> Option<CheckRequestRow> {
     }
 }
 
-async fn revision_for_redrive(
+#[doc(hidden)]
+pub async fn revision_for_redrive(
     orch: &Orchestrator,
     row: &CheckRequestRow,
     job_id: &str,
@@ -1470,7 +1485,8 @@ async fn revision_for_redrive(
     }
 }
 
-async fn conclude(
+#[doc(hidden)]
+pub async fn conclude(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     id: &str,
@@ -1574,7 +1590,8 @@ async fn leave_running(
     }
 }
 
-async fn drive_fresh(
+#[doc(hidden)]
+pub async fn drive_fresh(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: &str,
@@ -1861,7 +1878,8 @@ impl ProgressKey {
     }
 }
 
-fn progress_writer(
+#[doc(hidden)]
+pub fn progress_writer(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: String,
@@ -1957,7 +1975,8 @@ fn progress_state(update: &ManualCheckProgressUpdate) -> Option<&'static str> {
     }
 }
 
-pub(crate) async fn record_progress(
+#[doc(hidden)]
+pub async fn record_progress(
     db: &LocalDb,
     id: &str,
     update: &ManualCheckProgressUpdate,
@@ -2020,7 +2039,8 @@ pub async fn settle(
     }
 }
 
-async fn settle_row(
+#[doc(hidden)]
+pub async fn settle_row(
     orch: &Orchestrator,
     db: &LocalDb,
     row: &CheckRequestRow,
@@ -2343,7 +2363,8 @@ fn withdraw_lane(orch: &Orchestrator, request_id: &str, cause: CancelCause) {
     }
 }
 
-pub(crate) async fn settle_requests_for_resolution(
+#[doc(hidden)]
+pub async fn settle_requests_for_resolution(
     orch: &Orchestrator,
     db: &LocalDb,
     job_ids: &[String],
@@ -2432,7 +2453,8 @@ pub(crate) async fn settle_requests_for_resolution(
     Ok(resources)
 }
 
-pub(crate) async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: &str) {
+#[doc(hidden)]
+pub async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: &str) {
     for db in orch.db.all_dbs().await {
         let rows = db
             .query_all(
@@ -2567,7 +2589,8 @@ async fn withdraw_settled_request_adopters(orch: &Orchestrator) {
     }
 }
 
-async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
+#[doc(hidden)]
+pub async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
     if driving(&row.id) {
         return;
     }
@@ -3063,10 +3086,6 @@ pub async fn request_value(
     }))
 }
 
-#[cfg(test)]
-#[path = "requests_tests.rs"]
-mod tests;
-
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn projected_seat_reason_for_test(
@@ -3100,6 +3119,41 @@ pub mod testing {
             selection: RequestedSelection::Related,
             paced_origin: false,
         }
+    }
+
+    pub fn file_requested_without_caller(
+        orch: &Orchestrator,
+        spec: CheckRequestSpec,
+        suite: String,
+    ) -> impl std::future::Future<Output = Result<FiledRequest, String>> + '_ {
+        file_requested(orch, spec, suite, None)
+    }
+
+    pub async fn accept_filed_by_operator(
+        db: &LocalDb,
+        spec: &CheckRequestSpec,
+        suite: &str,
+        coordinate: &Coordinate,
+        device_id: &str,
+        filing_capture: Option<super::super::CheckCapture>,
+    ) -> Result<Accepted, String> {
+        let provenance = RequestCacheProvenance {
+            caller: crate::runs::branch::RequestedCacheCaller::Operator {
+                device_id: device_id.into(),
+            },
+            filing_capture,
+        };
+        accept_row(
+            db,
+            spec,
+            suite,
+            coordinate,
+            None,
+            None,
+            false,
+            Some(&provenance),
+        )
+        .await
     }
 
     pub async fn row(orch: &Orchestrator, id: &str) -> CheckRequestRow {

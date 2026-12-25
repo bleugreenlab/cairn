@@ -168,10 +168,8 @@ pub fn prepare_call_run(
     ))
 }
 
-pub(crate) fn start_call_run(
-    orch: &Orchestrator,
-    prepared: &PreparedCallRun,
-) -> Result<(), String> {
+#[doc(hidden)]
+pub fn start_call_run(orch: &Orchestrator, prepared: &PreparedCallRun) -> Result<(), String> {
     // WHY: Admission must charge the same resolved backend that session start will actually launch.
     let backend = crate::backends::backend_for_name(admission_backend_name(prepared).as_deref());
     let capability = backend.runtime_launch_capability(&crate::backends::RuntimeLaunch {

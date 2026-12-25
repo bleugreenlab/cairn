@@ -831,7 +831,8 @@ fn durable_moving_state(state: &str) -> bool {
     )
 }
 
-pub(crate) fn owes_a_review_wave(snapshot: &ChecksSnapshot) -> bool {
+#[doc(hidden)]
+pub fn owes_a_review_wave(snapshot: &ChecksSnapshot) -> bool {
     if snapshot.retired.is_some() {
         return false;
     }

@@ -1215,7 +1215,7 @@ impl BranchReservations {
 #[derive(Debug, Clone)]
 pub struct ReservedElsewhere {
     pub(crate) store: std::path::PathBuf,
-    pub(crate) names: Vec<String>,
+    pub names: Vec<String>,
     reason: String,
 }
 
@@ -1264,7 +1264,8 @@ impl Orchestrator {
         self.reserved_elsewhere(guard, owned).map_err(String::from)
     }
 
-    pub(crate) fn reserved_elsewhere(
+    #[doc(hidden)]
+    pub fn reserved_elsewhere(
         &self,
         guard: &JjStoreGuard,
         owned: Option<&BranchReservation>,

@@ -42,8 +42,9 @@ pub async fn rearm_failed_resolutions_on_startup(orch: &Orchestrator) -> usize {
 
 struct CoreWorkflowHost(Orchestrator);
 
-#[cfg(test)]
-pub(crate) fn host_for_test(orch: &Orchestrator) -> impl WorkflowHost {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn host_for_test(orch: &Orchestrator) -> impl WorkflowHost {
     CoreWorkflowHost(orch.clone())
 }
 

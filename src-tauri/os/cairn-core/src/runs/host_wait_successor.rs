@@ -75,7 +75,8 @@ pub enum HostWaitContinuation {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct HostWaitAnswer {
+#[doc(hidden)]
+pub struct HostWaitAnswer {
     pub(crate) kind: HostWaitKind,
     pub(crate) id: String,
     pub(crate) suppress_user_event: bool,
@@ -85,6 +86,12 @@ pub(crate) struct HostWaitAnswer {
 }
 
 impl HostWaitAnswer {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn permission_for_test(request_id: &str) -> Self {
+        Self::permission(request_id)
+    }
+
     pub(crate) fn permission(request_id: &str) -> Self {
         Self {
             kind: HostWaitKind::Permission,
@@ -484,7 +491,8 @@ fn cancel_inline_pending_successor(
     })
 }
 
-pub(crate) async fn continue_into_host_wait_successor(
+#[doc(hidden)]
+pub async fn continue_into_host_wait_successor(
     orch: &Orchestrator,
     owning_db: &LocalDb,
     wait: &HostWaitAnswer,

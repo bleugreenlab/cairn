@@ -1311,7 +1311,8 @@ pub async fn reconcile_turn_end_attempts_on_startup(orch: &Orchestrator) {
     }
 }
 
-pub(crate) async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot: TurnEndSlot) {
+#[doc(hidden)]
+pub async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot: TurnEndSlot) {
     let attempt_id = slot.attempt_id().to_string();
     let mut pin_bump_head = None;
     let result =
@@ -4371,7 +4372,8 @@ pub async fn turn_end_durability_errors(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn record_review_durability_error(
+#[doc(hidden)]
+pub async fn record_review_durability_error(
     db: &LocalDb,
     job_id: &str,
     attempt_id: &str,
@@ -4856,7 +4858,3 @@ fn tail(s: &str, max_chars: usize) -> String {
     }
     s.chars().skip(count - max_chars).collect()
 }
-
-#[cfg(test)]
-#[path = "checks_turn_end_requests_tests.rs"]
-mod requests_tests;

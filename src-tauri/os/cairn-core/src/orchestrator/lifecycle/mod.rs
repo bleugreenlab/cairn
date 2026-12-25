@@ -87,8 +87,9 @@ pub use stop::finish_resolution_response;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use stop::park_owned_turn;
-#[cfg(test)]
-pub(crate) use stop::park_queue_boundary;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use stop::park_queue_boundary;
 #[cfg(test)]
 pub(crate) use stop::resolution_kill_gate;
 #[doc(hidden)]

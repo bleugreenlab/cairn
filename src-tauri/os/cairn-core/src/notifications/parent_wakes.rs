@@ -33,7 +33,8 @@ pub(crate) async fn deliver_due(orch: &Orchestrator, now: i64) {
     }
 }
 
-pub(crate) async fn deliver_due_in(orch: &Orchestrator, db: &LocalDb, now: i64) {
+#[doc(hidden)]
+pub async fn deliver_due_in(orch: &Orchestrator, db: &LocalDb, now: i64) {
     match db
         .read(|conn| Box::pin(async move { parent_wakes::any_due(conn, now).await }))
         .await

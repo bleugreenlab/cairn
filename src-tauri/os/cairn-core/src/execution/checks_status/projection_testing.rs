@@ -11,7 +11,8 @@ use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::SearchIndex;
 
-pub(super) const TOOLS: &str = "rustc=fixture;bun=fixture";
+#[doc(hidden)]
+pub const TOOLS: &str = "rustc=fixture;bun=fixture";
 
 #[doc(hidden)]
 pub fn test_rows_for(results_json: &str) -> Vec<crate::execution::cache::CheckTestResultRow> {
@@ -97,7 +98,8 @@ impl Fixture {
             results_json: r#"{"parser":"tsc","complete":true,"passed":0,"failed":0,"skipped":0,"failures":[]}"#.into(),
         }
     }
-    pub(super) fn environment(&self) -> String {
+    #[doc(hidden)]
+    pub fn environment(&self) -> String {
         let check = &self.checks[&self.name];
         cairn_checkenv::verdict_environment_with_runtime(
             &cairn_checkenv::verdict_environment_hash(
@@ -133,7 +135,8 @@ impl Fixture {
         );
     }
 
-    pub(super) fn observe_recorded(
+    #[doc(hidden)]
+    pub fn observe_recorded(
         &self,
         head: &OwnedHeadVerdictKeys,
         passed: bool,
@@ -151,7 +154,8 @@ impl Fixture {
         );
     }
 
-    pub(super) fn observe_recorded_as(
+    #[doc(hidden)]
+    pub fn observe_recorded_as(
         &self,
         head: &OwnedHeadVerdictKeys,
         passed: bool,
@@ -510,7 +514,8 @@ pub enum HeadConfig {
     StorelessWorkspace,
 }
 
-pub(super) async fn configured(config: HeadConfig) -> (Fixture, std::path::PathBuf) {
+#[doc(hidden)]
+pub async fn configured(config: HeadConfig) -> (Fixture, std::path::PathBuf) {
     let f = Fixture::new("unused").await;
     let repo = f.root.path().join("repo");
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();

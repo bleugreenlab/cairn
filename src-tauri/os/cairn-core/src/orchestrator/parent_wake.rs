@@ -50,10 +50,8 @@ pub(crate) async fn queue_passive_parent_push(
     Ok(true)
 }
 
-pub(crate) async fn deliver_direct(
-    orch: &Orchestrator,
-    request: DeliveryRequest<'_>,
-) -> DeliveryOutcome {
+#[doc(hidden)]
+pub async fn deliver_direct(orch: &Orchestrator, request: DeliveryRequest<'_>) -> DeliveryOutcome {
     let job_id = request.job_id;
     let short = &job_id[..job_id.len().min(8)];
     let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)

@@ -5,13 +5,6 @@ pub(crate) use cairn_checks::check_identity::{
     check_input_hash, check_platform_identity, check_result_key, is_base_relative,
     needs_executor_base_content, transport_paths, ChangeBasis, CheckChange,
 };
-#[cfg(test)]
-use cairn_checks::check_identity::{EXECUTOR_PROTOCOL_CHECK, EXECUTOR_PROTOCOL_SOURCE};
-#[cfg(test)]
-const TEST_WIRE_POLICY: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../scripts/executor-wire-paths.json"
-));
 use cairn_fleet::check_declaration::{BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -50,8 +43,6 @@ pub mod handoff;
 pub mod manual;
 #[doc(hidden)]
 pub mod planning;
-#[cfg(test)]
-pub(crate) use planning::SUBMISSION_GATES;
 #[doc(hidden)]
 pub mod render;
 pub mod requests;
@@ -84,11 +75,6 @@ pub(crate) use manual::{
     recover_manual_check_result, resolve_check_contract_at_revision,
     run_manual_configured_check_with_progress, CheckRunProducer, CheckRunTarget, ManualCheckError,
     ManualCheckRequest, ManualCheckRequestRow, ManualCheckRevision, ManualSeat,
-};
-#[cfg(test)]
-use manual::{
-    base_relative_transport, base_relative_transport_for, load_manual_run_row,
-    resolve_base_relative_change,
 };
 #[doc(hidden)]
 pub use manual::{execute_adopted_check_item, CheckContractSnapshot, NO_VERDICT_SUPPRESSED};
@@ -131,8 +117,8 @@ pub use write_wave::run_write_checks_after_seal;
 pub use write_wave::WriteCheckTarget;
 #[cfg(test)]
 use write_wave::{
-    await_write_check_wave, plan_write_wave, replan_onto_fix, run_write_checks_after_seal_inner,
-    FixReplanning, InlineWaitBounds, WriteChecksInFlightGuard, WriteWavePlanning,
+    await_write_check_wave, run_write_checks_after_seal_inner, InlineWaitBounds,
+    WriteChecksInFlightGuard,
 };
 use write_wave::{split_write_check_batch_outcome, stamp_substrate_elapsed};
 
@@ -1057,7 +1043,8 @@ use cairn_checks::check_identity::{
     executor_base_content_paths, executor_wire_policy, EXECUTOR_WIRE_POLICY_FILE,
 };
 
-fn executor_base_content_entries(
+#[doc(hidden)]
+pub fn executor_base_content_entries(
     _jj: &JjEnv,
     repository: &Path,
     base: &str,
@@ -1075,7 +1062,8 @@ fn executor_base_content_entries(
     Ok(paths.into_iter().zip(ids).collect())
 }
 
-fn executor_base_content_bundle(
+#[doc(hidden)]
+pub fn executor_base_content_bundle(
     jj: &JjEnv,
     repository: &Path,
     base: &str,
@@ -1274,7 +1262,8 @@ pub fn checks_contract_at_commit_detailed(
     Ok(sealed)
 }
 
-pub(crate) fn parse_commit_checks_contract(
+#[doc(hidden)]
+pub fn parse_commit_checks_contract(
     bytes: Vec<u8>,
     commit: &str,
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
@@ -1776,12 +1765,6 @@ pub fn unix_time_ms_for_checks() -> u64 {
 
 // WHY: the per-test outcome ledger and open incidents key tests by full module
 // path, so these modules keep their pre-split names whatever file holds them.
-#[cfg(test)]
-mod manual_transport_tests;
-
-#[cfg(test)]
-mod write_wave_target_tests;
-
 #[cfg(test)]
 #[path = "checks/write_check_stack_headroom_tests.rs"]
 pub(crate) mod write_check_stack_headroom;

@@ -195,7 +195,8 @@ pub(super) async fn record_pending_notice(db: &LocalDb, turn_id: &str, base: &st
     }
 }
 
-pub(super) fn confirm_delivered(orch: &Orchestrator, turn_id: &str, run_id: &str) {
+#[doc(hidden)]
+pub fn confirm_delivered(orch: &Orchestrator, turn_id: &str, run_id: &str) {
     let confirmed = super::run_db_borrowed(async {
         let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
             .await
@@ -207,7 +208,8 @@ pub(super) fn confirm_delivered(orch: &Orchestrator, turn_id: &str, run_id: &str
     }
 }
 
-pub(super) async fn confirm_delivered_on(db: &LocalDb, turn_id: &str) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn confirm_delivered_on(db: &LocalDb, turn_id: &str) -> Result<(), String> {
     let turn = turn_id.to_string();
     db.write(move |conn| {
         let turn = turn.clone();
@@ -268,7 +270,8 @@ async fn checked_base_and_base_branch(
     .map_err(|error| error.to_string())
 }
 
-pub(super) async fn live_fork_point(
+#[doc(hidden)]
+pub async fn live_fork_point(
     db: &LocalDb,
     job_id: &str,
     store: &Path,
@@ -285,7 +288,8 @@ async fn fork_point(store: &Path, branch: &str, base_branch: &str) -> Result<Str
         .map_err(|error| format!("resolving `{branch}` against `{base_branch}`: {error}"))
 }
 
-pub(super) async fn resume_notice(
+#[doc(hidden)]
+pub async fn resume_notice(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     job: &DbJob,

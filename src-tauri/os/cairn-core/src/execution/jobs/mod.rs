@@ -26,7 +26,7 @@ pub(crate) use branch_posture::{branch_posture, unstarted_node_refusal};
 #[doc(hidden)]
 pub mod calls;
 mod child_tasks;
-mod config_loading;
+pub mod config_loading;
 pub(crate) use config_loading::load_job_prompt_pins;
 mod goal_intent;
 mod inputs;
@@ -37,14 +37,14 @@ pub mod node_selection;
 pub(crate) use node_selection::pinned;
 #[doc(hidden)]
 pub use node_selection::probe_launch;
-mod ordinary_admission;
+pub mod ordinary_admission;
 #[doc(hidden)]
 pub use ordinary_admission::promote_private_lane;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use ordinary_admission::start_leased_for_test;
 pub mod persistence;
-mod private_lane;
+pub mod private_lane;
 pub(crate) mod refusal_failover;
 pub(crate) use refusal_failover::handle_provider_refusal;
 #[doc(hidden)]
@@ -76,12 +76,12 @@ pub use persistence::prepare_session_for_test;
 mod slash_commands;
 #[doc(hidden)]
 pub mod snapshots;
-mod speech;
-mod stale_plan;
+pub mod speech;
+pub mod stale_plan;
 mod status;
 #[doc(hidden)]
 pub mod turns;
-mod workflow;
+pub mod workflow;
 
 pub(crate) use calls::{
     heal_settled_call_admissions, on_call_run_finalized, prepare_call_run,
@@ -197,7 +197,8 @@ use crate::runs::queries::{run_from_row, RUN_COLUMNS};
 
 pub const RESERVATION_HELD_EXIT_REASON: &str = "reservation_held";
 
-fn hold_start_for_reservation(
+#[doc(hidden)]
+pub fn hold_start_for_reservation(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job_id: &str,
@@ -618,7 +619,7 @@ pub struct PreparedCallRun {
 }
 
 pub struct PreparedJob {
-    pub(crate) launch_branch: Option<cairn_core_base::storage::PreparedLaunchBranch>,
+    pub launch_branch: Option<cairn_core_base::storage::PreparedLaunchBranch>,
     pub resume_json: Option<String>,
     pub job_id: String,
     pub project_id: String,
@@ -668,7 +669,8 @@ fn resolve_continue_session_start(
     ))
 }
 
-fn run_db<T, Fut>(future: Fut) -> Result<T, String>
+#[doc(hidden)]
+pub fn run_db<T, Fut>(future: Fut) -> Result<T, String>
 where
     T: Send + 'static,
     Fut: Future<Output = Result<T, String>> + Send + 'static,

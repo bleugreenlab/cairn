@@ -65,7 +65,8 @@ impl<'a> ResumeMessage<'a> {
         }
     }
 
-    pub(super) fn then(mut self, next: Self) -> Self {
+    #[doc(hidden)]
+    pub fn then(mut self, next: Self) -> Self {
         self.parts.extend(next.parts);
         self
     }
@@ -89,11 +90,13 @@ impl<'a> ResumeMessage<'a> {
             .filter(|part| !part.text.trim().is_empty())
     }
 
-    pub(super) fn is_blank(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_blank(&self) -> bool {
         self.parts().next().is_none()
     }
 
-    pub(super) fn cites(&self) -> String {
+    #[doc(hidden)]
+    pub fn cites(&self) -> String {
         self.parts()
             .filter(|part| part.speaker != Speaker::Cairn)
             .map(|part| part.text.as_ref())
@@ -122,12 +125,14 @@ enum Segment {
 }
 
 #[derive(Default)]
-pub(super) struct SpokenPrompt {
+#[doc(hidden)]
+pub struct SpokenPrompt {
     segments: Vec<Segment>,
 }
 
 impl SpokenPrompt {
-    pub(super) fn operator(&mut self, words: &str) {
+    #[doc(hidden)]
+    pub fn operator(&mut self, words: &str) {
         self.operator_within(words, 0..words.len());
     }
 
@@ -143,7 +148,8 @@ impl SpokenPrompt {
         }
     }
 
-    pub(super) fn relayed(&mut self, text: &str) {
+    #[doc(hidden)]
+    pub fn relayed(&mut self, text: &str) {
         if !text.is_empty() {
             self.segments.push(Segment::Relayed(text.to_string()));
         }
@@ -163,7 +169,8 @@ impl SpokenPrompt {
         self.segments.is_empty()
     }
 
-    pub(super) fn render(&self) -> (String, InputAuthor) {
+    #[doc(hidden)]
+    pub fn render(&self) -> (String, InputAuthor) {
         let spoken = self
             .segments
             .iter()

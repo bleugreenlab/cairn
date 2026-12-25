@@ -7,7 +7,8 @@ use crate::runs::branch::{ExactRevisionKind, RevisionAuthority};
 use cairn_core_base::storage::RowExt;
 use cairn_fleet::seat::CheckSeat;
 
-pub(crate) struct RequestedSeat {
+#[doc(hidden)]
+pub struct RequestedSeat {
     pub seat: CheckSeat,
     pub reason: SeatReason,
 }
@@ -34,7 +35,8 @@ impl RequestedSeat {
 macro_rules! seat_reasons {
     ($($variant:ident => ($code:literal, $description:literal)),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub(crate) enum SeatReason { $($variant),+ }
+        #[doc(hidden)]
+        pub enum SeatReason { $($variant),+ }
 
         impl SeatReason {
             pub(crate) fn code(self) -> &'static str {
@@ -113,7 +115,8 @@ async fn paced_requester(orch: &Orchestrator, row: &CheckRequestRow) -> bool {
     .map_or(true, |paced| paced.unwrap_or(0) != 0)
 }
 
-pub(crate) struct SeatJudge {
+#[doc(hidden)]
+pub struct SeatJudge {
     row: CheckRequestRow,
     target: JudgeTarget,
 }
@@ -123,7 +126,8 @@ enum JudgeTarget {
     Job(String),
 }
 
-pub(super) async fn judge_for(
+#[doc(hidden)]
+pub async fn judge_for(
     orch: &Orchestrator,
     row: &CheckRequestRow,
     revision: &ManualCheckRevision,
@@ -185,7 +189,8 @@ async fn target(
 }
 
 impl SeatJudge {
-    pub(crate) async fn decide(&self, orch: &Orchestrator, judged_commit: &str) -> RequestedSeat {
+    #[doc(hidden)]
+    pub async fn decide(&self, orch: &Orchestrator, judged_commit: &str) -> RequestedSeat {
         let reason = match &self.target {
             JudgeTarget::Decided(reason) => *reason,
             JudgeTarget::Job(job_id) => {

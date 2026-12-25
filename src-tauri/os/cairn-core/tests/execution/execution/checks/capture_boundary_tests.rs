@@ -12,7 +12,7 @@ fn no_stage_after_the_capture_resolves_a_name_again() {
             .0
             .to_string()
     };
-    let snapshot = body("pub(super) async fn resolve_manual_check_contract_snapshot(");
+    let snapshot = body("pub async fn resolve_manual_check_contract_snapshot(");
     assert_eq!(
         snapshot.matches("capture_manual_check_coordinate(").count(),
         1,
@@ -21,7 +21,7 @@ fn no_stage_after_the_capture_resolves_a_name_again() {
     for start in [
         "pub async fn resolve_check_contract_at_commit(",
         "pub async fn execute_check_contract(",
-        "pub(super) async fn resolve_base_relative_change(",
+        "pub async fn resolve_base_relative_change(",
     ] {
         let stage = body(start);
         for forbidden in [

@@ -1,6 +1,23 @@
-use super::*;
-use crate::runs::branch::BranchResolution;
+use crate::execution::checks_status::complete_input_projection_tests::{
+    armed_fixture, ProjectionFixture as _,
+};
+use cairn_core::config::project_source::ProjectConfigSource;
+use cairn_core::execution::checks::write_wave::{
+    plan_write_wave, replan_onto_fix, FixReplanning, WriteWavePlanning,
+};
+use cairn_core::execution::checks::{
+    checks_contract_at_commit, parse_commit_checks_contract, reusable_verdict_for_plan,
+    WriteCheckTarget,
+};
+use cairn_core::execution::selection::CheckPlan;
+use cairn_core::runs::branch::BranchResolution;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+use cairn_core_base::jj::{logical_tree_hash, JjEnv};
+use cairn_core_base::storage::LocalDb;
+use cairn_fleet::check_declaration::CHANGED_FILES_CONTENT_ENV;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
     for (path, content) in files {
@@ -24,7 +41,7 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_path_buf();
     init_project(&repo);
-    crate::config::trust_for_test(&repo, "project");
+    cairn_core::config::trust_for_test(&repo, "project");
     let base = commit(
         &repo,
         &[
@@ -135,7 +152,9 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
         "fmt's key moves with the edit"
     );
 
-    let planning = |policy: Option<crate::config::project_settings::ExecutionProjectPolicy>| {
+    let planning = |policy: Option<
+        cairn_core::config::project_settings::ExecutionProjectPolicy,
+    >| {
         WriteWavePlanning {
         governing_revision: match policy {
             Some(_) => cairn_config::project_source::ConfigRevision::WorkspaceCommit {
@@ -160,7 +179,7 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
             .unwrap()
             .is_none()
     );
-    let policy = crate::config::project_settings::ExecutionProjectPolicy {
+    let policy = cairn_core::config::project_settings::ExecutionProjectPolicy {
         setup_commands: vec!["echo setup-one".into()],
         populate: Default::default(),
         requires: Vec::new(),
@@ -258,7 +277,7 @@ async fn a_pure_rename_ships_its_destination_and_any_source_the_base_had() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_path_buf();
     init_project(&repo);
-    crate::config::trust_for_test(&repo, "project");
+    cairn_core::config::trust_for_test(&repo, "project");
     let base = commit(
         &repo,
         &[
@@ -335,7 +354,7 @@ async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_path_buf();
     init_project(&repo);
-    crate::config::trust_for_test(&repo, "project");
+    cairn_core::config::trust_for_test(&repo, "project");
     let base = commit(
         &repo,
         &[
@@ -457,18 +476,17 @@ async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses_the_parent() {
-    use crate::execution::cache::OwnedHeadVerdictKeys;
-    use crate::execution::checks_status::projection_testing::Fixture;
-    use crate::execution::checks_status::{
+    use cairn_core::execution::cache::OwnedHeadVerdictKeys;
+    use cairn_core::execution::checks_status::{
         lane_existence, LaneExistence, NodeCheckState, WaveCadence,
     };
 
     let Some(bin) = jj_bin() else { return };
-    let mut f = Fixture::new("migrations").await;
+    let mut f = armed_fixture("migrations").await;
     let repo = f.root.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     init_project(&repo);
-    crate::config::trust_for_test(&repo, "project");
+    cairn_core::config::trust_for_test(&repo, "project");
     // WHY: Use a unique pin to isolate the synthetic toolchain expectation from PATH and installed toolchains.
     let pin = format!(
         "[toolchain]\npath = {:?}\n",

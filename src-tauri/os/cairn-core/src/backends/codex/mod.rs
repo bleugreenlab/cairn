@@ -1,7 +1,5 @@
 #[doc(hidden)]
 pub mod backend_impl;
-#[cfg(test)]
-pub(crate) use backend_impl::BEFORE_ACQUIRE_SHARD;
 
 #[doc(hidden)]
 pub const THREAD_OWNERSHIP_HOLD_PREFIX: &str = "codex/thread ownership/";

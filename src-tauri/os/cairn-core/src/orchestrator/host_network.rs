@@ -168,7 +168,8 @@ pub(crate) async fn reconcile_on_startup(orch: &Orchestrator, confirm_after: std
     publish(orch).await;
 }
 
-pub(crate) async fn apply(orch: &Orchestrator, evidence: &RouteEvidence, now: i64) {
+#[doc(hidden)]
+pub async fn apply(orch: &Orchestrator, evidence: &RouteEvidence, now: i64) {
     let transition = orch
         .host_network
         .with_tracker(|tracker| tracker.observe(evidence, now));

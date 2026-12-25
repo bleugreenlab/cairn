@@ -768,7 +768,8 @@ pub(crate) async fn submit_planned_check(
     submit_admitted_check_batch(orch, request.into_batch(MutationPolicy::PureVerdict)).await
 }
 
-pub(crate) async fn submit_turn_end_check_with_compile_gate(
+#[doc(hidden)]
+pub async fn submit_turn_end_check_with_compile_gate(
     orch: &Orchestrator,
     request: PlannedCheckRequest,
     gate: &crate::execution::checks_base_compile::ReviewCompileGate,
@@ -835,15 +836,16 @@ pub(crate) async fn submit_regeneration_lease(
     off_frame(|| submit_check_batch(orch, lease)).await
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) type SubmissionGate = Arc<tokio::sync::Semaphore>;
 
-#[cfg(test)]
-pub(crate) static SUBMISSION_GATES: std::sync::LazyLock<
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub static SUBMISSION_GATES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, SubmissionGate>>,
 > = std::sync::LazyLock::new(Default::default);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 async fn pause_before_fleet_submission(config_dir: &std::path::Path) {
     let gate = SUBMISSION_GATES.lock().unwrap().get(config_dir).cloned();
     if let Some(gate) = gate {
@@ -1266,7 +1268,7 @@ async fn submit_single_planned_check_batch(
             Some(wait.description.clone()),
         );
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pause_before_fleet_submission(&orch.config_dir).await;
     let placement_stop = if batch.producer.consumer == CheckConsumer::Write {
         batch
