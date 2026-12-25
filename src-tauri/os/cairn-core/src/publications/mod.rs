@@ -1242,6 +1242,7 @@ struct TargetEnding {
 
 const PUBLISH_DID_NOT_SUCCEED: &str = "deferred: publish did not succeed";
 const BUILD_DID_NOT_SUCCEED: &str = "deferred: build did not succeed";
+const PUBLISH_RECORDED_NO_DIGEST: &str = "deferred: publish succeeded but recorded no manifest digest, so which manifest to verify is unknown";
 
 #[allow(clippy::too_many_arguments)]
 async fn run_target(
@@ -1303,10 +1304,10 @@ async fn run_target(
         phases: &[],
         poll: false,
     };
-    let verify_spec = LegSpec {
+    let verify_spec = |published_sha256: Option<&str>| LegSpec {
         target: triple.into(),
         leg: "verify",
-        command: plan::verify_command(&publication.id, triple, commit, live),
+        command: plan::verify_command(&publication.id, triple, commit, published_sha256),
         priority: CellPriority::ReviewCheck,
         env: vec![(plan::PLAN_ENV.into(), plan_text.into())],
         os: "linux",
@@ -1332,7 +1333,7 @@ async fn run_target(
             }
         };
         // WHY: Shadow verification checks the live release independently of whether this build succeeded.
-        let verify = place_leg(actor, context, publication, commit, verify_spec)
+        let verify = place_leg(actor, context, publication, commit, verify_spec(None))
             .await?
             .0
             .verdict;
@@ -1341,29 +1342,39 @@ async fn run_target(
             published: false,
         });
     }
-    let (build, publish) = match unplaced {
+    let (build, publish, manifest_sha256) = match unplaced {
         Some(verdict) => {
             settle_leg(actor, publication, triple, "build", &verdict).await?;
             settle_leg(actor, publication, triple, "publish", &verdict).await?;
-            (verdict.clone(), verdict)
+            (verdict.clone(), verdict, None)
         }
         None => {
-            let ending = place_leg(actor, context, publication, commit, build_spec)
-                .await?
-                .0;
+            let (ending, documents) =
+                place_leg(actor, context, publication, commit, build_spec).await?;
             (
                 ending.build.unwrap_or(LegVerdict::Succeeded),
                 ending.verdict,
+                published_manifest_sha256(&documents),
             )
         }
     };
-    let verify = if publish == LegVerdict::Succeeded {
-        place_leg(actor, context, publication, commit, verify_spec)
-            .await?
-            .0
-            .verdict
-    } else {
+    let verify = if publish != LegVerdict::Succeeded {
         let deferred = LegVerdict::Deferred(PUBLISH_DID_NOT_SUCCEED.into());
+        settle_leg(actor, publication, triple, "verify", &deferred).await?;
+        deferred
+    } else if let Some(sha256) = manifest_sha256 {
+        place_leg(
+            actor,
+            context,
+            publication,
+            commit,
+            verify_spec(Some(&sha256)),
+        )
+        .await?
+        .0
+        .verdict
+    } else {
+        let deferred = LegVerdict::Deferred(PUBLISH_RECORDED_NO_DIGEST.into());
         settle_leg(actor, publication, triple, "verify", &deferred).await?;
         deferred
     };
@@ -1526,6 +1537,13 @@ fn last_field(documents: &[Value], key: &str) -> Option<Value> {
         .map(|document| &document[key])
         .find(|value| !value.is_null())
         .cloned()
+}
+
+fn published_manifest_sha256(documents: &[Value]) -> Option<String> {
+    last_field(&documents_of(documents, &["publish"]), "manifestSha256")?
+        .as_str()
+        .filter(|sha256| sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_string)
 }
 
 fn documents_of(documents: &[Value], legs: &[&str]) -> Vec<Value> {
@@ -2079,6 +2097,9 @@ mod tests {
         const COMBINED_SHA: &str =
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
+        const MANIFEST_SHA: &str =
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
         fn combined_output() -> String {
             result(json!({"leg": "combine", "target": "all", "assets": [
                 {"name": "executor-manifest-v171.json", "sha256": COMBINED_SHA, "size": 9}
@@ -2107,7 +2128,7 @@ mod tests {
             let mut out = result(json!({"leg": "build", "target": LINUX, "assets": asset()}));
             out.push_str(&result(json!({"leg": "manifest", "target": LINUX, "verifier": {"check": "manifest-shape", "result": "pass"}})));
             if publish_ok {
-                out.push_str(&result(json!({"leg": "publish", "target": LINUX, "assets": asset(), "artifactLocation": "https://github.com/bleugreenlab/cairn/releases/tag/executor-protocol-v171"})));
+                out.push_str(&result(json!({"leg": "publish", "target": LINUX, "assets": asset(), "manifestSha256": MANIFEST_SHA, "artifactLocation": "https://github.com/bleugreenlab/cairn/releases/tag/executor-protocol-v171"})));
                 (0, out)
             } else {
                 out.push_str(&result(
@@ -2630,6 +2651,24 @@ mod tests {
                 live_build.checkpoint_name,
                 "publish executor x86_64-unknown-linux-gnu build"
             );
+            let command = |name: &str| {
+                &placed
+                    .iter()
+                    .find(|placed| placed.name == name)
+                    .unwrap()
+                    .command
+            };
+            let target_verify = command("publish x86_64-unknown-linux-gnu verify");
+            assert!(
+                target_verify.ends_with(&format!("--after-publish --expect-sha256 {MANIFEST_SHA}")),
+                "the target's verify waits for the manifest its publish uploaded: {target_verify}"
+            );
+            let shadow_verify = command("publish aarch64-apple-darwin verify");
+            assert!(
+                !shadow_verify.contains("--after-publish")
+                    && !shadow_verify.contains("--expect-sha256"),
+                "{shadow_verify}"
+            );
             let combined_verify = placed
                 .iter()
                 .find(|placed| placed.name == "publish all verify")
@@ -2785,6 +2824,31 @@ mod tests {
             assert!(ledger::interrupted(&h.db).await.unwrap().is_empty());
             let row = ledger::get(&h.db, "pub-1").await.unwrap().unwrap();
             assert_eq!(row.state, "settled", "{summary}");
+        }
+
+        #[tokio::test]
+        async fn a_publish_without_a_manifest_digest_defers_its_verify() {
+            let h = harness(
+                fleet(),
+                Box::new(|name: &str| match name {
+                    "publish all plan" => (0, plan_output(&[(LINUX, true)], true)),
+                    "publish x86_64-unknown-linux-gnu build" => {
+                        let (exit, output) = publisher_output(true);
+                        (exit, output.replace(MANIFEST_SHA, ""))
+                    }
+                    "publish all combine" => (0, combined_output()),
+                    "publish all verify" => (0, result(json!({"leg": "verify"}))),
+                    other => panic!("{other} must not be placed"),
+                }),
+            )
+            .await;
+            let (_, legs) = h.run("manual", &[LINUX]).await;
+            assert_eq!(row(&legs, LINUX, "publish").state, "succeeded");
+            let verify = row(&legs, LINUX, "verify");
+            assert_eq!(
+                (verify.state.as_str(), verify.reason.as_deref()),
+                ("deferred", Some(PUBLISH_RECORDED_NO_DIGEST))
+            );
         }
 
         #[tokio::test]

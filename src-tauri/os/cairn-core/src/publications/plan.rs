@@ -311,13 +311,11 @@ pub(crate) fn verify_command(
     publication: &str,
     target: &str,
     commit: &str,
-    after_publish: bool,
+    published_sha256: Option<&str>,
 ) -> String {
-    let after = if after_publish {
-        " --after-publish"
-    } else {
-        ""
-    };
+    let after = published_sha256
+        .map(|sha256| format!(" --after-publish --expect-sha256 {sha256}"))
+        .unwrap_or_default();
     format!(
         "{} && bun scripts/publish-leg.ts verify --target {target} --publication {publication} --out \"$out\" --commit {commit} --plan \"$out/plan.json\"{after}",
         with_plan_file(publication, target)
@@ -714,8 +712,13 @@ mod tests {
             "publish-leg.ts publish --target x86_64-unknown-linux-gnu --publication p1 --out \"$out\" --commit {commit}"
         )));
         for other in [
-            verify_command("p1", "x86_64-unknown-linux-gnu", &commit, false),
-            verify_command("p1", "x86_64-unknown-linux-gnu", &commit, true),
+            verify_command("p1", "x86_64-unknown-linux-gnu", &commit, None),
+            verify_command(
+                "p1",
+                "x86_64-unknown-linux-gnu",
+                &commit,
+                Some(&"d".repeat(64)),
+            ),
             plan_command("p1", "", &[]),
             tool_verify_command("codex"),
             combine_command("p1", &commit),
