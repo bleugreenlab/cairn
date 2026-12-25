@@ -1344,6 +1344,41 @@ checks:
       platforms:
       - windows
       notify: testing
+  # The desktop crate's own lib tests on Windows, and the only compile of it
+  # there outside a release build. The interval keeps it off the fleet's one
+  # Windows machine for most merges.
+  windows-app-tests:
+    command: bun run test:rust suite -p cairn --lib --no-fail-fast
+    executor:
+      os: windows
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - windows
+    when: main
+    policy: advisory
+    scope: rust:cairn
+    impact:
+    - scripts/test-rust-nextest.ts
+    - scripts/ensure-sidecar.ts
+    - scripts/main-checkout.ts
+    - scripts/rust-cache-env.ts
+    - scripts/build-cmd.ts
+    - scripts/fetch-*.ts
+    - scripts/stage-workflow-runtime.ts
+    - scripts/build-page-render.ts
+    - scripts/build-rebuild-actor.ts
+    - scripts/lib/**
+    - src-tauri/.config/nextest.toml
+    - src-tauri/skip-manifest.toml
+    - src-tauri/os/cairn-db/plan-audit-allowlist.toml
+    - package.json
+    mainCadence:
+      platforms:
+      - windows
+      notify: testing
+      minInterval: 60m
   # The whole-surface Rust audits that had review lanes of their own
   # (rust-write-pins, tls-sole-loader, plan-audit) ride rust-tests since
   # cairn/7557. Each compiled its own `-p` feature universe, which shared

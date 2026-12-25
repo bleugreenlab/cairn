@@ -379,6 +379,7 @@ pub const MAIN_COMPILE_LANES: &[&str] = &[
     "macos-compile",
     "macos-tests",
     "windows-tests",
+    "windows-app-tests",
     "external-host",
     "executor-windows-check",
     "macos-app-compile",
@@ -1163,7 +1164,7 @@ note: function defined here
             "parser": "nextest", "passed": 3, "failed": 1, "skipped": 0, "failures": [],
         }))
         .unwrap();
-        for lane in ["macos-tests", "windows-tests"] {
+        for lane in ["macos-tests", "windows-tests", "windows-app-tests"] {
             let failed = main_compile_evidence(lane, suite, Some(101), None, NEXTEST_CASCADE)
                 .unwrap_or_else(|| panic!("a {lane} compile red records evidence"));
             assert!(stored(&failed).failure().is_some(), "{lane}");
