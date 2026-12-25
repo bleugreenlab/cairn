@@ -331,3 +331,83 @@ pub const OPEN_RUN_REQUEST: &str =
                                     normalized_target_json, filing_key, active, created_at)
        VALUES ('rr', 'rq', 'cairn://p/prj/2/1/builder', 'run-b', '{}',
                'cairn://p/prj/2/1/builder', 'rebuild please', '{}', '{}', 'key', 1, 11);";
+
+pub async fn message_builder(
+    orch: &Orchestrator,
+    run_id: Option<&str>,
+    origin: Option<cairn_common::protocol::DispatchOrigin>,
+) {
+    let request = cairn_common::protocol::CallbackRequest {
+        tool: "write".into(),
+        run_id: run_id.map(str::to_string),
+        origin,
+        ..Default::default()
+    };
+    crate::messages::send::append_direct_message(
+        orch, &request, "prj", 2, 1, "builder", None, "carry on", false,
+    )
+    .await
+    .unwrap();
+}
+
+pub const SENDER_RUNS: &str =
+    "INSERT INTO sessions(id, job_id, status, sequence, created_at, updated_at)
+       VALUES ('session-r', 'review-job', 'open', 1, 3, 3);
+     INSERT INTO runs(id, job_id, issue_id, project_id, session_id, status, start_mode, created_at,
+                      updated_at)
+       VALUES ('run-parent', 'parent-job', 'parent', 'p', 'parent-session', 'live', 'fresh', 3, 3),
+              ('run-sibling', 'review-job', 'i', 'p', 'session-r', 'live', 'fresh', 3, 3);";
+
+struct MarkAtFirstInput {
+    db: Arc<cairn_core_base::storage::LocalDb>,
+    seen: Arc<Mutex<Option<bool>>>,
+}
+
+impl std::io::Write for MarkAtFirstInput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut seen = self.seen.lock().unwrap();
+        if seen.is_none() {
+            let db = self.db.clone();
+            let marked = cairn_core_base::storage::run_db_blocking(move || async move {
+                db.query_opt_i64(
+                    "SELECT handoff_unwritten_at FROM jobs
+                      WHERE id = 'j-builder' AND handoff_unwritten_at IS NOT NULL",
+                    (),
+                )
+                .await
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+            *seen = Some(marked.is_some());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn watch_mark_at_first_input(orch: &Orchestrator) -> Arc<Mutex<Option<bool>>> {
+    let seen = Arc::new(Mutex::new(None));
+    let mut handle = RunHandle::new(
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Some(
+            cairn_models::session::claude::ClaudeControl::boxed(Box::new(MarkAtFirstInput {
+                db: orch.db.local.clone(),
+                seen: seen.clone(),
+            })),
+        ))),
+        Some("session-b".into()),
+        Some(BUILDER.to_string()),
+    );
+    handle.model = Some("opus".to_string());
+    handle.backend = Some("claude".to_string());
+    orch.process_state
+        .processes
+        .lock()
+        .unwrap()
+        .register("run-b".to_string(), handle);
+    orch.process_state.set_current_turn_id("run-b", None);
+    seen
+}

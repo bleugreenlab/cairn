@@ -841,6 +841,196 @@ async fn commits_re_arm_the_reminder_up_to_the_cap() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn open_todos_widen_the_budget_for_commits_but_not_for_cuts() {
+    let orch = fixture("handoff-followup-progress-todos.db").await;
+    todos_in(&orch, &["in_progress"]).await;
+    complete_turn_without_ending(&orch).await;
+    assert_eq!(settle_at(&orch, Some("h1")).await, MissingHandoff::Asked);
+    let heads = ["h2", "h3", "h4", "h5", "h6", "h7", "h8", "h9"];
+    for (n, head) in (2..).zip(heads) {
+        steered_turn_ends(&orch, n, false).await;
+        assert_eq!(
+            settle_at(&orch, Some(head)).await,
+            MissingHandoff::Continued
+        );
+    }
+    steered_turn_ends(&orch, 10, false).await;
+    let settled = settle_at(&orch, Some("h10")).await;
+    assert_eq!(
+        unhanded_reason(&orch, settled).await,
+        UnwrittenReason::ProgressCap
+    );
+
+    let orch = fixture("handoff-followup-cut-todos.db").await;
+    todos_in(&orch, &["in_progress"]).await;
+    first_turn_cut(&orch).await;
+    assert_eq!(settle_at(&orch, Some("h1")).await, MissingHandoff::Asked);
+    for n in 2..=4 {
+        steered_turn_ends(&orch, n, true).await;
+        assert_eq!(
+            settle_at(&orch, Some("h1")).await,
+            MissingHandoff::Continued
+        );
+    }
+    steered_turn_ends(&orch, 5, true).await;
+    let settled = settle_at(&orch, Some("h1")).await;
+    assert_eq!(unhanded_reason(&orch, settled).await, UnwrittenReason::Cut);
+}
+
+const AFTER_REAL_TURNS: i64 = 200_000_000;
+
+async fn resumed_turn_ends(orch: &Orchestrator) {
+    orch.db
+        .local
+        .execute_script(format!(
+            "UPDATE turns SET state = 'complete', ended_at = created_at
+              WHERE job_id = '{BUILDER}' AND state IN ('pending', 'running');
+             UPDATE queued_messages SET delivered_at = 1 WHERE job_id = '{BUILDER}';"
+        ))
+        .await
+        .unwrap();
+    steered_turn_ends(orch, AFTER_REAL_TURNS, false).await;
+}
+
+async fn marked(orch: &Orchestrator) -> bool {
+    text(
+        orch,
+        "SELECT CAST(handoff_unwritten_at AS TEXT) FROM jobs WHERE id = 'j-builder'",
+    )
+    .await
+    .is_some()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_message_to_a_marked_child_earns_it_one_new_reminder() {
+    for reason in [UnwrittenReason::Quiet, UnwrittenReason::ProgressCap] {
+        let orch = fixture(&format!("handoff-followup-resumed-{}.db", reason.as_str())).await;
+        orch.db.local.execute_script(SENDER_RUNS).await.unwrap();
+        complete_turn_without_ending(&orch).await;
+        assert_eq!(settle_at(&orch, Some("h1")).await, MissingHandoff::Asked);
+        let (mut n, mut head) = (2, "h1");
+        if reason == UnwrittenReason::ProgressCap {
+            for next in ["h2", "h3", "h4"] {
+                steered_turn_ends(&orch, n, false).await;
+                assert_eq!(
+                    settle_at(&orch, Some(next)).await,
+                    MissingHandoff::Continued
+                );
+                n += 1;
+            }
+            head = "h5";
+        }
+        steered_turn_ends(&orch, n, false).await;
+        let settled = settle_at(&orch, Some(head)).await;
+        assert_eq!(unhanded_reason(&orch, settled).await, reason);
+        let before = steers(&orch).await.len();
+
+        message_builder(&orch, Some("run-parent"), None).await;
+        assert!(!marked(&orch).await, "{reason:?}");
+        resumed_turn_ends(&orch).await;
+        assert_eq!(settle_at(&orch, Some(head)).await, MissingHandoff::Asked);
+        assert_eq!(steers(&orch).await.len(), before + 1, "{reason:?}");
+
+        let quiet = steered_turn_ends(&orch, AFTER_REAL_TURNS + 1, false).await;
+        let MissingHandoff::Unhanded(node) = settle_at(&orch, Some(head)).await else {
+            panic!("{reason:?}: a resumed child that stays quiet is marked again");
+        };
+        assert_eq!(node.reason, UnwrittenReason::Quiet);
+        on_blocking(&orch, move |orch| {
+            cairn_core::internal::orchestrator::lifecycle::child_unhanded::tell_parent_unhanded(
+                orch, BUILDER, &node,
+            );
+        })
+        .await;
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT fingerprint FROM attention_pushes WHERE key LIKE 'child-unhanded:%'"
+            )
+            .await,
+            Some(quiet)
+        );
+        assert_eq!(steers(&orch).await.len(), before + 1, "{reason:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_waking_message_from_the_parent_or_operator_restarts_the_follow_up() {
+    use cairn_common::protocol::DispatchOrigin;
+    use cairn_core::messages::queued::{
+        enqueue_idempotent, enqueue_idempotent_attributed, DeliveryUrgency,
+    };
+    const MARK: &str = "UPDATE jobs SET handoff_unwritten_at = 100 WHERE id = 'j-builder'";
+    let operator = cairn_common::identity::PrincipalRef::Machine {
+        device_id: "desk".into(),
+    };
+    let orch = fixture("handoff-followup-who-resumes.db").await;
+    orch.db.local.execute_script(SENDER_RUNS).await.unwrap();
+    complete_turn_without_ending(&orch).await;
+    orch.db.local.execute(MARK, ()).await.unwrap();
+    let queue = |id: &'static str, urgency: DeliveryUrgency, verified: bool| {
+        let operator = operator.clone();
+        on_blocking(&orch, move |orch| {
+            let db = &orch.db.local;
+            if verified {
+                enqueue_idempotent_attributed(db, BUILDER, "go", urgency, id, &operator, None)
+            } else {
+                enqueue_idempotent(db, BUILDER, "go", urgency, id)
+            }
+            .unwrap();
+        })
+    };
+
+    message_builder(&orch, Some("run-sibling"), None).await;
+    assert!(marked(&orch).await, "a sibling");
+    message_builder(&orch, None, None).await;
+    assert!(marked(&orch).await, "a sender with no verified origin");
+    queue("unverified", DeliveryUrgency::Queue, false).await;
+    assert!(marked(&orch).await, "unverified queued input");
+    queue("passive", DeliveryUrgency::Passive, true).await;
+    assert!(marked(&orch).await, "a passive operator message");
+
+    queue("waking", DeliveryUrgency::Queue, true).await;
+    assert!(!marked(&orch).await, "a waking operator message");
+    orch.db.local.execute(MARK, ()).await.unwrap();
+    queue("waking", DeliveryUrgency::Queue, true).await;
+    assert!(marked(&orch).await, "the same message replayed");
+    message_builder(&orch, None, Some(DispatchOrigin::DesktopOperator)).await;
+    assert!(!marked(&orch).await, "the operator through write");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_continue_without_text_restarts_the_follow_up() {
+    let orch = fixture("handoff-followup-continue.db").await;
+    complete_turn_without_ending(&orch).await;
+    orch.db
+        .local
+        .execute(
+            "UPDATE jobs SET handoff_unwritten_at = 100 WHERE id = 'j-builder'",
+            (),
+        )
+        .await
+        .unwrap();
+    let marked_at_input = watch_mark_at_first_input(&orch);
+    on_blocking(&orch, |orch| {
+        let operator = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "desk".into(),
+        };
+        cairn_core::execution::jobs::continue_job_or_enqueue_as_operator(
+            orch, BUILDER, None, None, None, &operator,
+        )
+        .unwrap();
+    })
+    .await;
+    assert_eq!(
+        *marked_at_input.lock().unwrap(),
+        Some(false),
+        "the mark is gone before the turn's input is sent"
+    );
+    assert!(!marked(&orch).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cuts_then_a_commit_share_the_budget_without_calling_cuts_commits() {
     let orch = fixture("handoff-followup-mixed.db").await;
     complete_turn_without_ending(&orch).await;

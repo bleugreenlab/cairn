@@ -16,6 +16,46 @@ pub(crate) async fn tell_child_watchers(
     db: &LocalDb,
     fact: &ChildFact<'_>,
 ) -> Result<Vec<String>, String> {
+    let (audience, push) = watcher_push(fact);
+    cairn_attention::delivery::push_to_audience(
+        std::sync::Arc::new(crate::attention_host::CoreRecipients),
+        db,
+        &audience,
+        &push,
+    )
+    .await
+    .map(to_wake)
+}
+
+pub(crate) async fn tell_child_watchers_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    fact: &ChildFact<'_>,
+) -> cairn_core_base::storage::DbResult<Vec<String>> {
+    let (audience, push) = watcher_push(fact);
+    cairn_attention::delivery::push_to_audience_conn(
+        std::sync::Arc::new(crate::attention_host::CoreRecipients),
+        conn,
+        &audience,
+        &push,
+    )
+    .await
+    .map(to_wake)
+}
+
+fn to_wake(deliveries: Vec<cairn_attention::delivery::PushDelivery>) -> Vec<String> {
+    deliveries
+        .into_iter()
+        .filter(|delivery| delivery.fresh && delivery.wake.wakes_idle())
+        .map(|delivery| delivery.job_id)
+        .collect()
+}
+
+fn watcher_push(
+    fact: &ChildFact<'_>,
+) -> (
+    cairn_attention::wakes::FactAudience,
+    cairn_attention::delivery::AudiencePush,
+) {
     let _ = fact.issue_id;
     let fact_kind = child_fact_kind(&fact.key);
     let mut audience = cairn_attention::wakes::FactAudience::new(fact_kind, fact.wake, fact.wake);
@@ -29,17 +69,7 @@ pub(crate) async fn tell_child_watchers(
         fingerprint: Some(fact.fingerprint.clone()),
         guard: cairn_attention::delivery::PushGuard::None,
     };
-    Ok(cairn_attention::delivery::push_to_audience(
-        std::sync::Arc::new(crate::attention_host::CoreRecipients),
-        db,
-        &audience,
-        &push,
-    )
-    .await?
-    .into_iter()
-    .filter(|delivery| delivery.fresh && delivery.wake.wakes_idle())
-    .map(|delivery| delivery.job_id)
-    .collect())
+    (audience, push)
 }
 
 fn child_fact_kind(key: &str) -> &'static str {

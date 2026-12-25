@@ -5,7 +5,9 @@ use crate::execution::handoff_followup::{UnhandedNode, UnwrittenReason};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
-use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
+use super::child_attention::{
+    tell_child_watchers, tell_child_watchers_conn, wake_recipients, ChildFact,
+};
 
 pub(crate) fn unhanded_push_key(node_uri: &str) -> String {
     cairn_uri::canonicalize_uri_identity(&format!("{CHILD_UNHANDED_PUSH_PREFIX}:{node_uri}"))
@@ -25,17 +27,17 @@ fn escalation_of(fingerprint: &str) -> Option<i64> {
 }
 
 #[doc(hidden)]
-pub async fn tell_watchers_again(
-    db: &LocalDb,
+pub async fn tell_watchers_again_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
     issue_id: &str,
     issue_uri: &str,
     node_uri: &str,
     marked_turn: &str,
     k: i64,
     anchor: i64,
-) -> Result<Vec<String>, String> {
-    tell_child_watchers(
-        db,
+) -> cairn_core_base::storage::DbResult<Vec<String>> {
+    tell_child_watchers_conn(
+        conn,
         &ChildFact {
             issue_id,
             issue_uri,

@@ -330,6 +330,12 @@ async fn record_operator_message(
                     ],
                 )
                 .await?;
+                if verified_operator && delivery.wakes_idle() {
+                    crate::execution::handoff_followup::restart_marked_episode_conn(
+                        conn, &job_id, now,
+                    )
+                    .await?;
+                }
                 if verified_operator {
                     if let Err(error) = cairn_db::stored_status::parent_wakes::operator_messaged(
                         conn, &job_id, &id, now,

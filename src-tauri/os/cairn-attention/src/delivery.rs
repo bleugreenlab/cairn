@@ -141,7 +141,7 @@ pub async fn push_to_audience(
     .map_err(|error| format!("Failed to push {key}: {error}"))
 }
 
-async fn push_to_audience_conn(
+pub async fn push_to_audience_conn(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     conn: &cairn_db::storage::TrackedConnection,
     audience: &crate::wakes::FactAudience,

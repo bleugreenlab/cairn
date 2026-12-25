@@ -14,6 +14,7 @@ pub enum MissingHandoff {
 }
 
 pub(crate) const RESTEER_CAP: i64 = 3;
+pub(crate) const PROGRESS_RESTEER_CAP: i64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnwrittenReason {
@@ -235,12 +236,15 @@ pub(crate) async fn trial_running(
         .map_err(|error| error.to_string())
 }
 
-fn steer_idempotency_key(job_id: &str, nudge: i64) -> String {
-    if nudge <= 1 {
-        format!("handoff-followup:{job_id}")
-    } else {
-        format!("handoff-followup:{job_id}:{nudge}")
+fn steer_idempotency_key(job_id: &str, episode: i64, nudge: i64) -> String {
+    let mut key = format!("handoff-followup:{job_id}");
+    if episode > 0 {
+        key.push_str(&format!(":e{episode}"));
     }
+    if nudge > 1 {
+        key.push_str(&format!(":{nudge}"));
+    }
+    key
 }
 
 pub(crate) enum Owed {
@@ -328,17 +332,15 @@ impl Owed {
         }
     }
 
-    fn key(&self, job_id: &str, nudge: i64) -> String {
+    fn key(&self, job_id: &str, episode: i64, nudge: i64) -> String {
+        let key = steer_idempotency_key(job_id, episode, nudge);
         match self {
-            Self::Artifact(_) => steer_idempotency_key(job_id, nudge),
+            Self::Artifact(_) => key,
             Self::Submission { submitted, .. } => format!(
-                "{}:g{}",
-                steer_idempotency_key(job_id, nudge),
+                "{key}:g{}",
                 submitted.as_ref().map_or(0, |(_, generation)| *generation)
             ),
-            Self::OpenWork { written_at, .. } => {
-                format!("{}:w{written_at}", steer_idempotency_key(job_id, nudge))
-            }
+            Self::OpenWork { written_at, .. } => format!("{key}:w{written_at}"),
         }
     }
 }
@@ -398,12 +400,17 @@ pub(crate) fn reminder_text(owed: &Owed) -> String {
     )
 }
 
-pub(crate) fn continue_text(owed: &Owed, n: i64) -> String {
+pub(crate) fn continue_text(owed: &Owed, n: i64, cap: i64) -> String {
     let (_, not_done, _, _) = owed.phrases();
+    let condition = if cap > RESTEER_CAP {
+        " (while you have open todos)"
+    } else {
+        ""
+    };
     format!(
         "You have committed since the last reminder but have not {not_done}. Keep going \
          until the handoff, and end a turn early only to ask (`cairn:~/questions`) or to wait \
-         (`waitFor`, `cairn:~/wakes`). This is follow-up {n} of {RESTEER_CAP} after the first \
+         (`waitFor`, `cairn:~/wakes`). This is follow-up {n} of {cap}{condition} after the first \
          reminder; a turn that commits or is cut off uses one, and once they are used up the \
          next turn that ends without it tells your parent."
     )
@@ -929,6 +936,7 @@ struct NodeRow {
     followup_turn_id: Option<String>,
     followup_head: Option<String>,
     nudges: i64,
+    episode: i64,
     unwritten: bool,
     issue_id: String,
     project_key: String,
@@ -946,7 +954,8 @@ async fn node_row(
             concat!(
                 "SELECT j.status, j.execution_id, j.recipe_node_id, j.handoff_followup_turn_id,
                     j.handoff_unwritten_at IS NOT NULL, j.issue_id, p.key, i.number, e.seq,
-                    j.uri_segment, j.handoff_followup_head, j.handoff_followup_nudges
+                    j.uri_segment, j.handoff_followup_head, j.handoff_followup_nudges,
+                    j.handoff_followup_episode
                FROM jobs j
                JOIN executions e ON e.id = j.execution_id
                JOIN issues i ON i.id = j.issue_id
@@ -977,6 +986,7 @@ async fn node_row(
         segment: row.opt_text(9)?,
         followup_head: row.opt_text(10)?,
         nudges: row.i64(11)?,
+        episode: row.i64(12)?,
     }))
 }
 
@@ -1111,14 +1121,33 @@ pub async fn artifact_written_conn(
     job_id: &str,
     at: i64,
 ) -> DbResult<()> {
+    let artifact_is_the_handoff = conn
+        .query_first_row(
+            "SELECT 1 FROM jobs
+              WHERE id = ?1 AND submission_gate = 0 AND parent_job_id IS NULL
+                AND recipe_node_id IS NOT NULL",
+            params![job_id],
+        )
+        .await?
+        .is_some();
+    if artifact_is_the_handoff {
+        end_episode_conn(conn, job_id, at).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn end_episode_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    job_id: &str,
+    at: i64,
+) -> DbResult<()> {
     let reset = conn
         .execute(
             "UPDATE jobs SET handoff_followup_turn_id = NULL, handoff_followup_head = NULL,
                              handoff_followup_nudges = 0, handoff_unwritten_at = NULL,
                              handoff_unwritten_reason = NULL, dead_air_anchor_at = NULL,
                              dead_air_escalations = 0, dead_air_operator_anchor = NULL
-              WHERE id = ?1 AND submission_gate = 0 AND parent_job_id IS NULL
-                AND recipe_node_id IS NOT NULL
+              WHERE id = ?1
                 AND (handoff_followup_turn_id IS NOT NULL OR handoff_unwritten_at IS NOT NULL
                      OR dead_air_anchor_at IS NOT NULL)",
             params![job_id],
@@ -1129,6 +1158,68 @@ pub async fn artifact_written_conn(
             cairn_db::stored_status::notifications::child_dead_air_ended(conn, job_id, at).await?;
     }
     Ok(())
+}
+
+pub(crate) async fn restart_marked_episode_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    job_id: &str,
+    at: i64,
+) -> DbResult<()> {
+    let resumed = conn
+        .execute(
+            "UPDATE jobs SET handoff_followup_episode = handoff_followup_episode + 1,
+                             handoff_followup_restarted_at = ?2
+              WHERE id = ?1 AND handoff_unwritten_at IS NOT NULL",
+            params![job_id, at],
+        )
+        .await?;
+    if resumed > 0 {
+        end_episode_conn(conn, job_id, at).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn restart_if_from_parent_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    job_id: &str,
+    sender_job_id: &str,
+    at: i64,
+) -> DbResult<()> {
+    use cairn_attention::wakes::{stable_recipient_for_job_conn, GateOwner, StableRecipient};
+    let Some(marked) = conn
+        .query_first_row(
+            "SELECT issue_id FROM jobs
+              WHERE id = ?1 AND handoff_unwritten_at IS NOT NULL AND issue_id IS NOT NULL",
+            params![job_id],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let issue_id = marked.text(0)?;
+    let parent =
+        match crate::orchestrator::wakes::gate_owner_for_child_conn(conn, &issue_id).await? {
+            GateOwner::Thread(thread_id) => StableRecipient::Thread(thread_id),
+            GateOwner::Job(owner) => stable_recipient_for_job_conn(conn, &owner).await?,
+            GateOwner::Operator => return Ok(()),
+        };
+    if stable_recipient_for_job_conn(conn, sender_job_id).await? == parent {
+        restart_marked_episode_conn(conn, job_id, at).await?;
+    }
+    Ok(())
+}
+
+async fn has_open_todos(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<bool> {
+    Ok(conn
+        .query_first_row(
+            "SELECT 1 FROM todos WHERE job_id = ?1 AND status <> 'completed' LIMIT 1",
+            params![job_id],
+        )
+        .await?
+        .is_some())
 }
 
 pub(crate) async fn settle_conn(
@@ -1182,7 +1273,14 @@ pub(crate) async fn settle_conn(
                 Some(cuts) => cut_text(&owed, cuts),
                 None => reminder_text(&owed),
             };
-            queue_steer(conn, job_id, run_id, &text, &owed.key(job_id, 1)).await?;
+            queue_steer(
+                conn,
+                job_id,
+                run_id,
+                &text,
+                &owed.key(job_id, node.episode, 1),
+            )
+            .await?;
             return Ok(MissingHandoff::Asked);
         }
         Some(asked_at) if asked_at == latest.id => return Ok(MissingHandoff::AwaitingReply),
@@ -1192,7 +1290,7 @@ pub(crate) async fn settle_conn(
     if !crate::execution::delegation::system_direct_seen_by(
         conn,
         job_id,
-        &owed.key(job_id, nudges),
+        &owed.key(job_id, node.episode, nudges),
         &latest,
     )
     .await?
@@ -1204,9 +1302,14 @@ pub(crate) async fn settle_conn(
         (Some(now), Some(then)) if now != then
     );
     let resteers = nudges - 1;
+    let cap = if progressed && has_open_todos(conn, job_id).await? {
+        PROGRESS_RESTEER_CAP
+    } else {
+        RESTEER_CAP
+    };
     let next = match (&cut, progressed) {
-        (Some(cuts), _) if resteers < RESTEER_CAP => Next::Steer(cut_text(&owed, cuts)),
-        (None, true) if resteers < RESTEER_CAP => Next::Steer(continue_text(&owed, resteers + 1)),
+        (Some(cuts), _) if resteers < cap => Next::Steer(cut_text(&owed, cuts)),
+        (None, true) if resteers < cap => Next::Steer(continue_text(&owed, resteers + 1, cap)),
         (Some(_), _) => Next::Mark(UnwrittenReason::Cut),
         (None, true) => Next::Mark(UnwrittenReason::ProgressCap),
         (None, false) => Next::Mark(UnwrittenReason::Quiet),
@@ -1233,7 +1336,8 @@ pub(crate) async fn settle_conn(
             if claimed == 0 {
                 return Ok(MissingHandoff::AwaitingReply);
             }
-            queue_steer(conn, job_id, run_id, &text, &owed.key(job_id, nudges + 1)).await?;
+            let key = owed.key(job_id, node.episode, nudges + 1);
+            queue_steer(conn, job_id, run_id, &text, &key).await?;
             Ok(MissingHandoff::Continued)
         }
         Next::Mark(reason) => {

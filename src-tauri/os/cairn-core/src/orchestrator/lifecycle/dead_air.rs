@@ -36,6 +36,19 @@ pub(crate) fn sweep_dead_air(orch: &Orchestrator) -> usize {
 
 #[doc(hidden)]
 pub fn sweep_dead_air_at(orch: &Orchestrator, now: i64) -> usize {
+    sweep_all(orch, now, &|| {})
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn sweep_dead_air_with_before_acting_for_test(
+    orch: &Orchestrator,
+    now: i64,
+    before_acting: &dyn Fn(),
+) -> usize {
+    sweep_all(orch, now, before_acting)
+}
+
+fn sweep_all(orch: &Orchestrator, now: i64, before_acting: &dyn Fn()) -> usize {
     let dbs = {
         let orch = orch.clone();
         match cairn_core_base::storage::run_db_blocking(move || async move {
@@ -50,12 +63,12 @@ pub fn sweep_dead_air_at(orch: &Orchestrator, now: i64) -> usize {
     };
     let mut acted = 0;
     for db in dbs {
-        acted += sweep_db(orch, &db, now);
+        acted += sweep_db(orch, &db, now, before_acting);
     }
     acted
 }
 
-fn sweep_db(orch: &Orchestrator, db: &LocalDb, now: i64) -> usize {
+fn sweep_db(orch: &Orchestrator, db: &LocalDb, now: i64, before_acting: &dyn Fn()) -> usize {
     let decisions = {
         let orch = orch.clone();
         cairn_core_base::storage::run_db_blocking(
@@ -69,6 +82,7 @@ fn sweep_db(orch: &Orchestrator, db: &LocalDb, now: i64) -> usize {
             return 0;
         }
     };
+    before_acting();
     let mut acted = 0;
     for decision in decisions {
         acted += match decision {
@@ -180,11 +194,15 @@ async fn decide(
                     .await?
                     .map(|owed| owed.kind());
                     let parent_at = dead_air::latest_parent_action(conn, &candidate).await?;
-                    let marked_turn = first_unhanded_fingerprint(conn, &candidate.node_uri)
-                        .await?
-                        .map(|fingerprint| {
-                            super::child_unhanded::marked_turn_of(&fingerprint).to_string()
-                        });
+                    let marked_turn = first_unhanded_fingerprint(
+                        conn,
+                        &candidate.node_uri,
+                        candidate.marked_at.unwrap_or(0),
+                    )
+                    .await?
+                    .map(|fingerprint| {
+                        super::child_unhanded::marked_turn_of(&fingerprint).to_string()
+                    });
                     Ok((None, owed, parent_at, marked_turn))
                 })
             })
@@ -204,6 +222,14 @@ async fn decide(
             continue;
         };
         if candidate.marked_at.is_none() {
+            // WHY: A restart commits before the turn it wakes exists, so a tick in between would
+            // steer the node about the turn the restart already answers.
+            if candidate
+                .restarted_at
+                .is_some_and(|at| at > now - dead_air::DEAD_AIR_SETTLE_SECS)
+            {
+                continue;
+            }
             decisions.push(Decision::Settle(candidate, owed));
             continue;
         }
@@ -254,12 +280,16 @@ async fn logical_head(orch: &Orchestrator, candidate: &Candidate) -> Option<Stri
 async fn first_unhanded_fingerprint(
     conn: &cairn_core_base::storage::TrackedConnection,
     node_uri: &str,
+    marked_at: i64,
 ) -> cairn_core_base::storage::DbResult<Option<String>> {
     Ok(conn
         .query_first_row(
-            "SELECT fingerprint FROM attention_pushes WHERE key = ?1
+            "SELECT fingerprint FROM attention_pushes WHERE key = ?1 AND created_at >= ?2
               ORDER BY created_at, rowid LIMIT 1",
-            params![super::child_unhanded::unhanded_push_key(node_uri)],
+            params![
+                super::child_unhanded::unhanded_push_key(node_uri),
+                marked_at
+            ],
         )
         .await?
         .map(|row| row.opt_text(0))
@@ -343,57 +373,42 @@ fn climb(
     now: i64,
 ) -> usize {
     let mut acted = 0;
-    // WHY: Persist the reminder before claiming its step so a crash cannot lose the notice.
-    let pushed = match step.escalate {
-        Some(k) => {
-            let (child, marked) = (candidate.clone(), marked_turn.to_string());
-            let told = cairn_core_base::storage::run_db_blocking(move || async move {
-                super::child_unhanded::tell_watchers_again(
-                    db,
-                    &child.issue_id,
-                    &child.issue_uri,
-                    &child.node_uri,
-                    &marked,
-                    k,
-                    step.anchor,
-                )
-                .await
-            });
-            match told {
-                Ok(recipients) => Some((k, recipients)),
-                Err(error) => {
-                    log::warn!(
-                        "dead air: reminder for {} failed; retried next tick: {error}",
-                        candidate.node_uri
-                    );
-                    return 0;
-                }
-            }
-        }
-        None => None,
-    };
+    // WHY: A parent or operator can resume the node after this decision was read, so the reminder
+    // is written only with a claim against the mark it was decided on.
     let claimed = {
-        let (candidate, step) = (candidate.clone(), *step);
+        let (candidate, step, marked) = (candidate.clone(), *step, marked_turn.to_string());
         cairn_core_base::storage::run_db_blocking(move || async move {
             db.write(move |conn| {
-                let candidate = candidate.clone();
+                let (candidate, marked) = (candidate.clone(), marked.clone());
                 Box::pin(async move {
-                    match step.escalate {
-                        Some(k) => dead_air::claim_escalation(conn, &candidate, &step, k).await,
-                        None if step.reanchored => {
+                    let Some(k) = step.escalate else {
+                        if step.reanchored {
                             dead_air::reanchor(conn, &candidate, step.anchor).await?;
-                            Ok(false)
                         }
-                        None => Ok(false),
+                        return Ok(None);
+                    };
+                    if !dead_air::claim_escalation(conn, &candidate, &step, k).await? {
+                        return Ok(None);
                     }
+                    let recipients = super::child_unhanded::tell_watchers_again_conn(
+                        conn,
+                        &candidate.issue_id,
+                        &candidate.issue_uri,
+                        &candidate.node_uri,
+                        &marked,
+                        k,
+                        step.anchor,
+                    )
+                    .await?;
+                    Ok(Some((k, recipients)))
                 })
             })
             .await
             .map_err(|error| error.to_string())
         })
     };
-    match (claimed, pushed) {
-        (Ok(true), Some((k, fresh))) => {
+    match claimed {
+        Ok(Some((k, fresh))) => {
             log::info!(
                 "dead air: {} still idle without handoff; reminder {} to {} watcher(s)",
                 candidate.node_uri,
@@ -404,14 +419,14 @@ fn climb(
             record(orch, candidate, "escalate", k, step.anchor, owed, now);
             acted += 1;
         }
-        (Err(error), _) => {
+        Ok(None) => {}
+        Err(error) => {
             log::warn!(
-                "dead air: ladder claim for {} failed: {error}",
+                "dead air: ladder step for {} failed; retried next tick: {error}",
                 candidate.node_uri
             );
             return 0;
         }
-        _ => {}
     }
     if step.operator {
         let opened = {

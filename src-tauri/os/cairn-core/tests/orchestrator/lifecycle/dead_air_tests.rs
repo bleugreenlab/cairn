@@ -282,6 +282,209 @@ async fn a_parent_message_restarts_the_ladder() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_child_leaves_the_ladder_and_the_sweep_gives_the_message_time() {
+    use cairn_core::internal::orchestrator::lifecycle::handoff_followup_tests::{
+        message_builder, SENDER_RUNS,
+    };
+    const AT_REST: &str = "UPDATE turns SET state = 'complete', ended_at = 11, updated_at = 11
+          WHERE job_id = 'j-builder' AND id <> 'turn-1';
+         UPDATE jobs SET status = 'blocked', head_turn = 'idle' WHERE id = 'j-builder';";
+    let orch = marked_child("dead-air-resumed.db").await;
+    exec(&orch, SENDER_RUNS).await;
+    sweep(&orch, MARKED + 8 * HOUR).await;
+    let old = format!("{BUILDER}:{MARKED}");
+    assert_eq!(operator_entries(&orch).await, [(old.clone(), 1)]);
+    exec(
+        &orch,
+        "UPDATE jobs SET dead_air_deferred_until = 200 WHERE id = 'j-builder'",
+    )
+    .await;
+
+    message_builder(&orch, Some("run-parent"), None).await;
+    assert_eq!(operator_entries(&orch).await, [(old.clone(), 0)]);
+    assert_eq!(
+        text(
+            &orch,
+            "SELECT dead_air_deferred_until || ' ' || dead_air_escalations || ' '
+                    || (dead_air_anchor_at IS NULL) FROM jobs WHERE id = 'j-builder'"
+        )
+        .await
+        .as_deref(),
+        Some("200 0 1"),
+        "the defer stays and the clock is cleared"
+    );
+
+    exec(&orch, AT_REST).await;
+    let sent = restarted_at(&orch).await;
+    exec(
+        &orch,
+        &format!(
+            "INSERT INTO messages(id, channel_type, sender_run_id, sender_name, content, created_at)
+               VALUES ('aside', 'direct', 'run-parent', 'coordinator', 'fyi', {at});
+             INSERT INTO message_recipients(message_id, position, recipient_job_id, wake, created_at)
+               VALUES ('aside', 0, '{BUILDER}', 'passive', {at});",
+            at = sent + 30
+        ),
+    )
+    .await;
+    sweep(&orch, sent + 59).await;
+    assert!(steers(&orch).await.is_empty(), "the message gets its turn");
+    sweep(&orch, sent + 61).await;
+    assert_eq!(
+        steers(&orch).await.len(),
+        1,
+        "a lost wake is still steered, and a passive message does not delay it"
+    );
+
+    exec(&orch, AT_REST).await;
+    let again = sent + HOUR;
+    exec(
+        &orch,
+        &format!(
+            "UPDATE jobs SET handoff_unwritten_at = {again} WHERE id = 'j-builder';
+             INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
+                                created_at)
+               VALUES ('told', 'run-b', 'session-b', 900, 1, 'user', '{{}}', 1);
+             UPDATE attention_pushes SET delivered_event_id = 'told'
+              WHERE recipient = 'parent-job' AND delivered_event_id IS NULL;
+             INSERT INTO attention_pushes(id, recipient, content_ref, wake, boundary, key,
+                                          created_at, fingerprint)
+               SELECT 'second-mark', recipient, content_ref, wake, boundary, key, {again},
+                      'turn-second'
+                 FROM attention_pushes WHERE key LIKE 'child-unhanded:%' LIMIT 1;"
+        ),
+    )
+    .await;
+    sweep(&orch, again + OPERATOR_AFTER_SECS).await;
+    sweep(&orch, again + OPERATOR_AFTER_SECS + 60).await;
+    assert_eq!(
+        operator_entries(&orch).await,
+        [(old, 0), (format!("{BUILDER}:{again}"), 1)]
+    );
+    let reminder = text(
+        &orch,
+        "SELECT fingerprint FROM attention_pushes
+          WHERE key LIKE 'child-unhanded:%' AND delivered_event_id IS NULL",
+    )
+    .await
+    .unwrap();
+    assert!(
+        reminder.starts_with("turn-second#esc"),
+        "the reminder names the turn of this mark: {reminder}"
+    );
+}
+
+async fn push_first_reminder(orch: &Orchestrator) {
+    orch.db
+        .local
+        .write(|conn| {
+            Box::pin(async move {
+                cairn_core::internal::orchestrator::lifecycle::child_unhanded::tell_watchers_again_conn(
+                    conn,
+                    "i",
+                    "cairn://p/prj/2",
+                    "cairn://p/prj/2/1/builder",
+                    "turn-1",
+                    0,
+                    MARKED,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_decided_before_a_restart_is_dropped() {
+    use cairn_core::internal::orchestrator::lifecycle::dead_air::sweep_dead_air_with_before_acting_for_test;
+    use cairn_core::internal::orchestrator::lifecycle::handoff_followup_tests::{
+        message_builder, SENDER_RUNS,
+    };
+    for already_reminded in [false, true] {
+        let orch = marked_child(&format!("dead-air-in-flight-{already_reminded}.db")).await;
+        exec(&orch, SENDER_RUNS).await;
+        if already_reminded {
+            sweep(&orch, MARKED + 2 * HOUR).await;
+        }
+        let before = (rungs(&orch).await, reminders(&orch).await);
+        on_blocking(&orch, |orch| {
+            let runtime = tokio::runtime::Handle::current();
+            sweep_dead_air_with_before_acting_for_test(orch, MARKED + 4 * HOUR, &|| {
+                runtime.block_on(message_builder(orch, Some("run-parent"), None));
+            })
+        })
+        .await;
+        assert_eq!(
+            (rungs(&orch).await, reminders(&orch).await),
+            before,
+            "already reminded: {already_reminded}"
+        );
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT dead_air_escalations || ' ' || (dead_air_anchor_at IS NULL) || ' '
+                        || (handoff_unwritten_at IS NULL) FROM jobs WHERE id = 'j-builder'"
+            )
+            .await
+            .as_deref(),
+            Some("0 1 1")
+        );
+    }
+}
+
+async fn reminders(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT fingerprint FROM attention_pushes
+              WHERE key LIKE 'child-unhanded:%' ORDER BY rowid",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+async fn restarted_at(orch: &Orchestrator) -> i64 {
+    text(
+        orch,
+        "SELECT CAST(handoff_followup_restarted_at AS TEXT) FROM jobs WHERE id = 'j-builder'",
+    )
+    .await
+    .expect("the episode restarted")
+    .parse()
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sweep_gives_a_queued_operator_message_time_too() {
+    let orch = marked_child("dead-air-resumed-operator.db").await;
+    on_blocking(&orch, |orch| {
+        let operator = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "desk".into(),
+        };
+        cairn_core::messages::queued::enqueue_idempotent_attributed(
+            &orch.db.local,
+            BUILDER,
+            "carry on",
+            cairn_core::messages::queued::DeliveryUrgency::Queue,
+            "go",
+            &operator,
+            None,
+        )
+        .unwrap();
+    })
+    .await;
+    let sent = restarted_at(&orch).await;
+    exec(&orch, "UPDATE queued_messages SET delivered_at = 1").await;
+    sweep(&orch, sent + 59).await;
+    assert!(steers(&orch).await.is_empty());
+    sweep(&orch, sent + 61).await;
+    assert_eq!(steers(&orch).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_defer_holds_the_clock_until_it_lapses() {
     let orch = marked_child("dead-air-defer.db").await;
     let until = MARKED + 6 * HOUR;
@@ -564,17 +767,7 @@ async fn the_operator_entry_names_the_idle_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_pushed_but_never_claimed_is_claimed_next_tick() {
     let orch = marked_child("dead-air-unclaimed.db").await;
-    cairn_core::internal::orchestrator::lifecycle::child_unhanded::tell_watchers_again(
-        &orch.db.local,
-        "i",
-        "cairn://p/prj/2",
-        "cairn://p/prj/2/1/builder",
-        "turn-1",
-        0,
-        MARKED,
-    )
-    .await
-    .unwrap();
+    push_first_reminder(&orch).await;
     let pushes = parent_pushes(&orch).await;
     assert_eq!(pushes.len(), 1);
     sweep(&orch, MARKED + 2 * HOUR).await;
@@ -662,17 +855,7 @@ async fn an_earlier_report_never_suppresses_a_later_silence() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wake_lost_after_the_claim_is_recovered_by_the_reconcile() {
     let orch = marked_child("dead-air-lost-wake.db").await;
-    cairn_core::internal::orchestrator::lifecycle::child_unhanded::tell_watchers_again(
-        &orch.db.local,
-        "i",
-        "cairn://p/prj/2",
-        "cairn://p/prj/2/1/builder",
-        "turn-1",
-        0,
-        MARKED,
-    )
-    .await
-    .unwrap();
+    push_first_reminder(&orch).await;
     exec(
         &orch,
         &format!(

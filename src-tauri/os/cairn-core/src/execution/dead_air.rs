@@ -59,6 +59,8 @@ pub(crate) struct Candidate {
     pub(crate) escalations: i64,
     pub(crate) operator_anchor: Option<i64>,
     pub(crate) deferred_until: Option<i64>,
+    pub(crate) restarted_at: Option<i64>,
+    pub(crate) episode: i64,
     pub(crate) seat_held: bool,
     pub(crate) latest_turn_id: String,
     pub(crate) latest_ended_at: i64,
@@ -71,7 +73,8 @@ const CANDIDATES_SQL: &str = concat!(
             j.dead_air_escalations, j.dead_air_operator_anchor, j.dead_air_deferred_until,
             EXISTS (SELECT 1 FROM run_queue q
                      WHERE q.execution_id = j.execution_id AND q.seat_place > 0
-                       AND q.parked_at IS NULL)
+                       AND q.parked_at IS NULL),
+            j.handoff_followup_restarted_at, j.handoff_followup_episode
        FROM jobs j
        JOIN executions e ON e.id = j.execution_id
        JOIN issues i ON i.id = j.issue_id
@@ -120,6 +123,8 @@ pub(crate) async fn candidates(
             operator_anchor: row.opt_i64(12)?,
             deferred_until: row.opt_i64(13)?,
             seat_held: row.i64(14)? != 0,
+            restarted_at: row.opt_i64(15)?,
+            episode: row.i64(16)?,
             latest_turn_id: String::new(),
             latest_ended_at: 0,
             user_stopped: false,
@@ -345,13 +350,16 @@ pub(crate) async fn claim_escalation(
         .execute(
             "UPDATE jobs SET dead_air_anchor_at = ?2, dead_air_escalations = ?3
               WHERE id = ?1 AND dead_air_anchor_at IS ?4
-                AND (?5 IS NULL OR dead_air_escalations = ?5)",
+                AND (?5 IS NULL OR dead_air_escalations = ?5)
+                AND handoff_unwritten_at = ?6 AND handoff_followup_episode = ?7",
             params![
                 candidate.job_id.as_str(),
                 step.anchor,
                 k + 1,
                 candidate.anchor_at,
-                expected
+                expected,
+                candidate.marked_at,
+                candidate.episode
             ],
         )
         .await?
@@ -366,8 +374,15 @@ pub(crate) async fn reanchor(
     Ok(conn
         .execute(
             "UPDATE jobs SET dead_air_anchor_at = ?2, dead_air_escalations = 0
-              WHERE id = ?1 AND dead_air_anchor_at IS ?3",
-            params![candidate.job_id.as_str(), anchor, candidate.anchor_at],
+              WHERE id = ?1 AND dead_air_anchor_at IS ?3
+                AND handoff_unwritten_at = ?4 AND handoff_followup_episode = ?5",
+            params![
+                candidate.job_id.as_str(),
+                anchor,
+                candidate.anchor_at,
+                candidate.marked_at,
+                candidate.episode
+            ],
         )
         .await?
         > 0)

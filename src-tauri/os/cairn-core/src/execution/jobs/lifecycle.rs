@@ -2698,6 +2698,22 @@ fn continue_job_or_enqueue_inner(
     .map(Some)
 }
 
+fn restart_handoff_followup(db: Arc<LocalDb>, job_id: &str) -> Result<(), String> {
+    let job_id = job_id.to_string();
+    run_db(async move {
+        let now = chrono::Utc::now().timestamp();
+        db.write(|conn| {
+            let job_id = job_id.clone();
+            Box::pin(async move {
+                crate::execution::handoff_followup::restart_marked_episode_conn(conn, &job_id, now)
+                    .await
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
+    })
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 pub fn continue_job_or_enqueue_with_before_resume_for_test(
     orch: &Orchestrator,
@@ -5077,6 +5093,10 @@ fn continue_job_launch_locked_inner(
             event.turn_id = Some(&turn_id);
             event.emit();
         }
+    }
+
+    if cause == WakeCause::Operator {
+        restart_handoff_followup(owning_db.clone(), job_id)?;
     }
 
     let started = if is_process_reuse {

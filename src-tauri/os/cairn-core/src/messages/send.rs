@@ -1029,6 +1029,15 @@ async fn sender_job_id(orch: &Orchestrator, request: &McpCallbackRequest) -> Opt
     crate::messages::side_channel::job_id_for_run(&sender_db, run_id).await
 }
 
+fn sent_by_verified_operator(request: &McpCallbackRequest) -> bool {
+    use cairn_common::protocol::DispatchOrigin;
+    request.run_id.is_none()
+        && matches!(
+            request.origin,
+            Some(DispatchOrigin::DesktopOperator | DispatchOrigin::EnrolledRemoteClient { .. })
+        )
+}
+
 struct PlannedRecipient {
     recipient: ResolvedRecipient,
     wake: crate::orchestrator::attention_push::Wake,
@@ -1689,12 +1698,15 @@ async fn deliver_to_live(
         .collect();
     let idempotent = identity.idempotent();
     let sender_job = sender_job_id(orch, request).await;
+    let from_operator = sent_by_verified_operator(request);
+    let resuming_job = sender_job.clone().filter(|_| !request.speaks_for_no_run());
     // WHY: A review round is spent only if its message commits.
     let settled = owning_db
         .write(|conn| {
             let mut direct = direct.clone();
             let mut pushes = pushes.clone();
             let sender_job = sender_job.clone();
+            let resuming_job = resuming_job.clone();
             Box::pin(async move {
                 let stored = {
                     let mut rows = conn
@@ -1722,6 +1734,25 @@ async fn deliver_to_live(
                     };
                     *wake = rounds.wake(*wake);
                     recipient.wake = Some(*wake);
+                    if !stored && wake.wakes_idle() {
+                        use crate::execution::handoff_followup;
+                        if from_operator {
+                            handoff_followup::restart_marked_episode_conn(
+                                conn,
+                                job_id,
+                                direct.created_at,
+                            )
+                            .await?;
+                        } else if let Some(sender) = resuming_job.as_deref() {
+                            handoff_followup::restart_if_from_parent_conn(
+                                conn,
+                                job_id,
+                                sender,
+                                direct.created_at,
+                            )
+                            .await?;
+                        }
+                    }
                     settled.push(rounds);
                 }
                 cairn_attention::direct::insert_direct_message_conn(
