@@ -34,7 +34,8 @@ use cairn_fleet::occupancy;
 #[doc(hidden)]
 pub use run_batch_adapter::serialize_process_batch;
 pub use run_batch_adapter::submit_run_batch;
-pub(crate) mod operator_act;
+#[doc(hidden)]
+pub mod operator_act;
 use cairn_fleet::output_guard;
 pub mod placement_default;
 use cairn_fleet::preparation::runs_project_setup;
@@ -715,7 +716,8 @@ pub use selection::SelectionFleetExt;
 pub(crate) use selection::SelectionFleetInternal;
 #[cfg(any(test, feature = "test-utils"))]
 pub use testing::TestingFleetExt;
-#[cfg(test)]
-pub(crate) use testing::TestingFleetInternal2;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use testing::TestingFleetInternal2;
 #[cfg(test)]
 pub(crate) use tests::TestsFleetInternal;

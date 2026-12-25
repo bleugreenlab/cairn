@@ -5,8 +5,8 @@ pub mod testing {
 
     pub const CAPTURED_AT: u64 = 1_000_000;
 
-    #[cfg(test)]
-    pub(crate) fn attached_machine(
+    #[doc(hidden)]
+    pub fn attached_machine(
         name: &str,
         colocated: bool,
     ) -> cairn_fleet::connection::AttachedMachine {

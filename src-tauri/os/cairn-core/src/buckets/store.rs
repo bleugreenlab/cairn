@@ -65,7 +65,8 @@ impl BucketBlobStore {
         }
     }
 
-    pub(crate) fn s3(backend: S3Backend, prefix: &str, binding: Arc<SlotS3Binding>) -> Self {
+    #[doc(hidden)]
+    pub fn s3(backend: S3Backend, prefix: &str, binding: Arc<SlotS3Binding>) -> Self {
         Self {
             backend: Arc::new(backend.clone()),
             prefix: prefix.to_string(),

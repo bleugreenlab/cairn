@@ -10,10 +10,11 @@ const PREFIX: &str = "refs/cairn/operator-requests/";
 static PUBLICATION: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct CommitPin {
-    pub(crate) request_id: String,
-    pub(crate) acceptance_id: String,
-    pub(crate) commit: String,
+#[doc(hidden)]
+pub struct CommitPin {
+    pub request_id: String,
+    pub acceptance_id: String,
+    pub commit: String,
 }
 
 #[must_use = "hold through durable acceptance publication"]
@@ -136,7 +137,8 @@ pub(crate) async fn stage(
 }
 
 // WHY: The liveness callback runs under the publication lock. It must not stage a pin or acquire the issue resolution guard.
-pub(crate) async fn reconcile<F, Fut>(repo_path: &Path, mut is_live: F) -> Result<usize, String>
+#[doc(hidden)]
+pub async fn reconcile<F, Fut>(repo_path: &Path, mut is_live: F) -> Result<usize, String>
 where
     F: FnMut(CommitPin) -> Fut,
     Fut: Future<Output = Result<bool, String>>,

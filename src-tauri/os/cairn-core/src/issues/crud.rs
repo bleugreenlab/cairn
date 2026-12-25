@@ -807,7 +807,8 @@ pub async fn resolve(
     resolve_recording(db, clock, id, resolution, None, device_id).await
 }
 
-pub(crate) async fn resolve_recording(
+#[doc(hidden)]
+pub async fn resolve_recording(
     db: &LocalDb,
     clock: &dyn Clock,
     id: &str,

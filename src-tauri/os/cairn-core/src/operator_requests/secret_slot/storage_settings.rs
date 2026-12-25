@@ -11,7 +11,8 @@ use crate::authorization::WORKSPACE_ID;
 use crate::operator_requests::OperatorOrigin;
 use crate::orchestrator::Orchestrator;
 
-const LAST_SUFFIX: u32 = 20;
+#[doc(hidden)]
+pub const LAST_SUFFIX: u32 = 20;
 
 #[derive(Debug)]
 pub enum SettingsCredential {
@@ -70,7 +71,8 @@ pub async fn request(
     Err(format!("No free credential name for {bucket}"))
 }
 
-pub(crate) fn slot_base(bucket: &str) -> String {
+#[doc(hidden)]
+pub fn slot_base(bucket: &str) -> String {
     let kept = format!("s3.{bucket}");
     if valid_slot_name(&format!("{kept}-{LAST_SUFFIX}")) {
         return kept;
@@ -151,30 +153,4 @@ fn frozen_origin(request: &OperatorRequest) -> Option<&str> {
         .requesters
         .iter()
         .find_map(|c| c.normalized_target.pointer("/slot/slot/audience")?.as_str())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_bucket_always_names_a_valid_slot_with_room_for_its_suffixes() {
-        for (bucket, expected) in [
-            ("cairn", "s3.cairn"),
-            ("cairn.archive", "s3.cairn.archive"),
-            ("cairn-archive", "s3.cairn-archive"),
-            ("Cairn.Archive_2026", "s3.cairn-archive-2026"),
-            ("123data", "s3.b123data"),
-            ("", "s3.b"),
-            (
-                "a-bucket-name-that-runs-well-past-thirty-two-characters",
-                "s3.a-bucket-name-that-runs-well",
-            ),
-        ] {
-            let base = slot_base(bucket);
-            assert_eq!(base, expected, "{bucket}");
-            assert!(valid_slot_name(&base), "{base}");
-            assert!(valid_slot_name(&format!("{base}-{LAST_SUFFIX}")), "{base}");
-        }
-    }
 }

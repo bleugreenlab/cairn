@@ -462,7 +462,8 @@ pub async fn record_full_result(
         .ok_or_else(|| "the recorded event has no address".to_string())
 }
 
-pub(crate) fn insert_system_message_sync(
+#[doc(hidden)]
+pub fn insert_system_message_sync(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,

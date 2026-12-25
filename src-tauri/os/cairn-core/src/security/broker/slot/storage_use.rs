@@ -78,9 +78,11 @@ impl WindowPolicy {
     }
 }
 
-pub(crate) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+#[doc(hidden)]
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-pub(crate) fn wall_clock() -> Clock {
+#[doc(hidden)]
+pub fn wall_clock() -> Clock {
     Arc::new(|| chrono::Utc::now().timestamp_millis())
 }
 
@@ -126,7 +128,8 @@ impl SlotS3Binding {
         self.session_with(purpose, cause, WindowPolicy::PRODUCTION, wall_clock())
     }
 
-    pub(crate) fn session_with(
+    #[doc(hidden)]
+    pub fn session_with(
         self: &Arc<Self>,
         purpose: StorageUsePurpose,
         cause: StorageCause,
@@ -164,7 +167,7 @@ impl SlotS3Binding {
             window: Arc::new(Mutex::new(Window::default())),
             requests: AtomicU64::new(0),
             counted: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             barriers: Barriers::default(),
         });
         if purpose.coalesced() {
@@ -360,17 +363,17 @@ type Opening = futures_util::future::Shared<
     futures_util::future::BoxFuture<'static, Result<Opened, OpenFailure>>,
 >;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 type Barrier = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 struct Barriers {
     open: Mutex<Option<Barrier>>,
     count: Mutex<Option<Barrier>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 async fn pass(barrier: Option<Barrier>) {
     if let Some((entered, release)) = barrier {
         let _ = entered.send(());
@@ -390,7 +393,7 @@ pub struct StorageUse {
     window: Arc<Mutex<Window>>,
     requests: AtomicU64,
     counted: AtomicU64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     barriers: Barriers,
 }
 
@@ -402,7 +405,7 @@ struct OpeningTask {
     clock: Clock,
     open: Arc<std::sync::OnceLock<Opened>>,
     window: Arc<Mutex<Window>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     barrier: Option<Barrier>,
 }
 
@@ -457,7 +460,7 @@ impl OpeningTask {
             )
             .await
             .map_err(refused)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         pass(self.barrier).await;
         let opened = Opened {
             pin: admitted.pin(),
@@ -509,8 +512,9 @@ impl StorageUse {
         &self.journal.operation_id
     }
 
-    #[cfg(test)]
-    pub(crate) fn counted(&self) -> u64 {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn counted(&self) -> u64 {
         self.counted.load(Ordering::SeqCst)
     }
 
@@ -534,17 +538,19 @@ impl StorageUse {
         send_row(&self.writer, &self.journal, row);
     }
 
-    #[cfg(test)]
-    pub(crate) fn hold_opening(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn hold_opening(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         Self::hold(&self.barriers.open)
     }
 
-    #[cfg(test)]
-    pub(crate) fn hold_count(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn hold_count(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         Self::hold(&self.barriers.count)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn hold(slot: &Mutex<Option<Barrier>>) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, at) = oneshot::channel();
         let (release, released) = oneshot::channel();
@@ -562,7 +568,8 @@ impl StorageUse {
         }
     }
 
-    pub(crate) async fn flush(&self) {
+    #[doc(hidden)]
+    pub async fn flush(&self) {
         let (done, written) = oneshot::channel();
         if self
             .writer
@@ -600,7 +607,7 @@ impl StorageUse {
             })
             .map_err(Failure::Signer)?;
         drop(values);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         {
             let barrier = locked(&self.barriers.count).take();
             pass(barrier).await;
@@ -660,7 +667,7 @@ impl StorageUse {
             clock: self.clock.clone(),
             open: self.open.clone(),
             window: self.window.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             barrier: locked(&self.barriers.open).take(),
         };
         let running = cairn_common::task::spawn(task.run());
@@ -996,7 +1003,8 @@ impl ArchiveSigner {
         Self::with_policy(binding, cause, WindowPolicy::PRODUCTION, wall_clock())
     }
 
-    pub(crate) fn with_policy(
+    #[doc(hidden)]
+    pub fn with_policy(
         binding: Arc<SlotS3Binding>,
         cause: StorageCause,
         policy: WindowPolicy,
@@ -1049,8 +1057,9 @@ impl ArchiveSigner {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn read_session(&self) -> Arc<StorageUse> {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn read_session(&self) -> Arc<StorageUse> {
         locked(&self.read).clone()
     }
 

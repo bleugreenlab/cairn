@@ -191,7 +191,8 @@ pub(crate) async fn recheck(
     Ok(())
 }
 
-pub(crate) async fn dispatch(
+#[doc(hidden)]
+pub async fn dispatch(
     orch: &Orchestrator,
     filing: &Filing,
     accepted: &UpstreamContributionAct,
@@ -283,7 +284,8 @@ async fn observation_store(orch: &Orchestrator, filing: &Filing) -> Result<PathB
     ))
 }
 
-pub(crate) async fn verify(
+#[doc(hidden)]
+pub async fn verify(
     orch: &Orchestrator,
     context: &AcceptedRequestContext,
     filing: &Filing,

@@ -943,4 +943,5 @@ pub async fn ingest_at_boot(db: &LocalDb, root: PathBuf) {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) mod consumer;
+#[doc(hidden)]
+pub mod consumer;

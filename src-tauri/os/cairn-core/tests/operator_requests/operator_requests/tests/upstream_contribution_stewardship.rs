@@ -8,8 +8,8 @@ use cairn_db::storage::upstream_contributions as rows;
 
 use super::fenced_command_acceptance::{accept_as, device_owner};
 use super::*;
-use crate::upstream_contributions::filing::{self, ContributionRef};
-use crate::upstream_contributions::testing::{Fork, HEAD_REF, ORIGIN, PR};
+use cairn_core::upstream_contributions::filing::{self, ContributionRef};
+use cairn_core::upstream_contributions::testing::{Fork, HEAD_REF, ORIGIN, PR};
 use cairn_core_base::jj::tests::{git, git_stdout};
 const BRANCH: &str = "agent/project-1-builder-1";
 
@@ -53,7 +53,7 @@ async fn adopted() -> Option<Steward> {
         jj,
         store,
         tip,
-    } = crate::upstream_contributions::testing::fork(&orch, "project").await?;
+    } = cairn_core::upstream_contributions::testing::fork(&orch, "project").await?;
     let upstream_refs = refs(&upstream_git);
 
     let named = ContributionRef::parse(&serde_json::json!(format!("#{PR}"))).unwrap();
@@ -99,13 +99,13 @@ async fn adopted() -> Option<Steward> {
     assert_eq!(row.head_repository, ORIGIN);
     let mut target = checked.target.clone();
     target.contribution_id = row.id.clone();
-    let recipe = crate::models::RecipeFile::from_yaml(include_str!(
-        "../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
+    let recipe = cairn_core::models::RecipeFile::from_yaml(include_str!(
+        "../../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
     ))
     .unwrap()
     .into_recipe(Some("default".into()), None);
-    let mut snapshot = crate::models::ExecutionSnapshot::new(
-        crate::models::RecipeSnapshot {
+    let mut snapshot = cairn_core::models::ExecutionSnapshot::new(
+        cairn_core::models::RecipeSnapshot {
             id: recipe.id,
             name: recipe.name,
             description: recipe.description,
@@ -115,15 +115,15 @@ async fn adopted() -> Option<Steward> {
         },
         Default::default(),
         Default::default(),
-        crate::models::TriggerContext {
+        cairn_core::models::TriggerContext {
             issue_id: Some("issue".to_string()),
             project_id: "project".to_string(),
-            trigger_type: crate::models::TriggerType::Manual,
+            trigger_type: cairn_core::models::TriggerType::Manual,
             event_payload: None,
             initiated_via: None,
         },
     );
-    crate::execution::branch_target::prune_for_contribution(&mut snapshot).unwrap();
+    cairn_core::execution::branch_target::prune_for_contribution(&mut snapshot).unwrap();
     snapshot.contribution = Some(target.clone());
     let node_id = |name: &str| {
         snapshot
@@ -149,9 +149,9 @@ async fn adopted() -> Option<Steward> {
         "UPDATE jobs SET base_branch='main@upstream' WHERE id='job'",
     )
     .await;
-    let adopt = crate::operator_requests::upstream_contribution::file_adopt(
+    let adopt = cairn_core::operator_requests::upstream_contribution::file_adopt(
         &orch,
-        crate::operator_requests::Filer::Run(&callback("thread-run")),
+        cairn_core::operator_requests::Filer::Run(&callback("thread-run")),
         &target,
         "execution",
     )
@@ -179,14 +179,14 @@ async fn adopted() -> Option<Steward> {
     let done = get(&orch, &adopt.id).await.unwrap().unwrap();
     assert_eq!(done.state, RequestState::Done);
 
-    let job = crate::execution::jobs::persistence::load_job(
+    let job = cairn_core::execution::jobs::persistence::load_job(
         orch.db.local.clone(),
         "job".to_string(),
         "the round's job",
     )
     .await
     .unwrap();
-    let behavior = crate::execution::step_behavior::StepBehavior {
+    let behavior = cairn_core::execution::step_behavior::StepBehavior {
         mints_branch: true,
         inherits_branch: false,
         requires_parent_head: false,
@@ -194,7 +194,7 @@ async fn adopted() -> Option<Steward> {
     let prepared = std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                crate::execution::jobs::lifecycle::prepare_store_coordinate(
+                cairn_core::execution::jobs::lifecycle::prepare_store_coordinate(
                     &orch,
                     &jj,
                     &store,
@@ -217,10 +217,15 @@ async fn adopted() -> Option<Steward> {
         Some(tip.as_str()),
         "the round starts at the PR's fork tip"
     );
-    let mode = crate::orchestrator::catch_up::mode_for(&orch.db.local, "project", &store, BRANCH)
-        .await
-        .unwrap()
-        .expect("merge catch-up mode is in force for the round's branch");
+    let mode = cairn_core::internal::orchestrator::catch_up::mode_for(
+        &orch.db.local,
+        "project",
+        &store,
+        BRANCH,
+    )
+    .await
+    .unwrap()
+    .expect("merge catch-up mode is in force for the round's branch");
     assert!(
         mode.set_by
             .contains(&format!("accepted adopt request {}", adopt.id)),
@@ -454,7 +459,7 @@ async fn an_adopted_pr_is_pushed_as_a_fast_forward_of_its_head_branch_alone() {
     );
     assert_eq!(
         update.credential.as_deref(),
-        Some(crate::operator_requests::upstream_contribution::CREDENTIAL)
+        Some(cairn_core::operator_requests::upstream_contribution::CREDENTIAL)
     );
     let row = rows::get(db, &steward.contribution_id)
         .await
@@ -564,11 +569,11 @@ fn push_to_pr_branch(steward: &Steward, file: &str, contents: &str) -> String {
 
 async fn merge_origin(steward: &Steward) -> Result<String, String> {
     let contribution =
-        crate::execution::contribution_branch::job_contribution(&steward.orch.db.local, "job")
+        cairn_core::execution::contribution_branch::job_contribution(&steward.orch.db.local, "job")
             .await
             .unwrap()
             .expect("the round's job stewards the PR");
-    crate::orchestrator::base_advance::merge_pr_head_into_round(
+    cairn_core::internal::orchestrator::base_advance::merge_pr_head_into_round(
         &steward.orch,
         "project",
         "job",
@@ -604,7 +609,7 @@ async fn a_pr_head_moved_during_the_round_is_merged_in_and_update_then_fast_forw
     let refused = file_update(&steward).await.unwrap_err();
     assert!(
         refused.contains("does not descend from origin's tip")
-            && refused.contains(crate::execution::contribution_branch::MERGE_ORIGIN_CALL),
+            && refused.contains(cairn_core::execution::contribution_branch::MERGE_ORIGIN_CALL),
         "{refused}"
     );
 
@@ -736,7 +741,7 @@ async fn a_round_that_moves_between_plan_and_install_is_not_overwritten() {
     let round = commit_round(&steward);
     let theirs = push_to_pr_branch(&steward, "suggestion.rs", "pub fn suggested() {}\n");
     let (jj, workspace) = (steward.jj.clone(), steward.root.path().join("round"));
-    *crate::orchestrator::base_advance::BEFORE_ROUND_INSTALL
+    *cairn_core::internal::orchestrator::base_advance::BEFORE_ROUND_INSTALL
         .lock()
         .unwrap() = Some(Box::new(move || {
         std::fs::write(workspace.join("late.rs"), "pub fn late() {}\n").unwrap();
@@ -759,7 +764,7 @@ async fn a_round_that_moves_between_plan_and_install_is_not_overwritten() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_refused_adoption_verification_deletes_its_observation_ref() {
-    use crate::operator_requests::upstream_contribution as contribution;
+    use cairn_core::operator_requests::upstream_contribution as contribution;
 
     let Some(steward) = adopted().await else {
         return;
@@ -781,16 +786,16 @@ async fn a_refused_adoption_verification_deletes_its_observation_ref() {
         .unwrap()
         .unwrap();
     let attempt = &request.attempts[0];
-    let context = crate::operator_requests::AcceptedRequestContext {
-        event_id: attempt.authorization_event_id.clone(),
-        claim_id: "claim".into(),
-        acceptance: attempt.acceptance.clone(),
-        adapter: steward
+    let context = AcceptedRequestContext::unchecked_for_test(
+        attempt.authorization_event_id.clone(),
+        "claim".into(),
+        attempt.acceptance.clone(),
+        steward
             .orch
             .operator_requests
             .consumer(contribution::KIND)
             .unwrap(),
-    };
+    );
     let (filing, act) = contribution::frozen(context.acceptance()).unwrap();
     let mut accepted = act.clone();
     accepted.expected_old = "0".repeat(40);
@@ -811,7 +816,7 @@ async fn a_refused_adoption_verification_deletes_its_observation_ref() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_stale_adopt_card_whose_reservation_was_taken_over_adopts_nothing() {
-    use crate::operator_requests::upstream_contribution as contribution;
+    use cairn_core::operator_requests::upstream_contribution as contribution;
 
     let Some(steward) = adopted().await else {
         return;
@@ -850,7 +855,7 @@ async fn a_stale_adopt_card_whose_reservation_was_taken_over_adopts_nothing() {
     );
     let stale = contribution::file_adopt(
         orch,
-        crate::operator_requests::Filer::Run(&callback("thread-run")),
+        cairn_core::operator_requests::Filer::Run(&callback("thread-run")),
         &target,
         "execution-2",
     )
@@ -892,12 +897,12 @@ async fn a_stale_adopt_card_whose_reservation_was_taken_over_adopts_nothing() {
         cairn_common::requests::RequestAttemptOutcome::Failed
     );
     assert!(report.document["error"].as_str().unwrap().contains(lost));
-    let context = crate::operator_requests::AcceptedRequestContext {
-        event_id: first_attempt.authorization_event_id.clone(),
-        claim_id: "claim".into(),
-        acceptance: first_attempt.acceptance.clone(),
-        adapter: orch.operator_requests.consumer(contribution::KIND).unwrap(),
-    };
+    let context = AcceptedRequestContext::unchecked_for_test(
+        first_attempt.authorization_event_id.clone(),
+        "claim".into(),
+        first_attempt.acceptance.clone(),
+        orch.operator_requests.consumer(contribution::KIND).unwrap(),
+    );
     let done = contribution::settled(
         cairn_common::requests::RequestAttemptOutcome::Done,
         serde_json::json!({"phase": "adopt"}),
@@ -953,7 +958,7 @@ async fn an_update_from_a_round_whose_recipe_writes_no_verdict_is_refused() {
         .await
         .unwrap()
         .unwrap();
-    let mut snapshot: crate::models::ExecutionSnapshot = serde_json::from_str(&text).unwrap();
+    let mut snapshot: cairn_core::models::ExecutionSnapshot = serde_json::from_str(&text).unwrap();
     snapshot.recipe.nodes.clear();
     snapshot.recipe.edges.clear();
     db.execute(
@@ -1087,7 +1092,7 @@ async fn changes_requested_after_presentation_void_the_card_and_push_nothing() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_withdrawal_during_the_claims_remote_reads_pushes_nothing() {
-    use crate::operator_requests::upstream_contribution as contribution;
+    use cairn_core::operator_requests::upstream_contribution as contribution;
 
     let Some(steward) = adopted().await else {
         return;
@@ -1132,8 +1137,8 @@ async fn a_withdrawal_during_the_claims_remote_reads_pushes_nothing() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builder_starts() {
-    use crate::execution::recipe::LaunchIntent;
-    use crate::operator_requests::upstream_contribution as contribution;
+    use cairn_core::execution::recipe::LaunchIntent;
+    use cairn_core::operator_requests::upstream_contribution as contribution;
 
     let Some(steward) = adopted().await else {
         return;
@@ -1165,7 +1170,7 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
         "{preview}"
     );
     let requests_before = update_cards(&steward).await;
-    let execution_filing = crate::execution::filing::resolve_filing(
+    let execution_filing = cairn_core::execution::filing::resolve_filing(
         orch,
         "project",
         1,
@@ -1218,7 +1223,7 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
             .unwrap()
     };
     assert_eq!(jobs(round.clone()).await, 0, "no jobs while held");
-    let snapshot: crate::models::ExecutionSnapshot = serde_json::from_str(
+    let snapshot: cairn_core::models::ExecutionSnapshot = serde_json::from_str(
         &status("SELECT snapshot FROM executions WHERE id=?1")
             .await
             .unwrap(),
@@ -1294,7 +1299,7 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_accepted_tip() {
-    use crate::upstream_contributions::filing::ComposerRefusal;
+    use cairn_core::upstream_contributions::filing::ComposerRefusal;
 
     let Some(steward) = adopted().await else {
         return;
@@ -1329,7 +1334,7 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
     );
 
     let (principal, appearance) = operator();
-    let authority = crate::operator_requests::InvokeAuthority::new();
+    let authority = invoke_authority().await;
     let origin = || {
         authority
             .operator_origin(principal.clone(), appearance.clone())
@@ -1353,8 +1358,8 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
     .await
     .unwrap()
     .expect("the issue remembers the PR it stewards");
-    let mut graph = crate::models::RecipeFile::from_yaml(include_str!(
-        "../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
+    let mut graph = cairn_core::models::RecipeFile::from_yaml(include_str!(
+        "../../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
     ))
     .unwrap()
     .into_recipe(None, Some("project".into()));
@@ -1369,17 +1374,20 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
     graph
         .edges
         .retain(|edge| edge.source_node_id != builder && edge.target_node_id != builder);
-    let builderless: crate::models::SnapshotOverrides = serde_json::from_value(serde_json::json!({
-        "recipe": {"id": graph.id, "name": graph.name, "trigger": graph.trigger,
-                   "nodes": graph.nodes, "edges": graph.edges},
-    }))
-    .unwrap();
+    let builderless: cairn_core::models::SnapshotOverrides =
+        serde_json::from_value(serde_json::json!({
+            "recipe": {"id": graph.id, "name": graph.name, "trigger": graph.trigger,
+                       "nodes": graph.nodes, "edges": graph.edges},
+        }))
+        .unwrap();
     let Err(ComposerRefusal::Refused(failed)) = filing::file_composer_round(
         orch,
         round,
         "issue",
         "build",
-        Some(crate::models::LaunchCustomization::Snapshot(builderless)),
+        Some(cairn_core::models::LaunchCustomization::Snapshot(
+            builderless,
+        )),
         Default::default(),
     )
     .await
@@ -1443,7 +1451,7 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
             .await
             .unwrap();
     let round = execution.id.clone();
-    assert_eq!(execution.status, crate::models::ExecutionStatus::Held);
+    assert_eq!(execution.status, cairn_core::models::ExecutionStatus::Held);
     let jobs = db
         .query_opt_i64(
             "SELECT COUNT(*) FROM jobs WHERE execution_id=?1",
@@ -1485,7 +1493,7 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
         .unwrap();
     assert_eq!(told, Some(0));
 
-    crate::execution::gates::sweep::evaluate_execution(orch, &round)
+    cairn_core::execution::gates::sweep::evaluate_execution(orch, &round)
         .await
         .unwrap();
     assert_eq!(
@@ -1543,19 +1551,19 @@ async fn diverge(steward: &Steward) -> (String, String) {
     for (path, body) in [
         (
             "recipes/build.yaml",
-            include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
+            include_str!("../../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
         ),
         (
             "agents/build.md",
-            include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
+            include_str!("../../../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
         ),
         (
             "agents/planner.md",
-            include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/planner.md"),
+            include_str!("../../../../../cairn-domain/tests/fixtures/legacy-agents/planner.md"),
         ),
         (
             "agents/pr-review.md",
-            include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/pr-review.md"),
+            include_str!("../../../../../cairn-domain/tests/fixtures/legacy-agents/pr-review.md"),
         ),
     ] {
         let path = orch.config_dir.join(path);
@@ -1632,7 +1640,7 @@ async fn release_and_mint(
     branch: &str,
 ) -> (Option<String>, String) {
     let (orch, db) = (&steward.orch, &steward.orch.db.local);
-    crate::execution::gates::sweep::evaluate_execution(orch, round)
+    cairn_core::execution::gates::sweep::evaluate_execution(orch, round)
         .await
         .unwrap();
     let read = |sql: &'static str| async move {
@@ -1648,11 +1656,14 @@ async fn release_and_mint(
     let builder = read("SELECT id FROM jobs WHERE execution_id=?1 AND node_name='Builder'")
         .await
         .expect("the release creates the round's builder");
-    let job =
-        crate::execution::jobs::persistence::load_job(db.clone(), builder, "the round's builder")
-            .await
-            .unwrap();
-    let behavior = crate::execution::step_behavior::StepBehavior {
+    let job = cairn_core::execution::jobs::persistence::load_job(
+        db.clone(),
+        builder,
+        "the round's builder",
+    )
+    .await
+    .unwrap();
+    let behavior = cairn_core::execution::step_behavior::StepBehavior {
         mints_branch: true,
         inherits_branch: false,
         requires_parent_head: false,
@@ -1660,7 +1671,7 @@ async fn release_and_mint(
     let prepared = std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                crate::execution::jobs::lifecycle::prepare_store_coordinate(
+                cairn_core::execution::jobs::lifecycle::prepare_store_coordinate(
                     orch,
                     &steward.jj,
                     &steward.store,
@@ -1680,10 +1691,15 @@ async fn release_and_mint(
     assert_eq!(prepared.branch.as_deref(), Some(branch));
     let minted = cairn_core_base::jj::bookmark_commit(&steward.jj, &steward.store, branch)
         .expect("the round's branch names a commit");
-    let mode = crate::orchestrator::catch_up::mode_for(db, "project", &steward.store, branch)
-        .await
-        .unwrap()
-        .expect("merge catch-up mode is in force for the new bookmark");
+    let mode = cairn_core::internal::orchestrator::catch_up::mode_for(
+        db,
+        "project",
+        &steward.store,
+        branch,
+    )
+    .await
+    .unwrap()
+    .expect("merge catch-up mode is in force for the new bookmark");
     assert!(
         mode.set_by
             .contains(&format!("accepted adopt request {adopt_id}")),
@@ -1695,7 +1711,7 @@ async fn release_and_mint(
 
 #[tokio::test]
 async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() {
-    use crate::upstream_contributions::poll::poll_row;
+    use cairn_core::upstream_contributions::poll::poll_row;
     use std::os::unix::fs::PermissionsExt;
 
     let orch = fixture().await;
@@ -1708,7 +1724,7 @@ async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() 
         root.path().display()
     )).unwrap();
     std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::github::cli::testing::serve_pr_reads(&upstream, worker);
+    cairn_core::github::cli::testing::serve_pr_reads(&upstream, worker);
 
     let write = |name: &str, data: String| std::fs::write(root.path().join(name), data).unwrap();
     let pr = |merged: bool| {
@@ -1747,13 +1763,13 @@ async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() 
         format!("{}[]", serde_json::json!([old, bot, own])),
     );
 
-    let recipe = crate::models::RecipeFile::from_yaml(include_str!(
-        "../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
+    let recipe = cairn_core::models::RecipeFile::from_yaml(include_str!(
+        "../../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
     ))
     .unwrap()
     .into_recipe(Some("default".into()), None);
-    let mut snapshot = crate::models::ExecutionSnapshot::new(
-        crate::models::RecipeSnapshot {
+    let mut snapshot = cairn_core::models::ExecutionSnapshot::new(
+        cairn_core::models::RecipeSnapshot {
             id: recipe.id,
             name: recipe.name,
             description: recipe.description,
@@ -1763,15 +1779,15 @@ async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() 
         },
         Default::default(),
         Default::default(),
-        crate::models::TriggerContext {
+        cairn_core::models::TriggerContext {
             issue_id: Some("issue".into()),
             project_id: "project".into(),
-            trigger_type: crate::models::TriggerType::Manual,
+            trigger_type: cairn_core::models::TriggerType::Manual,
             event_payload: None,
             initiated_via: None,
         },
     );
-    crate::execution::branch_target::prune_for_contribution(&mut snapshot).unwrap();
+    cairn_core::execution::branch_target::prune_for_contribution(&mut snapshot).unwrap();
     db.execute(
         "UPDATE executions SET snapshot=?1 WHERE id='execution'",
         (snapshot.to_json().unwrap(),),
@@ -1923,11 +1939,11 @@ async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() 
         (coordinator.to_string(),), |r| r.text(0),
     ).await.unwrap().as_deref(), Some("passive"));
 
-    crate::operator_requests::delivery::drain_once(&orch)
+    cairn_core::operator_requests::delivery::drain_once(&orch)
         .await
         .unwrap();
     tick().await;
-    crate::operator_requests::delivery::drain_once(&orch)
+    cairn_core::operator_requests::delivery::drain_once(&orch)
         .await
         .unwrap();
     let notices = db
@@ -1977,7 +1993,7 @@ async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() 
     assert!(!pending.iter().any(|row| row.id == "poll"));
     let closed = pending.into_iter().find(|row| row.id == "closed").unwrap();
     poll_row(&orch, db, closed, &Default::default()).await;
-    crate::operator_requests::delivery::drain_once(&orch)
+    cairn_core::operator_requests::delivery::drain_once(&orch)
         .await
         .unwrap();
     assert!(

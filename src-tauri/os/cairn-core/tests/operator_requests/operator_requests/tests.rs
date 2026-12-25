@@ -1,25 +1,66 @@
-use super::*;
-use crate::fleet::ColocatedFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt2 as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::fleet::OperatorActFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::TestingFleetExt as _;
-#[cfg(test)]
-use crate::fleet::TestsFleetInternal as _;
-use crate::orchestrator::OrchestratorBuilder;
-use crate::runs::branch::CommitRefusal;
 use async_trait::async_trait;
 use cairn_common::identity::{
     Address, AppearanceEvidence, CredentialRef, VerificationMethod, VerificationRecord,
     VerificationStatus, VerificationStrength,
 };
+use cairn_common::identity::{AppearanceSnapshot, AppearanceTransport, PrincipalRef};
+use cairn_common::protocol::CallbackRequest;
+use cairn_common::requests::*;
+use cairn_core::internal::fleet::ColocatedFleetExt as _;
+use cairn_core::internal::fleet::CoreFleetExt2 as _;
+use cairn_core::internal::fleet::DispatchFleetExt as _;
+use cairn_core::internal::fleet::OperatorActFleetExt as _;
+use cairn_core::internal::fleet::TestingFleetExt as _;
+use cairn_core::internal::fleet::TestingFleetInternal2 as _;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::OrchestratorBuilder;
+use cairn_core::operator_requests::*;
+use cairn_core::runs::branch::CommitRefusal;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::RowExt;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
+use cairn_db::storage::requests as store;
 use registry::ExecutorTarget;
+use registry::{ActorFacts, ConsumerReport, RequestConsumer};
+use serde_json::{json, Value};
+use std::sync::Arc;
 use std::sync::Mutex;
+
+struct AccountKeyInput {
+    add_index: usize,
+    key: zeroize::Zeroizing<String>,
+}
+
+async fn confirm_accounts_settings_change(
+    orch: &Orchestrator,
+    id: &str,
+    revision: i64,
+    facts_version: i64,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    keys: Vec<AccountKeyInput>,
+) -> Result<AcceptOutcome, String> {
+    let secrets = keys
+        .into_iter()
+        .map(|key| {
+            (
+                format!("accountKey:{}", key.add_index),
+                json!(key.key.as_str()),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    confirm_settings_secrets(
+        orch,
+        id,
+        revision,
+        facts_version,
+        principal,
+        appearance,
+        serde_json::from_value(Value::Object(secrets)).unwrap(),
+    )
+    .await
+}
 
 fn commit(letter: char) -> String {
     letter.to_string().repeat(40)
@@ -75,12 +116,7 @@ impl TestConsumer {
         let c = contexts
             .last()
             .expect("dispatch must receive a checked context");
-        AcceptedRequestContext {
-            event_id: c.event_id.clone(),
-            claim_id: c.claim_id.clone(),
-            acceptance: c.acceptance.clone(),
-            adapter: c.adapter.clone(),
-        }
+        c.clone()
     }
 }
 
@@ -191,12 +227,7 @@ impl RequestConsumer for TestConsumer {
         context: &AcceptedRequestContext,
     ) -> Result<(), String> {
         context.recheck(orch).await?;
-        self.contexts.lock().unwrap().push(AcceptedRequestContext {
-            event_id: context.event_id.clone(),
-            claim_id: context.claim_id.clone(),
-            acceptance: context.acceptance.clone(),
-            adapter: context.adapter.clone(),
-        });
+        self.contexts.lock().unwrap().push(context.clone());
         if let Some(error) = self.dispatch_error.lock().unwrap().clone() {
             return Err(error);
         }
@@ -207,6 +238,67 @@ impl RequestConsumer for TestConsumer {
 async fn sql(orch: &Orchestrator, statement: &str) {
     orch.db.local.execute(statement, ()).await.unwrap();
 }
+struct ForgedContext {
+    event_id: String,
+    claim_id: String,
+    acceptance: RequestAcceptance,
+    adapter: Arc<dyn RequestConsumer>,
+}
+
+impl ForgedContext {
+    fn from(context: &AcceptedRequestContext, adapter: Arc<dyn RequestConsumer>) -> Self {
+        Self {
+            event_id: context.authorization_event_id().into(),
+            claim_id: context.claim_id().into(),
+            acceptance: context.acceptance().clone(),
+            adapter,
+        }
+    }
+
+    fn context(self) -> AcceptedRequestContext {
+        AcceptedRequestContext::unchecked_for_test(
+            self.event_id,
+            self.claim_id,
+            self.acceptance,
+            self.adapter,
+        )
+    }
+}
+
+async fn invoke_authority() -> InvokeAuthority {
+    fixture().await.take_invoke_authority().unwrap()
+}
+
+fn store_fields(
+    name: &str,
+    label: &str,
+    audience: Option<&cairn_common::secret_slot::HttpOrigin>,
+    provenance: cairn_secret_store::Provenance,
+    fields: &[(String, zeroize::Zeroizing<String>)],
+) {
+    cairn_core::security::secret_store::backend()
+        .unwrap()
+        .put(
+            cairn_secret_store::SlotWrite {
+                locator: cairn_core::security::broker::slot::locator(
+                    &cairn_common::secret_slot::SlotScope::Workspace,
+                    name,
+                )
+                .unwrap(),
+                kind: cairn_secret_store::SlotKind::Secret,
+                label: label.into(),
+                provenance,
+                audience: audience.map(ToString::to_string),
+                value: fields.iter().fold(
+                    cairn_secret_store::SlotValue::empty(),
+                    |value, (field, text)| value.with(field.clone(), text.clone()),
+                ),
+            },
+            &[],
+        )
+        .unwrap();
+}
+
 async fn fixture() -> Orchestrator {
     capturing_fixture().await.0
 }
@@ -239,7 +331,7 @@ async fn capturing_fixture_with_model_tools(
                 .build(),
         ),
         root,
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .subscriptions(subscriptions);
     if let Some(managed) = managed {
@@ -427,7 +519,7 @@ async fn origins_are_authenticated_and_the_outcome_wakes_the_filer_while_its_own
 async fn a_child_threads_request_is_owned_by_the_child() {
     let orch = fixture().await;
     register(&orch, RequestKind::Rebuild);
-    let child = crate::threads::crud::create(
+    let child = cairn_core::threads::crud::create(
         &orch.db.local,
         cairn_db::models::CreateThread {
             project_id: "project".into(),
@@ -440,7 +532,7 @@ async fn a_child_threads_request_is_owned_by_the_child() {
     )
     .await
     .unwrap();
-    let session = crate::threads::ensure_thread_session(&orch.db.local, &child.id)
+    let session = cairn_core::threads::ensure_thread_session(&orch.db.local, &child.id)
         .await
         .unwrap();
     sql(
@@ -538,24 +630,33 @@ fn no_acceptance_path_tells_the_operator_to_refresh_the_card() {
         ["refresh", " before"].concat(),
     ];
     for (path, source) in [
-        ("mod.rs", include_str!("mod.rs")),
-        ("chain.rs", include_str!("chain.rs")),
-        ("secret_slot/mod.rs", include_str!("secret_slot/mod.rs")),
+        (
+            "mod.rs",
+            include_str!("../../../src/operator_requests/mod.rs"),
+        ),
+        (
+            "chain.rs",
+            include_str!("../../../src/operator_requests/chain.rs"),
+        ),
+        (
+            "secret_slot/mod.rs",
+            include_str!("../../../src/operator_requests/secret_slot/mod.rs"),
+        ),
         (
             "fenced_command/mod.rs",
-            include_str!("fenced_command/mod.rs"),
+            include_str!("../../../src/operator_requests/fenced_command/mod.rs"),
         ),
         (
             "fenced_command/declared.rs",
-            include_str!("fenced_command/declared.rs"),
+            include_str!("../../../src/operator_requests/fenced_command/declared.rs"),
         ),
         (
             "fleet/lift_drain.rs",
-            include_str!("../fleet/lift_drain.rs"),
+            include_str!("../../../src/fleet/lift_drain.rs"),
         ),
         (
             "rebuilds/consumer.rs",
-            include_str!("../rebuilds/consumer.rs"),
+            include_str!("../../../src/rebuilds/consumer.rs"),
         ),
     ] {
         let source = source.to_lowercase();
@@ -760,15 +861,15 @@ async fn checked_lifecycle_rejects_duplicate_claim_missing_record_and_replayed_c
         get(&orch, &card.id).await.unwrap().unwrap().state,
         RequestState::Acting
     );
-    let mut fabricated = consumer.context();
+    let mut fabricated = ForgedContext::from(&context, consumer.clone());
     fabricated.event_id = "no-record".into();
-    assert!(fabricated.recheck(&orch).await.is_err());
-    let mut wrong_commit = consumer.context();
+    assert!(fabricated.context().recheck(&orch).await.is_err());
+    let mut wrong_commit = ForgedContext::from(&context, consumer.clone());
     wrong_commit.acceptance.candidate_commit = Some(commit('c'));
-    assert!(wrong_commit.recheck(&orch).await.is_err());
-    let mut wrong_claim = consumer.context();
+    assert!(wrong_commit.context().recheck(&orch).await.is_err());
+    let mut wrong_claim = ForgedContext::from(&context, consumer.clone());
     wrong_claim.claim_id = "other-claim".into();
-    assert!(wrong_claim.recheck(&orch).await.is_err());
+    assert!(wrong_claim.context().recheck(&orch).await.is_err());
     context
         .recheck_for(&orch, context.acceptance())
         .await
@@ -784,7 +885,7 @@ async fn checked_lifecycle_rejects_duplicate_claim_missing_record_and_replayed_c
         "membership",
         "facts",
     ] {
-        let mut wrong = consumer.context();
+        let mut wrong = ForgedContext::from(&context, consumer.clone());
         match field {
             "commit" => wrong.acceptance.candidate_commit = Some(commit('c')),
             "kind" => wrong.acceptance.kind = RequestKind::LiftDrain,
@@ -806,13 +907,13 @@ async fn checked_lifecycle_rejects_duplicate_claim_missing_record_and_replayed_c
         }
         assert!(
             context
-                .recheck_for(&orch, wrong.acceptance())
+                .recheck_for(&orch, &wrong.acceptance)
                 .await
                 .unwrap_err()
                 .contains("Intended privileged act"),
             "{field}"
         );
-        assert!(wrong.recheck(&orch).await.is_err(), "{field}");
+        assert!(wrong.context().recheck(&orch).await.is_err(), "{field}");
     }
     context
         .report(
@@ -1134,7 +1235,7 @@ async fn a_preference_draft_survives_an_unrelated_save_and_uses_the_desktop_cred
     assert_eq!(facts.diff[0].from, json!(before.bug_reports));
     assert_eq!(facts.diff[0].to, json!(!before.bug_reports));
     assert_eq!(orch.get_settings().bug_reports, before.bug_reports);
-    orch.update_settings(crate::models::UpdateSettings {
+    orch.update_settings(cairn_core::models::UpdateSettings {
         orphan_cleanup_days: Some(before.orphan_cleanup_days.saturating_add(1)),
         ..Default::default()
     })
@@ -1189,7 +1290,7 @@ async fn owned_settings_apply_the_revised_intent_at_its_reviewed_floor() {
     use cairn_common::identity::VerificationLevel::{LocalUserVerification, OperatorCredential};
     use cairn_uri::SettingsSection;
 
-    crate::config::secrets::mock_keychain::install();
+    cairn_core::config::secrets::mock_keychain::install();
     let orch = fixture().await;
     std::fs::write(
         cairn_config::settings::get_settings_path(&orch.config_dir),
@@ -1326,7 +1427,7 @@ async fn channel_confirmation_refuses_a_bad_token_without_leaking_it_or_saving_s
     use sha2::{Digest, Sha256};
 
     const TOKEN: &str = "123:settings-confirm-disposable-sentinel";
-    crate::config::secrets::mock_keychain::install();
+    cairn_core::config::secrets::mock_keychain::install();
     let orch = fixture().await;
     let section = cairn_uri::SettingsSection::Channels;
     let before = settings_change::document_snapshot(&orch, section).unwrap();
@@ -1434,7 +1535,7 @@ async fn github_draft_requires_a_current_snapshot_and_bound_browser_return() {
         false
     );
 
-    crate::github::credentials::update_github_credentials(&orch.db.local, |credentials| {
+    cairn_core::github::credentials::update_github_credentials(&orch.db.local, |credentials| {
         credentials.app_id = Some(42);
     })
     .await
@@ -1481,8 +1582,8 @@ async fn github_claim(orch: &Orchestrator, draft: &OperatorRequest) -> AcceptedR
     .unwrap()
 }
 
-fn github_test_credentials() -> crate::github::manifest::ManifestResponse {
-    crate::github::manifest::ManifestResponse {
+fn github_test_credentials() -> cairn_core::github::manifest::ManifestResponse {
+    cairn_core::github::manifest::ManifestResponse {
         id: 42,
         slug: "test-app".into(),
         name: "Test App".into(),
@@ -1498,7 +1599,7 @@ async fn github_run<F>(
     exchange: impl FnOnce(String) -> F,
 ) -> Result<(), String>
 where
-    F: std::future::Future<Output = Result<crate::github::manifest::ManifestResponse, String>>,
+    F: std::future::Future<Output = Result<cairn_core::github::manifest::ManifestResponse, String>>,
 {
     let facts = settings_change::draft(context.acceptance().target.as_deref()).unwrap();
     settings_change::connect_github_with(
@@ -1783,7 +1884,7 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
         "cairn_core::orchestrator::identity",
     ];
     for target in log_targets {
-        crate::log_capture::capture_log(target);
+        cairn_core::log_capture::capture_log(target);
     }
     let (principal, appearance) = operator();
     let filed = settings_change::propose(
@@ -1819,7 +1920,7 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
         version,
         &principal,
         &appearance,
-        crate::security::security_key_acts::Signer::SecurityKey,
+        cairn_core::security::security_key_acts::Signer::SecurityKey,
     )
     .await;
     assert!(matches!(proof, Err(error) if error.contains("dedicated desktop confirmation")));
@@ -1839,7 +1940,7 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
                 .any(|window| window == encoding.as_bytes()));
         }
     };
-    let input = |add_index| settings_change::AccountKeyInput {
+    let input = |add_index| AccountKeyInput {
         add_index,
         key: zeroize::Zeroizing::new(KEY.into()),
     };
@@ -1877,7 +1978,7 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
         .find(|account| account.label == "Routing")
         .unwrap();
     assert!(
-        matches!(&account.auth, crate::credentials::ProviderAuth::ApiKey { value } if value == KEY)
+        matches!(&account.auth, cairn_core::credentials::ProviderAuth::ApiKey { value } if value == KEY)
     );
     assert_secret_free(&serde_json::to_vec(&stored).unwrap());
 
@@ -2067,7 +2168,7 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
     }
     assert_secret_free(traces.text.lock().unwrap().as_bytes());
     for target in log_targets {
-        for line in crate::log_capture::captured_log(target) {
+        for line in cairn_core::log_capture::captured_log(target) {
             assert_secret_free(line.as_bytes());
         }
     }
@@ -2112,7 +2213,7 @@ async fn accounts_after_sign_in(orch: &Orchestrator, id: &str) -> OperatorReques
 #[cfg(unix)]
 #[tokio::test]
 async fn accounts_confirmation_enables_codex_and_waits_for_its_cli_before_sign_in() {
-    use crate::orchestrator::identity::fixture_codex_credentials;
+    use cairn_core::internal::orchestrator::identity::fixture_codex_credentials;
     use cairn_models::managed::{
         codex::CODEX,
         testing::{installed_tools, package_for, pin_for},
@@ -2186,7 +2287,7 @@ async fn accounts_confirmation_enables_codex_and_waits_for_its_cli_before_sign_i
         }
         let codex = tools.codex.clone();
         let (orch, _) = capturing_fixture_with_model_tools(homes.clone(), Some(tools)).await;
-        orch.update_settings(crate::models::UpdateSettings {
+        orch.update_settings(cairn_core::models::UpdateSettings {
             enabled_providers: Some(vec!["claude".into()]),
             ..Default::default()
         })
@@ -2402,7 +2503,7 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
     let orch = fixture().await;
     let folder = tempfile::tempdir().unwrap();
     let canonical = folder.path().canonicalize().unwrap();
-    let marker = folder.path().join(crate::backup::destination::MARKER);
+    let marker = folder.path().join(cairn_core::backup::destination::MARKER);
     let storage = cairn_config::storage::load_saved_storage(&orch.config_dir);
     let mut destination =
         cairn_config::storage::backup_wire_value(&cairn_config::storage::BackupSettings::default());
@@ -2412,7 +2513,7 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
     destination["target"] = json!({"kind": "directory", "path": folder.path().join(".")});
     let mut multiline = destination.clone();
     multiline["label"] = json!(format!("{label}\nDigest: forged"));
-    let error = crate::storage_settings::BackupProposal::load(
+    let error = cairn_core::storage_settings::BackupProposal::load(
         &orch,
         json!({"destination": multiline}),
         storage.digest(),
@@ -2462,7 +2563,7 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
         serde_json::from_value(facts.clone()).unwrap();
     forged.summary = "Only a label change".into();
     assert!(
-        crate::storage_settings::BackupProposal::from_facts(&orch, &forged)
+        cairn_core::storage_settings::BackupProposal::from_facts(&orch, &forged)
             .await
             .is_err()
     );
@@ -2619,7 +2720,7 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
     ] {
         let mut candidate = wire.clone();
         *candidate.pointer_mut(pointer).unwrap() = reduced_value;
-        let draft = crate::storage_settings::BackupProposal::load(
+        let draft = cairn_core::storage_settings::BackupProposal::load(
             &orch,
             json!({"destination": candidate}),
             current.digest(),
@@ -2631,7 +2732,7 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
     }
     let mut renamed = wire;
     renamed["label"] = json!("Renamed drive");
-    let plain = crate::storage_settings::BackupProposal::load(
+    let plain = cairn_core::storage_settings::BackupProposal::load(
         &orch,
         json!({"destination": renamed}),
         current.digest(),
@@ -2640,7 +2741,7 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
     .unwrap();
     assert_eq!(plain.act_type(), None);
     assert_eq!(plain.floor(), VerificationLevel::OperatorCredential);
-    let removal = crate::storage_settings::BackupProposal::load(
+    let removal = cairn_core::storage_settings::BackupProposal::load(
         &orch,
         json!({"destinationRemove": "test-drive"}),
         current.digest(),
@@ -2728,7 +2829,7 @@ async fn assert_gate(
     outcome: &str,
     satisfied: bool,
 ) {
-    use crate::execution::gates::vocabulary::{GateContext, GateOutcome, GateVocabulary};
+    use cairn_core::execution::gates::vocabulary::{GateContext, GateOutcome, GateVocabulary};
     let clause = std::collections::BTreeMap::from([
         ("fact".into(), json!("request")),
         ("request".into(), json!(request.uri)),
@@ -2942,7 +3043,7 @@ async fn identical_bare_rebuild_refiling_preserves_original_commit_after_main_ad
 
 #[tokio::test]
 async fn consumer_failure_secrets_are_scrubbed_before_outbox_and_request_report_persistence() {
-    use crate::security::{
+    use cairn_core::security::{
         registry as secrets, SecretCategory, SecretId, SecretMaterial, REDACTED,
     };
     const SECRET: &str = "request-test-Zx91Qw82Lm-secret-value";
@@ -3291,9 +3392,9 @@ async fn explicit_refresh_replaces_actor_facts_without_join_and_invalidates_old_
 
 mod production_lift_drain {
     use super::*;
-    use crate::fleet::lift_drain::LiftDrainConsumer;
     use cairn_config::drain::{DrainOwner, LiftApplication};
     use cairn_config::fleet::{RemoteExecutorConfig, RemotePlatform};
+    use cairn_core::internal::fleet::lift_drain::LiftDrainConsumer;
 
     const URI: &str = "cairn://executors/machine-a";
     const ID: &str = "machine-id";
@@ -3328,7 +3429,7 @@ mod production_lift_drain {
         let orch = fixture().await;
         let consumer = LiftDrainConsumer::new();
         orch.operator_requests.register(consumer.clone()).unwrap();
-        crate::fleet::management::mutate_fleet(&orch, |config| {
+        cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
             config
                 .remote_executors
                 .insert(ID.into(), remote("machine-a"));
@@ -3411,7 +3512,7 @@ mod production_lift_drain {
             .register(LiftDrainConsumer::new())
             .unwrap();
         let (principal, appearance) = operator();
-        crate::fleet::management::mutate_fleet(&orch, |config| {
+        cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
             config
                 .remote_executors
                 .insert(ID.into(), remote("machine-a"));
@@ -3427,7 +3528,7 @@ mod production_lift_drain {
             .drains
             .records(ID)[0]
             .generation;
-        crate::fleet::management::mutate_fleet(&orch, |config| {
+        cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
             config.drains.clear_own_operator(ID, &principal, lifted)?;
             config
                 .drains
@@ -3438,9 +3539,14 @@ mod production_lift_drain {
         let stale_facts = card.facts.as_ref().unwrap().version;
         let refreshed = refresh(&orch, &card.id).await.unwrap().unwrap();
         assert_ne!(refreshed.facts.as_ref().unwrap().version, stale_facts);
-        let actor =
-            crate::fleet::management::ProvenOperator::from_appearance(appearance.clone()).unwrap();
-        crate::fleet::management::settle_moot_lift_requests(&orch, ID, lifted, &actor).await;
+        let actor = cairn_core::internal::fleet::management::ProvenOperator::from_appearance(
+            appearance.clone(),
+        )
+        .unwrap();
+        cairn_core::internal::fleet::management::settle_moot_lift_requests(
+            &orch, ID, lifted, &actor,
+        )
+        .await;
         assert_eq!(state(&orch, &card.id).await.state, RequestState::Open);
         assert!(decline_at_facts(
             &orch,
@@ -3503,7 +3609,7 @@ mod production_lift_drain {
             "generation",
             "revision",
         ] {
-            let mut forged = context.clone();
+            let mut forged = ForgedContext::from(&context, consumer.clone());
             match field {
                 "event" => forged.event_id = "no-acceptance".into(),
                 "claim" => forged.claim_id = "another-claim".into(),
@@ -3522,7 +3628,10 @@ mod production_lift_drain {
                 "revision" => forged.acceptance.drain.as_mut().unwrap().machine_revision += 1,
                 _ => unreachable!(),
             }
-            assert!(consumer.dispatch(&orch, &forged).await.is_err(), "{field}");
+            assert!(
+                consumer.dispatch(&orch, &forged.context()).await.is_err(),
+                "{field}"
+            );
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "{field}");
             assert_eq!(
                 state(&orch, &card.id).await.state,
@@ -3649,7 +3758,7 @@ mod fenced_command_acceptance {
         let filed = store::file_request_from_issue(
             &orch.db.local,
             &store::NormalizedRequest {
-                workspace_id: crate::authorization::WORKSPACE_ID.into(),
+                workspace_id: cairn_core::authorization::WORKSPACE_ID.into(),
                 kind: RequestKind::FencedCommand,
                 target: Some(encoded.clone()),
                 target_identity: act.executor_id.clone(),
@@ -3689,8 +3798,8 @@ mod fenced_command_acceptance {
 
     #[tokio::test]
     async fn issue_resolution_edge_survives_reopen_before_request_reconciliation() {
-        use crate::issues::crud;
-        use crate::transitions::Resolution;
+        use cairn_core::issues::crud;
+        use cairn_core::transitions::Resolution;
 
         let orch = fixture().await;
         let db = &orch.db.local;
@@ -3767,9 +3876,9 @@ mod fenced_command_acceptance {
             )
             .await
             .unwrap();
-        crate::node_scratch::owner::open_for_owner(
+        cairn_core::internal::node_scratch::owner::open_for_owner(
             &orch.db.local,
-            &crate::node_scratch::owner::ScratchOwner {
+            &cairn_core::internal::node_scratch::owner::ScratchOwner {
                 job_id: "job".into(),
                 uri: "cairn://p/project/1/1/builder".into(),
                 project_id: "project".into(),
@@ -3828,13 +3937,14 @@ mod fenced_command_acceptance {
         let attempt = accepted.attempts[0].id.clone();
         let open = second_card(&orch, &accepted, &act).await;
 
-        crate::issues::crud::delete_db(db, "issue", &orch.anon_device_manager.device_id())
+        cairn_core::issues::crud::delete_db(db, "issue", &orch.anon_device_manager.device_id())
             .await
             .unwrap();
 
         for _ in 0..2 {
             let pending =
-                crate::operator_requests::resolution::reconcile_pending(&orch, "project").await;
+                cairn_core::operator_requests::resolution::reconcile_pending(&orch, "project")
+                    .await;
             assert_eq!(pending.reclaim_deferred, None, "maintenance reclaims");
             assert!(!pending.defers_scratch_of("cairn://p/project/1/1/builder"));
         }
@@ -3876,7 +3986,7 @@ mod fenced_command_acceptance {
         .unwrap();
 
         let pending =
-            crate::operator_requests::resolution::reconcile_pending(&orch, "project").await;
+            cairn_core::operator_requests::resolution::reconcile_pending(&orch, "project").await;
         assert_eq!(
             pending.reclaim_deferred, None,
             "the held acceptance's pin protects its commit; the open card has none"
@@ -3893,7 +4003,7 @@ mod fenced_command_acceptance {
         .await
         .unwrap();
         let pending =
-            crate::operator_requests::resolution::reconcile_pending(&orch, "project").await;
+            cairn_core::operator_requests::resolution::reconcile_pending(&orch, "project").await;
         assert!(
             pending.reclaim_deferred.is_some(),
             "a legacy acceptance may still need its commit pinned"
@@ -3941,16 +4051,19 @@ mod fenced_command_acceptance {
             .await
             .unwrap();
 
-        let scratch_owner = crate::node_scratch::owner::ScratchOwner {
+        let scratch_owner = cairn_core::internal::node_scratch::owner::ScratchOwner {
             job_id: "job".into(),
             uri: format!("{issue_uri}/1/builder"),
             project_id: "project".into(),
             thread_id: None,
             issue_id: Some("issue".into()),
         };
-        let scratch = crate::node_scratch::owner::open_for_owner(&orch.db.local, &scratch_owner)
-            .await
-            .unwrap();
+        let scratch = cairn_core::internal::node_scratch::owner::open_for_owner(
+            &orch.db.local,
+            &scratch_owner,
+        )
+        .await
+        .unwrap();
         let (retained, _) = filed_with(&orch, issue_act.clone()).await;
         let retained = accept_as(
             &orch,
@@ -4030,20 +4143,23 @@ mod fenced_command_acceptance {
                 .count(),
             1,
         );
-        crate::node_scratch::lifecycle::close_for_issue(&orch, "issue").await;
-        assert!(
-            crate::node_scratch::owner::open_by_uri(&orch.db.local, &scratch_owner.uri)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let replacement =
-            crate::node_scratch::owner::open_for_owner(&orch.db.local, &scratch_owner)
-                .await
-                .unwrap();
+        cairn_core::internal::node_scratch::lifecycle::close_for_issue(&orch, "issue").await;
+        assert!(cairn_core::internal::node_scratch::owner::open_by_uri(
+            &orch.db.local,
+            &scratch_owner.uri
+        )
+        .await
+        .unwrap()
+        .is_none());
+        let replacement = cairn_core::internal::node_scratch::owner::open_for_owner(
+            &orch.db.local,
+            &scratch_owner,
+        )
+        .await
+        .unwrap();
         assert_ne!(replacement.id, scratch.id);
         assert!(
-            crate::node_scratch::owner::load(&orch.db.local, &scratch.id)
+            cairn_core::internal::node_scratch::owner::load(&orch.db.local, &scratch.id)
                 .await
                 .unwrap()
                 .unwrap()
@@ -4056,12 +4172,12 @@ mod fenced_command_acceptance {
             .unwrap();
         {
             let db = &orch.db.local;
-            let _guard = crate::issues::crud::lock_resolution(db, "issue").await;
-            crate::issues::crud::resolve_recording(
+            let _guard = cairn_core::issues::crud::lock_resolution(db, "issue").await;
+            cairn_core::issues::crud::resolve_recording(
                 db,
                 orch.services.clock.as_ref(),
                 "issue",
-                crate::transitions::Resolution::Closed,
+                cairn_core::transitions::Resolution::Closed,
                 None,
                 &orch.anon_device_manager.device_id(),
             )
@@ -4105,22 +4221,25 @@ mod fenced_command_acceptance {
         )
         .await
         .unwrap());
-        crate::issues::crud::unresolve(&orch.db.local, orch.services.clock.as_ref(), "issue")
+        cairn_core::issues::crud::unresolve(&orch.db.local, orch.services.clock.as_ref(), "issue")
             .await
             .unwrap();
-        crate::node_scratch::lifecycle::close_ended(&orch).await;
+        cairn_core::internal::node_scratch::lifecycle::close_ended(&orch).await;
         assert!(
-            crate::node_scratch::owner::load(&orch.db.local, &scratch.id)
+            cairn_core::internal::node_scratch::owner::load(&orch.db.local, &scratch.id)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert_eq!(
-            crate::node_scratch::owner::open_by_uri(&orch.db.local, &scratch_owner.uri)
-                .await
-                .unwrap()
-                .unwrap()
-                .id,
+            cairn_core::internal::node_scratch::owner::open_by_uri(
+                &orch.db.local,
+                &scratch_owner.uri
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
             replacement.id
         );
     }
@@ -4475,7 +4594,7 @@ mod raw_act_recovery {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config,
-            crate::surface_testing::surface_ports(),
+            cairn_core::surface_testing::surface_ports(),
         )
         .build();
         let consumer = FencedCommandConsumer::new();
@@ -4699,8 +4818,8 @@ mod raw_act_recovery {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_relaunch_waits_on_a_running_act_and_parks_the_next_until_released() {
-        use crate::rebuilds::consumer::tests::{fixture_on, launched};
         use cairn_config::fleet::COLOCATED_EXECUTOR_ID as HERE;
+        use cairn_core::rebuilds::consumer::{rebuild_id, testing::fixture_on};
         use std::time::Duration;
 
         let (orch, card, attempt) = started_on(HERE).await;
@@ -4714,7 +4833,17 @@ mod raw_act_recovery {
         assert_eq!(execution["since_ms"], REPORTED_START_MS);
 
         let rebuild = fixture_on(orch.clone());
-        let (_, id) = launched(&rebuild).await;
+        let filed = file(
+            &orch,
+            &callback("run"),
+            input(RequestKind::Rebuild, None, "verify the landed fix"),
+        )
+        .await
+        .unwrap()
+        .request;
+        let accepted = accept_card(&orch, &filed).await.unwrap();
+        delivery::drain_once(&orch).await.unwrap();
+        let id = rebuild_id(&accepted.attempts.last().unwrap().acceptance.attempt_id);
         let acting = get(&orch, &card.id).await.unwrap().unwrap();
         assert_eq!(acting.state, RequestState::Acting, "{acting:#?}");
         rebuild.append(
@@ -4831,7 +4960,7 @@ mod raw_act_recovery {
                     Arc::new(DbState::new(Arc::new(local), search)),
                     Arc::new(TestServicesBuilder::new().build()),
                     root,
-                    crate::surface_testing::surface_ports(),
+                    cairn_core::surface_testing::surface_ports(),
                 )
                 .build();
                 let consumer = FencedCommandConsumer::new();
@@ -5036,7 +5165,7 @@ mod raw_act_recovery {
             .unwrap();
         assert!(detail.contains("the command started"), "{detail}");
         assert!(!detail.contains("nothing ran"), "{detail}");
-        let told = crate::operator_requests::wait::render_outcome(&settled);
+        let told = cairn_core::operator_requests::wait::render_outcome(&settled);
         assert!(
             told.contains("whether the command ran is unknown"),
             "{told}"
@@ -5049,7 +5178,7 @@ mod raw_act_recovery {
     #[tokio::test]
     async fn shutdown_result_waits_for_account_and_settles_with_teardown() {
         for result_first in [true, false] {
-            let executor_id = crate::fleet::desktop_executor();
+            let executor_id = cairn_core::internal::fleet::desktop_executor();
             let (orch, card, attempt) = started_on(executor_id).await;
             orch.fleet.begin_runner_shutdown();
             let (orch, consumer) = restart(orch).await;
@@ -5216,7 +5345,7 @@ mod raw_act_recovery {
 
     #[tokio::test]
     async fn colocated_recovery_deadline_survives_restart_and_protects_a_live_cell() {
-        let executor_id = crate::fleet::desktop_executor();
+        let executor_id = cairn_core::internal::fleet::desktop_executor();
         for (live, fail_write) in [(false, false), (true, false), (false, true)] {
             let (orch, card, attempt) = started_on(executor_id).await;
             let (orch, consumer) = restart(orch).await;
@@ -5344,7 +5473,7 @@ mod restart_carry {
             db,
             Arc::new(TestServicesBuilder::new().build()),
             config,
-            crate::surface_testing::surface_ports(),
+            cairn_core::surface_testing::surface_ports(),
         )
         .boot_at(chrono::Utc::now().timestamp())
         .build();
@@ -5776,10 +5905,10 @@ mod restart_carry {
 mod chain_processor {
     use super::fenced_command_acceptance::{accept_as, act, device_owner, filed_with};
     use super::*;
-    use crate::publications::StartRequest;
     use cairn_common::requests::{
         DeclaredAct, DeclaredLands, DeclaredPublish, DeclaredThen, FencedCommandAct, ThenList,
     };
+    use cairn_core::publications::StartRequest;
 
     fn bump() -> FencedCommandAct {
         bump_then(ThenList(vec![DeclaredThen::Rebuild]))
@@ -6515,8 +6644,8 @@ mod secret_slot_supply {
     const AUDIENCE: &str = "http://s3.bglab.lan:9000";
 
     async fn installed() -> Orchestrator {
-        crate::config::secrets::mock_keychain::install();
-        crate::security::secret_store::open_for_test();
+        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         let orch = fixture().await;
         orch.operator_requests
             .register(Arc::new(secret_slot::SecretSlotConsumer))
@@ -6603,7 +6732,7 @@ mod secret_slot_supply {
     #[tokio::test]
     async fn a_timestamp_supplies_nothing_while_this_macs_key_is_active() {
         use super::security_key_acceptance::scope as key_scope;
-        use crate::security::security_key_acts::test_mac_key::TestMacKey;
+        use cairn_core::security::security_key_acts::test_mac_key::TestMacKey;
         let orch = installed().await;
         let name = "s3.mac-held";
         let filed = file_slot(&orch, name, false).await;
@@ -6613,10 +6742,10 @@ mod secret_slot_supply {
             .await;
         assert_eq!(
             supply(&orch, &filed.request, SECRET).await.unwrap_err(),
-            crate::security::local_verification::MAC_KEY_ACTIVE_REFUSAL
+            cairn_core::security::local_verification::MAC_KEY_ACTIVE_REFUSAL
         );
         assert!(
-            crate::security::broker::slot::stored(&SlotScope::Workspace, name)
+            cairn_core::security::broker::slot::stored(&SlotScope::Workspace, name)
                 .unwrap()
                 .is_none()
         );
@@ -6626,7 +6755,7 @@ mod secret_slot_supply {
     }
 
     fn stored(name: &str) -> cairn_secret_store::SlotMeta {
-        crate::security::broker::slot::stored(&SlotScope::Workspace, name)
+        cairn_core::security::broker::slot::stored(&SlotScope::Workspace, name)
             .unwrap()
             .unwrap()
     }
@@ -6635,8 +6764,7 @@ mod secret_slot_supply {
         let machine = cairn_common::identity::PrincipalRef::Machine {
             device_id: "test".into(),
         };
-        crate::security::broker::slot::store_fields(
-            &SlotScope::Workspace,
+        store_fields(
             name,
             "bglab S3",
             Some(&HttpOrigin::parse(AUDIENCE).unwrap()),
@@ -6652,15 +6780,14 @@ mod secret_slot_supply {
                 ("accessKeyId".into(), Zeroizing::new(ACCESS.into())),
                 ("secretAccessKey".into(), Zeroizing::new(secret.into())),
             ],
-        )
-        .unwrap();
+        );
     }
 
     async fn bound_audience(
         orch: &Orchestrator,
         row: &cairn_db::storage::secret_slots::SecretSlotRow,
     ) -> Option<HttpOrigin> {
-        let grant = crate::authorization::get_grant(&orch.db.local, &row.grant_id)
+        let grant = cairn_core::authorization::get_grant(&orch.db.local, &row.grant_id)
             .await
             .unwrap()
             .unwrap();
@@ -6683,7 +6810,7 @@ mod secret_slot_supply {
         consumer: SlotConsumer,
         audience: &str,
     ) -> Result<String, String> {
-        crate::security::broker::slot::resolve(
+        cairn_core::security::broker::slot::resolve(
             &orch.db.local,
             &SlotScope::Workspace,
             name,
@@ -6708,7 +6835,7 @@ mod secret_slot_supply {
         use super::security_key_acceptance::{
             desktop, enroll, fido, proof_attempts, scope as key_scope, Authenticator,
         };
-        use crate::security::security_key_acts::{PresentedProof, Signer};
+        use cairn_core::security::security_key_acts::{PresentedProof, Signer};
         use cairn_db::storage::security_key_ceremonies::CeremonyId;
         use cairn_db::storage::security_key_effect_claims::{self as claims, ClaimOutcome};
         use sha2::{Digest, Sha256};
@@ -6749,10 +6876,11 @@ mod secret_slot_supply {
         let untouched = |orch: &Orchestrator| {
             let db = orch.db.local.clone();
             async move {
-                let stored = crate::security::broker::slot::stored(&SlotScope::Workspace, name);
+                let stored =
+                    cairn_core::security::broker::slot::stored(&SlotScope::Workspace, name);
                 let row = cairn_db::storage::secret_slots::get_slot(
                     &db,
-                    crate::authorization::WORKSPACE_ID,
+                    cairn_core::authorization::WORKSPACE_ID,
                     &SlotScope::Workspace,
                     name,
                 )
@@ -6808,7 +6936,7 @@ mod secret_slot_supply {
         assert_eq!(stored(name).generation, 1, "the store was written");
         let unbound = cairn_db::storage::secret_slots::get_slot(
             &orch.db.local,
-            crate::authorization::WORKSPACE_ID,
+            cairn_core::authorization::WORKSPACE_ID,
             &SlotScope::Workspace,
             name,
         )
@@ -6898,7 +7026,7 @@ mod secret_slot_supply {
         );
         let row = cairn_db::storage::secret_slots::get_slot(
             &orch.db.local,
-            crate::authorization::WORKSPACE_ID,
+            cairn_core::authorization::WORKSPACE_ID,
             &SlotScope::Workspace,
             name,
         )
@@ -6919,7 +7047,7 @@ mod secret_slot_supply {
                 .unwrap(),
             SECRET
         );
-        let refusal = crate::security::broker::slot::refusal(name);
+        let refusal = cairn_core::security::broker::slot::refusal(name);
         let mcp = SlotConsumer::McpServer {
             canonical_name: "linear".into(),
             fingerprint: cairn_packs::server_config::fingerprint_mcp_config(
@@ -6954,7 +7082,7 @@ mod secret_slot_supply {
         assert!(wait::render_outcome(&replaced).contains("generation 2"));
         let rotated = cairn_db::storage::secret_slots::get_slot(
             &orch.db.local,
-            crate::authorization::WORKSPACE_ID,
+            cairn_core::authorization::WORKSPACE_ID,
             &SlotScope::Workspace,
             name,
         )
@@ -6963,7 +7091,7 @@ mod secret_slot_supply {
         .unwrap();
         assert_eq!(rotated.slot_ref, row.slot_ref);
         assert_eq!(stored(name).generation, 2);
-        let old = crate::authorization::get_grant(&orch.db.local, &row.grant_id)
+        let old = cairn_core::authorization::get_grant(&orch.db.local, &row.grant_id)
             .await
             .unwrap()
             .unwrap();
@@ -7035,7 +7163,7 @@ mod secret_slot_supply {
         b.unwrap();
         let row = cairn_db::storage::secret_slots::get_slot(
             &orch.db.local,
-            crate::authorization::WORKSPACE_ID,
+            cairn_core::authorization::WORKSPACE_ID,
             &SlotScope::Workspace,
             name,
         )
@@ -7068,14 +7196,14 @@ mod secret_slot_supply {
         let done = supply(&orch, &filed.request, SECRET).await.unwrap();
         let row = cairn_db::storage::secret_slots::get_slot(
             &orch.db.local,
-            crate::authorization::WORKSPACE_ID,
+            cairn_core::authorization::WORKSPACE_ID,
             &SlotScope::Workspace,
             name,
         )
         .await
         .unwrap()
         .unwrap();
-        assert!(crate::authorization::revoke_grant(
+        assert!(cairn_core::authorization::revoke_grant(
             &orch.db.local,
             &row.grant_id,
             Some("operator")
@@ -7100,7 +7228,7 @@ mod secret_slot_supply {
         );
     }
 
-    fn local_server(script: &str) -> crate::config::mcp_servers::McpServerConfig {
+    fn local_server(script: &str) -> cairn_core::config::mcp_servers::McpServerConfig {
         serde_json::from_value(json!({
             "command": "sh",
             "args": ["-c", script],
@@ -7113,7 +7241,7 @@ mod secret_slot_supply {
     async fn a_local_mcp_consumer_shows_what_it_runs_and_binds_only_that_configuration() {
         let orch = installed().await;
         let script = "cd ~/linear-mcp\nexec ./server.sh --stdio";
-        crate::config::mcp_servers::upsert_workspace_mcp_server(
+        cairn_core::config::mcp_servers::upsert_workspace_mcp_server(
             &orch.config_dir,
             "linear",
             &local_server(script),
@@ -7180,7 +7308,7 @@ mod secret_slot_supply {
             }
         };
         let edited = "exec ./other.sh";
-        crate::config::mcp_servers::upsert_workspace_mcp_server(
+        cairn_core::config::mcp_servers::upsert_workspace_mcp_server(
             &orch.config_dir,
             "linear",
             &local_server(edited),
@@ -7193,7 +7321,7 @@ mod secret_slot_supply {
         assert!(changes
             .iter()
             .any(|change| change.field == materiality::FactField::SlotMcp));
-        crate::config::mcp_servers::upsert_workspace_mcp_server(
+        cairn_core::config::mcp_servers::upsert_workspace_mcp_server(
             &orch.config_dir,
             "linear",
             &local_server(script),
@@ -7206,15 +7334,15 @@ mod secret_slot_supply {
             "{outcome:?}"
         );
 
-        let resolve = |authored: crate::config::mcp_servers::McpServerConfig| {
+        let resolve = |authored: cairn_core::config::mcp_servers::McpServerConfig| {
             let orch = orch.clone();
             async move {
-                crate::security::broker::slot::resolve(
+                cairn_core::security::broker::slot::resolve(
                     &orch.db.local,
                     &SlotScope::Workspace,
                     "linear.api",
                     &["token".to_string()],
-                    crate::security::broker::slot::mcp_consumer("linear", &authored),
+                    cairn_core::security::broker::slot::mcp_consumer("linear", &authored),
                     None,
                     None,
                     "test",
@@ -7349,7 +7477,7 @@ mod secret_slot_supply {
         name: &str,
         audience: &str,
     ) -> Result<String, String> {
-        crate::security::broker::slot::resolve_in(
+        cairn_core::security::broker::slot::resolve_in(
             store,
             &orch.db.local,
             &SlotScope::Workspace,
@@ -7380,7 +7508,7 @@ mod secret_slot_supply {
         let filed = file_slot(&orch, name, false).await;
         supply(&orch, &filed.request, SECRET).await.unwrap();
         let store = Watched {
-            inner: crate::security::secret_store::backend().unwrap(),
+            inner: cairn_core::security::secret_store::backend().unwrap(),
             unseals: Default::default(),
             locked: Default::default(),
             pause: Default::default(),
@@ -7390,7 +7518,7 @@ mod secret_slot_supply {
             use_through(&store, &orch, name, elsewhere)
                 .await
                 .unwrap_err(),
-            crate::security::broker::slot::refusal(name)
+            cairn_core::security::broker::slot::refusal(name)
         );
         assert_eq!(store.unseals.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -7419,7 +7547,7 @@ mod secret_slot_supply {
     impl Watched {
         fn over_process_store() -> Arc<Self> {
             Arc::new(Self {
-                inner: crate::security::secret_store::backend().unwrap(),
+                inner: cairn_core::security::secret_store::backend().unwrap(),
                 unseals: Default::default(),
                 locked: Default::default(),
                 pause: Default::default(),
@@ -7496,13 +7624,13 @@ mod secret_slot_supply {
         .unwrap();
     }
 
-    use crate::security::broker::slot::storage_use::{
-        ArchiveSigner, Clock, StorageCause, StorageUse, WindowPolicy,
-    };
-    use crate::security::broker::slot::SlotS3Binding;
     use cairn_common::authorization::{
         PresignRecipient, SlotUseEnded, SlotUsePhase, SlotUseRecord, StorageUsePurpose,
     };
+    use cairn_core::security::broker::slot::storage_use::{
+        ArchiveSigner, Clock, StorageCause, StorageUse, WindowPolicy,
+    };
+    use cairn_core::security::broker::slot::SlotS3Binding;
 
     async fn binding_in(
         orch: &Orchestrator,
@@ -7512,8 +7640,8 @@ mod secret_slot_supply {
         path_style: bool,
     ) -> Arc<SlotS3Binding> {
         Arc::new(
-            crate::security::broker::slot::s3_binding_in(
-                crate::security::broker::slot::StoreSource::Fixed(store.clone()),
+            cairn_core::security::broker::slot::s3_binding_in(
+                cairn_core::security::broker::slot::StoreSource::Fixed(store.clone()),
                 orch.db.local.clone(),
                 &cairn_config::storage::CredentialSlotRef {
                     slot: name.into(),
@@ -7754,14 +7882,14 @@ mod secret_slot_supply {
     async fn revoke_slot(orch: &Orchestrator, name: &str) {
         let row = cairn_db::storage::secret_slots::get_slot(
             &orch.db.local,
-            crate::authorization::WORKSPACE_ID,
+            cairn_core::authorization::WORKSPACE_ID,
             &SlotScope::Workspace,
             name,
         )
         .await
         .unwrap()
         .unwrap();
-        assert!(crate::authorization::revoke_grant(
+        assert!(cairn_core::authorization::revoke_grant(
             &orch.db.local,
             &row.grant_id,
             Some("operator")
@@ -7844,7 +7972,7 @@ mod secret_slot_supply {
             &[("accessKeyId", AWS_ACCESS), ("secretAccessKey", AWS_SECRET)],
         )
         .await;
-        crate::log_capture::capture_log(BROKER_LOG);
+        cairn_core::log_capture::capture_log(BROKER_LOG);
         let store = Watched::over_process_store();
         let path_style = binding_in(&orch, &store, name, None, true).await;
         let hosted = binding_in(&orch, &store, name, None, false).await;
@@ -7858,9 +7986,9 @@ mod secret_slot_supply {
             .locked
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let before = journal_rows(&orch).await;
-        let refused = Some(SignerError::Denied(crate::security::broker::slot::refusal(
-            name,
-        )));
+        let refused = Some(SignerError::Denied(
+            cairn_core::security::broker::slot::refusal(name),
+        ));
         let presigner = presigning(&path_style);
         let hosted_presigner = presigning(&hosted);
         for (session, presigner, url) in [
@@ -7907,7 +8035,7 @@ mod secret_slot_supply {
         assert_eq!(drain.sign_request(&elsewhere).await.err(), refused);
         assert_eq!(store.unseal_count(), unseals);
         assert_eq!(journal_rows(&orch).await, before);
-        let logged = crate::log_capture::captured_log(BROKER_LOG);
+        let logged = cairn_core::log_capture::captured_log(BROKER_LOG);
         assert!(
             logged
                 .iter()
@@ -7935,9 +8063,9 @@ mod secret_slot_supply {
         let binding = binding_for(&orch, &store, name).await;
         let check = checking(&binding);
         let presigner = presigning(&binding);
-        let refused = Some(SignerError::Denied(crate::security::broker::slot::refusal(
-            name,
-        )));
+        let refused = Some(SignerError::Denied(
+            cairn_core::security::broker::slot::refusal(name),
+        ));
         let minute = std::time::Duration::from_secs(60);
         for url in [
             format!("{AUDIENCE}/other-bucket/key"),
@@ -8093,7 +8221,7 @@ mod secret_slot_supply {
             cairn_storage::s3::S3Options::default(),
         )
         .unwrap();
-        let store = Arc::new(crate::buckets::BucketBlobStore::s3(
+        let store = Arc::new(cairn_core::buckets::BucketBlobStore::s3(
             urls,
             "tenant/buckets/",
             binding,
@@ -8105,10 +8233,10 @@ mod secret_slot_supply {
              VALUES('bucket','project','thread','data',1000,'{\"supersededBlobRetentionDays\":1}','internal','{}','{}','request',1)",
         )
         .await;
-        let actor = crate::buckets::BucketActor::from_request(&orch, &callback("thread-run"))
+        let actor = cairn_core::buckets::BucketActor::from_request(&orch, &callback("thread-run"))
             .await
             .unwrap();
-        let service = crate::buckets::BucketService::new(&orch, store);
+        let service = cairn_core::buckets::BucketService::new(&orch, store);
         let grant = service
             .begin_upload(
                 &actor,
@@ -8121,7 +8249,7 @@ mod secret_slot_supply {
             )
             .await
             .unwrap();
-        let crate::buckets::Transfer::Presigned { method, url } = &grant.transfer else {
+        let cairn_core::buckets::Transfer::Presigned { method, url } = &grant.transfer else {
             panic!("expected a presigned PUT, got {:?}", grant.transfer);
         };
         assert_eq!(*method, "PUT");
@@ -8159,7 +8287,7 @@ mod secret_slot_supply {
             .transfer_ticket(
                 &actor,
                 &grant.upload_id,
-                crate::buckets::TicketTarget::Upload {
+                cairn_core::buckets::TicketTarget::Upload {
                     upload_id: grant.upload_id.clone(),
                 },
                 grant.transfer,
@@ -8176,15 +8304,15 @@ mod secret_slot_supply {
             format!("/cairn/tenant/buckets/staging/{}", grant.upload_id)
         );
         let mut scrubbed = redeemed.as_str().to_string();
-        crate::security::Sanitizer::exact().text_in_place(&mut scrubbed);
+        cairn_core::security::Sanitizer::exact().text_in_place(&mut scrubbed);
         assert_ne!(
             scrubbed,
             redeemed.as_str(),
             "the registry holds the signature"
         );
-        let delivered = crate::security::ObservedSafe::observe_delivering(
-            json!({"method": "PUT", "url": crate::security::GRANT_DELIVERY_SLOT}).to_string(),
-            crate::security::DeliveredGrant::new(redeemed.clone()),
+        let delivered = cairn_core::security::ObservedSafe::observe_delivering(
+            json!({"method": "PUT", "url": cairn_core::security::GRANT_DELIVERY_SLOT}).to_string(),
+            cairn_core::security::DeliveredGrant::new(redeemed.clone()),
         )
         .unwrap()
         .into_inner();
@@ -8204,13 +8332,13 @@ mod secret_slot_supply {
                 .sign_request(&request)
                 .await
                 .err(),
-            Some(SignerError::Denied(crate::security::broker::slot::refusal(
-                never
-            )))
+            Some(SignerError::Denied(
+                cairn_core::security::broker::slot::refusal(never)
+            ))
         );
         let name = "s3.mcp-bound";
         let server = "bglab-s3";
-        crate::config::mcp_servers::upsert_workspace_mcp_server(
+        cairn_core::config::mcp_servers::upsert_workspace_mcp_server(
             &orch.config_dir,
             server,
             &remote_server(name, AUDIENCE),
@@ -8235,9 +8363,9 @@ mod secret_slot_supply {
                 .sign_request(&request)
                 .await
                 .err(),
-            Some(SignerError::Denied(crate::security::broker::slot::refusal(
-                name
-            )))
+            Some(SignerError::Denied(
+                cairn_core::security::broker::slot::refusal(name)
+            ))
         );
         assert_eq!(store.unseal_count(), 0);
     }
@@ -8320,8 +8448,8 @@ mod secret_slot_supply {
 
     #[tokio::test]
     async fn a_presigned_url_is_scrubbed_while_it_lives() {
-        use crate::security::broker::slot::presigned;
-        use crate::security::registry::registry;
+        use cairn_core::security::broker::slot::presigned;
+        use cairn_core::security::registry::registry;
         use cairn_storage::signing::SignerError;
         let orch = installed().await;
         let name = "s3.presigned";
@@ -8361,7 +8489,11 @@ mod secret_slot_supply {
                 .1
                 .into_owned()
         };
-        let scrubbed = |text: &str| crate::security::Sanitizer::exact().text(text).into_owned();
+        let scrubbed = |text: &str| {
+            cairn_core::security::Sanitizer::exact()
+                .text(text)
+                .into_owned()
+        };
         for url in &urls {
             let text = url.expose().unwrap().to_string();
             assert!(!scrubbed(&text).contains(&signature(url)), "{text}");
@@ -8425,9 +8557,9 @@ mod secret_slot_supply {
                 .sign_request(&request)
                 .await
                 .err(),
-            Some(SignerError::Denied(crate::security::broker::slot::refusal(
-                missing
-            )))
+            Some(SignerError::Denied(
+                cairn_core::security::broker::slot::refusal(missing)
+            ))
         );
         assert_eq!(store.unseal_count(), unseals);
     }
@@ -8657,7 +8789,7 @@ mod secret_slot_supply {
             StorageUsePurpose::ArchiveDrain,
             StorageCause::orchestrator("concurrency-test"),
             policy(5),
-            crate::security::broker::slot::storage_use::wall_clock(),
+            cairn_core::security::broker::slot::storage_use::wall_clock(),
         );
         let tasks: Vec<_> = (0..32)
             .map(|task| {
@@ -8788,9 +8920,9 @@ mod secret_slot_supply {
             drain.sign_request(&put_object(key, 1)).await.unwrap();
         }
         revoke_slot(&orch, name).await;
-        let refused = Some(SignerError::Denied(crate::security::broker::slot::refusal(
-            name,
-        )));
+        let refused = Some(SignerError::Denied(
+            cairn_core::security::broker::slot::refusal(name),
+        ));
         assert_eq!(drain.sign_request(&put_object("c", 1)).await.err(), refused);
         let uses = storage_uses(&orch, name).await;
         let shape: Vec<_> = uses
@@ -8841,9 +8973,9 @@ mod secret_slot_supply {
         rotate(&orch, name, "rotated-secret-key-for-mid-window").await;
         assert_eq!(
             pass.sign_request(&put_object("c", 1)).await.err(),
-            Some(SignerError::Denied(crate::security::broker::slot::refusal(
-                name
-            )))
+            Some(SignerError::Denied(
+                cairn_core::security::broker::slot::refusal(name)
+            ))
         );
         let uses = storage_uses(&orch, name).await;
         assert!(uses.iter().all(|row| row.outcome == "allowed_by_grant"));
@@ -9040,7 +9172,7 @@ mod secret_slot_supply {
             StorageUsePurpose::ArchiveDrain,
             StorageCause::orchestrator("cancel-test"),
             policy(3),
-            crate::security::broker::slot::storage_use::wall_clock(),
+            cairn_core::security::broker::slot::storage_use::wall_clock(),
         );
         drain.sign_request(&put_object("first", 1)).await.unwrap();
         let mut cancelled = 0;
@@ -9274,8 +9406,8 @@ mod secret_slot_supply {
         .await;
         let store = Watched::over_process_store();
         let binding = Arc::new(
-            crate::security::broker::slot::s3_binding_in(
-                crate::security::broker::slot::StoreSource::Fixed(store.clone()),
+            cairn_core::security::broker::slot::s3_binding_in(
+                cairn_core::security::broker::slot::StoreSource::Fixed(store.clone()),
                 orch.db.local.clone(),
                 &cairn_config::storage::CredentialSlotRef {
                     slot: name.into(),
@@ -9302,7 +9434,7 @@ mod secret_slot_supply {
             MockS3::small_part_options(),
         )
         .unwrap();
-        let mut ctx = crate::backup::JobContext::with_backend(
+        let mut ctx = cairn_core::backup::JobContext::with_backend(
             &orch,
             Arc::new(s3_backend.clone()),
             &cairn_config::storage::destination_from_json(serde_json::json!({
@@ -9316,7 +9448,7 @@ mod secret_slot_supply {
         )
         .await
         .unwrap();
-        ctx.signed = Some(crate::backup::SignedContext {
+        ctx.signed = Some(cairn_core::backup::SignedContext {
             s3: s3_backend,
             binding,
             session: tick,
@@ -9352,7 +9484,7 @@ mod secret_slot_supply {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_drain_pass_journals_two_rows_however_many_requests() {
-        use crate::startup::SignedArchive;
+        use cairn_core::startup::SignedArchive;
         use cairn_core_base::archival::remote::RemoteArchive;
         use cairn_core_base::archival::remote_migration::{run_migration_pass, MigrateBudget};
         use cairn_core_base::storage::content_store::{content_hash, ContentStore};
@@ -9375,8 +9507,8 @@ mod secret_slot_supply {
         .await;
         let store = Watched::over_process_store();
         let binding = Arc::new(
-            crate::security::broker::slot::s3_binding_in(
-                crate::security::broker::slot::StoreSource::Fixed(store.clone()),
+            cairn_core::security::broker::slot::s3_binding_in(
+                cairn_core::security::broker::slot::StoreSource::Fixed(store.clone()),
                 orch.db.local.clone(),
                 &cairn_config::storage::CredentialSlotRef {
                     slot: name.into(),
@@ -9482,7 +9614,7 @@ mod secret_slot_supply {
 
     const LINEAR_TOKEN: &str = "lin_api_wJalrXUtnFEMIK7MDENGbPxRfiCY";
 
-    fn slot_server(slot: &str, script: &str) -> crate::config::mcp_servers::McpServerConfig {
+    fn slot_server(slot: &str, script: &str) -> cairn_core::config::mcp_servers::McpServerConfig {
         serde_json::from_value(json!({
             "command": "sh",
             "args": ["-c", script],
@@ -9491,7 +9623,7 @@ mod secret_slot_supply {
         .unwrap()
     }
 
-    fn remote_server(slot: &str, url: &str) -> crate::config::mcp_servers::McpServerConfig {
+    fn remote_server(slot: &str, url: &str) -> cairn_core::config::mcp_servers::McpServerConfig {
         serde_json::from_value(json!({
             "type": "http",
             "url": url,
@@ -9504,11 +9636,15 @@ mod secret_slot_supply {
         orch: &Orchestrator,
         slot: &str,
         server: &str,
-        config: &crate::config::mcp_servers::McpServerConfig,
+        config: &cairn_core::config::mcp_servers::McpServerConfig,
     ) {
-        crate::config::mcp_servers::upsert_workspace_mcp_server(&orch.config_dir, server, config)
-            .unwrap();
-        let audience = crate::security::broker::slot::mcp_audience(config).unwrap();
+        cairn_core::config::mcp_servers::upsert_workspace_mcp_server(
+            &orch.config_dir,
+            server,
+            config,
+        )
+        .unwrap();
+        let audience = cairn_core::security::broker::slot::mcp_audience(config).unwrap();
         let mut spec = json!({"name": slot, "label": "Linear",
             "fields": [{"name": "token", "label": "API token"}],
             "consumer": {"kind": "mcp_server", "server": server}});
@@ -9559,11 +9695,11 @@ mod secret_slot_supply {
     fn readiness(
         orch: &Orchestrator,
         server: &str,
-        config: &crate::config::mcp_servers::McpServerConfig,
+        config: &cairn_core::config::mcp_servers::McpServerConfig,
         store: Option<Arc<dyn cairn_secret_store::SecretBackend>>,
-    ) -> Result<Vec<String>, crate::config::mcp_servers::NotReady> {
-        let store = store.unwrap_or_else(|| crate::security::secret_store::backend().unwrap());
-        crate::security::broker::slot::readiness_in(
+    ) -> Result<Vec<String>, cairn_core::config::mcp_servers::NotReady> {
+        let store = store.unwrap_or_else(|| cairn_core::security::secret_store::backend().unwrap());
+        cairn_core::security::broker::slot::readiness_in(
             Ok(store),
             Some(orch.db.local.clone()),
             server,
@@ -9576,17 +9712,17 @@ mod secret_slot_supply {
         orch: &Orchestrator,
         slot: &str,
         server: &str,
-        config: &crate::config::mcp_servers::McpServerConfig,
+        config: &cairn_core::config::mcp_servers::McpServerConfig,
     ) -> Result<String, String> {
-        crate::security::broker::slot::resolve_in(
+        cairn_core::security::broker::slot::resolve_in(
             store,
             &orch.db.local,
             &SlotScope::Workspace,
             slot,
             &["token".to_string()],
             &[],
-            crate::security::broker::slot::mcp_consumer(server, config),
-            crate::security::broker::slot::mcp_audience(config).unwrap(),
+            cairn_core::security::broker::slot::mcp_consumer(server, config),
+            cairn_core::security::broker::slot::mcp_audience(config).unwrap(),
             None,
             "test",
         )
@@ -9599,16 +9735,16 @@ mod secret_slot_supply {
         orch: &Orchestrator,
         slot: &str,
         server: &str,
-        config: &crate::config::mcp_servers::McpServerConfig,
+        config: &cairn_core::config::mcp_servers::McpServerConfig,
     ) -> Result<String, String> {
-        let store = crate::security::secret_store::backend().unwrap();
+        let store = cairn_core::security::secret_store::backend().unwrap();
         connect_in(&*store, orch, slot, server, config).await
     }
 
-    fn slot_refused(slot: &str) -> crate::config::mcp_servers::NotReady {
-        crate::config::mcp_servers::NotReady::SlotRefused {
+    fn slot_refused(slot: &str) -> cairn_core::config::mcp_servers::NotReady {
+        cairn_core::config::mcp_servers::NotReady::SlotRefused {
             slot: slot.to_string(),
-            error: crate::security::broker::slot::refusal(slot),
+            error: cairn_core::security::broker::slot::refusal(slot),
         }
     }
 
@@ -9638,7 +9774,7 @@ mod secret_slot_supply {
             );
             assert_eq!(
                 connect(&orch, slot, server, config).await.unwrap_err(),
-                crate::security::broker::slot::refusal(slot)
+                cairn_core::security::broker::slot::refusal(slot)
             );
         }
 
@@ -9668,7 +9804,7 @@ mod secret_slot_supply {
         assert_eq!(readiness(&orch, "linear", &local, None), Ok(Vec::new()));
         let grant = cairn_db::storage::secret_slots::get_slot(
             &orch.db.local,
-            crate::authorization::WORKSPACE_ID,
+            cairn_core::authorization::WORKSPACE_ID,
             &SlotScope::Workspace,
             slot,
         )
@@ -9677,7 +9813,7 @@ mod secret_slot_supply {
         .unwrap()
         .grant_id;
         assert!(
-            crate::authorization::revoke_grant(&orch.db.local, &grant, Some("operator"))
+            cairn_core::authorization::revoke_grant(&orch.db.local, &grant, Some("operator"))
                 .await
                 .unwrap()
         );
@@ -9692,8 +9828,7 @@ mod secret_slot_supply {
         let machine = cairn_common::identity::PrincipalRef::Machine {
             device_id: "test".into(),
         };
-        crate::security::broker::slot::store_fields(
-            &SlotScope::Workspace,
+        store_fields(
             slot,
             "Linear",
             None,
@@ -9709,15 +9844,14 @@ mod secret_slot_supply {
                 "token".into(),
                 Zeroizing::new("lin_api_crashedEXAMPLE".into()),
             )],
-        )
-        .unwrap();
+        );
         assert_eq!(
             readiness(&orch, "linear", &local, None),
             Err(slot_refused(slot))
         );
         assert_eq!(
             connect(&orch, slot, "linear", &local).await.unwrap_err(),
-            crate::security::broker::slot::refusal(slot)
+            cairn_core::security::broker::slot::refusal(slot)
         );
         assert!(secret_slot::filled(&orch, &SlotScope::Workspace, slot)
             .await
@@ -9733,7 +9867,7 @@ mod secret_slot_supply {
         let local = slot_server(slot, "exec ./server.sh --stdio");
         bind_slot(&orch, slot, "linear", &local).await;
         let store = Arc::new(Watched {
-            inner: crate::security::secret_store::backend().unwrap(),
+            inner: cairn_core::security::secret_store::backend().unwrap(),
             unseals: Default::default(),
             locked: Default::default(),
             pause: Default::default(),
@@ -9758,7 +9892,7 @@ mod secret_slot_supply {
             .unwrap_err();
         assert_eq!(
             granted,
-            crate::config::mcp_servers::NotReady::CredentialUnavailable { error: use_path }
+            cairn_core::config::mcp_servers::NotReady::CredentialUnavailable { error: use_path }
         );
         assert_eq!(store.unseals.load(Ordering::SeqCst), 0);
     }
@@ -9816,9 +9950,10 @@ mod secret_slot_supply {
         }
     }
 
-    fn settings_operator() -> OperatorOrigin {
+    async fn settings_operator() -> OperatorOrigin {
         let (principal, appearance) = operator();
-        InvokeAuthority::new()
+        invoke_authority()
+            .await
             .operator_origin(principal, appearance)
             .unwrap()
     }
@@ -9828,7 +9963,8 @@ mod secret_slot_supply {
         bucket: &str,
         origin: &str,
     ) -> Result<secret_slot::storage_settings::SettingsCredential, String> {
-        secret_slot::storage_settings::request(orch, &settings_operator(), bucket, origin).await
+        secret_slot::storage_settings::request(orch, &settings_operator().await, bucket, origin)
+            .await
     }
 
     async fn requested(
@@ -9880,7 +10016,7 @@ mod secret_slot_supply {
         assert_eq!(grants(&orch).await, before + 1);
         let row = cairn_db::storage::secret_slots::get_slot(
             &orch.db.local,
-            crate::authorization::WORKSPACE_ID,
+            cairn_core::authorization::WORKSPACE_ID,
             &SlotScope::Workspace,
             &name,
         )
@@ -9889,7 +10025,7 @@ mod secret_slot_supply {
         .unwrap();
         assert_eq!(row.requester_run_id, "");
         assert_eq!(stored(&name).provenance.requester, Some(principal));
-        let grant = crate::authorization::get_grant(&orch.db.local, &row.grant_id)
+        let grant = cairn_core::authorization::get_grant(&orch.db.local, &row.grant_id)
             .await
             .unwrap()
             .unwrap();
@@ -9911,8 +10047,8 @@ mod secret_slot_supply {
                 }
             ]
         );
-        let crate::object_storage::EligibleSlots::Ready(slots) =
-            crate::object_storage::eligible_backend_slots(&orch.db.local, Some(AUDIENCE))
+        let cairn_core::object_storage::EligibleSlots::Ready(slots) =
+            cairn_core::object_storage::eligible_backend_slots(&orch.db.local, Some(AUDIENCE))
                 .await
                 .unwrap()
         else {
@@ -9959,7 +10095,7 @@ mod secret_slot_supply {
         }
         assert_eq!(grants(&orch).await, before);
         assert!(
-            crate::security::broker::slot::stored(&SlotScope::Workspace, &name)
+            cairn_core::security::broker::slot::stored(&SlotScope::Workspace, &name)
                 .unwrap()
                 .is_none()
         );
@@ -10028,7 +10164,7 @@ mod secret_slot_supply {
                 requirements: Default::default(),
             }
         };
-        let operator = settings_operator();
+        let operator = settings_operator().await;
         let refused = file_from_storage_settings(
             &orch,
             &operator,
@@ -10185,7 +10321,22 @@ mod outcome_delivery {
         );
     }
 
-    use crate::runs::durable_suspend::{self, AbandonCause, Condition};
+    use cairn_core::runs::durable_suspend::{self, AbandonCause, Condition};
+
+    async fn abandon_job_waits_for_test(
+        orch: &Orchestrator,
+        db: &LocalDb,
+        job_id: &str,
+        cause: AbandonCause,
+    ) -> Result<usize, String> {
+        let mut abandoned = 0;
+        for wait in durable_suspend::active_waits_for_job(db, job_id).await? {
+            if durable_suspend::abandon(orch, db, &wait, cause).await? {
+                abandoned += 1;
+            }
+        }
+        Ok(abandoned)
+    }
 
     async fn park(orch: &Orchestrator, filed: &FiledOperatorRequest, state: &str) {
         for statement in [
@@ -10225,7 +10376,7 @@ mod outcome_delivery {
     }
 
     async fn abandon(orch: &Orchestrator, cause: AbandonCause) -> usize {
-        durable_suspend::abandon_job_waits_for_test(orch, &orch.db.local, "job", cause)
+        abandon_job_waits_for_test(orch, &orch.db.local, "job", cause)
             .await
             .unwrap()
     }
@@ -10270,7 +10421,7 @@ mod outcome_delivery {
 
     #[tokio::test]
     async fn a_not_started_command_tells_a_parked_call_and_another_filer_once() {
-        use crate::fleet::OperatorActStanding;
+        use cairn_core::internal::fleet::OperatorActStanding;
         let orch = fixture().await;
         let _consumer = register(&orch, RequestKind::Rebuild);
         home(&orch, "run").await;
@@ -10337,7 +10488,7 @@ mod outcome_delivery {
 
     #[tokio::test]
     async fn not_started_delivery_is_owned_and_never_doubles_an_outcome() {
-        use crate::fleet::OperatorActStanding;
+        use cairn_core::internal::fleet::OperatorActStanding;
         let standing = || OperatorActStanding::Waiting {
             since_ms: Some(0),
             wait: None,
@@ -10750,15 +10901,15 @@ mod security_key_acceptance {
     use super::fenced_command_acceptance::{act, card_document, device_owner, filed_with};
     use super::restart_carry::{machine_back, remeasured, restart};
     use super::*;
-    use crate::security::local_verification::MAC_KEY_ACTIVE_REFUSAL;
-    use crate::security::security_key_acts::test_mac_key::TestMacKey;
-    use crate::security::security_key_acts::{
-        IssuedChallenge, PresentedProof, Signer, DESKTOP_OPERATOR_CREDENTIAL_REF,
-    };
     use cairn_common::identity::SignedCoverage;
     use cairn_common::requests::materiality::FactField;
     use cairn_common::security_key::{
         ActAssertion, ActChallenge, Assertion, Attachment, Protocol, PublicKey, RP_ID,
+    };
+    use cairn_core::security::local_verification::MAC_KEY_ACTIVE_REFUSAL;
+    use cairn_core::security::security_key_acts::test_mac_key::TestMacKey;
+    use cairn_core::security::security_key_acts::{
+        IssuedChallenge, PresentedProof, Signer, DESKTOP_OPERATOR_CREDENTIAL_REF,
     };
     use cairn_db::storage::security_key_ceremonies::{
         self as ceremonies, CeremonyId, CeremonyState,
@@ -11387,11 +11538,11 @@ mod security_key_acceptance {
 mod keyed_secret_store_acts {
     use super::security_key_acceptance::{desktop, enroll, scope as key_scope, Authenticator};
     use super::*;
-    use crate::security::secret_store_escrow::{
+    use cairn_common::security_key::{ActAssertion, ActChallenge};
+    use cairn_core::security::secret_store_escrow::{
         self as escrow, KeyApproval, KeyedAct, RestoreRequest,
     };
-    use crate::security::security_key_acts::{PresentedProof, Signer};
-    use cairn_common::security_key::{ActAssertion, ActChallenge};
+    use cairn_core::security::security_key_acts::{PresentedProof, Signer};
     use cairn_db::storage::secret_store_events;
     use cairn_db::storage::security_key_ceremonies::CeremonyId;
     use cairn_db::storage::security_key_effect_claims::{self as claims, ClaimOutcome};
@@ -11590,8 +11741,8 @@ mod keyed_secret_store_acts {
 async fn ordinary_scratch_grant_waits_for_resolution_and_refuses_a_resolved_issue() {
     let orch = fixture().await;
     let db = &orch.db.local;
-    let guard = crate::issues::crud::lock_resolution(db, "issue").await;
-    let grant = crate::node_scratch::grant_for_job(&orch, db, "job");
+    let guard = cairn_core::issues::crud::lock_resolution(db, "issue").await;
+    let grant = cairn_core::internal::node_scratch::grant_for_job(&orch, db, "job");
     tokio::pin!(grant);
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(100), &mut grant)
@@ -11604,7 +11755,7 @@ async fn ordinary_scratch_grant_waits_for_resolution_and_refuses_a_resolved_issu
     assert_eq!(resolved.scratch.issue_id.as_deref(), Some("issue"));
 
     sql(&orch, "UPDATE issues SET status='done' WHERE id='issue'").await;
-    let error = crate::node_scratch::grant_for_job(&orch, db, "job")
+    let error = cairn_core::internal::node_scratch::grant_for_job(&orch, db, "job")
         .await
         .unwrap_err();
     assert!(error.contains("closed with its owner"), "{error}");
@@ -11653,7 +11804,7 @@ fn invoke_appearance(
 
 #[tokio::test]
 async fn only_an_operator_origin_files_and_only_an_adopt() {
-    let authority = InvokeAuthority::new();
+    let authority = invoke_authority().await;
     let machine = PrincipalRef::Machine {
         device_id: "test-device".into(),
     };
@@ -11736,7 +11887,7 @@ async fn only_an_operator_origin_files_and_only_an_adopt() {
         act: ContributionAct::Update,
         project_id: "project".into(),
         execution_id: "execution".into(),
-        contribution: crate::models::ContributionTarget {
+        contribution: cairn_core::models::ContributionTarget {
             contribution_id: "c".into(),
             upstream_full_name: "jundot/omlx".into(),
             pr_number: 5780,

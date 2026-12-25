@@ -61,7 +61,8 @@ pub mod repl;
 pub mod report_resolution;
 pub mod resolution_cleanups;
 pub(crate) mod review_rounds;
-pub(crate) mod review_verdict_delivery;
+#[doc(hidden)]
+pub mod review_verdict_delivery;
 pub mod review_verdicts;
 pub mod scheduler;
 pub mod seeding;

@@ -1696,22 +1696,6 @@ pub async fn abandon_job_waits_for_operator_compact(
     Ok(abandoned)
 }
 
-#[cfg(test)]
-pub(crate) async fn abandon_job_waits_for_test(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    job_id: &str,
-    cause: AbandonCause,
-) -> Result<usize, String> {
-    let mut abandoned = 0;
-    for wait in active_waits_for_job(db, job_id).await? {
-        if abandon(orch, db, &wait, cause).await? {
-            abandoned += 1;
-        }
-    }
-    Ok(abandoned)
-}
-
 #[doc(hidden)]
 pub async fn abandon(
     orch: &Orchestrator,
@@ -1964,7 +1948,11 @@ pub fn is_abandonment(resolution: Option<&str>) -> bool {
         == Some(ABANDONED_OUTCOME)
 }
 
-async fn active_waits_for_job(db: &LocalDb, job_id: &str) -> Result<Vec<SuspendedCall>, String> {
+#[doc(hidden)]
+pub async fn active_waits_for_job(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<Vec<SuspendedCall>, String> {
     let job_id = job_id.to_string();
     db.read(|c| {
         let job_id = job_id.clone();
@@ -3796,7 +3784,8 @@ pub async fn pending_run_batch_wait(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn pending_operator_request_waits(
+#[doc(hidden)]
+pub async fn pending_operator_request_waits(
     db: &LocalDb,
     request_id: &str,
 ) -> Result<Vec<Record>, String> {

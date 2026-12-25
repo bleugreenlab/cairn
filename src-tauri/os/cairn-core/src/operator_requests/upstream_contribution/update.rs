@@ -723,7 +723,8 @@ async fn still_approved(
     .map_err(|why| format!("{why} Nothing was pushed."))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
 pub mod recheck_pause {
     use std::collections::HashMap;
     use std::sync::{Arc, LazyLock, Mutex};
@@ -804,7 +805,7 @@ pub(crate) async fn recheck(
         let now = edits(orch, &written, filing, &repo, &pr).await?;
         edits_stand(accepted, &now).map_err(|why| format!("{why}; {again}"))?;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     recheck_pause::reached(&filing.execution_id).await;
     if accepted.new_head.is_some() {
         still_approved(orch, filing, accepted).await?;
@@ -812,7 +813,8 @@ pub(crate) async fn recheck(
     Ok(())
 }
 
-pub(crate) async fn dispatch(
+#[doc(hidden)]
+pub async fn dispatch(
     orch: &Orchestrator,
     acceptance: &RequestAcceptance,
     filing: &Filing,

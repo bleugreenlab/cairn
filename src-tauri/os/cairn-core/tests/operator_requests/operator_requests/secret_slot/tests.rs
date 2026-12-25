@@ -1,5 +1,6 @@
-use super::*;
 use cairn_common::secret_slot::SlotScope;
+use cairn_common::secret_slot::{SecretSlotPresence, SlotConsumerSpec};
+use cairn_core::operator_requests::secret_slot::*;
 
 fn presence() -> SecretSlotPresence {
     SecretSlotPresence {

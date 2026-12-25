@@ -1,12 +1,14 @@
-pub(crate) mod adopt;
+#[doc(hidden)]
+pub mod adopt;
 pub(crate) mod comment;
 pub(crate) mod dependency;
 #[doc(hidden)]
 pub mod open;
-pub(crate) mod parked;
+pub mod parked;
 pub(crate) mod prose;
 pub mod supply;
-pub(crate) mod update;
+#[doc(hidden)]
+pub mod update;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,7 +33,8 @@ use cairn_core_base::storage::LocalDb;
 pub use crate::models::contribution_filing::KIND;
 pub const ACTOR: &str = "github.contribution";
 
-pub(crate) const CREDENTIAL: &str = "operator git credential via checkout config, remote origin";
+#[doc(hidden)]
+pub const CREDENTIAL: &str = "operator git credential via checkout config, remote origin";
 
 pub(crate) const CREDENTIAL_CARD: &str =
     "this Mac's git credential for origin (account not verified by Cairn)";
@@ -44,7 +47,8 @@ const NOT_STEWARD: &str = "upstream_contribution is filed only by the job of an 
 use crate::models::contribution_filing as stored;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Filing {
+#[doc(hidden)]
+pub struct Filing {
     pub act: ContributionAct,
     pub project_id: String,
     pub execution_id: String,
@@ -71,7 +75,8 @@ impl Filing {
     }
 }
 
-pub(crate) fn encode(filing: &Filing) -> Result<String, String> {
+#[doc(hidden)]
+pub fn encode(filing: &Filing) -> Result<String, String> {
     stored::encode(&filing.stored())
 }
 
@@ -79,7 +84,8 @@ pub(crate) fn decode_any(target: Option<&str>) -> Result<stored::ContributionFil
     stored::decode(target)
 }
 
-pub(crate) fn decode(target: Option<&str>) -> Result<Filing, String> {
+#[doc(hidden)]
+pub fn decode(target: Option<&str>) -> Result<Filing, String> {
     let filing = stored::decode(target)?;
     match (filing.act, filing.contribution) {
         (
@@ -102,7 +108,8 @@ pub(crate) fn coalescing_key(filing: &Filing) -> String {
     stored::coalescing_key(&filing.stored())
 }
 
-pub(crate) async fn file_adopt(
+#[doc(hidden)]
+pub async fn file_adopt(
     orch: &Orchestrator,
     filer: super::Filer<'_>,
     contribution: &ContributionTarget,
@@ -579,7 +586,8 @@ pub(crate) fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-pub(crate) fn frozen(
+#[doc(hidden)]
+pub fn frozen(
     acceptance: &RequestAcceptance,
 ) -> Result<(Filing, &UpstreamContributionAct), String> {
     if acceptance.kind != RequestKind::UpstreamContribution || acceptance.actor_id != ACTOR {
@@ -806,7 +814,8 @@ impl RequestConsumer for UpstreamContributionConsumer {
     }
 }
 
-pub(crate) fn settled(
+#[doc(hidden)]
+pub fn settled(
     outcome: cairn_common::requests::RequestAttemptOutcome,
     document: Value,
 ) -> ConsumerReport {

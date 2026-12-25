@@ -318,7 +318,3 @@ async fn project_scope(orch: &Orchestrator, project_id: &str) -> Option<(String,
     .ok()?;
     Some((project_key, repository))
 }
-
-#[cfg(test)]
-#[path = "read_alternative_tests.rs"]
-mod tests;

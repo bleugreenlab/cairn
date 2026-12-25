@@ -1,5 +1,3 @@
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::TestingFleetInternal2 as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -11,10 +9,10 @@ use cairn_exec::node_scratch::{self as replica, Replicas, ScratchTransport};
 
 use super::fenced_command_acceptance::{accept_as, act, device_owner, filed_with};
 use super::*;
-use crate::execution::teardown::{cleanup_issue_jobs, TeardownReason, TeardownScope};
-use crate::issues::status::{resolve_terminal, StopFailure};
-use crate::node_scratch::owner::{self, ScratchOwner};
-use crate::transitions::Resolution;
+use cairn_core::execution::teardown::{cleanup_issue_jobs, TeardownReason, TeardownScope};
+use cairn_core::internal::node_scratch::owner::{self, ScratchOwner};
+use cairn_core::issues::status::{resolve_terminal, StopFailure};
+use cairn_core::transitions::Resolution;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project};
 use fenced_command::consumer::ScratchRefusal;
 
@@ -92,8 +90,10 @@ async fn queued() -> Queued {
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let app = axum::Router::new()
-        .nest_service("/scratch", crate::node_scratch::plane::router(orch.clone()));
+    let app = axum::Router::new().nest_service(
+        "/scratch",
+        cairn_core::internal::node_scratch::plane::router(orch.clone()),
+    );
     cairn_common::task::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let machine = |id: &'static str, writer: &'static str| {
         let (token, _) = orch
@@ -417,16 +417,21 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
         q.commit_exists(),
         "the accepted commit survives reclamation"
     );
-    crate::node_scratch::lifecycle::close_ended(&q.orch).await;
+    cairn_core::internal::node_scratch::lifecycle::close_ended(&q.orch).await;
     assert!(q.scratch_row().await.unwrap().closed_at.is_none());
     q.assert_still_owed().await;
     assert_eq!(q.retained_notices().await, 1, "one continuation notice");
     q.replay_owner_notice("run_retained", "queue", "withdraw it before")
         .await;
 
-    crate::operator_requests::resolution::mark_granted(&q.orch, &q.attempt.id, &q.claim, now())
-        .await
-        .unwrap();
+    cairn_core::operator_requests::resolution::mark_granted(
+        &q.orch,
+        &q.attempt.id,
+        &q.claim,
+        now(),
+    )
+    .await
+    .unwrap();
 
     q.resolve(Resolution::Closed, TeardownReason::Discarded)
         .await;
@@ -527,7 +532,7 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
 
     assert_eq!(q.maintain().await, 1, "the settled act's root is removed");
     assert!(!q.commit_exists(), "and its commit is reclaimed");
-    crate::node_scratch::lifecycle::close_ended(&q.orch).await;
+    cairn_core::internal::node_scratch::lifecycle::close_ended(&q.orch).await;
     assert!(
         q.scratch_row()
             .await
@@ -755,7 +760,7 @@ async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval
     );
     let open = store::list_requests(
         &q.orch.db.local,
-        crate::authorization::WORKSPACE_ID,
+        cairn_core::authorization::WORKSPACE_ID,
         &cairn_common::requests::RequestFilter {
             status: Some(RequestState::Open),
             kind: Some(RequestKind::FencedCommand),
@@ -778,7 +783,7 @@ async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval
     assert!(blocked.unwrap_err().contains("terminal/vectors"));
     let cards = store::list_requests(
         &q.orch.db.local,
-        crate::authorization::WORKSPACE_ID,
+        cairn_core::authorization::WORKSPACE_ID,
         &cairn_common::requests::RequestFilter {
             kind: Some(RequestKind::FencedCommand),
             ..Default::default()
@@ -844,7 +849,7 @@ async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval
     let fresh = store::file_request_from_issue(
         &q.orch.db.local,
         &store::NormalizedRequest {
-            workspace_id: crate::authorization::WORKSPACE_ID.into(),
+            workspace_id: cairn_core::authorization::WORKSPACE_ID.into(),
             kind: RequestKind::FencedCommand,
             target: Some(encoded.clone()),
             target_identity: frozen.executor_id.clone(),

@@ -100,7 +100,8 @@ impl Orchestrator {
 }
 
 impl<'a> BucketService<'a> {
-    pub(crate) fn new(orch: &'a Orchestrator, store: Arc<BucketBlobStore>) -> Self {
+    #[doc(hidden)]
+    pub fn new(orch: &'a Orchestrator, store: Arc<BucketBlobStore>) -> Self {
         Self {
             orch,
             store,

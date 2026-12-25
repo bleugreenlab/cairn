@@ -316,7 +316,8 @@ fn contribution_withdrawal<'a>(
         .as_ref()
 }
 
-pub(crate) async fn hand_back(
+#[doc(hidden)]
+pub async fn hand_back(
     orch: &Orchestrator,
     run_id: &str,
     request_id: &str,
@@ -398,7 +399,8 @@ async fn hold_inline(
     }
 }
 
-pub(crate) async fn trigger(
+#[doc(hidden)]
+pub async fn trigger(
     orch: &Orchestrator,
     request_id: &str,
     contribution_id: Option<&str>,
@@ -591,7 +593,8 @@ pub(crate) fn render_withdrawal(uri: &str, withdrawal: &RequestWithdrawal) -> St
     ))
 }
 
-pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
+#[doc(hidden)]
+pub fn render_outcome(request: &OperatorRequest) -> String {
     with_timeout(render_outcome_body(request), request, false)
 }
 

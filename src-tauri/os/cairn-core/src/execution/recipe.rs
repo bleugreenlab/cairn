@@ -142,7 +142,8 @@ pub struct StartedRecipe {
     pub launch_adjustments: Vec<String>,
 }
 
-pub(crate) struct Launched {
+#[doc(hidden)]
+pub struct Launched {
     pub execution: Execution,
     pub superseded_execution_ids: Vec<String>,
     pub launch_adjustments: Vec<String>,
@@ -189,13 +190,15 @@ pub struct LaunchPlacement {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FilingCapture {
+#[doc(hidden)]
+pub enum FilingCapture {
     NoReply,
     Caller,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn start_recipe_execution_and_advance_attributed(
+#[doc(hidden)]
+pub async fn start_recipe_execution_and_advance_attributed(
     orch: &Orchestrator,
     issue_id: &str,
     recipe_id: Option<&str>,

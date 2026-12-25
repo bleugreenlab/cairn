@@ -214,7 +214,8 @@ pub(crate) fn target_identity(spec: &SecretSlotSpec) -> String {
 
 pub(crate) type Filled = crate::security::broker::slot::Admitted;
 
-pub(crate) async fn filled(
+#[doc(hidden)]
+pub async fn filled(
     orch: &Orchestrator,
     scope: &SlotScope,
     name: &str,
@@ -956,7 +957,8 @@ pub async fn supply(
 }
 
 // WHY: Do not include a value fingerprint: a hash of a low-entropy secret permits offline guessing.
-pub(crate) fn render_presence(presence: &SecretSlotPresence) -> String {
+#[doc(hidden)]
+pub fn render_presence(presence: &SecretSlotPresence) -> String {
     let set_at = chrono::DateTime::from_timestamp(presence.set_at, 0)
         .map(|at| {
             at.with_timezone(&chrono::Local)
@@ -1114,6 +1116,3 @@ impl super::registry::RequestConsumer for SecretSlotConsumer {
 }
 
 pub mod storage_settings;
-
-#[cfg(test)]
-mod tests;

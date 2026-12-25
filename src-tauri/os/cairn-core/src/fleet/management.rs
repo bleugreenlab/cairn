@@ -1238,7 +1238,8 @@ pub async fn set_operator_drain(
     Ok(drain_outcome(orch, &executor_id, before, remaining))
 }
 
-pub(crate) async fn settle_moot_lift_requests(
+#[doc(hidden)]
+pub async fn settle_moot_lift_requests(
     orch: &Orchestrator,
     executor_id: &str,
     generation: u64,

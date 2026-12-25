@@ -1162,7 +1162,8 @@ pub mod slot {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) fn stored(scope: &SlotScope, name: &str) -> Result<Option<SlotMeta>, String> {
+    #[doc(hidden)]
+    pub fn stored(scope: &SlotScope, name: &str) -> Result<Option<SlotMeta>, String> {
         store::lookup(&locator(scope, name)?).map_err(|error| error.to_string())
     }
 
@@ -1243,7 +1244,9 @@ pub mod slot {
         Denied(String),
     }
 
-    pub(crate) struct Admitted {
+    #[doc(hidden)]
+    #[non_exhaustive]
+    pub struct Admitted {
         pub meta: SlotMeta,
         pub row: secret_slots::SecretSlotRow,
         pub consumer: SlotConsumer,
@@ -1436,7 +1439,8 @@ pub mod slot {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn resolve_in(
+    #[doc(hidden)]
+    pub async fn resolve_in(
         backend: &dyn SecretBackend,
         db: &Arc<LocalDb>,
         scope: &SlotScope,
@@ -1535,9 +1539,10 @@ pub mod slot {
     const S3_SECRET_KEY: &str = "secretAccessKey";
     const S3_SESSION_TOKEN: &str = "sessionToken";
 
-    pub(crate) enum StoreSource {
+    #[doc(hidden)]
+    pub enum StoreSource {
         Global,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         Fixed(Arc<dyn SecretBackend>),
     }
 
@@ -1545,7 +1550,7 @@ pub mod slot {
         fn backend(&self) -> Result<Arc<dyn SecretBackend>, Unavailable> {
             match self {
                 Self::Global => store::backend(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-utils"))]
                 Self::Fixed(backend) => Ok(backend.clone()),
             }
         }
@@ -1561,7 +1566,8 @@ pub mod slot {
             .map(Arc::new)
     }
 
-    pub(crate) async fn s3_binding_in(
+    #[doc(hidden)]
+    pub async fn s3_binding_in(
         store: StoreSource,
         db: Arc<LocalDb>,
         credentials: &cairn_config::storage::CredentialSlotRef,
@@ -1780,7 +1786,8 @@ pub mod slot {
 
     pub mod storage_use;
 
-    pub(crate) mod presigned {
+    #[doc(hidden)]
+    pub mod presigned {
         use std::sync::Mutex;
         use std::time::{Duration, SystemTime};
 
@@ -1790,11 +1797,13 @@ pub mod slot {
         use crate::security::registry::{registry, SecretGuard};
         use crate::security::{SecretCategory, SecretId, SecretMaterial};
 
-        pub(crate) const GRACE: Duration = Duration::from_secs(60);
+        #[doc(hidden)]
+        pub const GRACE: Duration = Duration::from_secs(60);
 
         static HELD: Mutex<Vec<(SystemTime, SecretGuard<'static>)>> = Mutex::new(Vec::new());
 
-        pub(crate) fn id(scope: &SlotScope, name: &str) -> SecretId {
+        #[doc(hidden)]
+        pub fn id(scope: &SlotScope, name: &str) -> SecretId {
             SecretId::new(format!("s3-presigned:{}/{name}", scope.key()))
         }
 
@@ -1841,7 +1850,8 @@ pub mod slot {
             Ok(())
         }
 
-        pub(crate) fn prune(now: SystemTime) {
+        #[doc(hidden)]
+        pub fn prune(now: SystemTime) {
             HELD.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .retain(|(dead_at, _)| *dead_at > now);
@@ -1964,7 +1974,8 @@ pub mod slot {
         readiness_in(store::backend(), authority(), credential_key, authored)
     }
 
-    pub(crate) fn readiness_in(
+    #[doc(hidden)]
+    pub fn readiness_in(
         backend: Result<Arc<dyn SecretBackend>, Unavailable>,
         db: Option<Arc<LocalDb>>,
         credential_key: &str,

@@ -533,7 +533,8 @@ pub async fn issue_recovery_code_with_key(
     issue_recovery_code_with_key_on(orch, secret_store::sealed()?, replacing, key).await
 }
 
-pub(crate) async fn issue_recovery_code_with_key_on(
+#[doc(hidden)]
+pub async fn issue_recovery_code_with_key_on(
     orch: &Orchestrator,
     store: Arc<SealedFileStore>,
     replacing: Option<String>,
@@ -562,7 +563,8 @@ pub async fn reset_with_key(orch: &Orchestrator, key: KeyApproval<'_>) -> Result
     reset_with_key_on(orch, secret_store::sealed()?, key).await
 }
 
-pub(crate) async fn reset_with_key_on(
+#[doc(hidden)]
+pub async fn reset_with_key_on(
     orch: &Orchestrator,
     store: Arc<SealedFileStore>,
     key: KeyApproval<'_>,
@@ -580,7 +582,8 @@ pub async fn restore_with_key(
     restore_with_key_on(orch, store, request, key).await
 }
 
-pub(crate) async fn restore_with_key_on(
+#[doc(hidden)]
+pub async fn restore_with_key_on(
     orch: &Orchestrator,
     store: Arc<SealedFileStore>,
     request: RestoreRequest,

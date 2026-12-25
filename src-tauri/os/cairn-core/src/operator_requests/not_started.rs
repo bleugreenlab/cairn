@@ -63,7 +63,8 @@ pub(crate) fn notice(
     ))
 }
 
-pub(crate) fn spawn_tell(
+#[doc(hidden)]
+pub fn spawn_tell(
     orch: Orchestrator,
     request_id: String,
     attempt_id: String,
@@ -84,7 +85,8 @@ pub(crate) fn spawn_tell(
     })
 }
 
-pub(crate) async fn tell(
+#[doc(hidden)]
+pub async fn tell(
     orch: &Orchestrator,
     request_id: &str,
     attempt_id: &str,

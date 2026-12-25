@@ -165,7 +165,8 @@ impl JobContext {
         })
     }
 
-    pub(crate) fn for_pass(&self, id: i64) -> Option<Arc<Self>> {
+    #[doc(hidden)]
+    pub fn for_pass(&self, id: i64) -> Option<Arc<Self>> {
         let cause =
             self.cause()?
                 .clone()

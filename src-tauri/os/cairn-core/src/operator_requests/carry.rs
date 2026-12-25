@@ -14,7 +14,8 @@ use super::registry::{self, ActorFacts};
 use crate::orchestrator::Orchestrator;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Carry {
+#[doc(hidden)]
+pub enum Carry {
     Waiting(String),
     Carried(String),
     Reopened(String),
@@ -173,10 +174,8 @@ async fn settle_unstarted_for(
     Ok(why)
 }
 
-pub(crate) async fn evaluate(
-    orch: &Orchestrator,
-    attempt: &RequestAttempt,
-) -> Result<Carry, String> {
+#[doc(hidden)]
+pub async fn evaluate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<Carry, String> {
     candidate(orch, attempt)?;
     let accepted = &attempt.acceptance;
     let resolution =
@@ -353,7 +352,8 @@ pub(crate) async fn evaluate(
     Ok(Carry::Carried(carried.id))
 }
 
-pub(crate) async fn evaluate_gated(
+#[doc(hidden)]
+pub async fn evaluate_gated(
     orch: &Orchestrator,
     attempt: &RequestAttempt,
 ) -> Result<Carry, String> {
@@ -365,7 +365,8 @@ pub(crate) async fn evaluate_gated(
     evaluate(orch, &attempt).await
 }
 
-pub(crate) async fn sweep(orch: &Orchestrator) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn sweep(orch: &Orchestrator) -> Result<(), String> {
     let candidates = store::carry_candidates(&orch.db.local, orch.boot_at)
         .await
         .map_err(|error| error.to_string())?;

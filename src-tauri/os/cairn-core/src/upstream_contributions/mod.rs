@@ -1,7 +1,8 @@
 mod activity;
 pub mod cut;
 pub mod filing;
-pub(crate) mod github;
+#[doc(hidden)]
+pub mod github;
 pub mod ledger;
 pub mod poll;
 pub mod refresh;

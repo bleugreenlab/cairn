@@ -66,7 +66,8 @@ fn operator_act_request(act: &OperatorAct) -> CellRequest {
 
 // WHY: bash, not the login shell: agents write and test bash through `run`, and fish or zsh
 // would read it differently. The login shell supplies only the environment.
-pub(crate) const OPERATOR_ACT_INTERPRETER: &str = "/bin/bash";
+#[doc(hidden)]
+pub const OPERATOR_ACT_INTERPRETER: &str = "/bin/bash";
 
 fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBatch {
     let frozen = act.act();

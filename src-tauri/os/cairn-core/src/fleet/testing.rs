@@ -175,13 +175,28 @@ impl TestingFleetInternal for Fleet {
     }
 }
 
-#[cfg(test)]
-pub(crate) trait TestingFleetInternal2 {
+#[doc(hidden)]
+pub trait TestingFleetInternal2 {
+    fn advertise_containment_for_test(&self, id: &str);
     fn set_test_filing_floor(&self, id: &str, peer: cairn_common::executor_protocol::PeerProtocol);
 }
 
-#[cfg(test)]
 impl TestingFleetInternal2 for Fleet {
+    fn advertise_containment_for_test(&self, id: &str) {
+        let mut links = self.lock_connections();
+        let link = links.get_mut(id).expect("the executor is attached");
+        Arc::make_mut(&mut link.advertisement)
+            .capabilities
+            .containment = Some(cairn_common::executor_protocol::ContainmentObservations {
+            signed_in_accounts: Vec::new(),
+            executor_build_id: "build-10".into(),
+            boot_generation: "boot-2".into(),
+            platform: None,
+            current_fingerprints: Vec::new(),
+            observations: Vec::new(),
+        });
+    }
+
     fn set_test_filing_floor(&self, id: &str, peer: cairn_common::executor_protocol::PeerProtocol) {
         use cairn_common::executor_protocol::*;
         let mut links = self.lock_connections();

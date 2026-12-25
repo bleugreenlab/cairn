@@ -672,7 +672,8 @@ const MINT_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 
 // WHY: Runs on the orchestrator's own runtime, never a throwaway one, so the replay the sync starts
 // for the base's other children is not cancelled when this returns.
-pub(crate) fn bring_base_current_for_mint(
+#[doc(hidden)]
+pub fn bring_base_current_for_mint(
     orch: &Orchestrator,
     project_id: &str,
     base_branch: &str,

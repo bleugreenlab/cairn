@@ -12048,6 +12048,10 @@ pub struct LearnedResourceEstimate {
 /// process-local lifetimes: the object-channel requests, their headers and the
 /// relay's routes are the same. An older executor refuses those transfers on its
 /// own callback socket before the runner sees a request.
+///
+/// Operator request tests reach runner-side fleet helpers from their own test
+/// binary, so those helpers and one interpreter constant have wider Rust
+/// visibility. What a runner sends an executor of any age is unchanged.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

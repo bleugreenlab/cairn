@@ -4,9 +4,9 @@ use cairn_common::requests::{OperatorRequest, RequestState, SegmentAuthor, Segme
 
 use super::fenced_command_acceptance::{accept_as, device_owner};
 use super::*;
-use crate::models::{ForkSource, UpstreamCut};
-use crate::upstream_contributions::cut::{self, CutHead, OpenFiling};
-use crate::upstream_contributions::testing::Fork;
+use cairn_core::models::{ForkSource, UpstreamCut};
+use cairn_core::upstream_contributions::cut::{self, CutHead, OpenFiling};
+use cairn_core::upstream_contributions::testing::Fork;
 use cairn_core_base::jj::tests::git_stdout;
 
 const BRANCH: &str = "agent/project-1-builder-1";
@@ -91,7 +91,7 @@ esac
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::github::cli::testing::serve_pr_reads(&fork.upstream, script);
+    cairn_core::github::cli::testing::serve_pr_reads(&fork.upstream, script);
     dir
 }
 
@@ -101,9 +101,12 @@ async fn approved_cut() -> Option<Open> {
 
 async fn cut_with_config(config: &str) -> Option<Open> {
     let orch = fixture().await;
-    let fork =
-        crate::upstream_contributions::testing::fork_with_config(&orch, "project", Some(config))
-            .await?;
+    let fork = cairn_core::upstream_contributions::testing::fork_with_config(
+        &orch,
+        "project",
+        Some(config),
+    )
+    .await?;
     let github = serve_github(&fork);
     sql(
         &orch,
@@ -123,9 +126,9 @@ async fn cut_with_config(config: &str) -> Option<Open> {
         sources: vec![source.clone()],
         onto: None,
     };
-    use crate::models::{ExecutionSettings, RecipeDefinition};
+    use cairn_core::models::{ExecutionSettings, RecipeDefinition};
 
-    let yaml = include_str!("../../../../../packs/core/recipes/build.yaml");
+    let yaml = include_str!("../../../../../../packs/core/recipes/build.yaml");
     let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
         panic!("build must be a preset");
     };
@@ -133,8 +136,8 @@ async fn cut_with_config(config: &str) -> Option<Open> {
         .resolve(&preset.execution)
         .unwrap();
     let recipe = preset.compile(&settings, None).unwrap();
-    let mut snapshot = crate::models::ExecutionSnapshot::new(
-        crate::models::RecipeSnapshot {
+    let mut snapshot = cairn_core::models::ExecutionSnapshot::new(
+        cairn_core::models::RecipeSnapshot {
             id: recipe.id,
             name: recipe.name,
             description: recipe.description,
@@ -144,10 +147,10 @@ async fn cut_with_config(config: &str) -> Option<Open> {
         },
         Default::default(),
         Default::default(),
-        crate::models::TriggerContext {
+        cairn_core::models::TriggerContext {
             issue_id: Some("issue".to_string()),
             project_id: "project".to_string(),
-            trigger_type: crate::models::TriggerType::Manual,
+            trigger_type: cairn_core::models::TriggerType::Manual,
             event_payload: None,
             initiated_via: None,
         },
@@ -261,7 +264,7 @@ fn upstream_tip(fx: &Open) -> String {
     })
 }
 
-async fn file_open_on(fx: &Open, stack: Option<crate::models::StackBase>) -> OpenFiling {
+async fn file_open_on(fx: &Open, stack: Option<cairn_core::models::StackBase>) -> OpenFiling {
     let store = fx.fork.store.clone();
     let (cut_read, head) = (fx.cut.clone(), fx.head.clone());
     let upstream_tip = upstream_tip(fx);
@@ -327,14 +330,14 @@ async fn supply(
     appearance: &AppearanceSnapshot,
     text: &str,
 ) -> Result<OperatorRequest, String> {
-    crate::operator_requests::upstream_contribution::supply::supply_fields(
+    cairn_core::operator_requests::upstream_contribution::supply::supply_fields(
         &fx.orch,
-        crate::operator_requests::upstream_contribution::supply::SupplyInput {
+        cairn_core::operator_requests::upstream_contribution::supply::SupplyInput {
             request_id: card.id.clone(),
             revision: card.revision,
             facts_version: card.facts.as_ref().unwrap().version,
             fields: vec![
-                crate::operator_requests::upstream_contribution::supply::FieldInput {
+                cairn_core::operator_requests::upstream_contribution::supply::FieldInput {
                     name: "tldr".into(),
                     text: text.into(),
                 },
@@ -353,9 +356,9 @@ async fn choose(
     appearance: &AppearanceSnapshot,
     choice: cairn_common::requests::StackChoice,
 ) -> Result<OperatorRequest, String> {
-    crate::operator_requests::upstream_contribution::supply::choose_stacking(
+    cairn_core::operator_requests::upstream_contribution::supply::choose_stacking(
         &fx.orch,
-        crate::operator_requests::upstream_contribution::supply::StackingInput {
+        cairn_core::operator_requests::upstream_contribution::supply::StackingInput {
             request_id: card.id.clone(),
             revision: card.revision,
             facts_version: card.facts.as_ref().unwrap().version,
@@ -386,7 +389,7 @@ async fn contributions(fx: &Open) -> i64 {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn contribution_checks_are_filed_only_for_a_trusted_cut_at_its_head() {
-    use crate::config::library::{trust, ProjectTrust};
+    use cairn_core::config::library::{trust, ProjectTrust};
     use cairn_core_base::storage::RowExt;
 
     let config = format!(
@@ -427,7 +430,7 @@ async fn contribution_checks_are_filed_only_for_a_trusted_cut_at_its_head() {
         [("lint".into(), None), ("tests".into(), None)].into()
     );
 
-    use crate::operator_requests::upstream_contribution::open::{
+    use cairn_core::operator_requests::upstream_contribution::open::{
         contribution_input_hash, policy_snapshot, refuse_unready,
     };
     let db = &fx.orch.db.local;
@@ -458,7 +461,7 @@ async fn contribution_checks_are_filed_only_for_a_trusted_cut_at_its_head() {
         )
         .await
         .unwrap();
-        let refreshed = crate::operator_requests::refresh(&fx.orch, &initial.id)
+        let refreshed = cairn_core::operator_requests::refresh(&fx.orch, &initial.id)
             .await
             .unwrap()
             .unwrap();
@@ -544,7 +547,7 @@ async fn an_unavailable_step_is_rearmed_once_the_review_approves() {
         .unwrap();
     assert_eq!(step_status(&fx).await, "blocked", "no approval, no re-arm");
     let retry = cairn_workflow::pr_publish_attempts::validate_pr_publish_retry(
-        &crate::workflow_host::runtime(&fx.orch),
+        &cairn_core::internal::workflow_host::runtime(&fx.orch),
         "ar-open",
     )
     .await
@@ -602,7 +605,7 @@ async fn a_cuts_approval_rearms_its_unavailable_step_on_delivery() {
         .write(|conn| {
             let verdict = verdict.clone();
             Box::pin(async move {
-                crate::execution::review_verdict_delivery::record_conn(conn, &verdict).await
+                cairn_core::execution::review_verdict_delivery::record_conn(conn, &verdict).await
             })
         })
         .await
@@ -649,7 +652,7 @@ async fn a_filed_step_is_rearmed_when_its_request_ends_and_the_cut_files_again()
     )
     .await
     .unwrap();
-    crate::operator_requests::upstream_contribution::open::request_settled(
+    cairn_core::operator_requests::upstream_contribution::open::request_settled(
         &fx.orch,
         &reopened.id,
         cairn_db::storage::requests::SettlementOutcome::Declined,
@@ -728,7 +731,7 @@ impl Recorder {
     }
 }
 
-impl crate::operator_requests::upstream_contribution::parked::Replay for Recorder {
+impl cairn_core::operator_requests::upstream_contribution::parked::Replay for Recorder {
     async fn replay(
         &self,
         _orch: &Orchestrator,
@@ -745,8 +748,8 @@ impl crate::operator_requests::upstream_contribution::parked::Replay for Recorde
 }
 
 async fn waiting_card(fx: &Open) -> (OperatorRequest, String) {
-    use crate::models::{StackBase, StackEvidence};
     use cairn_common::requests::StackChoice;
+    use cairn_core::models::{StackBase, StackEvidence};
     approve(fx, &fx.head).await;
     let tip = upstream_tip(fx);
     sql(
@@ -799,8 +802,8 @@ async fn waiting_card(fx: &Open) -> (OperatorRequest, String) {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_parked_card_is_replayed_once_its_dependency_merges_and_shown_again_after_it_lands() {
-    use crate::operator_requests::upstream_contribution::parked;
     use cairn_common::requests::StackChoice;
+    use cairn_core::operator_requests::upstream_contribution::parked;
     use cairn_db::storage::upstream_contribution_open as records;
     let Some(fx) = approved_cut().await else {
         return;
@@ -830,7 +833,7 @@ async fn a_parked_card_is_replayed_once_its_dependency_merges_and_shown_again_af
         "a merge upstream has not fetched yet is waited for"
     );
     assert!(
-        crate::execution::contribution_branch::refuse_replay(db, "job", BRANCH)
+        cairn_core::execution::contribution_branch::refuse_replay(db, "job", BRANCH)
             .await
             .is_err()
     );
@@ -860,7 +863,7 @@ async fn a_parked_card_is_replayed_once_its_dependency_merges_and_shown_again_af
         vec![("job".to_string(), BRANCH.to_string())]
     );
     assert!(
-        crate::execution::contribution_branch::refuse_replay(db, "job", BRANCH)
+        cairn_core::execution::contribution_branch::refuse_replay(db, "job", BRANCH)
             .await
             .is_ok(),
         "the merged dependency releases the stacked branch to replay"
@@ -890,7 +893,7 @@ async fn a_parked_card_is_replayed_once_its_dependency_merges_and_shown_again_af
     assert!(records::waiting_stack_choices(db).await.unwrap().is_empty());
     assert!(records::stack_settled(db, "execution").await.unwrap());
     assert_eq!(
-        crate::upstream_contributions::stack::stacked_unsettled(db, "execution")
+        cairn_core::upstream_contributions::stack::stacked_unsettled(db, "execution")
             .await
             .unwrap(),
         None
@@ -994,9 +997,9 @@ async fn a_merge_catch_up_mode_refuses_the_floored_replay_and_names_its_remedy()
     records::release_stack_replay(&fx.orch.db.local, &parked_card.id, now_ms())
         .await
         .unwrap();
-    crate::orchestrator::catch_up::set(
+    cairn_core::internal::orchestrator::catch_up::set(
         &fx.orch.db.local,
-        crate::orchestrator::catch_up::SetCatchUpMode {
+        cairn_core::internal::orchestrator::catch_up::SetCatchUpMode {
             project_id: "project",
             store: &fx.fork.store,
             bookmark: BRANCH,
@@ -1035,7 +1038,7 @@ fn move_upstream(fx: &Open, file: &str) -> String {
 }
 
 async fn replay_branch(fx: &Open) -> Result<(), String> {
-    crate::orchestrator::base_advance::request_branch_replay(
+    cairn_core::internal::orchestrator::base_advance::request_branch_replay(
         &fx.orch,
         &fx.orch.db.local,
         "job",
@@ -1063,8 +1066,8 @@ fn commits_over(fx: &Open, base: &str) -> String {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_closed_dependency_leaves_a_parked_card_with_nothing_to_offer() {
-    use crate::operator_requests::upstream_contribution::parked;
     use cairn_common::requests::DependencyStanding;
+    use cairn_core::operator_requests::upstream_contribution::parked;
     let Some(fx) = approved_cut().await else {
         return;
     };
@@ -1095,7 +1098,7 @@ async fn a_closed_dependency_leaves_a_parked_card_with_nothing_to_offer() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_checks_claimed_cuts_alone_commit_is_anchored_until_its_request_ends() {
-    use crate::models::{StackBase, StackEvidence};
+    use cairn_core::models::{StackBase, StackEvidence};
     let Some(fx) = approved_cut().await else {
         return;
     };
@@ -1155,7 +1158,7 @@ async fn a_checks_claimed_cuts_alone_commit_is_anchored_until_its_request_ends()
     )
     .await
     .unwrap();
-    crate::operator_requests::upstream_contribution::open::request_settled(
+    cairn_core::operator_requests::upstream_contribution::open::request_settled(
         &fx.orch,
         &shown.id,
         cairn_db::storage::requests::SettlementOutcome::Declined,

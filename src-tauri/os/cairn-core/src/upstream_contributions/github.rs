@@ -142,7 +142,8 @@ pub(crate) async fn read_pr(upstream: &UpstreamRepo, number: i64) -> Result<Upst
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HeadPr {
+#[doc(hidden)]
+pub struct HeadPr {
     pub number: i64,
     pub url: String,
     pub title: String,
@@ -509,7 +510,7 @@ async fn operator_login(upstream: &UpstreamRepo) -> Result<String, String> {
 pub(crate) type TickLogin = tokio::sync::OnceCell<Result<String, String>>;
 
 async fn cached_operator_login(upstream: &UpstreamRepo) -> Result<String, String> {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-utils")))]
     {
         static LOGIN: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
         LOGIN
@@ -517,7 +518,7 @@ async fn cached_operator_login(upstream: &UpstreamRepo) -> Result<String, String
             .await
             .cloned()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     operator_login(upstream).await
 }
 

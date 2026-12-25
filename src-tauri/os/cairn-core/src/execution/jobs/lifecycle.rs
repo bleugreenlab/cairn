@@ -1448,7 +1448,7 @@ where
 }
 
 pub struct StoreCoordinate {
-    pub(crate) branch: Option<String>,
+    pub branch: Option<String>,
     pub(crate) base_commit: Option<String>,
     pub(crate) continuation: crate::execution::continuity::Continuation,
 }

@@ -62,7 +62,8 @@ impl Verdict {
 }
 
 #[derive(Default)]
-pub(crate) struct Delivery {
+#[doc(hidden)]
+pub struct Delivery {
     direct: Option<DirectWake>,
     comment: Option<CommentNotice>,
     approved_cut: Option<String>,
@@ -82,7 +83,8 @@ struct CommentNotice {
 }
 
 impl Delivery {
-    pub(crate) async fn notify(self, orch: &Orchestrator) {
+    #[doc(hidden)]
+    pub async fn notify(self, orch: &Orchestrator) {
         if let Some(direct) = self.direct {
             orch.notifier.emit_change("messages");
             orch.notifier.emit_change("attention_pushes");
@@ -126,7 +128,8 @@ impl Delivery {
     }
 }
 
-pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> DbResult<Delivery> {
+#[doc(hidden)]
+pub async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> DbResult<Delivery> {
     let key = format!("review-verdict:{artifact_id}");
     let message_id = format!("{key}:message");
     let mut existing = conn

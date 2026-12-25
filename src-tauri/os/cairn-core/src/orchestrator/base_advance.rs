@@ -3671,8 +3671,9 @@ async fn round_stands(
     }
 }
 
-#[cfg(test)]
-pub(crate) static BEFORE_ROUND_INSTALL: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub static BEFORE_ROUND_INSTALL: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
     std::sync::Mutex::new(None);
 
 #[allow(clippy::too_many_arguments)]
@@ -3787,7 +3788,7 @@ async fn merge_observed_pr_head(
             (round, commit, true)
         }
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if let Some(hook) = BEFORE_ROUND_INSTALL.lock().unwrap().take() {
         hook();
     }

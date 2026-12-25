@@ -1,23 +1,23 @@
-pub(crate) mod carry;
-pub(crate) mod chain;
+#[doc(hidden)]
+pub mod carry;
+#[doc(hidden)]
+pub mod chain;
 pub mod create_bucket;
 pub mod create_thread;
 #[doc(hidden)]
 pub mod delivery;
 pub mod fenced_command;
 pub mod grant;
-pub(crate) mod not_started;
+pub mod not_started;
 pub mod operator_origin;
 pub mod registry;
 #[doc(hidden)]
 pub mod republish;
-pub(crate) mod resolution;
+pub mod resolution;
 pub mod search_upgrade;
 pub mod secret_slot;
 pub mod security_key;
 pub mod settings_change;
-#[cfg(test)]
-mod tests;
 pub mod upstream_contribution;
 pub mod wait;
 
@@ -42,7 +42,8 @@ use cairn_core_base::storage::RowExt;
 pub use operator_origin::{InvokeAuthority, OperatorOrigin};
 use registry::{ActorFacts, ConsumerReport, RequestConsumer};
 
-fn now() -> i64 {
+#[doc(hidden)]
+pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
@@ -260,7 +261,8 @@ pub async fn refresh(orch: &Orchestrator, id: &str) -> Result<Option<OperatorReq
     get(orch, id).await
 }
 
-async fn require_request(orch: &Orchestrator, id: &str) -> Result<OperatorRequest, String> {
+#[doc(hidden)]
+pub async fn require_request(orch: &Orchestrator, id: &str) -> Result<OperatorRequest, String> {
     get(orch, id)
         .await?
         .ok_or_else(|| format!("Operator request {id} does not exist on this install"))
@@ -275,18 +277,20 @@ async fn consumer(
     Ok(adapter)
 }
 
-pub(crate) struct Origin {
-    pub(crate) uri: String,
-    pub(crate) home: String,
-    pub(crate) owner: String,
+#[doc(hidden)]
+pub struct Origin {
+    pub uri: String,
+    pub home: String,
+    pub owner: String,
     acting_thread_id: Option<String>,
-    pub(crate) run_id: String,
-    pub(crate) principal: PrincipalRef,
+    pub run_id: String,
+    pub principal: PrincipalRef,
     appearance: Option<AppearanceSnapshot>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Filer<'a> {
+#[doc(hidden)]
+pub enum Filer<'a> {
     Run(&'a CallbackRequest),
     Operator {
         origin: &'a OperatorOrigin,
@@ -295,7 +299,8 @@ pub(crate) enum Filer<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum OperatorSource<'a> {
+#[doc(hidden)]
+pub enum OperatorSource<'a> {
     Issue(&'a str),
     StorageSettings,
 }
@@ -364,7 +369,8 @@ async fn operator_filing_origin(
     })
 }
 
-async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin, String> {
+#[doc(hidden)]
+pub async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin, String> {
     if request.row_write_origin().is_some() {
         return Err("Operator requests must be filed by an authenticated issue or thread run, not a page or service".into());
     }
@@ -412,7 +418,8 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
     })
 }
 
-fn waiting_uris(waiting: Vec<String>) -> Result<Vec<String>, String> {
+#[doc(hidden)]
+pub fn waiting_uris(waiting: Vec<String>) -> Result<Vec<String>, String> {
     if waiting.len() > 100 {
         return Err("At most 100 waiting issue/thread URIs may be filed at once".into());
     }
@@ -581,7 +588,8 @@ pub async fn file(
     file_for(orch, request, input, false).await
 }
 
-pub(crate) async fn file_for(
+#[doc(hidden)]
+pub async fn file_for(
     orch: &Orchestrator,
     request: &CallbackRequest,
     input: FileOperatorRequest,
@@ -608,7 +616,8 @@ pub async fn file_from_storage_settings(
     .await
 }
 
-pub(crate) async fn file_frozen(
+#[doc(hidden)]
+pub async fn file_frozen(
     orch: &Orchestrator,
     filer: Filer<'_>,
     input: FileOperatorRequest,
@@ -1291,7 +1300,8 @@ async fn withdraw_as(
     })
 }
 
-pub(crate) async fn withdraw(
+#[doc(hidden)]
+pub async fn withdraw(
     orch: &Orchestrator,
     request: &CallbackRequest,
     id: &str,
@@ -1406,7 +1416,8 @@ pub(crate) async fn publish(
     })
 }
 
-pub(crate) async fn refresh_facts(orch: &Orchestrator, id: &str) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn refresh_facts(orch: &Orchestrator, id: &str) -> Result<(), String> {
     let request = store::get_request(&orch.db.local, id)
         .await
         .map_err(|error| error.to_string())?
@@ -1415,7 +1426,8 @@ pub(crate) async fn refresh_facts(orch: &Orchestrator, id: &str) -> Result<(), S
     publish(orch, &request, adapter.as_ref()).await.map(|_| ())
 }
 
-fn meets_policy(
+#[doc(hidden)]
+pub fn meets_policy(
     kind: RequestKind,
     appearance: &AppearanceSnapshot,
     now_ms: Option<i64>,
@@ -1623,37 +1635,6 @@ pub(crate) async fn accept_with(
         appearance,
         key,
         None,
-    )
-    .await
-}
-
-#[cfg(test)]
-async fn confirm_accounts_settings_change(
-    orch: &Orchestrator,
-    id: &str,
-    revision: i64,
-    facts_version: i64,
-    principal: &PrincipalRef,
-    appearance: &AppearanceSnapshot,
-    keys: Vec<settings_change::AccountKeyInput>,
-) -> Result<AcceptOutcome, String> {
-    let secrets = keys
-        .into_iter()
-        .map(|key| {
-            (
-                format!("accountKey:{}", key.add_index),
-                json!(key.key.as_str()),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
-    confirm_settings_secrets(
-        orch,
-        id,
-        revision,
-        facts_version,
-        principal,
-        appearance,
-        serde_json::from_value(Value::Object(secrets)).unwrap(),
     )
     .await
 }
@@ -2355,21 +2336,40 @@ pub struct AcceptedRequestContext {
 }
 
 impl AcceptedRequestContext {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn unchecked_for_test(
+        event_id: String,
+        claim_id: String,
+        acceptance: RequestAcceptance,
+        adapter: Arc<dyn RequestConsumer>,
+    ) -> Self {
+        Self {
+            event_id,
+            claim_id,
+            acceptance,
+            adapter,
+        }
+    }
+
     pub(crate) fn event_id(&self) -> &str {
         &self.event_id
     }
 
-    pub(crate) fn claim_id(&self) -> &str {
+    #[doc(hidden)]
+    pub fn claim_id(&self) -> &str {
         &self.claim_id
     }
 
     #[allow(dead_code)]
-    pub(crate) fn acceptance(&self) -> &RequestAcceptance {
+    #[doc(hidden)]
+    pub fn acceptance(&self) -> &RequestAcceptance {
         &self.acceptance
     }
 
     #[allow(dead_code)]
-    pub(crate) fn authorization_event_id(&self) -> &str {
+    #[doc(hidden)]
+    pub fn authorization_event_id(&self) -> &str {
         &self.event_id
     }
 
@@ -2378,7 +2378,8 @@ impl AcceptedRequestContext {
         self.recheck_for(orch, &self.acceptance).await
     }
 
-    pub(crate) async fn recheck_for(
+    #[doc(hidden)]
+    pub async fn recheck_for(
         &self,
         orch: &Orchestrator,
         intended: &RequestAcceptance,

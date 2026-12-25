@@ -28,7 +28,7 @@ impl Drop for CredentialMutationGuard {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-utils")))]
 fn lock_path() -> PathBuf {
     let home = cairn_common::paths::os_home_dir().unwrap_or_else(std::env::temp_dir);
     home.join(format!(
@@ -37,7 +37,7 @@ fn lock_path() -> PathBuf {
     ))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 fn lock_path() -> PathBuf {
     std::env::temp_dir().join(format!(
         "cairn-test-mcp-credentials-{}.lock",

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::upstream_contributions::cut::{self, CutSourceRef};
+use cairn_core::upstream_contributions::cut::{self, CutSourceRef};
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 
 const BRANCH: &str = "agent/project-1-builder-1";
@@ -194,13 +194,13 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
         "every landing of the issue, oldest first"
     );
 
-    let recipe = crate::models::RecipeFile::from_yaml(include_str!(
-        "../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
+    let recipe = cairn_core::models::RecipeFile::from_yaml(include_str!(
+        "../../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
     ))
     .unwrap()
     .into_recipe(Some("default".into()), None);
-    let mut snapshot = crate::models::ExecutionSnapshot::new(
-        crate::models::RecipeSnapshot {
+    let mut snapshot = cairn_core::models::ExecutionSnapshot::new(
+        cairn_core::models::RecipeSnapshot {
             id: recipe.id,
             name: recipe.name,
             description: recipe.description,
@@ -210,16 +210,16 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
         },
         Default::default(),
         Default::default(),
-        crate::models::TriggerContext {
+        cairn_core::models::TriggerContext {
             issue_id: Some("issue".to_string()),
             project_id: "project".to_string(),
-            trigger_type: crate::models::TriggerType::Manual,
+            trigger_type: cairn_core::models::TriggerType::Manual,
             event_payload: None,
             initiated_via: None,
         },
     );
-    crate::execution::branch_target::check_cut_shape(&snapshot).unwrap();
-    let find = |kind: crate::models::RecipeNodeType, name: Option<&str>| {
+    cairn_core::execution::branch_target::check_cut_shape(&snapshot).unwrap();
+    let find = |kind: cairn_core::models::RecipeNodeType, name: Option<&str>| {
         snapshot
             .recipe
             .nodes
@@ -228,8 +228,8 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
             .unwrap()
             .clone()
     };
-    let pr_node = find(crate::models::RecipeNodeType::Pr, None);
-    let builder_node = find(crate::models::RecipeNodeType::Agent, Some("Builder"));
+    let pr_node = find(cairn_core::models::RecipeNodeType::Pr, None);
+    let builder_node = find(cairn_core::models::RecipeNodeType::Agent, Some("Builder"));
     snapshot.cut = Some(resolved.cut.clone());
     fx.orch
         .db
@@ -266,14 +266,14 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
         .await
         .unwrap();
 
-    let job = crate::execution::jobs::persistence::load_job(
+    let job = cairn_core::execution::jobs::persistence::load_job(
         fx.orch.db.local.clone(),
         "job".to_string(),
         "the cut's job",
     )
     .await
     .unwrap();
-    let behavior = crate::execution::step_behavior::StepBehavior {
+    let behavior = cairn_core::execution::step_behavior::StepBehavior {
         mints_branch: true,
         inherits_branch: false,
         requires_parent_head: false,
@@ -281,7 +281,7 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
     let prepared = std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                crate::execution::jobs::lifecycle::prepare_store_coordinate(
+                cairn_core::execution::jobs::lifecycle::prepare_store_coordinate(
                     &fx.orch,
                     &fx.jj,
                     &fx.store,
@@ -331,7 +331,7 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
     )
     .await;
     let run_pr_node =
-        || crate::execution::actions::execute_action_node(&fx.orch, "ar-cut", &pr_node);
+        || cairn_core::execution::actions::execute_action_node(&fx.orch, "ar-cut", &pr_node);
 
     commit(&fx, "feature.rs", "Port the feature");
     let refused = run_pr_node().await.unwrap_err();
@@ -381,7 +381,7 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
         detail.contains("once the latest review approves"),
         "{detail}"
     );
-    crate::execution::actions::complete_action_run(&fx.orch, "ar-cut", &pr_node, output)
+    cairn_core::execution::actions::complete_action_run(&fx.orch, "ar-cut", &pr_node, output)
         .await
         .unwrap();
     let status = fx
@@ -402,7 +402,7 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
         (Some("contribution"), Some(detail.as_str()))
     );
     let retry = cairn_workflow::pr_publish_attempts::validate_pr_publish_retry(
-        &crate::workflow_host::runtime(&fx.orch),
+        &cairn_core::internal::workflow_host::runtime(&fx.orch),
         "ar-cut",
     )
     .await
@@ -450,7 +450,7 @@ async fn an_upstream_base_is_never_tracked_on_origin() {
         "UPDATE jobs SET base_branch='feature' WHERE id='child'",
     )
     .await;
-    let tracked = crate::orchestrator::base_advance::load_tracked_base_branches(
+    let tracked = cairn_core::internal::orchestrator::base_advance::load_tracked_base_branches(
         &orch.db.local,
         "project",
         "main",
@@ -459,7 +459,7 @@ async fn an_upstream_base_is_never_tracked_on_origin() {
     .unwrap();
     assert_eq!(tracked, vec!["feature".to_string()]);
     assert_eq!(
-        crate::orchestrator::base_branch_sync::bring_base_current_for_mint(
+        cairn_core::internal::orchestrator::base_branch_sync::bring_base_current_for_mint(
             &orch,
             "project",
             "main@upstream"
@@ -489,26 +489,27 @@ async fn a_cut_on_a_stewarded_issue_is_refused() {
     );
     assert!(filed.ends_with("Nothing was filed."), "{filed}");
 
-    let cut: crate::models::UpstreamCut =
+    let cut: cairn_core::models::UpstreamCut =
         serde_json::from_str(r#"{"upstreamBranch":"main","sources":[]}"#).unwrap();
-    let Err(launched) = crate::execution::recipe::start_recipe_execution_and_advance_attributed(
-        &orch,
-        "issue",
-        Some("build"),
-        "project",
-        None,
-        None,
-        None,
-        None,
-        crate::models::TriggerType::Manual,
-        crate::execution::recipe::LaunchIntent::NewAttempt,
-        &[],
-        None,
-        crate::execution::recipe::FilingCapture::NoReply,
-        Some(crate::upstream_contributions::UpstreamLaunch::Cut(cut)),
-        Default::default(),
-    )
-    .await
+    let Err(launched) =
+        cairn_core::execution::recipe::start_recipe_execution_and_advance_attributed(
+            &orch,
+            "issue",
+            Some("build"),
+            "project",
+            None,
+            None,
+            None,
+            None,
+            cairn_core::models::TriggerType::Manual,
+            cairn_core::execution::recipe::LaunchIntent::NewAttempt,
+            &[],
+            None,
+            cairn_core::execution::recipe::FilingCapture::NoReply,
+            Some(cairn_core::upstream_contributions::UpstreamLaunch::Cut(cut)),
+            Default::default(),
+        )
+        .await
     else {
         panic!("a cut launched on a stewarded issue");
     };

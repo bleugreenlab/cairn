@@ -158,7 +158,8 @@ pub(crate) fn spawn(orch: Orchestrator) {
     });
 }
 
-pub(crate) async fn concerned(orch: &Orchestrator, input: &FactsInput) -> Vec<String> {
+#[doc(hidden)]
+pub async fn concerned(orch: &Orchestrator, input: &FactsInput) -> Vec<String> {
     let kind = match input {
         FactsInput::Executor(_) => Some(RequestKind::FencedCommand),
         FactsInput::Drains => Some(RequestKind::LiftDrain),
@@ -197,7 +198,8 @@ pub(crate) async fn concerned(orch: &Orchestrator, input: &FactsInput) -> Vec<St
         .collect()
 }
 
-pub(crate) async fn recompute(orch: &Orchestrator, id: &str) {
+#[doc(hidden)]
+pub async fn recompute(orch: &Orchestrator, id: &str) {
     let request = match store::get_request(&orch.db.local, id).await {
         Ok(Some(request)) if request.state == RequestState::Open => request,
         Ok(_) => return,

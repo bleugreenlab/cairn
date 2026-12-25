@@ -1,3 +1,4 @@
+use super::testing::*;
 use super::*;
 use crate::operator_requests as requests;
 use crate::orchestrator::OrchestratorBuilder;
@@ -12,36 +13,7 @@ use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 use std::sync::Mutex;
 
-fn commit(letter: char) -> String {
-    letter.to_string().repeat(40)
-}
-
-#[derive(Clone)]
-enum Bootout {
-    Removes,
-    Fails(String),
-    LeavesLoaded,
-}
-
-struct FakeLaunchd {
-    job: Mutex<ActorJob>,
-    bootstraps: Mutex<Vec<PathBuf>>,
-    bootouts: Mutex<usize>,
-    bootout: Mutex<Bootout>,
-}
-
 impl FakeLaunchd {
-    fn new(state: ActorState) -> Arc<Self> {
-        Arc::new(Self {
-            job: Mutex::new(state.into()),
-            bootstraps: Mutex::new(vec![]),
-            bootouts: Mutex::new(0),
-            bootout: Mutex::new(Bootout::Removes),
-        })
-    }
-    fn set(&self, state: ActorState) {
-        *self.job.lock().unwrap() = state.into();
-    }
     fn exited(&self, script: &Path) {
         self.ended(script, "last exit code = 0");
     }
@@ -91,146 +63,6 @@ impl FakeLaunchd {
     }
     fn state_now(&self) -> ActorState {
         self.job.lock().unwrap().state
-    }
-}
-
-impl Launchd for FakeLaunchd {
-    fn state<'a>(&'a self) -> BoxFuture<'a, ActorJob> {
-        Box::pin(async move { self.job.lock().unwrap().clone() })
-    }
-    fn bootstrap<'a>(&'a self, plist: &'a Path) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            self.bootstraps.lock().unwrap().push(plist.to_path_buf());
-            self.set(ActorState::Running);
-            Ok(())
-        })
-    }
-    fn bootout<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            *self.bootouts.lock().unwrap() += 1;
-            let answer = self.bootout.lock().unwrap().clone();
-            match answer {
-                Bootout::Removes => {
-                    self.set(ActorState::Absent);
-                    Ok(())
-                }
-                Bootout::Fails(text) => Err(text),
-                Bootout::LeavesLoaded => Ok(()),
-            }
-        })
-    }
-}
-
-struct FixedSource;
-
-impl SourceStore for FixedSource {
-    fn resolve<'a>(&'a self, _: &'a Orchestrator) -> BoxFuture<'a, Result<Source, String>> {
-        Box::pin(async move {
-            Ok(Source {
-                project_id: "project".into(),
-                project_key: "project".into(),
-                checkout: PathBuf::from("/nonexistent/checkout"),
-                main_commit: commit('b'),
-            })
-        })
-    }
-    fn resolve_commit<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a Source,
-        revision: &'a str,
-    ) -> BoxFuture<'a, Result<String, CommitRefusal>> {
-        Box::pin(async move {
-            [commit('a'), commit('b'), commit('c')]
-                .into_iter()
-                .find(|known| known.starts_with(revision))
-                .ok_or_else(|| CommitRefusal::Unresolvable(format!("unknown commit {revision}")))
-        })
-    }
-    fn contains<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a Source,
-        ancestor: &'a str,
-        descendant: &'a str,
-    ) -> BoxFuture<'a, Result<bool, String>> {
-        Box::pin(async move {
-            let history = [commit('a'), commit('b'), commit('c')];
-            let position = |c: &str| history.iter().position(|h| h == c);
-            match (position(ancestor), position(descendant)) {
-                (Some(a), Some(d)) => Ok(a <= d),
-                _ => Err("unknown commit".into()),
-            }
-        })
-    }
-    fn commits_since<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a Source,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<CommitsSince, String>> {
-        Box::pin(async move { Ok(CommitsSince::default()) })
-    }
-    fn signing_identity<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a Source,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<String, String>> {
-        Box::pin(async move { Ok("Developer ID Application: Test".into()) })
-    }
-    fn object_repository<'a>(
-        &'a self,
-        _: &'a Orchestrator,
-        _: &'a Source,
-    ) -> BoxFuture<'a, Result<PathBuf, String>> {
-        Box::pin(async move { Ok(PathBuf::from("/nonexistent/store")) })
-    }
-}
-
-pub(crate) struct Fixture {
-    orch: Orchestrator,
-    root: PathBuf,
-    launchd: Arc<FakeLaunchd>,
-    pub(crate) consumer: Arc<RebuildConsumer>,
-}
-
-impl Fixture {
-    pub(crate) fn host(&self) -> &RebuildHost {
-        &self.consumer.host
-    }
-    fn journal(&self, id: &str) -> PathBuf {
-        self.host().rebuilds.join(format!("{id}.jsonl"))
-    }
-    pub(crate) fn append(&self, id: &str, body: Value) {
-        let mut event = json!({"event": uuid::Uuid::new_v4().to_string(), "rebuild": id, "at": "2026-11-08T15:00:00Z"});
-        event
-            .as_object_mut()
-            .unwrap()
-            .extend(body.as_object().unwrap().clone());
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(self.journal(id))
-            .unwrap();
-        writeln!(file, "{event}").unwrap();
-    }
-}
-
-fn host(root: &Path) -> RebuildHost {
-    let app = root.join("Cairn.app");
-    fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
-    fs::create_dir_all(app.join("Contents/Resources/runtime/rebuild")).unwrap();
-    fs::write(app.join("Contents/MacOS/bun"), "bun").unwrap();
-    fs::write(
-        app.join("Contents/Resources/runtime/rebuild/rebuild.js"),
-        "actor",
-    )
-    .unwrap();
-    RebuildHost {
-        home: root.join("home"),
-        rebuilds: root.join("home/rebuilds"),
-        launch_agents: root.join("LaunchAgents"),
-        app: Some(app),
     }
 }
 
@@ -292,23 +124,6 @@ async fn fixture_with(state: ActorState, gate_open: bool) -> Fixture {
 
 async fn fixture() -> Fixture {
     fixture_with(ActorState::Absent, true).await
-}
-
-pub(crate) fn fixture_on(orch: Orchestrator) -> Fixture {
-    let root = tempfile::tempdir().unwrap().keep();
-    let launchd = FakeLaunchd::new(ActorState::Absent);
-    let consumer = Arc::new(RebuildConsumer::new(
-        host(&root),
-        launchd.clone(),
-        Arc::new(FixedSource),
-    ));
-    orch.operator_requests.register(consumer.clone()).unwrap();
-    Fixture {
-        orch,
-        root,
-        launchd,
-        consumer,
-    }
 }
 
 fn operator() -> (PrincipalRef, AppearanceSnapshot) {

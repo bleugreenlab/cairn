@@ -72,7 +72,8 @@ where
     })
 }
 
-pub(crate) async fn poll_row(
+#[doc(hidden)]
+pub async fn poll_row(
     orch: &Orchestrator,
     db: &LocalDb,
     mut row: store::ContributionRow,

@@ -12,14 +12,15 @@ use super::{consumer, now, publish};
 use crate::orchestrator::Orchestrator;
 use crate::publications::StartRequest;
 
-pub(crate) const WINDOW_CLOSED: &str =
-    "the acceptance's chain window closed; accept the rebuild card";
+#[doc(hidden)]
+pub const WINDOW_CLOSED: &str = "the acceptance's chain window closed; accept the rebuild card";
 
 pub(crate) const PUBLICATION_WINDOW_CLOSED: &str =
     "the acceptance's chain window closed before the release started; nothing was started. Accept the project's declared release to start it";
 
 #[async_trait]
-pub(crate) trait ChainEffects: Send + Sync {
+#[doc(hidden)]
+pub trait ChainEffects: Send + Sync {
     async fn declaration_unchanged(
         &self,
         orch: &Orchestrator,
@@ -39,7 +40,8 @@ pub(crate) trait ChainEffects: Send + Sync {
     ) -> Result<Option<String>, String>;
 }
 
-pub(crate) fn start_key(parent_attempt_id: &str, ordinal: u32) -> String {
+#[doc(hidden)]
+pub fn start_key(parent_attempt_id: &str, ordinal: u32) -> String {
     format!("chain:{parent_attempt_id}:{ordinal}")
 }
 
@@ -127,7 +129,8 @@ enum Stop {
     Retry(String),
 }
 
-pub(crate) async fn process(
+#[doc(hidden)]
+pub async fn process(
     orch: &Orchestrator,
     parent_attempt_id: &str,
     ordinal: u32,
@@ -135,7 +138,8 @@ pub(crate) async fn process(
     process_with(orch, parent_attempt_id, ordinal, &Live).await
 }
 
-pub(crate) async fn process_with(
+#[doc(hidden)]
+pub async fn process_with(
     orch: &Orchestrator,
     parent_attempt_id: &str,
     ordinal: u32,

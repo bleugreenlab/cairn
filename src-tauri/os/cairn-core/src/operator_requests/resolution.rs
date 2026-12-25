@@ -97,7 +97,8 @@ impl FilingIssue {
     }
 }
 
-pub(crate) async fn reconcile(
+#[doc(hidden)]
+pub async fn reconcile(
     orch: &Orchestrator,
     owning_db: &LocalDb,
     issue_id: &str,
@@ -153,14 +154,16 @@ pub(crate) async fn reconcile(
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct PendingReconciliation {
-    pub(crate) reclaim_deferred: Option<String>,
+#[doc(hidden)]
+pub struct PendingReconciliation {
+    pub reclaim_deferred: Option<String>,
     scratch_deferred: Vec<String>,
     all_scratch_deferred: bool,
 }
 
 impl PendingReconciliation {
-    pub(crate) fn defers_scratch_of(&self, owner_uri: &str) -> bool {
+    #[doc(hidden)]
+    pub fn defers_scratch_of(&self, owner_uri: &str) -> bool {
         let owner = format!("{}/", owner_uri.trim_end_matches('/').to_ascii_lowercase());
         self.all_scratch_deferred
             || self
@@ -197,7 +200,8 @@ fn scratch_owner_prefix(target: &str) -> Option<String> {
     ))
 }
 
-pub(crate) async fn reconcile_pending(orch: &Orchestrator, project: &str) -> PendingReconciliation {
+#[doc(hidden)]
+pub async fn reconcile_pending(orch: &Orchestrator, project: &str) -> PendingReconciliation {
     let db = &orch.db.local;
     let mut pending = PendingReconciliation::default();
     let candidates = match db
@@ -356,7 +360,8 @@ pub(super) async fn reconcile_target(
     Ok(Some(guard))
 }
 
-pub(crate) async fn clear_unsent_mark(
+#[doc(hidden)]
+pub async fn clear_unsent_mark(
     orch: &Orchestrator,
     attempt_id: &str,
     claim: &str,
@@ -386,7 +391,8 @@ pub(crate) async fn clear_unsent_mark(
     Ok(())
 }
 
-pub(crate) async fn mark_granted(
+#[doc(hidden)]
+pub async fn mark_granted(
     orch: &Orchestrator,
     attempt_id: &str,
     claim: &str,

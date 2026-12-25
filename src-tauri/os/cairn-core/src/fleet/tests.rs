@@ -1423,7 +1423,6 @@ pub(crate) trait TestsFleetInternal {
         id: &str,
         change: impl FnOnce(&mut cairn_common::executor_protocol::ExecutorCapabilities),
     );
-    fn advertise_containment_for_test(&self, id: &str);
     fn cell_request_for_test(&self, request_id: &str) -> CellRequest;
 }
 
@@ -1436,20 +1435,6 @@ impl TestsFleetInternal for Fleet {
         let mut connections = self.lock_connections();
         let connection = connections.get_mut(id).expect("the executor is attached");
         change(&mut Arc::make_mut(&mut connection.advertisement).capabilities);
-    }
-
-    fn advertise_containment_for_test(&self, id: &str) {
-        self.advertise_capabilities_for_test(id, |capabilities| {
-            capabilities.containment =
-                Some(cairn_common::executor_protocol::ContainmentObservations {
-                    signed_in_accounts: Vec::new(),
-                    executor_build_id: "build-10".into(),
-                    boot_generation: "boot-2".into(),
-                    platform: None,
-                    current_fingerprints: Vec::new(),
-                    observations: Vec::new(),
-                });
-        });
     }
 
     fn cell_request_for_test(&self, request_id: &str) -> CellRequest {
