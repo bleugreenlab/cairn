@@ -101,6 +101,13 @@ pub async fn deliver_direct(orch: &Orchestrator, request: DeliveryRequest<'_>) -
         } else {
             crate::execution::jobs::ResumeMessage::cairn(request.message)
         };
+        let address = crate::messages::delivery::node_uri_for_job(&owning, job_id).await;
+        let message = match request.sender.and_then(|sender| {
+            cairn_attention::message_render::operator_transport_hint(sender, address.as_deref())
+        }) {
+            Some(hint) => message.framed(format!("({hint})")),
+            None => message,
+        };
         return match crate::execution::jobs::continue_job_impl(
             request.cause,
             orch,

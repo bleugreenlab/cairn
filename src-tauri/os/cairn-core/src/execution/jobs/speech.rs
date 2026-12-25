@@ -8,6 +8,7 @@ pub(crate) enum Speaker {
     Operator,
     Peer,
     Cairn,
+    Framing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,10 @@ impl<'a> ResumeMessage<'a> {
 
     pub fn cairn(text: impl Into<Cow<'a, str>>) -> Self {
         Self::spoken(Speaker::Cairn, text)
+    }
+
+    pub(crate) fn framed(self, text: impl Into<Cow<'a, str>>) -> Self {
+        self.then(Self::spoken(Speaker::Framing, text))
     }
 
     fn spoken(speaker: Speaker, text: impl Into<Cow<'a, str>>) -> Self {
@@ -98,7 +103,7 @@ impl<'a> ResumeMessage<'a> {
     #[doc(hidden)]
     pub fn cites(&self) -> String {
         self.parts()
-            .filter(|part| part.speaker != Speaker::Cairn)
+            .filter(|part| matches!(part.speaker, Speaker::Operator | Speaker::Peer))
             .map(|part| part.text.as_ref())
             .collect::<Vec<_>>()
             .join("\n\n")

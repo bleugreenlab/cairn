@@ -1719,9 +1719,28 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_first_launch_takes_the_operators_name_only_with_a_principal() {
-        for (case, provenance, his) in [
-            ("verified", VERIFIED, true),
-            ("unverified", r#"{"kind":"unverified"}"#, false),
+        for (case, provenance, his, sender, hint) in [
+            (
+                "verified-telegram",
+                VERIFIED,
+                true,
+                "operator via telegram",
+                "(Reply on Telegram with write {target:\"cairn://operator/telegram\"",
+            ),
+            (
+                "verified-imessage",
+                VERIFIED,
+                true,
+                "operator via imessage",
+                "(Reply on iMessage with write {target:\"cairn://operator/imessage\"",
+            ),
+            (
+                "unverified",
+                r#"{"kind":"unverified"}"#,
+                false,
+                "operator via telegram",
+                "(Reply on Telegram with write {target:\"cairn://operator/telegram\"",
+            ),
         ] {
             let orch = idle_cold_job(&format!("first-launch-{case}")).await;
             orch.db
@@ -1745,7 +1764,7 @@ mod tests {
                 cairn_core::messages::queued::DeliveryUrgency::Steer,
                 super::WakeCause::Operator,
             );
-            request.sender = Some("operator via telegram");
+            request.sender = Some(sender);
             request.operator_message_id = Some("thread-original");
             let outcome =
                 cairn_core::internal::orchestrator::parent_wake::deliver_direct(&orch, request)
@@ -1760,11 +1779,19 @@ mod tests {
             let opened = await_opened(&stdin).await;
             assert_eq!(opened.synthetic, !his, "{case}: {}", opened.text);
             assert!(opened.text.contains("please look"), "{}", opened.text);
+            assert_eq!(opened.text.matches(hint).count(), 1, "{}", opened.text);
             assert_eq!(
                 events_carrying(&orch, "user", "please look").await,
                 i64::from(his),
                 "{case}"
             );
+            for event_type in ["user", "system:message"] {
+                assert_eq!(
+                    events_carrying(&orch, event_type, hint).await,
+                    0,
+                    "{case}: {event_type}"
+                );
+            }
         }
     }
 

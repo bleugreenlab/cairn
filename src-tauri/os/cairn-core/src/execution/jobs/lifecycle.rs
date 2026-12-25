@@ -4874,9 +4874,16 @@ fn continue_job_launch_locked_inner(
     );
     let mut spoken_trigger = SpokenPrompt::default();
     for part in trigger.message.parts() {
-        if part.speaker == Speaker::Cairn {
-            spoken_trigger.relayed(&part.text);
-            continue;
+        match part.speaker {
+            Speaker::Cairn => {
+                spoken_trigger.relayed(&part.text);
+                continue;
+            }
+            Speaker::Framing => {
+                spoken_trigger.framing(&part.text);
+                continue;
+            }
+            Speaker::Operator | Speaker::Peer => {}
         }
         let resolved = resolve_skill_slash_command(orch, &part.text, &job.project_id)?;
         if let Some(skills) = resolved.strip_suffix(part.text.as_ref()) {
@@ -5067,7 +5074,10 @@ fn continue_job_launch_locked_inner(
             .as_ref()
             .filter(|_| replacement.is_some())
             .unwrap_or(&trigger.message);
-        let parts: Vec<_> = displayed.parts().collect();
+        let parts: Vec<_> = displayed
+            .parts()
+            .filter(|part| part.speaker != Speaker::Framing)
+            .collect();
         let newest = parts.len().saturating_sub(1);
         for (position, part) in parts.into_iter().enumerate() {
             // WHY: a carried id names the message this resume was called with, which a join puts last.

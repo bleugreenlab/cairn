@@ -149,16 +149,61 @@ pub fn is_retired_address(sender_name: &str) -> bool {
     sender_name.starts_with("cairn://") && cairn_uri::parse_uri(sender_name).is_none()
 }
 
+pub fn operator_transport_hint(sender_name: &str, reader_address: Option<&str>) -> Option<String> {
+    let (transport, target) = match sender_name {
+        "operator via imessage" => ("iMessage", "cairn://operator/imessage"),
+        "operator via telegram" => ("Telegram", "cairn://operator/telegram"),
+        _ => return None,
+    };
+    let reports_to_parent = reader_address
+        .and_then(cairn_uri::parse_uri)
+        .and_then(|resource| cairn_uri::thread_home_path(&resource))
+        .is_some_and(|(_, home, _)| home.is_child());
+    Some(if reports_to_parent {
+        format!(
+            "An ordinary chat reply stays in Cairn, and a write to {target} goes to your parent thread."
+        )
+    } else {
+        format!(
+            "Reply on {transport} with write {{target:\"{target}\", mode:\"append\", \
+             payload:{{content}}}}; an ordinary chat reply stays in Cairn."
+        )
+    })
+}
+
+pub fn render_unstored_direct_message(
+    sender_name: &str,
+    content: &str,
+    reader_address: Option<&str>,
+) -> String {
+    let head = format!("{HEADER_PREFIX}{sender_name}] {content}");
+    match operator_transport_hint(sender_name, reader_address) {
+        Some(hint) => format!("{head}\n({hint})"),
+        None => head,
+    }
+}
+
 const HEADER_PREFIX: &str = "[Direct message from ";
 const CC_SEPARATOR: &str = ", also sent to ";
 const NO_REPLY_ALL: &str =
     "A reply reaches only the address it names, not the others this was sent to.";
 
 const HINT_MARKERS: &[&str] = &[
-    "\n(Cite as ",
-    "\n(Reply with write ",
-    "\nTo reply, use the message tool",
+    "(Cite as ",
+    "(Reply with write ",
+    "(Reply on iMessage with write {target:",
+    "(Reply on Telegram with write {target:",
+    "(An ordinary chat reply stays in Cairn, and a write to cairn://operator/",
+    "To reply, use the message tool",
 ];
+
+fn without_final_hint(text: &str) -> Option<&str> {
+    let (words, last_line) = text.trim_end().rsplit_once('\n')?;
+    HINT_MARKERS
+        .iter()
+        .any(|marker| last_line.starts_with(marker))
+        .then_some(words)
+}
 
 pub fn message_uri(msg: &Message) -> Option<String> {
     let address = msg.recipients.first()?.address.as_deref()?;
@@ -205,12 +250,28 @@ pub(crate) fn render_direct_message_with_range(
     let start = head.len();
     head.push_str(&msg.content);
     let range = start..head.len();
-    (with_direct_message_hint(head, msg, &others), range)
+    let reader_address = msg
+        .recipients
+        .iter()
+        .find(|recipient| recipient.job_id.as_deref() == Some(reader_job_id))
+        .and_then(|recipient| recipient.address.as_deref());
+    (
+        with_direct_message_hint(head, msg, &others, reader_address),
+        range,
+    )
 }
 
-fn with_direct_message_hint(head: String, msg: &Message, others: &[String]) -> String {
-    if let Some(client) = &msg.sender_client {
-        let hint = client_sender_hint(client);
+fn with_direct_message_hint(
+    head: String,
+    msg: &Message,
+    others: &[String],
+    reader_address: Option<&str>,
+) -> String {
+    let sender_hint = match &msg.sender_client {
+        Some(client) => Some(client_sender_hint(client)),
+        None => operator_transport_hint(&msg.sender_name, reader_address),
+    };
+    if let Some(hint) = sender_hint {
         return match message_uri(msg) {
             Some(uri) => format!("{head}\n(Cite as {uri}. {hint})"),
             None => format!("{head}\n({hint})"),
@@ -254,12 +315,11 @@ pub fn parse_direct_envelope(body: &str) -> Option<(String, String)> {
     let rest = body.strip_prefix(HEADER_PREFIX)?;
     let (header, words) = rest.split_once(']')?;
     let sender = header.split(CC_SEPARATOR).next().unwrap_or(header);
-    let end = HINT_MARKERS
-        .iter()
-        .filter_map(|marker| words.find(marker))
-        .min()
-        .unwrap_or(words.len());
-    Some((sender.to_string(), words[..end].trim().to_string()))
+    let references = format!("\n{}\n", cairn_common::references::REFERENCES_HEADING);
+    let words = without_final_hint(words)
+        .or_else(|| without_final_hint(words.rsplit_once(&references)?.0))
+        .unwrap_or(words);
+    Some((sender.to_string(), words.trim().to_string()))
 }
 
 #[cfg(test)]
@@ -396,6 +456,89 @@ mod tests {
         let (sender, words) = parse_direct_envelope(&rendered).unwrap();
         assert_eq!(sender, "cairn://models/clients/cli_00aa (client operator)");
         assert_eq!(words, "please review");
+    }
+
+    #[test]
+    fn an_operator_channel_message_names_its_transport() {
+        for (provider, transport) in [("imessage", "iMessage"), ("telegram", "Telegram")] {
+            let sender = format!("operator via {provider}");
+            let words = "how we doing\n(Reply on Friday is fine)";
+            let hint = format!(
+                "Reply on {transport} with write {{target:\"cairn://operator/{provider}\", \
+                 mode:\"append\", payload:{{content}}}}; an ordinary chat reply stays in Cairn."
+            );
+            let mut msg = direct_from(&sender, words);
+            msg.sender_run_id = None;
+            let uncited = format!("[Direct message from {sender}] {words}\n({hint})");
+            assert_eq!(render_direct_message(&msg, READER), uncited);
+            assert_eq!(
+                render_unstored_direct_message(&sender, words, None),
+                uncited
+            );
+
+            msg.recipients = vec![recipient(READER, "cairn://p/rs/main")];
+            let cited = render_direct_message(&msg, READER);
+            assert_eq!(
+                cited,
+                format!(
+                    "[Direct message from {sender}] {words}\n\
+                     (Cite as cairn://p/rs/messages/1. {hint})"
+                )
+            );
+
+            msg.recipients = vec![recipient(READER, "cairn://p/rs/main/child")];
+            let child = render_direct_message(&msg, READER);
+            let child_hint = format!(
+                "An ordinary chat reply stays in Cairn, and a write to \
+                 cairn://operator/{provider} goes to your parent thread.)"
+            );
+            assert!(child.ends_with(&child_hint), "{child}");
+            assert!(!child.contains("Reply on iMessage"), "{child}");
+            assert!(!child.contains("Reply on Telegram"), "{child}");
+            let uncited_child =
+                render_unstored_direct_message(&sender, words, Some("cairn://p/rs/main/child"));
+
+            for rendered in [uncited, cited, child, uncited_child] {
+                assert_eq!(
+                    parse_direct_envelope(&rendered),
+                    Some((sender.clone(), words.to_string())),
+                    "{rendered}"
+                );
+            }
+        }
+        for sender in ["operator", "operator via desktop", "operator via discord"] {
+            assert_eq!(operator_transport_hint(sender, None), None);
+        }
+    }
+
+    #[test]
+    fn only_the_generated_footer_is_stripped_from_an_envelope() {
+        let words = "Please review this wording:\n\
+                     (Reply on iMessage with write access only after approval.)\n\
+                     (Cite as many sources as you can.)\n\
+                     (Reply with write access.)\n\
+                     Keep the approval requirement.";
+        let references = "\n\n## References\n\n- [Issue](cairn://p/rs/2): Child";
+        for sender in [
+            "operator via imessage",
+            "operator via telegram",
+            "cairn://p/rs/main",
+            SYSTEM_SENDER,
+        ] {
+            let mut msg = direct_from(sender, words);
+            msg.recipients = vec![recipient(READER, "cairn://p/rs/main")];
+            let rendered = render_direct_message(&msg, READER);
+            assert_eq!(
+                parse_direct_envelope(&rendered),
+                Some((sender.to_string(), words.to_string()))
+            );
+            if sender != SYSTEM_SENDER {
+                assert_eq!(
+                    parse_direct_envelope(&format!("{rendered}{references}")),
+                    Some((sender.to_string(), words.to_string()))
+                );
+            }
+        }
     }
 
     #[test]

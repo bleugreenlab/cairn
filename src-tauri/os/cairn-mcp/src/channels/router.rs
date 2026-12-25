@@ -581,9 +581,10 @@ impl ChannelRouter {
                 .job_id
                 .clone()
                 .ok_or_else(|| format!("message {} has no sender node", record.id))?;
-            let attributed = format!(
-                "[Direct message from {}] {text}",
-                channel_sender_name(self.provider_id)
+            let attributed = cairn_attention::message_render::render_unstored_direct_message(
+                &channel_sender_name(self.provider_id),
+                text,
+                Some(home),
             );
             let orch = self.orch.clone();
             tokio::task::spawn_blocking(move || {
@@ -1022,9 +1023,18 @@ mod tests {
                 .unwrap();
             assert_eq!(queued.len(), 1);
             assert_eq!(queued[0].0, "j-sender");
+            let transport = if provider_id == "telegram" {
+                "Telegram"
+            } else {
+                "iMessage"
+            };
             assert_eq!(
                 queued[0].1,
-                format!("[Direct message from operator via {provider_id}] /help")
+                format!(
+                    "[Direct message from operator via {provider_id}] /help\n\
+                     (Reply on {transport} with write {{target:\"cairn://operator/{provider_id}\", \
+                     mode:\"append\", payload:{{content}}}}; an ordinary chat reply stays in Cairn.)"
+                )
             );
             assert_eq!(
                 thread_messages(db, "t-last").await,
