@@ -366,6 +366,26 @@ impl DispatchNarrator {
                     )
                 }
             }
+            CheckDispatchPhase::AwaitingWithdrawnRun {
+                since_unix_ms,
+                executor_name,
+            } => {
+                let machine = executor_name
+                    .as_deref()
+                    .map(|name| format!(" on {}", linked_check_machine(name)))
+                    .unwrap_or_default();
+                CheckPhaseStatus {
+                    since_unix_ms: Some(*since_unix_ms),
+                    ..check_phase_status(
+                        Some("queued"),
+                        Some("queued"),
+                        Some(format!(
+                            "{joined_prefix}waiting for a cancelled run of the same check to end{machine}, since {}",
+                            clock_utc(*since_unix_ms)
+                        )),
+                    )
+                }
+            }
             CheckDispatchPhase::Preparing { since_unix_ms } => CheckPhaseStatus {
                 since_unix_ms: Some(*since_unix_ms),
                 ..check_phase_status(

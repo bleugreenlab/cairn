@@ -788,7 +788,7 @@ async fn a_follower_joining_a_cancelled_execution_learns_why() {
 }
 
 #[test]
-fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcome() {
+fn a_request_after_the_last_subscriber_leaves_opens_its_own_run_behind_the_withdrawn_one() {
     let pool = Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
     let mut executor_rx = pool.attach_unreported_machine_for_test(COLOCATED_EXECUTOR_ID);
     let generation = pool.connected_generation(COLOCATED_EXECUTOR_ID).unwrap();
@@ -830,8 +830,7 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
     ));
 
     let (resubmit_tx, _resubmit_rx) = oneshot::channel();
-    let mut registry = pool.in_flight.lock().unwrap();
-    let (joined, opened) = registry.admit(
+    let (own, opened) = pool.in_flight.lock().unwrap().admit(
         result_identity(),
         &PlacementDemand::default(),
         &resubmitted,
@@ -845,11 +844,101 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
             seat: crate::seat::Seat::Ordinary,
         },
     );
-    assert!(
-        !opened,
-        "the cancelling leader remains the coalescing authority"
+    assert!(opened, "a withdrawn run takes no new subscriber");
+    assert_eq!(own.leader, resubmitted);
+    assert_eq!(
+        pool.run_ahead_of(&resubmitted),
+        Some(leader.clone()),
+        "the new run waits while the withdrawn one may still be alive"
     );
-    assert_eq!(joined, key);
+
+    pool.complete_coalesced_for_leader(
+        &key,
+        CellOutcome::Cancelled {
+            request_id: leader.0.clone(),
+            attempt_id: leader.1.clone(),
+        },
+    );
+    assert_eq!(pool.run_ahead_of(&resubmitted), None);
+    assert!(pool.in_flight.lock().unwrap().by_key.contains_key(&own));
+}
+
+fn run_held_behind_a_withdrawn_one(
+    pool: &Arc<FleetRuntime<()>>,
+) -> (CoalescingKey, RequestIdentity) {
+    let leader = ("leader".to_string(), "attempt-1".to_string());
+    let late = ("late".to_string(), "attempt-2".to_string());
+    let (tx, _rx) = oneshot::channel();
+    let key = register_coalesced(pool, &leader, vec![(leader.clone(), tx, "job")]);
+    pool.detach_coalesced_subscriber(&leader, None);
+    let (late_tx, _late_rx) = oneshot::channel();
+    let (_, opened) = pool.in_flight.lock().unwrap().admit(
+        result_identity(),
+        &PlacementDemand::default(),
+        &late,
+        late.clone(),
+        CoalescedSubscriber {
+            check_seat: None,
+            manual_request_id: None,
+            waiter: late_tx,
+            priority: CellPriority::ReviewCheck,
+            requesting_job_id: None,
+            seat: crate::seat::Seat::Ordinary,
+        },
+    );
+    assert!(opened);
+    (key, late)
+}
+
+#[tokio::test]
+async fn a_runner_shutdown_answers_the_run_waiting_behind_a_withdrawn_one() {
+    let pool = Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
+    let (_key, late) = run_held_behind_a_withdrawn_one(&pool);
+    pool.runner_stop.begin(50);
+    let answered = tokio::time::timeout(Duration::from_secs(5), pool.await_withdrawn_runs(&late))
+        .await
+        .expect("a shutdown ends the wait")
+        .expect("a shutdown answers the held run, which is then never prepared");
+    assert!(
+        matches!(
+            answered.outcome,
+            CellOutcome::Unavailable {
+                reason: CellUnavailableReason::RunnerStopping {
+                    stopped_at_unix_ms: 50
+                },
+                ..
+            }
+        ),
+        "{:?}",
+        answered.outcome
+    );
+}
+
+#[tokio::test]
+async fn a_leader_that_vanishes_releases_the_run_waiting_behind_it() {
+    let pool = Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
+    let (key, late) = run_held_behind_a_withdrawn_one(&pool);
+    let leader = key.leader.clone();
+
+    let mut waiting = Box::pin(pool.await_withdrawn_runs(&late));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+            .await
+            .is_err(),
+        "the withdrawn leader is still registered"
+    );
+    drop(CoalescedLeaderCompletionGuard {
+        pool: pool.clone(),
+        leader,
+        work_class: PlacementWorkClass::ReviewChecks,
+        keys: vec![key],
+        runner_context_id: None,
+        armed: true,
+    });
+    assert!(tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the vanished leader releases the wait")
+        .is_none());
 }
 
 fn register_held_subscriber(

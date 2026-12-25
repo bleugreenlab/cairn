@@ -654,8 +654,15 @@ pub(crate) async fn cancel_pin_bump_requests(
         .await;
     match rows {
         Ok(rows) => {
+            let cause = if stale {
+                CancelCause::Superseded
+            } else {
+                CancelCause::Unrecorded
+            };
             for row in rows {
-                if let Err(error) = cancel_check_request(orch, db, &row, reason).await {
+                if let Err(error) =
+                    cancel_check_request(orch, db, &row, reason, cause.clone()).await
+                {
                     log::warn!("could not cancel pinBump request {}: {error}", row.id);
                 }
             }
@@ -1337,7 +1344,7 @@ async fn attach_transport(
     }
 }
 
-use cairn_fleet::execution_lifetime::PlacementStop;
+use cairn_fleet::execution_lifetime::{CancelCause, PlacementStop};
 
 struct RequestDriver {
     #[cfg(test)]
@@ -2171,15 +2178,7 @@ pub async fn cancel_check_request(
     db: &LocalDb,
     row: &CheckRequestRow,
     by: &str,
-) -> Result<String, String> {
-    cancel_row(orch, db, row, by).await
-}
-
-async fn cancel_row(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    row: &CheckRequestRow,
-    by: &str,
+    cause: CancelCause,
 ) -> Result<String, String> {
     if !row.is_open() {
         return Err(format!(
@@ -2215,7 +2214,7 @@ async fn cancel_row(
         ));
     }
     if let Some(stop) = request_placement_stop(&current.id) {
-        stop.stop();
+        stop.stop_because(cause.clone());
     }
     let current = load_request_by_id(db, &row.id)
         .await
@@ -2223,7 +2222,7 @@ async fn cancel_row(
         .flatten()
         .unwrap_or(current);
     if let Some(request_id) = &current.request_id {
-        withdraw_lane(orch, request_id);
+        withdraw_lane(orch, request_id, cause);
     }
     settle(orch, db, &current, cancelled_answer(&current, by)).await;
     if current.consumer == "write" {
@@ -2292,13 +2291,14 @@ pub async fn cancel_check_request_for_parent_thread(
 ) -> Result<String, String> {
     let parked = delivery::requester_parked(orch, row).await;
     delivery::retire_requester_wake(orch, db, row).await;
-    let summary = match cancel_check_request(orch, db, row, thread).await {
-        Ok(summary) => summary,
-        Err(error) => {
-            delivery::restore_requester_wake(orch, db, row).await;
-            return Err(error);
-        }
-    };
+    let summary =
+        match cancel_check_request(orch, db, row, thread, CancelCause::OperatorRetracted).await {
+            Ok(summary) => summary,
+            Err(error) => {
+                delivery::restore_requester_wake(orch, db, row).await;
+                return Err(error);
+            }
+        };
     if let (false, Some(job_id)) = (parked, row.requester_job_id.as_deref()) {
         let on = row
             .commit_sha
@@ -2328,12 +2328,12 @@ pub async fn cancel_check_request_for_parent_thread(
     Ok(summary)
 }
 
-fn withdraw_lane(orch: &Orchestrator, request_id: &str) {
+fn withdraw_lane(orch: &Orchestrator, request_id: &str, cause: CancelCause) {
     if request_id.is_empty() {
         return;
     }
     if matches!(
-        orch.fleet.cancel_request(request_id),
+        orch.fleet.cancel_request_with_cause(request_id, cause),
         crate::fleet::CancelOutcome::Unknown
     ) {
         orch.fleet.cancel_reported_attempts(request_id);
@@ -2390,7 +2390,14 @@ pub(crate) async fn settle_requests_for_resolution(
                     "the done resolution of its requester's issue"
                 }
             };
-            let cancellation = cancel_check_request(orch, db, &row, by).await;
+            let cancellation = cancel_check_request(
+                orch,
+                db,
+                &row,
+                by,
+                crate::fleet::resolution_cancel_cause(resolution),
+            )
+            .await;
             delivery::retire_requester_wake(orch, db, &row).await;
             let (outcome, diagnostic) = match load_request_by_id(db, &row.id).await {
                 Ok(Some(current)) if current.state == "cancelled" => {
@@ -2436,7 +2443,9 @@ pub(crate) async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: 
             .unwrap_or_default();
         for row in rows {
             let by = format!("the stop of its requester {}", row.requester_ref);
-            if let Err(error) = cancel_check_request(orch, &db, &row, &by).await {
+            if let Err(error) =
+                cancel_check_request(orch, &db, &row, &by, CancelCause::JobStopped).await
+            {
                 log::warn!("stop of {job_id}: {error}");
             }
             delivery::retire_requester_wake(orch, &db, &row).await;
@@ -2575,7 +2584,7 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
     }
     if let Some(by) = row.cancel_requested_by.clone() {
         if let Some(request_id) = &row.request_id {
-            withdraw_lane(orch, request_id);
+            withdraw_lane(orch, request_id, CancelCause::Unrecorded);
         }
         settle(orch, db, &row, cancelled_answer(&row, &by)).await;
         return;

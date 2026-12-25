@@ -455,18 +455,8 @@ pub(crate) async fn settle_owned_batches(
             .await
             .ok()
             .flatten();
-        let cause = match resolution {
-            crate::transitions::Resolution::Merged => {
-                cairn_fleet::execution_lifetime::CancelCause::IssueMerged
-            }
-            crate::transitions::Resolution::Closed => {
-                cairn_fleet::execution_lifetime::CancelCause::IssueClosed
-            }
-            crate::transitions::Resolution::Done => {
-                cairn_fleet::execution_lifetime::CancelCause::IssueDone
-            }
-        };
-        orch.fleet.cancel_request_with_cause(&id, cause);
+        orch.fleet
+            .cancel_request_with_cause(&id, crate::fleet::resolution_cancel_cause(resolution));
         let by = match resolution {
             crate::transitions::Resolution::Merged => "issue resolution (merged)",
             crate::transitions::Resolution::Closed => "issue resolution (closed)",

@@ -828,7 +828,7 @@ pub fn resolve_terminal_locked<'a>(
             });
         }
 
-        let check_followups = cancel_resolved_checks(orch, owning_db, issue_id).await;
+        let check_followups = cancel_resolved_checks(orch, owning_db, issue_id, resolution).await;
 
         let left_on_closed_sessions =
             settlement_step(issue_id, "work left on closed sessions", || {
@@ -1003,6 +1003,7 @@ async fn cancel_resolved_checks(
     orch: &Orchestrator,
     db: &LocalDb,
     issue_id: &str,
+    resolution: Resolution,
 ) -> CheckFollowups {
     let mut followups = Vec::new();
     let mut failed = Vec::new();
@@ -1014,7 +1015,7 @@ async fn cancel_resolved_checks(
         failed.push(error);
     }
     if let Err(error) = settlement_step(issue_id, "cancel handoff checks", || {
-        crate::execution::checks::handoff::cancel_for_issue(orch, db, issue_id)
+        crate::execution::checks::handoff::cancel_for_issue(orch, db, issue_id, resolution)
     })
     .await
     {
@@ -1111,7 +1112,7 @@ pub(crate) async fn finish_owed_tail(
     let run_requests = settle_run_requests(orch, db, issue_id, &issue_uri).await;
     crate::execution::gates::sweep::notify_gate_evidence_changed();
     settle_measures(orch, resolution, &issue_uri).await;
-    let check_followups = cancel_resolved_checks(orch, db, issue_id).await;
+    let check_followups = cancel_resolved_checks(orch, db, issue_id, resolution).await;
     let closed_sessions = match jobs_left_on_closed_sessions(db, issue_id).await {
         Ok(jobs) => {
             let stopped = stop_jobs_left_on_closed_sessions(orch, db, jobs, resolution, None).await;
@@ -1726,14 +1727,9 @@ async fn stop_jobs_left_on_closed_sessions(
             diagnostic,
         });
         // WHY: The no-live-run stop path does not cancel routed batches.
-        let cancelled = orch.fleet.cancel_job_requests(
-            &job_id,
-            match resolution {
-                Resolution::Merged => cairn_fleet::execution_lifetime::CancelCause::IssueMerged,
-                Resolution::Closed => cairn_fleet::execution_lifetime::CancelCause::IssueClosed,
-                Resolution::Done => cairn_fleet::execution_lifetime::CancelCause::IssueDone,
-            },
-        );
+        let cancelled = orch
+            .fleet
+            .cancel_job_requests(&job_id, crate::fleet::resolution_cancel_cause(resolution));
         if cancelled > 0 {
             log::info!(
                 "Cancelled {cancelled} in-flight batch(es) for job {job_id} after its session closed"

@@ -425,7 +425,16 @@ async fn cancel(
         )));
     }
     let cancelled = match canceller {
-        Canceller::Direct => requests::cancel_check_request(orch, &request_db, &row, &by).await,
+        Canceller::Direct => {
+            requests::cancel_check_request(
+                orch,
+                &request_db,
+                &row,
+                &by,
+                cairn_fleet::execution_lifetime::CancelCause::OperatorRetracted,
+            )
+            .await
+        }
         Canceller::ParentThread(_) => {
             requests::cancel_check_request_for_parent_thread(orch, &request_db, &row, &by).await
         }

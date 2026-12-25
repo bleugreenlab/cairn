@@ -322,6 +322,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancel_taken_back_for_adoption_leaves_the_run_joinable() {
+        for stopping in [false, true] {
+            let claim = claim("main_cadence", "running");
+            let (fleet, _db, _remote) = fixture(claim.clone()).await;
+            let leader = identity(&claim);
+            let result = CheckResultIdentity {
+                project_id: claim.project_id.clone(),
+                check_name: "rust-tests".into(),
+                input_hash: "original-input".into(),
+            };
+            let subscriber = || CoalescedSubscriber {
+                check_seat: None,
+                manual_request_id: None,
+                waiter: oneshot::channel().0,
+                priority: CellPriority::ReviewCheck,
+                requesting_job_id: None,
+                seat: cairn_fleet::seat::Seat::Ordinary,
+            };
+            let admit = |identity: &RequestIdentity| {
+                fleet.in_flight.lock().unwrap().admit(
+                    result.clone(),
+                    &PlacementDemand::default(),
+                    identity,
+                    identity.clone(),
+                    subscriber(),
+                )
+            };
+            assert!(admit(&leader).1);
+            if stopping {
+                fleet.runner_stop.begin(50);
+            }
+            fleet.detach_coalesced_subscriber(&leader, None);
+            let (joined, opened) = admit(&("late".into(), "late-attempt".into()));
+            assert_eq!(opened, !stopping);
+            assert_eq!(joined.leader == leader, stopping);
+        }
+    }
+
+    #[tokio::test]
     async fn live_consumer_guard_withdraws_before_result_and_after_recording_without_pinning_siblings(
     ) {
         for before_result in [true, false] {
@@ -578,7 +617,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_consumer_can_record_a_tombstoned_execution_before_terminal() {
+    async fn late_consumer_is_offered_its_own_run_once_the_abandoned_claim_settles() {
         sole_manual_abandonment(false, false, true).await;
     }
 
@@ -725,20 +764,13 @@ mod tests {
                         .await
                         .map_err(|e| e.to_string())?
                         .unwrap();
-                    assert_eq!(
-                        claim.state,
-                        if late_join { "recorded" } else { "cancelled" }
-                    );
+                    assert_eq!(claim.state, "cancelled");
                     let consumers = store::waiters(&probe_db, request, attempt)
                         .await
                         .map_err(|e| e.to_string())?;
-                    assert_eq!(consumers.len(), if late_join { 2 } else { 1 });
-                    assert!(consumers
-                        .iter()
-                        .all(|w| matches!(w.state.as_str(), "cancelled" | "delivered")));
-                    if !late_join {
-                        assert!(consumers.iter().all(|w| w.observation_id.is_none()));
-                    }
+                    assert_eq!(consumers.len(), 1);
+                    assert_eq!(consumers[0].state, "cancelled");
+                    assert!(consumers[0].observation_id.is_none());
                     Ok(())
                 })
                 .unwrap();
@@ -771,7 +803,7 @@ mod tests {
                     .unwrap()
                     .state,
                 "running",
-                "withdrawal cannot settle a joinable physical tombstone"
+                "withdrawal cannot settle a claim whose machine has not reported"
             );
             let mut source = physical.clone();
             source.request_id = "late-request".into();
@@ -779,6 +811,7 @@ mod tests {
             source.consumer_ref = "late-manual".into();
             orch.fleet
                 .register_check_claim(identity(&source), source.clone());
+            let late = identity(&source);
             let mut request = follower_request;
             request.request_id = source.request_id;
             request.attempt_id = source.attempt_id;
@@ -797,10 +830,10 @@ mod tests {
                     .await
             });
             tokio::time::timeout(Duration::from_secs(10), async {
-                while store::waiters(&db, &key.0, &key.1).await.unwrap().len() != 2 {
+                while !orch.fleet.in_flight.lock().unwrap().holds_leader(&late) {
                     assert!(
                         !task.is_finished(),
-                        "late join must wait on the original physical execution"
+                        "the late request waits behind the abandoned execution"
                     );
                     tokio::task::yield_now().await;
                 }
@@ -838,38 +871,30 @@ mod tests {
                 .await
                 .unwrap();
         }
-        if let Some(follower) = follower {
-            let delivery = tokio::time::timeout(Duration::from_secs(10), follower)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            orch.fleet
-                .record_check_claim_observation(&key, "rust-tests", "late-observation")
-                .await
-                .unwrap();
-            delivery
-                .publication
-                .consumer_guard()
-                .unwrap()
-                .deliver("late-observation")
-                .await
-                .unwrap();
-        }
         tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                if let Some(ExecutorMessage::ResultAck {
-                    request_id,
-                    attempt_id,
-                }) = remote.recv().await
-                {
-                    assert_eq!((request_id, attempt_id), key);
-                    break;
+            let (mut acknowledged, mut offered) = (false, !late_join);
+            while !(acknowledged && offered) {
+                match remote.recv().await {
+                    Some(ExecutorMessage::ResultAck {
+                        request_id,
+                        attempt_id,
+                    }) => {
+                        assert_eq!((request_id, attempt_id), key);
+                        acknowledged = true;
+                    }
+                    Some(ExecutorMessage::Offer { summary, .. }) => {
+                        assert_eq!(summary.request_id, "late-request");
+                        offered = true;
+                    }
+                    _ => {}
                 }
             }
         })
         .await
         .unwrap();
+        if let Some(follower) = follower {
+            follower.abort();
+        }
         assert_eq!(ack_count.load(Ordering::SeqCst), 1);
         assert!(!take_frames(&mut remote).iter().any(|f| matches!(
             f,

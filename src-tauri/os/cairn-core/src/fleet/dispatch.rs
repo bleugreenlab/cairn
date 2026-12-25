@@ -18,7 +18,7 @@ use cairn_fleet::coalescing::{
     check_subscriber, CoalescedLeaderCompletionGuard, CoalescedSubscriberDropGuard, CoalescingKey,
     LeaderSettlement, PlacementDemand,
 };
-use cairn_fleet::execution_lifetime::{CancelCause, CellAccount};
+use cairn_fleet::execution_lifetime::CancelCause;
 use cairn_fleet::execution_lifetime::{
     CommandExecutionObserver, CommandGrantObserver, GrantRecord, LeftRunningAttempt,
 };
@@ -163,7 +163,7 @@ impl DispatchFleetInternal for Fleet {
         &self,
         orch: &dyn FleetHost,
         result_identity: CheckResultIdentity,
-        mut request: CellRequest,
+        request: CellRequest,
     ) -> CoalescedDelivery {
         if request.mutation_policy != MutationPolicy::PureVerdict {
             return Err(CoalescedWaitError::refused(CellOutcome::Unavailable {
@@ -171,10 +171,6 @@ impl DispatchFleetInternal for Fleet {
                 diagnostic: "coalesced submission requires pure-verdict mutation policy".into(),
             }));
         }
-        let prepared = self
-            .prepare_execution(orch.residency(), &mut request)
-            .await
-            .map_err(CoalescedWaitError::refused)?;
         let public_identity = (request.request_id.clone(), request.attempt_id.clone());
         let (adoption_gate, metadata) = self.check_adoption_template_and_gate(&public_identity);
         let adoption_admission = adoption_gate.lock().await;
@@ -292,9 +288,23 @@ impl DispatchFleetInternal for Fleet {
                     return;
                 }
                 let leader = (request.request_id.clone(), request.attempt_id.clone());
-                let executed = pool
-                    .execute_prepared_accounted(host.as_ref(), request, None, prepared, None, None)
-                    .await;
+                let executed = match pool.await_withdrawn_runs(&leader).await {
+                    Some(cancelled) => cancelled,
+                    None => match pool.prepare_execution(host.residency(), &mut request).await {
+                        Ok(prepared) => {
+                            pool.execute_prepared_accounted(
+                                host.as_ref(),
+                                request,
+                                None,
+                                prepared,
+                                None,
+                                None,
+                            )
+                            .await
+                        }
+                        Err(outcome) => outcome.into(),
+                    },
+                };
                 pool.cancelled_leaders.lock().unwrap().remove(&leader);
                 pool.coalesced_leaders.lock().unwrap().remove(&leader);
                 pool.settle_leader_purpose(&leader, executed.abandoned_grant.clone());
@@ -574,28 +584,30 @@ impl DispatchFleetInternal for Fleet {
             self.spawn_leader(async move {
                 let mut completion_guard = completion_guard;
                 let mut request = request;
-                let (outcome, account, abandoned_grant) =
-                    match pool.prepare_execution(host.residency(), &mut request).await {
+                let executed = match pool.await_withdrawn_runs(&leader).await {
+                    Some(cancelled) => cancelled,
+                    None => match pool.prepare_execution(host.residency(), &mut request).await {
                         Ok(prepared) => {
                             if let Some(preparing) =
                                 pool.preparing_leaders.lock().unwrap().get_mut(&leader)
                             {
                                 preparing.last_progress_unix_ms = unix_time_ms();
                             }
-                            let executed = pool
-                                .execute_prepared_accounted(
-                                    host.as_ref(),
-                                    request,
-                                    Some(batch),
-                                    prepared,
-                                    None,
-                                    None,
-                                )
-                                .await;
-                            (executed.outcome, executed.account, executed.abandoned_grant)
+                            pool.execute_prepared_accounted(
+                                host.as_ref(),
+                                request,
+                                Some(batch),
+                                prepared,
+                                None,
+                                None,
+                            )
+                            .await
                         }
-                        Err(outcome) => (outcome, CellAccount::default(), None),
-                    };
+                        Err(outcome) => outcome.into(),
+                    },
+                };
+                let (outcome, account, abandoned_grant) =
+                    (executed.outcome, executed.account, executed.abandoned_grant);
                 let settled = |outcome: CellOutcome| LeaderSettlement::Settled {
                     outcome,
                     account: account.clone(),

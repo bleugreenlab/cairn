@@ -1432,20 +1432,8 @@ pub(crate) async fn revoke_for_resolution(
         }
     }
     for job in &revocation.jobs {
-        orch.fleet.cancel_job_requests(
-            job,
-            match resolution {
-                crate::transitions::Resolution::Merged => {
-                    cairn_fleet::execution_lifetime::CancelCause::IssueMerged
-                }
-                crate::transitions::Resolution::Closed => {
-                    cairn_fleet::execution_lifetime::CancelCause::IssueClosed
-                }
-                crate::transitions::Resolution::Done => {
-                    cairn_fleet::execution_lifetime::CancelCause::IssueDone
-                }
-            },
-        );
+        orch.fleet
+            .cancel_job_requests(job, crate::fleet::resolution_cancel_cause(resolution));
     }
     Ok(revocation)
 }

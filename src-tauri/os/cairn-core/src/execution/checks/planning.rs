@@ -1477,11 +1477,21 @@ async fn submit_single_planned_check_batch(
         });
         let submission = off_frame(|| async {
             match placement_stop.as_ref() {
-                Some(stop) => stop.until(submission).await.unwrap_or(Err(
-                    cairn_fleet::coalescing::CoalescedWaitError::Cancelled(
-                        cairn_fleet::execution_lifetime::CancelCause::OperatorRetracted,
-                    ),
-                )),
+                Some(stop) => {
+                    tokio::pin!(submission);
+                    tokio::select! {
+                        biased;
+                        () = stop.stopped() => {
+                            // WHY: Dropping the submission would retire its run without a cause.
+                            orch.fleet
+                                .cancel_request_with_cause(&request.request_id, stop.cause());
+                            Err(cairn_fleet::coalescing::CoalescedWaitError::Cancelled(
+                                stop.cause(),
+                            ))
+                        }
+                        delivery = &mut submission => delivery,
+                    }
+                }
                 None => submission.await,
             }
         });

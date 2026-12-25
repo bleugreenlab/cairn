@@ -1,7 +1,7 @@
 use crate::seat::{self, Seat};
 use crate::{
     callback_sink::lock_through_poison,
-    execution_lifetime::{CancelCause, CellAccount},
+    execution_lifetime::{CancelCause, CellAccount, ExecutedRequest, CLAIMED_ATTEMPT_POLL_MS},
     placement_state::CheckDispatchPhase,
     purpose,
     runtime::FleetRuntime,
@@ -17,7 +17,7 @@ use std::{
         Arc,
     },
 };
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 
 use cairn_common::executor_protocol::{
     executor_names_match, CellOutcome, CellRequest, CellUnavailableReason, CrossVerdictTarget,
@@ -225,6 +225,9 @@ pub struct InFlightExecution<D, P> {
     pub demand: PlacementDemand,
     pub subscribers: HashMap<RequestIdentity, CoalescedSubscriber<D>>,
     pub publication: P,
+    withdrawn: bool,
+    held_behind: Vec<RequestIdentity>,
+    open: watch::Sender<()>,
 }
 
 pub struct InFlightRegistry<D, P> {
@@ -241,18 +244,34 @@ impl<D, P: PublicationForRequest> InFlightRegistry<D, P> {
         identity: RequestIdentity,
         subscriber: CoalescedSubscriber<D>,
     ) -> (CoalescingKey, bool) {
+        let answering = |(key, execution): &(&CoalescingKey, &InFlightExecution<D, P>)| {
+            key.result == result && execution.demand.meets(demand)
+        };
         let joinable = self
             .by_key
             .iter()
-            .filter(|(key, execution)| key.result == result && execution.demand.meets(demand))
+            .filter(answering)
+            .filter(|(_, execution)| !execution.withdrawn)
             .min_by_key(|(key, execution)| (execution.demand != *demand, key.leader.clone()))
             .map(|(key, _)| key.clone());
         let Some(key) = joinable else {
+            // WHY: A withdrawn run's processes can outlive its cancel, so its replacement waits for
+            // it to settle instead of running a second copy beside it.
+            let held_behind = self
+                .by_key
+                .iter()
+                .filter(answering)
+                .map(|(key, _)| key.leader.clone())
+                .collect();
             let key = self.open(
                 CoalescingKey::new(result, leader.clone()),
                 demand.clone(),
                 HashMap::from([(identity, subscriber)]),
             );
+            self.by_key
+                .get_mut(&key)
+                .expect("the execution was just opened")
+                .held_behind = held_behind;
             return (key, true);
         };
         self.by_key
@@ -290,6 +309,9 @@ impl<D, P: PublicationForRequest> InFlightRegistry<D, P> {
                 demand,
                 subscribers,
                 publication,
+                withdrawn: false,
+                held_behind: Vec::new(),
+                open: watch::channel(()).0,
             },
         );
         key
@@ -343,6 +365,31 @@ impl<D, P> InFlightRegistry<D, P> {
         self.by_key.keys().any(|key| &key.leader == leader)
     }
 
+    pub fn set_withdrawn(&mut self, leader: &RequestIdentity, withdrawn: bool) {
+        for (key, execution) in &mut self.by_key {
+            if &key.leader == leader {
+                execution.withdrawn = withdrawn;
+            }
+        }
+    }
+
+    fn runs_ahead_of(
+        &self,
+        leader: &RequestIdentity,
+    ) -> Vec<(RequestIdentity, watch::Receiver<()>)> {
+        self.by_key
+            .iter()
+            .filter(|(key, _)| &key.leader == leader)
+            .flat_map(|(_, execution)| &execution.held_behind)
+            .flat_map(|ahead| {
+                self.by_key
+                    .iter()
+                    .filter(move |(key, _)| &key.leader == ahead)
+                    .map(|(key, execution)| (key.leader.clone(), execution.open.subscribe()))
+            })
+            .collect()
+    }
+
     pub fn detach(
         &mut self,
         identity: &RequestIdentity,
@@ -352,12 +399,14 @@ impl<D, P> InFlightRegistry<D, P> {
         let execution = self.by_key.get_mut(&key)?;
         let removed = execution.subscribers.remove(identity);
         let remaining = execution.subscribers.len();
-        // WHY: Keep an empty execution coalescible until its terminal outcome, since cancellation is asynchronous.
+        // WHY: Cancellation is asynchronous, so an empty execution stays registered until its
+        // terminal outcome: an identical request waits for that before it runs.
         let leader = if remaining == 0
             && !self.by_key.iter().any(|(candidate, other)| {
                 candidate.leader == key.leader && !other.subscribers.is_empty()
             }) {
             mark_cancelling(&key.leader);
+            self.set_withdrawn(&key.leader, true);
             Some(key.leader)
         } else {
             None
@@ -675,6 +724,16 @@ impl From<Seat> for SeatSnapshot {
 }
 
 impl<H> crate::runtime::FleetRuntime<H> {
+    pub(crate) fn run_ahead_of(&self, leader: &RequestIdentity) -> Option<RequestIdentity> {
+        self.in_flight
+            .lock()
+            .unwrap()
+            .runs_ahead_of(leader)
+            .into_iter()
+            .map(|(ahead, _)| ahead)
+            .min()
+    }
+
     pub fn seat_snapshot(&self, identity: &RequestIdentity) -> SeatSnapshot {
         let registry = self.in_flight.lock().unwrap();
         let seat = registry.leader_seat(identity).unwrap_or(Seat::Ordinary);
@@ -1085,6 +1144,14 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 return Detachment::Unknown;
             };
             let Some(detached) = registry.detach(identity, |leader| {
+                // WHY: Whoever consumes the retirement reads its cause next, so the cause is
+                // recorded first.
+                if let Some(cause) = on_behalf.clone() {
+                    self.cancel_causes
+                        .lock()
+                        .unwrap()
+                        .record(leader.clone(), cause);
+                }
                 self.cancelled_leaders
                     .lock()
                     .unwrap()
@@ -1094,7 +1161,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             };
             (leader, detached)
         };
-        if let (Some(cause), Some(subscriber)) = (on_behalf.clone(), removed) {
+        if let (Some(cause), Some(subscriber)) = (on_behalf, removed) {
             let _ = subscriber
                 .waiter
                 .send(Err(CoalescedWaitError::Cancelled(cause)));
@@ -1107,15 +1174,11 @@ impl<H: Send + 'static> FleetRuntime<H> {
         };
         if self.runner_stop.at().is_some() && self.adoption_owner(&leader).is_some() {
             self.cancelled_leaders.lock().unwrap().remove(&leader);
+            self.cancel_causes.lock().unwrap().take(&leader);
+            self.in_flight.lock().unwrap().set_withdrawn(&leader, false);
             return Detachment::Released { remaining };
         }
         self.retirements.notify_waiters();
-        if let Some(cause) = on_behalf {
-            self.cancel_causes
-                .lock()
-                .unwrap()
-                .record(leader.clone(), cause);
-        }
         let owner = self
             .queue
             .claimed_binding_of(&leader)
@@ -1163,6 +1226,72 @@ impl<H: Send + 'static> Drop for CoalescedSubscriberDropGuard<H> {
 impl<H: Send + 'static> FleetRuntime<H> {
     fn coalesced_leader(&self, identity: &RequestIdentity) -> Option<RequestIdentity> {
         self.in_flight.lock().unwrap().leader_of(identity)
+    }
+
+    pub async fn await_withdrawn_runs(&self, leader: &RequestIdentity) -> Option<ExecutedRequest> {
+        let mut ahead = self.in_flight.lock().unwrap().runs_ahead_of(leader);
+        if ahead.is_empty() {
+            return None;
+        }
+        let ended = async {
+            let mut told = HashMap::new();
+            loop {
+                ahead.retain(|(_, open)| open.has_changed().is_ok());
+                for (run, _) in &ahead {
+                    self.repeat_cancel_on_a_new_link(run, &mut told);
+                }
+                let Some((_, open)) = ahead.first_mut() else {
+                    return;
+                };
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(CLAIMED_ATTEMPT_POLL_MS),
+                    open.changed(),
+                )
+                .await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = self.retired(leader) => {
+                let mut executed: ExecutedRequest = CellOutcome::Cancelled {
+                    request_id: leader.0.clone(),
+                    attempt_id: leader.1.clone(),
+                }
+                .into();
+                executed.account.cancel_cause = self.cancel_causes.lock().unwrap().take(leader);
+                Some(executed)
+            }
+            stopped_at = self.runner_stop.stopped() => {
+                Some(self.stopped_outcome(stopped_at, leader, None).into())
+            }
+            () = ended => None,
+        }
+    }
+
+    // WHY: A cancel sent into a dropped link is lost, and the machine still runs the work when it
+    // returns on a new generation.
+    fn repeat_cancel_on_a_new_link(
+        &self,
+        run: &RequestIdentity,
+        told: &mut HashMap<RequestIdentity, (String, u64)>,
+    ) {
+        let Some(binding) = self.queue.claimed_binding_of(run) else {
+            return;
+        };
+        if told.get(run) == Some(&binding) {
+            return;
+        }
+        let sent = self.send_to(
+            &binding.0,
+            binding.1,
+            ExecutorMessage::Cancel {
+                request_id: run.0.clone(),
+                attempt_id: run.1.clone(),
+            },
+        );
+        if sent.is_ok() {
+            told.insert(run.clone(), binding);
+        }
     }
 
     pub fn check_dispatch_phase(&self, subscriber: &RequestIdentity) -> Option<CheckDispatch> {

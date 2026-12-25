@@ -1975,14 +1975,15 @@ impl<H: Send + 'static> FleetRuntime<H> {
         for key in keys {
             self.withdraw_check_purpose(&key, request);
         }
-        self.cancelled_leaders
-            .lock()
-            .unwrap()
-            .insert(request.clone());
+        self.in_flight.lock().unwrap().set_withdrawn(request, true);
         self.cancel_causes
             .lock()
             .unwrap()
             .record(request.clone(), cause.clone());
+        self.cancelled_leaders
+            .lock()
+            .unwrap()
+            .insert(request.clone());
         self.retirements.notify_waiters();
         self.detach_purpose_joiner(request, cause);
         if let Some((executor_id, generation)) = self.queue.binding_of(request) {

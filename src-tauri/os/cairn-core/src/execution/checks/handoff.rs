@@ -388,7 +388,15 @@ pub(crate) async fn file_wave(
             }
         };
         for older in supersede {
-            match requests::cancel_check_request(orch, db, older, &by).await {
+            let cancelled = requests::cancel_check_request(
+                orch,
+                db,
+                older,
+                &by,
+                cairn_fleet::execution_lifetime::CancelCause::Superseded,
+            )
+            .await;
+            match cancelled {
                 Ok(_) => superseded.push(older.id.clone()),
                 Err(error) => log::debug!("supersede {}: {error}", older.id),
             }
@@ -410,6 +418,7 @@ pub(crate) async fn cancel_for_issue(
     orch: &Orchestrator,
     db: &LocalDb,
     issue_id: &str,
+    resolution: crate::transitions::Resolution,
 ) -> Result<(), String> {
     let rows = requests::open_cadence_requests_of_issue(db, issue_id)
         .await
@@ -419,9 +428,14 @@ pub(crate) async fn cancel_for_issue(
         })?;
     let mut failed = Vec::new();
     for row in rows {
-        if let Err(error) =
-            requests::cancel_check_request(orch, db, &row, "the resolution of its pull request")
-                .await
+        if let Err(error) = requests::cancel_check_request(
+            orch,
+            db,
+            &row,
+            "the resolution of its pull request",
+            crate::fleet::resolution_cancel_cause(resolution),
+        )
+        .await
         {
             log::debug!("resolution of issue {issue_id}: {error}");
             failed.push(format!("{}: {error}", row.id));

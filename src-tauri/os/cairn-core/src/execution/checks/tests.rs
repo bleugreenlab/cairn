@@ -3255,6 +3255,26 @@ fn running_on(
     }
 }
 
+#[test]
+fn a_check_held_behind_a_cancelled_run_says_so_and_where() {
+    let dispatch = cairn_fleet::coalescing::CheckDispatch {
+        phase: cairn_fleet::placement_state::CheckDispatchPhase::AwaitingWithdrawnRun {
+            since_unix_ms: PARKED_AT,
+            executor_name: Some("bginf-studio".into()),
+        },
+        joined: None,
+    };
+    let wait = GroupWait::from_occupancy(predicted(292_000, 1));
+    let status = super::render::DispatchNarrator::new(wait, PARKED_AT).render(&dispatch, PARKED_AT);
+    assert_eq!(status.phase.as_deref(), Some("queued"));
+    let line = status.diagnostic.unwrap();
+    assert!(
+        line.starts_with("waiting for a cancelled run of the same check to end on ")
+            && line.contains("bginf-studio"),
+        "{line}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_outstanding_batch_moves_from_parked_to_running_on_its_board() {
     let reads = std::sync::atomic::AtomicUsize::new(0);

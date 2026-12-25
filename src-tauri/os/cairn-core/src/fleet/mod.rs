@@ -294,6 +294,18 @@ pub use cairn_fleet::runtime::ExecutorEnrollmentGate;
 
 pub type Fleet = cairn_fleet::Fleet<()>;
 
+pub(crate) fn resolution_cancel_cause(
+    resolution: crate::transitions::Resolution,
+) -> cairn_fleet::execution_lifetime::CancelCause {
+    use crate::transitions::Resolution;
+    use cairn_fleet::execution_lifetime::CancelCause;
+    match resolution {
+        Resolution::Merged => CancelCause::IssueMerged,
+        Resolution::Closed => CancelCause::IssueClosed,
+        Resolution::Done => CancelCause::IssueDone,
+    }
+}
+
 #[doc(hidden)]
 pub fn republish_run_request_facts(change: cairn_fleet::host::FleetFactsChange<'_>) {
     use crate::operator_requests::republish::{signal, FactsInput};

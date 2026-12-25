@@ -160,6 +160,10 @@ use crate::queue;
 use cairn_common::executor_protocol::{DeclineReason, EXECUTOR_PROGRESS_FRESHNESS_MS};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckDispatchPhase {
+    AwaitingWithdrawnRun {
+        since_unix_ms: u64,
+        executor_name: Option<String>,
+    },
     Preparing {
         since_unix_ms: u64,
     },

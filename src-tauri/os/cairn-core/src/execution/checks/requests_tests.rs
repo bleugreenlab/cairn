@@ -1458,14 +1458,21 @@ async fn cancel_settles_queued_before_placement_and_running_as_incomplete() {
         &orch.db.local,
         &row(&orch, &queued).await,
         "operator",
+        CancelCause::OperatorRetracted,
     )
     .await
     .unwrap();
     let settled = row(&orch, &queued).await;
     assert_eq!(settled.state, "cancelled");
-    cancel_check_request(&orch, &orch.db.local, &settled, "operator")
-        .await
-        .unwrap_err();
+    cancel_check_request(
+        &orch,
+        &orch.db.local,
+        &settled,
+        "operator",
+        CancelCause::OperatorRetracted,
+    )
+    .await
+    .unwrap_err();
 
     let running = insert_request(
         &orch,
@@ -1478,6 +1485,7 @@ async fn cancel_settles_queued_before_placement_and_running_as_incomplete() {
         &orch.db.local,
         &row(&orch, &running).await,
         "operator",
+        CancelCause::OperatorRetracted,
     )
     .await
     .unwrap();
@@ -1499,11 +1507,19 @@ async fn a_named_lane_is_cancelled_before_fleet_registration() {
     );
 
     let queued = row(&orch, &id).await;
-    let result = cancel_check_request(&orch, &orch.db.local, &queued, "operator").await;
+    let result = cancel_check_request(
+        &orch,
+        &orch.db.local,
+        &queued,
+        "operator",
+        CancelCause::Superseded,
+    )
+    .await;
     forget_driver_for_test(&id);
     result.unwrap();
 
     assert!(stop.is_stopped());
+    assert_eq!(stop.cause(), CancelCause::Superseded);
     let settled = row(&orch, &id).await;
     assert_eq!(settled.state, "cancelled");
     assert!(settled.observation_id.is_none());
@@ -1547,9 +1563,15 @@ async fn a_driver_snapshot_cannot_settle_over_a_durable_cancel() {
     .await;
     let cancelling = row(&orch, &id).await;
     assert!(cancelling.is_open());
-    cancel_check_request(&orch, &orch.db.local, &cancelling, "operator")
-        .await
-        .unwrap();
+    cancel_check_request(
+        &orch,
+        &orch.db.local,
+        &cancelling,
+        "operator",
+        CancelCause::OperatorRetracted,
+    )
+    .await
+    .unwrap();
     let settled = row(&orch, &id).await;
     assert_eq!(settled.state, "cancelled");
     assert!(settled.observation_id.is_none());
@@ -1889,12 +1911,22 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
     );
 }
 
+#[test]
+#[serial_test::serial(jj)]
+fn a_placement_stop_that_beats_the_withdrawal_retires_the_run_with_its_cause() {
+    filed_request_restart_before_grant_for(
+        super::super::CheckConsumer::Write,
+        RunnerEnd::PlacementStopFirst,
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RunnerEnd {
     Crash,
     Stop,
     StopWhileGranted,
     StopAfterCancel,
+    PlacementStopFirst,
 }
 
 #[test]
@@ -2113,6 +2145,45 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
         assert!(queued.request_id.is_some(), "the lane it was submitted as");
         assert!(queued.commit_sha.is_some());
 
+        if end == RunnerEnd::PlacementStopFirst {
+            first.fleet.handle_executor_message(
+                crate::fleet::COLOCATED_EXECUTOR_ID,
+                first_generation,
+                ExecutorMessage::Claim { entry_id: offered },
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let mut granted = None;
+                loop {
+                    match machine.recv().await.expect("the machine stays attached") {
+                        ExecutorMessage::Granted { request, .. } => {
+                            assert_eq!(Some(&request.request_id), queued.request_id.as_ref());
+                            granted = Some((request.request_id, request.attempt_id));
+                            request_placement_stop(&filed.id)
+                                .expect("the request is driven")
+                                .stop_because(CancelCause::Superseded);
+                        }
+                        ExecutorMessage::Cancel {
+                            request_id,
+                            attempt_id,
+                        } => {
+                            let run = (request_id, attempt_id);
+                            assert_eq!(granted.as_ref(), Some(&run));
+                            assert_eq!(
+                                first.fleet.cancel_causes.lock().unwrap().take(&run),
+                                Some(CancelCause::Superseded),
+                                "nothing but the placement stop has cancelled this run"
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("the stopped request's run is cancelled on its machine");
+            forget_driver_for_test(&filed.id);
+            return;
+        }
         if end == RunnerEnd::StopWhileGranted {
             first.fleet.handle_executor_message(
                 crate::fleet::COLOCATED_EXECUTOR_ID,

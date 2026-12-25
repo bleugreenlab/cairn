@@ -164,16 +164,29 @@ pub fn account_of_claimed_attempt(
 
 pub struct PlacementStop {
     stopped: tokio::sync::watch::Sender<bool>,
+    cause: std::sync::OnceLock<CancelCause>,
 }
 
 impl Default for PlacementStop {
     fn default() -> Self {
         let (stopped, _) = tokio::sync::watch::channel(false);
-        Self { stopped }
+        Self {
+            stopped,
+            cause: std::sync::OnceLock::new(),
+        }
     }
 }
 
 impl PlacementStop {
+    pub fn stop_because(&self, cause: CancelCause) {
+        let _ = self.cause.set(cause);
+        self.stop();
+    }
+
+    pub fn cause(&self) -> CancelCause {
+        self.cause.get().cloned().unwrap_or(CancelCause::Unrecorded)
+    }
+
     pub fn stop(&self) {
         self.stopped.send_replace(true);
     }
@@ -3410,12 +3423,18 @@ impl<H> FleetRuntime<H> {
                     .unwrap()
                     .get(identity)
                     .copied()?;
-                (
-                    CheckDispatchPhase::Preparing {
-                        since_unix_ms: preparing.since_unix_ms,
+                let since_unix_ms = preparing.since_unix_ms;
+                let phase = match self.run_ahead_of(identity) {
+                    Some(ahead) => CheckDispatchPhase::AwaitingWithdrawnRun {
+                        since_unix_ms,
+                        executor_name: self
+                            .queue
+                            .claimed_binding_of(&ahead)
+                            .map(|(executor_id, _)| self.executor_name_for_text(&executor_id)),
                     },
-                    None,
-                )
+                    None => CheckDispatchPhase::Preparing { since_unix_ms },
+                };
+                (phase, None)
             }
         };
         Some((phase, owner))

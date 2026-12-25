@@ -12033,6 +12033,11 @@ pub struct LearnedResourceEstimate {
 /// code past the command-line limit on stdin, both decided at its own spawn.
 /// Batch items keep the same program, args and stdin on the wire, and an older
 /// executor launches them as it did before.
+///
+/// A runner that holds a check behind a withdrawn identical run waits on its own
+/// registry, and may send that run's existing `Cancel` frame again after the
+/// link changes generation. An older executor already accepts a `Cancel` for an
+/// attempt it holds, is stopping, or no longer has.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

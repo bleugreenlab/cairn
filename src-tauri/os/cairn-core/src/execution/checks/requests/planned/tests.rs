@@ -1103,7 +1103,14 @@ async fn cancelling_a_granted_fixer_withdraws_its_waiter_before_the_result() {
         .await
         .unwrap()
         .unwrap();
-    let cancel = super::super::cancel_check_request(&orch, &orch.db.local, &row, "operator").await;
+    let cancel = super::super::cancel_check_request(
+        &orch,
+        &orch.db.local,
+        &row,
+        "operator",
+        CancelCause::OperatorRetracted,
+    )
+    .await;
     super::super::forget_driver_for_test(&id);
     cancel.unwrap();
     let row = load_request_by_id(&orch.db.local, &id)

@@ -3606,6 +3606,373 @@ async fn cancelling_the_only_request_on_a_queued_check_lane_withdraws_the_lane()
     .expect("a lane nobody waits on is withdrawn before any machine claims it");
 }
 
+async fn wait_for_open_runs(fleet: &Fleet, runs: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fleet.in_flight.lock().unwrap().by_key.len() != runs {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{runs} runs are registered"));
+}
+
+async fn assert_nothing_offered(executor: &mut mpsc::UnboundedReceiver<ExecutorMessage>) {
+    let offered = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            match executor.recv().await {
+                Some(ExecutorMessage::Offer { summary, .. }) => return summary.request_id,
+                Some(_) => {}
+                None => panic!("the executor stays attached"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        offered.is_err(),
+        "a second copy was offered while the withdrawn run was still alive: {offered:?}"
+    );
+}
+
+fn report_result(fleet: &Fleet, generation: u64, request: &CellRequest, outcome: CellOutcome) {
+    fleet.handle_executor_message(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        ExecutorMessage::Result {
+            request_id: request.request_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            outcome,
+        },
+    );
+}
+
+fn cancelled_on_machine(request: &CellRequest) -> CellOutcome {
+    CellOutcome::Cancelled {
+        request_id: request.request_id.clone(),
+        attempt_id: request.attempt_id.clone(),
+    }
+}
+
+async fn assert_passes_on_its_own_run(
+    fleet: &Fleet,
+    generation: u64,
+    executor: &mut mpsc::UnboundedReceiver<ExecutorMessage>,
+    check: tokio::task::JoinHandle<CoalescedDelivery>,
+    request_id: &str,
+) {
+    let entry_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match next_work_frame(executor).await {
+                Some(ExecutorMessage::Offer { entry_id, .. }) => return entry_id,
+                Some(_) => {}
+                None => panic!("the executor stays attached"),
+            }
+        }
+    })
+    .await
+    .expect("the late request's own run is offered");
+    let request = claim_until_granted(fleet, generation, &entry_id, executor).await;
+    assert_eq!(request.request_id, request_id);
+    report_result(
+        fleet,
+        generation,
+        &request,
+        passed_check_batch(&request, generation),
+    );
+    let delivered = tokio::time::timeout(Duration::from_secs(10), check)
+        .await
+        .expect("the late request is answered")
+        .unwrap();
+    assert!(
+        matches!(
+            &delivered,
+            Ok(CoalescedCellOutcome {
+                outcome: CellOutcome::Completed {
+                    exit_code: Some(0),
+                    ..
+                },
+                ..
+            })
+        ),
+        "the late request gets a verdict: {:?}",
+        delivered.as_ref().map(|delivered| &delivered.outcome)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_filed_after_an_identical_cancel_gets_its_own_verdict() {
+    for retired in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (sender, mut executor) = mpsc::unbounded_channel();
+        let generation = orch.fleet.attach_announced_executor(sender);
+        let withdrawn = spawn_requested_check(&orch, "withdrawn");
+        let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await
+        else {
+            panic!("the first request's lane is offered");
+        };
+        let running = claim_until_granted(&orch.fleet, generation, &entry_id, &mut executor).await;
+        if retired {
+            orch.fleet.retire_item(
+                &(running.request_id.clone(), running.attempt_id.clone()),
+                CancelCause::Superseded,
+            );
+        } else {
+            assert_eq!(
+                orch.fleet.cancel_request("withdrawn"),
+                CancelOutcome::Stopping
+            );
+        }
+
+        let late = spawn_requested_check(&orch, "late");
+        wait_for_open_runs(&orch.fleet, 2).await;
+        assert_nothing_offered(&mut executor).await;
+        assert!(!late.is_finished(), "retired: {retired}");
+        let waiting = orch
+            .fleet
+            .check_dispatch_phase(&("late:check".into(), format!("{}:check", running.attempt_id)))
+            .map(|dispatch| dispatch.phase);
+        assert!(
+            matches!(
+                waiting,
+                Some(CheckDispatchPhase::AwaitingWithdrawnRun {
+                    executor_name: Some(_),
+                    ..
+                })
+            ),
+            "{waiting:?}"
+        );
+
+        report_result(
+            &orch.fleet,
+            generation,
+            &running,
+            cancelled_on_machine(&running),
+        );
+        assert_passes_on_its_own_run(&orch.fleet, generation, &mut executor, late, "late").await;
+        let told = if retired {
+            CancelCause::Superseded
+        } else {
+            CancelCause::OperatorRetracted
+        };
+        let answer = match withdrawn.await.unwrap() {
+            Ok(delivered) => {
+                assert!(matches!(delivered.outcome, CellOutcome::Cancelled { .. }));
+                delivered.account.cancel_cause
+            }
+            Err(CoalescedWaitError::Cancelled(cause)) => Some(cause),
+            Err(other) => panic!("the withdrawn request is cancelled: {other:?}"),
+        };
+        assert_eq!(answer, Some(told));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_run_whose_machine_drops_releases_the_check_waiting_for_it() {
+    for returns in [false, true] {
+        withdrawn_run_loses_its_machine(returns).await;
+    }
+}
+
+async fn withdrawn_run_loses_its_machine(returns: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    if !returns {
+        orch.fleet
+            .claimed_attempt_silence
+            .0
+            .store(500, std::sync::atomic::Ordering::Relaxed);
+    }
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let withdrawn = spawn_requested_check(&orch, "withdrawn");
+    let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
+        panic!("the first request's lane is offered");
+    };
+    let running = claim_until_granted(&orch.fleet, generation, &entry_id, &mut executor).await;
+    let held: cairn_fleet::RequestIdentity =
+        (running.request_id.clone(), running.attempt_id.clone());
+    orch.fleet.cancel_request("withdrawn");
+    let _ = withdrawn.await.unwrap();
+    let late = spawn_requested_check(&orch, "late");
+    wait_for_open_runs(&orch.fleet, 2).await;
+
+    assert!(orch.fleet.disconnect_executor_observed(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        cairn_fleet::enrollment::ExecutorDisconnectOrigin::PeerOrIo,
+        || {},
+    ));
+    if !returns {
+        let answered = tokio::time::timeout(Duration::from_secs(10), late)
+            .await
+            .expect("a machine that stays gone does not hold the late check")
+            .unwrap();
+        assert!(!orch.fleet.in_flight.lock().unwrap().holds_leader(&held));
+        let withdrawn_too = match &answered {
+            Ok(delivered) => matches!(delivered.outcome, CellOutcome::Cancelled { .. }),
+            Err(error) => matches!(error, CoalescedWaitError::Cancelled(_)),
+        };
+        assert!(!withdrawn_too, "the late check inherited the cancel");
+        return;
+    }
+
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    orch.fleet.store_executor_snapshot(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        FleetSnapshot {
+            granted_attempts: vec![cairn_common::executor_protocol::GrantedAttempt {
+                request_id: held.0.clone(),
+                attempt_id: held.1.clone(),
+            }],
+            ..FleetSnapshot::default()
+        },
+        Default::default(),
+        true,
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match executor.recv().await {
+                Some(ExecutorMessage::Cancel { request_id, .. }) if request_id == held.0 => return,
+                Some(ExecutorMessage::Offer { .. }) => {
+                    panic!("a second copy was offered beside the returned run")
+                }
+                Some(_) => {}
+                None => panic!("the executor stays attached"),
+            }
+        }
+    })
+    .await
+    .expect("the returned machine is told again to stop the withdrawn run");
+    report_result(
+        &orch.fleet,
+        generation,
+        &running,
+        cancelled_on_machine(&running),
+    );
+    assert_passes_on_its_own_run(&orch.fleet, generation, &mut executor, late, "late").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_filed_after_a_queued_identical_cancel_gets_its_own_verdict() {
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let withdrawn = spawn_requested_check(&orch, "withdrawn");
+    let Some(ExecutorMessage::Offer { .. }) = next_work_frame(&mut executor).await else {
+        panic!("the first request's lane is offered");
+    };
+    assert_eq!(
+        orch.fleet.cancel_request("withdrawn"),
+        CancelOutcome::Stopping
+    );
+    let late = spawn_requested_check(&orch, "late");
+    assert!(matches!(
+        withdrawn.await.unwrap(),
+        Err(CoalescedWaitError::Cancelled(
+            CancelCause::OperatorRetracted
+        ))
+    ));
+    assert_passes_on_its_own_run(&orch.fleet, generation, &mut executor, late, "late").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_verdict_check_is_prepared_only_after_the_withdrawn_run_ends() {
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let withdrawn = spawn_requested_check(&orch, "withdrawn");
+    let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
+        panic!("the first request's lane is offered");
+    };
+    let running = claim_until_granted(&orch.fleet, generation, &entry_id, &mut executor).await;
+    orch.fleet.cancel_request("withdrawn");
+    let _ = withdrawn.await.unwrap();
+
+    let mut unpreparable = provenance_request();
+    unpreparable.request_id = "late".into();
+    unpreparable.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+    let late = cairn_common::task::spawn({
+        let orch = orch.clone();
+        async move {
+            orch.fleet
+                .submit_pure_verdict(&orch, result_identity(), unpreparable)
+                .await
+        }
+    });
+    wait_for_open_runs(&orch.fleet, 2).await;
+    assert_nothing_offered(&mut executor).await;
+    assert!(
+        !late.is_finished(),
+        "preparation was tried, and refused, beside the withdrawn run"
+    );
+
+    report_result(
+        &orch.fleet,
+        generation,
+        &running,
+        cancelled_on_machine(&running),
+    );
+    let delivered = tokio::time::timeout(Duration::from_secs(10), late)
+        .await
+        .expect("the held check goes on once the withdrawn run ends")
+        .unwrap();
+    assert!(
+        matches!(
+            &delivered,
+            Ok(CoalescedCellOutcome {
+                outcome: CellOutcome::Unavailable { .. },
+                ..
+            })
+        ),
+        "{:?}",
+        delivered.as_ref().map(|delivered| &delivered.outcome)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_cancelled_while_it_waits_for_a_withdrawn_run_never_dispatches() {
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let withdrawn = spawn_requested_check(&orch, "withdrawn");
+    let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
+        panic!("the first request's lane is offered");
+    };
+    let running = claim_until_granted(&orch.fleet, generation, &entry_id, &mut executor).await;
+    orch.fleet.cancel_request("withdrawn");
+    let _ = withdrawn.await.unwrap();
+
+    let second = spawn_requested_check(&orch, "second");
+    wait_for_open_runs(&orch.fleet, 2).await;
+    assert_eq!(orch.fleet.cancel_request("second"), CancelOutcome::Stopping);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("a waiting request is cancelled at once")
+            .unwrap(),
+        Err(CoalescedWaitError::Cancelled(
+            CancelCause::OperatorRetracted
+        ))
+    ));
+    wait_for_open_runs(&orch.fleet, 1).await;
+
+    let third = spawn_requested_check(&orch, "third");
+    wait_for_open_runs(&orch.fleet, 2).await;
+    assert_nothing_offered(&mut executor).await;
+    report_result(
+        &orch.fleet,
+        generation,
+        &running,
+        cancelled_on_machine(&running),
+    );
+    assert_passes_on_its_own_run(&orch.fleet, generation, &mut executor, third, "third").await;
+}
+
 #[tokio::test]
 async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
     use cairn_common::executor_protocol::{StorageFailureKind, StorageFailureStage};
