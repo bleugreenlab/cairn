@@ -32,7 +32,8 @@ struct MetadataProvider {
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(crate) struct PublishedModel {
+#[doc(hidden)]
+pub struct PublishedModel {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -181,15 +182,15 @@ fn fetch_published_metadata() -> Result<HashMap<String, PublishedModel>, String>
     decode_published_metadata(&body)
 }
 
-pub(crate) fn decode_subscription_model_ids(body: &str) -> Result<Vec<String>, String> {
+#[doc(hidden)]
+pub fn decode_subscription_model_ids(body: &str) -> Result<Vec<String>, String> {
     let response: SubscriptionModels = serde_json::from_str(body)
         .map_err(|error| format!("OpenCode Go model catalog JSON failed: {error}"))?;
     Ok(response.data.into_iter().map(|model| model.id).collect())
 }
 
-pub(crate) fn decode_published_metadata(
-    body: &str,
-) -> Result<HashMap<String, PublishedModel>, String> {
+#[doc(hidden)]
+pub fn decode_published_metadata(body: &str) -> Result<HashMap<String, PublishedModel>, String> {
     let index: HashMap<String, serde_json::Value> = serde_json::from_str(body)
         .map_err(|error| format!("OpenCode Go model metadata JSON failed: {error}"))?;
     let provider = index.get(METADATA_PROVIDER).ok_or_else(|| {
@@ -200,7 +201,8 @@ pub(crate) fn decode_published_metadata(
     Ok(provider.models)
 }
 
-pub(crate) fn build_catalog(
+#[doc(hidden)]
+pub fn build_catalog(
     ids: &[String],
     published: &HashMap<String, PublishedModel>,
 ) -> Vec<DiscoveredModel> {
@@ -310,7 +312,8 @@ fn unpublished_model(id: &str) -> DiscoveredModel {
     }
 }
 
-const MAKERS: &[(&str, &str)] = &[
+#[doc(hidden)]
+pub const MAKERS: &[(&str, &str)] = &[
     ("glm", "z-ai"),
     ("kimi", "moonshotai"),
     ("mimo", "xiaomi"),
@@ -319,7 +322,8 @@ const MAKERS: &[(&str, &str)] = &[
     ("minimax", "minimax"),
 ];
 
-fn maker(id: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn maker(id: &str) -> Option<String> {
     let id = id.to_ascii_lowercase();
     MAKERS
         .iter()
@@ -370,25 +374,4 @@ fn supported_parameters(metadata: &PublishedModel) -> Vec<String> {
 
 fn per_token(per_million: Option<f64>) -> Option<String> {
     per_million.map(|value| format!("{:.12}", value / 1_000_000.0))
-}
-
-#[cfg(test)]
-mod maker_tests {
-    use super::{maker, MAKERS};
-    use cairn_models::types::identity::identity;
-
-    #[test]
-    fn go_makers_agree_with_the_identity_table() {
-        for (prefix, expected) in MAKERS {
-            let first_party: Vec<_> = identity()
-                .models()
-                .filter(|model| model.id.starts_with(prefix) && model.maker.is_some())
-                .collect();
-            assert!(!first_party.is_empty(), "{prefix}");
-            for model in first_party {
-                assert_eq!(model.maker.as_deref(), Some(*expected), "{}", model.id);
-                assert_eq!(maker(&model.id).as_deref(), Some(*expected));
-            }
-        }
-    }
 }

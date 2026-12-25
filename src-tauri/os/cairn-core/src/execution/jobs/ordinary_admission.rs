@@ -834,7 +834,8 @@ fn defer_stateless_start(
     });
 }
 
-pub(crate) fn promote_private_lane(orch: &Orchestrator, lane: &str) {
+#[doc(hidden)]
+pub fn promote_private_lane(orch: &Orchestrator, lane: &str) {
     let promoter = orch.clone();
     let lane = lane.to_string();
     orch.spawn_blocking_detached(move || {
@@ -1390,8 +1391,9 @@ fn spawn_leased_start(
     });
 }
 
-#[cfg(test)]
-pub(crate) fn start_leased_for_test(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn start_leased_for_test(
     orch: &Orchestrator,
     lease: cairn_core_base::storage::AdmissionRequest,
     snapshot: cairn_core_base::storage::PreparedOrdinaryLaunch,

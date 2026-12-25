@@ -25,7 +25,8 @@ pub(super) fn go_context_window(orch: &Orchestrator, model: &str) -> Option<i64>
     orch.context_window_for_context_tokens(OPENCODE_BACKEND_KEY, Some(model))
 }
 
-pub(super) fn messages_adapter() -> AnthropicMessagesAdapter {
+#[doc(hidden)]
+pub fn messages_adapter() -> AnthropicMessagesAdapter {
     AnthropicMessagesAdapter {
         backend_key: OPENCODE_BACKEND_KEY,
         backend_name: OPENCODE_BACKEND_NAME,
@@ -55,7 +56,8 @@ pub(super) fn chat_family(api_key: &str) -> ChatFamily {
     }
 }
 
-pub(super) struct OpenCodeAdapter;
+#[doc(hidden)]
+pub struct OpenCodeAdapter;
 
 impl WireAdapter for OpenCodeAdapter {
     type Family = ChatFamily;

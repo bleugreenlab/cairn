@@ -115,7 +115,8 @@ pub(crate) async fn adapter_host(
     })
 }
 
-pub(crate) enum Asked {
+#[doc(hidden)]
+pub enum Asked {
     Ready(Route),
     Waiting { handle: RequestHandle, said: String },
 }
@@ -129,7 +130,8 @@ pub async fn served_inventory(orch: &Orchestrator) -> Result<Inventory, String> 
     Ok(inventory)
 }
 
-pub(crate) fn declare(
+#[doc(hidden)]
+pub fn declare(
     inventory: &mut Inventory,
     declarations: &BTreeMap<String, InferenceProfileDeclaration>,
 ) {
@@ -539,9 +541,10 @@ fn wait_on<C: Fn() -> bool, W: FnMut(&str)>(
     )
 }
 
-struct Pace {
-    poll_every: Duration,
-    slice: Duration,
+#[doc(hidden)]
+pub struct Pace {
+    pub poll_every: Duration,
+    pub slice: Duration,
 }
 
 const PACE: Pace = Pace {
@@ -549,14 +552,16 @@ const PACE: Pace = Pace {
     slice: Duration::from_millis(250),
 };
 
-struct Patience<'a, C, W> {
-    budget: Option<Duration>,
-    model: &'a str,
-    cancelled: C,
-    waiting: W,
+#[doc(hidden)]
+pub struct Patience<'a, C, W> {
+    pub budget: Option<Duration>,
+    pub model: &'a str,
+    pub cancelled: C,
+    pub waiting: W,
 }
 
-fn wait<C: Fn() -> bool, W: FnMut(&str)>(
+#[doc(hidden)]
+pub fn wait<C: Fn() -> bool, W: FnMut(&str)>(
     first: Asked,
     pace: &Pace,
     mut patience: Patience<'_, C, W>,
@@ -700,7 +705,7 @@ async fn probe(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeSet;
 
@@ -755,16 +760,6 @@ pub(crate) mod tests {
             cancelled,
             waiting: move |said: &str| heard.borrow_mut().push(said.to_string()),
         }
-    }
-
-    pub(crate) fn waited_for(
-        first: Asked,
-        heard: &RefCell<Vec<String>>,
-        polls: impl FnMut(&RequestHandle) -> Result<Asked, String>,
-    ) -> Result<Route, String> {
-        wait(first, &FAST, patience(None, || false, heard), polls, |_| {
-            panic!("an uncancelled caller cancels nothing")
-        })
     }
 
     #[test]

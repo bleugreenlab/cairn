@@ -1,8 +1,8 @@
-use super::http::{provider_object, Request};
-use crate::agent_process::process::SessionControl;
-use crate::backends::http_loop::HttpTurnControl;
-use crate::backends::retention::ZdrAdmission;
-use crate::models::{OpenRouterRouting, OpenRouterSort};
+use cairn_core::internal::agent_process::process::SessionControl;
+use cairn_core::internal::backends::http_loop::HttpTurnControl;
+use cairn_core::internal::backends::openrouter::http::{provider_object, Request};
+use cairn_core::internal::backends::retention::ZdrAdmission;
+use cairn_core::models::{OpenRouterRouting, OpenRouterSort};
 use cairn_models::interface::retention::{RequiredBy, ZdrBasis, ZeroDataRetention};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,11 +110,11 @@ fn send_interrupt_sets_cancel_flag() {
 }
 
 mod golden {
-    use super::super::adapter::OpenRouterAdapter;
-    use crate::backends::http_loop::scripted::{
+    use cairn_core::internal::backends::http_loop::scripted::{
         assert_golden, chat_text, record_turn, session_config,
     };
-    use crate::backends::Admitted;
+    use cairn_core::internal::backends::openrouter::adapter::OpenRouterAdapter;
+    use cairn_core::internal::backends::Admitted;
 
     #[tokio::test]
     async fn owned_turn_without_knobs() {

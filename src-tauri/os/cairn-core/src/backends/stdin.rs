@@ -25,7 +25,8 @@ where
     control.with_control(f)
 }
 
-pub(crate) fn prepare_rewind(
+#[doc(hidden)]
+pub fn prepare_rewind(
     process_state: &AgentProcessState,
     run_id: &str,
     rewind: &cairn_models::interface::rewind::NativeRewind,

@@ -452,7 +452,8 @@ impl Orchestrator {
         crate::backends::backend_for_name(Some(key)).serves(self, project_id)
     }
 
-    pub(crate) fn catalog_provider(&self, key: &str, project_id: Option<&str>) -> CatalogProvider {
+    #[doc(hidden)]
+    pub fn catalog_provider(&self, key: &str, project_id: Option<&str>) -> CatalogProvider {
         self.provider_record(
             key,
             project_id,

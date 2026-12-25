@@ -174,7 +174,8 @@ impl Drop for OnceGrant {
     }
 }
 
-pub(crate) async fn session_for_run(orch: &Orchestrator, run_id: &str) -> Option<String> {
+#[doc(hidden)]
+pub async fn session_for_run(orch: &Orchestrator, run_id: &str) -> Option<String> {
     let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
         .await
         .ok()?;

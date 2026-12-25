@@ -198,7 +198,8 @@ impl Orchestrator {
             .collect())
     }
 
-    pub(crate) fn claude_alias_report_committed(&self) {
+    #[doc(hidden)]
+    pub fn claude_alias_report_committed(&self) {
         self.claude_alias_cache
             .invalidate(CACHE_KEY, "session init reported");
         let _ = self.services.emitter.emit(

@@ -1,13 +1,17 @@
-pub(crate) mod conversation;
-pub(crate) mod http;
-pub(crate) use cairn_models::wire::openai_compat::wire;
+#[doc(hidden)]
+pub mod conversation;
+#[doc(hidden)]
+pub mod http;
+#[doc(hidden)]
+pub use cairn_models::wire::openai_compat::wire;
 
 use crate::backends::{completion_generation, CompletionError, CompletionRequest, CompletionRole};
 use cairn_models::turn::ChatFamily;
 use serde_json::Value;
 use wire::{ChatContent, ChatMessage};
 
-pub(crate) fn completion_body(
+#[doc(hidden)]
+pub fn completion_body(
     request: &CompletionRequest,
     family: &ChatFamily,
 ) -> Result<Value, CompletionError> {

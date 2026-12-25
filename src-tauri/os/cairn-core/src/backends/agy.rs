@@ -34,7 +34,8 @@ pub const AGY_BACKEND_KEY: &str = cairn_models::session::agy::AGY_PROVIDER;
 #[cfg(all(test, unix))]
 mod acp_pipe;
 #[cfg(target_os = "macos")]
-mod keychain;
+#[doc(hidden)]
+pub mod keychain;
 #[cfg(all(test, target_os = "macos"))]
 mod launch_tests;
 
@@ -371,7 +372,8 @@ impl AgentBackend for AgyBackend {
     }
 }
 
-pub(crate) fn refuse_off_provider(backend: &str, model: Option<&str>) -> Result<(), String> {
+#[doc(hidden)]
+pub fn refuse_off_provider(backend: &str, model: Option<&str>) -> Result<(), String> {
     match model {
         Some(model) if backend != AGY_BACKEND_KEY && is_agy_model(model) => Err(format!(
             "{model} runs only on Antigravity, but this session resolved to {backend}. Select it with its provider (agy) in the agent's model selection; Cairn never infers a provider from a Gemini model's name."
@@ -381,7 +383,8 @@ pub(crate) fn refuse_off_provider(backend: &str, model: Option<&str>) -> Result<
 }
 
 // WHY: Older agy conversations without a recorded host were opened on the database owner's machine.
-fn settle_residence(
+#[doc(hidden)]
+pub fn settle_residence(
     run_db: &Arc<cairn_core_base::storage::LocalDb>,
     start: &SessionStart,
     here: &str,
@@ -402,7 +405,8 @@ fn settle_residence(
     Ok(())
 }
 
-fn check_residence(
+#[doc(hidden)]
+pub fn check_residence(
     residence: &crate::sessions::queries::ConversationResidence,
     here: &str,
 ) -> Result<(), String> {
@@ -414,7 +418,8 @@ fn check_residence(
     Ok(())
 }
 
-fn agy_home(account_id: Option<&str>) -> Result<AgyHome, String> {
+#[doc(hidden)]
+pub fn agy_home(account_id: Option<&str>) -> Result<AgyHome, String> {
     let private = match account_id {
         Some(id) => cairn_common::paths::resolve_agy_profile_home(id)?,
         None => cairn_common::paths::agy_home(),
@@ -460,8 +465,10 @@ fn launch_env(
     env
 }
 
-struct AgyReaderHost {
-    transcripts: super::transcript_host::SessionTranscriptHost,
+#[doc(hidden)]
+pub struct AgyReaderHost {
+    #[doc(hidden)]
+    pub transcripts: super::transcript_host::SessionTranscriptHost,
 }
 
 impl std::ops::Deref for AgyReaderHost {
@@ -804,19 +811,25 @@ impl AgyHost for AgyReaderHost {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HoldGate {
+#[doc(hidden)]
+pub enum HoldGate {
     UndeclaredReset,
     AuthenticationRequired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RefusalHold {
-    retry_not_before: Option<i64>,
-    boundary_source: &'static str,
-    gate: Option<HoldGate>,
+#[doc(hidden)]
+pub struct RefusalHold {
+    #[doc(hidden)]
+    pub retry_not_before: Option<i64>,
+    #[doc(hidden)]
+    pub boundary_source: &'static str,
+    #[doc(hidden)]
+    pub gate: Option<HoldGate>,
 }
 
-fn refusal_hold(refusal: &ProviderRefusal, now: i64) -> RefusalHold {
+#[doc(hidden)]
+pub fn refusal_hold(refusal: &ProviderRefusal, now: i64) -> RefusalHold {
     match refusal {
         ProviderRefusal::Quota { reset } => {
             let reset = match reset {
@@ -1115,7 +1128,8 @@ fn sign_in_command(agy: &str, home: &str) -> String {
     )
 }
 
-fn sign_in_script(agy: &str, home: &str) -> String {
+#[doc(hidden)]
+pub fn sign_in_script(agy: &str, home: &str) -> String {
     let foreign_identity = FOREIGN_IDENTITY_ENV.join(" ");
     format!(
         "#!/bin/sh\n# Opened by Cairn. Sign in to Antigravity here, then continue the held work in Cairn.\nunset {foreign_identity}\n{}\n",
@@ -1152,664 +1166,10 @@ fn open_terminal_running(script: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
 
-    const NOW: i64 = 1_796_000_000;
-
-    #[test]
-    fn the_sign_in_script_runs_the_managed_agy_in_the_private_home_without_its_updater() {
-        let script = sign_in_script(
-            "/Users/o'neil/tools/agy/1.5.22-mac_arm64/agy",
-            "/Users/o'neil/My Cairn/agy-home",
-        );
-        assert!(script.starts_with("#!/bin/sh\n"));
-        assert!(script.contains(&format!("\nunset {}\n", FOREIGN_IDENTITY_ENV.join(" "))));
-        assert!(script.ends_with(
-            "\ncd '/Users/o'\\''neil/My Cairn/agy-home' && exec env HOME='/Users/o'\\''neil/My Cairn/agy-home' AGY_CLI_DISABLE_AUTO_UPDATE=true '/Users/o'\\''neil/tools/agy/1.5.22-mac_arm64/agy'\n"
-        ));
-        assert!(cairn_common::paths::agy_home().ends_with(cairn_common::paths::AGY_HOME_DIR));
-    }
-
-    #[test]
-    fn a_quota_waits_only_on_a_future_reset_agy_printed() {
-        let hold = refusal_hold(
-            &ProviderRefusal::Quota {
-                reset: Some(QuotaReset::At("2026-12-08T19:53:36Z".to_string())),
-            },
-            NOW,
-        );
-        assert_eq!(hold.retry_not_before, Some(1_796_759_616));
-        assert_eq!(hold.gate, None);
-        let hold = refusal_hold(
-            &ProviderRefusal::Quota {
-                reset: Some(QuotaReset::InSeconds(219_027)),
-            },
-            NOW,
-        );
-        assert_eq!(hold.retry_not_before, Some(NOW + 219_027));
-        assert_eq!(hold.gate, None);
-
-        for reset in [
-            None,
-            Some(QuotaReset::At("2020-01-01T00:00:00Z".to_string())),
-            Some(QuotaReset::At("not a time".to_string())),
-            Some(QuotaReset::InSeconds(0)),
-        ] {
-            let refusal = ProviderRefusal::Quota { reset };
-            let hold = refusal_hold(&refusal, NOW);
-            assert_eq!(hold.retry_not_before, None, "{refusal:?}");
-            assert_eq!(hold.gate, Some(HoldGate::UndeclaredReset), "{refusal:?}");
-        }
-    }
-
-    #[test]
-    fn a_conversation_resumes_and_forks_only_on_its_machine() {
-        use crate::sessions::queries::ConversationResidence;
-        let recorded = ConversationResidence {
-            host_id: Some("mac".to_string()),
-            usage_baseline: None,
-        };
-        let refused = check_residence(&recorded, "linux").unwrap_err();
-        assert!(refused.contains("another machine"), "{refused}");
-        assert!(check_residence(&recorded, "mac").is_ok());
-
-        let unclaimed = ConversationResidence {
-            host_id: None,
-            usage_baseline: None,
-        };
-        assert!(check_residence(&unclaimed, "linux").is_ok());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn settle_residence_refuses_cross_machine_resume_and_fork() {
-        let db = Arc::new(cairn_db::storage::migrated_test_db("agy-residence-fork.db").await);
-        db.execute_batch(
-            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w1', 'W', 1, 1);
-             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-             VALUES ('p1', 'w1', 'P', 'p', '/tmp/p', 1, 1);
-             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
-             VALUES ('job-1', 'p1', 'running', 1, 1);",
-        )
-        .await
-        .unwrap();
-        crate::sessions::queries::create_with_id(&db, "src-sess", Some("job-1"), None, "agy")
-            .await
-            .unwrap();
-        crate::sessions::queries::create_with_id(&db, "fork-sess", Some("job-1"), None, "agy")
-            .await
-            .unwrap();
-        db.execute_batch(
-            "UPDATE sessions SET backend_id = 'conv-1', host_id = 'mac-a' WHERE id = 'src-sess'",
-        )
-        .await
-        .unwrap();
-
-        let resume = SessionStart::Resume {
-            session_id: "src-sess".to_string(),
-            backend_id: "conv-1".to_string(),
-        };
-        let fork = SessionStart::Fork {
-            session_id: "fork-sess".to_string(),
-            source_backend_id: "conv-1".to_string(),
-        };
-
-        let db_r = db.clone();
-        let err = tokio::task::spawn_blocking(move || settle_residence(&db_r, &resume, "mac-b"))
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(err.contains("another machine"), "{err}");
-
-        let db_f = db.clone();
-        let fork_clone = fork.clone();
-        let err =
-            tokio::task::spawn_blocking(move || settle_residence(&db_f, &fork_clone, "mac-b"))
-                .await
-                .unwrap()
-                .unwrap_err();
-        assert!(err.contains("another machine"), "{err}");
-
-        let db_ok = db.clone();
-        tokio::task::spawn_blocking(move || settle_residence(&db_ok, &fork, "mac-a"))
-            .await
-            .unwrap()
-            .unwrap();
-        let forked_host = db
-            .query_opt_text("SELECT host_id FROM sessions WHERE id = 'fork-sess'", ())
-            .await
-            .unwrap();
-        assert_eq!(forked_host.as_deref(), Some("mac-a"));
-    }
-
-    #[tokio::test]
-    async fn every_hold_agy_arms_records_a_boundary_the_table_admits() {
-        let db = cairn_db::storage::migrated_test_db("agy-holds.db").await;
-        let schema = db
-            .query_opt_text(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'provider_limit_holds'",
-                (),
-            )
-            .await
-            .unwrap()
-            .expect("the hold table");
-        for refusal in [
-            ProviderRefusal::Quota {
-                reset: Some(QuotaReset::At("2026-12-08T19:53:36Z".to_string())),
-            },
-            ProviderRefusal::Quota { reset: None },
-            ProviderRefusal::AuthenticationRequired,
-        ] {
-            let source = refusal_hold(&refusal, NOW).boundary_source;
-            assert!(
-                schema.contains(&format!("'{source}'")),
-                "{refusal:?} records {source}, which the table refuses"
-            );
-        }
-    }
-
-    #[test]
-    fn an_invalid_profile_never_resolves_to_the_legacy_home() {
-        assert!(agy_home(Some("acc_google_2")).is_err());
-    }
-
-    #[test]
-    fn a_signed_out_cli_waits_on_the_operator() {
-        let hold = refusal_hold(&ProviderRefusal::AuthenticationRequired, NOW);
-        assert_eq!(hold.retry_not_before, None);
-        assert_eq!(hold.gate, Some(HoldGate::AuthenticationRequired));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_registered_backend_serves_only_sessions() {
-        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-        let backend = super::super::backend_for_name(Some(AGY_BACKEND_KEY));
-        assert_eq!(backend.name(), AGY_BACKEND_NAME);
-        assert_eq!(
-            backend.serves(&orch, None),
-            vec![ServedVerb {
-                verb: Verb::Session,
-                wire: Wire::AgyAcp,
-            }]
-        );
-        assert!(backend
-            .response_completion_availability(&orch, None)
-            .is_err());
-        assert!(backend.native_tools_removed().is_err());
-        assert!(backend.takes_input_only_between_turns());
-        let declared = backend.declared_models();
-        assert_eq!(
-            declared.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            cairn_models::types::catalog::AGY_MODELS
-        );
-        assert!(declared.iter().all(|model| !model.is_default
-            && model.context_window
-                == Some(cairn_models::types::catalog::AGY_GEMINI_4_CONTEXT_WINDOW)
-            && !model.supported_reasoning_efforts.is_empty()
-            && model.default_reasoning_effort.as_deref() == Some("high")
-            && model.serves
-                == Some(vec![ServedVerb {
-                    verb: Verb::Session,
-                    wire: Wire::AgyAcp,
-                }])));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_explicit_antigravity_model_is_offered_only_for_a_session() {
-        use cairn_models::interface::{ModelScope, Models, OfferQuery};
-        use cairn_models::types::catalog::{VerbKind, AGY_MODELS};
-        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-        let mut enabled = orch.enabled_providers();
-        enabled.push(AGY_BACKEND_KEY.to_string());
-        orch.update_settings(crate::models::UpdateSettings {
-            enabled_providers: Some(enabled),
-            ..Default::default()
-        })
-        .unwrap();
-        let catalog = orch.catalog(&ModelScope::default()).unwrap();
-        for slug in AGY_MODELS.iter().copied().chain(["gemini-4-neon-high"]) {
-            let requested = format!("{AGY_BACKEND_KEY}/{slug}");
-            assert!(
-                catalog
-                    .offer_for(OfferQuery {
-                        requested: Some(&requested),
-                        ..OfferQuery::new(VerbKind::Session)
-                    })
-                    .is_ok(),
-                "{requested} as a session"
-            );
-            for verb in VerbKind::ALL
-                .into_iter()
-                .filter(|verb| *verb != VerbKind::Session)
-            {
-                assert!(
-                    catalog
-                        .offer_for(OfferQuery {
-                            requested: Some(&requested),
-                            ..OfferQuery::new(verb)
-                        })
-                        .is_err(),
-                    "{requested} must not serve {verb:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_gemini_model_selected_under_antigravity_never_lands_on_claude() {
-        use crate::models::{Model, ModelSelection};
-        for slug in cairn_models::types::catalog::AGY_MODELS
-            .iter()
-            .copied()
-            .chain(["gemini-4-neon-high", "gemini-4-carbon-medium"])
-        {
-            let selected = ModelSelection::new(AGY_BACKEND_KEY, Model::new(slug));
-            assert_eq!(
-                super::super::effective_backend_name(Some(&selected), Some(slug)).as_deref(),
-                Some(AGY_BACKEND_KEY)
-            );
-            assert_eq!(
-                crate::execution::jobs::node_selection::pinned(Some(slug), Some(&selected))
-                    .unwrap()
-                    .backend,
-                AGY_BACKEND_KEY
-            );
-            assert!(refuse_off_provider(AGY_BACKEND_KEY, Some(slug)).is_ok());
-
-            let inferred = super::super::effective_backend_name(None, Some(slug)).unwrap();
-            assert_eq!(inferred, "claude", "the trap this guards");
-            let refused = refuse_off_provider(&inferred, Some(slug)).unwrap_err();
-            assert!(refused.contains("only on Antigravity"), "{refused}");
-        }
-        assert!(refuse_off_provider("claude", Some("sonnet")).is_ok());
-    }
-
-    #[tokio::test]
-    async fn agy_success_settles_from_reader_thread_when_usage_needs_refresh() {
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
-        let db = orch.db.local.clone();
-        db.execute_batch(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-               VALUES('p','w','P','P','/tmp/agy-success',1,1);
-             INSERT INTO jobs(id,project_id,status,created_at,updated_at)
-               VALUES('j','p','running',1,1);
-             INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
-               VALUES('s','j','agy','open',1,1,1);
-             INSERT INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
-               VALUES('r','p','j','s','live',1,1);
-             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
-               VALUES('t','s','r','j',1,'running','initial',1,1);
-             UPDATE jobs SET current_turn_id='t',current_session_id='s' WHERE id='j';",
-        ).await.unwrap();
-        let process = crate::agent_process::process::ActiveProcess::new(
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            Some("s".into()),
-            Some("j".into()),
-        );
-        orch.process_state
-            .register_process("r".into(), process)
-            .unwrap();
-        orch.process_state.begin_turn("r", "t");
-        let host = AgyReaderHost {
-            transcripts: super::super::transcript_host::SessionTranscriptHost {
-                orch: orch.clone(),
-                emitter: orch.services.emitter.clone(),
-                run_id: "r".into(),
-                session_id: Some("s".into()),
-                run_db: db.clone(),
-            },
-        };
-        // WHY: Leave the runtime unpolled so the detached usage probe cannot execute a real CLI.
-        let state = thread::spawn(move || {
-            assert!(tokio::runtime::Handle::try_current().is_err());
-            host.complete(AgyTurnEnd::Completed, false);
-            run_backend_db(AGY_BACKEND_NAME, async move {
-                db.read(|conn| {
-                    Box::pin(async move {
-                        let mut rows = conn
-                            .query("SELECT state FROM turns WHERE id='t'", ())
-                            .await?;
-                        rows.next().await?.unwrap().text(0)
-                    })
-                })
-                .await
-                .map_err(|error| error.to_string())
-            })
-            .unwrap()
-        })
-        .join()
-        .expect("successful ACP completion must not panic");
-        assert!(orch.process_state.is_warm("r"));
-        assert_eq!(orch.process_state.get_current_turn_id("r"), None);
-        assert!(orch
-            .provider_usage_captures
-            .lock()
-            .unwrap()
-            .contains(&("agy".to_string(), "agy".to_string())));
-        assert_eq!(state, "complete");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn agy_reader_host_keeps_process_warm_when_host_cancel_beats_transition_to_warm() {
-        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-        let run_id = "run-agy-warm-cancel".to_string();
-        let job_id = "job-agy-warm-cancel".to_string();
-        let control: Arc<Mutex<Option<Box<dyn cairn_models::interface::session::SessionControl>>>> =
-            Arc::new(Mutex::new(None));
-        let process = crate::agent_process::process::ActiveProcess::new(
-            Arc::new(Mutex::new(None)),
-            control,
-            Some("sess-agy".to_string()),
-            Some(job_id.clone()),
-        );
-        orch.process_state
-            .register_process(run_id.clone(), process)
-            .unwrap();
-
-        let host = Arc::new(AgyReaderHost {
-            transcripts: super::super::transcript_host::SessionTranscriptHost {
-                orch: orch.clone(),
-                emitter: orch.services.emitter.clone(),
-                run_id: run_id.clone(),
-                session_id: Some("sess-agy".to_string()),
-                run_db: orch.db.local.clone(),
-            },
-        });
-
-        let lock = orch.job_launch_lock(&job_id);
-        let guard = lock.lock().unwrap();
-        assert!(!orch.process_state.is_warm(&run_id));
-        let host_bg = Arc::clone(&host);
-        let handle = thread::spawn(move || {
-            host_bg.complete(
-                AgyTurnEnd::Interrupted {
-                    message: "Antigravity turn interrupted by operator".to_string(),
-                    host_requested: true,
-                },
-                false,
-            );
-        });
-        thread::sleep(std::time::Duration::from_millis(30));
-        orch.process_state.transition_to_warm(&run_id);
-        drop(guard);
-        handle.join().unwrap();
-
-        assert_eq!(
-            orch.process_state.has_process(&run_id),
-            Some(true),
-            "host-requested ACP cancel arriving before transition_to_warm must keep the process warm"
-        );
-        assert!(orch.process_state.is_warm(&run_id));
-
-        host.complete(
-            AgyTurnEnd::Interrupted {
-                message: "Antigravity turn stopped after artifact handoff".to_string(),
-                host_requested: true,
-            },
-            true,
-        );
-        assert_eq!(
-            orch.process_state.has_process(&run_id),
-            Some(true),
-            "artifact handoff ACP cancel must keep the process warm"
-        );
-        assert!(orch.process_state.is_warm(&run_id));
-
-        let unsolicited_run = "run-agy-unsolicited-cancel".to_string();
-        let proc2 = crate::agent_process::process::ActiveProcess::new(
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            Some("sess-agy-2".to_string()),
-            None,
-        );
-        orch.process_state
-            .register_process(unsolicited_run.clone(), proc2)
-            .unwrap();
-        let host2 = AgyReaderHost {
-            transcripts: super::super::transcript_host::SessionTranscriptHost {
-                orch: orch.clone(),
-                emitter: orch.services.emitter.clone(),
-                run_id: unsolicited_run.clone(),
-                session_id: Some("sess-agy-2".to_string()),
-                run_db: orch.db.local.clone(),
-            },
-        };
-        host2.complete(
-            AgyTurnEnd::Interrupted {
-                message: "Antigravity cancelled the turn".to_string(),
-                host_requested: false,
-            },
-            false,
-        );
-        assert_eq!(
-            orch.process_state.has_process(&unsolicited_run),
-            Some(false),
-            "unsolicited provider cancel must retire the process"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn open_time_provider_refused_arms_hold_after_prepared_turn_attachment() {
-        use cairn_models::interface::session::{
-            LaunchedSession, SessionHost, SessionProvider, SessionSpec,
-        };
-
-        struct SignedOutAgy;
-        impl SessionProvider for SignedOutAgy {
-            fn open(
-                &self,
-                _host: &dyn SessionHost,
-                _spec: SessionSpec,
-            ) -> Result<LaunchedSession, SessionError> {
-                Err(SessionError::ProviderRefused {
-                    refusal: ProviderRefusal::AuthenticationRequired,
-                    evidence: "Authentication required".to_string(),
-                })
-            }
-        }
-
-        cairn_common::scratch::testing::pin_private_root();
-        let root = tempfile::tempdir().unwrap().keep();
-        let config_dir = root.join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        let local_db =
-            cairn_core_base::storage::LocalDb::open_migrated_for_test(root.join("orch.db"))
-                .await
-                .unwrap();
-        let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
-        );
-        let db_state = Arc::new(cairn_core_base::db::DbState::new(
-            Arc::new(local_db),
-            search,
-        ));
-        let services =
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build());
-        let base_runtime = crate::orchestrator::models::ModelRuntime::local(
-            services.process.clone(),
-            cairn_models::managed::ManagedTools::for_host(),
-        );
-        let runtime = crate::orchestrator::models::ModelRuntime {
-            agy: Arc::new(SignedOutAgy),
-            ..base_runtime
-        };
-        let orch = crate::orchestrator::OrchestratorBuilder::new(
-            db_state,
-            services,
-            config_dir,
-            crate::surface_testing::surface_ports(),
-        )
-        .models_runtime(runtime)
-        .build();
-
-        let db = orch.db.local.clone();
-        db.execute_batch(
-            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w-ref', 'W', 1, 1);
-             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-             VALUES ('p-ref', 'w-ref', 'P', 'PREF', '/tmp/pref', 1, 1);
-             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
-             VALUES ('job-ref', 'p-ref', 'running', 1, 1);",
-        )
-        .await
-        .unwrap();
-        crate::sessions::queries::create_with_id(&db, "sess-ref", Some("job-ref"), None, "agy")
-            .await
-            .unwrap();
-        db.execute_batch(
-            "INSERT INTO runs(id, project_id, job_id, session_id, status, start_mode, created_at, updated_at)
-             VALUES ('run-ref', 'p-ref', 'job-ref', 'sess-ref', 'starting', 'new', 1, 1);
-             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
-             VALUES ('turn-ref', 'sess-ref', 'run-ref', 'job-ref', 1, 'pending', 'initial', 1, 1);
-             UPDATE jobs SET current_turn_id = 'turn-ref' WHERE id = 'job-ref';",
-        )
-        .await
-        .unwrap();
-
-        let home_uri = "cairn://p/PREF/1/1/builder".to_string();
-        let audience = crate::callback::run_bearer::audience_for_host("127.0.0.1");
-        let mcp_bearer = orch
-            .run_bearers
-            .mint("run-ref", &home_uri, audience.clone())
-            .unwrap();
-        let bearer_token =
-            crate::callback::run_bearer::service_credential(&mcp_bearer, &audience).unwrap();
-        assert!(orch.run_bearers.verify(&bearer_token, &audience).is_ok());
-        let cfg = SessionConfig {
-            run_id: "run-ref".to_string(),
-            working_dir: "/tmp".to_string(),
-            project_id: "p-ref".to_string(),
-            project_key: "PREF".to_string(),
-            prompt: "hi".to_string(),
-            goal_objective: None,
-            clear_native_goal: false,
-            message_content: crate::agent_process::stdin::MessageContent::text("hi"),
-            opening_author: cairn_models::interface::session::InputAuthor::Operator,
-            system_prompt_content: None,
-            system_prompt_dynamic_tail: None,
-            project_instructions: None,
-            model: Some(crate::models::Model::new("gemini-4-neon")),
-            session_start: super::super::SessionStart::New {
-                session_id: "sess-ref".to_string(),
-            },
-            mcp: crate::config::mcp_setup::stdio_attachment(
-                "cairn-cmd",
-                3849,
-                None,
-                "dev",
-                None,
-                "standard",
-            ),
-            mcp_bearer: Some(mcp_bearer),
-            home_uri,
-            max_thinking_tokens: None,
-            reasoning_effort: None,
-            service_tier: None,
-            permissions: super::super::AgentPermissions::new(crate::models::Fence::Allow),
-            bidirectional: true,
-            identity: None,
-            account_id: None,
-            output_schema: None,
-            prompt_profile: crate::system_prompt::PromptProfile::Authoring,
-            prepared_turn: None,
-            is_ephemeral_call: false,
-            held_at_gate: false,
-        };
-
-        let orch_clone = orch.clone();
-        tokio::task::spawn_blocking(move || {
-            let lock = orch_clone.job_launch_lock("job-ref");
-            let guard = lock.lock().unwrap();
-            let admitted = crate::backends::Admitted::for_test(None);
-            AgyBackend
-                .start_session(cfg, &orch_clone, admitted)
-                .expect("open-time ProviderRefused should return Ok for admission handoff");
-            let identity = orch_clone
-                .process_state
-                .capture_process_identity("run-ref")
-                .expect("placeholder process registered for admission handoff");
-            let db_run = orch_clone.db.local.clone();
-            run_backend_db(AGY_BACKEND_NAME, async move {
-                db_run
-                    .execute(
-                        "UPDATE turns SET state = 'running', updated_at = 2 WHERE id = 'turn-ref' AND state = 'pending'",
-                        (),
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            })
-            .unwrap();
-            orch_clone
-                .process_state
-                .begin_turn_if_identity(&identity, "turn-ref")
-                .expect("placeholder process adopts prepared turn");
-            drop(guard);
-        })
-        .await
-        .unwrap();
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            let hold_gate = db
-                .query_opt_text(
-                    "SELECT resume_gate FROM provider_limit_holds WHERE job_id = 'job-ref' AND state = 'active'",
-                    (),
-                )
-                .await
-                .unwrap();
-            let run_status = db
-                .query_opt_text("SELECT status FROM runs WHERE id = 'run-ref'", ())
-                .await
-                .unwrap();
-            if hold_gate.is_some()
-                && run_status.as_deref() == Some("exited")
-                && orch.process_state.has_process("run-ref") == Some(false)
-            {
-                assert_eq!(hold_gate.as_deref(), Some("authentication_required"));
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for open-time provider hold (gate={hold_gate:?}, run_status={run_status:?}, has_process={:?})",
-                orch.process_state.has_process("run-ref")
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        let run_status = db
-            .query_opt_text("SELECT status FROM runs WHERE id = 'run-ref'", ())
-            .await
-            .unwrap();
-        assert_eq!(run_status.as_deref(), Some("exited"));
-        assert!(
-            orch.run_bearers.verify(&bearer_token, &audience).is_err(),
-            "open-time refusal finalization must revoke the run's MCP bearer"
-        );
-
-        let turn_state = db
-            .query_opt_text("SELECT state || ':' || COALESCE(yield_reason, '') FROM turns WHERE id = 'turn-ref'", ())
-            .await
-            .unwrap();
-        assert_eq!(turn_state.as_deref(), Some("yielded:provider_limit"));
-
-        let error_count = db
-            .query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE run_id = 'run-ref' AND event_type = 'error'",
-                (),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            error_count,
-            Some(0),
-            "open-time provider refusal must not write an error transcript row"
-        );
-    }
-
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recovered_replacement_reaches_agy_as_one_prompt_leading_seed_and_correction() {
         use super::acp_pipe::{is_real_prompt, AcpPipeHost};

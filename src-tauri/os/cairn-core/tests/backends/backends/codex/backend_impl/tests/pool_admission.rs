@@ -1,8 +1,8 @@
 use super::*;
-use crate::backends::{backend_for_name, launch};
+use cairn_core::internal::backends::{backend_for_name, launch};
 
 async fn config_as(orch: &Orchestrator, start: SessionStart) -> SessionConfig {
-    let mut config = crate::orchestrator::models::testing::config(
+    let mut config = cairn_core::internal::orchestrator::models::testing::config(
         "run-pool",
         "session-pool",
         "gpt-coverage",
@@ -46,11 +46,11 @@ async fn stop_run_pool(orch: &Orchestrator) {
         .clone();
     let stopped = orch.clone();
     tokio::task::spawn_blocking(move || {
-        crate::orchestrator::lifecycle::kill_session_with_reason(
+        cairn_core::internal::orchestrator::lifecycle::kill_session_with_reason(
             &stopped,
             "run-pool",
             "user_stop",
-            crate::orchestrator::lifecycle::TerminalPolicy::Finalize,
+            cairn_core::internal::orchestrator::lifecycle::TerminalPolicy::Finalize,
         )
     })
     .await
@@ -61,7 +61,7 @@ async fn stop_run_pool(orch: &Orchestrator) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pooled_native_replacement_resumes_once_then_starts_seeded() {
-    use crate::execution::jobs::replacement::ReplacementContinuation;
+    use cairn_core::execution::jobs::replacement::ReplacementContinuation;
     use cairn_models::wire::MessageContent;
 
     const CORRECTED: &str = "CORRECTED-C";
@@ -220,7 +220,7 @@ async fn set_prepared_start(orch: &Orchestrator, start: PreparedSessionStart) {
 async fn current_pool_key(orch: &Orchestrator) -> String {
     let identity = orch
         .resolve_available_routed_account(
-            crate::credentials::RoutedProvider::Codex,
+            cairn_core::credentials::RoutedProvider::Codex,
             Some("project-pool"),
             &pinned_account(orch).await.unwrap(),
             Some("gpt-5.4"),
@@ -250,7 +250,7 @@ async fn drain_start(orch: &Orchestrator, start: PreparedSessionStart) -> String
         .await
         .unwrap();
     orch.mark_startup_recovery_ready();
-    crate::execution::jobs::promote_private_lane(orch, "codex-session-process");
+    cairn_core::execution::jobs::promote_private_lane(orch, "codex-session-process");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let (state, _, claim) = admission_row(orch).await;
@@ -453,7 +453,7 @@ async fn each_start_kind_is_readmitted_when_its_placement_changed() {
         let (_, sequence, _) = admission_row(&orch).await;
         let launch_orch = orch.clone();
         let started = tokio::task::spawn_blocking(move || {
-            crate::execution::jobs::start_leased_for_test(&launch_orch, lease, snapshot, None)
+            cairn_core::execution::jobs::start_leased_for_test(&launch_orch, lease, snapshot, None)
         })
         .await
         .unwrap()
@@ -565,7 +565,7 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
                                                 'side_channel_notice_id','notice-pool')),2,2);",
     ).await.unwrap();
     orch.mark_startup_recovery_ready();
-    crate::execution::jobs::promote_private_lane(&orch, "codex-session-process");
+    cairn_core::execution::jobs::promote_private_lane(&orch, "codex-session-process");
 
     let turn_state = || async {
         orch.db
@@ -586,11 +586,13 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
             );
             assert_ne!(state, "running", "an incompatible release must not start");
             if state == "cancelled" {
-                let hold =
-                    crate::orchestrator::wakes::active_supply_hold(&orch.db.local, "job-pool")
-                        .await
-                        .unwrap()
-                        .expect("a refused attempt must have an active supply hold");
+                let hold = cairn_core::internal::orchestrator::wakes::active_supply_hold(
+                    &orch.db.local,
+                    "job-pool",
+                )
+                .await
+                .unwrap()
+                .expect("a refused attempt must have an active supply hold");
                 break hold;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -598,7 +600,10 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
     })
     .await
     .expect("the resume must be durably held before installation");
-    assert_eq!(held.kind, crate::orchestrator::wakes::HoldKind::Resume);
+    assert_eq!(
+        held.kind,
+        cairn_core::internal::orchestrator::wakes::HoldKind::Resume
+    );
     assert!(held
         .observed_text
         .as_deref()
@@ -621,7 +626,7 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
     assert!(tool.installed().is_some());
     let new_key = current_pool_key(&orch).await;
     assert_ne!(old_key, new_key);
-    crate::orchestrator::wakes::release_holds_on_supply_change(
+    cairn_core::internal::orchestrator::wakes::release_holds_on_supply_change(
         &orch,
         chrono::Utc::now().timestamp(),
     )
@@ -683,7 +688,9 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
         .await
         .unwrap()
         .expect("the replayed input has a carrying turn");
-    use crate::orchestrator::attention_push::{revert_turn_deliveries, TurnDelivery};
+    use cairn_core::internal::orchestrator::attention_push::{
+        revert_turn_deliveries, TurnDelivery,
+    };
     assert_eq!(
         revert_turn_deliveries(&orch.db.local, &reached_turn, TurnDelivery::Unknown)
             .await
@@ -749,7 +756,7 @@ async fn a_cold_codex_turn_with_a_lost_reply_does_not_replay_queued_input() {
         .lose_turn_reply
         .store(true, std::sync::atomic::Ordering::Release);
     orch.mark_startup_recovery_ready();
-    crate::execution::jobs::promote_private_lane(&orch, "codex-session-process");
+    cairn_core::execution::jobs::promote_private_lane(&orch, "codex-session-process");
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while admission_row(&orch).await.0 != "failed" {
@@ -771,11 +778,11 @@ async fn a_cold_codex_turn_with_a_lost_reply_does_not_replay_queued_input() {
 
     let launcher = orch.clone();
     tokio::task::spawn_blocking(move || {
-        crate::execution::jobs::continue_job_impl(
-            crate::execution::jobs::WakeCause::Operator,
+        cairn_core::execution::jobs::continue_job_impl(
+            cairn_core::execution::jobs::WakeCause::Operator,
             &launcher,
             "job-pool",
-            Some(crate::execution::jobs::ResumeMessage::operator(
+            Some(cairn_core::execution::jobs::ResumeMessage::operator(
                 "continue after disconnect",
             )),
             None,
@@ -911,7 +918,7 @@ async fn late_pool_drift_replaces_the_slot_and_holds_under_churn() {
         ).await.unwrap();
         let (_, sequence, _) = admission_row(&orch).await;
         orch.mark_startup_recovery_ready();
-        crate::execution::jobs::promote_private_lane(&orch, "codex-session-process");
+        cairn_core::execution::jobs::promote_private_lane(&orch, "codex-session-process");
 
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -928,11 +935,13 @@ async fn late_pool_drift_replaces_the_slot_and_holds_under_churn() {
                     .unwrap();
                 assert_ne!(turn, "failed", "drift must not fail the turn");
                 if keep_drifting && turn == "cancelled" {
-                    let hold =
-                        crate::orchestrator::wakes::active_supply_hold(&orch.db.local, "job-pool")
-                            .await
-                            .unwrap()
-                            .expect("churn must leave a visible hold");
+                    let hold = cairn_core::internal::orchestrator::wakes::active_supply_hold(
+                        &orch.db.local,
+                        "job-pool",
+                    )
+                    .await
+                    .unwrap()
+                    .expect("churn must leave a visible hold");
                     assert_eq!(
                         hold.observed_text.as_deref(),
                         Some("Codex pool placement kept changing before launch")
@@ -940,7 +949,7 @@ async fn late_pool_drift_replaces_the_slot_and_holds_under_churn() {
                     assert!(hold.next_due_at().is_none());
                     assert!(!hold.releasable());
                     assert_eq!(
-                        crate::orchestrator::wakes::release_holds_on_supply_change(
+                        cairn_core::internal::orchestrator::wakes::release_holds_on_supply_change(
                             &orch,
                             chrono::Utc::now().timestamp() + 3600,
                         )

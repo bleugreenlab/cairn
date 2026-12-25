@@ -1,6 +1,3 @@
-#[cfg(test)]
-pub(crate) mod tests;
-
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
 
@@ -90,7 +87,8 @@ fn decide() -> Vec<ServedVerb> {
     }]
 }
 
-fn jev(id: &str, name: &str, description: Option<String>, priced: bool) -> DiscoveredModel {
+#[doc(hidden)]
+pub fn jev(id: &str, name: &str, description: Option<String>, priced: bool) -> DiscoveredModel {
     DiscoveredModel {
         maker: None,
         id: id.to_string(),

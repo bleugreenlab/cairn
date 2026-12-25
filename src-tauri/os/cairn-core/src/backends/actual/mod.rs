@@ -1,4 +1,5 @@
-mod adapter;
+#[doc(hidden)]
+pub mod adapter;
 pub mod models;
 
 use crate::backends::{
@@ -10,7 +11,8 @@ use crate::orchestrator::Orchestrator;
 use cairn_models::types::catalog::DiscoveredModel;
 
 pub(crate) use cairn_models::types::catalog::ACTUAL_BACKEND_KEY;
-pub(crate) const ACTUAL_BACKEND_NAME: &str = "Actual";
+#[doc(hidden)]
+pub const ACTUAL_BACKEND_NAME: &str = "Actual";
 
 pub const DEFAULT_LOCAL_BASE_URL: &str = "http://127.0.0.1:8080";
 pub const DEFAULT_RELAY_BASE_URL: &str = "https://api.actual.inc";
@@ -19,13 +21,20 @@ pub const DEFAULT_RELAY_BASE_URL: &str = "https://api.actual.inc";
 pub struct ActualBackend;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Target {
-    pub(crate) account_id: String,
-    pub(crate) label: String,
-    pub(crate) kind: ActualTargetKind,
-    pub(crate) base_url: String,
-    pub(crate) api_key: Option<String>,
-    pub(crate) cluster_id: Option<String>,
+#[doc(hidden)]
+pub struct Target {
+    #[doc(hidden)]
+    pub account_id: String,
+    #[doc(hidden)]
+    pub label: String,
+    #[doc(hidden)]
+    pub kind: ActualTargetKind,
+    #[doc(hidden)]
+    pub base_url: String,
+    #[doc(hidden)]
+    pub api_key: Option<String>,
+    #[doc(hidden)]
+    pub cluster_id: Option<String>,
 }
 
 impl Target {
@@ -49,7 +58,8 @@ impl Target {
         headers
     }
 
-    pub(crate) fn url(&self, path: &str) -> String {
+    #[doc(hidden)]
+    pub fn url(&self, path: &str) -> String {
         format!(
             "{}/{}",
             self.base_url.trim_end_matches('/'),
@@ -114,7 +124,8 @@ pub(crate) fn target_for_model(
     })
 }
 
-fn select_priority_target(targets: Vec<Target>, serving: Option<&[String]>) -> Option<Target> {
+#[doc(hidden)]
+pub fn select_priority_target(targets: Vec<Target>, serving: Option<&[String]>) -> Option<Target> {
     let Some(serving) = serving.filter(|ids| !ids.is_empty()) else {
         return targets.into_iter().next();
     };
@@ -223,78 +234,5 @@ impl AgentBackend for ActualBackend {
             shape: crate::backends::CallBatchShape::InProcess,
             max_concurrency: None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn target(id: &str, kind: ActualTargetKind) -> Target {
-        Target {
-            account_id: id.to_string(),
-            label: id.to_string(),
-            kind,
-            base_url: format!("http://{id}"),
-            api_key: None,
-            cluster_id: None,
-        }
-    }
-
-    fn targets() -> Vec<Target> {
-        vec![
-            target("high", ActualTargetKind::Local),
-            target("low", ActualTargetKind::Local),
-        ]
-    }
-
-    fn ids(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_string()).collect()
-    }
-
-    #[test]
-    fn routing_picks_the_highest_priority_target_that_serves_the_model() {
-        assert_eq!(
-            select_priority_target(targets(), Some(&ids(&["high", "low"])))
-                .unwrap()
-                .account_id,
-            "high"
-        );
-        assert_eq!(
-            select_priority_target(targets(), Some(&ids(&["low"])))
-                .unwrap()
-                .account_id,
-            "low"
-        );
-    }
-
-    #[test]
-    fn routing_falls_back_to_the_first_target_only_when_the_catalog_is_cold() {
-        for serving in [None, Some(ids(&[]).as_slice())] {
-            assert_eq!(
-                select_priority_target(targets(), serving)
-                    .unwrap()
-                    .account_id,
-                "high"
-            );
-        }
-        assert_eq!(select_priority_target(Vec::new(), None), None);
-    }
-
-    #[test]
-    fn routing_declines_rather_than_sending_a_model_to_a_target_the_catalog_excluded() {
-        assert_eq!(
-            select_priority_target(targets(), Some(ids(&["gone"]).as_slice())),
-            None
-        );
-    }
-
-    #[test]
-    fn urls_join_with_exactly_one_separator() {
-        let mut subject = target("t", ActualTargetKind::Local);
-        subject.base_url = "http://127.0.0.1:8080/".to_string();
-        assert_eq!(subject.url("/v1/models"), "http://127.0.0.1:8080/v1/models");
-        subject.base_url = "http://127.0.0.1:8080".to_string();
-        assert_eq!(subject.url("v1/models"), "http://127.0.0.1:8080/v1/models");
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::credentials::{ProviderAuth, RoutedProvider};
+use cairn_core::credentials::{ProviderAuth, RoutedProvider};
 
 fn placement_key(orch: &Orchestrator, account: &str) -> String {
     let identity = orch
@@ -39,7 +39,7 @@ async fn enqueue_pinned(orch: &Orchestrator, account: &str, key: &str, follow_up
 
 fn promote(orch: &Orchestrator) {
     orch.mark_startup_recovery_ready();
-    crate::execution::jobs::promote_private_lane(orch, "codex-session-process");
+    cairn_core::execution::jobs::promote_private_lane(orch, "codex-session-process");
 }
 
 async fn wait_for_admission(orch: &Orchestrator, wanted: &str) -> (String, i64, Option<String>) {
@@ -109,7 +109,8 @@ async fn a_launch_whose_account_left_the_queue_starts_nowhere() {
     promote(&orch);
     let (_, _, claim) = wait_for_admission(&orch, "failed").await;
     let claim = claim.expect("the drain pinned a slot before checking supply");
-    let (admitted_key, failed_shard) = crate::backends::codex::pool::split_concrete_key(&claim);
+    let (admitted_key, failed_shard) =
+        cairn_core::internal::backends::codex::pool::split_concrete_key(&claim);
     assert_eq!(admitted_key, key);
     let failed_shard = failed_shard.expect("the claim names its reserved shard");
     assert_eq!(scripted.servers_started(), 0);
@@ -120,11 +121,15 @@ async fn a_launch_whose_account_left_the_queue_starts_nowhere() {
         failed_shard,
         "the failed start returned its ticket"
     );
-    let held = crate::orchestrator::wakes::active_supply_hold(&orch.db.local, "job-pool")
-        .await
-        .unwrap()
-        .expect("a provider with no account left holds the launch");
-    assert_eq!(held.kind, crate::orchestrator::wakes::HoldKind::Resume);
+    let held =
+        cairn_core::internal::orchestrator::wakes::active_supply_hold(&orch.db.local, "job-pool")
+            .await
+            .unwrap()
+            .expect("a provider with no account left holds the launch");
+    assert_eq!(
+        held.kind,
+        cairn_core::internal::orchestrator::wakes::HoldKind::Resume
+    );
     assert_ne!(held.boundary_source, "queue");
     let observed = held.observed_text.unwrap_or_default();
     assert!(
@@ -170,8 +175,8 @@ impl Drop for DedicatedChild {
 fn register_dedicated(
     orch: &Orchestrator,
 ) -> (cairn_common::process_identity::ProcessAnchor, impl Drop) {
-    use crate::agent_process::process::RunHandle;
     use cairn_common::process_identity::{process_start_token, ProcessAnchor};
+    use cairn_core::internal::agent_process::process::RunHandle;
 
     let child = DedicatedChild(
         std::process::Command::new("sleep")
@@ -244,7 +249,7 @@ async fn enqueue_rollout_peers(orch: &Orchestrator, account: &str, key: &str) {
         launch.run_id = format!("run-{n}");
         launch.session_id = format!("session-{n}");
         launch.turn_id = format!("turn-{n}");
-        launch.reason = crate::models::TurnStartReason::FollowUp;
+        launch.reason = cairn_core::models::TurnStartReason::FollowUp;
         launch.session_start = cairn_core_base::storage::PreparedSessionStart::New {
             session_id: launch.session_id.clone(),
         };
@@ -313,7 +318,7 @@ async fn a_dedicated_process_from_before_the_pool_is_untouched() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_census_counts_a_pooled_session_as_pooled_and_a_dedicated_one_never() {
-    use crate::orchestrator::pipe_floor::{attribute_now, census::SessionState};
+    use cairn_core::internal::orchestrator::pipe_floor::{attribute_now, census::SessionState};
 
     let (orch, _requests, _scripted) = pooled_fixture().await;
     let (_anchor, _child) = register_dedicated(&orch);

@@ -81,7 +81,8 @@ pub(crate) fn packer_endpoints(
         .collect()
 }
 
-pub(super) fn decision_route(
+#[doc(hidden)]
+pub fn decision_route(
     route: &Route,
     offered: Option<&cairn_models::types::decision::DecideCapabilities>,
 ) -> cairn_models::interface::decide::DecisionRoute {
@@ -117,10 +118,8 @@ pub(super) fn embed_route(route: &Route) -> cairn_models::interface::embed::Embe
     embed
 }
 
-pub(super) fn relay_route(
-    route: &Route,
-    model: &str,
-) -> cairn_models::interface::relay::RelayRoute {
+#[doc(hidden)]
+pub fn relay_route(route: &Route, model: &str) -> cairn_models::interface::relay::RelayRoute {
     cairn_models::interface::relay::RelayRoute {
         base_url: route.api_base.clone(),
         headers: authorization(route).into_iter().collect(),
@@ -146,7 +145,8 @@ fn chat_family(route: &Route) -> ChatFamily {
     }
 }
 
-pub(super) fn complete(
+#[doc(hidden)]
+pub fn complete(
     llm: &dyn Complete,
     route: &Route,
     mut request: CompletionRequest,

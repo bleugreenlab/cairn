@@ -1,5 +1,6 @@
 mod budget;
-pub(crate) mod census;
+#[doc(hidden)]
+pub mod census;
 mod release;
 
 use std::collections::VecDeque;
@@ -503,7 +504,8 @@ fn take_census(orch: &Orchestrator) -> Result<(Attribution, AdmissionCounts), St
     Ok((attribution, admission))
 }
 
-pub(crate) fn attribute_now(
+#[doc(hidden)]
+pub fn attribute_now(
     orch: &Orchestrator,
     registered: &[crate::agent_process::process::RegisteredProcess],
 ) -> Attribution {

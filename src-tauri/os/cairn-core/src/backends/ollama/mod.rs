@@ -1,5 +1,7 @@
-mod adapter;
-pub(crate) mod models;
+#[doc(hidden)]
+pub mod adapter;
+#[doc(hidden)]
+pub mod models;
 
 use crate::backends::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,
@@ -9,8 +11,10 @@ use crate::credentials::{ApiProvider, ProviderAuth};
 use crate::orchestrator::Orchestrator;
 use cairn_models::types::catalog::DiscoveredModel;
 
-pub(crate) const OLLAMA_BACKEND_KEY: &str = "ollama";
-pub(crate) const OLLAMA_BACKEND_NAME: &str = "Ollama";
+#[doc(hidden)]
+pub const OLLAMA_BACKEND_KEY: &str = "ollama";
+#[doc(hidden)]
+pub const OLLAMA_BACKEND_NAME: &str = "Ollama";
 
 #[derive(Debug, Clone, Copy)]
 pub struct OllamaBackend;
@@ -48,7 +52,8 @@ fn ollama_host_for_model_in_project(
     select_priority_host(accounts, served_ids.as_deref())
 }
 
-fn select_priority_host(
+#[doc(hidden)]
+pub fn select_priority_host(
     accounts: Vec<(String, String)>,
     served_ids: Option<&[String]>,
 ) -> Option<(String, String)> {
@@ -214,45 +219,5 @@ impl AgentBackend for OllamaBackend {
             shape: crate::backends::CallBatchShape::InProcess,
             max_concurrency: None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::select_priority_host;
-
-    fn hosts() -> Vec<(String, String)> {
-        vec![
-            ("high".into(), "http://high".into()),
-            ("low".into(), "http://low".into()),
-        ]
-    }
-
-    fn served(ids: &[&str]) -> Vec<String> {
-        ids.iter().map(|id| (*id).to_string()).collect()
-    }
-
-    #[test]
-    fn routing_uses_highest_priority_serving_host() {
-        assert_eq!(
-            select_priority_host(hosts(), Some(&served(&["high", "low"]))),
-            Some(("high".into(), "http://high".into()))
-        );
-        assert_eq!(
-            select_priority_host(hosts(), Some(&served(&["low"]))),
-            Some(("low".into(), "http://low".into()))
-        );
-    }
-
-    #[test]
-    fn routing_falls_back_to_first_host_when_catalog_is_cold_or_stale() {
-        assert_eq!(
-            select_priority_host(hosts(), None),
-            Some(("high".into(), "http://high".into()))
-        );
-        assert_eq!(
-            select_priority_host(hosts(), Some(&served(&["removed"]))),
-            Some(("high".into(), "http://high".into()))
-        );
     }
 }

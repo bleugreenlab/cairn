@@ -9,12 +9,15 @@ use crate::orchestrator::Orchestrator;
 use cairn_models::turn::ChatFamily;
 use serde_json::{Map, Value};
 
-pub(super) struct OpenRouterAdapter {
-    extras: Map<String, Value>,
+#[doc(hidden)]
+pub struct OpenRouterAdapter {
+    #[doc(hidden)]
+    pub extras: Map<String, Value>,
 }
 
 impl OpenRouterAdapter {
-    pub(super) fn new(orch: &Orchestrator, admitted: &crate::backends::Admitted) -> Self {
+    #[doc(hidden)]
+    pub fn new(orch: &Orchestrator, admitted: &crate::backends::Admitted) -> Self {
         Self {
             extras: provider_extras(
                 &orch.get_settings().openrouter_routing,
@@ -91,63 +94,5 @@ impl WireAdapter for OpenRouterAdapter {
 
     fn context_window(&self, orch: &Orchestrator, model: &str) -> Option<i64> {
         orch.context_window_for_context_tokens(OPENROUTER_BACKEND_KEY, Some(model))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backends::openai_compat::completion_body;
-    use crate::backends::{CompletionMessage, CompletionRequest, CompletionRole};
-    use crate::models::{OpenRouterRouting, RuntimeExtras};
-    use serde_json::json;
-
-    #[test]
-    fn a_completion_sends_effort_as_the_reasoning_object_beside_the_routing() {
-        let family = OpenRouterAdapter {
-            extras: provider_extras(&OpenRouterRouting::default(), None, Request::Chat),
-        }
-        .family(&Connection {
-            api_key: Some("key".to_string()),
-        })
-        .unwrap();
-        let request = CompletionRequest {
-            system: None,
-            messages: vec![CompletionMessage {
-                role: CompletionRole::User,
-                content: "hi".into(),
-            }],
-            model: "openai/gpt-6".into(),
-            project_id: None,
-            options: RuntimeExtras {
-                reasoning_effort: Some("low".to_string()),
-                ..Default::default()
-            },
-            output_schema: Some(json!({"type": "object"})),
-            timeout: std::time::Duration::from_secs(5),
-            requirements: Default::default(),
-            segments: Vec::new(),
-            segment_codec: None,
-            segment_frame: None,
-        };
-        let body = completion_body(&request, &family).unwrap();
-        assert_eq!(body["reasoning"], json!({"effort": "low"}));
-        assert!(body.get("reasoningEffort").is_none(), "{body}");
-        assert_eq!(body["provider"]["require_parameters"], json!(true));
-        assert_eq!(
-            body["response_format"]["json_schema"]["strict"],
-            json!(true)
-        );
-        assert_eq!(body["stream"], json!(false));
-
-        let mut request = request;
-        request.model = "anthropic/claude-haiku-5.5".into();
-        request.system = Some("x".repeat(16_384));
-        let body = completion_body(&request, &family).unwrap();
-        assert_eq!(
-            body["messages"][0]["content"][0]["cache_control"]["type"],
-            "ephemeral"
-        );
-        assert!(body["messages"][1]["content"].is_string());
     }
 }

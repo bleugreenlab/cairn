@@ -1,10 +1,9 @@
-mod adapter;
-mod http;
+#[doc(hidden)]
+pub mod adapter;
+#[doc(hidden)]
+pub mod http;
 pub mod models;
 mod usage;
-
-#[cfg(test)]
-mod tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use models::decode_decision_models;

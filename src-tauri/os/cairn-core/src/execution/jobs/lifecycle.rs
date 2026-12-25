@@ -123,7 +123,8 @@ pub enum JobRunnable {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GoalReconciliation {
+#[doc(hidden)]
+pub enum GoalReconciliation {
     Active,
     Paused(crate::agent_process::process::JobPauseState),
     Blocked,

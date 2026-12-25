@@ -154,7 +154,8 @@ impl AssistantStreamState {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn store_assistant_message(
+#[doc(hidden)]
+pub fn store_assistant_message(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
     run_id: &str,
@@ -253,11 +254,10 @@ fn single_tool_summary(tool_uses: &[ToolUseInfo]) -> (Option<String>, Option<Val
 }
 
 // WHY: Stream finalization already records usage; an unstreamed tool generation has no other event to carry it.
-#[cfg(test)]
-pub(super) use cairn_models::turn::tool_call_usage;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn store_assistant_tool_call(
+#[doc(hidden)]
+pub fn store_assistant_tool_call(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
     run_id: &str,
@@ -312,7 +312,8 @@ pub(super) fn store_assistant_tool_call(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn store_tool_result(
+#[doc(hidden)]
+pub fn store_tool_result(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
     run_id: &str,
@@ -351,7 +352,8 @@ pub(super) fn store_tool_result(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn store_success_result(
+#[doc(hidden)]
+pub fn store_success_result(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
     run_id: &str,
@@ -433,7 +435,8 @@ fn insert_transcript_event(
     Ok(())
 }
 
-pub(in crate::backends) struct TranscriptSink<'a> {
+#[doc(hidden)]
+pub struct TranscriptSink<'a> {
     orch: &'a Orchestrator,
     run_db: Arc<LocalDb>,
     run_id: &'a str,
@@ -444,7 +447,8 @@ pub(in crate::backends) struct TranscriptSink<'a> {
 }
 
 impl<'a> TranscriptSink<'a> {
-    pub(in crate::backends) fn new(
+    #[doc(hidden)]
+    pub fn new(
         orch: &'a Orchestrator,
         run_db: Arc<LocalDb>,
         run_id: &'a str,

@@ -3,7 +3,8 @@ use crate::backends::anthropic_messages::http::MessagesEndpoint;
 use crate::backends::openai_compat::http::Endpoint;
 use crate::backends::openai_responses::http::ResponsesEndpoint;
 
-pub(super) const CHAT_URL: &str = "https://opencode.ai/zen/go/v1/chat/completions";
+#[doc(hidden)]
+pub const CHAT_URL: &str = "https://opencode.ai/zen/go/v1/chat/completions";
 pub(super) const MESSAGES_URL: &str = "https://opencode.ai/zen/go/v1/messages";
 pub(super) const RESPONSES_URL: &str = "https://opencode.ai/zen/go/v1/responses";
 
@@ -22,7 +23,8 @@ pub(super) fn endpoint(api_key: &str) -> Endpoint {
     }
 }
 
-pub(super) fn messages_endpoint(api_key: &str) -> MessagesEndpoint {
+#[doc(hidden)]
+pub fn messages_endpoint(api_key: &str) -> MessagesEndpoint {
     MessagesEndpoint {
         provider_name: OPENCODE_BACKEND_NAME.to_string(),
         backend_key: OPENCODE_BACKEND_KEY.to_string(),
@@ -35,7 +37,8 @@ pub(super) fn messages_endpoint(api_key: &str) -> MessagesEndpoint {
     }
 }
 
-pub(super) fn responses_endpoint(api_key: &str) -> ResponsesEndpoint {
+#[doc(hidden)]
+pub fn responses_endpoint(api_key: &str) -> ResponsesEndpoint {
     ResponsesEndpoint {
         provider_name: OPENCODE_BACKEND_NAME.to_string(),
         backend_key: OPENCODE_BACKEND_KEY.to_string(),

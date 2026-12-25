@@ -18,9 +18,12 @@ pub struct ZdrMet {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ZdrAdmission {
-    pub(crate) report: ZeroDataRetention,
-    pub(crate) exclude: Vec<String>,
+#[doc(hidden)]
+pub struct ZdrAdmission {
+    #[doc(hidden)]
+    pub report: ZeroDataRetention,
+    #[doc(hidden)]
+    pub exclude: Vec<String>,
 }
 
 fn declared(orch: &Orchestrator) -> Vec<String> {
@@ -131,7 +134,8 @@ impl LaunchRequirements for WorkspaceRetention<'_> {
     }
 }
 
-pub(crate) fn admit(
+#[doc(hidden)]
+pub fn admit(
     orch: &Orchestrator,
     provider: &str,
     backend: &dyn AgentBackend,
@@ -213,7 +217,8 @@ pub(crate) fn no_guarantee(name: &str) -> String {
     format!("{name} offers no zero-data-retention guarantee Cairn can check")
 }
 
-pub(crate) fn private_endpoint(name: &str, base_url: &str) -> Result<ZdrMet, String> {
+#[doc(hidden)]
+pub fn private_endpoint(name: &str, base_url: &str) -> Result<ZdrMet, String> {
     let host = reqwest::Url::parse(base_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string));
@@ -315,22 +320,5 @@ pub mod fixtures {
             text.push_str(&format!("  - \"{provider}\"\n"));
         }
         std::fs::write(&path, text).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_custom_endpoint_keeps_zero_retention_only_on_a_private_host() {
-        let met = private_endpoint("Studio", "http://192.168.1.20:8000/v1").unwrap();
-        assert_eq!(met.basis, ZdrBasis::PrivateHost);
-        assert!(private_endpoint("Box", "http://gpu.lan/v1").is_ok());
-        assert!(private_endpoint("Me", "http://localhost:11434").is_ok());
-        private_endpoint("Together", "https://api.together.xyz/v1").unwrap_err();
-        assert!(private_endpoint("Broken", "not a url")
-            .unwrap_err()
-            .contains("names no host"));
     }
 }

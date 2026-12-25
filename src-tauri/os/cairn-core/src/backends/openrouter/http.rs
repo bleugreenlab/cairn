@@ -5,12 +5,14 @@ use serde_json::{json, Map, Value};
 pub(super) const CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Request {
+#[doc(hidden)]
+pub enum Request {
     Chat,
     Whole,
 }
 
-pub(super) fn provider_object(
+#[doc(hidden)]
+pub fn provider_object(
     routing: &OpenRouterRouting,
     retention: Option<&ZdrAdmission>,
     request: Request,
@@ -41,7 +43,8 @@ pub(super) fn provider_object(
     (!provider.is_empty()).then_some(Value::Object(provider))
 }
 
-pub(super) fn provider_extras(
+#[doc(hidden)]
+pub fn provider_extras(
     routing: &OpenRouterRouting,
     retention: Option<&ZdrAdmission>,
     request: Request,

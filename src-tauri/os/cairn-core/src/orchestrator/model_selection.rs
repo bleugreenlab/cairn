@@ -721,7 +721,8 @@ impl Orchestrator {
         })
     }
 
-    pub(crate) fn select_for_agent(
+    #[doc(hidden)]
+    pub fn select_for_agent(
         &self,
         project_id: &str,
         own: Option<&[AllotmentEntry]>,

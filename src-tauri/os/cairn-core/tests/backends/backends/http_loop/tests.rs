@@ -1,14 +1,15 @@
-use super::persist::{
-    store_assistant_tool_call, store_tool_result, tool_call_usage, TranscriptSink,
+use cairn_core::internal::agent_process::stream::{TokenCounts, TranscriptEvent};
+use cairn_core::internal::backends::http_loop::persist::{
+    store_assistant_tool_call, store_tool_result, TranscriptSink,
 };
-use super::tools::{
+use cairn_core::internal::backends::http_loop::tools::{
     collapse_envelope_text, model_callback_request, prepare_tool_call, render_tool_result,
     text_only_result, PreparedCall,
 };
-use super::{HttpUsageExt, TurnToolCall, TurnUsage};
-use crate::agent_process::stream::{TokenCounts, TranscriptEvent};
-use crate::callback::dispatch_types::DispatchOutput;
+use cairn_core::internal::backends::http_loop::{HttpUsageExt, TurnToolCall, TurnUsage};
+use cairn_core::internal::callback::dispatch_types::DispatchOutput;
 use cairn_core_base::storage::LocalDb;
+use cairn_models::turn::tool_call_usage;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -318,7 +319,7 @@ fn prepare_tool_call_unrecoverable_truncated_gives_split_guidance() {
 
 #[tokio::test]
 async fn streamed_reasoning_then_tool_call_persists_both_events() {
-    use crate::orchestrator::OrchestratorBuilder;
+    use cairn_core::internal::orchestrator::OrchestratorBuilder;
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::SearchIndex;
@@ -340,9 +341,10 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
         db_state,
         services,
         config_dir,
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
+    orch.turn_end_tails.set_inline(true);
 
     let now = chrono::Utc::now().timestamp() as i32;
     orch.db
@@ -422,7 +424,8 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
     .unwrap();
 
     let events =
-        crate::runs::queries::list_events_for_session(orch.db.local.clone(), "session-1").unwrap();
+        cairn_core::runs::queries::list_events_for_session(orch.db.local.clone(), "session-1")
+            .unwrap();
     let parsed: Vec<TranscriptEvent> = events
         .iter()
         .map(|event| serde_json::from_str(&event.data).unwrap())
@@ -470,7 +473,7 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
 
 #[tokio::test]
 async fn each_familys_usage_persists_as_its_golden() {
-    use crate::orchestrator::OrchestratorBuilder;
+    use cairn_core::internal::orchestrator::OrchestratorBuilder;
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::SearchIndex;
@@ -523,9 +526,10 @@ async fn each_familys_usage_persists_as_its_golden() {
         db_state,
         services,
         config_dir,
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .build();
+    orch.turn_end_tails.set_inline(true);
 
     let mut golden = Vec::new();
     for (family, usage) in families {
@@ -568,7 +572,7 @@ async fn each_familys_usage_persists_as_its_golden() {
             model: Some(format!("model-{family}")),
         })
         .unwrap();
-        super::persist::store_assistant_message(
+        cairn_core::internal::backends::http_loop::persist::store_assistant_message(
             &orch,
             &orch.db.local,
             &run_id,
@@ -597,7 +601,7 @@ async fn each_familys_usage_persists_as_its_golden() {
             "golden",
         )
         .unwrap();
-        super::persist::store_success_result(
+        cairn_core::internal::backends::http_loop::persist::store_success_result(
             &orch,
             &orch.db.local,
             &run_id,
@@ -612,7 +616,7 @@ async fn each_familys_usage_persists_as_its_golden() {
         .unwrap();
 
         let events: Vec<serde_json::Value> =
-            crate::runs::queries::list_events_for_session(orch.db.local.clone(), &session_id)
+            cairn_core::runs::queries::list_events_for_session(orch.db.local.clone(), &session_id)
                 .unwrap()
                 .iter()
                 .map(|event| {
@@ -631,7 +635,7 @@ async fn each_familys_usage_persists_as_its_golden() {
                 .collect();
         golden.push(json!({"family": family, "events": events}));
     }
-    crate::backends::assert_golden_file(
+    cairn_core::internal::backends::assert_golden_file(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/backends/testdata/usage_persisted.json"
@@ -643,7 +647,7 @@ async fn each_familys_usage_persists_as_its_golden() {
 #[test]
 fn live_context_occupancy_counts_every_prompt_part() {
     let usage = TurnUsage::from_anthropic(Some(40), Some(25), Some(128), Some(64), None);
-    let state = super::context_state(
+    let state = cairn_core::internal::backends::http_loop::context_state(
         "run",
         "session",
         "golden",
@@ -657,7 +661,7 @@ fn live_context_occupancy_counts_every_prompt_part() {
 
 #[test]
 fn prepared_http_dispatch_requires_the_published_turn_owner() {
-    use crate::agent_process::process::{AgentProcessState, RunHandle};
+    use cairn_core::internal::agent_process::process::{AgentProcessState, RunHandle};
     use std::sync::Mutex;
 
     let state = AgentProcessState::default();
@@ -679,13 +683,17 @@ fn prepared_http_dispatch_requires_the_published_turn_owner() {
     let identity = register();
     let (publish, receive) = crossbeam_channel::bounded(1);
     drop(publish);
-    assert_eq!(super::await_prepared_turn(&state, &identity, receive), None);
+    assert_eq!(
+        cairn_core::internal::backends::http_loop::await_prepared_turn(&state, &identity, receive),
+        None
+    );
 
     let owner = state.begin_turn_if_identity(&identity, "turn").unwrap();
     let (publish, receive) = crossbeam_channel::bounded(1);
     publish.send(owner.clone()).unwrap();
     assert_eq!(
-        super::await_prepared_turn(&state, &identity, receive).as_deref(),
+        cairn_core::internal::backends::http_loop::await_prepared_turn(&state, &identity, receive)
+            .as_deref(),
         Some("turn")
     );
 
@@ -694,11 +702,17 @@ fn prepared_http_dispatch_requires_the_published_turn_owner() {
         .unwrap();
     let (publish, receive) = crossbeam_channel::bounded(1);
     publish.send(owner).unwrap();
-    assert_eq!(super::await_prepared_turn(&state, &identity, receive), None);
+    assert_eq!(
+        cairn_core::internal::backends::http_loop::await_prepared_turn(&state, &identity, receive),
+        None
+    );
 
     let replacement = register();
     let owner = state.begin_turn_if_identity(&replacement, "turn").unwrap();
     let (publish, receive) = crossbeam_channel::bounded(1);
     publish.send(owner).unwrap();
-    assert_eq!(super::await_prepared_turn(&state, &identity, receive), None);
+    assert_eq!(
+        cairn_core::internal::backends::http_loop::await_prepared_turn(&state, &identity, receive),
+        None
+    );
 }

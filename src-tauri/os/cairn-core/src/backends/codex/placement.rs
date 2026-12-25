@@ -141,7 +141,8 @@ pub(crate) mod test_host {
     }
 }
 
-pub(crate) fn pool_key(orch: &Orchestrator, auth: &CodexAuth) -> String {
+#[doc(hidden)]
+pub fn pool_key(orch: &Orchestrator, auth: &CodexAuth) -> String {
     pool_key_with(
         orch,
         auth,

@@ -31,13 +31,17 @@ mod goal_intent;
 mod inputs;
 pub mod lifecycle;
 pub mod liveness;
-pub(crate) mod node_selection;
+#[doc(hidden)]
+pub mod node_selection;
 pub(crate) use node_selection::pinned;
 #[doc(hidden)]
 pub use node_selection::probe_launch;
 mod ordinary_admission;
-#[cfg(test)]
-pub(crate) use ordinary_admission::start_leased_for_test;
+#[doc(hidden)]
+pub use ordinary_admission::promote_private_lane;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use ordinary_admission::start_leased_for_test;
 pub mod persistence;
 mod private_lane;
 pub(crate) mod refusal_failover;
@@ -81,8 +85,7 @@ pub(crate) use calls::{
     prepared_call_provider_metadata, promote_call_lanes, start_call_run,
 };
 pub(crate) use ordinary_admission::{
-    occupant_is_stale, promote_private_lane,
-    recover_on_startup as recover_ordinary_admissions_on_startup,
+    occupant_is_stale, recover_on_startup as recover_ordinary_admissions_on_startup,
 };
 
 pub use calls::restart_call;

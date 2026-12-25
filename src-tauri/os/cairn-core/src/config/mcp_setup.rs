@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use cairn_models::session::mcp::McpServer;
 
-pub(crate) fn stdio_attachment(
+#[doc(hidden)]
+pub fn stdio_attachment(
     mcp_binary_path: &str,
     callback_port: u16,
     home_uri: Option<&str>,

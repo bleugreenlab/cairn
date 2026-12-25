@@ -6,7 +6,8 @@ pub(crate) use cairn_models::wire::openai_responses::conversation::*;
 
 const EMPTY_USER_MESSAGE: &str = "Refusing to start a turn with an empty user message: an empty input item is rejected by the provider and would poison every later replay of this conversation.";
 
-pub(crate) fn build_conversation_messages(
+#[doc(hidden)]
+pub fn build_conversation_messages(
     orch: &Orchestrator,
     config: &SessionConfig,
     session_id: &str,

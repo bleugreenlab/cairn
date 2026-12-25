@@ -1,6 +1,8 @@
-pub(crate) mod conversation;
+#[doc(hidden)]
+pub mod conversation;
 pub(crate) mod http;
-pub(crate) use cairn_models::wire::openai_responses::wire;
+#[doc(hidden)]
+pub use cairn_models::wire::openai_responses::wire;
 
 use crate::backends::http_loop::{Connection, WireAdapter};
 use crate::backends::SessionConfig;

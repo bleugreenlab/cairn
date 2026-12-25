@@ -1,8 +1,10 @@
-use super::models::{build_catalog, decode_published_metadata, decode_subscription_model_ids};
-use super::OPENCODE_BACKEND_KEY;
-use crate::agent_process::stdin::MessageContent;
-use crate::backends::openai_compat::wire::ChatMessage;
-use crate::backends::{SessionConfig, SessionStart};
+use cairn_core::internal::agent_process::stdin::MessageContent;
+use cairn_core::internal::backends::openai_compat::wire::ChatMessage;
+use cairn_core::internal::backends::opencode::models::{
+    build_catalog, decode_published_metadata, decode_subscription_model_ids,
+};
+use cairn_core::internal::backends::opencode::OPENCODE_BACKEND_KEY;
+use cairn_core::internal::backends::{SessionConfig, SessionStart};
 use cairn_models::types::catalog::{DiscoveredModel, Modality, ServedVerb, Wire};
 use cairn_models::types::usage::{BillingUnit, Charge};
 use serde_json::json;
@@ -220,22 +222,22 @@ fn a_subscription_id_with_no_published_metadata_is_accounted_for_not_dropped() {
 #[test]
 fn each_family_addresses_its_own_endpoint() {
     assert_eq!(
-        super::http::CHAT_URL,
+        cairn_core::internal::backends::opencode::http::CHAT_URL,
         "https://opencode.ai/zen/go/v1/chat/completions"
     );
     assert_eq!(
-        super::http::messages_endpoint("k").url,
+        cairn_core::internal::backends::opencode::http::messages_endpoint("k").url,
         "https://opencode.ai/zen/go/v1/messages"
     );
     assert_eq!(
-        super::http::responses_endpoint("k").url,
+        cairn_core::internal::backends::opencode::http::responses_endpoint("k").url,
         "https://opencode.ai/zen/go/v1/responses"
     );
 }
 
 #[test]
 fn the_messages_endpoint_authenticates_the_way_that_endpoint_actually_requires() {
-    let messages = super::http::messages_endpoint("secret");
+    let messages = cairn_core::internal::backends::opencode::http::messages_endpoint("secret");
     let header = |endpoint: &[(String, String)], name: &str| {
         endpoint
             .iter()
@@ -249,7 +251,7 @@ fn the_messages_endpoint_authenticates_the_way_that_endpoint_actually_requires()
     assert!(header(&messages.headers, "authorization").is_none());
     assert!(messages.max_output_tokens > 0);
 
-    let responses = super::http::responses_endpoint("secret");
+    let responses = cairn_core::internal::backends::opencode::http::responses_endpoint("secret");
     assert_eq!(
         header(&responses.headers, "authorization").as_deref(),
         Some("Bearer secret")
@@ -270,12 +272,15 @@ fn a_model_that_cannot_call_tools_stays_available_for_tool_free_completions() {
     assert!(!model.hidden);
     assert_eq!(model.context_window, Some(128_000));
     assert!(!model.supported_parameters.contains(&"tools".to_string()));
-    assert!(super::unservable_reason(&model, "toolless-model").is_none());
+    assert!(
+        cairn_core::internal::backends::opencode::unservable_reason(&model, "toolless-model")
+            .is_none()
+    );
 }
 
 #[test]
 fn a_model_that_cannot_call_tools_cannot_run_an_agent_session() {
-    super::session_blocker(&toolless_model(), "toolless-model")
+    cairn_core::internal::backends::opencode::session_blocker(&toolless_model(), "toolless-model")
         .expect("a model that cannot call tools cannot run a session");
 }
 
@@ -285,7 +290,7 @@ fn a_session_on_an_unservable_model_is_refused_with_the_catalogs_own_reason() {
     let unknown = build_catalog(&["some-future-model".to_string()], &published)
         .pop()
         .expect("the fixture yields one model");
-    super::session_blocker(&unknown, "some-future-model")
+    cairn_core::internal::backends::opencode::session_blocker(&unknown, "some-future-model")
         .expect("a model Cairn cannot place cannot run a session");
 }
 
@@ -294,7 +299,11 @@ fn a_model_on_a_recognized_family_can_start_a_session() {
     let catalog = catalog();
     for model in ["glm-5.2", "minimax-m3", "grok-4.5"] {
         assert!(
-            super::session_blocker(entry(&catalog, model), model).is_none(),
+            cairn_core::internal::backends::opencode::session_blocker(
+                entry(&catalog, model),
+                model
+            )
+            .is_none(),
             "{model} should be able to start a session"
         );
     }
@@ -327,7 +336,7 @@ fn config_with(
         session_start: SessionStart::New {
             session_id: "session-1".to_string(),
         },
-        mcp: crate::config::mcp_setup::stdio_attachment(
+        mcp: cairn_core::config::mcp_setup::stdio_attachment(
             "cairn-cmd",
             3849,
             None,
@@ -340,7 +349,9 @@ fn config_with(
         max_thinking_tokens: None,
         reasoning_effort: reasoning_effort.map(str::to_string),
         service_tier: None,
-        permissions: crate::backends::AgentPermissions::new(crate::models::Fence::Allow),
+        permissions: cairn_core::internal::backends::AgentPermissions::new(
+            cairn_core::models::Fence::Allow,
+        ),
         bidirectional: false,
         identity: None,
         account_id: None,
@@ -353,9 +364,9 @@ fn config_with(
 }
 
 fn build_body(model: &str, messages: &[ChatMessage], config: &SessionConfig) -> serde_json::Value {
-    use crate::backends::http_loop::{Connection, WireAdapter};
+    use cairn_core::internal::backends::http_loop::{Connection, WireAdapter};
     use cairn_models::turn::ProtocolFamily;
-    let family = super::adapter::OpenCodeAdapter
+    let family = cairn_core::internal::backends::opencode::adapter::OpenCodeAdapter
         .family(&Connection {
             api_key: Some("test-key".to_string()),
         })
@@ -406,7 +417,7 @@ fn a_schema_constrained_run_carries_the_strict_response_format() {
 
 #[test]
 fn the_backend_factory_resolves_the_go_key() {
-    let backend = crate::backends::backend_for_name(Some(OPENCODE_BACKEND_KEY));
+    let backend = cairn_core::internal::backends::backend_for_name(Some(OPENCODE_BACKEND_KEY));
     assert_eq!(backend.name(), "OpenCode Go");
 }
 
@@ -434,10 +445,10 @@ fn no_default_preset_points_at_a_region_gated_model() {
 }
 
 mod golden {
-    use super::super::adapter::messages_adapter;
-    use crate::backends::http_loop::scripted::{
+    use cairn_core::internal::backends::http_loop::scripted::{
         assert_golden, messages_text, messages_tool_uses, record_turn, session_config,
     };
+    use cairn_core::internal::backends::opencode::adapter::messages_adapter;
 
     #[tokio::test]
     async fn messages_turn_with_two_tool_calls() {
@@ -459,9 +470,13 @@ mod golden {
 
 #[test]
 fn each_familys_one_shot_usage_journals_as_its_golden() {
-    use super::{complete_chat, complete_messages, complete_responses};
-    use crate::backends::openai_responses::wire::{ResponseEnvelope, ResponsesResponse};
-    use crate::backends::{
+    use cairn_core::internal::backends::openai_responses::wire::{
+        ResponseEnvelope, ResponsesResponse,
+    };
+    use cairn_core::internal::backends::opencode::{
+        complete_chat, complete_messages, complete_responses,
+    };
+    use cairn_core::internal::backends::{
         CompletionMessage, CompletionOutcome, CompletionRequest, CompletionRole,
     };
     use cairn_models::interface::complete::{
@@ -609,7 +624,7 @@ fn each_familys_one_shot_usage_journals_as_its_golden() {
         },
     ));
 
-    crate::backends::assert_golden_file(
+    cairn_core::internal::backends::assert_golden_file(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/backends/testdata/usage_journaled.json"
@@ -620,10 +635,14 @@ fn each_familys_one_shot_usage_journals_as_its_golden() {
 
 #[test]
 fn a_one_shot_maps_the_effort_onto_each_familys_own_knob() {
-    use super::{complete_chat, complete_messages, complete_responses};
-    use crate::backends::openai_responses::wire::{ResponseEnvelope, ResponsesResponse};
-    use crate::backends::{CompletionMessage, CompletionRequest, CompletionRole};
-    use crate::models::RuntimeExtras;
+    use cairn_core::internal::backends::openai_responses::wire::{
+        ResponseEnvelope, ResponsesResponse,
+    };
+    use cairn_core::internal::backends::opencode::{
+        complete_chat, complete_messages, complete_responses,
+    };
+    use cairn_core::internal::backends::{CompletionMessage, CompletionRequest, CompletionRole};
+    use cairn_core::models::RuntimeExtras;
     use cairn_models::interface::complete::{
         Complete, CompletionCall, CompletionError, CompletionReply,
     };

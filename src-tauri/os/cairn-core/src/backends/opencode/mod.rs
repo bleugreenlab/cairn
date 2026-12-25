@@ -1,10 +1,11 @@
-mod adapter;
-mod http;
-pub(crate) mod models;
-mod usage;
-
-#[cfg(test)]
-mod tests;
+#[doc(hidden)]
+pub mod adapter;
+#[doc(hidden)]
+pub mod http;
+#[doc(hidden)]
+pub mod models;
+#[doc(hidden)]
+pub mod usage;
 
 pub use usage::collect_opencode_usage_snapshot;
 
@@ -19,7 +20,8 @@ use cairn_models::types::catalog::{
     VerbKind, Wire,
 };
 
-pub(crate) use cairn_models::types::catalog::OPENCODE_BACKEND_KEY;
+#[doc(hidden)]
+pub use cairn_models::types::catalog::OPENCODE_BACKEND_KEY;
 pub(crate) const OPENCODE_BACKEND_NAME: &str = "OpenCode Go";
 
 pub(crate) const DEFAULT_MODEL: &str = "glm-5.2";
@@ -52,7 +54,8 @@ fn catalog_entry(orch: &Orchestrator, model: &str) -> Option<DiscoveredModel> {
         })
 }
 
-fn unservable_reason(entry: &DiscoveredModel, model: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn unservable_reason(entry: &DiscoveredModel, model: &str) -> Option<String> {
     if !entry.hidden {
         return None;
     }
@@ -64,7 +67,8 @@ fn unservable_reason(entry: &DiscoveredModel, model: &str) -> Option<String> {
     )
 }
 
-fn session_blocker(entry: &DiscoveredModel, model: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn session_blocker(entry: &DiscoveredModel, model: &str) -> Option<String> {
     if let Some(reason) = unservable_reason(entry, model) {
         return Some(reason);
     }
@@ -109,7 +113,8 @@ use cairn_models::interface::complete::{
 };
 use cairn_models::wire::MessageContent;
 
-fn complete_chat(
+#[doc(hidden)]
+pub fn complete_chat(
     llm: &dyn Complete,
     api_key: &str,
     request: CompletionRequest,
@@ -148,7 +153,8 @@ fn complete_chat(
     })
 }
 
-fn complete_messages(
+#[doc(hidden)]
+pub fn complete_messages(
     llm: &dyn Complete,
     api_key: &str,
     request: CompletionRequest,
@@ -215,7 +221,8 @@ fn complete_messages(
     })
 }
 
-fn complete_responses(
+#[doc(hidden)]
+pub fn complete_responses(
     llm: &dyn Complete,
     api_key: &str,
     request: CompletionRequest,

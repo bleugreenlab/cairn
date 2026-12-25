@@ -1,7 +1,7 @@
-mod adapter;
-pub(crate) mod models;
-#[cfg(test)]
-mod tests;
+#[doc(hidden)]
+pub mod adapter;
+#[doc(hidden)]
+pub mod models;
 
 use crate::backends::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,
@@ -25,17 +25,28 @@ use cairn_models::wire::decisions::http::DecisionsEndpoint;
 use cairn_models::wire::openai_compat::http::Endpoint;
 
 #[derive(Debug, Clone)]
-pub(crate) struct CustomProviderConfig {
-    pub(crate) account_id: String,
-    pub(crate) display_name: String,
-    pub(crate) base_url: String,
-    pub(crate) protocol: CustomProtocol,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) models: CustomModelPolicy,
-    pub(crate) sampling: CustomSampling,
-    pub(crate) max_output_tokens: i64,
-    pub(crate) embeddings: Vec<CustomEmbeddingModel>,
-    pub(crate) images: Option<ImageCapabilities>,
+#[doc(hidden)]
+pub struct CustomProviderConfig {
+    #[doc(hidden)]
+    pub account_id: String,
+    #[doc(hidden)]
+    pub display_name: String,
+    #[doc(hidden)]
+    pub base_url: String,
+    #[doc(hidden)]
+    pub protocol: CustomProtocol,
+    #[doc(hidden)]
+    pub headers: Vec<(String, String)>,
+    #[doc(hidden)]
+    pub models: CustomModelPolicy,
+    #[doc(hidden)]
+    pub sampling: CustomSampling,
+    #[doc(hidden)]
+    pub max_output_tokens: i64,
+    #[doc(hidden)]
+    pub embeddings: Vec<CustomEmbeddingModel>,
+    #[doc(hidden)]
+    pub images: Option<ImageCapabilities>,
 }
 
 impl CustomProviderConfig {
@@ -91,11 +102,13 @@ impl CustomProviderConfig {
         catalog::custom_key(&self.account_id)
     }
 
-    pub(crate) fn chat_url(&self) -> String {
+    #[doc(hidden)]
+    pub fn chat_url(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
 
-    pub(crate) fn models_url(&self) -> String {
+    #[doc(hidden)]
+    pub fn models_url(&self) -> String {
         format!("{}/models", self.base_url)
     }
 
@@ -103,7 +116,8 @@ impl CustomProviderConfig {
         format!("{}/decisions", self.base_url)
     }
 
-    pub(crate) fn require_turns(&self) -> Result<(), String> {
+    #[doc(hidden)]
+    pub fn require_turns(&self) -> Result<(), String> {
         match self.protocol {
             CustomProtocol::OpenAiChatCompletions => Ok(()),
             CustomProtocol::Decisions => Err(format!(
@@ -122,7 +136,8 @@ impl CustomProviderConfig {
         }
     }
 
-    pub(crate) fn serves(&self) -> Vec<ServedVerb> {
+    #[doc(hidden)]
+    pub fn serves(&self) -> Vec<ServedVerb> {
         let wire = self.wire();
         let decide = |measured_by| ServedVerb {
             verb: Verb::Decide(cairn_models::types::decision::DecideCapabilities::measured(
@@ -149,7 +164,8 @@ impl CustomProviderConfig {
         }
     }
 
-    pub(crate) fn wire(&self) -> Wire {
+    #[doc(hidden)]
+    pub fn wire(&self) -> Wire {
         match self.protocol {
             CustomProtocol::OpenAiChatCompletions => Wire::OpenAiChatCompletions,
             CustomProtocol::Decisions => Wire::OpenAiDecisions,
@@ -159,7 +175,8 @@ impl CustomProviderConfig {
         }
     }
 
-    pub(crate) fn decision_route(&self) -> Result<DecisionRoute, String> {
+    #[doc(hidden)]
+    pub fn decision_route(&self) -> Result<DecisionRoute, String> {
         let provider_name = self.display_name.clone();
         let backend_key = self.backend_key();
         let headers = self.headers.clone();
@@ -244,7 +261,8 @@ impl CustomProviderConfig {
 
 const ELEVENLABS_KEY_HEADER: &str = "xi-api-key";
 
-fn request_headers(
+#[doc(hidden)]
+pub fn request_headers(
     protocol: CustomProtocol,
     api_key: Option<&str>,
     operator: &[(String, String)],

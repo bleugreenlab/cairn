@@ -12,7 +12,8 @@ pub(crate) const RUNNER_FAMILY: &str = "cairn-orch";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SessionState {
+#[doc(hidden)]
+pub enum SessionState {
     Active,
     Idle,
     Pooled,
@@ -36,7 +37,8 @@ pub(crate) fn backend_family(backend: Option<&str>) -> String {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct FamilyCount {
+#[doc(hidden)]
+pub struct FamilyCount {
     pub family: String,
     pub processes: u32,
     pub pipe_fds: u64,
@@ -45,7 +47,8 @@ pub(crate) struct FamilyCount {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SessionCount {
+#[doc(hidden)]
+pub struct SessionCount {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -85,14 +88,16 @@ pub(crate) struct CensusSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CountedProcess {
+#[doc(hidden)]
+pub struct CountedProcess {
     pub family: String,
     pub pipe_fds: u32,
     pub pipes: Vec<PipeEnd>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Attribution {
+#[doc(hidden)]
+pub struct Attribution {
     pub supported: bool,
     pub partial: bool,
     pub unreadable: u32,

@@ -31,14 +31,16 @@ pub(super) fn sampling_extras(sampling: &CustomSampling) -> Map<String, Value> {
     extras
 }
 
-pub(super) struct CustomAdapter {
+#[doc(hidden)]
+pub struct CustomAdapter {
     config: CustomProviderConfig,
     endpoint: Endpoint,
     backend_key: String,
 }
 
 impl CustomAdapter {
-    pub(super) fn new(config: CustomProviderConfig) -> Self {
+    #[doc(hidden)]
+    pub fn new(config: CustomProviderConfig) -> Self {
         let backend_key = config.backend_key();
         let endpoint = Endpoint {
             provider_name: config.display_name.clone(),
@@ -54,7 +56,8 @@ impl CustomAdapter {
         }
     }
 
-    pub(super) fn complete(
+    #[doc(hidden)]
+    pub fn complete(
         &self,
         llm: &dyn Complete,
         request: CompletionRequest,

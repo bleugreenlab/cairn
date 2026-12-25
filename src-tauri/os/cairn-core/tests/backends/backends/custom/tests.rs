@@ -1,18 +1,32 @@
-use super::models::discover_blocking;
-use super::CustomProviderConfig;
-use crate::backends::openai_compat::http::Endpoint;
-use crate::backends::openai_compat::wire::{ChatContent, ChatStreamChunk, StreamingAggregate};
-use crate::credentials::{
+use cairn_core::credentials::{
     ApiProvider, CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAccount, ProviderAuth,
+};
+use cairn_core::internal::backends::custom::models::discover_blocking;
+use cairn_core::internal::backends::custom::CustomProviderConfig;
+use cairn_core::internal::backends::openai_compat::http::Endpoint;
+use cairn_core::internal::backends::openai_compat::wire::{
+    ChatContent, ChatStreamChunk, StreamingAggregate,
 };
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-const TEXT_STREAM: &str = include_str!("testdata/text_stream.sse");
-const TOOL_CALL_STREAM: &str = include_str!("testdata/tool_call_stream.sse");
-const REASONING_ONLY_STREAM: &str = include_str!("testdata/reasoning_only_stream.sse");
-const VLLM_LIVE_TOOL_CALL: &str = include_str!("testdata/vllm_live_tool_call.sse");
+const TEXT_STREAM: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/backends/custom/testdata/text_stream.sse"
+));
+const TOOL_CALL_STREAM: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/backends/custom/testdata/tool_call_stream.sse"
+));
+const REASONING_ONLY_STREAM: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/backends/custom/testdata/reasoning_only_stream.sse"
+));
+const VLLM_LIVE_TOOL_CALL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/backends/custom/testdata/vllm_live_tool_call.sse"
+));
 
 fn replay(fixture: &str) -> (StreamingAggregate, bool) {
     let mut aggregate = StreamingAggregate::default();
@@ -37,19 +51,21 @@ fn replay(fixture: &str) -> (StreamingAggregate, bool) {
 }
 
 fn generation_body(sampling: CustomSampling, max_output_tokens: i64) -> serde_json::Value {
-    use crate::backends::http_loop::{Connection, WireAdapter};
+    use cairn_core::internal::backends::http_loop::{Connection, WireAdapter};
     use cairn_models::turn::ProtocolFamily;
     let mut provider = config("vLLM", "http://127.0.0.1:1/v1", CustomModelPolicy::Discover);
     provider.sampling = sampling;
     provider.max_output_tokens = max_output_tokens;
-    let family = super::adapter::CustomAdapter::new(provider)
+    let family = cairn_core::internal::backends::custom::adapter::CustomAdapter::new(provider)
         .family(&Connection { api_key: None })
         .unwrap();
     family.body(
         "gemma-4-26b",
-        &[crate::backends::openai_compat::wire::ChatMessage::user(
-            "hi".to_string(),
-        )],
+        &[
+            cairn_core::internal::backends::openai_compat::wire::ChatMessage::user(
+                "hi".to_string(),
+            ),
+        ],
         &cairn_models::wire::GenerationConfig {
             tools: cairn_models::wire::cairn_tool_definitions(),
             ..Default::default()
@@ -59,9 +75,9 @@ fn generation_body(sampling: CustomSampling, max_output_tokens: i64) -> serde_js
 
 mod completion {
     use super::config;
-    use crate::backends::{CompletionMessage, CompletionRequest, CompletionRole};
-    use crate::credentials::{CustomModelPolicy, CustomSampling};
-    use crate::models::{Model, Preset, PresetOptionValue};
+    use cairn_core::credentials::{CustomModelPolicy, CustomSampling};
+    use cairn_core::internal::backends::{CompletionMessage, CompletionRequest, CompletionRole};
+    use cairn_core::models::{Model, Preset, PresetOptionValue};
     use cairn_models::interface::complete::{
         Complete, CompletionCall, CompletionError, CompletionReply,
     };
@@ -97,7 +113,7 @@ mod completion {
                 .collect(),
         };
         let recorder = Recorder(Mutex::new(None));
-        super::super::adapter::CustomAdapter::new(provider)
+        cairn_core::internal::backends::custom::adapter::CustomAdapter::new(provider)
             .complete(
                 &recorder,
                 CompletionRequest {
@@ -343,7 +359,7 @@ fn account(id: &str, label: &str, auth: ProviderAuth) -> ProviderAccount {
         id: id.to_string(),
         label: label.to_string(),
         api_provider: ApiProvider::Custom,
-        source: crate::credentials::AccountSource::Configured,
+        source: cairn_core::credentials::AccountSource::Configured,
         auth,
         project_id: None,
         sort_order: 0,
@@ -456,14 +472,17 @@ fn wire_order<'a>(text: &str, keys: &[&'a str]) -> Vec<&'a str> {
 
 #[test]
 fn a_custom_provider_receives_a_preset_schema_required_first() {
-    use crate::backends::{CompletionMessage, CompletionRequest, CompletionRole};
+    use cairn_core::internal::backends::{CompletionMessage, CompletionRequest, CompletionRole};
     let reply = r#"{"choices":[{"message":{"role":"assistant","content":"{}"}}]}"#;
     let (base_url, sent) = serve_once_capturing(http_response("200 OK", reply));
-    let adapter =
-        super::adapter::CustomAdapter::new(config("vLLM", &base_url, CustomModelPolicy::Discover));
-    let schema = crate::output_schemas::resolve_output_schema(
+    let adapter = cairn_core::internal::backends::custom::adapter::CustomAdapter::new(config(
+        "vLLM",
+        &base_url,
+        CustomModelPolicy::Discover,
+    ));
+    let schema = cairn_core::output_schemas::resolve_output_schema(
         None,
-        &crate::models::OutputSchema::Preset("tasklist".into()),
+        &cairn_core::models::OutputSchema::Preset("tasklist".into()),
     )
     .unwrap();
     adapter
@@ -757,7 +776,11 @@ fn a_speech_provider_may_discover_or_declare() {
 fn elevenlabs_authenticates_with_its_own_header() {
     let operator = vec![("x-team".to_string(), "t".to_string())];
     assert_eq!(
-        super::request_headers(CustomProtocol::ElevenLabs, Some("xi-key"), &operator),
+        cairn_core::internal::backends::custom::request_headers(
+            CustomProtocol::ElevenLabs,
+            Some("xi-key"),
+            &operator
+        ),
         vec![
             ("content-type".to_string(), "application/json".to_string()),
             ("xi-api-key".to_string(), "xi-key".to_string()),
@@ -770,12 +793,17 @@ fn elevenlabs_authenticates_with_its_own_header() {
         CustomProtocol::OpenAiSpeech,
     ] {
         assert_eq!(
-            super::request_headers(protocol, Some("sk"), &[])[1],
+            cairn_core::internal::backends::custom::request_headers(protocol, Some("sk"), &[])[1],
             ("authorization".to_string(), "Bearer sk".to_string())
         );
     }
     assert_eq!(
-        super::request_headers(CustomProtocol::OpenAiSpeech, None, &[]).len(),
+        cairn_core::internal::backends::custom::request_headers(
+            CustomProtocol::OpenAiSpeech,
+            None,
+            &[]
+        )
+        .len(),
         1
     );
 }
@@ -830,7 +858,7 @@ fn an_account_projection_shows_the_shape_of_a_provider_and_none_of_its_secrets()
         )
         .unwrap(),
     );
-    let info = crate::credentials::AccountInfo::from(&account("acc_1", "Spark", auth));
+    let info = cairn_core::credentials::AccountInfo::from(&account("acc_1", "Spark", auth));
     let rendered = serde_json::to_string(&info).unwrap();
     assert!(!rendered.contains("sk-secret-value"), "{rendered}");
     assert!(!rendered.contains("tenant-secret"), "{rendered}");

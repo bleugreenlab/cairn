@@ -9,11 +9,24 @@ use cairn_models::types::catalog::{descriptor, Modality, ProviderModelCatalog, V
 use cairn_models::types::embedding::{EmbeddingWidths, PurposeHandling};
 use serde_json::json;
 
-use super::*;
-use crate::fleet::models::RequestHandle;
-use crate::orchestrator::embed::testing::Scripted;
-use crate::orchestrator::inference_route::tests::waited_for;
-use crate::orchestrator::inference_route::{Asked, Route};
+use cairn_core::internal::backends::inference::*;
+use cairn_core::internal::backends::CompletionRequest;
+use cairn_core::internal::fleet::models::RequestHandle;
+use cairn_core::internal::orchestrator::embed::testing::Scripted;
+use cairn_core::internal::orchestrator::inference_route;
+use cairn_core::internal::orchestrator::inference_route::{Asked, Route};
+use cairn_inference::ServedModel;
+use cairn_models::embed::local_server_limits;
+use cairn_models::interface::decide::DecisionRoute;
+use cairn_models::interface::embed::EmbedRoute;
+use cairn_models::interface::embed::EMBED_TIMEOUT;
+use cairn_models::interface::SelectedOffer;
+use cairn_models::types::catalog::ServedVerb;
+use cairn_models::types::catalog::Wire;
+use cairn_models::types::catalog::INFERENCE_BACKEND_KEY;
+use cairn_models::types::decision::DecideCapabilities;
+use cairn_models::types::embedding::EmbeddingCapabilities;
+use std::time::Duration;
 
 fn inventory() -> Inventory {
     let mut inventory = Inventory::from_yaml(
@@ -74,7 +87,7 @@ machines:
             },
         ),
     ]);
-    crate::orchestrator::inference_route::declare(&mut inventory, &declarations);
+    cairn_core::internal::orchestrator::inference_route::declare(&mut inventory, &declarations);
     inventory
 }
 
@@ -139,7 +152,8 @@ fn no_old_alias_served_name_or_id_names_a_model() {
     for name in ["deepseek-v4-flash-vision-exp", "dsv4f-tp2"] {
         assert!(!listed.iter().any(|id| id == name), "{name}");
         assert!(
-            crate::orchestrator::inference_route::resolve_model(&inventory, name).is_err(),
+            cairn_core::internal::orchestrator::inference_route::resolve_model(&inventory, name)
+                .is_err(),
             "{name}"
         );
     }
@@ -302,7 +316,7 @@ fn embedder_ready() -> Route {
         api_base: "http://10.20.20.43:8090/v1".into(),
         served_name: "qwen3-embedding-4b".into(),
         decide_wire: Default::default(),
-        decide_measured_by: crate::models::decision::MeasuredBy::Logprobs,
+        decide_measured_by: cairn_core::models::decision::MeasuredBy::Logprobs,
         segment_packers: vec![],
         context_length: None,
         api_key: None,
@@ -439,10 +453,12 @@ fn a_model_whose_profiles_serve_nothing_carried_here_serves_nothing() {
 
 fn availability_view(
     phase: Option<cairn_inference::control::Phase>,
-) -> crate::fleet::models::ModelsView {
-    use crate::fleet::models::rules::Why;
-    use crate::fleet::models::settings::{EffectiveSettings, MeasuredLoad};
-    use crate::fleet::models::{DeploymentPlacement, ModelsView, PoolView, ResidentView};
+) -> cairn_core::internal::fleet::models::ModelsView {
+    use cairn_core::internal::fleet::models::rules::Why;
+    use cairn_core::internal::fleet::models::settings::{EffectiveSettings, MeasuredLoad};
+    use cairn_core::internal::fleet::models::{
+        DeploymentPlacement, ModelsView, PoolView, ResidentView,
+    };
     let key = cairn_fleet::pools::PoolKey::from("sparks");
     let residents = phase
         .into_iter()
@@ -499,7 +515,10 @@ fn availability_view(
 fn catalog_availability_tracks_residents_stops_and_loading_without_discovery_refresh() {
     use cairn_inference::control::Phase;
     use cairn_models::types::catalog::ModelAvailability;
-    let discovered = served().iter().map(super::discovered).collect::<Vec<_>>();
+    let discovered = served()
+        .iter()
+        .map(cairn_core::internal::backends::inference::discovered)
+        .collect::<Vec<_>>();
     let mut view = availability_view(None);
     let states = [
         (
@@ -631,7 +650,10 @@ fn catalog_availability_does_not_transfer_warmth_between_verbs() {
         .get_mut(DSV4)
         .unwrap()
         .insert(VerbKind::Decide, "cold-deployment".into());
-    let mut models = served().iter().map(super::discovered).collect();
+    let mut models = served()
+        .iter()
+        .map(cairn_core::internal::backends::inference::discovered)
+        .collect();
     attach_availability(&mut models, &view);
     let model = &models[0];
     assert!(matches!(
@@ -662,7 +684,7 @@ fn profile_decision_wire_drives_offer_and_authenticated_target() {
     use cairn_common::executor_protocol::DeploymentApiKey;
     use cairn_inference::profile::DecideWire;
 
-    use crate::models::decision::MeasuredBy;
+    use cairn_core::models::decision::MeasuredBy;
 
     for (declared, declared_measurement, expected, measurement) in [
         (
@@ -759,7 +781,7 @@ fn profile_decision_wire_drives_offer_and_authenticated_target() {
                     ))
                 }
             }
-            let questions = serde_json::from_value::<Vec<crate::models::decision::DecisionQuestion>>(
+            let questions = serde_json::from_value::<Vec<cairn_core::models::decision::DecisionQuestion>>(
                 json!([{"name": "is_local", "type": "predicate", "instructions": "Is this local?"}])
             ).unwrap();
             let decision = cairn_models::decide::decide(
@@ -818,7 +840,7 @@ fn disagreeing_decision_deployments_are_unable_without_hiding_conversation() {
     assert!(refused[0].why.contains("systemone-deployment"));
     assert!(refused[0].why.contains("different wires"));
     model.deployments[0].decide_wire = DecideWire::SystemOne;
-    model.deployments[1].decide_measured_by = crate::models::decision::MeasuredBy::Native;
+    model.deployments[1].decide_measured_by = cairn_core::models::decision::MeasuredBy::Native;
     assert!(
         decision_offer(&model).unwrap().is_err(),
         "measurement disagreement also refuses decide"
@@ -886,8 +908,8 @@ async fn chat_mount_reuses_decision_segments_and_rebuilds_once_on_conflict() {
         let ids = SegmentIds::default();
         let request = CompletionRequest {
             system: None,
-            messages: vec![crate::backends::CompletionMessage {
-                role: crate::backends::CompletionRole::User,
+            messages: vec![cairn_core::internal::backends::CompletionMessage {
+                role: cairn_core::internal::backends::CompletionRole::User,
                 content: "Is this local?".into(),
             }],
             model: "muse-glimmer-profile".into(),
@@ -896,7 +918,7 @@ async fn chat_mount_reuses_decision_segments_and_rebuilds_once_on_conflict() {
             output_schema: None,
             timeout: Duration::from_secs(5),
             requirements: Default::default(),
-            segments: vec![crate::models::decision::SegmentSource {
+            segments: vec![cairn_core::models::decision::SegmentSource {
                 path: "src/a.rs".into(),
                 content: "fn a() {}".into(),
             }],
@@ -910,10 +932,11 @@ async fn chat_mount_reuses_decision_segments_and_rebuilds_once_on_conflict() {
             ..DecideCapabilities::measured(route.decide_measured_by)
         };
         let target = adapter::decision_route(&route, Some(&capabilities));
-        let questions = serde_json::from_value::<Vec<crate::models::decision::DecisionQuestion>>(
-            json!([{"name": "local", "type": "predicate", "instructions": "Is this local?"}]),
-        )
-        .unwrap();
+        let questions =
+            serde_json::from_value::<Vec<cairn_core::models::decision::DecisionQuestion>>(
+                json!([{"name": "local", "type": "predicate", "instructions": "Is this local?"}]),
+            )
+            .unwrap();
         let answer = cairn_models::decide::decide(
             &HttpComplete,
             DecisionCall {
@@ -1015,7 +1038,7 @@ async fn decide_and_complete_build_on_packers_without_the_deployments_key() {
         };
         let files = |prefix: &str| -> Vec<_> {
             (0..3)
-                .map(|index| crate::models::decision::SegmentSource {
+                .map(|index| cairn_core::models::decision::SegmentSource {
                     path: format!("{prefix}{index}.rs"),
                     content: format!("fn {prefix}{index}() {{}}"),
                 })
@@ -1026,10 +1049,11 @@ async fn decide_and_complete_build_on_packers_without_the_deployments_key() {
             supports_segments: true,
             ..DecideCapabilities::measured(route.decide_measured_by)
         };
-        let questions = serde_json::from_value::<Vec<crate::models::decision::DecisionQuestion>>(
-            json!([{"name": "local", "type": "predicate", "instructions": "Is this local?"}]),
-        )
-        .unwrap();
+        let questions =
+            serde_json::from_value::<Vec<cairn_core::models::decision::DecisionQuestion>>(
+                json!([{"name": "local", "type": "predicate", "instructions": "Is this local?"}]),
+            )
+            .unwrap();
         cairn_models::decide::decide(
             &HttpComplete,
             DecisionCall {
@@ -1047,8 +1071,8 @@ async fn decide_and_complete_build_on_packers_without_the_deployments_key() {
         .unwrap();
         let request = CompletionRequest {
             system: None,
-            messages: vec![crate::backends::CompletionMessage {
-                role: crate::backends::CompletionRole::User,
+            messages: vec![cairn_core::internal::backends::CompletionMessage {
+                role: cairn_core::internal::backends::CompletionRole::User,
                 content: "Is this local?".into(),
             }],
             model: "muse-glimmer-profile".into(),
@@ -1165,4 +1189,26 @@ fn decide_inputs_are_offered_only_when_every_deciding_deployment_takes_them() {
         panic!("expected System One");
     };
     assert_eq!(capabilities, both);
+}
+
+fn waited_for(
+    first: Asked,
+    heard: &RefCell<Vec<String>>,
+    polls: impl FnMut(&RequestHandle) -> Result<Asked, String>,
+) -> Result<Route, String> {
+    inference_route::wait(
+        first,
+        &inference_route::Pace {
+            poll_every: Duration::from_millis(2),
+            slice: Duration::from_millis(1),
+        },
+        inference_route::Patience {
+            budget: None,
+            model: "dsv4-flash",
+            cancelled: || false,
+            waiting: |said: &str| heard.borrow_mut().push(said.to_string()),
+        },
+        polls,
+        |_| panic!("an uncancelled caller cancels nothing"),
+    )
 }

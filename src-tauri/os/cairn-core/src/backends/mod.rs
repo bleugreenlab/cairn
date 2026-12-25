@@ -1,15 +1,18 @@
 pub mod actual;
 pub mod agy;
-mod anthropic_messages;
+#[doc(hidden)]
+pub mod anthropic_messages;
 use cairn_models::types::catalog;
 pub mod claude;
 #[doc(hidden)]
 pub mod claude_held;
 pub(crate) mod claude_transcript;
-pub(crate) mod claude_transcript_retention;
+#[doc(hidden)]
+pub mod claude_transcript_retention;
 pub mod codex;
 pub mod custom;
-mod http_loop;
+#[doc(hidden)]
+pub mod http_loop;
 #[cfg(test)]
 pub(crate) use http_loop::scripted as http_loop_scripted;
 #[cfg(feature = "test-utils")]
@@ -18,16 +21,21 @@ pub mod inference;
 pub mod launch;
 pub use launch::Admitted;
 pub mod ollama;
-mod one_shot;
-mod openai_compat;
-mod openai_responses;
+#[doc(hidden)]
+pub mod one_shot;
+#[doc(hidden)]
+pub mod openai_compat;
+#[doc(hidden)]
+pub mod openai_responses;
 pub mod opencode;
 pub mod openrouter;
 pub mod relay;
 #[doc(hidden)]
 pub mod retention;
-pub(crate) mod rewind_checkpoint;
-mod run_state;
+#[doc(hidden)]
+pub mod rewind_checkpoint;
+#[doc(hidden)]
+pub mod run_state;
 pub(crate) use run_state::is_task_spawned_run;
 pub(crate) mod start_attempt;
 
@@ -40,7 +48,8 @@ pub(crate) fn transition_recording_run_to_live(
 }
 pub mod stdin;
 pub mod typesafe;
-pub(crate) mod workflow;
+#[doc(hidden)]
+pub mod workflow;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod workflow_testing {
     pub use super::workflow::{spawn_workflow_process, WorkflowSpawnParams};
@@ -64,8 +73,6 @@ pub fn replayed_anthropic_context_for_test(
     .map_err(|error| error.to_string())
 }
 
-#[cfg(test)]
-use crate::models::Fence;
 use crate::models::Model;
 use crate::orchestrator::Orchestrator;
 pub use cairn_models::wire::CompletionError;
@@ -129,44 +136,64 @@ pub(crate) type PreparedTurnReceiver =
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    pub(crate) run_id: String,
-    pub(crate) prepared_turn: Option<PreparedTurnReceiver>,
-    pub(crate) working_dir: String,
-    pub(crate) project_id: String,
-    pub(crate) project_key: String,
+    #[doc(hidden)]
+    pub run_id: String,
+    #[doc(hidden)]
+    pub prepared_turn: Option<PreparedTurnReceiver>,
+    #[doc(hidden)]
+    pub working_dir: String,
+    #[doc(hidden)]
+    pub project_id: String,
+    #[doc(hidden)]
+    pub project_key: String,
     #[doc(hidden)]
     pub prompt: String,
-    pub(crate) goal_objective: Option<String>,
-    pub(crate) clear_native_goal: bool,
+    #[doc(hidden)]
+    pub goal_objective: Option<String>,
+    #[doc(hidden)]
+    pub clear_native_goal: bool,
     #[doc(hidden)]
     pub message_content: crate::agent_process::stdin::MessageContent,
-    pub(crate) opening_author: cairn_models::interface::session::InputAuthor,
+    #[doc(hidden)]
+    pub opening_author: cairn_models::interface::session::InputAuthor,
     #[doc(hidden)]
     pub system_prompt_content: Option<String>,
     #[doc(hidden)]
     pub system_prompt_dynamic_tail: Option<String>,
     // WHY: The process directory is a scratch residence, not the checkout for this run's coordinate.
-    pub(crate) project_instructions: Option<String>,
-    pub(crate) model: Option<Model>,
-    pub(crate) session_start: SessionStart,
+    #[doc(hidden)]
+    pub project_instructions: Option<String>,
+    #[doc(hidden)]
+    pub model: Option<Model>,
+    #[doc(hidden)]
+    pub session_start: SessionStart,
     #[doc(hidden)]
     pub mcp: McpServer,
     #[doc(hidden)]
     pub mcp_bearer: Option<crate::callback::run_bearer::RunBearer>,
-    pub(crate) home_uri: String,
-    pub(crate) max_thinking_tokens: Option<i32>,
-    pub(crate) reasoning_effort: Option<String>,
-    pub(crate) service_tier: Option<String>,
-    pub(crate) permissions: AgentPermissions,
-    pub(crate) bidirectional: bool,
+    #[doc(hidden)]
+    pub home_uri: String,
+    #[doc(hidden)]
+    pub max_thinking_tokens: Option<i32>,
+    #[doc(hidden)]
+    pub reasoning_effort: Option<String>,
+    #[doc(hidden)]
+    pub service_tier: Option<String>,
+    #[doc(hidden)]
+    pub permissions: AgentPermissions,
+    #[doc(hidden)]
+    pub bidirectional: bool,
     #[doc(hidden)]
     pub identity: Option<cairn_core_base::identity::UserIdentity>,
-    pub(crate) account_id: Option<String>,
-    pub(crate) output_schema: Option<serde_json::Value>,
+    #[doc(hidden)]
+    pub account_id: Option<String>,
+    #[doc(hidden)]
+    pub output_schema: Option<serde_json::Value>,
     #[doc(hidden)]
     pub prompt_profile: crate::system_prompt::PromptProfile,
     // WHY: A caller setting this flag must own the pooled thread's lifecycle.
-    pub(crate) is_ephemeral_call: bool,
+    #[doc(hidden)]
+    pub is_ephemeral_call: bool,
     #[doc(hidden)]
     pub held_at_gate: bool,
 }
@@ -356,7 +383,8 @@ pub trait AgentBackend: Send + Sync {
     }
 }
 
-pub(crate) fn endpoint_needs_host_network(url: &str) -> bool {
+#[doc(hidden)]
+pub fn endpoint_needs_host_network(url: &str) -> bool {
     let Some(host) = url::Url::parse(url)
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_string))
@@ -369,25 +397,6 @@ pub(crate) fn endpoint_needs_host_network(url: &str) -> bool {
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
     !loopback
-}
-
-#[cfg(test)]
-mod endpoint_network_tests {
-    use super::endpoint_needs_host_network as needs;
-
-    #[test]
-    fn only_loopback_endpoints_skip_the_host_network() {
-        assert!(!needs("http://localhost:11434"));
-        assert!(!needs("http://127.0.0.1:8080/v1"));
-        assert!(!needs("http://[::1]:8080/v1"));
-        assert!(
-            needs("http://192.168.1.20:11434"),
-            "a LAN machine needs the route"
-        );
-        assert!(needs("http://10.0.0.5:8080"));
-        assert!(needs("https://api.example.com/v1"));
-        assert!(needs("not a url"));
-    }
 }
 
 pub fn tool_result_delivery_bytes_for_run(orch: &Orchestrator, run_id: Option<&str>) -> usize {
@@ -451,136 +460,12 @@ fn known_backend(name: &str) -> Option<Box<dyn AgentBackend>> {
 // WHY: A missing inferred provider denotes the Claude family, not the workspace default.
 pub(crate) use cairn_models::types::catalog::{backend_for_model, CLAUDE_FAMILY_BACKEND};
 
-#[cfg(test)]
-mod backend_failure_tests {
-    use super::BackendFailure;
-
-    #[test]
-    fn exit_reason_round_trips() {
-        for (failure, token) in [
-            (BackendFailure::SessionUnresolvable, "session_unresolvable"),
-            (BackendFailure::SessionIdInUse, "session_id_in_use"),
-            (BackendFailure::StartupRejected, "session_start_rejected"),
-        ] {
-            assert_eq!(failure.exit_reason(), token);
-            assert_eq!(
-                BackendFailure::from_exit_reason(failure.exit_reason()),
-                Some(failure)
-            );
-        }
-    }
-
-    #[test]
-    fn existing_exit_reasons_are_not_backend_failures() {
-        // WHY: The shared exit_reason column also holds non-backend reasons.
-        for reason in ["capacity_retry", "", "session unresolvable"] {
-            assert_eq!(
-                BackendFailure::from_exit_reason(reason),
-                None,
-                "{reason:?} must not decode as a backend failure"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    #[test]
-    fn codex_capability_distinguishes_dedicated_and_pooled_launches() {
-        let backend = codex::CodexBackend;
-        let dedicated = backend
-            .runtime_launch_capability(&RuntimeLaunch::default())
-            .unwrap();
-        assert_eq!(dedicated.class, RuntimeClass::DedicatedProcess);
-        assert!(dedicated.claim.server_instance_key.is_none());
-
-        let pooled = backend
-            .runtime_launch_capability(&RuntimeLaunch {
-                is_ephemeral_call: true,
-                server_instance_key: Some("codex-oauth:account-a".to_string()),
-            })
-            .unwrap();
-        assert_eq!(pooled.class, RuntimeClass::MultiplexedServer);
-        assert_eq!(
-            pooled.claim.server_instance_key.as_deref(),
-            Some("codex-oauth:account-a")
-        );
-
-        let keyless = backend
-            .runtime_launch_capability(&RuntimeLaunch {
-                is_ephemeral_call: true,
-                server_instance_key: None,
-            })
-            .expect("a keyless ephemeral call classifies rather than failing");
-        assert_eq!(keyless.class, RuntimeClass::MultiplexedServer);
-        assert!(keyless.claim.server_instance_key.is_none());
-    }
-
-    #[test]
-    fn to_legacy_str_allow_is_accept_edits() {
-        let perms = AgentPermissions::new(Fence::Allow);
-        assert_eq!(perms.to_legacy_str(), "acceptEdits");
-    }
-
-    #[test]
-    fn to_legacy_str_ask_is_default() {
-        let perms = AgentPermissions::new(Fence::Ask);
-        assert_eq!(perms.to_legacy_str(), "default");
-    }
-
-    #[test]
-    fn claude_call_units_are_the_cap_when_measured_and_the_floor_when_not() {
-        assert_eq!(claude::CLAUDE_CALL_CONCURRENCY.units(true), 64);
-        assert_eq!(claude::CLAUDE_CALL_CONCURRENCY.units(false), 4);
-        let inverted = CallConcurrency {
-            cap: 2,
-            unmeasured_host: 4,
-        };
-        assert_eq!(inverted.units(false), 2, "the cap bounds every host");
-    }
-
-    #[test]
-    fn backend_factory_defaults_to_claude() {
-        let backend = backend_for_name(None);
-        assert_eq!(backend.name(), "Claude");
-    }
-
-    #[test]
-    fn backend_factory_resolves_a_custom_key_to_its_own_provider() {
-        let first = backend_for_name(Some("custom:acc_1"));
-        let second = backend_for_name(Some("custom:acc_2"));
-        assert_eq!(first.name(), "custom:acc_1");
-        assert_eq!(second.name(), "custom:acc_2");
-    }
-
-    #[test]
-    fn backend_factory_does_not_mistake_a_malformed_custom_key_for_a_provider() {
-        assert_eq!(backend_for_name(Some("custom:")).name(), "Claude");
-    }
-
-    #[test]
-    fn backend_for_model_claude_models() {
-        assert_eq!(backend_for_model("sonnet"), None);
-        assert_eq!(backend_for_model("opus"), None);
-        assert_eq!(backend_for_model("haiku"), None);
-        assert_eq!(backend_for_model("fable"), None);
-    }
-
-    #[test]
-    fn backend_for_model_codex_models() {
-        assert_eq!(backend_for_model("gpt-6.2-sol"), Some("codex"));
-        assert_eq!(backend_for_model("openai/gpt-6.2-sol"), Some("openrouter"));
-        assert_eq!(backend_for_model("GPT-6-ASTRA"), Some("codex"));
-    }
-}
-
 #[doc(hidden)]
 pub mod transcript_host;
 
-#[cfg(test)]
-pub(crate) fn assert_golden_file(path: &str, rendered: &str) {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn assert_golden_file(path: &str, rendered: &str) {
     if std::env::var("CAIRN_UPDATE_GOLDENS").as_deref() == Ok("1") {
         let path = std::path::Path::new(path);
         std::fs::create_dir_all(path.parent().expect("a golden lives in a directory")).unwrap();
@@ -598,61 +483,3 @@ pub(crate) fn assert_golden_file(path: &str, rendered: &str) {
 pub(crate) use cairn_models::types::catalog::resolved_backend_for_model;
 
 pub use cairn_config::providers::effective_backend_name;
-
-#[cfg(test)]
-mod catalog_coverage_tests {
-    use cairn_models::types::catalog::{CLAUDE_FAMILY_BACKEND, PROVIDER_CATALOG};
-
-    #[test]
-    fn a_backend_exists_for_every_catalog_entry() {
-        let default_backend = super::backend_for_name(None);
-        for entry in PROVIDER_CATALOG {
-            let backend = super::backend_for_name(Some(entry.key.as_ref()));
-            if entry.key == CLAUDE_FAMILY_BACKEND {
-                continue;
-            }
-            assert_ne!(
-                backend.name(),
-                default_backend.name(),
-                "catalog entry {} has no backend of its own",
-                entry.key
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod delivery_tests {
-    use super::backend_for_name;
-    use cairn_common::delivery::{window_share_delivery_bytes, SMALLEST_DECLARED_DELIVERY_BYTES};
-
-    #[test]
-    fn codex_claude_and_http_share_the_window_budget() {
-        for (window, expected) in [
-            (Some(1_000_000), 100_000),
-            (Some(400_000), 100_000),
-            (Some(272_000), 68_000),
-            (None, SMALLEST_DECLARED_DELIVERY_BYTES),
-        ] {
-            assert_eq!(window_share_delivery_bytes(window), expected);
-            for (key, name) in [
-                ("codex", "Codex"),
-                ("claude", "Claude"),
-                ("openrouter", "OpenRouter"),
-            ] {
-                let backend = backend_for_name(Some(key));
-                assert_eq!(backend.name(), name);
-                let expected = if key == "codex" && window.is_none() {
-                    cairn_common::delivery::WINDOW_SHARE_MAX_DELIVERY_BYTES
-                } else {
-                    expected
-                };
-                assert_eq!(
-                    backend.tool_result_delivery_bytes(window),
-                    expected,
-                    "{name}: {window:?}"
-                );
-            }
-        }
-    }
-}

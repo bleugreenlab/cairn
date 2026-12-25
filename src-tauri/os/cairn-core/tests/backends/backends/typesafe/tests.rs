@@ -1,5 +1,5 @@
-use super::assemble;
-pub use super::testing::*;
+use cairn_core::internal::backends::typesafe::assemble;
+pub use cairn_core::internal::backends::typesafe::testing::*;
 use cairn_models::types::catalog::{DiscoveredModel, Wire};
 fn ids(models: &[DiscoveredModel]) -> Vec<&str> {
     models.iter().map(|model| model.id.as_str()).collect()

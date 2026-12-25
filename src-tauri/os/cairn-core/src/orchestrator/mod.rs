@@ -78,7 +78,8 @@ mod models_aliases;
 mod object_plane;
 pub mod owned_workspace_settings;
 pub mod parent_wake;
-pub(crate) mod pipe_floor;
+#[doc(hidden)]
+pub mod pipe_floor;
 pub mod provider_pool;
 pub mod recipes;
 pub mod replay_base;
@@ -1594,7 +1595,8 @@ pub struct Orchestrator {
     pub catalog_rediscovery: bool,
     pub(crate) host_memory: Arc<dyn crate::agent_process::memory::MemoryProbe>,
     pub provider_usage_snapshots: ProviderUsageSnapshots,
-    pub(crate) provider_usage_captures: ProviderUsageCaptures,
+    #[doc(hidden)]
+    pub provider_usage_captures: ProviderUsageCaptures,
     pub(crate) drain_book: Arc<cairn_models::usage::drain::DrainBook>,
     pub(crate) reconciled_subscriptions: subscription_periods::ReconciledSubscriptions,
     pub sidebar_active_issues:

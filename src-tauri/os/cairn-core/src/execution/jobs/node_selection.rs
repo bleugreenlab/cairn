@@ -145,10 +145,8 @@ fn choose_job_model(
     }
 }
 
-pub(crate) fn pinned(
-    job_model: Option<&str>,
-    agent: Option<&ModelSelection>,
-) -> Option<ModelSelection> {
+#[doc(hidden)]
+pub fn pinned(job_model: Option<&str>, agent: Option<&ModelSelection>) -> Option<ModelSelection> {
     match (job_model, agent) {
         (Some(model), Some(selection)) if selection.model.as_str() == model => {
             Some(selection.clone())

@@ -25,7 +25,8 @@ pub const RELAYED_EVENT_TYPE: &str = "system:message";
 
 // WHY: `system:message` also carries rows only the reader of a chat sees; this key marks the ones
 // a model was sent as input, so a rebuilt conversation repeats those and no others.
-pub(crate) const RELAYED_INPUT_KEY: &str = "relayed_input";
+#[doc(hidden)]
+pub const RELAYED_INPUT_KEY: &str = "relayed_input";
 
 pub(crate) fn is_relayed_input(raw: Option<&Value>) -> bool {
     raw.is_some_and(|raw| {

@@ -5,7 +5,8 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::run_db_blocking;
 use serde_json::Value;
 
-pub(super) enum PreparedCall {
+#[doc(hidden)]
+pub enum PreparedCall {
     Dispatch {
         verb: &'static str,
         payload: Value,
@@ -27,10 +28,8 @@ fn truncated_args_message(verb: &str) -> DispatchOutput {
     }
 }
 
-pub(super) fn prepare_tool_call(
-    tool_call: &TurnToolCall,
-    suspected_truncated: bool,
-) -> PreparedCall {
+#[doc(hidden)]
+pub fn prepare_tool_call(tool_call: &TurnToolCall, suspected_truncated: bool) -> PreparedCall {
     let raw_name = tool_call.name.as_str();
     let Some(verb) = repair::normalize_tool_name(raw_name) else {
         return PreparedCall::Reject(DispatchOutput {
@@ -125,7 +124,8 @@ pub(super) fn execute_tool_call(
 
 // WHY: a replayed cell is known only by its answer, since its call carries `from`, not `js`.
 // WHY: What counts as an error matches `cairn-mcp-server`, so failure rates compare across providers.
-pub(super) fn text_only_result(tool: &str, content: String, sent_js: bool) -> (String, bool) {
+#[doc(hidden)]
+pub fn text_only_result(tool: &str, content: String, sent_js: bool) -> (String, bool) {
     let is_cell = matches!(tool, "read_batch" | "run")
         && serde_json::from_str::<cairn_common::js_call::CellEnvelope>(&content).is_ok();
     if sent_js || is_cell {
@@ -147,7 +147,8 @@ pub(super) fn text_only_result(tool: &str, content: String, sent_js: bool) -> (S
 }
 
 // WHY: The callback delivers queued steers at the tool boundary only for model-facing calls.
-pub(super) fn model_callback_request(
+#[doc(hidden)]
+pub fn model_callback_request(
     working_dir: &str,
     run_id: &str,
     tool_call: &TurnToolCall,
@@ -187,7 +188,8 @@ fn text_only_cell_result(content: String) -> (String, bool) {
     }
 }
 
-pub(super) fn collapse_envelope_text(content: String) -> String {
+#[doc(hidden)]
+pub fn collapse_envelope_text(content: String) -> String {
     if let Ok(envelope) = serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&content) {
         return envelope.presented().0;
     }
@@ -197,6 +199,7 @@ pub(super) fn collapse_envelope_text(content: String) -> String {
     content
 }
 
-pub(in crate::backends) fn render_tool_result(output: DispatchOutput) -> String {
+#[doc(hidden)]
+pub fn render_tool_result(output: DispatchOutput) -> String {
     cairn_common::delivery::assemble_reminders(output.content, &output.reminders)
 }

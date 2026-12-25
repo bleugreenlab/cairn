@@ -1,4 +1,5 @@
-pub(crate) mod conversation;
+#[doc(hidden)]
+pub mod conversation;
 pub(crate) mod http;
 pub(crate) use cairn_models::wire::anthropic_messages::wire;
 
@@ -9,7 +10,8 @@ use cairn_models::turn::MessagesFamily;
 use http::MessagesEndpoint;
 use wire::MessagesMessage;
 
-pub(crate) struct AnthropicMessagesAdapter {
+#[doc(hidden)]
+pub struct AnthropicMessagesAdapter {
     pub(crate) backend_key: &'static str,
     pub(crate) backend_name: &'static str,
     pub(crate) default_model: &'static str,

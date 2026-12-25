@@ -1,14 +1,17 @@
 mod host;
-mod persist;
-mod tools;
-pub(in crate::backends) mod transcript;
+#[doc(hidden)]
+pub mod persist;
+#[doc(hidden)]
+pub mod tools;
+#[doc(hidden)]
+pub mod transcript;
 
-#[cfg(test)]
-pub(crate) mod scripted;
-#[cfg(test)]
-mod tests;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod scripted;
 
-pub(in crate::backends) use cairn_models::wire::{repair, TurnToolCall, TurnUsage};
+#[doc(hidden)]
+pub use cairn_models::wire::{repair, TurnToolCall, TurnUsage};
 pub(in crate::backends) use persist::TranscriptSink;
 pub(in crate::backends) use tools::render_tool_result;
 
@@ -71,7 +74,8 @@ pub fn serve_provider_tool_call_for_test(
     place.execute_tool(&call, false).map(|_| ())
 }
 
-pub(super) trait HttpUsageExt {
+#[doc(hidden)]
+pub trait HttpUsageExt {
     fn token_counts(&self) -> TokenCounts;
 }
 
@@ -82,11 +86,14 @@ impl HttpUsageExt for TurnUsage {
 }
 
 #[derive(Debug, Clone)]
-pub(in crate::backends) struct Connection {
-    pub(in crate::backends) api_key: Option<String>,
+#[doc(hidden)]
+pub struct Connection {
+    #[doc(hidden)]
+    pub api_key: Option<String>,
 }
 
-pub(in crate::backends) trait WireAdapter {
+#[doc(hidden)]
+pub trait WireAdapter {
     type Family: ProtocolFamily;
 
     fn backend_key(&self) -> &str;
@@ -141,9 +148,12 @@ pub(in crate::backends) trait WireAdapter {
     fn context_window(&self, orch: &Orchestrator, model: &str) -> Option<i64>;
 }
 
-pub(in crate::backends) struct HttpTurnControl {
-    pub(in crate::backends) cancel: Arc<AtomicBool>,
-    pub(in crate::backends) provider: String,
+#[doc(hidden)]
+pub struct HttpTurnControl {
+    #[doc(hidden)]
+    pub cancel: Arc<AtomicBool>,
+    #[doc(hidden)]
+    pub provider: String,
 }
 
 impl SessionControl for HttpTurnControl {
@@ -322,7 +332,8 @@ where
     Ok(())
 }
 
-fn await_prepared_turn(
+#[doc(hidden)]
+pub fn await_prepared_turn(
     state: &AgentProcessState,
     identity: &ProcessIdentity,
     prepared_turn: PreparedTurnReceiver,
@@ -448,7 +459,8 @@ fn emit_context_snapshot(
     ));
 }
 
-fn context_state(
+#[doc(hidden)]
+pub fn context_state(
     run_id: &str,
     session_id: &str,
     backend_key: &str,

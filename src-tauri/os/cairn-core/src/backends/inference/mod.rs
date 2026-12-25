@@ -1,8 +1,8 @@
-mod adapter;
+#[doc(hidden)]
+pub mod adapter;
 pub(crate) use adapter::{packer_endpoints, segments_endpoint};
-mod playground;
-#[cfg(test)]
-mod tests;
+#[doc(hidden)]
+pub mod playground;
 
 pub(crate) use playground::try_trial;
 
@@ -34,7 +34,8 @@ use cairn_core_base::storage::run_db_blocking;
 
 pub(crate) const INFERENCE_BACKEND_NAME: &str = "Cairn inference";
 
-fn provider_serves() -> Vec<ServedVerb> {
+#[doc(hidden)]
+pub fn provider_serves() -> Vec<ServedVerb> {
     let wire = Wire::OpenAiChatCompletions;
     let mut serves = ServedVerb::conversation(wire);
     serves.push(ServedVerb {
@@ -54,7 +55,8 @@ fn family_embedding(model_id: &str, deployment: &ServedDeployment) -> EmbeddingC
     families::capabilities(family_id, None, false, local_server_limits(None))
 }
 
-fn embedding_offer(served: &ServedModel) -> Option<Result<EmbeddingCapabilities, String>> {
+#[doc(hidden)]
+pub fn embedding_offer(served: &ServedModel) -> Option<Result<EmbeddingCapabilities, String>> {
     let embedders: Vec<&ServedDeployment> = served.serving(VerbKind::Embed).collect();
     let (first, others) = embedders.split_first()?;
     let mut capabilities = family_embedding(&served.id, first);
@@ -108,7 +110,8 @@ fn segment_capabilities<'a>(
     capabilities
 }
 
-fn decision_offer(served: &ServedModel) -> Option<Result<ServedVerb, String>> {
+#[doc(hidden)]
+pub fn decision_offer(served: &ServedModel) -> Option<Result<ServedVerb, String>> {
     use cairn_inference::profile::DecideWire;
 
     let mut deployments = served.serving(VerbKind::Decide);
@@ -145,7 +148,8 @@ fn decision_offer(served: &ServedModel) -> Option<Result<ServedVerb, String>> {
     }))
 }
 
-fn serves_for(served: &ServedModel) -> Vec<ServedVerb> {
+#[doc(hidden)]
+pub fn serves_for(served: &ServedModel) -> Vec<ServedVerb> {
     let verbs = served.verbs();
     let mut serves: Vec<ServedVerb> = provider_serves()
         .into_iter()
@@ -171,7 +175,8 @@ fn serves_for(served: &ServedModel) -> Vec<ServedVerb> {
     serves
 }
 
-fn unable(served: &[ServedModel]) -> Vec<Unable> {
+#[doc(hidden)]
+pub fn unable(served: &[ServedModel]) -> Vec<Unable> {
     served
         .iter()
         .flat_map(|model| {
@@ -233,7 +238,8 @@ pub(crate) fn embed_route_now(
     }
 }
 
-fn embedding_target(route: inference_route::Route) -> (EmbedRoute, String) {
+#[doc(hidden)]
+pub fn embedding_target(route: inference_route::Route) -> (EmbedRoute, String) {
     (adapter::embed_route(&route), route.served_name)
 }
 
@@ -316,7 +322,11 @@ pub(crate) async fn availability_snapshot(
         .collect())
 }
 
-fn attach_availability(models: &mut Vec<DiscoveredModel>, view: &crate::fleet::models::ModelsView) {
+#[doc(hidden)]
+pub fn attach_availability(
+    models: &mut Vec<DiscoveredModel>,
+    view: &crate::fleet::models::ModelsView,
+) {
     models.retain_mut(|model| {
         model.availability_by_verb = model
             .serves
@@ -374,7 +384,8 @@ pub(crate) fn resident_segment_decision_route(
     }))
 }
 
-fn availability(
+#[doc(hidden)]
+pub fn availability(
     view: &crate::fleet::models::ModelsView,
     model: &str,
     verb: VerbKind,
