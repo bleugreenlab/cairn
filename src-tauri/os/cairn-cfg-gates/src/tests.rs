@@ -439,15 +439,44 @@ fn walked_selection(
     files: &BTreeMap<String, String>,
     os: &str,
 ) -> (Vec<GatedSpan>, BTreeSet<String>) {
+    walked_selection_with(root, &mut files.clone(), os, &|_| None)
+}
+
+fn walked_selection_on_disk(
+    dir: &std::path::Path,
+    root: &str,
+    files: &mut BTreeMap<String, String>,
+    os: &str,
+) -> (Vec<GatedSpan>, BTreeSet<String>) {
+    walked_selection_with(root, files, os, &|path| {
+        std::fs::read_to_string(dir.join(path)).ok()
+    })
+}
+
+fn walked_selection_with(
+    root: &str,
+    files: &mut BTreeMap<String, String>,
+    os: &str,
+    external: &dyn Fn(&str) -> Option<String>,
+) -> (Vec<GatedSpan>, BTreeSet<String>) {
     let read = Mutex::new(BTreeSet::new());
+    let loaded = Mutex::new(BTreeMap::new());
     let spans = gated_spans(root, os, &|path: &str| {
-        let source = files.get(path).cloned();
+        let source = files.get(path).cloned().or_else(|| {
+            let source = external(path)?;
+            loaded
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), source.clone());
+            Some(source)
+        });
         if source.is_some() {
             read.lock().unwrap().insert(path.to_string());
         }
         source
     })
     .unwrap();
+    files.extend(loaded.into_inner().unwrap());
     let mut walked = read.into_inner().unwrap();
     for span in &spans {
         for file in &span.files {
@@ -494,6 +523,32 @@ fn the_audit_names_a_missed_module_and_a_vanished_entry() {
     );
 }
 
+#[test]
+fn the_audit_covers_a_path_module_outside_the_preloaded_tree() {
+    let mut files = crate_of(&[("main.rs", "#[path = \"../external.rs\"]\nmod external;\n")]);
+    let external = |path: &str| {
+        (path == "../external.rs").then(|| {
+            [
+                "#[cfg(target_os = \"macos\")]",
+                "#[test]",
+                "fn gated() {}",
+                "some_macro! {",
+                "    #[cfg(target_os = \"macos\")]",
+                "    mod hidden;",
+                "}",
+            ]
+            .join("\n")
+        })
+    };
+    let (spans, walked) = walked_selection_with("main.rs", &mut files, "macos", &external);
+    assert_eq!(selection(&spans), ["test:external::gated"]);
+    assert!(files.contains_key("../external.rs"));
+    assert_eq!(
+        coverage_findings(&files, "macos", &spans, &walked),
+        ["uncovered: mod hidden at ../external.rs:6 requires target_os = \"macos\" and is not selected"]
+    );
+}
+
 fn read_tree(root: &std::path::Path) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
@@ -518,8 +573,8 @@ fn read_tree(root: &std::path::Path) -> BTreeMap<String, String> {
 #[test]
 fn cairn_cores_macos_gated_tests_are_found_and_nothing_gated_is_missed() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cairn-core/src");
-    let files = read_tree(&src);
-    let (spans, walked) = walked_selection("lib.rs", &files, "macos");
+    let mut files = read_tree(&src);
+    let (spans, walked) = walked_selection_on_disk(&src, "lib.rs", &mut files, "macos");
     let selected = selection(&spans);
     assert!(selected.contains(&"module:rebuilds::consumer".to_string()));
     assert!(!selected.iter().any(|entry| entry == "module:rebuilds"));
@@ -539,8 +594,8 @@ fn cairn_cores_integration_targets_miss_no_macos_gated_test() {
             continue;
         }
         targets += 1;
-        let files = read_tree(&dir);
-        let (spans, walked) = walked_selection("main.rs", &files, "macos");
+        let mut files = read_tree(&dir);
+        let (spans, walked) = walked_selection_on_disk(&dir, "main.rs", &mut files, "macos");
         assert_eq!(
             coverage_findings(&files, "macos", &spans, &walked),
             Vec::<String>::new(),
