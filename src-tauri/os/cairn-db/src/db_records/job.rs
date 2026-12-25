@@ -316,7 +316,6 @@ mod jobs_base_commit_sql_reach {
         "os/cairn-workflow/src/advancement/job_creation.rs",
         "os/cairn-workflow/src/effects/dag/delegation.rs",
         "os/cairn-core/src/execution/jobs/persistence.rs",
-        "os/cairn-core/src/execution/jobs/lifecycle.rs",
         "os/cairn-core/src/execution/jobs/stale_plan.rs",
         "os/cairn-resources/src/mutations/dispatch/rebase/acceptance.rs",
         "os/cairn-resources/src/mutations/dispatch/rebase/acceptance/tests.rs",
