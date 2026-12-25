@@ -12042,12 +12042,6 @@ pub struct LearnedResourceEstimate {
 /// The execution test binary uses existing runner-side declarations with wider
 /// Rust visibility. Neither peer gains or loses a wire field, and the additional
 /// fixture hooks are compiled only for tests or the test-utils feature.
-///
-/// An executor owns the fleet its local callback relay serves bucket transfers
-/// from, and lets go of it before a stop waits for its runtime. Both are
-/// process-local lifetimes: the object-channel requests, their headers and the
-/// relay's routes are the same. An older executor refuses those transfers on its
-/// own callback socket before the runner sees a request.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

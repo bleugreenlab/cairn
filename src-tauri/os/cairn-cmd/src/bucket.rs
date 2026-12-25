@@ -451,39 +451,6 @@ fn executor_request(
     Ok(request)
 }
 
-const REFUSAL_BODY_MAX: usize = 512;
-const REFUSAL_BODY_TIMEOUT: Duration = Duration::from_secs(5);
-
-async fn executor_refusal(verb: &str, mut response: reqwest::Response) -> String {
-    let refused = format!("the executor refused the {verb} ({})", response.status());
-    let mut body = Vec::new();
-    let read = tokio::time::timeout(REFUSAL_BODY_TIMEOUT, async {
-        while body.len() <= REFUSAL_BODY_MAX {
-            let Some(chunk) = response.chunk().await? else {
-                break;
-            };
-            let room = REFUSAL_BODY_MAX + 1 - body.len();
-            body.extend_from_slice(&chunk[..chunk.len().min(room)]);
-        }
-        Ok::<_, reqwest::Error>(())
-    })
-    .await;
-    if !matches!(read, Ok(Ok(()))) {
-        return refused;
-    }
-    let truncated = body.len() > REFUSAL_BODY_MAX;
-    body.truncate(REFUSAL_BODY_MAX);
-    let text = String::from_utf8_lossy(&body).replace(char::is_control, " ");
-    match text.trim() {
-        "" => refused,
-        detail if truncated => {
-            let detail = detail.trim_end_matches(char::REPLACEMENT_CHARACTER);
-            format!("{refused}: {detail}…")
-        }
-        detail => format!("{refused}: {detail}"),
-    }
-}
-
 async fn download_from_executor(descriptor: Descriptor, dest: PathBuf) -> Result<(), String> {
     use tokio::io::AsyncWriteExt as _;
 
@@ -492,7 +459,10 @@ async fn download_from_executor(descriptor: Descriptor, dest: PathBuf) -> Result
         .await
         .map_err(transport_error)?;
     if !response.status().is_success() {
-        return Err(executor_refusal("download", response).await);
+        return Err(format!(
+            "the executor refused the download ({})",
+            response.status()
+        ));
     }
     if response.status() == reqwest::StatusCode::CREATED {
         let projection: PathBuf = response.json().await.map_err(transport_error)?;
@@ -554,7 +524,10 @@ async fn upload_through_executor(descriptor: &Descriptor, src: &Path) -> Result<
         .await
         .map_err(transport_error)?;
     if !response.status().is_success() {
-        return Err(executor_refusal("upload", response).await);
+        return Err(format!(
+            "the executor refused the upload ({})",
+            response.status()
+        ));
     }
     Ok(())
 }
@@ -1324,88 +1297,6 @@ mod tests {
             }
         });
         (port, received)
-    }
-
-    #[tokio::test]
-    async fn an_executor_refusal_carries_a_bounded_printable_diagnostic() {
-        let refusal = |verb: &'static str, body: Vec<u8>| async move {
-            let (port, _requests) = stub("503 Service Unavailable", body);
-            let response = reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
-                .get(format!("http://127.0.0.1:{port}/"))
-                .send()
-                .await
-                .unwrap();
-            executor_refusal(verb, response).await
-        };
-        assert_eq!(
-            refusal("download", b" runner connection closed\n".to_vec()).await,
-            "the executor refused the download (503 Service Unavailable): runner connection closed"
-        );
-        for empty in [&b""[..], b" \r\n"] {
-            assert_eq!(
-                refusal("upload", empty.to_vec()).await,
-                "the executor refused the upload (503 Service Unavailable)"
-            );
-        }
-        assert_eq!(
-            refusal("upload", b"first\nsecond\x1b[31m".to_vec()).await,
-            "the executor refused the upload (503 Service Unavailable): first second [31m"
-        );
-        let mut oversized = vec![b'a'; REFUSAL_BODY_MAX - 1];
-        oversized.extend_from_slice("é and more".as_bytes());
-        assert_eq!(
-            refusal("download", oversized).await,
-            format!(
-                "the executor refused the download (503 Service Unavailable): {}…",
-                "a".repeat(REFUSAL_BODY_MAX - 1)
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn an_interrupted_refusal_body_is_not_shown_as_the_reason() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        for stalls in [false, true] {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let (_hold, held) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut seen = Vec::new();
-                while !seen.ends_with(b"\r\n\r\n") {
-                    seen.push(stream.read_u8().await.unwrap());
-                }
-                stream
-                    .write_all(
-                        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 64\r\n\r\nrunner conn",
-                    )
-                    .await
-                    .unwrap();
-                if stalls {
-                    let _ = held.await;
-                }
-            });
-            let response = reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
-                .get(format!("http://127.0.0.1:{port}/"))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(
-                executor_refusal("download", response).await,
-                "the executor refused the download (503 Service Unavailable)",
-                "stalls: {stalls}"
-            );
-            server.abort();
-        }
     }
 
     #[tokio::test]
