@@ -4184,11 +4184,14 @@ async fn suspension_after_session_reconstruction_supersedes_the_abandoned_row() 
 #[tokio::test]
 async fn a_live_held_run_batch_survives_a_later_suspension_and_reaches_the_job() {
     let (orch, base, _) = durable_env().await;
-    let held = run_batch_record(&base, false);
+    let mut held = run_batch_record(&base, false);
+    if let Condition::RunBatch { request_id, .. } = &mut held.condition {
+        *request_id = "live-held-request".into();
+    }
     insert_as(&orch.db.local, &held, Establish::Hold)
         .await
         .unwrap();
-    let live = detached::LiveBatch::claim_for_test("request-1");
+    let live = detached::LiveBatch::claim_for_test("live-held-request");
     for sql in [
             "INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES ('later-turn','session-1','run-1','job-1',2,'running','initial',2,2)",
             "UPDATE jobs SET current_turn_id='later-turn' WHERE id='job-1'",
@@ -4219,7 +4222,7 @@ async fn a_live_held_run_batch_survives_a_later_suspension_and_reaches_the_job()
         .db
         .local
         .query_one(
-            "SELECT state, output FROM run_batch_detached WHERE request_id='request-1'",
+            "SELECT state, output FROM run_batch_detached WHERE request_id='live-held-request'",
             (),
             |r| Ok((r.text(0)?, r.text(1)?)),
         )

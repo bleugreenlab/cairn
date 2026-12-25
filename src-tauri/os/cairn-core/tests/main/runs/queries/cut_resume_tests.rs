@@ -66,6 +66,7 @@ fn only_connection_and_server_errors_are_outages() {
 async fn a_claude_terminal_error_parks_the_process_warm_or_stops_a_one_shot() {
     for workflow in [false, true] {
         let (orch, db, _prompts, _backend) = host(&format!("cut-resume-claude-{workflow}")).await;
+        orch.turn_end_tails.set_inline(true);
         seed_node_job(&db, "j", 1, "active").await;
         if workflow {
             db.execute(
