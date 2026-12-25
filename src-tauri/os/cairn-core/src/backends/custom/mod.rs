@@ -177,6 +177,7 @@ impl CustomProviderConfig {
                 url: self.decisions_url(),
                 headers,
                 context_limits: None,
+                connect_timeout: None,
                 extras: Default::default(),
                 withdrawal: None,
             })),

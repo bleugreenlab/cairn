@@ -50,9 +50,35 @@ pub(crate) fn segments_endpoint(
         url: format!("{}/systemone", route.api_base),
         headers,
         context_limits: None,
+        connect_timeout: None,
         extras: Default::default(),
         withdrawal: Some(route.withdrawal.clone()),
     }
+}
+
+const PACKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+// WHY: a packer is a separate server that takes no key, so the deployment's key must not
+// reach it.
+pub(crate) fn packer_endpoints(
+    route: &Route,
+) -> Vec<cairn_models::wire::decisions::http::DecisionsEndpoint> {
+    route
+        .segment_packers
+        .iter()
+        .map(
+            |packer| cairn_models::wire::decisions::http::DecisionsEndpoint {
+                provider_name: format!("Segment packer {packer}"),
+                backend_key: INFERENCE_BACKEND_KEY.to_string(),
+                url: format!("{packer}/v1/systemone"),
+                headers: vec![("content-type".to_string(), "application/json".to_string())],
+                context_limits: None,
+                connect_timeout: Some(PACKER_CONNECT_TIMEOUT),
+                extras: Default::default(),
+                withdrawal: Some(route.withdrawal.clone()),
+            },
+        )
+        .collect()
 }
 
 pub(super) fn decision_route(
@@ -72,6 +98,7 @@ pub(super) fn decision_route(
                     .unwrap_or_else(|| DecideCapabilities::measured(route.decide_measured_by))
             },
             endpoint: segments_endpoint(route),
+            packers: packer_endpoints(route),
         },
     }
 }
@@ -131,6 +158,7 @@ pub(super) fn complete(
     let started = Instant::now();
     use cairn_models::decide::segments::{SegmentMount, SegmentTarget};
     let endpoint = segments_endpoint(route);
+    let packers = packer_endpoints(route);
     let timeout = || {
         request
             .timeout
@@ -142,6 +170,7 @@ pub(super) fn complete(
     let response = SegmentMount {
         target: SegmentTarget {
             endpoint: &endpoint,
+            packers: &packers,
             model: &request.model,
             codec: request.segment_codec.as_deref(),
             frame: request.segment_frame.as_deref(),

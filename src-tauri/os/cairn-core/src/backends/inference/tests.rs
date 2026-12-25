@@ -303,6 +303,7 @@ fn embedder_ready() -> Route {
         served_name: "qwen3-embedding-4b".into(),
         decide_wire: Default::default(),
         decide_measured_by: crate::models::decision::MeasuredBy::Logprobs,
+        segment_packers: vec![],
         context_length: None,
         api_key: None,
         withdrawal: Default::default(),
@@ -955,6 +956,131 @@ async fn chat_mount_reuses_decision_segments_and_rebuilds_once_on_conflict() {
     assert_eq!(requests[3].1, requests[0].1);
     assert_eq!(requests[4].1["segments"], json!(["new"]));
     assert_eq!(requests[4].1["segment_frame"], "inkling-file-v1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decide_and_complete_build_on_packers_without_the_deployments_key() {
+    use axum::extract::{Request, State};
+    use axum::Json;
+    use cairn_common::executor_protocol::DeploymentApiKey;
+    use cairn_models::complete::HttpComplete;
+    use cairn_models::decide::segments::SegmentIds;
+    use cairn_models::interface::decide::DecisionCall;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+
+    type Seen = Arc<Mutex<Vec<(&'static str, String, Option<String>)>>>;
+
+    async fn serve(name: &'static str, seen: Seen) -> std::net::SocketAddr {
+        let app = axum::Router::new()
+            .fallback(move |State(seen): State<Seen>, request: Request| async move {
+                let path = request.uri().path().to_string();
+                let key = request
+                    .headers()
+                    .get("authorization")
+                    .map(|key| key.to_str().unwrap().to_string());
+                seen.lock().unwrap().push((name, path.clone(), key));
+                let bytes = axum::body::to_bytes(request.into_body(), 16_384)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                Json(match path.as_str() {
+                    "/v1/segments" => json!({"segment": body["path"], "built": true}),
+                    "/v1/systemone" => {
+                        json!({"answers": {"local": {"type": "noul", "noul": 0.93}}})
+                    }
+                    _ => json!({"choices": [{"message": {"role": "assistant", "content": "yes"}}]}),
+                })
+            })
+            .with_state(seen);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        cairn_common::task::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        address
+    }
+
+    let seen = Seen::default();
+    let engine = serve("engine", seen.clone()).await;
+    let packers = [
+        serve("packer", seen.clone()).await,
+        serve("packer", seen.clone()).await,
+    ];
+    tokio::task::spawn_blocking(move || {
+        let route = Route {
+            api_base: format!("http://{engine}/v1"),
+            decide_wire: cairn_inference::profile::DecideWire::SystemOne,
+            segment_packers: packers.map(|packer| format!("http://{packer}")).into(),
+            api_key: Some(DeploymentApiKey::new("deployment-secret".into())),
+            ..embedder_ready()
+        };
+        let files = |prefix: &str| -> Vec<_> {
+            (0..3)
+                .map(|index| crate::models::decision::SegmentSource {
+                    path: format!("{prefix}{index}.rs"),
+                    content: format!("fn {prefix}{index}() {{}}"),
+                })
+                .collect()
+        };
+        let ids = SegmentIds::default();
+        let capabilities = DecideCapabilities {
+            supports_segments: true,
+            ..DecideCapabilities::measured(route.decide_measured_by)
+        };
+        let questions = serde_json::from_value::<Vec<crate::models::decision::DecisionQuestion>>(
+            json!([{"name": "local", "type": "predicate", "instructions": "Is this local?"}]),
+        )
+        .unwrap();
+        cairn_models::decide::decide(
+            &HttpComplete,
+            DecisionCall {
+                segments: &files("decide"),
+                segment_ids: Some(&ids),
+                ..DecisionCall::new(
+                    &adapter::decision_route(&route, Some(&capabilities)),
+                    &route.served_name,
+                    "Is this local?",
+                    &questions,
+                    Duration::from_secs(5),
+                )
+            },
+        )
+        .unwrap();
+        let request = CompletionRequest {
+            system: None,
+            messages: vec![crate::backends::CompletionMessage {
+                role: crate::backends::CompletionRole::User,
+                content: "Is this local?".into(),
+            }],
+            model: "muse-glimmer-profile".into(),
+            project_id: None,
+            options: Default::default(),
+            output_schema: None,
+            timeout: Duration::from_secs(5),
+            requirements: Default::default(),
+            segments: files("complete"),
+            segment_codec: None,
+            segment_frame: None,
+        };
+        let outcome = adapter::complete(&HttpComplete, &route, request, &ids).unwrap();
+        assert_eq!(outcome.segment_stats.unwrap().built, 3);
+    })
+    .await
+    .unwrap();
+
+    let seen = seen.lock().unwrap();
+    let (packed, served): (Vec<_>, Vec<_>) = seen.iter().partition(|(name, ..)| *name == "packer");
+    assert_eq!(packed.len(), 6);
+    assert!(packed
+        .iter()
+        .all(|(_, path, key)| path == "/v1/segments" && key.is_none()));
+    let bearer = Some("Bearer deployment-secret".to_string());
+    assert_eq!(
+        served,
+        [
+            &("engine", "/v1/systemone".to_string(), bearer.clone()),
+            &("engine", "/v1/chat/completions".to_string(), bearer)
+        ]
+    );
 }
 
 #[test]

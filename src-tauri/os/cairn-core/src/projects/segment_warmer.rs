@@ -7,12 +7,12 @@ use cairn_codec::objects::{ObjectReadError, ObjectReadLimits, ObjectStore};
 use cairn_core_base::git::object_read::{visible_entries, ContentEntry};
 use cairn_core_base::storage::run_db_blocking;
 use cairn_domain::decision::SegmentSource;
-use cairn_models::decide::segments::{ensure_segments, SegmentIds, SegmentTarget};
+use cairn_models::decide::segments::{warm_segments, SegmentIds, SegmentTarget};
 use cairn_models::interface::complete::{Complete, CompletionError};
 use cairn_models::interface::{CatalogOffer, ModelScope, Models};
 use cairn_models::types::catalog::{ModelAvailability, VerbKind, INFERENCE_BACKEND_KEY};
 
-use crate::backends::inference::segments_endpoint;
+use crate::backends::inference::{packer_endpoints, segments_endpoint};
 use crate::config::project_settings::untrusted_checkout;
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::orchestrator::{inference_route, Orchestrator};
@@ -176,62 +176,65 @@ fn warm(
     if untrusted_checkout(&config.source()).is_some() || Instant::now() >= deadline {
         return Ok(());
     }
-    let endpoint = segments_endpoint(&route);
-    let target = SegmentTarget {
-        endpoint: &endpoint,
-        model: &route.served_name,
-        codec,
-        frame: Some(FRAME),
-    };
     let readable = crate::projects::impact::readable(orch, &config.checkout);
     let repository_readable = (repository != config.checkout)
         .then(|| crate::projects::impact::readable(orch, repository));
-    let complete = orch.models_runtime().complete.as_ref();
-    let mut restored = false;
+    let mut sources = Vec::new();
     let result = visit_sources(
         repository,
         old,
         tip,
         deadline,
         |path| readable(path) && repository_readable.as_ref().is_none_or(|read| read(path)),
-        |source| {
-            if !restored {
-                restored = true;
-                if let Err(error) = orch.segment_ids.restore(target.model) {
-                    log::debug!("segment warmer cache restore for {project}: {error}");
-                }
-            }
-            pack_source(
-                complete,
-                target,
-                &orch.segment_ids,
-                project,
-                source,
-                deadline,
-            );
-        },
+        |source| sources.push(source),
     );
-    if restored && Instant::now() < deadline {
-        if let Err(error) = orch.segment_ids.persist(target.model) {
+    if sources.is_empty() {
+        return result;
+    }
+    if let Err(error) = orch.segment_ids.restore(&route.served_name) {
+        log::debug!("segment warmer cache restore for {project}: {error}");
+    }
+    pack_sources(
+        orch.models_runtime().complete.as_ref(),
+        &route,
+        codec,
+        &orch.segment_ids,
+        project,
+        &sources,
+        deadline,
+    );
+    if Instant::now() < deadline {
+        if let Err(error) = orch.segment_ids.persist(&route.served_name) {
             log::debug!("segment warmer cache persist for {project}: {error}");
         }
     }
     result
 }
 
-fn pack_source(
+fn pack_sources(
     complete: &dyn Complete,
-    target: SegmentTarget<'_>,
+    route: &inference_route::Route,
+    codec: Option<&str>,
     ids: &SegmentIds,
     project: &str,
-    source: SegmentSource,
+    sources: &[SegmentSource],
     deadline: Instant,
 ) {
-    if let Err(error) = ensure_segments(complete, target, &[source], ids, &|| {
+    let endpoint = segments_endpoint(route);
+    let packers = packer_endpoints(route);
+    let target = SegmentTarget {
+        endpoint: &endpoint,
+        packers: &packers,
+        model: &route.served_name,
+        codec,
+        frame: Some(FRAME),
+    };
+    let timeout = || {
         deadline
             .checked_duration_since(Instant::now())
             .ok_or(CompletionError::Timeout)
-    }) {
+    };
+    warm_segments(complete, target, sources, ids, &timeout, &|error| {
         let reason = match error {
             CompletionError::Timeout => "request timed out",
             CompletionError::SegmentsMissing { .. } => "server evicted a segment",
@@ -241,7 +244,7 @@ fn pack_source(
             _ => "segment packing failed",
         };
         log::debug!("segment warmer for {project}: {reason}");
-    }
+    });
 }
 
 fn regular(mode: u16) -> bool {
@@ -603,20 +606,78 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Transport(Mutex<Vec<Value>>);
+    struct Transport(Mutex<Vec<(DecisionsEndpoint, Value)>>);
 
     impl Complete for Transport {
         fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
+            let CompletionWire::Segments(endpoint) = call.wire else {
+                panic!("warming must only build segments");
+            };
             let mut calls = self.0.lock().unwrap();
-            calls.push(call.body);
-            match call.wire {
-                CompletionWire::Segments(_) if calls.len() == 1 => Err(CompletionError::Timeout),
-                CompletionWire::Segments(_) => Ok(CompletionReply::Segment(
-                    serde_json::from_value(json!({"segment": "resident-id", "built": true}))
-                        .unwrap(),
-                )),
-                _ => panic!("warming must only build segments"),
+            calls.push((endpoint.clone(), call.body));
+            if calls.len() == 1 {
+                return Err(CompletionError::Timeout);
             }
+            Ok(CompletionReply::Segment(
+                serde_json::from_value(json!({"segment": "resident-id", "built": true})).unwrap(),
+            ))
+        }
+    }
+
+    fn route(segment_packers: Vec<String>) -> inference_route::Route {
+        inference_route::Route {
+            deployment: "glimmer".into(),
+            pool: "studio".into(),
+            api_base: "http://localhost/v1".into(),
+            served_name: "served".into(),
+            decide_wire: Default::default(),
+            decide_measured_by: crate::models::decision::MeasuredBy::Logprobs,
+            segment_packers,
+            context_length: None,
+            api_key: Some(cairn_common::executor_protocol::DeploymentApiKey::new(
+                "deployment-secret".into(),
+            )),
+            withdrawal: Default::default(),
+        }
+    }
+
+    #[test]
+    fn warming_builds_on_the_routes_packers_without_its_key() {
+        let transport = Transport::default();
+        let ids = SegmentIds::default();
+        let source = SegmentSource {
+            path: "a.rs".into(),
+            content: "text".into(),
+        };
+        pack_sources(
+            &transport,
+            &route(vec!["http://sp1:8010".into(), "http://sp2:8010".into()]),
+            None,
+            &ids,
+            "project",
+            &[source],
+            Instant::now() + DEADLINE,
+        );
+        assert_eq!(ids.len(), 1);
+        let calls = transport.0.lock().unwrap();
+        let mut urls: Vec<_> = calls
+            .iter()
+            .map(|(packer, _)| packer.url.as_str())
+            .collect();
+        urls.sort_unstable();
+        assert_eq!(
+            urls,
+            [
+                "http://sp1:8010/v1/systemone",
+                "http://sp2:8010/v1/systemone"
+            ],
+            "the second packer answers for the first"
+        );
+        for (packer, _) in calls.iter() {
+            assert_eq!(
+                packer.headers,
+                [("content-type".to_string(), "application/json".to_string())]
+            );
         }
     }
 
@@ -633,41 +694,35 @@ mod tests {
         let tip = commit_all(path, "new");
         let transport = Transport::default();
         let ids = SegmentIds::default();
-        let endpoint = DecisionsEndpoint {
-            provider_name: "local".into(),
-            backend_key: INFERENCE_BACKEND_KEY.into(),
-            url: "http://localhost/v1/systemone".into(),
-            headers: Vec::new(),
-            context_limits: None,
-            extras: Default::default(),
-            withdrawal: None,
-        };
-        let target = SegmentTarget {
-            endpoint: &endpoint,
-            model: "served",
-            codec: Some(PREFERRED_CODEC),
-            frame: Some(FRAME),
-        };
+        let route = route(vec![]);
         let deadline = Instant::now() + DEADLINE;
+        let pack = |sources: &[SegmentSource]| {
+            pack_sources(
+                &transport,
+                &route,
+                Some(PREFERRED_CODEC),
+                &ids,
+                "project",
+                sources,
+                deadline,
+            );
+        };
+        let mut sources = Vec::new();
         visit_sources(
             path,
             Some(&base),
             &tip,
             deadline,
             |_| true,
-            |source| {
-                pack_source(&transport, target, &ids, "project", source, deadline);
-            },
+            |source| sources.push(source),
         )
         .unwrap();
+        pack(&sources);
         assert_eq!(ids.len(), 1);
-        let source = SegmentSource {
+        pack(&[SegmentSource {
             path: "src/b.rs".into(),
             content: raw.into(),
-        };
-        let (_, stats) =
-            ensure_segments(&transport, target, &[source], &ids, &|| Ok(DEADLINE)).unwrap();
-        assert_eq!(stats.checked_hits, 1);
+        }]);
         let calls = transport.0.lock().unwrap();
         assert_eq!(
             calls.len(),
@@ -675,7 +730,7 @@ mod tests {
             "a warmed segment is reused without a request"
         );
         assert_eq!(
-            calls[1],
+            calls[1].1,
             json!({"path": "src/b.rs", "content": raw, "model": "served", "codec": PREFERRED_CODEC, "frame": FRAME})
         );
     }

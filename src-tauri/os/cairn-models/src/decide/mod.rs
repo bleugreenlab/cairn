@@ -1,5 +1,7 @@
 mod logprobs;
 mod native;
+#[cfg(test)]
+mod packer_tests;
 pub mod segments;
 mod systemone;
 #[cfg(test)]
@@ -171,6 +173,7 @@ fn adapter_endpoint(route: &DecisionRoute) -> Result<&DecisionsEndpoint, DecideE
         DecisionRoute::SystemOne {
             endpoint,
             capabilities,
+            ..
         } if capabilities.supports_post_context_adapters => Ok(endpoint),
         _ => Err(DecideError::Unsupported(format!(
             "{} declares no post-context adapters (supportsPostContextAdapters) for this model; read cairn://models/catalog for the decide offers that do",
@@ -217,6 +220,7 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
         }
         DecisionRoute::SystemOne {
             endpoint,
+            packers,
             capabilities,
         } => {
             let options = SystemOneOptions {
@@ -233,12 +237,14 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
             let ids = call.segment_ids.unwrap_or(&this_call);
             let target = SegmentTarget {
                 endpoint,
+                packers,
                 model: call.model,
                 codec: call.segment_codec,
                 frame: call.segment_frame,
             };
             let mut carried: Option<ReplyUsage> = None;
-            let timeout = || call.request_timeout();
+            let (limit, deadline) = (call.timeout, call.deadline);
+            let timeout = || crate::interface::decide::request_timeout(limit, deadline);
             let reply = SegmentMount {
                 target,
                 sources: call.segments,

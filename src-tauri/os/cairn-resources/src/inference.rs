@@ -450,6 +450,13 @@ fn profile_section(out: &mut String, view: &InferenceView, profile: &InferencePr
             let _ = writeln!(out, "- decide inputs: {}", inputs.join(", "));
         }
     }
+    if !profile.segment_packers.is_empty() {
+        let _ = writeln!(
+            out,
+            "- segment packers: {}",
+            profile.segment_packers.join(", ")
+        );
+    }
     let _ = writeln!(out, "- engine: {}", profile.engine.kind());
     match &profile.engine {
         Engine::Container(container) => container_lines(out, container),
@@ -1560,9 +1567,8 @@ machines:
         assert!(render_profiles(&view, &[])
             .unwrap()
             .contains("- decide measured by: logprobs"));
-        assert!(!render_profiles(&view, &[])
-            .unwrap()
-            .contains("- decide inputs:"));
+        let bare = render_profiles(&view, &[]).unwrap();
+        assert!(!bare.contains("- decide inputs:") && !bare.contains("- segment packers:"));
         let profile = view
             .inventory
             .profiles
@@ -1571,7 +1577,12 @@ machines:
         profile.decide_supports_segments = Some(true);
         profile.decide_segment_codecs = vec!["codec-a".into()];
         profile.decide_segment_frames = vec!["frame/1".into()];
+        profile.segment_packers = vec!["http://sp1:8010".into(), "http://sp2:8010".into()];
         let profiles = render_profiles(&view, &[]).unwrap();
+        assert!(
+            profiles.contains("- segment packers: http://sp1:8010, http://sp2:8010\n"),
+            "{profiles}"
+        );
         assert!(
             profiles.contains("    ./start.sh --port 8888"),
             "{profiles}"

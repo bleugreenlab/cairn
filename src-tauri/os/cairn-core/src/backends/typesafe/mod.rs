@@ -218,6 +218,7 @@ pub(crate) fn decision_endpoint(api_key: &str) -> DecisionsEndpoint {
             ("authorization".to_string(), format!("Bearer {api_key}")),
         ],
         context_limits: Some(CONTEXT_LIMITS.to_string()),
+        connect_timeout: None,
         extras: Default::default(),
         withdrawal: None,
     }
@@ -257,6 +258,7 @@ impl AgentBackend for TypeSafeBackend {
                     .ok_or_else(|| "TypeSafe needs an API key to answer a decision".to_string())?;
                 Ok((
                     DecisionRoute::SystemOne {
+                        packers: Vec::new(),
                         endpoint: decision_endpoint(&api_key),
                         capabilities: cairn_models::types::decision::DecideCapabilities::measured(
                             MeasuredBy::Native,

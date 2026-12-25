@@ -856,12 +856,14 @@ mod tests {
                 use cairn_models::interface::decide::{DecisionCall, DecisionRoute};
                 use cairn_models::types::decision::{DecideCapabilities, MeasuredBy};
                 let route = DecisionRoute::SystemOne {
+                    packers: Vec::new(),
                     endpoint: cairn_models::wire::decisions::http::DecisionsEndpoint {
                         provider_name: "Cairn inference".into(),
                         backend_key: provider.into(),
                         url: "http://localhost/v1/systemone".into(),
                         headers: vec![],
                         context_limits: None,
+                        connect_timeout: None,
                         extras: Default::default(),
                         withdrawal: None,
                     },

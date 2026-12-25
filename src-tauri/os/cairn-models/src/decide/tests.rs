@@ -71,6 +71,7 @@ fn native_route() -> DecisionRoute {
         url: "http://gateway/v1/decisions".into(),
         headers: vec![],
         context_limits: None,
+        connect_timeout: None,
         extras: Default::default(),
         withdrawal: None,
     })
@@ -82,12 +83,14 @@ fn systemone_route() -> DecisionRoute {
 
 fn systemone_route_measured(measured_by: MeasuredBy) -> DecisionRoute {
     DecisionRoute::SystemOne {
+        packers: Vec::new(),
         endpoint: DecisionsEndpoint {
             provider_name: "OpenRouter".into(),
             backend_key: "openrouter".into(),
             url: "https://openrouter.ai/api/alpha/decisions".into(),
             headers: vec![],
             context_limits: None,
+            connect_timeout: None,
             extras: Default::default(),
             withdrawal: None,
         },
@@ -1040,12 +1043,14 @@ fn the_routes_name_their_method_and_family() {
 
 fn omlx_route() -> DecisionRoute {
     DecisionRoute::SystemOne {
+        packers: Vec::new(),
         endpoint: DecisionsEndpoint {
             provider_name: "Cairn inference".into(),
             backend_key: "inference".into(),
             url: "http://10.20.20.42:8000/v1/systemone".into(),
             headers: vec![],
             context_limits: None,
+            connect_timeout: None,
             extras: Default::default(),
             withdrawal: None,
         },
@@ -1290,6 +1295,7 @@ fn segments_are_checked_through_the_completion_seam() {
     };
     let target = super::segments::SegmentTarget {
         endpoint: &endpoint,
+        packers: &[],
         model: "m",
         codec: Some("codec-a"),
         frame: Some("frame/1"),
@@ -1337,6 +1343,7 @@ fn a_mount_with_one_rebuild_invalidates_the_final_eviction_without_resending() {
     let result = super::segments::SegmentMount {
         target: super::segments::SegmentTarget {
             endpoint: &endpoint,
+            packers: &[],
             model: "m",
             codec: None,
             frame: None,
@@ -1578,12 +1585,14 @@ fn an_omlx_adapter_404_names_the_missing_adapters() {
         );
     });
     let route = DecisionRoute::SystemOne {
+        packers: Vec::new(),
         endpoint: DecisionsEndpoint {
             provider_name: "Cairn inference".into(),
             backend_key: "inference".into(),
             url: format!("http://{address}/v1/systemone"),
             headers: Vec::new(),
             context_limits: None,
+            connect_timeout: None,
             extras: Default::default(),
             withdrawal: None,
         },

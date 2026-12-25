@@ -77,6 +77,14 @@ pub enum ValidationError {
         profile: InferenceProfileId,
         feature: &'static str,
     },
+    BadSegmentPacker {
+        profile: InferenceProfileId,
+        index: usize,
+        problem: &'static str,
+    },
+    SegmentPackersInArgs {
+        profile: InferenceProfileId,
+    },
     BadImageDigest {
         profile: InferenceProfileId,
         image: String,
@@ -193,6 +201,20 @@ impl fmt::Display for ValidationError {
             Self::BlankDecideSegmentFormat { profile, feature } => {
                 write!(f, "profile {profile} lists a blank entry in {feature}")
             }
+            Self::BadSegmentPacker {
+                profile,
+                index,
+                problem,
+            } => write!(
+                f,
+                "profile {profile}'s segmentPackers entry {} {problem}",
+                index + 1
+            ),
+            Self::SegmentPackersInArgs { profile } => write!(
+                f,
+                "profile {profile} sets segmentPackers and {} in its engine's args; keep segmentPackers",
+                crate::profile::SEGMENT_UPSTREAM_FLAG
+            ),
             Self::DecideImagesWithoutImageInput { profile } => write!(
                 f,
                 "profile {profile} declares decideSupportsImages, but its modalities.input does not include image"

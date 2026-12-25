@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use cairn_domain::decision::SegmentSource;
@@ -11,17 +13,24 @@ use sha2::{Digest, Sha256};
 
 use crate::interface::complete::{Complete, CompletionCall, CompletionError, CompletionWire};
 use crate::wire::decisions::http::DecisionsEndpoint;
-use crate::wire::systemone::segments::{SegmentCheckReply, SegmentCheckRequest, SegmentRequest};
+use crate::wire::systemone::segments::{
+    SegmentCheckReply, SegmentCheckRequest, SegmentReply, SegmentRequest,
+};
 
 const MAX_ENTRIES: usize = 4096;
 const MAX_MODELS: usize = 32;
 const MAX_PERSISTED_BYTES: usize = 4 * 1024 * 1024;
 const CONFIRMATION_WINDOW: Duration = Duration::from_secs(30);
+const PACKER_COOLDOWN: Duration = Duration::from_secs(30);
+const PACKER_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const TEMP_PREFIX: &str = ".segment-ids-";
+
+pub type Timeout<'a> = dyn Fn() -> Result<Duration, CompletionError> + Sync + 'a;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SegmentTarget<'a> {
     pub endpoint: &'a DecisionsEndpoint,
+    pub packers: &'a [DecisionsEndpoint],
     pub model: &'a str,
     pub codec: Option<&'a str>,
     pub frame: Option<&'a str>,
@@ -44,6 +53,7 @@ pub struct SegmentIds {
     // WHY: `persisting` is always taken before `state`, never while holding it.
     persisting: Mutex<()>,
     state: Mutex<Cache>,
+    unreachable_packers: Mutex<HashMap<String, Instant>>,
 }
 
 impl Default for SegmentIds {
@@ -53,6 +63,7 @@ impl Default for SegmentIds {
             confirmation_window: CONFIRMATION_WINDOW,
             persisting: Mutex::default(),
             state: Mutex::default(),
+            unreachable_packers: Mutex::default(),
         }
     }
 }
@@ -61,6 +72,7 @@ impl Default for SegmentIds {
 struct Cache {
     models: HashMap<String, ModelIds>,
     builds: HashMap<Key, Arc<Build>>,
+    engine_builds: HashMap<Key, Arc<Build>>,
     writing: Option<String>,
     clock: u64,
     disk_ready: bool,
@@ -81,6 +93,7 @@ struct Entry {
     used: u64,
     settled: u64,
     confirmed_at: Option<Instant>,
+    on_engine: bool,
 }
 
 struct Snapshot {
@@ -124,12 +137,13 @@ struct BuildLead<'a> {
     ids: &'a SegmentIds,
     key: &'a Key,
     build: Arc<Build>,
-    built: Option<String>,
+    engine_only: bool,
+    built: Option<(String, bool)>,
 }
 
 impl BuildLead<'_> {
-    fn finish(mut self, id: String) {
-        self.built = Some(id);
+    fn finish(mut self, id: String, on_engine: bool) {
+        self.built = Some((id, on_engine));
     }
 }
 
@@ -140,18 +154,23 @@ impl Drop for BuildLead<'_> {
         // WHY: an eviction reported during the build removes this slot, because the build
         // may predate the eviction; its ID must then not be cached as confirmed.
         let current = state
-            .builds
+            .slots(self.engine_only)
             .get(self.key)
             .is_some_and(|build| Arc::ptr_eq(build, &self.build));
         if current {
-            state.builds.remove(self.key);
-            if let Some(id) = &built {
-                state.put(self.key.clone(), id.clone(), self.ids.directory.as_deref());
+            state.slots(self.engine_only).remove(self.key);
+            if let Some((id, on_engine)) = &built {
+                state.put(
+                    self.key.clone(),
+                    id.clone(),
+                    *on_engine,
+                    self.ids.directory.as_deref(),
+                );
             }
         }
         drop(state);
         *self.build.outcome.lock().unwrap_or_else(|e| e.into_inner()) = match built {
-            Some(id) => BuildOutcome::Built(id),
+            Some((id, _)) => BuildOutcome::Built(id),
             None => BuildOutcome::Failed,
         };
         self.build.settled.notify_all();
@@ -176,13 +195,21 @@ impl ModelIds {
         Some(entry)
     }
 
-    fn put(&mut self, key: Key, id: String, tick: u64, confirmed_at: Option<Instant>) {
+    fn put(
+        &mut self,
+        key: Key,
+        id: String,
+        tick: u64,
+        confirmed_at: Option<Instant>,
+        on_engine: bool,
+    ) {
         let key = Arc::new(key);
         let entry = Entry {
             id,
             used: tick,
             settled: tick,
             confirmed_at,
+            on_engine,
         };
         if let Some(previous) = self.ids.insert(Arc::clone(&key), entry) {
             self.order.remove(&previous.used);
@@ -230,7 +257,7 @@ impl ModelIds {
         }
         for (key, id) in entries {
             *clock += 1;
-            self.put(key, id, *clock, None);
+            self.put(key, id, *clock, None, false);
         }
         self.unsaved_change = None;
     }
@@ -340,13 +367,21 @@ impl Cache {
         self.clock
     }
 
-    fn put(&mut self, key: Key, id: String, directory: Option<&Path>) {
+    fn slots(&mut self, engine_only: bool) -> &mut HashMap<Key, Arc<Build>> {
+        if engine_only {
+            &mut self.engine_builds
+        } else {
+            &mut self.builds
+        }
+    }
+
+    fn put(&mut self, key: Key, id: String, on_engine: bool, directory: Option<&Path>) {
         self.admit(&key.model, directory);
         let tick = self.tick();
         self.models
             .get_mut(&key.model)
             .expect("model is admitted")
-            .put(key, id, tick, Some(Instant::now()));
+            .put(key, id, tick, Some(Instant::now()), on_engine);
     }
 
     fn admit(&mut self, model: &str, directory: Option<&Path>) {
@@ -500,39 +535,60 @@ impl SegmentIds {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn is_fresh(&self, entry: &Entry) -> bool {
-        entry
-            .confirmed_at
-            .is_some_and(|at| at.elapsed() < self.confirmation_window)
+    fn is_reachable(&self, packer: &DecisionsEndpoint) -> bool {
+        lock(&self.unreachable_packers)
+            .get(&packer.url)
+            .is_none_or(|at| at.elapsed() >= PACKER_COOLDOWN)
     }
 
-    fn cached(&self, key: &Key) -> Option<(String, bool)> {
+    fn packer_failed(&self, packer: &DecisionsEndpoint, error: &CompletionError) {
+        log::debug!("{} failed: {error}", packer.provider_name);
+        if matches!(error, CompletionError::Unreachable(_)) {
+            let mut unreachable = lock(&self.unreachable_packers);
+            unreachable.retain(|_, at| at.elapsed() < PACKER_COOLDOWN);
+            unreachable.insert(packer.url.clone(), Instant::now());
+        }
+    }
+
+    fn is_fresh(&self, entry: &Entry, engine_only: bool) -> bool {
+        (entry.on_engine || !engine_only)
+            && entry
+                .confirmed_at
+                .is_some_and(|at| at.elapsed() < self.confirmation_window)
+    }
+
+    fn cached_for(&self, key: &Key, engine_only: bool) -> Option<(String, bool)> {
         let mut state = self.state();
         let tick = state.tick();
         let entry = state.models.get_mut(&key.model)?.get(key, tick)?;
-        Some((entry.id.clone(), self.is_fresh(entry)))
+        Some((entry.id.clone(), self.is_fresh(entry, engine_only)))
     }
 
-    fn claim<'a>(&'a self, key: &'a Key) -> Claim<'a> {
+    fn claim<'a>(&'a self, key: &'a Key, engine_only: bool) -> Claim<'a> {
         let mut state = self.state();
         let tick = state.tick();
         if let Some(entry) = state
             .models
             .get_mut(&key.model)
             .and_then(|ids| ids.get(key, tick))
-            .filter(|entry| self.is_fresh(entry))
+            .filter(|entry| self.is_fresh(entry, engine_only))
         {
             return Claim::Fresh(entry.id.clone());
         }
-        if let Some(build) = state.builds.get(key) {
+        let shared = state.engine_builds.get(key);
+        let shared = shared.or_else(|| state.builds.get(key).filter(|_| !engine_only));
+        if let Some(build) = shared {
             return Claim::Join(Arc::clone(build));
         }
         let build = Arc::<Build>::default();
-        state.builds.insert(key.clone(), Arc::clone(&build));
+        state
+            .slots(engine_only)
+            .insert(key.clone(), Arc::clone(&build));
         Claim::Lead(BuildLead {
             ids: self,
             key,
             build,
+            engine_only,
             built: None,
         })
     }
@@ -541,7 +597,7 @@ impl SegmentIds {
         self.state().tick()
     }
 
-    fn confirmed(&self, key: &Key, id: &str, asked: u64) {
+    fn confirmed(&self, key: &Key, id: &str, asked: u64, on_engine: bool) {
         let mut state = self.state();
         let tick = state.tick();
         let Some(ids) = state.models.get_mut(&key.model) else {
@@ -550,6 +606,7 @@ impl SegmentIds {
         if ids.answers(key, id, asked) {
             let entry = ids.get(key, tick).expect("key is indexed");
             entry.confirmed_at = Some(Instant::now());
+            entry.on_engine = on_engine;
         }
     }
 
@@ -587,6 +644,7 @@ impl SegmentIds {
         for source in sources {
             let key = key(target, source);
             state.builds.remove(&key);
+            state.engine_builds.remove(&key);
             let Some(ids) = state.models.get_mut(target.model) else {
                 continue;
             };
@@ -616,7 +674,7 @@ impl SegmentMount<'_> {
     pub fn send<T>(
         &self,
         complete: &dyn Complete,
-        timeout: &dyn Fn() -> Result<Duration, CompletionError>,
+        timeout: &Timeout<'_>,
         mut observe: impl FnMut(SegmentStats),
         mut evicted: impl FnMut(&crate::wire::systemone::wire::SystemOneUsage),
         mut send: impl FnMut(&[String]) -> Result<T, CompletionError>,
@@ -630,8 +688,18 @@ impl SegmentMount<'_> {
         }
         let mut rebuilds = 0;
         let result = (|| loop {
-            let (built, stats) =
-                ensure_segments(complete, self.target, self.sources, self.ids, timeout)?;
+            // WHY: a packer the serving engine cannot fetch from answers every rebuild with the
+            // same ID, so the last one takes only what that engine itself holds or builds.
+            let engine_only =
+                !self.target.packers.is_empty() && rebuilds > 0 && rebuilds == self.max_rebuilds;
+            let (built, stats) = ensure(
+                complete,
+                self.target,
+                self.sources,
+                self.ids,
+                timeout,
+                engine_only,
+            )?;
             observe(stats);
             match send(&built) {
                 Err(CompletionError::SegmentsMissing { missing, usage }) => {
@@ -667,110 +735,383 @@ pub fn ensure_segments(
     target: SegmentTarget<'_>,
     sources: &[SegmentSource],
     ids: &SegmentIds,
-    timeout: &dyn Fn() -> Result<Duration, CompletionError>,
+    timeout: &Timeout<'_>,
 ) -> Result<(Vec<String>, SegmentStats), CompletionError> {
-    let mut stats = SegmentStats::default();
+    ensure(complete, target, sources, ids, timeout, false)
+}
+
+fn ensure(
+    complete: &dyn Complete,
+    target: SegmentTarget<'_>,
+    sources: &[SegmentSource],
+    ids: &SegmentIds,
+    timeout: &Timeout<'_>,
+    engine_only: bool,
+) -> Result<(Vec<String>, SegmentStats), CompletionError> {
+    let packing = Packing::new(complete, target, ids, timeout, engine_only);
     let keys: Vec<_> = sources.iter().map(|source| key(target, source)).collect();
-    let mut held = HashMap::new();
-    let mut stale = HashMap::new();
-    for key in &keys {
-        if let Some((id, fresh)) = ids.cached(key) {
-            if fresh { &mut held } else { &mut stale }.insert(key, id);
+    let mut held = packing.held_segments(&keys)?;
+    let mut stats = SegmentStats {
+        checked_hits: held.len(),
+        ..SegmentStats::default()
+    };
+    let (built, packed) = packing.build_missing(sources, &keys, &held, None)?;
+    stats.add(packed);
+    held.extend(built);
+    Ok((keys.iter().map(|key| held[key].clone()).collect(), stats))
+}
+
+pub fn warm_segments(
+    complete: &dyn Complete,
+    target: SegmentTarget<'_>,
+    sources: &[SegmentSource],
+    ids: &SegmentIds,
+    timeout: &Timeout<'_>,
+    failed: &(dyn Fn(CompletionError) + Sync),
+) {
+    let packing = Packing::new(complete, target, ids, timeout, false);
+    let keys: Vec<_> = sources.iter().map(|source| key(target, source)).collect();
+    let held = packing.held_segments(&keys).unwrap_or_else(|error| {
+        failed(error);
+        keys.iter()
+            .filter_map(|key| Some((key, ids.cached_for(key, false)?.0)))
+            .collect()
+    });
+    if let Err(error) = packing.build_missing(sources, &keys, &held, Some(failed)) {
+        failed(error);
+    }
+}
+
+fn accounts_for(reply: &SegmentCheckReply, requested: &[String]) -> bool {
+    let mut reported: Vec<_> = reply.present.iter().chain(&reply.missing).collect();
+    reported.sort_unstable();
+    reported.into_iter().eq(requested)
+        && reply.hits == reply.present.len() as u64
+        && reply.total == requested.len() as u64
+}
+
+fn held_by_packers(
+    complete: &dyn Complete,
+    target: SegmentTarget<'_>,
+    requested: &[String],
+    ids: &SegmentIds,
+    timeout: Duration,
+) -> HashSet<String> {
+    let check = |packer: &DecisionsEndpoint| {
+        let at_packer = SegmentTarget {
+            endpoint: packer,
+            packers: &[],
+            ..target
+        };
+        match check_segments(
+            complete,
+            at_packer,
+            requested,
+            timeout.min(PACKER_CHECK_TIMEOUT),
+        ) {
+            Ok(reply) if accounts_for(&reply, requested) => reply.present,
+            Ok(_) => Vec::new(),
+            Err(error) => {
+                ids.packer_failed(packer, &error);
+                Vec::new()
+            }
+        }
+    };
+    let check = &check;
+    thread::scope(|scope| {
+        let checks: Vec<_> = target
+            .packers
+            .iter()
+            .filter(|packer| ids.is_reachable(packer))
+            .map(|packer| scope.spawn(move || check(packer)))
+            .collect();
+        checks.into_iter().flat_map(joined).collect()
+    })
+}
+
+fn joined<T>(worker: thread::ScopedJoinHandle<'_, T>) -> T {
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn packer_order(target: SegmentTarget<'_>, key: &Key) -> Vec<usize> {
+    let mut identity = Sha256::new();
+    for part in [
+        Some(key.model.as_str()),
+        key.codec.as_deref(),
+        key.frame.as_deref(),
+    ] {
+        identity.update([u8::from(part.is_some())]);
+        let part = part.unwrap_or_default();
+        identity.update((part.len() as u64).to_le_bytes());
+        identity.update(part);
+    }
+    identity.update(key.path);
+    identity.update(key.content);
+    let identity = identity.finalize();
+    let mut ranked: Vec<([u8; 32], usize)> = target
+        .packers
+        .iter()
+        .enumerate()
+        .map(|(index, packer)| {
+            let mut score = Sha256::new();
+            score.update(&packer.url);
+            score.update(identity);
+            (score.finalize().into(), index)
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    ranked.into_iter().map(|(_, index)| index).collect()
+}
+
+struct Job<'a> {
+    source: &'a SegmentSource,
+    key: &'a Key,
+    packers: Vec<usize>,
+}
+
+#[derive(Default)]
+struct PackerTurn {
+    turn: Mutex<()>,
+    dropped: AtomicBool,
+}
+
+struct Packing<'a> {
+    complete: &'a dyn Complete,
+    target: SegmentTarget<'a>,
+    ids: &'a SegmentIds,
+    timeout: &'a Timeout<'a>,
+    engine_only: bool,
+    packers: Vec<PackerTurn>,
+    serving: Mutex<()>,
+}
+
+type Built<'k> = (Vec<(&'k Key, String)>, SegmentStats);
+
+impl<'a> Packing<'a> {
+    fn new(
+        complete: &'a dyn Complete,
+        target: SegmentTarget<'a>,
+        ids: &'a SegmentIds,
+        timeout: &'a Timeout<'a>,
+        engine_only: bool,
+    ) -> Self {
+        let target = SegmentTarget {
+            packers: if engine_only { &[] } else { target.packers },
+            ..target
+        };
+        Self {
+            complete,
+            target,
+            ids,
+            timeout,
+            engine_only,
+            packers: target
+                .packers
+                .iter()
+                .map(|_| PackerTurn::default())
+                .collect(),
+            serving: Mutex::default(),
         }
     }
-    if !stale.is_empty() {
+
+    fn held_segments<'k>(
+        &self,
+        keys: &'k [Key],
+    ) -> Result<HashMap<&'k Key, String>, CompletionError> {
+        let (complete, target, ids, timeout) = (self.complete, self.target, self.ids, self.timeout);
+        let mut held = HashMap::new();
+        let mut stale = HashMap::new();
+        for key in keys {
+            if let Some((id, fresh)) = ids.cached_for(key, self.engine_only) {
+                if fresh { &mut held } else { &mut stale }.insert(key, id);
+            }
+        }
+        if stale.is_empty() {
+            return Ok(held);
+        }
         let mut requested: Vec<_> = stale.values().cloned().collect();
         requested.sort_unstable();
         requested.dedup();
         let asked = ids.tick();
         let reply = check_segments(complete, target, &requested, timeout()?)?;
-        let mut reported: Vec<_> = reply
-            .present
-            .iter()
-            .chain(&reply.missing)
-            .cloned()
-            .collect();
-        reported.sort_unstable();
-        if reported != requested
-            || reply.hits != reply.present.len() as u64
-            || reply.total != requested.len() as u64
-        {
+        if !accounts_for(&reply, &requested) {
             return Err(CompletionError::InvalidResponse(
                 "segment check did not account for each requested ID exactly once".into(),
             ));
         }
-        for key in &keys {
+        let mut missing = reply.missing;
+        if !missing.is_empty() && !target.packers.is_empty() {
+            missing.sort_unstable();
+            let packed = held_by_packers(complete, target, &missing, ids, timeout()?);
+            missing.retain(|id| !packed.contains(id));
+        }
+        for key in keys {
             let Some(id) = stale.remove(key).or_else(|| held.remove(key)) else {
                 continue;
             };
-            if reply.missing.contains(&id) {
+            if missing.contains(&id) {
                 ids.missing(key, &id, asked);
                 continue;
             }
-            if reply.present.contains(&id) {
-                ids.confirmed(key, &id, asked);
+            if requested.binary_search(&id).is_ok() {
+                ids.confirmed(key, &id, asked, reply.present.contains(&id));
             }
             held.insert(key, id);
         }
+        Ok(held)
     }
 
-    stats.checked_hits = held.len();
-    let mut ordered = Vec::with_capacity(sources.len());
-    for (source, key) in sources.iter().zip(&keys) {
-        let id = match held.get(key) {
-            Some(id) => id.clone(),
-            None => {
-                let id = build_segment(complete, target, source, key, ids, timeout, &mut stats)?;
-                held.insert(key, id.clone());
-                id
+    fn is_available(&self, packer: usize) -> bool {
+        !self.packers[packer].dropped.load(Ordering::Relaxed)
+            && self.ids.is_reachable(&self.target.packers[packer])
+    }
+
+    fn build_missing<'k>(
+        &self,
+        sources: &'k [SegmentSource],
+        keys: &'k [Key],
+        held: &HashMap<&Key, String>,
+        failed: Option<&(dyn Fn(CompletionError) + Sync)>,
+    ) -> Result<Built<'k>, CompletionError> {
+        let mut shards = BTreeMap::<Option<usize>, Vec<Job<'k>>>::new();
+        let mut queued = HashSet::new();
+        for (source, key) in sources.iter().zip(keys) {
+            if held.contains_key(key) || !queued.insert(key) {
+                continue;
+            }
+            let packers = packer_order(self.target, key);
+            let shard = packers
+                .iter()
+                .copied()
+                .find(|packer| self.is_available(*packer));
+            shards.entry(shard).or_default().push(Job {
+                source,
+                key,
+                packers,
+            });
+        }
+        let stopped = Mutex::new(None);
+        let work = |shard: Vec<Job<'k>>| {
+            let mut built = Vec::with_capacity(shard.len());
+            let mut stats = SegmentStats::default();
+            for job in shard {
+                if lock(&stopped).is_some() {
+                    break;
+                }
+                match (self.build(&job, &mut stats), failed) {
+                    (Ok(id), _) => built.push((job.key, id)),
+                    (Err(error), Some(failed)) => failed(error),
+                    (Err(error), None) => {
+                        lock(&stopped).get_or_insert(error);
+                    }
+                }
+            }
+            (built, stats)
+        };
+        let work = &work;
+        let mut shards = shards.into_values();
+        let first = shards.next();
+        let shards: Vec<Built<'k>> = thread::scope(|scope| {
+            let others: Vec<_> = shards
+                .map(|shard| scope.spawn(move || work(shard)))
+                .collect();
+            first
+                .map(work)
+                .into_iter()
+                .chain(others.into_iter().map(joined))
+                .collect()
+        });
+        if let Some(error) = stopped.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(error);
+        }
+        let mut all = Built::default();
+        for (built, stats) in shards {
+            all.0.extend(built);
+            all.1.add(stats);
+        }
+        Ok(all)
+    }
+
+    // WHY: a worker leads one build at a time and never joins another while leading, so two
+    // calls waiting on each other's segments cannot deadlock.
+    fn build(&self, job: &Job<'_>, stats: &mut SegmentStats) -> Result<String, CompletionError> {
+        let lead = loop {
+            let shared = match self.ids.claim(job.key, self.engine_only) {
+                Claim::Fresh(id) => Some(id),
+                Claim::Join(build) => build.wait((self.timeout)()?)?,
+                Claim::Lead(lead) => break lead,
+            };
+            if let Some(id) = shared {
+                stats.checked_hits += 1;
+                return Ok(id);
             }
         };
-        ordered.push(id);
+        let (reply, on_engine) = self.pack(job)?;
+        if reply.built {
+            stats.built += 1;
+        } else {
+            stats.server_hits += 1;
+        }
+        lead.finish(reply.segment.clone(), on_engine);
+        Ok(reply.segment)
     }
-    Ok((ordered, stats))
+
+    fn pack(&self, job: &Job<'_>) -> Result<(SegmentReply, bool), CompletionError> {
+        let body = SegmentRequest {
+            model: self.target.model.to_string(),
+            content: job.source.content.clone(),
+            path: job.source.path.clone(),
+            codec: self.target.codec.map(str::to_string),
+            frame: self.target.frame.map(str::to_string),
+        }
+        .body();
+        for &index in &job.packers {
+            let state = &self.packers[index];
+            let _turn = lock(&state.turn);
+            if !self.is_available(index) {
+                continue;
+            }
+            let packer = &self.target.packers[index];
+            // WHY: a packer that hangs must leave the next one time to answer.
+            let timeout = (self.timeout)()? / 4 * 3;
+            match self.post(packer, body.clone(), timeout) {
+                Ok(reply) => return Ok((reply, false)),
+                Err(error) => {
+                    self.ids.packer_failed(packer, &error);
+                    if matches!(
+                        error,
+                        CompletionError::Timeout | CompletionError::Unreachable(_)
+                    ) {
+                        state.dropped.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let _turn = lock(&self.serving);
+        let reply = self.post(self.target.endpoint, body, (self.timeout)()?)?;
+        Ok((reply, true))
+    }
+
+    fn post(
+        &self,
+        endpoint: &DecisionsEndpoint,
+        body: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<SegmentReply, CompletionError> {
+        self.complete
+            .complete(CompletionCall::whole(
+                CompletionWire::Segments(endpoint),
+                body,
+                timeout,
+            ))?
+            .into_segment()
+    }
 }
 
-fn build_segment(
-    complete: &dyn Complete,
-    target: SegmentTarget<'_>,
-    source: &SegmentSource,
-    key: &Key,
-    ids: &SegmentIds,
-    timeout: &dyn Fn() -> Result<Duration, CompletionError>,
-    stats: &mut SegmentStats,
-) -> Result<String, CompletionError> {
-    let lead = loop {
-        let shared = match ids.claim(key) {
-            Claim::Fresh(id) => Some(id),
-            Claim::Join(build) => build.wait(timeout()?)?,
-            Claim::Lead(lead) => break lead,
-        };
-        if let Some(id) = shared {
-            stats.checked_hits += 1;
-            return Ok(id);
-        }
-    };
-    let request = SegmentRequest {
-        model: target.model.to_string(),
-        content: source.content.clone(),
-        path: source.path.clone(),
-        codec: target.codec.map(str::to_string),
-        frame: target.frame.map(str::to_string),
-    };
-    let reply = complete
-        .complete(CompletionCall::whole(
-            CompletionWire::Segments(target.endpoint),
-            request.body(),
-            timeout()?,
-        ))?
-        .into_segment()?;
-    if reply.built {
-        stats.built += 1;
-    } else {
-        stats.server_hits += 1;
-    }
-    lead.finish(reply.segment.clone());
-    Ok(reply.segment)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn check_segments(
@@ -799,7 +1140,6 @@ mod tests {
     use crate::interface::complete::CompletionReply;
     use serde_json::json;
     use std::sync::mpsc;
-    use std::thread;
 
     const LONG: Duration = Duration::from_secs(20);
 
@@ -809,12 +1149,16 @@ mod tests {
             self
         }
 
+        fn cached(&self, key: &Key) -> Option<(String, bool)> {
+            self.cached_for(key, false)
+        }
+
         fn get(&self, key: &Key) -> Option<String> {
             self.cached(key).map(|(id, _)| id)
         }
 
         fn put(&self, key: Key, id: String) {
-            self.state().put(key, id, self.directory.as_deref());
+            self.state().put(key, id, true, self.directory.as_deref());
         }
     }
 
@@ -825,6 +1169,7 @@ mod tests {
             url: "http://localhost:9/v1/systemone".into(),
             headers: Vec::new(),
             context_limits: None,
+            connect_timeout: None,
             extras: Default::default(),
             withdrawal: None,
         }
@@ -833,6 +1178,7 @@ mod tests {
     fn target(endpoint: &DecisionsEndpoint) -> SegmentTarget<'_> {
         SegmentTarget {
             endpoint,
+            packers: &[],
             model: "a",
             codec: None,
             frame: None,
@@ -994,8 +1340,8 @@ mod tests {
         let path = model_path(dir.path(), "a");
         fs::remove_file(&path).unwrap();
         cache.get(&a);
-        cache.confirmed(&b, "b", cache.tick());
-        assert!(matches!(cache.claim(&a), Claim::Fresh(_)));
+        cache.confirmed(&b, "b", cache.tick(), true);
+        assert!(matches!(cache.claim(&a, false), Claim::Fresh(_)));
         cache.persist("a").unwrap();
         assert!(!path.exists(), "a hit does not write");
 
@@ -1035,6 +1381,98 @@ mod tests {
     }
 
     #[test]
+    fn engine_only_recovery_takes_neither_a_packers_running_build_nor_its_result() {
+        struct Servers {
+            asked: Mutex<Vec<&'static str>>,
+            packing: Mutex<mpsc::Sender<()>>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Complete for Servers {
+            fn complete(
+                &self,
+                call: CompletionCall<'_>,
+            ) -> Result<CompletionReply, CompletionError> {
+                let segment = || {
+                    CompletionReply::Segment(
+                        serde_json::from_value(json!({"segment": "a", "built": true})).unwrap(),
+                    )
+                };
+                match call.wire {
+                    CompletionWire::Segments(server) if server.provider_name == "packer" => {
+                        self.asked.lock().unwrap().push("packer build");
+                        self.packing.lock().unwrap().send(()).unwrap();
+                        self.release.lock().unwrap().recv_timeout(LONG).unwrap();
+                        Ok(segment())
+                    }
+                    CompletionWire::Segments(_) => {
+                        self.asked.lock().unwrap().push("engine build");
+                        Ok(segment())
+                    }
+                    CompletionWire::SegmentCheck(server) => {
+                        assert_eq!(server.provider_name, "test");
+                        self.asked.lock().unwrap().push("engine check");
+                        Ok(CompletionReply::SegmentCheck(SegmentCheckReply {
+                            present: vec!["a".into()],
+                            missing: Vec::new(),
+                            hits: 1,
+                            total: 1,
+                        }))
+                    }
+                    _ => panic!("only segment requests are expected"),
+                }
+            }
+        }
+        let engine = endpoint();
+        let packers = [DecisionsEndpoint {
+            provider_name: "packer".into(),
+            url: "http://localhost:10/v1/systemone".into(),
+            ..endpoint()
+        }];
+        let target = SegmentTarget {
+            packers: &packers,
+            ..target(&engine)
+        };
+        let sources = files(&["a.rs"]);
+        let ids = SegmentIds::default();
+        let (packing, started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let servers = Servers {
+            asked: Mutex::default(),
+            packing: Mutex::new(packing),
+            release: Mutex::new(released),
+        };
+        let recover = || {
+            ensure(&servers, target, &sources, &ids, &|| Ok(LONG), true)
+                .unwrap()
+                .0
+        };
+        ids.put(key(target, &sources[0]), "a".into());
+        ids.invalidate(target, &sources, &["a".into()]);
+        thread::scope(|scope| {
+            let other =
+                scope.spawn(|| ensure_segments(&servers, target, &sources, &ids, &|| Ok(LONG)));
+            started.recv_timeout(LONG).unwrap();
+            assert_eq!(recover(), ["a"]);
+            assert_eq!(
+                *servers.asked.lock().unwrap(),
+                ["packer build", "engine build"],
+                "the running packer build is not joined"
+            );
+            release.send(()).unwrap();
+            other.join().unwrap().unwrap();
+        });
+        recover();
+        assert_eq!(
+            servers.asked.lock().unwrap().last(),
+            Some(&"engine check"),
+            "a packer's fresh ID is checked on the engine"
+        );
+        recover();
+        assert_eq!(servers.asked.lock().unwrap().len(), 3);
+        assert!(ids.state().engine_builds.is_empty() && ids.state().builds.is_empty());
+    }
+
+    #[test]
     fn a_check_that_predates_an_eviction_does_not_confirm() {
         let endpoint = endpoint();
         let target = target(&endpoint);
@@ -1068,7 +1506,7 @@ mod tests {
         });
         assert_eq!(ids.get(&a), None);
         assert_eq!(ids.cached(&b), Some(("b".into(), false)));
-        ids.confirmed(&b, "b", ids.tick());
+        ids.confirmed(&b, "b", ids.tick(), true);
         assert_eq!(ids.cached(&b), Some(("b".into(), true)));
     }
 
@@ -1199,8 +1637,8 @@ mod tests {
             cache.put(entry("a", i), "id".into());
         }
         assert_eq!(cache.get(&first).as_deref(), Some("id"));
-        cache.confirmed(&second, "id", cache.tick());
-        cache.confirmed(&entry("a", 2), "stale-id", cache.tick());
+        cache.confirmed(&second, "id", cache.tick(), true);
+        cache.confirmed(&entry("a", 2), "stale-id", cache.tick(), true);
         cache.put(entry("a", MAX_ENTRIES), "new".into());
         assert_eq!(cache.get(&entry("a", 2)), None);
         assert_eq!(cache.get(&first).as_deref(), Some("id"));

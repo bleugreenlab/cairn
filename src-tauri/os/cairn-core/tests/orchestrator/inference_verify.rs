@@ -440,6 +440,7 @@ fn the_configured_context_is_recorded_and_an_unenforced_one_fails() {
             decide_supports_post_context_adapters: None,
             decide_segment_codecs: vec![],
             decide_segment_frames: vec![],
+segment_packers: vec![],
             engine: cairn_inference::Engine::Native(cairn_inference::Native {
                 server: Server::Omlx,
                 artifact: cairn_inference::Artifact {

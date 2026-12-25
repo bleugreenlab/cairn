@@ -300,6 +300,7 @@ fn endpoint(url: String) -> DecisionsEndpoint {
             ("authorization".into(), "Bearer sk-test".into()),
         ],
         context_limits: None,
+        connect_timeout: None,
         extras: Default::default(),
         withdrawal: None,
     }

@@ -355,6 +355,7 @@ mod tests {
             served_name: "served-model".into(),
             decide_wire: serde_json::from_value(json!(decide_wire)).unwrap(),
             decide_measured_by: crate::models::decision::MeasuredBy::Logprobs,
+            segment_packers: vec![],
             context_length: None,
             api_key: Some(DeploymentApiKey::new("deployment-key".into())),
             withdrawal: Default::default(),

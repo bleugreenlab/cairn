@@ -478,6 +478,7 @@ fn endpoint(url: String) -> DecisionsEndpoint {
             ("authorization".into(), "Bearer sk-or-test".into()),
         ],
         context_limits: None,
+        connect_timeout: None,
         extras: Default::default(),
         withdrawal: None,
     }
@@ -529,6 +530,7 @@ fn a_request_longer_than_the_context_is_refused_with_the_endpoints_limits() {
     let endpoint = DecisionsEndpoint {
         provider_name: "TypeSafe".into(),
         context_limits: Some("Jev reads at most 64k tokens per request.".into()),
+        connect_timeout: None,
         ..endpoint(url)
     };
     let error =
@@ -939,6 +941,29 @@ fn a_sibling_route_replaces_the_last_path_segment_and_drops_decision_extras() {
         decide.sibling("adapters/reload").url,
         "http://10.20.20.42:8000/v1/adapters/reload"
     );
+}
+
+#[test]
+fn a_refused_connection_is_unreachable_only_where_connecting_is_bounded() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", closed.local_addr().unwrap());
+    drop(closed);
+    let post = |connect_timeout| {
+        post_segment(
+            &DecisionsEndpoint {
+                connect_timeout,
+                ..omlx(url.clone())
+            },
+            &json!({}),
+            Duration::from_secs(20),
+        )
+        .unwrap_err()
+    };
+    assert!(matches!(
+        post(Some(Duration::from_secs(2))),
+        CompletionError::Unreachable(_)
+    ));
+    assert!(matches!(post(None), CompletionError::Upstream(_)));
 }
 
 #[test]

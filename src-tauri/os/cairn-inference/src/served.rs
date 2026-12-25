@@ -184,6 +184,7 @@ pub struct ServedDeployment {
     pub decide_supports_post_context_adapters: bool,
     pub decide_segment_codecs: Vec<String>,
     pub decide_segment_frames: Vec<String>,
+    pub segment_packers: Vec<String>,
     pub modalities: Modalities,
     pub context_length: Option<u64>,
     pub embed_input_limit: Option<u64>,
@@ -287,6 +288,7 @@ pub fn served_models(
                 .unwrap_or(false),
             decide_segment_codecs: profile.decide_segment_codecs.clone(),
             decide_segment_frames: profile.decide_segment_frames.clone(),
+            segment_packers: profile.segment_packer_origins(),
             modalities: capabilities.modalities,
             context_length: measures
                 .get(&deployment.id)

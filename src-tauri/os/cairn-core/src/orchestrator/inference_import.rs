@@ -330,6 +330,7 @@ pub async fn resolve(
         decide_supports_post_context_adapters: None,
         decide_segment_codecs: vec![],
         decide_segment_frames: vec![],
+        segment_packers: vec![],
         id: id.as_str().into(),
         source: RecordSource::Cairn,
         model: ModelRef {

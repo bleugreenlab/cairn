@@ -586,6 +586,7 @@ pub fn starting_profile(
         decide_supports_post_context_adapters: None,
         decide_segment_codecs: vec![],
         decide_segment_frames: vec![],
+        segment_packers: vec![],
         id: profile_id(
             &model.name,
             Some(&source.quantization),

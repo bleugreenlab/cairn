@@ -252,12 +252,14 @@ impl AgentBackend for OpenRouterBackend {
                     "OpenRouter needs an API key to answer a decision".to_string()
                 })?;
                 let route = DecisionRoute::SystemOne {
+                    packers: Vec::new(),
                     endpoint: DecisionsEndpoint {
                         provider_name: OPENROUTER_BACKEND_NAME.to_string(),
                         backend_key: OPENROUTER_BACKEND_KEY.to_string(),
                         url: format!("{OPENROUTER_DECISIONS_BASE}/decisions"),
                         headers: http::openrouter_headers(&api_key),
                         context_limits: None,
+                        connect_timeout: None,
                         extras: http::provider_extras(
                             &orch.get_settings().openrouter_routing,
                             admitted.zero_data_retention(),

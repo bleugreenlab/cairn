@@ -34,6 +34,8 @@ pub struct InferenceProfile {
     pub decide_segment_codecs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decide_segment_frames: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segment_packers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modalities: Option<Modalities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -562,14 +564,9 @@ impl Native {
                 Some("an omlx server's args start with its serve subcommand")
             }
             (_, Server::Omlx)
-                if self.args.iter().any(|arg| {
-                    OMLX_RENDERED_FLAGS.iter().any(|flag| {
-                        arg == flag
-                            || arg
-                                .strip_prefix(flag)
-                                .is_some_and(|rest| rest.starts_with('='))
-                    })
-                }) =>
+                if OMLX_RENDERED_FLAGS
+                    .iter()
+                    .any(|flag| has_flag(&self.args, flag)) =>
             {
                 Some("an omlx server's --model-dir, --base-path, --hf-cache and --paged-ssd-cache-* flags are Cairn's: it serves the pinned snapshot alone, by the served name, from a base path of the deployment's own, with an SSD cache bounded by diskCacheBytes")
             }
@@ -604,16 +601,47 @@ impl Native {
         if self.server != Server::Omlx {
             return Some("only an omlx server takes context, through its model settings; any other server's context is its flag in args");
         }
-        let flagged = self.args.iter().any(|arg| {
-            crate::verify::CONTEXT_FLAGS.iter().any(|flag| {
-                arg == flag
-                    || arg
-                        .strip_prefix(flag)
-                        .is_some_and(|rest| rest.starts_with('='))
-            })
-        });
+        let flagged = crate::verify::CONTEXT_FLAGS
+            .iter()
+            .any(|flag| has_flag(&self.args, flag));
         flagged.then_some("context is set both by context and by a flag in args; keep one")
     }
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| {
+        arg.strip_prefix(flag)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
+}
+
+pub(crate) const SEGMENT_UPSTREAM_FLAG: &str = "--segment-upstream-url";
+
+fn segment_packer_origin(url: &str) -> Option<&str> {
+    let origin = url.strip_suffix('/').unwrap_or(url);
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.ends_with(']') => (host, Some(port)),
+        _ => (authority, None),
+    };
+    let host_ok = match host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        Some(address) => address.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        }
+    };
+    let port_ok = port.is_none_or(|port| {
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port != 0)
+    });
+    (host_ok && port_ok).then_some(origin)
 }
 
 pub const MLX_PROGRAM: &str = "mlx_lm.server";
@@ -1036,12 +1064,21 @@ impl InferenceProfile {
         }
     }
 
+    pub fn segment_packer_origins(&self) -> Vec<String> {
+        self.segment_packers
+            .iter()
+            .filter_map(|packer| segment_packer_origin(packer))
+            .map(str::to_string)
+            .collect()
+    }
+
     pub fn problems(&self) -> Vec<ValidationError> {
         let mut problems = Vec::new();
         let profile = || self.id.clone();
         let formats = [
             (&self.decide_segment_codecs, "decideSegmentCodecs"),
             (&self.decide_segment_frames, "decideSegmentFrames"),
+            (&self.segment_packers, "segmentPackers"),
         ];
         for (listed, feature) in formats {
             if !listed.is_empty() && self.decide_supports_segments != Some(true) {
@@ -1056,6 +1093,27 @@ impl InferenceProfile {
                     feature,
                 });
             }
+        }
+        let mut seen = BTreeSet::new();
+        for (index, packer) in self.segment_packers.iter().enumerate() {
+            if packer.trim().is_empty() {
+                continue;
+            }
+            let problem = match segment_packer_origin(packer) {
+                None => "is not an http:// or https:// origin (scheme, host and optional port, with no path)",
+                Some(origin) if !seen.insert(origin.to_ascii_lowercase()) => {
+                    "repeats an earlier entry"
+                }
+                Some(_) => continue,
+            };
+            problems.push(ValidationError::BadSegmentPacker {
+                profile: profile(),
+                index,
+                problem,
+            });
+        }
+        if !self.segment_packers.is_empty() && has_flag(self.engine.args(), SEGMENT_UPSTREAM_FLAG) {
+            problems.push(ValidationError::SegmentPackersInArgs { profile: profile() });
         }
         let flags = [
             (self.decide_supports_segments, "decideSupportsSegments"),
@@ -1286,6 +1344,7 @@ mod tests {
             decide_supports_post_context_adapters: None,
             decide_segment_codecs: vec![],
             decide_segment_frames: vec![],
+            segment_packers: vec![],
             id: "r".into(),
             source: RecordSource::Cairn,
             model: ModelRef {
@@ -1544,6 +1603,131 @@ mod tests {
                 )),
                 "{refused}"
             );
+        }
+    }
+
+    #[test]
+    fn segment_packers_roundtrip_and_refuse_what_cairn_cannot_reach() {
+        let mut profile = profile(
+            Engine::Native(Native {
+                server: Server::Omlx,
+                artifact: Artifact {
+                    url: "https://example.com/omlx-1.0-py3-none-any.whl".into(),
+                    version: "1.0".into(),
+                    sha256: SHA.into(),
+                    packaging: Packaging::Wheel {
+                        python: "3.12".into(),
+                        resolved_before: "2026-12-01".into(),
+                    },
+                },
+                program: OMLX_PROGRAM.into(),
+                args: vec!["serve".into()],
+                env: BTreeMap::new(),
+                context: None,
+                disk_cache_bytes: None,
+            }),
+            vec![weight(SHA)],
+        );
+        profile.decide_wire = Some(DecideWire::SystemOne);
+        profile.decide_supports_segments = Some(true);
+        let accepted = |profile: &InferenceProfile| -> Vec<String> {
+            profile
+                .problems()
+                .iter()
+                .map(ToString::to_string)
+                .filter(|problem| problem.contains("segment") || problem.contains("Packers"))
+                .collect()
+        };
+        assert!(!serde_yaml::to_string(&profile)
+            .unwrap()
+            .contains("segmentPackers"));
+
+        profile.segment_packers = vec![
+            "http://10.20.20.40:8010".into(),
+            "https://sp2.lan/".into(),
+            "http://[fd00::1]:8010".into(),
+        ];
+        assert_eq!(accepted(&profile), Vec::<String>::new());
+        assert_eq!(
+            profile.segment_packer_origins(),
+            [
+                "http://10.20.20.40:8010",
+                "https://sp2.lan",
+                "http://[fd00::1]:8010"
+            ]
+        );
+        let yaml = serde_yaml::to_string(&profile).unwrap();
+        assert!(yaml.contains("segmentPackers:"), "{yaml}");
+        assert_eq!(
+            serde_yaml::from_str::<InferenceProfile>(&yaml).unwrap(),
+            profile
+        );
+
+        for bad in [
+            "10.20.20.40:8010",
+            "ftp://sp1",
+            "http://",
+            "http://sp1:0",
+            "http://sp1:+80",
+            "http://sp1:70000",
+            "http://sp1/v1",
+            "http://sp1//",
+            "http://sp1?a=b",
+            "http://sp1#a",
+            "http://sp1,http://sp2",
+            "http://user:secret@sp1",
+            "http://sp 1",
+            "http://sp1
+",
+            " http://sp1",
+        ] {
+            let mut refused = profile.clone();
+            refused.segment_packers = vec!["http://ok:1".into(), bad.into()];
+            assert_eq!(
+                accepted(&refused),
+                ["profile r's segmentPackers entry 2 is not an http:// or https:// origin (scheme, host and optional port, with no path)"],
+                "{bad:?}"
+            );
+        }
+        let mut repeated = profile.clone();
+        repeated.segment_packers = vec!["http://sp1:8010".into(), "http://SP1:8010/".into()];
+        assert_eq!(
+            accepted(&repeated),
+            ["profile r's segmentPackers entry 2 repeats an earlier entry"]
+        );
+        let mut blank = profile.clone();
+        blank.segment_packers.push(" ".into());
+        assert_eq!(
+            accepted(&blank),
+            ["profile r lists a blank entry in segmentPackers"]
+        );
+        let mut unsegmented = profile.clone();
+        unsegmented.decide_supports_segments = None;
+        assert_eq!(
+            accepted(&unsegmented),
+            ["profile r declares segmentPackers without decideSupportsSegments: true"]
+        );
+        let mut chat = profile.clone();
+        chat.decide_wire = None;
+        assert!(accepted(&chat).contains(
+            &"profile r declares segmentPackers, which only a systemone decide wire serves".into()
+        ));
+
+        for args in [
+            vec!["--segment-upstream-url", "http://sp1:8010"],
+            vec!["--segment-upstream-url=http://sp1:8010"],
+        ] {
+            let mut both = profile.clone();
+            both.engine
+                .args_mut()
+                .unwrap()
+                .extend(args.into_iter().map(String::from));
+            assert_eq!(
+                accepted(&both),
+                ["profile r sets segmentPackers and --segment-upstream-url in its engine's args; keep segmentPackers"]
+            );
+            both.segment_packers.clear();
+            assert_eq!(accepted(&both), Vec::<String>::new());
         }
     }
 

@@ -1505,6 +1505,11 @@ fn native_start_script(
             quote(&disk_cache.to_string()),
             "'--no-hf-cache'".into(),
         ]);
+        let packers = profile.segment_packer_origins();
+        if !packers.is_empty() {
+            command.push(quote(crate::profile::SEGMENT_UPSTREAM_FLAG));
+            command.push(quote(&packers.join(",")));
+        }
     }
     no_newline(profile, &deployment.health_path)?;
     let address = listening(ranks, 0)?;
@@ -1762,6 +1767,7 @@ mod tests {
             decide_supports_post_context_adapters: None,
             decide_segment_codecs: vec![],
             decide_segment_frames: vec![],
+segment_packers: vec![],
             id: "deepseek-v4-flash-vision-exp-dspark-x2".into(),
             source: RecordSource::Cairn,
             model: ModelRef {
@@ -3281,6 +3287,29 @@ exit "$status"
         )
         .unwrap_err();
         assert!(refusal.0.contains("only a native omlx engine"));
+    }
+
+    #[test]
+    fn an_omlx_server_is_given_its_profiles_segment_packers() {
+        let start = |profile: &InferenceProfile| {
+            render(profile, &omlx_deployment(), &studio())
+                .unwrap()
+                .start
+        };
+        let mut profile = omlx_chat();
+        profile.decide_wire = Some(crate::profile::DecideWire::SystemOne);
+        profile.decide_supports_segments = Some(true);
+        let without = start(&profile);
+        assert!(!without.contains("--segment-upstream-url"), "{without}");
+
+        profile.segment_packers = vec![
+            "http://10.20.20.40:8010/".into(),
+            "http://10.20.20.41:8010".into(),
+        ];
+        let with = start(&profile);
+        let flag = " '--segment-upstream-url' 'http://10.20.20.40:8010,http://10.20.20.41:8010'";
+        assert_eq!(with.matches(flag).count(), 1, "{with}");
+        assert_eq!(with.replace(flag, ""), without);
     }
 
     #[test]

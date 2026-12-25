@@ -309,6 +309,7 @@ mod tests {
             decide_supports_post_context_adapters: None,
             decide_segment_codecs: vec![],
             decide_segment_frames: vec![],
+            segment_packers: vec![],
             id: "r".into(),
             source: Default::default(),
             model: ModelRef {

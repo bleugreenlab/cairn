@@ -2642,6 +2642,7 @@ mod bounded_tests {
             withdrawal: None,
             headers: vec![],
             context_limits: None,
+            connect_timeout: None,
             extras: Default::default(),
         }
     }

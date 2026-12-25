@@ -14,6 +14,7 @@ pub struct DecisionsEndpoint {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub context_limits: Option<String>,
+    pub connect_timeout: Option<Duration>,
     pub extras: serde_json::Map<String, Value>,
     pub withdrawal: Option<Withdrawal>,
 }
@@ -33,6 +34,7 @@ impl std::fmt::Debug for DecisionsEndpoint {
                     .collect::<Vec<_>>(),
             )
             .field("context_limits", &self.context_limits)
+            .field("connect_timeout", &self.connect_timeout)
             .field("extras", &self.extras)
             .field("withdrawal", &self.withdrawal)
             .finish()
@@ -131,8 +133,11 @@ fn send_whole(
     timeout: Duration,
     request: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder,
 ) -> Result<WholeReply, CompletionError> {
-    let client = cairn_tls::client_builder()
-        .timeout(timeout)
+    let mut client = cairn_tls::client_builder().timeout(timeout);
+    if let Some(connect) = endpoint.connect_timeout {
+        client = client.connect_timeout(connect);
+    }
+    let client = client
         .build()
         .map_err(|error| CompletionError::Upstream(error.to_string()))?;
     let request = request(&client).headers(
@@ -143,6 +148,12 @@ fn send_whole(
     let withdrawal = endpoint.withdrawal.as_ref();
     let response = withdrawal::send(request, withdrawal).map_err(|error| match error {
         SendError::Withdrawn => CompletionError::withdrawn(&endpoint.provider_name),
+        SendError::Request(error) if endpoint.connect_timeout.is_some() && error.is_connect() => {
+            CompletionError::Unreachable(format!(
+                "{} could not be reached: {error}",
+                endpoint.provider_name
+            ))
+        }
         SendError::Request(error) if error.is_timeout() => CompletionError::Timeout,
         SendError::Request(error) => CompletionError::Upstream(format!(
             "{} decision request failed: {error}",

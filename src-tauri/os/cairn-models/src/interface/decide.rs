@@ -15,6 +15,7 @@ pub enum DecisionRoute {
     Native(DecisionsEndpoint),
     SystemOne {
         endpoint: DecisionsEndpoint,
+        packers: Vec<DecisionsEndpoint>,
         capabilities: DecideCapabilities,
     },
     Logprobs(Endpoint),
@@ -98,17 +99,7 @@ impl<'a> DecisionCall<'a> {
     }
 
     pub fn request_timeout(&self) -> Result<Duration, CompletionError> {
-        match self.deadline {
-            None => Ok(self.timeout),
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    Err(CompletionError::Timeout)
-                } else {
-                    Ok(self.timeout.min(left))
-                }
-            }
-        }
+        request_timeout(self.timeout, self.deadline)
     }
 
     pub fn needs(&self) -> DecideNeeds<'a> {
@@ -116,6 +107,23 @@ impl<'a> DecisionCall<'a> {
             segment_codec: self.segment_codec,
             segment_frame: self.segment_frame,
             ..decide_needs(self.segments, self.images, self.adapter, self.questions)
+        }
+    }
+}
+
+pub(crate) fn request_timeout(
+    timeout: Duration,
+    deadline: Option<std::time::Instant>,
+) -> Result<Duration, CompletionError> {
+    match deadline {
+        None => Ok(timeout),
+        Some(deadline) => {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                Err(CompletionError::Timeout)
+            } else {
+                Ok(timeout.min(left))
+            }
         }
     }
 }
