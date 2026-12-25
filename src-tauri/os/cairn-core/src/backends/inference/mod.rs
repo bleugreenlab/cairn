@@ -282,7 +282,8 @@ pub(crate) fn discover_catalog_blocking(
     }
 }
 
-pub(crate) fn live_catalog(
+#[doc(hidden)]
+pub fn live_catalog(
     orch: &Orchestrator,
     catalog: &mut cairn_models::types::catalog::ProviderModelCatalog,
 ) {

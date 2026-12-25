@@ -165,8 +165,6 @@ pub mod handoff_followup_tests;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod reseed_fallback_tests;
 
-#[cfg(test)]
-mod turn_end_tail_tests;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub mod warm_completion_tests;

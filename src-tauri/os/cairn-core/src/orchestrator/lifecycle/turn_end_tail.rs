@@ -28,7 +28,7 @@ pub struct TailOrder {
     pub(crate) job_id: Option<String>,
     pub(crate) turn_id: Option<String>,
     pub(crate) settled_at: Instant,
-    pub(crate) settled_at_ms: u64,
+    pub settled_at_ms: u64,
     pub(crate) queued_at: Option<Instant>,
     pub(crate) attempt: usize,
     pub(crate) done: Vec<&'static str>,
@@ -59,11 +59,12 @@ impl TailOrder {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TailReport {
-    pub(crate) outcome: String,
+#[doc(hidden)]
+pub struct TailReport {
+    pub outcome: String,
     pub(crate) total_ms: u64,
     pub(crate) queue_ms: u64,
-    pub(crate) steps: Vec<StepTiming>,
+    pub steps: Vec<StepTiming>,
     pub(crate) failed: Option<&'static str>,
     pub(crate) done: Vec<&'static str>,
 }
@@ -287,9 +288,10 @@ struct LaneState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TailWait {
+#[doc(hidden)]
+pub struct TailWait {
     pub(crate) waited: Duration,
-    pub(crate) settled: bool,
+    pub settled: bool,
 }
 
 #[doc(hidden)]
@@ -325,8 +327,9 @@ impl TurnEndTails {
         self.slow_threshold_ms.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_slow_threshold_ms(&self, ms: u64) {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn set_slow_threshold_ms(&self, ms: u64) {
         self.slow_threshold_ms.store(ms, Ordering::Relaxed);
     }
 
@@ -457,7 +460,8 @@ impl TurnEndTails {
     }
 
     // WHY: Never wait from within a tail: its lane cannot end while it waits on itself.
-    pub(crate) fn wait_for_job(&self, job_id: &str) -> Option<TailWait> {
+    #[doc(hidden)]
+    pub fn wait_for_job(&self, job_id: &str) -> Option<TailWait> {
         let mut state = self.state();
         let started = Instant::now();
         if let Some(lane) = state.lanes.get_mut(job_id) {
@@ -593,9 +597,9 @@ pub(super) fn delete_owed(orch: &Orchestrator, turn_id: &str) {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct OwedReplay {
-    pub(crate) replayed: usize,
-    pub(crate) dropped_unsettled: usize,
-    pub(crate) dropped_stale: usize,
+    pub replayed: usize,
+    pub dropped_unsettled: usize,
+    pub dropped_stale: usize,
 }
 
 // WHY: Replay only ordinarily settled turns; cut-turn recovery owns interrupted or unsettled turns.

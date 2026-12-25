@@ -6,6 +6,7 @@ mod operator_command_handoff_tests;
 mod process_lifetime_tests;
 mod review_push_tests;
 mod thread_task_completion_tests;
+mod turn_end_tail_tests;
 mod unanswered_calls_tests;
 mod unowned_running_tests;
 mod warm_completion_tests;

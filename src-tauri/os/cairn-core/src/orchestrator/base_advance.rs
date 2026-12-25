@@ -1973,9 +1973,9 @@ pub struct DefaultReconcileProject {
     pub repo_path: String,
     #[doc(hidden)]
     pub default_branch: String,
-    pub(crate) upstream_full_name: Option<String>,
-    pub(crate) upstream_default_branch: Option<String>,
-    pub(crate) upstream_tracking: bool,
+    pub upstream_full_name: Option<String>,
+    pub upstream_default_branch: Option<String>,
+    pub upstream_tracking: bool,
 }
 
 pub async fn notify_downstream_of_base_advance(

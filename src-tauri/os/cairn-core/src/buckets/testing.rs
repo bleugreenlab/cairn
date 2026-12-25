@@ -11,13 +11,21 @@ use cairn_common::secret_slot::{SecretSlotBinding, SlotConsumerSpec, SlotScope, 
 use cairn_config::storage::{
     CredentialSlotRef, S3Location, StorageBackendSettings, StorageSettings,
 };
-use cairn_core_base::storage::LocalDb;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{LocalDb, SearchIndex};
+use cairn_storage::backend::{ByteStream, Payload};
 use cairn_storage::signing::{presign_url_with, PresignS3Request, SigningCredentials};
+use cairn_storage::testing::MemoryBackend;
 pub use cairn_storage::testing::MockS3;
+use sha2::{Digest, Sha256};
 
-use super::{BucketBlobStore, Transfer, PRESIGN_TTL_SECS};
+use super::{
+    int, text, BucketActor, BucketBlobStore, BucketError, Committed, Transfer, UploadGrant,
+    PRESIGN_TTL_SECS,
+};
 use crate::operator_requests::{self, secret_slot};
-use crate::orchestrator::Orchestrator;
+use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_common::requests::AcceptOutcome;
 
 pub const S3_SLOT: &str = "s3.bucket-transfers";
@@ -176,4 +184,145 @@ pub fn presigned(method: &'static str, key: &str) -> Transfer {
     )
     .unwrap();
     Transfer::Presigned { method, url }
+}
+
+pub async fn sql(orch: &Orchestrator, statement: &str) {
+    orch.db.local.execute(statement, ()).await.unwrap();
+}
+
+pub async fn fixture_with(store: BucketBlobStore) -> Orchestrator {
+    let root = tempfile::tempdir().unwrap().keep();
+    let local = LocalDb::open_migrated_for_test(root.join("buckets.db"))
+        .await
+        .unwrap();
+    let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
+    let orch = OrchestratorBuilder::new(
+        Arc::new(DbState::new(Arc::new(local), search)),
+        Arc::new(TestServicesBuilder::new().build()),
+        root,
+        crate::surface_testing::surface_ports(),
+    )
+    .bucket_store(Some(Arc::new(store)))
+    .build();
+    for statement in [
+        "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('workspace','W',1,1)",
+        "INSERT INTO projects(id,workspace_id,name,key,repo_path,next_issue_number,created_at,updated_at) VALUES('project','workspace','P','project','/tmp/buckets',2,1,1)",
+        "INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES('thread','project','devops',1,1),('other','project','other',1,1)",
+        "INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at) VALUES('issue','project',1,'Issue','active','thread',1,1)",
+        "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('execution','recipe','issue','project','running',1,1)",
+        "INSERT INTO jobs(id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES('issue-job','execution','issue','project','Builder','running',1,1,'builder')",
+        "INSERT INTO jobs(id,project_id,thread_id,node_name,status,created_at,updated_at,uri_segment) VALUES('thread-job','project','thread','Thread','running',1,1,'thread'),('other-job','project','other','Other','running',1,1,'thread')",
+        "INSERT INTO jobs(id,project_id,thread_id,parent_job_id,node_name,status,created_at,updated_at,uri_segment) VALUES('thread-task','project','thread','thread-job','Task','running',1,1,'task')",
+        "INSERT INTO runs(id,project_id,issue_id,job_id,status,created_at,updated_at,start_mode) VALUES('issue-run','project','issue','issue-job','live',1,1,'resume')",
+        "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) VALUES('thread-run','project','thread-job','live',1,1,'resume'),('thread-run-2','project','thread-job','live',1,1,'resume'),('task-run','project','thread-task','live',1,1,'resume'),('other-run','project','other-job','live',1,1,'resume')",
+    ] {
+        sql(&orch, statement).await;
+    }
+    for (id, thread, name, max, days) in [
+        ("b1", "thread", "data", 1000, 1),
+        ("b2", "thread", "mirror", 1000, 1),
+        ("ob", "other", "theirs", 1000, 1),
+    ] {
+        insert_bucket(&orch, id, thread, name, max, days).await;
+    }
+    orch
+}
+
+pub async fn insert_bucket(
+    orch: &Orchestrator,
+    id: &str,
+    thread: &str,
+    name: &str,
+    max: i64,
+    days: u32,
+) {
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO buckets(id,project_id,thread_id,name,max_bytes,retention_policy_json,sensitivity,
+               created_by_principal_json,created_by_appearance_json,approved_request_id,created_at)
+             VALUES(?1,'project',?2,?3,?4,?5,'internal','{}','{}','request',1)",
+            vec![
+                text(id),
+                text(thread),
+                text(name),
+                int(max),
+                text(&format!("{{\"supersededBlobRetentionDays\":{days}}}")),
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+pub async fn fixture() -> (Orchestrator, Arc<MemoryBackend>) {
+    let backend = MemoryBackend::new();
+    let orch = fixture_with(BucketBlobStore::over(backend.clone(), "buckets/")).await;
+    (orch, backend)
+}
+
+pub fn callback(run: &str) -> CallbackRequest {
+    CallbackRequest {
+        run_id: Some(run.into()),
+        ..Default::default()
+    }
+}
+
+pub async fn actor(orch: &Orchestrator, run: &str) -> BucketActor {
+    BucketActor::from_request(orch, &callback(run))
+        .await
+        .unwrap()
+}
+
+pub fn p(path: &str) -> cairn_common::buckets::BucketPath {
+    cairn_common::buckets::BucketPath::parse(path).unwrap()
+}
+
+pub fn sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub fn stream(bytes: &[u8]) -> ByteStream {
+    let bytes = Payload::copy_from_slice(bytes);
+    Box::pin(futures_util::stream::once(async move { Ok(bytes) }))
+}
+
+pub async fn begin(
+    orch: &Orchestrator,
+    run: &str,
+    bucket: &str,
+    path: &str,
+    mutation: cairn_common::authorization::AuthorityMutation,
+    bytes: &[u8],
+) -> Result<UploadGrant, BucketError> {
+    orch.buckets()
+        .unwrap()
+        .begin_upload(
+            &actor(orch, run).await,
+            bucket,
+            &p(path),
+            mutation,
+            &sha(bytes),
+            bytes.len() as u64,
+            Some("application/octet-stream"),
+        )
+        .await
+}
+
+pub async fn upload(
+    orch: &Orchestrator,
+    run: &str,
+    bucket: &str,
+    path: &str,
+    mutation: cairn_common::authorization::AuthorityMutation,
+    bytes: &[u8],
+) -> Result<Committed, BucketError> {
+    let grant = begin(orch, run, bucket, path, mutation, bytes).await?;
+    let service = orch.buckets().unwrap();
+    let who = actor(orch, run).await;
+    if let Transfer::Local = grant.transfer {
+        service
+            .local_put(&who, &grant.upload_id, stream(bytes))
+            .await?;
+    }
+    service.commit(&who, &grant.upload_id).await
 }

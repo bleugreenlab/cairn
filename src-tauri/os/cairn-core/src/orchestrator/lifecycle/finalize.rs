@@ -289,7 +289,8 @@ fn tail_may_run(
     false
 }
 
-pub(super) fn run_turn_end_tail(orch: &Orchestrator, order: &TailOrder) -> TailReport {
+#[doc(hidden)]
+pub fn run_turn_end_tail(orch: &Orchestrator, order: &TailOrder) -> TailReport {
     let mut tail = TailClock::start(order);
     let run_id = order.run_id.as_str();
     let turn_id = order.turn_id.as_deref();

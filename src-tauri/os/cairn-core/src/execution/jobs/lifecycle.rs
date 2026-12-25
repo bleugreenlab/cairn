@@ -2736,7 +2736,8 @@ pub struct ResumeContext {
     pub remote_action: Option<(&'static str, cairn_db::remote_lifecycle::RemoteActor)>,
 }
 
-pub(crate) const HEAD_MOVED_REFUSAL: &str =
+#[doc(hidden)]
+pub const HEAD_MOVED_REFUSAL: &str =
     "the job's head turn moved past the turn this continuation was for";
 
 pub(crate) const NEWER_HEAD_SQL: &str = "SELECT COALESCE((

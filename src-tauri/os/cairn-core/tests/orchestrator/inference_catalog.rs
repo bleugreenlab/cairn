@@ -1,0 +1,337 @@
+use cairn_core::internal::backends::inference::INFERENCE_BACKEND_KEY;
+use cairn_core::internal::fleet::TestingFleetExt as _;
+use cairn_core::internal::orchestrator::Orchestrator;
+use std::sync::Arc;
+
+use cairn_db::turso::params;
+use cairn_inference::InferenceProfileId;
+
+use cairn_core::internal::orchestrator::inference::{
+    load_inventory, write_inventory, Authoring, Removals,
+};
+use cairn_core::internal::orchestrator::inference_catalog::*;
+use cairn_core::internal::orchestrator::inference_generate::promotion::surface_of;
+use cairn_core::internal::orchestrator::inference_verify::digest;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::SearchIndex;
+
+const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+const RECORDS: &str = r#"
+models:
+  - {name: org/Fresh-Model}
+profiles:
+  - id: fresh
+    model:
+      name: org/Fresh-Model
+      weights: [{repo: org/Fresh-Model-GGUF, revision: abc, path: m.gguf, sha256: SHA}]
+    servedName: org/Fresh-Model
+    engine: {kind: container, image: "ghcr.io/ggml-org/llama.cpp@sha256:SHA", server: llamaCpp, args: [-m, "{weights}"]}
+    requirements: {machines: 1}
+deployments:
+  - {id: fresh-box, profile: fresh, machines: [box], head: box, apiPort: 8080, apiPath: /v1, healthPath: /health}
+machines:
+  - {name: box, address: 10.0.0.9}
+"#;
+
+async fn offered(orch: &Orchestrator) -> Vec<String> {
+    let refresher = orch.clone();
+    tokio::task::spawn_blocking(move || refresh_now(&refresher))
+        .await
+        .unwrap();
+    orch.model_catalog
+        .read()
+        .unwrap()
+        .get(INFERENCE_BACKEND_KEY)
+        .map(|entry| entry.models.iter().map(|model| model.id.clone()).collect())
+        .unwrap_or_default()
+}
+
+async fn live_models(orch: &Orchestrator) -> Vec<cairn_models::types::catalog::DiscoveredModel> {
+    let orch = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut catalog = orch.model_catalog.read().unwrap()[INFERENCE_BACKEND_KEY].clone();
+        cairn_core::internal::backends::inference::live_catalog(&orch, &mut catalog);
+        catalog.models
+    })
+    .await
+    .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum Readiness {
+    FullRefresh,
+    InferenceRefresh,
+    Placement,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inference_embeddings_recover_after_discovery_and_placement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use cairn_common::executor_protocol::DeploymentPhaseReport;
+    use cairn_core_base::services::testing::CapturingEmitter;
+    use cairn_fleet::model_room::DeploymentReportReceived;
+    use cairn_inference::control::Phase;
+    use cairn_models::types::catalog::{ModelAvailability, VerbKind};
+    use serde_json::json;
+
+    use cairn_core::internal::embeddings::space::{recorded_space, Trigger};
+    use cairn_core::internal::fleet::models::pass_for_orchestrator;
+    use cairn_core::internal::orchestrator::inference_control::on_report;
+    use cairn_core::models::UpdateSettings;
+
+    for readiness in [
+        Readiness::FullRefresh,
+        Readiness::InferenceRefresh,
+        Readiness::Placement,
+    ] {
+        let delayed = matches!(readiness, Readiness::Placement);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new()
+            .route("/v1/models", axum::routing::get(|| async { "{}" }))
+            .route(
+                "/v1/embeddings",
+                axum::routing::post({
+                    let requests = requests.clone();
+                    move || {
+                        let requests = requests.clone();
+                        async move {
+                            requests.fetch_add(1, Ordering::Relaxed);
+                            axum::Json(json!({
+                                "model": "org/Fresh-Model",
+                                "data": [{"index": 0, "embedding": [0.5, 0.5, 0.5, 0.5]}],
+                                "usage": {"prompt_tokens": 1}
+                            }))
+                        }
+                    }
+                }),
+            );
+        let endpoint =
+            cairn_common::task::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let db = cairn_core_base::storage::migrated_test_db("inference-embedding-retry").await;
+        let state = Arc::new(DbState::new(
+            Arc::new(db),
+            Arc::new(SearchIndex::open_or_create(root.path().join("search.db")).unwrap()),
+        ));
+        let emitter = Arc::new(CapturingEmitter::new());
+        let orch = Orchestrator::builder(
+            state,
+            Arc::new(
+                TestServicesBuilder::new()
+                    .with_emitter(emitter.clone())
+                    .build(),
+            ),
+            root.path().to_owned(),
+            cairn_core::surface_testing::surface_ports(),
+        )
+        .catalog_rediscovery(true)
+        .build();
+        orch.fleet.enter_test_admission();
+        let db = &orch.db.local;
+        let records = RECORDS
+            .replace("SHA", SHA)
+            .replace("fresh-box", &format!("embed-box-{port}"))
+            .replace("apiPort: 8080", &format!("apiPort: {port}"))
+            .replace("10.0.0.9", "127.0.0.1")
+            .replace("    requirements:", "    verbs: [embed]\n    requirements:");
+        let deployment = format!("embed-box-{port}");
+        write_inventory(db, &Authoring::Replace(records))
+            .await
+            .unwrap();
+
+        let healthy = || DeploymentReportReceived {
+            executor: "box".into(),
+            command_id: "probe-fixture".into(),
+            deployment: deployment.clone(),
+            phase: DeploymentPhaseReport::Healthy {
+                ran_start: false,
+                timing: None,
+            },
+        };
+        let emit_count = || {
+            emitter
+                .events_named("config-changed")
+                .iter()
+                .filter(|event| event["entity_type"] == "model_catalog")
+                .count()
+        };
+        let now = cairn_fleet::unix_time_ms() as i64;
+        let attach = || {
+            orch.fleet
+                .seed_host_for_test("box", cairn_fleet::pools::tests::spark(1))
+        };
+        let mut executor = if delayed {
+            None
+        } else {
+            let executor = attach();
+            on_report(db, healthy(), now).await.unwrap();
+            Some(executor)
+        };
+        pass_for_orchestrator(&orch, now).await.unwrap();
+        assert_eq!(emit_count(), 0);
+        if delayed {
+            assert_eq!(offered(&orch).await, ["org/Fresh-Model"]);
+            assert!(live_models(&orch).await.is_empty());
+        }
+        orch.store_settings_unchecked_for_test(UpdateSettings {
+            embedding_model: Some(Some("inference/org/Fresh-Model".into())),
+            ..Default::default()
+        });
+        assert!(orch
+            .activate_requested_embedding(Trigger::Startup)
+            .await
+            .is_err());
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+        let keeper = orch.space_keeper();
+        let resumed = keeper.rest(Duration::from_secs(30));
+        tokio::pin!(resumed);
+        assert!(futures_util::poll!(&mut resumed).is_pending());
+        match readiness {
+            Readiness::FullRefresh | Readiness::InferenceRefresh => {
+                let refresher = orch.clone();
+                tokio::task::spawn_blocking(move || match readiness {
+                    Readiness::FullRefresh => refresher.refresh_model_catalog(),
+                    _ => refresh_now(&refresher),
+                })
+                .await
+                .unwrap();
+                assert_eq!(emit_count(), 1);
+            }
+            Readiness::Placement => {
+                pass_for_orchestrator(&orch, now + 1).await.unwrap();
+                assert_eq!(emit_count(), 1);
+                db.execute(
+                    "INSERT INTO inference_deployment_state
+                         (deployment_id, phase_json, command_id, updated_at)
+                         VALUES (?1, ?2, NULL, ?3)",
+                    params![
+                        deployment.as_str(),
+                        serde_json::to_string(&Phase::Starting {
+                            since_ms: now,
+                            requested_ms: now,
+                            leftover: Default::default()
+                        })
+                        .unwrap(),
+                        now,
+                    ],
+                )
+                .await
+                .unwrap();
+                executor = Some(attach());
+                pass_for_orchestrator(&orch, now + 2).await.unwrap();
+                assert_eq!(emit_count(), 2);
+                assert!(matches!(
+                    live_models(&orch).await[0].availability_by_verb[&VerbKind::Embed],
+                    ModelAvailability::Loading { .. }
+                ));
+                pass_for_orchestrator(&orch, now + 1_000).await.unwrap();
+                assert_eq!(emit_count(), 2);
+                assert_eq!(requests.load(Ordering::Relaxed), 0);
+                on_report(db, healthy(), now + 1_001).await.unwrap();
+                pass_for_orchestrator(&orch, now + 1_001).await.unwrap();
+                assert_eq!(emit_count(), 3);
+                assert!(matches!(
+                    live_models(&orch).await[0].availability_by_verb[&VerbKind::Embed],
+                    ModelAvailability::Loaded { .. }
+                ));
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), resumed)
+            .await
+            .unwrap();
+        let active = orch
+            .embedder()
+            .space()
+            .expect("automatic verified activation");
+        assert_eq!(active.provider, INFERENCE_BACKEND_KEY);
+        assert_eq!(active.model, "org/Fresh-Model");
+        assert_eq!(recorded_space(db).await.unwrap(), Some(active));
+        let probes = requests.load(Ordering::Relaxed);
+        assert!(probes > 0);
+        pass_for_orchestrator(&orch, now + 1_002).await.unwrap();
+        pass_for_orchestrator(&orch, now + 1_003).await.unwrap();
+        assert_eq!(emit_count(), if delayed { 3 } else { 2 });
+
+        orch.fleet.hydrate_machine_roles([(
+            executor.unwrap(),
+            cairn_core::internal::fleet::MachineRole::ExplicitOnly,
+        )]);
+        pass_for_orchestrator(&orch, now + 1_004).await.unwrap();
+        assert_eq!(emit_count(), if delayed { 4 } else { 3 });
+        assert!(live_models(&orch).await.is_empty());
+        assert_eq!(requests.load(Ordering::Relaxed), probes);
+        endpoint.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promoted_draft_appears_without_restart_and_a_removed_one_goes() {
+    let root = tempfile::tempdir().unwrap().keep();
+    let state = Arc::new(DbState::new(
+        Arc::new(cairn_core_base::storage::migrated_test_db("inference-catalog-refresh").await),
+        Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
+    ));
+    let orch = Orchestrator::builder(
+        state,
+        Arc::new(TestServicesBuilder::new().build()),
+        root,
+        cairn_core::surface_testing::surface_ports(),
+    )
+    .build();
+    let db = &orch.db.local;
+    write_inventory(db, &Authoring::Replace(RECORDS.replace("SHA", SHA)))
+        .await
+        .unwrap();
+    let profile =
+        load_inventory(db).await.unwrap().profiles[&InferenceProfileId::from("fresh")].clone();
+    db.execute(
+        "INSERT INTO inference_generated_profiles
+               (profile_id, generation_id, revision, profile_digest, surface_digest, active)
+             VALUES ('fresh', 'g', 1, ?1, ?2, 1)",
+        params![digest(&profile), surface_of(&profile)],
+    )
+    .await
+    .unwrap();
+    assert!(
+        !offered(&orch)
+            .await
+            .contains(&"org/Fresh-Model".to_string()),
+        "an unpromoted draft's deployment is never offered"
+    );
+
+    db.execute(
+            "UPDATE inference_generated_profiles SET promoted_verification_id = 'v' WHERE profile_id = 'fresh'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(
+        offered(&orch)
+            .await
+            .contains(&"org/Fresh-Model".to_string()),
+        "a promoted draft is offered on the next refresh, with no restart"
+    );
+
+    write_inventory(
+        db,
+        &Authoring::Patch {
+            upsert: None,
+            remove: Removals {
+                deployments: vec!["fresh-box".into()],
+                ..Removals::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!offered(&orch)
+        .await
+        .contains(&"org/Fresh-Model".to_string()));
+}

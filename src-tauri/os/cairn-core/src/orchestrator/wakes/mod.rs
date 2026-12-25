@@ -12,7 +12,8 @@ pub mod metrics;
 mod posts;
 #[doc(hidden)]
 pub mod provider_limits;
-mod rebuild;
+#[doc(hidden)]
+pub mod rebuild;
 mod routing;
 mod schedules;
 mod side_channel;

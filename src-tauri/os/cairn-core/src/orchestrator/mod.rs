@@ -25,7 +25,8 @@ pub mod conflict_session;
 pub mod conflict_wake;
 pub mod custom_providers;
 pub mod decide;
-pub(crate) mod decide_adapters;
+#[doc(hidden)]
+pub mod decide_adapters;
 mod subscription_periods;
 #[cfg(any(test, feature = "test-utils"))]
 pub use decide::testing as decide_fixtures;
@@ -113,7 +114,8 @@ pub use store_lock::{
     JjStorePhaseTimer, StoreLockClass, StoreLockTimedOut, STORE_LOCK_TIMEOUT,
 };
 pub(crate) use store_lock::{BranchReservations, ReservedElsewhere};
-mod usage_readings;
+#[doc(hidden)]
+pub mod usage_readings;
 pub mod usage_refresh;
 pub mod wakes;
 pub mod workflow_configs;
@@ -1489,7 +1491,7 @@ pub struct Orchestrator {
     decision_observations: Arc<decide::DecisionObservations>,
     #[doc(hidden)]
     pub segment_ids: Arc<cairn_models::decide::segments::SegmentIds>,
-    decision_staged_adapters: Arc<decide_adapters::StagedAdapters>,
+    pub decision_staged_adapters: Arc<decide_adapters::StagedAdapters>,
     recipe_chooser: Arc<std::sync::OnceLock<crate::execution::recipe_resolution::InstalledChooser>>,
     token_forecaster:
         Arc<std::sync::OnceLock<Arc<dyn crate::judgment::token_forecast::TokenForecaster>>>,
@@ -1526,7 +1528,7 @@ pub struct Orchestrator {
         >,
     >,
     pub(crate) pending_deliveries_cache: Arc<generation_cache::PendingDeliveriesCache>,
-    pub(crate) context_lists: Arc<config_resource::ContextListCache>,
+    pub context_lists: Arc<config_resource::ContextListCache>,
     pub(crate) hold_sources: Arc<crate::notifications::HoldRegistry>,
     #[doc(hidden)]
     pub operator_requests: Arc<crate::operator_requests::registry::RequestRegistry>,
@@ -1598,7 +1600,7 @@ pub struct Orchestrator {
     pub provider_usage_snapshots: ProviderUsageSnapshots,
     #[doc(hidden)]
     pub provider_usage_captures: ProviderUsageCaptures,
-    pub(crate) drain_book: Arc<cairn_models::usage::drain::DrainBook>,
+    pub drain_book: Arc<cairn_models::usage::drain::DrainBook>,
     pub(crate) reconciled_subscriptions: subscription_periods::ReconciledSubscriptions,
     pub sidebar_active_issues:
         Arc<std::sync::RwLock<Option<Vec<crate::models::SidebarActiveIssue>>>>,

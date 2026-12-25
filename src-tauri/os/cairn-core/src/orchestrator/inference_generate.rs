@@ -22,7 +22,8 @@ use cairn_fleet::pools::Pool;
 pub mod scope;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-mod answers;
+#[doc(hidden)]
+pub mod answers;
 pub use answers::stamp_operator_answers;
 pub use answers::Answerer;
 
@@ -33,7 +34,8 @@ pub mod promotion;
 
 #[doc(hidden)]
 pub mod replacement;
-pub(crate) mod settlement;
+#[doc(hidden)]
+pub mod settlement;
 pub mod summary;
 pub mod trial;
 

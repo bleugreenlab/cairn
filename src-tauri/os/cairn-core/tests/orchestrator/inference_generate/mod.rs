@@ -1,4 +1,11 @@
+mod answers;
 mod lifecycle;
+mod profile;
+mod promotion;
+mod replacement;
+mod settlement;
+mod summary;
+mod trial;
 
 use cairn_common::executor_protocol::{GpuDevice, GpuMemory, GpuVendor, MachineMemory};
 use cairn_common::wire_vocabulary::MeasurementReading;
@@ -359,7 +366,9 @@ fn the_agent_reads_the_hardware_fit_uses() {
 
 const REPLACEMENT_HOME: &str = "cairn://p/prj/10/1/generator";
 
-async fn replacement_fixture(db: &LocalDb) -> replacement::Target {
+async fn replacement_fixture(
+    db: &LocalDb,
+) -> cairn_core::internal::orchestrator::inference_generate::replacement::Target {
     registered(db).await;
     insert_generation(db, &generation("old", "old-job"))
         .await
@@ -386,16 +395,25 @@ async fn replacement_fixture(db: &LocalDb) -> replacement::Target {
     )
     .await
     .unwrap();
-    let target = replacement::capture(db, "Qwen/Qwen3-Embedding-4B", "a")
-        .await
-        .unwrap();
+    let target = cairn_core::internal::orchestrator::inference_generate::replacement::capture(
+        db,
+        "Qwen/Qwen3-Embedding-4B",
+        "a",
+    )
+    .await
+    .unwrap();
     let mut next = generation("new", "new-job");
     next.node_uri = REPLACEMENT_HOME.into();
     insert_generation(db, &next).await.unwrap();
     let captured = target.clone();
     db.write(move |conn| {
         let captured = captured.clone();
-        Box::pin(async move { replacement::record_in(conn, "new", &captured).await })
+        Box::pin(async move {
+            cairn_core::internal::orchestrator::inference_generate::replacement::record_in(
+                conn, "new", &captured,
+            )
+            .await
+        })
     })
     .await
     .unwrap();
@@ -454,11 +472,13 @@ async fn a_replacement_claims_only_its_exact_target_at_the_first_accepted_write(
         ("new".into(), 1, target.inventory_revision + 1, None)
     );
     let inventory = load_inventory(&db).await.unwrap();
-    assert!(promotion::Gate::load(&db)
-        .await
-        .unwrap()
-        .unpromoted_profiles(&inventory)
-        .contains("a"));
+    assert!(
+        cairn_core::internal::orchestrator::inference_generate::promotion::Gate::load(&db)
+            .await
+            .unwrap()
+            .unpromoted_profiles(&inventory)
+            .contains("a")
+    );
     assert!(
         matches!(&inventory.profiles[&InferenceProfileId::from("a")].origin,
         ProfileOrigin::Generated { run: Some(run), .. } if run == REPLACEMENT_HOME)
@@ -480,7 +500,11 @@ async fn a_replacement_claims_only_its_exact_target_at_the_first_accepted_write(
         .profiles
         .contains_key(&InferenceProfileId::from("a")));
     assert_eq!(
-        replacement::load(&db, "new").await.unwrap().unwrap().body,
+        cairn_core::internal::orchestrator::inference_generate::replacement::load(&db, "new")
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
         target.body
     );
 }
@@ -524,11 +548,13 @@ async fn a_replacement_refuses_edit_and_undo_even_if_bytes_and_clock_match_its_c
         .unwrap();
     assert_eq!(saved_body(&db).await, target.body);
     let inventory = load_inventory(&db).await.unwrap();
-    assert!(promotion::Gate::load(&db)
-        .await
-        .unwrap()
-        .unpromoted_profiles(&inventory)
-        .contains("a"));
+    assert!(
+        cairn_core::internal::orchestrator::inference_generate::promotion::Gate::load(&db)
+            .await
+            .unwrap()
+            .unpromoted_profiles(&inventory)
+            .contains("a")
+    );
 }
 
 #[tokio::test]
@@ -608,7 +634,9 @@ async fn a_failed_draft_id_refuses_import_but_a_fresh_import_is_startable() {
     let deployment = serde_yaml::from_str(
         "{id: fresh, profile: a-new, machines: [bbs], head: bbs, apiPort: 8090, apiPath: /v1, healthPath: /v1/models}"
     ).unwrap();
-    let gate = promotion::Gate::load(&db).await.unwrap();
+    let gate = cairn_core::internal::orchestrator::inference_generate::promotion::Gate::load(&db)
+        .await
+        .unwrap();
     assert!(gate.start_refusal(&inventory, &deployment).is_none());
 }
 

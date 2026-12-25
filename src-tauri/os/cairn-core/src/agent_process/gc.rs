@@ -540,7 +540,8 @@ impl RelevanceMetadata {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PipeBudgetEvictions {
+#[doc(hidden)]
+pub struct PipeBudgetEvictions {
     pub idle_count: usize,
     pub idle_bytes: u64,
     pub protected_bytes: u64,
@@ -551,7 +552,8 @@ pub(crate) struct PipeBudgetEvictions {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ChosenIdle {
+#[doc(hidden)]
+pub struct ChosenIdle {
     pub idle_secs: u64,
     pub blocked: bool,
     pub viewed: bool,

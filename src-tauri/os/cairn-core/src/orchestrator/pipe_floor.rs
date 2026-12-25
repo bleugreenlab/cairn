@@ -1,7 +1,9 @@
-mod budget;
+#[doc(hidden)]
+pub mod budget;
 #[doc(hidden)]
 pub mod census;
-mod release;
+#[doc(hidden)]
+pub mod release;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -363,12 +365,13 @@ pub(crate) fn render_engagement(
 struct OpenEngagement(Mutex<Option<PipeFloorEngagementOpen>>);
 
 #[derive(Default)]
-pub(crate) struct PipeFloorShared {
+#[doc(hidden)]
+pub struct PipeFloorShared {
     // WHY: held for a whole pass so passes run one at a time: the floor re-engages one
     // sample after it clears when queued launches take the room, and an engagement
     // opening during an earlier pass must wait for it rather than release nothing.
-    window: Mutex<VecDeque<u64>>,
-    budget: budget::BudgetState,
+    pub window: Mutex<VecDeque<u64>>,
+    pub budget: budget::BudgetState,
 }
 
 fn unix_ms() -> u64 {

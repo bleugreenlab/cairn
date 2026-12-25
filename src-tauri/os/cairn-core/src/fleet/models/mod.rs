@@ -637,7 +637,8 @@ pub async fn pass(db: &LocalDb, host: &dyn Host, now: Ms) -> Result<(), String> 
     pass_locked(db, host, &mut book, now).await
 }
 
-pub(crate) async fn pass_for_orchestrator(orch: &Orchestrator, now: Ms) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn pass_for_orchestrator(orch: &Orchestrator, now: Ms) -> Result<(), String> {
     pass(&orch.db.local, &orch.fleet, now).await?;
     crate::orchestrator::inference_catalog::observe_placement(orch).await;
     Ok(())

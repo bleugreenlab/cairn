@@ -453,7 +453,8 @@ impl SpaceKeeper {
         })
     }
 
-    pub(crate) async fn rest(&self, wait: std::time::Duration) {
+    #[doc(hidden)]
+    pub async fn rest(&self, wait: std::time::Duration) {
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             _ = self.state.resumed.notified() => {}

@@ -710,7 +710,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_paired_host_without_a_current_observation_is_refused() {
-        let (orch, _) = crate::buckets::tests::fixture().await;
+        let (orch, _) = crate::buckets::testing::fixture().await;
         let refused = paired_host_containment(&orch, &target(&[HOST]))
             .await
             .unwrap_err();

@@ -274,7 +274,8 @@ pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-pub(crate) fn text(value: &str) -> Value {
+#[doc(hidden)]
+pub fn text(value: &str) -> Value {
     Value::Text(value.to_string())
 }
 

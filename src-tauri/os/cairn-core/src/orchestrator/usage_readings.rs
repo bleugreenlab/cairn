@@ -9,7 +9,8 @@ use cairn_models::usage::drain::DrainBook;
 
 use super::Orchestrator;
 
-pub(crate) fn readings_of(
+#[doc(hidden)]
+pub fn readings_of(
     account_id: Option<&str>,
     stored: &ProviderUsageSnapshot,
 ) -> Option<Vec<UsageReadingInput>> {
@@ -59,7 +60,8 @@ async fn fit_now(
     Ok((fit, watermark))
 }
 
-pub(crate) async fn refit_drain(
+#[doc(hidden)]
+pub async fn refit_drain(
     db: &LocalDb,
     book: &Arc<DrainBook>,
     now: i64,
@@ -126,198 +128,5 @@ impl Orchestrator {
                 }
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
-    use cairn_db::storage::usage_readings::list_usage_readings;
-    use cairn_models::types::usage::ProviderUsageWindow;
-    use std::sync::Arc;
-
-    async fn test_orchestrator() -> Orchestrator {
-        let root = tempfile::tempdir().unwrap().keep();
-        let config_dir = root.join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        let db = LocalDb::open_migrated_for_test(root.join("orch.db"))
-            .await
-            .unwrap();
-        let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
-        let db_state = Arc::new(DbState::new(Arc::new(db), search));
-        let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(
-            db_state,
-            services,
-            config_dir,
-            crate::surface_testing::surface_ports(),
-        )
-        .build()
-    }
-
-    fn opus_window(remaining_percent: f64) -> ProviderUsageWindow {
-        ProviderUsageWindow {
-            id: "weekly_opus-opus".to_string(),
-            label: "Current week (Opus)".to_string(),
-            scope: ProviderUsageScope::Weekly,
-            scope_target: Some("Opus".to_string()),
-            used_percent: 100.0 - remaining_percent,
-            remaining_percent,
-            resets_at: Some(2_000_000_000),
-            reset_at_text: None,
-            window_duration_mins: None,
-        }
-    }
-
-    fn measured(remaining_percent: f64) -> ProviderUsageSnapshot {
-        ProviderUsageSnapshot {
-            backend: "claude".to_string(),
-            source: "claude_usage_oauth".to_string(),
-            captured_at: 1_000,
-            windows: vec![opus_window(remaining_percent)],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn only_a_known_accounts_measured_windows_are_readings() {
-        let readings = readings_of(Some("acct-a"), &measured(40.0)).unwrap();
-        assert_eq!(readings.len(), 1);
-        assert_eq!(readings[0].window_id, "weekly_opus-opus");
-        assert_eq!(readings[0].window_name, "Opus");
-        assert_eq!(readings[0].scope, "weekly");
-        assert_eq!(readings[0].scope_target.as_deref(), Some("Opus"));
-
-        assert!(readings_of(None, &measured(40.0)).is_none());
-        let mut outranked_failure = measured(40.0);
-        outranked_failure.error = Some("probe failed".to_string());
-        assert!(readings_of(Some("acct-a"), &outranked_failure).is_none());
-        let placeholder = ProviderUsageSnapshot {
-            backend: "claude".to_string(),
-            source: "credential_generation".to_string(),
-            ..Default::default()
-        };
-        assert!(readings_of(Some("acct-a"), &placeholder).is_none());
-    }
-
-    async fn readings_eventually(orch: &Orchestrator, account: &str, count: usize) -> usize {
-        for _ in 0..100 {
-            let rows = list_usage_readings(&orch.db.local, account, None, None)
-                .await
-                .unwrap();
-            if rows.len() >= count {
-                return rows.len();
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        list_usage_readings(&orch.db.local, account, None, None)
-            .await
-            .unwrap()
-            .len()
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_store_path_records_readings_and_skips_non_readings() {
-        let orch = test_orchestrator().await;
-        orch.store_provider_account_usage_snapshot(Some("acct-a".to_string()), measured(40.0));
-        assert_eq!(readings_eventually(&orch, "acct-a", 1).await, 1);
-
-        orch.store_provider_account_usage_snapshot(
-            Some("acct-a".to_string()),
-            ProviderUsageSnapshot::error("claude", "provider_usage", "probe failed", None),
-        );
-        orch.store_provider_account_usage_snapshot(None, measured(10.0));
-        orch.store_provider_account_usage_snapshot(Some("acct-a".to_string()), measured(35.0));
-        assert_eq!(readings_eventually(&orch, "acct-a", 2).await, 2);
-        let rows = list_usage_readings(&orch.db.local, "acct-a", Some("Opus"), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            rows.iter()
-                .map(|row| row.remaining_percent)
-                .collect::<Vec<_>>(),
-            [40.0, 35.0]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_refit_waits_for_its_interval_and_for_inputs_that_moved() {
-        let orch = test_orchestrator().await;
-        let book = orch.drain_book.clone();
-        let db = orch.db.local.clone();
-        let first = refit_drain(&db, &book, 10_000).await.unwrap();
-        assert!(first.is_some());
-        assert!(refit_drain(&db, &book, 10_001).await.unwrap().is_none());
-        let later = 10_000 + cairn_models::usage::drain::REFIT_INTERVAL_SECS;
-        assert!(refit_drain(&db, &book, later).await.unwrap().is_none());
-        record_usage_readings(
-            &db,
-            "claude",
-            "acct-a",
-            "claude_usage_oauth",
-            1_000,
-            readings_of(Some("acct-a"), &measured(40.0)).unwrap(),
-        )
-        .await
-        .unwrap();
-        let again = later + cairn_models::usage::drain::REFIT_INTERVAL_SECS;
-        let refit = refit_drain(&db, &book, again).await.unwrap().unwrap();
-        assert_eq!(refit.readings, 1);
-        assert_eq!(orch.drain_fit().await.unwrap().readings, 1);
-    }
-
-    async fn fitted_eventually(book: &DrainBook) -> bool {
-        for _ in 0..200 {
-            if book.fit().is_some() {
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        false
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_reading_inside_the_refit_interval_is_served_at_once() {
-        let orch = test_orchestrator().await;
-        orch.store_provider_account_usage_snapshot(Some("acct-a".to_string()), measured(80.0));
-        assert!(fitted_eventually(&orch.drain_book).await);
-        let fitted = orch.drain_book.watermark();
-
-        let mut later = measured(10.0);
-        later.captured_at = 2_000;
-        orch.store_provider_account_usage_snapshot(Some("acct-a".to_string()), later);
-        assert_eq!(readings_eventually(&orch, "acct-a", 2).await, 2);
-        assert_eq!(orch.drain_book.watermark(), fitted);
-        let current = cairn_models::types::drain::current_windows(
-            &cairn_analytics::drain_inputs::current_readings(&orch.db.local)
-                .await
-                .unwrap(),
-        );
-        assert_eq!(current.len(), 1);
-        assert_eq!(current[0].used_pct, 90.0);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_refresh_that_records_nothing_new_still_refits_when_due() {
-        let orch = test_orchestrator().await;
-        record_usage_readings(
-            &orch.db.local,
-            "claude",
-            "acct-a",
-            "claude_usage_oauth",
-            1_000,
-            readings_of(Some("acct-a"), &measured(40.0)).unwrap(),
-        )
-        .await
-        .unwrap();
-        assert!(orch.drain_book.fit().is_none());
-        orch.store_provider_account_usage_snapshot(Some("acct-a".to_string()), measured(40.0));
-        assert!(fitted_eventually(&orch.drain_book).await);
-        assert_eq!(orch.drain_book.fit().unwrap().readings, 1);
-        assert_eq!(readings_eventually(&orch, "acct-a", 1).await, 1);
     }
 }

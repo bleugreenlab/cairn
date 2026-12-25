@@ -875,7 +875,8 @@ where
 // WHY: git worktree add writes an all-zero placeholder HEAD before the real commit, and a fetch's
 // connectivity check that walks worktree HEADs in that window fails with `bad object`, so adding or
 // removing a worktree holds this lock too.
-pub(crate) fn repository_lock(orch: &Orchestrator, repo_path: &Path) -> Arc<TokioMutex<()>> {
+#[doc(hidden)]
+pub fn repository_lock(orch: &Orchestrator, repo_path: &Path) -> Arc<TokioMutex<()>> {
     orch.base_branch_sync
         .fetch_lock(&cairn_core_base::jj::project_store_dir(
             &orch.config_dir,

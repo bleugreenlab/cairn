@@ -2,18 +2,27 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::finalize::run_turn_end_tail;
-use super::turn_end_tail::{replay_owed_turn_end_tails, OwedReplay, TailOrder};
-use super::warm_completion_tests::{
-    register_warm_process, seed_top_level_run, test_db, test_orchestrator, turn_state,
+use cairn_core::internal::orchestrator::lifecycle::finalize::run_turn_end_tail;
+use cairn_core::internal::orchestrator::lifecycle::transition_to_warm_state;
+use cairn_core::internal::orchestrator::lifecycle::turn_end_tail::{
+    replay_owed_turn_end_tails, OwedReplay, TailOrder,
 };
-use super::watchdog_recovery::test_hooks::{self, Seam};
-use crate::orchestrator::lifecycle::transition_to_warm_state;
-use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, RowExt};
+use cairn_core::internal::orchestrator::lifecycle::warm_completion_tests::{
+    register_warm_process, seed_top_level_run, test_db, turn_state,
+};
+use cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::test_hooks::{self, Seam};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
 use cairn_fleet::runner_events::RunnerEventKind;
 
 const HOLD: Duration = Duration::from_secs(10);
+
+fn test_orchestrator(db: LocalDb) -> Orchestrator {
+    let orch =
+        cairn_core::internal::orchestrator::lifecycle::warm_completion_tests::test_orchestrator(db);
+    orch.turn_end_tails.set_inline(true);
+    orch
+}
 
 fn exec(orch: &Orchestrator, sql: &'static str) {
     let db = orch.db.local.clone();
@@ -126,8 +135,8 @@ async fn the_reader_returns_while_its_tail_is_held_and_the_tail_runs_once() {
 
 #[tokio::test]
 async fn a_refused_repeat_callback_keeps_the_owed_marker_of_the_first() {
-    use crate::models::TurnState;
-    use crate::orchestrator::lifecycle::transition_owned_completion_to_warm;
+    use cairn_core::internal::orchestrator::lifecycle::transition_owned_completion_to_warm;
+    use cairn_core::models::TurnState;
     let db = test_db().await;
     seed_top_level_run(&db, "run-twice", "job-twice", "turn-twice", "none").await;
     let orch = test_orchestrator(db);
@@ -178,7 +187,7 @@ async fn a_refused_repeat_callback_keeps_the_owed_marker_of_the_first() {
 
 #[tokio::test]
 async fn a_launch_for_a_turn_that_no_longer_heads_its_job_is_refused() {
-    use crate::execution::jobs::{continue_job_impl, ResumeContext, WakeCause};
+    use cairn_core::execution::jobs::{continue_job_impl, ResumeContext, WakeCause};
     let db = test_db().await;
     seed_top_level_run(&db, "run-head", "job-head", "turn-head", "none").await;
     let orch = test_orchestrator(db);
@@ -208,7 +217,7 @@ async fn a_launch_for_a_turn_that_no_longer_heads_its_job_is_refused() {
     };
     assert_eq!(
         launched.err().as_deref(),
-        Some(crate::execution::jobs::lifecycle::HEAD_MOVED_REFUSAL)
+        Some(cairn_core::execution::jobs::lifecycle::HEAD_MOVED_REFUSAL)
     );
     let turns = {
         let db = orch.db.local.clone();
