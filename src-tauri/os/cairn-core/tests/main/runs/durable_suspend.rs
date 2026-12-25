@@ -2900,6 +2900,7 @@ async fn late_durable_park_preserves_native_goal_successor_and_duplicate_result(
         apply_codex_turn_completion, CodexTurnContext,
     };
     let (orch, record, requests, goal_status) = owned_goal_env().await;
+    orch.turn_end_tails.set_inline(true);
     let identity = orch
         .process_state
         .capture_process_identity(&record.run_id)
