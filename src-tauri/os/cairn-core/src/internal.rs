@@ -125,7 +125,7 @@ pub mod issues {
 }
 
 pub mod messages {
-    pub use crate::messages::{client_inbox, send, side_channel, transcript};
+    pub use crate::messages::{client_inbox, delivery, send, side_channel, transcript};
 }
 
 pub mod callback {

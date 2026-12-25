@@ -934,8 +934,9 @@ pub struct ReviewWaveAtResolution {
     pub lanes: Option<std::collections::HashSet<String>>,
 }
 
-#[cfg(test)]
-pub(crate) async fn lane_snapshot_for_test(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn lane_snapshot_for_test(
     orch: &Orchestrator,
     db: &LocalDb,
     job_id: &str,

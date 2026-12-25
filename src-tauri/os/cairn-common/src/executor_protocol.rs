@@ -12038,6 +12038,10 @@ pub struct LearnedResourceEstimate {
 /// registry, and may send that run's existing `Cancel` frame again after the
 /// link changes generation. An older executor already accepts a `Cancel` for an
 /// attempt it holds, is stopping, or no longer has.
+///
+/// The execution test binary uses existing runner-side declarations with wider
+/// Rust visibility. Neither peer gains or loses a wire field, and the additional
+/// fixture hooks are compiled only for tests or the test-utils feature.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

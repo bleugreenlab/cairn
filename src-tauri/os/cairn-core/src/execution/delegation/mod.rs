@@ -216,23 +216,25 @@ pub(crate) fn create_or_reuse_task_packet(
     Ok((packet, true))
 }
 
-pub(crate) struct CreateCallPacketInput<'a> {
-    pub(crate) parent_job_id: &'a str,
-    pub(crate) parent_turn_id: Option<&'a str>,
-    pub(crate) parent_tool_use_id: Option<&'a str>,
-    pub(crate) title: &'a str,
-    pub(crate) problem_statement: &'a str,
-    pub(crate) agent_config_id: &'a str,
-    pub(crate) read_only: Option<bool>,
-    pub(crate) cwd: &'a str,
-    pub(crate) output_contract: DelegatedOutputContract,
-    pub(crate) result_artifact_job_id: &'a str,
-    pub(crate) task_index: Option<i32>,
-    pub(crate) models: Option<&'a [AllotmentEntry]>,
-    pub(crate) background: bool,
+#[doc(hidden)]
+pub struct CreateCallPacketInput<'a> {
+    pub parent_job_id: &'a str,
+    pub parent_turn_id: Option<&'a str>,
+    pub parent_tool_use_id: Option<&'a str>,
+    pub title: &'a str,
+    pub problem_statement: &'a str,
+    pub agent_config_id: &'a str,
+    pub read_only: Option<bool>,
+    pub cwd: &'a str,
+    pub output_contract: DelegatedOutputContract,
+    pub result_artifact_job_id: &'a str,
+    pub task_index: Option<i32>,
+    pub models: Option<&'a [AllotmentEntry]>,
+    pub background: bool,
 }
 
-pub(crate) fn create_call_packet(input: CreateCallPacketInput<'_>) -> DelegatedWorkPacket {
+#[doc(hidden)]
+pub fn create_call_packet(input: CreateCallPacketInput<'_>) -> DelegatedWorkPacket {
     DelegatedWorkPacket {
         read_only: input.read_only,
         id: ids::mint_child(input.parent_job_id),

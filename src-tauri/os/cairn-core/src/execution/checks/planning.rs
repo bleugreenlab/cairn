@@ -1149,7 +1149,8 @@ pub(super) fn capacity_retry_decision(outcome: &PlannedCheckBatchOutcome) -> Cap
     )
 }
 
-pub(crate) fn complete_each_member_once(complete: CheckGroupCompletion) -> CheckGroupCompletion {
+#[doc(hidden)]
+pub fn complete_each_member_once(complete: CheckGroupCompletion) -> CheckGroupCompletion {
     let answered = Arc::new(tokio::sync::Mutex::new(
         std::collections::HashSet::<usize>::new(),
     ));
@@ -1709,7 +1710,8 @@ impl BranchAdvance {
         )
     }
 
-    pub(crate) fn describe(&self) -> String {
+    #[doc(hidden)]
+    pub fn describe(&self) -> String {
         match self {
             Self::Commit => "commit: branch advanced".to_string(),
             Self::MergePreserved => {

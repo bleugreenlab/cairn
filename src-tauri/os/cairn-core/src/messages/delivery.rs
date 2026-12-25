@@ -349,7 +349,8 @@ pub enum HeadTurn {
 }
 
 impl HeadTurn {
-    pub(crate) fn mid_work_reason(self) -> Option<&'static str> {
+    #[doc(hidden)]
+    pub fn mid_work_reason(self) -> Option<&'static str> {
         match self {
             HeadTurn::Idle => None,
             HeadTurn::Live => Some("its head turn is still live (the agent already resumed)"),
@@ -880,7 +881,8 @@ fn head_turn_sync(db: &LocalDb, job_id: &str) -> HeadTurn {
     run_db_blocking(move || async move { head_turn(db, &job_id).await }).unwrap_or(HeadTurn::Idle)
 }
 
-pub(crate) async fn head_turn_for_job_async(orch: &Orchestrator, job_id: &str) -> HeadTurn {
+#[doc(hidden)]
+pub async fn head_turn_for_job_async(orch: &Orchestrator, job_id: &str) -> HeadTurn {
     let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return HeadTurn::Idle;
     };

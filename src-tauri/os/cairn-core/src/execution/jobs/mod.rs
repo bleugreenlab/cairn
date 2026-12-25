@@ -71,7 +71,8 @@ mod snapshots;
 mod speech;
 mod stale_plan;
 mod status;
-mod turns;
+#[doc(hidden)]
+pub mod turns;
 mod workflow;
 
 pub(crate) use calls::{

@@ -1184,7 +1184,8 @@ impl TurnEndCancel {
         self.inner.reason.load(Ordering::SeqCst) != NOT_CANCELLED
     }
 
-    pub(crate) fn cancel_reason(&self) -> Option<TurnEndCancelReason> {
+    #[doc(hidden)]
+    pub fn cancel_reason(&self) -> Option<TurnEndCancelReason> {
         TurnEndCancelReason::from_discriminant(self.inner.reason.load(Ordering::SeqCst))
     }
 
@@ -1494,7 +1495,8 @@ pub struct Orchestrator {
         Mutex<HashMap<String, crate::orchestrator::build_services::BuildServiceRuntimeDiagnostic>>,
     >,
     turn_end_checks_in_flight: Arc<Mutex<HashMap<String, TurnEndCancel>>>,
-    pub(crate) review_deferrals: Arc<crate::execution::checks_turn_end::ReviewDeferrals>,
+    #[doc(hidden)]
+    pub review_deferrals: Arc<crate::execution::checks_turn_end::ReviewDeferrals>,
     review_durability_errors:
         Arc<Mutex<HashMap<String, Vec<crate::execution::checks_turn_end::ReviewDurabilityError>>>>,
     review_log_generations: Arc<Mutex<HashMap<String, ReviewLogGeneration>>>,
@@ -1507,7 +1509,8 @@ pub struct Orchestrator {
     #[doc(hidden)]
     pub late_write_checks: Arc<crate::execution::late_write_checks::LateWriteChecks>,
     pub(crate) write_wave_boards: Arc<crate::execution::checks::WriteWaveBoards>,
-    pub(crate) node_check_status_cache: Arc<crate::execution::checks_status::NodeCheckStatusCache>,
+    #[doc(hidden)]
+    pub node_check_status_cache: Arc<crate::execution::checks_status::NodeCheckStatusCache>,
     pr_refresh_cache: Arc<
         crate::orchestrator::generation_cache::GenerationCache<
             Arc<crate::merge_requests::snapshot::PrSnapshot>,
@@ -2695,14 +2698,16 @@ impl Orchestrator {
             .unwrap_or(false)
     }
 
-    pub(crate) fn begin_write_checks(&self, job_id: &str) {
+    #[doc(hidden)]
+    pub fn begin_write_checks(&self, job_id: &str) {
         if let Ok(mut jobs) = self.write_checks_in_flight.lock() {
             *jobs.entry(job_id.to_string()).or_default() += 1;
         }
         self.invalidate_node_check_status(job_id, "head-tree-or-write-check-submission");
     }
 
-    pub(crate) fn end_write_checks(&self, job_id: &str) {
+    #[doc(hidden)]
+    pub fn end_write_checks(&self, job_id: &str) {
         if let Ok(mut jobs) = self.write_checks_in_flight.lock() {
             if let Some(count) = jobs.get_mut(job_id) {
                 *count -= 1;
@@ -2785,7 +2790,8 @@ impl Orchestrator {
         self.node_check_status_cache.invalidate(job_id, reason);
     }
 
-    pub(crate) fn invalidate_project_check_results(&self, project_id: &str) {
+    #[doc(hidden)]
+    pub fn invalidate_project_check_results(&self, project_id: &str) {
         self.node_check_status_cache
             .invalidate_project_results(project_id);
     }

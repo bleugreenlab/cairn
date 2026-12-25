@@ -41,7 +41,8 @@ pub use cairn_checks::lane_breaker;
 pub(crate) mod lane_claims;
 pub(crate) use cairn_checks::late_write_checks;
 pub mod launch_preview;
-pub(crate) mod lint_baseline;
+#[doc(hidden)]
+pub mod lint_baseline;
 pub mod main_incidents_store;
 pub mod missing_output;
 pub mod model_selection;

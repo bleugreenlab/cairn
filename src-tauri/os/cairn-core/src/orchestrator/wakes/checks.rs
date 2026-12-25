@@ -8,11 +8,8 @@ use cairn_db::storage::RowExt;
 use super::routing::route_wake;
 use super::types::*;
 
-pub(crate) fn format_checks_settled_message(
-    label: &str,
-    uri: &str,
-    snapshot: &ChecksSnapshot,
-) -> String {
+#[doc(hidden)]
+pub fn format_checks_settled_message(label: &str, uri: &str, snapshot: &ChecksSnapshot) -> String {
     if snapshot.verdict() == "held" {
         let mut out = format!(
             "[Checks held] `{label}` has nothing to review yet ({}). Read {uri} for details.",

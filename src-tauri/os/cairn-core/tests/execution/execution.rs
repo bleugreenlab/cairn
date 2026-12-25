@@ -1,6 +1,9 @@
+mod advancement;
 mod checks;
 mod checks_main;
+mod checks_status;
 mod checks_turn_end;
+mod jobs;
 mod pacing;
 mod placement;
 mod queue;

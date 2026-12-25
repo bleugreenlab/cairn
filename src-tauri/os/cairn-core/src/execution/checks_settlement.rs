@@ -25,10 +25,14 @@ pub enum Settlement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct Moving {
-    pub(crate) running: Vec<String>,
-    pub(crate) awaiting: Vec<String>,
-    pub(crate) reason: String,
-    pub(crate) waiting_on_turn: bool,
+    #[doc(hidden)]
+    pub running: Vec<String>,
+    #[doc(hidden)]
+    pub awaiting: Vec<String>,
+    #[doc(hidden)]
+    pub reason: String,
+    #[doc(hidden)]
+    pub waiting_on_turn: bool,
 }
 
 impl Moving {
@@ -38,7 +42,8 @@ impl Moving {
 }
 
 impl Settlement {
-    pub(crate) fn is_settled(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_settled(&self) -> bool {
         matches!(self, Settlement::Settled { .. })
     }
 }
@@ -236,7 +241,8 @@ impl ChecksSnapshot {
         )
     }
 
-    pub(crate) fn verdict(&self) -> &'static str {
+    #[doc(hidden)]
+    pub fn verdict(&self) -> &'static str {
         let verdictless = match &self.settlement {
             Settlement::Settled { verdictless } => !verdictless.is_empty(),
             Settlement::Moving(_) => return "moving",
@@ -321,7 +327,8 @@ impl ChecksSnapshot {
         parts.join(", ")
     }
 
-    pub(crate) fn lane_account(&self, stated_reason: Option<&str>) -> LaneAccount {
+    #[doc(hidden)]
+    pub fn lane_account(&self, stated_reason: Option<&str>) -> LaneAccount {
         let stated = stated_reason
             .map(|reason| reason.trim().trim_end_matches('.').to_lowercase())
             .filter(|reason| !reason.is_empty());
@@ -461,8 +468,10 @@ impl ChecksSnapshot {
 const LANE_GROUP_MIN: usize = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct LaneAccount {
-    pub(crate) lines: Vec<String>,
+#[doc(hidden)]
+pub struct LaneAccount {
+    #[doc(hidden)]
+    pub lines: Vec<String>,
     pub(crate) reason_folded: bool,
     pub(crate) verdictless_grouped: bool,
 }

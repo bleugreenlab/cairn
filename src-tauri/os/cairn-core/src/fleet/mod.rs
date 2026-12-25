@@ -4,7 +4,7 @@ use cairn_fleet::placement_record::executor_unavailable;
 pub mod absence;
 mod assignments;
 pub use cairn_fleet::placement_dispatch::ParkedRequest;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 mod check_adoptions;
 pub(crate) use cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY;
 pub(crate) type CheckConsumerGuard = cairn_fleet::check_adoptions::CheckConsumerGuard<()>;
@@ -316,8 +316,9 @@ pub fn republish_run_request_facts(change: cairn_fleet::host::FleetFactsChange<'
     });
 }
 
-#[cfg(test)]
-pub(crate) fn open_test_fleet() -> Fleet {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn open_test_fleet() -> Fleet {
     Arc::new(FleetRuntime::default().open_admission_for_test())
         .with_facts_observer(republish_run_request_facts)
 }
@@ -400,7 +401,7 @@ use cairn_fleet::rollout_runtime::rollout_candidate;
 use cairn_fleet::runtime::FleetRuntime;
 use cairn_fleet::unix_time_ms;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 const NOW: u64 = 1_000_000_000;
 
 #[cfg(test)]
@@ -669,8 +670,9 @@ pub use assignments::AssignmentsFleetExt;
 pub(crate) use assignments::AssignmentsFleetInternal;
 #[cfg(test)]
 pub(crate) use assignments::AssignmentsFleetInternal2;
-#[cfg(test)]
-pub(crate) use check_adoptions::CheckAdoptionsFleetInternal;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use check_adoptions::CheckAdoptionsFleetInternal;
 pub use colocated::ColocatedFleetExt;
 pub use dispatch::DispatchFleetExt;
 #[doc(hidden)]

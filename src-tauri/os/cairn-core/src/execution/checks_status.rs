@@ -36,7 +36,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub(crate) struct NodeCheckStatusCache {
+#[doc(hidden)]
+pub struct NodeCheckStatusCache {
     cache: GenerationCache<Vec<NodeCheckStatus>>,
     projects: Mutex<HashMap<String, String>>,
     contracts: Mutex<HashMap<(ConfigRevision, String), Arc<CommitChecksContract>>>,
@@ -70,7 +71,8 @@ impl NodeCheckStatusCache {
         f(ranges.entry(job_id.to_string()).or_default())
     }
 
-    fn remember_projected_range(&self, job_id: &str, head: &str, base: &str) {
+    #[doc(hidden)]
+    pub fn remember_projected_range(&self, job_id: &str, head: &str, base: &str) {
         self.with_job_ranges(job_id, |ranges| {
             if ranges.by_head.len() >= PROJECTED_HEADS && !ranges.by_head.contains_key(head) {
                 ranges.by_head.clear();
@@ -79,17 +81,15 @@ impl NodeCheckStatusCache {
         });
     }
 
-    fn remember_live_range(&self, job_id: &str, head: &str, base: &str) {
+    #[doc(hidden)]
+    pub fn remember_live_range(&self, job_id: &str, head: &str, base: &str) {
         self.with_job_ranges(job_id, |ranges| {
             ranges.live = Some((head.to_string(), base.to_string()));
         });
     }
 
-    pub(crate) fn projected_range(
-        &self,
-        job_id: &str,
-        head: Option<&str>,
-    ) -> Option<(String, String)> {
+    #[doc(hidden)]
+    pub fn projected_range(&self, job_id: &str, head: Option<&str>) -> Option<(String, String)> {
         let ranges = self
             .projected_ranges
             .lock()
@@ -119,9 +119,12 @@ struct RangeKey {
 }
 
 #[derive(Debug)]
-struct RangeKeys {
-    tree_hash: Option<String>,
-    input_hashes: HashMap<String, String>,
+#[doc(hidden)]
+pub struct RangeKeys {
+    #[doc(hidden)]
+    pub tree_hash: Option<String>,
+    #[doc(hidden)]
+    pub input_hashes: HashMap<String, String>,
     whole_suite_hashes: HashMap<String, String>,
     earlier_builds: Vec<BuildInputHashes>,
     applicable_names: Option<HashSet<String>>,
@@ -374,18 +377,21 @@ impl NodeCheckStatusCache {
         Some(contract)
     }
 
-    #[cfg(test)]
-    fn remembered_ranges(&self) -> Vec<Arc<RangeKeys>> {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn remembered_ranges(&self) -> Vec<Arc<RangeKeys>> {
         self.ranges.0.lock().unwrap().values().cloned().collect()
     }
 
-    fn bind_project(&self, job_id: &str, project_id: &str) {
+    #[doc(hidden)]
+    pub fn bind_project(&self, job_id: &str, project_id: &str) {
         if let Ok(mut projects) = self.projects.lock() {
             projects.insert(job_id.to_string(), project_id.to_string());
         }
     }
 
-    pub(crate) fn invalidate_project_results(&self, project_id: &str) {
+    #[doc(hidden)]
+    pub fn invalidate_project_results(&self, project_id: &str) {
         let jobs = self
             .projects
             .lock()
@@ -402,11 +408,17 @@ impl NodeCheckStatusCache {
         }
     }
 
-    pub(crate) fn invalidate(&self, job_id: &str, reason: &'static str) {
+    #[doc(hidden)]
+    pub fn invalidate(&self, job_id: &str, reason: &'static str) {
         self.cache.invalidate(job_id, reason);
     }
 
-    async fn get_or_compute<F, Fut>(&self, job_id: &str, compute: F) -> Option<Vec<NodeCheckStatus>>
+    #[doc(hidden)]
+    pub async fn get_or_compute<F, Fut>(
+        &self,
+        job_id: &str,
+        compute: F,
+    ) -> Option<Vec<NodeCheckStatus>>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = Option<Vec<NodeCheckStatus>>>,
@@ -414,7 +426,8 @@ impl NodeCheckStatusCache {
         self.cache.get_or_compute(job_id, compute).await
     }
 
-    async fn get_or_compute_live<F, Fut>(
+    #[doc(hidden)]
+    pub async fn get_or_compute_live<F, Fut>(
         &self,
         job_id: &str,
         compute: F,
@@ -453,16 +466,18 @@ impl WaveCadence {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl WaveCadence {
-    pub(crate) fn reviewing_for_test() -> Self {
+    #[doc(hidden)]
+    pub fn reviewing_for_test() -> Self {
         Self {
             review: true,
             write: false,
         }
     }
 
-    pub(crate) fn writing_for_test() -> Self {
+    #[doc(hidden)]
+    pub fn writing_for_test() -> Self {
         Self {
             review: false,
             write: true,
@@ -576,52 +591,69 @@ impl PhaseClock {
 pub struct NodeCheckStatus {
     #[doc(hidden)]
     pub job_id: String,
-    pub(crate) request_id: Option<String>,
+    #[doc(hidden)]
+    pub request_id: Option<String>,
     #[serde(skip)]
-    pub(crate) pin_bump_suite: Option<String>,
+    #[doc(hidden)]
+    pub pin_bump_suite: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) citation: Option<String>,
+    #[doc(hidden)]
+    pub citation: Option<String>,
     pub name: String,
     pub state: NodeCheckState,
     pub policy: String,
-    pub(crate) when: String,
-    pub(crate) cached: Option<bool>,
-    pub(crate) duration_ms: Option<i64>,
+    #[doc(hidden)]
+    pub when: String,
+    #[doc(hidden)]
+    pub cached: Option<bool>,
+    #[doc(hidden)]
+    pub duration_ms: Option<i64>,
     pub ran_at: Option<i64>,
     pub passed: Option<usize>,
     pub failed: Option<usize>,
     pub skipped: Option<usize>,
-    pub(crate) deferred: Option<usize>,
+    #[doc(hidden)]
+    pub deferred: Option<usize>,
     pub parser: Option<String>,
     pub complete: Option<bool>,
     pub selection: Option<String>,
-    pub(crate) suite_failures: Option<usize>,
+    #[doc(hidden)]
+    pub suite_failures: Option<usize>,
     pub failure_names: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) plan_audit_note: Option<String>,
+    #[doc(hidden)]
+    pub plan_audit_note: Option<String>,
     pub output_tail: Option<String>,
     pub failure_kind: Option<String>,
-    pub(crate) suppressed_after: Option<i64>,
-    pub(crate) executor: Option<String>,
+    #[doc(hidden)]
+    pub suppressed_after: Option<i64>,
+    #[doc(hidden)]
+    pub executor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_on: Option<VerifiedHead>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) notice: Option<String>,
+    #[doc(hidden)]
+    pub notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared_unverified: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) progress: Option<LaneProgress>,
+    #[doc(hidden)]
+    pub progress: Option<LaneProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) base_attribution: Option<BaseAttribution>,
+    #[doc(hidden)]
+    pub base_attribution: Option<BaseAttribution>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) evidence: Option<EvidenceReconciliation>,
+    #[doc(hidden)]
+    pub evidence: Option<EvidenceReconciliation>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) lint_findings: Option<crate::execution::lint_baseline::UnattributedLintFindings>,
+    #[doc(hidden)]
+    pub lint_findings: Option<crate::execution::lint_baseline::UnattributedLintFindings>,
 }
 
-pub(crate) fn row_evidence(
+#[doc(hidden)]
+pub fn row_evidence(
     row: &CheckResultCacheEntry,
     parsed: Option<&ParsedCheckResult>,
     expects_enumeration: Option<bool>,
@@ -644,8 +676,6 @@ pub(crate) fn row_evidence(
 pub(crate) use cairn_checks::board::{
     grouped_lane_progress, placement_reason_clauses, LaneProgress,
 };
-#[cfg(test)]
-pub(crate) use cairn_checks::board::{wave_lane_progress, LANE_SUMMARY_CHARS};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -738,7 +768,8 @@ fn unsupported_lanes<'a>(
     })
 }
 
-fn with_unsupported_lanes(
+#[doc(hidden)]
+pub fn with_unsupported_lanes(
     mut statuses: Vec<NodeCheckStatus>,
     job_id: &str,
     unsupported: &BTreeMap<String, UnsupportedCheck>,
@@ -1111,7 +1142,8 @@ async fn live_statuses(
     Some(with_unsupported_lanes(statuses, job_id, &plan.unsupported))
 }
 
-async fn plan_verdict_rows(
+#[doc(hidden)]
+pub async fn plan_verdict_rows(
     db: &Arc<LocalDb>,
     project_id: &str,
     job_id: &str,
@@ -2343,7 +2375,8 @@ pub(crate) fn earlier_semantics_keys(
     .collect())
 }
 
-fn current_verdict_rows(
+#[doc(hidden)]
+pub fn current_verdict_rows(
     db: Arc<LocalDb>,
     project_id: &str,
     checks: &HashMap<String, CheckCommand>,
@@ -2595,7 +2628,8 @@ pub(crate) fn main_only_rollup(names: &[&str]) -> String {
     )
 }
 
-fn unrecorded_output_tail(
+#[doc(hidden)]
+pub fn unrecorded_output_tail(
     when: CheckWhen,
     started: bool,
     read_tail: impl FnOnce() -> Option<String>,
@@ -2607,7 +2641,8 @@ fn unrecorded_output_tail(
     }
 }
 
-fn attribute_reuse(mut rows: Vec<LaneRow>, head_tree_hash: &str) -> Vec<LaneRow> {
+#[doc(hidden)]
+pub fn attribute_reuse(mut rows: Vec<LaneRow>, head_tree_hash: &str) -> Vec<LaneRow> {
     for lane in &mut rows {
         if lane.row.tree_hash != head_tree_hash {
             lane.row.cached = Some(true);
@@ -2637,7 +2672,8 @@ pub(crate) fn lane_evidence(has_row: bool, not_applicable: bool, started: bool) 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn status_from_row(
+#[doc(hidden)]
+pub fn status_from_row(
     job_id: &str,
     request_id: Option<String>,
     command: Option<&str>,
@@ -2774,7 +2810,8 @@ fn annotation_with_notice(mut annotation: String, status: &NodeCheckStatus) -> S
     annotation
 }
 
-pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<String> {
+#[doc(hidden)]
+pub fn format_status_annotation(status: &NodeCheckStatus) -> Option<String> {
     if status.is_compile_held() {
         return status.notice.clone();
     }
@@ -2943,7 +2980,8 @@ pub(crate) fn observation_citation(
 // project's whole ledger by `(project_id, number)` (tens of seconds at 221k
 // observations); one placeholder per id and `+project_id` keep each id a seek on
 // the unique `id` index.
-fn observation_citations_sql(n: usize) -> String {
+#[doc(hidden)]
+pub fn observation_citations_sql(n: usize) -> String {
     format!(
         "SELECT id, check_name, commit_sha, number FROM check_result_observations
           WHERE +project_id = ? AND number IS NOT NULL AND id IN ({})",
@@ -2951,7 +2989,8 @@ fn observation_citations_sql(n: usize) -> String {
     )
 }
 
-pub(crate) async fn observation_citations(
+#[doc(hidden)]
+pub async fn observation_citations(
     db: &LocalDb,
     project_id: &str,
     project_key: &str,
@@ -3156,7 +3195,8 @@ async fn wake_attributions(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WaveCancellations {
+#[doc(hidden)]
+pub struct WaveCancellations {
     pub(crate) lanes: Vec<crate::execution::checks_turn_end::CancelledLane>,
     pub(crate) settled_at: i64,
     pub(crate) by_restart: bool,
@@ -3219,7 +3259,8 @@ async fn latest_recorded_wave_plan(
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn format_check_wake_body(
+#[doc(hidden)]
+pub fn format_check_wake_body(
     lanes: &[LaneRow],
     unanswered: &[String],
     held: &[(String, String)],
@@ -3738,1040 +3779,150 @@ mod kani_proofs {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+pub mod projection_testing;
+
 #[cfg(test)]
-mod tests {
+mod capture_provenance_tests {
     use super::*;
-    use cairn_checks::verdict::testing::{died_row, parsed_json, verdict_row};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use crate::execution::checks::CheckCapture;
 
-    #[tokio::test]
-    async fn wake_reports_a_recorded_lint_result_without_a_base_verdict() {
-        use crate::execution::lint_baseline::fixture::{
-            record_unverified_lint_observation, REASON,
-        };
-
-        let db = crate::execution::cache::testing::cache_db().await;
-        record_unverified_lint_observation(&db);
-        let observation = crate::execution::cache::get_check_result_observation_by_id(
-            db,
-            "project-a",
-            "obs-lint",
-        )
-        .unwrap()
-        .unwrap();
-        let row =
-            CheckResultCacheEntry::standing_for_observation("project-a", (&observation).into());
-        let wake = wake([row]).unwrap();
-        assert!(
-            wake.contains(&format!("⊘ rust-lint — unverified — {REASON}")),
-            "{wake}"
-        );
-    }
-
-    #[tokio::test]
-    async fn citations_name_each_numbered_observation_of_the_project_only() {
-        let db = cairn_core_base::storage::migrated_test_db("citations.db").await;
-        const COLUMNS: &str =
-            "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,
-            check_name,input_hash,environment_fingerprint,exit_code,verdict,complete,reusable,
-            parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail) VALUES";
-        db.execute_script(format!(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-               VALUES('p','w','P','cairn','/unused',1,1),('q','w','Q','other','/unused',1,1);
-             {COLUMNS} ('red','p','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',1,'failed',1,1,1,1,1,1,'review',''),
-                     ('foreign','q','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',0,'passed',1,1,1,1,1,1,'review','');"
-        ))
-        .await
-        .unwrap();
-        for chunk in 0..4 {
-            let rows = (0..500)
-                .map(|i| {
-                    format!(
-                        "('o{}','p','sha','t','rust-tests','i','e',0,'passed',1,1,1,1,1,1,'review','')",
-                        chunk * 500 + i
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            db.execute_script(format!("{COLUMNS} {rows};"))
-                .await
-                .unwrap();
-        }
-        db.execute_script(format!(
-            "DROP TRIGGER check_result_observations_number;
-             {COLUMNS} ('unnumbered','p','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',0,'passed',1,1,1,1,1,1,'review','');"
-        ))
-        .await
-        .unwrap();
-        let number: i64 = db
-            .query_one(
-                "SELECT number FROM check_result_observations WHERE id='red'",
-                (),
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap();
-        let citations = observation_citations(
-            &db,
-            "p",
-            "cairn",
-            vec![
-                "red".into(),
-                "foreign".into(),
-                "unnumbered".into(),
-                "absent".into(),
-            ],
-        )
-        .await;
-        assert_eq!(
-            citations,
-            HashMap::from([(
-                "red".to_string(),
-                format!("[rust-tests@060f1aee6d16](cairn://p/cairn/check-observations/{number})")
-            )])
-        );
-        let plan = db
-            .query_all(
-                format!("EXPLAIN QUERY PLAN {}", observation_citations_sql(3)),
-                cairn_db::turso::params!["p", "red", "foreign", "unnumbered"],
-                |row| row.text(3),
-            )
-            .await
-            .unwrap()
-            .join("\n");
-        assert!(
-            plan.contains("USING INDEX sqlite_autoindex_check_result_observations_1 (id=?)"),
-            "{plan}"
-        );
-        assert!(
-            !plan.contains("idx_check_result_observations_number"),
-            "{plan}"
-        );
-    }
-
-    #[test]
-    fn a_new_review_wave_never_reads_a_retained_previous_wave_log() {
-        let previous_wave_log = "previous head: test failed";
-        for started in [false, true] {
-            assert_eq!(
-                unrecorded_output_tail(CheckWhen::Review, started, || {
-                    panic!("must not read retained log: {previous_wave_log}")
-                }),
-                None
-            );
-        }
-        assert_eq!(
-            unrecorded_output_tail(CheckWhen::Write, false, || panic!("not started")),
-            None
-        );
-        assert_eq!(
-            unrecorded_output_tail(CheckWhen::Write, true, || Some(
-                "current write output".into()
-            )),
-            Some("current write output".into())
-        );
-        let mut current = verdict_row("rust", false);
-        current.output_tail = "current head: test failed".into();
-        current.passed = false;
-        let status = status_from_row(
-            "job",
-            None,
-            None,
-            CheckPolicy::Advisory,
-            CheckWhen::Review,
-            &current,
-            None,
-            None,
-        );
-        assert!(status
-            .output_tail
-            .unwrap()
-            .contains("current head: test failed"));
-    }
-
-    #[test]
-    fn a_check_this_build_cannot_run_is_an_unsupported_lane_with_its_notice() {
-        let mut older = crate::models::CheckVocabulary::this_build();
-        older.when.retain(|word| word != "landing");
-        let declared: serde_yaml::Value =
-            serde_yaml::from_str("command: cargo check\nwhen: landing\npolicy: gate\n").unwrap();
-        let crate::models::DeclaredCheck::Unsupported(unsupported) =
-            crate::models::read_declared_check(declared, &older).unwrap()
-        else {
-            panic!("`when: landing` is unsupported without the variant");
-        };
-        let set = BTreeMap::from([("landing-compile".to_string(), unsupported)]);
-
-        let lanes = with_unsupported_lanes(Vec::new(), "job", &set);
-        assert_eq!(lanes.len(), 1);
-        let lane = &lanes[0];
-        assert_eq!(lane.state, NodeCheckState::Unsupported);
-        assert_eq!(lane.when, "landing");
-        assert_eq!(lane.policy, "gate");
-        let notice = format_status_annotation(lane).unwrap();
-        let json = serde_json::to_value(lane).unwrap();
-        assert_eq!(json["state"], "unsupported");
-        assert_eq!(json["notice"], serde_json::Value::String(notice));
-    }
-
-    #[test]
-    fn a_recorded_wave_plan_keeps_the_checks_this_build_cannot_run() {
-        let mut older = crate::models::CheckVocabulary::this_build();
-        older.when.retain(|word| word != "landing");
-        let declared: serde_yaml::Value =
-            serde_yaml::from_str("command: cargo check\nwhen: landing\npolicy: gate\n").unwrap();
-        let crate::models::DeclaredCheck::Unsupported(unsupported) =
-            crate::models::read_declared_check(declared, &older).unwrap()
-        else {
-            panic!("`when: landing` is unsupported without the variant");
-        };
-        let plan = WavePlan {
+    fn plan() -> WavePlan {
+        WavePlan {
             changed_paths: None,
             base_lint: None,
-            capture: None,
+            head: "judged-original-head".into(),
             governing_revision: None,
-            head: "head".to_string(),
-            base: "base".to_string(),
-            tree_hash: "tree".to_string(),
-            checks: Default::default(),
-            applicable_names: Default::default(),
+            tree_hash: "original-logical-hash".into(),
+            base: "original-fork".into(),
+            checks: HashMap::new(),
+            applicable_names: HashSet::new(),
             whole_suite_hashes: Default::default(),
-            input_hashes: Default::default(),
-            expected_toolchain: "rustc=r;bun=1.4.4".to_string(),
-            unsupported: BTreeMap::from([("landing-compile".to_string(), unsupported)]),
-        };
+            input_hashes: HashMap::new(),
+            expected_toolchain: String::new(),
+            unsupported: BTreeMap::new(),
+            capture: Some(CheckCapture {
+                authority: "managed".into(),
+                authenticated_authority: None,
+                revision: "managed-branch".into(),
+                head_before: Some("before-preparation".into()),
+                head_after: "judged-original-head".into(),
+                git_tree: Some("actual-git-tree-object".into()),
+                base_branch: Some("integration-target".into()),
+                base_commit: Some("exact-target-commit".into()),
+                advanced: true,
+                attempts: Some(2),
+                warnings: vec!["export recovery is pending".into()],
+                declined_onto: None,
+                provenance: "accepted capture provenance".into(),
+            }),
+        }
+    }
 
-        let recorded: WavePlan =
+    #[test]
+    fn recorded_capture_round_trips() {
+        let plan = plan();
+        let decoded: WavePlan =
             serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
-        assert_eq!(recorded, plan);
-
-        let before_the_field: WavePlan = serde_json::from_str(
-            r#"{"head":"h","base":"b","treeHash":"t","checks":{},"applicableNames":[],"inputHashes":{}}"#,
-        )
-        .unwrap();
-        assert!(before_the_field.unsupported.is_empty());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_live_polls_for_one_job_compute_once() {
-        let cache = Arc::new(NodeCheckStatusCache::default());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(tokio::sync::Barrier::new(11));
-        let mut readers = Vec::new();
-        for _ in 0..11 {
-            let cache = cache.clone();
-            let calls = calls.clone();
-            let barrier = barrier.clone();
-            readers.push(cairn_common::task::spawn(async move {
-                barrier.wait().await;
-                cache
-                    .get_or_compute_live("job", || {
-                        let calls = calls.clone();
-                        async move {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            Some(Vec::new())
-                        }
-                    })
-                    .await
-            }));
-        }
-        for reader in readers {
-            assert_eq!(reader.await.unwrap(), Some(Vec::new()));
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        cache.invalidate("job", "check-settlement");
-        cache
-            .get_or_compute("job", || {
-                let calls = calls.clone();
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Some(Vec::new())
-                }
-            })
-            .await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn settled_projection_coalesces_concurrent_misses_and_reuses_warm_value() {
-        let cache = Arc::new(NodeCheckStatusCache::default());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut readers = Vec::new();
-        for _ in 0..16 {
-            let cache = cache.clone();
-            let calls = calls.clone();
-            readers.push(cairn_common::task::spawn(async move {
-                cache
-                    .get_or_compute("job", || {
-                        let calls = calls.clone();
-                        async move {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            tokio::task::yield_now().await;
-                            Some(Vec::new())
-                        }
-                    })
-                    .await
-            }));
-        }
-        for reader in readers {
-            assert_eq!(reader.await.unwrap(), Some(Vec::new()));
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        assert_eq!(
-            cache
-                .get_or_compute("job", || async {
-                    panic!("warm projection recomputed");
-                })
-                .await,
-            Some(Vec::new())
-        );
-    }
-
-    #[tokio::test]
-    async fn invalidation_during_compute_retries_new_generation() {
-        let cache = Arc::new(NodeCheckStatusCache::default());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let reader = {
-            let cache = cache.clone();
-            let calls = calls.clone();
-            let entered = entered.clone();
-            let release = release.clone();
-            cairn_common::task::spawn(async move {
-                cache
-                    .get_or_compute("job", || {
-                        let calls = calls.clone();
-                        let entered = entered.clone();
-                        let release = release.clone();
-                        async move {
-                            let call = calls.fetch_add(1, Ordering::SeqCst);
-                            if call == 0 {
-                                entered.notify_one();
-                                release.notified().await;
-                            }
-                            Some(Vec::new())
-                        }
-                    })
-                    .await
-            })
-        };
-        entered.notified().await;
-        cache.invalidate("job", "test-boundary");
-        release.notify_one();
-        assert_eq!(reader.await.unwrap(), Some(Vec::new()));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn project_result_invalidates_every_bound_job_but_not_other_projects() {
-        let cache = NodeCheckStatusCache::default();
-        let calls = AtomicUsize::new(0);
-        for (job, project) in [("a", "project"), ("b", "project"), ("c", "other")] {
-            cache.bind_project(job, project);
-            cache
-                .get_or_compute(job, || async {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Some(Vec::new())
-                })
-                .await;
-        }
-        cache.invalidate_project_results("project");
-        for job in ["a", "b", "c"] {
-            cache
-                .get_or_compute(job, || async {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Some(Vec::new())
-                })
-                .await;
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
-    }
-
-    #[test]
-    fn a_lane_names_the_observation_its_verdict_row_projects() {
-        let mut row = verdict_row("rust-tests", false);
-        row.source_observation_id = Some("obs-1".to_string());
-        let status = status_from_row(
-            "job",
-            None,
-            None,
-            CheckPolicy::Advisory,
-            CheckWhen::Review,
-            &row,
-            None,
-            None,
-        );
-        assert_eq!(status.observation_id.as_deref(), Some("obs-1"));
-        assert_eq!(
-            serde_json::to_value(&status).unwrap()["observationId"],
-            "obs-1"
-        );
-
-        let infra = verdict_row("rust-tests", false);
-        let status = status_from_row(
-            "job",
-            None,
-            None,
-            CheckPolicy::Advisory,
-            CheckWhen::Review,
-            &infra,
-            None,
-            None,
-        );
-        assert_eq!(status.observation_id, None);
-        assert!(!format_status_annotation(&status)
-            .unwrap_or_default()
-            .contains("evicted"));
-
-        for passed in [false, true] {
-            let mut retained = rust_lint_row(passed, true, &[]);
-            retained.source_observation_evicted = true;
-            let status = status_from_row(
-                "job",
-                None,
-                None,
-                CheckPolicy::Advisory,
-                CheckWhen::Review,
-                &retained,
-                None,
-                None,
-            );
-            assert_eq!(status.observation_id, None);
-            assert_eq!(
-                status.state,
-                if passed {
-                    NodeCheckState::Passed
-                } else {
-                    NodeCheckState::Failed
-                }
-            );
-            assert!(format_status_annotation(&status)
-                .unwrap()
-                .contains("source observation evicted by retention"));
-        }
-    }
-
-    fn wake(rows: impl IntoIterator<Item = CheckResultCacheEntry>) -> Option<String> {
-        let lanes: Vec<LaneRow> = rows.into_iter().map(LaneRow::from).collect();
-        format_check_wake_body(&lanes, &[], &[], &BTreeMap::new(), &HashMap::new(), None)
-    }
-
-    #[test]
-    fn a_lane_that_named_no_failure_carries_its_output_tail() {
-        let mut failing = verdict_row("typecheck", false);
-        failing.output_tail =
-            "src/a.ts(3,1): error TS2322: Type 'string' is not assignable.".to_string();
-
-        let body = wake([failing]).unwrap();
-
-        assert!(
-            body.contains("    src/a.ts(3,1): error TS2322"),
-            "the tail is indented under its lane: {body}"
-        );
-    }
-
-    #[test]
-    fn a_clean_run_says_so_in_one_line() {
-        wake([verdict_row("lint", true), verdict_row("api", true)]).unwrap();
-
-        assert!(
-            wake([]).is_none(),
-            "no recorded verdict leaves the caller its reference-only line"
-        );
-    }
-
-    #[test]
-    fn successful_test_runs_without_executed_tests_are_unverified() {
-        for (selection, skipped, expected) in
-            [("empty", 0, "no tests matched"), ("full", 8, "8 skipped")]
-        {
-            let mut row = verdict_row("rust-tests", true);
-            let mut parsed: ParsedCheckResult = serde_json::from_str(&parsed_json(0, &[])).unwrap();
-            parsed.selection = selection.to_string();
-            parsed.skipped = skipped;
-            row.target_results_json = Some(serde_json::to_string(&parsed).unwrap());
-
-            let status = status_from_row(
-                "job",
-                None,
-                None,
-                CheckPolicy::Advisory,
-                CheckWhen::Review,
-                &row,
-                None,
-                None,
-            );
-            assert_eq!(status.state, NodeCheckState::Unverified);
-            assert!(
-                format_status_annotation(&status)
-                    .unwrap()
-                    .contains(expected),
-                "{status:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_declared_unverified_green_is_its_own_non_verdict_and_a_red_stays_red() {
-        let declared = "runtime bun 1.3.13 ≠ pinned 1.4.4";
-        let reason = || UnverifiedReason::Declared(declared.to_string());
-        let parsed: ParsedCheckResult = serde_json::from_str(&format!(
-            r#"{{"parser":"bun-test","passed":0,"failed":0,"skipped":0,"failures":[],"unverified":"{declared}"}}"#
-        ))
-        .unwrap();
-
-        let mut row = verdict_row("api", true);
-        row.target_results_json = Some(serde_json::to_string(&parsed).unwrap());
-        let status = status_from_row(
-            "job",
-            None,
-            None,
-            CheckPolicy::Advisory,
-            CheckWhen::Write,
-            &row,
-            None,
-            None,
-        );
-        assert_eq!(status.state, NodeCheckState::Unverified);
-        assert_eq!(status.declared_unverified.as_deref(), Some(declared));
-        assert_eq!(
-            lane_existence(&status, WaveCadence::default()),
-            Some(LaneExistence::Unverified(reason())),
-            "the lane projection keeps the declaration"
-        );
-    }
-
-    #[test]
-    fn a_lane_row_carries_the_shared_evidence_classification() {
-        let mut row = verdict_row("rust-tests", true);
-        let parsed: ParsedCheckResult = serde_json::from_str(&parsed_json(0, &[])).unwrap();
-        row.target_results_json = Some(serde_json::to_string(&parsed).unwrap());
-        let evidence = row_evidence(&row, Some(&parsed), Some(true));
-        assert!(evidence.fresh);
-        row.cached = Some(true);
-        let reused = row_evidence(&row, Some(&parsed), Some(true));
-        assert!(!reused.fresh);
-        assert_eq!(reused.class, evidence.class);
-        let value = serde_json::to_value(&reused).unwrap();
-        assert_eq!(value["fresh"], serde_json::json!(false));
-        assert!(value["class"].is_string());
-    }
-
-    #[test]
-    fn exit_code_only_status_distinguishes_non_test_commands_from_test_runners() {
-        use crate::execution::check_evidence::EvidenceClass;
-
-        for (command, passed, state, class, annotation) in [
-            (
-                "bun run fmt && cargo clippy --workspace --all-targets",
-                true,
-                NodeCheckState::Passed,
-                EvidenceClass::NoEnumerationExpected,
-                Some("1.0s"),
-            ),
-            (
-                "cargo test -p cairn-core --lib",
-                true,
-                NodeCheckState::Unverified,
-                EvidenceClass::NoResultAuthority,
-                Some("unverified — no structured coverage result"),
-            ),
-            (
-                "bun run fmt && cargo clippy --workspace --all-targets",
-                false,
-                NodeCheckState::Failed,
-                EvidenceClass::NoEnumerationExpected,
-                None,
-            ),
-        ] {
-            let row = verdict_row("lane", passed);
-            let status = status_from_row(
-                "job",
-                None,
-                Some(command),
-                CheckPolicy::Advisory,
-                CheckWhen::Review,
-                &row,
-                None,
-                None,
-            );
-            assert_eq!(status.state, state, "{command}");
-            assert_eq!(status.evidence.as_ref().unwrap().class, class, "{command}");
-            assert_eq!(status.duration_ms, Some(1_000));
-            assert_eq!(format_status_annotation(&status).as_deref(), annotation);
-            assert_eq!(
-                status.passed, None,
-                "exit status must not invent test counts"
-            );
-        }
-    }
-
-    #[test]
-    fn non_test_command_expectation_preserves_structured_warnings_and_unattempted_status() {
-        let mut declared = verdict_row("lint", true);
-        declared.target_results_json = Some(
-            r#"{"parser":"tsc","passed":0,"failed":0,"skipped":0,"failures":[],"unverified":"unfit environment"}"#
-                .to_string(),
-        );
-        let mut incomplete_test = verdict_row("tests", true);
-        let mut parsed: ParsedCheckResult = serde_json::from_str(&parsed_json(3, &[])).unwrap();
-        parsed.complete = false;
-        incomplete_test.target_results_json = Some(serde_json::to_string(&parsed).unwrap());
-        let mut unattempted = verdict_row("lint", false);
-        unattempted.failure_kind = Some(CheckFailureKind::NotPlaceable.as_str().to_string());
-        for row in [
-            rust_lint_row(true, false, &[]),
-            declared,
-            incomplete_test,
-            unattempted,
-        ] {
-            let status = status_from_row(
-                "job",
-                None,
-                Some("cargo clippy"),
-                CheckPolicy::Advisory,
-                CheckWhen::Review,
-                &row,
-                None,
-                None,
-            );
-            assert_eq!(status.state, NodeCheckState::Unverified, "{status:?}");
-            if row.failure_kind.is_some() {
-                assert_eq!(status.duration_ms, None);
-            }
-        }
-    }
-
-    #[test]
-    fn a_success_without_a_canonical_result_is_unverified_but_tsc_is_verified() {
-        let row = verdict_row("lint", true);
-        let status = status_from_row(
-            "job",
-            None,
-            None,
-            CheckPolicy::Advisory,
-            CheckWhen::Review,
-            &row,
-            None,
-            None,
-        );
-        assert_eq!(status.state, NodeCheckState::Unverified);
-
-        let mut tsc = verdict_row("typecheck", true);
-        let parsed = ParsedCheckResult {
-            schema_version: 1,
-            complete: true,
-            selection: "full".into(),
-            tests: vec![],
-            undeclared_skips: 0,
-            parser: "tsc".into(),
-            passed: 0,
-            failed: 0,
-            suite_failures: 0,
-            phases: None,
-            deferred: 0,
-            report: None,
-            skipped: 0,
-            failures: vec![],
-            unverified: None,
-            lint_findings: None,
-            target_triple: None,
-            compile_diagnostics: Vec::new(),
-            plan_audit: None,
-            accounting: None,
-            ingestion: None,
-        };
-        tsc.target_results_json = Some(serde_json::to_string(&parsed).unwrap());
-        let status = status_from_row(
-            "job",
-            None,
-            None,
-            CheckPolicy::Advisory,
-            CheckWhen::Review,
-            &tsc,
-            None,
-            None,
-        );
-        assert_eq!(status.state, NodeCheckState::Passed);
-    }
-
-    fn rust_lint_row(passed: bool, complete: bool, failures: &[&str]) -> CheckResultCacheEntry {
-        let mut row = verdict_row("rust-lint", passed);
-        row.target_results_json = Some(
-            serde_json::to_string(&ParsedCheckResult {
-                schema_version: 1,
-                complete,
-                selection: "unknown".to_string(),
-                tests: vec![],
-                undeclared_skips: 0,
-                parser: crate::execution::check_parsers::RUST_LINT_PARSER.to_string(),
-                passed: 0,
-                failed: failures.len(),
-                skipped: 0,
-                suite_failures: 0,
-                phases: None,
-                deferred: 0,
-                report: Some("✓ clippy: no findings in files your diff changed".to_string()),
-                failures: failures
-                    .iter()
-                    .map(|name| crate::execution::check_parsers::CheckFailure {
-                        name: name.to_string(),
-                        message: None,
-                    })
-                    .collect(),
-                unverified: None,
-                lint_findings: None,
-                target_triple: None,
-                compile_diagnostics: Vec::new(),
-                plan_audit: None,
-                accounting: None,
-                ingestion: None,
-            })
-            .unwrap(),
-        );
-        row
-    }
-
-    fn annotate(row: &CheckResultCacheEntry) -> (NodeCheckState, String) {
-        let status = status_from_row(
-            "job",
-            None,
-            None,
-            CheckPolicy::Advisory,
-            CheckWhen::Review,
-            row,
-            None,
-            None,
-        );
-        let annotation = format_status_annotation(&status).unwrap_or_default();
-        (status.state, annotation)
-    }
-
-    #[test]
-    fn unknown_executor_name_is_a_warning_and_does_not_borrow_an_older_green() {
-        let mut green = verdict_row("lint", true);
-        green.ran_at = 1;
-        let cause =
-            "Configuration error: Unknown executor.name 'old-name'. Enrolled names: new-name.";
-        let mut warning = died_row("lint", CheckFailureKind::UnknownExecutorName, 2);
-        warning.output_tail = cause.into();
-        let lane = select_lane_row([green.clone(), warning.clone()]).unwrap();
-        assert_eq!(lane.row, warning);
-        assert_eq!(
-            annotate(&warning),
-            (NodeCheckState::Unverified, cause.to_string())
-        );
-        let rollup = wake([warning.clone()]).unwrap();
-        assert!(rollup.contains(cause), "{rollup}");
-        assert!(rollup.contains("no lane holds a verdict"), "{rollup}");
-        assert!(!rollup.contains("not placeable"), "{rollup}");
-        green.ran_at = 3;
-        assert_eq!(
-            select_lane_row([green.clone(), warning]).unwrap().row,
-            green
-        );
-    }
-
-    #[test]
-    fn a_complete_rust_lint_pass_reads_as_a_pass() {
-        let (state, annotation) = annotate(&rust_lint_row(true, true, &[]));
-        assert_eq!(state, NodeCheckState::Passed);
-        assert_eq!(annotation, "1.0s");
-    }
-
-    #[test]
-    fn a_passing_typecheck_stays_verified_and_reads_as_its_duration() {
-        let mut row = verdict_row("typecheck", true);
-        row.target_results_json = Some(
-            r#"{"parser":"tsc","complete":false,"passed":0,"failed":0,"skipped":0,"failures":[]}"#
-                .to_string(),
-        );
-        let (state, annotation) = annotate(&row);
-        assert_eq!(state, NodeCheckState::Passed);
-        assert_eq!(annotation, "1.0s");
-    }
-
-    const LINT_REPORT: &str = "❌ clippy: 1 finding(s) in files your diff changed (lint every file you touch)\n  b.rs:2  clippy::needless_clone  redundant clone\n  ℹ 15 finding(s) in files your diff did not change (not gating)\n❌ rustfmt: formatting drift in 1 file(s) — run `bun run fmt` to fix.\n  a.rs:1";
-
-    fn rust_lint_red_with_report(lead: &str) -> CheckResultCacheEntry {
-        let mut row = rust_lint_row(
-            false,
-            true,
-            &["b.rs:2 clippy::needless_clone", "a.rs:1 rustfmt"],
-        );
-        let mut parsed: ParsedCheckResult =
-            serde_json::from_str(row.target_results_json.as_deref().unwrap()).unwrap();
-        parsed.report = Some(LINT_REPORT.to_string());
-        row.target_results_json = Some(serde_json::to_string(&parsed).unwrap());
-        row.output_tail = format!(
-            "{lead}{LINT_REPORT}\n\nFinal output:\n    Checking crate-7 v0.1.0\nerror: script \"check:rust\" exited with code 1"
-        );
-        row
-    }
-
-    #[test]
-    fn a_rust_lint_red_renders_its_report_on_checks_and_the_wake() {
-        let row = rust_lint_red_with_report("");
-        let status = status_from_row(
-            "job",
-            None,
-            None,
-            CheckPolicy::Advisory,
-            CheckWhen::Review,
-            &row,
-            None,
-            None,
-        );
-        assert_eq!(status.output_tail.as_deref(), Some(LINT_REPORT));
-    }
-
-    #[test]
-    fn a_classified_rust_lint_red_keeps_its_evidence_ahead_of_the_report() {
-        let lead = "sccache corruption\nEvidence:\nmemory map must have a non-zero length\n\n";
-        let row = rust_lint_red_with_report(lead);
-        let status = status_from_row(
-            "job",
-            None,
-            None,
-            CheckPolicy::Advisory,
-            CheckWhen::Review,
-            &row,
-            None,
-            None,
-        );
-        let excerpt = status.output_tail.unwrap();
-        assert!(
-            excerpt.starts_with("sccache corruption\nEvidence:"),
-            "{excerpt}"
-        );
-        assert!(excerpt.ends_with("  a.rs:1"), "{excerpt}");
-        assert!(!excerpt.contains("Final output:"), "{excerpt}");
-    }
-
-    #[test]
-    fn a_verdict_from_another_tree_renders_cached_and_one_from_this_tree_does_not() {
-        let mut foreign_green = verdict_row("rust-lint", true);
-        foreign_green.tree_hash = "tree-source".to_string();
-        let mut foreign_red = verdict_row("lint", false);
-        foreign_red.tree_hash = "tree-source".to_string();
-        let mut own = verdict_row("rust-tests", true);
-        own.tree_hash = "tree-head".to_string();
-
-        let rows: Vec<CheckResultCacheEntry> = attribute_reuse(
-            vec![foreign_green.into(), foreign_red.into(), own.into()],
-            "tree-head",
-        )
-        .into_iter()
-        .map(|lane| lane.row)
-        .collect();
-        assert_eq!(rows[1].cached, Some(true));
-        assert_eq!(
-            rows[2].cached,
-            Some(false),
-            "this head's own run stays fresh"
-        );
-    }
-
-    #[test]
-    fn a_row_becomes_suppressed_only_at_the_bound() {
-        let mut row = CheckResultCacheEntry {
-            source_observation_id: None,
-            source_observation_evicted: false,
-            project_id: "project-a".to_string(),
-            tree_hash: "tree".to_string(),
-            input_hash: "ih".to_string(),
-            check_name: "rust".to_string(),
-            exit_code: 1,
-            passed: false,
-            output_tail: "sccache died".to_string(),
-            duration_ms: 1,
-            ran_at: 1,
-            target_results_json: None,
-            job_id: None,
-            cached: None,
-            failure_kind: Some("infrastructure".to_string()),
-            infra_failure_streak: crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND - 1,
-            executor_id: None,
-            executor_device_id: None,
-            executor_connection_generation: None,
-            executor_cell_id: None,
-            executor_lease_epoch: None,
-            executor_started_at_unix_ms: None,
-            executor_finished_at_unix_ms: None,
-            toolchain_fingerprint: None,
-            defined_by_commit_sha: Some("commit-a".to_string()),
-            governing_revision: Some(ConfigRevision::InTreeCommit("commit-a".to_string())),
-        };
-        assert_eq!(
-            status_from_row(
-                "job",
-                None,
-                None,
-                CheckPolicy::Advisory,
-                CheckWhen::Review,
-                &row,
-                None,
-                None
-            )
-            .suppressed_after,
-            None
-        );
-
-        row.infra_failure_streak = crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND;
-        assert_eq!(
-            status_from_row(
-                "job",
-                None,
-                None,
-                CheckPolicy::Advisory,
-                CheckWhen::Review,
-                &row,
-                None,
-                None
-            )
-            .suppressed_after,
-            Some(crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND)
-        );
-    }
-
-    fn lane(name: &str, state: NodeCheckState) -> NodeCheckStatus {
-        test_status(name, "advisory", "review", state)
-    }
-
-    fn with_tests(mut lane: NodeCheckStatus, selection: &str, passed: usize) -> NodeCheckStatus {
-        lane.parser = Some("nextest".into());
-        lane.selection = Some(selection.into());
-        lane.complete = Some(true);
-        lane.passed = Some(passed);
-        lane.failed = Some(0);
-        lane.skipped = Some(0);
-        lane
-    }
-
-    fn rust_lint(selection: &str, complete: bool) -> NodeCheckStatus {
-        let mut lane = lane("rust-lint", NodeCheckState::Unverified);
-        lane.parser = Some("rust-lint".into());
-        lane.selection = Some(selection.into());
-        lane.complete = Some(complete);
-        lane.passed = Some(0);
-        lane.failed = Some(0);
-        lane.skipped = Some(0);
-        lane
-    }
-
-    #[test]
-    fn every_lane_state_maps_to_its_existence() {
-        let idle = WaveCadence::default();
-        let reviewing = WaveCadence::reviewing_for_test();
-        let died = |kind: &str, after: Option<i64>| {
-            let mut lane = lane("rust-tests", NodeCheckState::Failed);
-            lane.failure_kind = Some(kind.into());
-            lane.suppressed_after = after;
-            lane
-        };
-        let incomplete = {
-            let mut lane = with_tests(lane("rust-tests", NodeCheckState::Unverified), "full", 4);
-            lane.complete = Some(false);
-            lane
-        };
-        let cases: Vec<(NodeCheckStatus, WaveCadence, Option<LaneExistence>)> = vec![
-            (
-                with_tests(lane("rust-tests", NodeCheckState::Passed), "full", 3),
-                idle,
-                Some(LaneExistence::Complete),
-            ),
-            (
-                lane("rust-tests", NodeCheckState::Failed),
-                idle,
-                Some(LaneExistence::Complete),
-            ),
-            (
-                lane("migrations", NodeCheckState::Unverified),
-                idle,
-                Some(LaneExistence::Complete),
-            ),
-            (
-                lane("rust-tests", NodeCheckState::Pending),
-                idle,
-                Some(LaneExistence::Absent),
-            ),
-            (
-                lane("rust-tests", NodeCheckState::Pending),
-                reviewing,
-                Some(LaneExistence::Pending { running: false }),
-            ),
-            (
-                lane("rust-tests", NodeCheckState::Running),
-                reviewing,
-                Some(LaneExistence::Pending { running: true }),
-            ),
-            (
-                died("infrastructure", None),
-                idle,
-                Some(LaneExistence::Died {
-                    kind: "infrastructure".into(),
-                }),
-            ),
-            (
-                died("infrastructure", Some(3)),
-                idle,
-                Some(LaneExistence::Breaker { after: 3 }),
-            ),
-            (
-                with_tests(lane("rust-tests", NodeCheckState::Unverified), "empty", 0),
-                idle,
-                Some(LaneExistence::Empty),
-            ),
-            (
-                incomplete,
-                idle,
-                Some(LaneExistence::Incomplete(
-                    UnverifiedReason::IncompleteEnumeration,
-                )),
-            ),
-            (
-                rust_lint("empty", false),
-                idle,
-                Some(LaneExistence::NoSelectableWork),
-            ),
-            (
-                rust_lint("unknown", false),
-                idle,
-                Some(LaneExistence::Incomplete(UnverifiedReason::IncompleteLint)),
-            ),
-            (
-                lane("rust-tests", NodeCheckState::NotApplicable),
-                idle,
-                None,
-            ),
-            (lane("next-check", NodeCheckState::Unsupported), idle, None),
-        ];
-        for (status, cadence, expected) in cases {
-            let shown = format!("{status:?}");
-            assert_eq!(lane_existence(&status, cadence), expected, "{shown}");
-        }
-    }
-
-    #[test]
-    fn only_a_wave_of_the_lanes_own_cadence_makes_it_pending() {
-        assert_eq!(
-            lane_existence(
-                &lane("rust-tests", NodeCheckState::Pending),
-                WaveCadence::writing_for_test()
-            ),
-            Some(LaneExistence::Absent)
-        );
+        assert_eq!(decoded, plan);
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-pub mod projection_testing;
+#[cfg(test)]
+mod absent_contract_tests {
+    use super::projection_testing::{
+        configured, submitted_node, Fixture, HeadConfig, NOT_UTF8_CONFIG, SETUP_ONLY_CONFIG,
+        UNPARSEABLE_CONFIG,
+    };
+    use super::*;
+    use cairn_core_base::jj::tests::git_stdout;
+
+    const MATRIX: [(HeadConfig, bool); 8] = [
+        (HeadConfig::InTree(None), true),
+        (HeadConfig::InTree(Some(SETUP_ONLY_CONFIG)), true),
+        (HeadConfig::Workspace(None), true),
+        (HeadConfig::Workspace(Some(SETUP_ONLY_CONFIG)), true),
+        (HeadConfig::InTree(Some(UNPARSEABLE_CONFIG)), false),
+        (HeadConfig::InTree(Some(NOT_UTF8_CONFIG)), false),
+        (HeadConfig::UntrustedInTree, false),
+        (HeadConfig::StorelessWorkspace, false),
+    ];
+
+    fn remembered(f: &Fixture) -> usize {
+        f.orch
+            .node_check_status_cache
+            .contracts
+            .lock()
+            .unwrap()
+            .len()
+    }
+
+    async fn read(f: &Fixture, repo: &Path, commit: &str) -> Option<Arc<CommitChecksContract>> {
+        f.orch
+            .node_check_status_cache
+            .contract_at_commit(&f.db, &f.orch.config_dir, "project-a", repo, commit)
+            .await
+    }
+
+    #[tokio::test]
+    async fn only_a_revision_declaring_no_checks_is_remembered_as_an_empty_contract() {
+        for (config, empty) in MATRIX {
+            let (f, repo) = configured(config).await;
+            let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+            let contract = read(&f, &repo, &head).await;
+            if !empty {
+                assert!(contract.is_none());
+                assert_eq!(remembered(&f), 0);
+                continue;
+            }
+            let contract = contract.expect("an empty contract");
+            assert!(contract.contract.checks.is_empty());
+            assert!(contract.contract.unsupported.is_empty());
+            if let HeadConfig::InTree(_) = config {
+                assert_eq!(
+                    contract.governing_revision,
+                    ConfigRevision::InTreeCommit(head.clone())
+                );
+            } else {
+                assert!(matches!(
+                    contract.governing_revision,
+                    ConfigRevision::WorkspaceCommit { .. }
+                ));
+            }
+            assert_eq!(remembered(&f), 1);
+            assert!(Arc::ptr_eq(
+                &contract,
+                &read(&f, &repo, &head).await.unwrap()
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn check_status_distinguishes_no_checks_from_an_unreadable_contract() {
+        for (config, clears) in MATRIX {
+            let Some(node) = submitted_node(config).await else {
+                return;
+            };
+            let expected: Option<Vec<NodeCheckStatus>> = clears.then(Vec::new);
+            assert_eq!(node_check_statuses(&node.orch, "job-a").await, expected);
+            assert_eq!(
+                node_check_statuses_at_head(&node.orch, "job-a", &node.head).await,
+                expected
+            );
+            if let HeadConfig::InTree(None) = config {
+                assert_eq!(
+                    crate::execution::checks_turn_end::render_turn_end_checks_section(
+                        &node.orch,
+                        "job-a",
+                        crate::execution::checks_turn_end::PlacementDetail::Full,
+                    )
+                    .await,
+                    None
+                );
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod complete_input_projection_tests {
@@ -4843,7 +3994,7 @@ pub(crate) mod complete_input_projection_tests {
             let entries = tree.entries();
             let snapshot = TreeSnapshot::new(Some(&entries), tree);
             let inputs = ResolvedInputs::resolve(&self.checks, &HashMap::new(), &snapshot);
-            crate::execution::checks::check_command_identity(
+            cairn_checks::check_identity::check_command_identity(
                 &self.checks[&self.name],
                 inputs.for_check(&self.name),
                 Some(&entries),
@@ -5788,2017 +4939,5 @@ pub(crate) mod complete_input_projection_tests {
             "{wake}"
         );
         assert!(wake.contains("\u{2717} rust-fmt"), "{wake}");
-    }
-}
-
-#[cfg(test)]
-mod moved_wave_projection_tests {
-    use super::projection_testing::{captured_keys, captured_whole_suite_keys, Fixture};
-    use super::*;
-
-    use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
-
-    #[tokio::test]
-    async fn exact_base_conflict_hides_a_cached_green_but_coordinate_mismatches_do_not() {
-        use crate::orchestrator::base_advance::preparation::{
-            prepare_branch, PreparationPurpose, PreparationRefusal, PreparationRequest,
-        };
-        let Some(bin) = jj_bin() else { return };
-        let mut f = Fixture::new("migrations").await;
-        f.orch.jj_binary_path = bin.clone();
-        let repo = f.root.path().join("repo");
-        std::fs::create_dir_all(repo.join(".cairn")).unwrap();
-        std::fs::create_dir_all(repo.join("src-tauri/turso_migrations")).unwrap();
-        init_project(&repo);
-        std::fs::write(repo.join(".cairn/config.yaml"),
-            "checks:\n  migrations:\n    command: bun run check:migrations\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: gate\n    baseRelative: true\n    impact: [src-tauri/**]\n").unwrap();
-        let path = repo.join("src-tauri/turso_migrations/0291_shared.sql");
-        std::fs::write(&path, "original\n").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "contract and shared input"]);
-        let original_base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["checkout", "-qb", "review-branch"]);
-        std::fs::write(&path, "branch\n").unwrap();
-        git(&repo, &["commit", "-qam", "branch work"]);
-        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["checkout", "main"]);
-        std::fs::write(&path, "base\n").unwrap();
-        git(&repo, &["commit", "-qam", "new conflicting base"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        f.db.execute(
-            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
-            (repo.to_string_lossy().into_owned(),),
-        )
-        .await
-        .unwrap();
-        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
-        f.db.execute_script(
-            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-               VALUES('issue-a','project-a',1,'I','active',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-               VALUES('exec-a','r','issue-a','project-a','running',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
-               VALUES('job-a','project-a','issue-a','exec-a','running','builder','builder','review-branch','main',1,1);"
-        ).await.unwrap();
-        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
-        let store =
-            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
-        let keys = captured_keys(&f, &jj, &store, &head, &original_base);
-        f.observe(&keys, true, "green-before-conflict");
-        let green = node_check_statuses(&f.orch, "job-a").await.unwrap();
-        assert_eq!(green[0].state, NodeCheckState::Passed);
-        let read = landing_check_read(&f.orch, "job-a").await;
-        assert_eq!(read.statuses.unwrap()[0].state, NodeCheckState::Passed);
-        assert_eq!(read.base_conflict, None);
-        assert_eq!(read.head, Some(("review-branch".to_string(), head.clone())));
-        for purpose in [PreparationPurpose::Check, PreparationPurpose::Run] {
-            let refusal = prepare_branch(
-                &f.orch,
-                PreparationRequest::new(
-                    "project-a",
-                    "review-branch",
-                    Some("job-a".into()),
-                    purpose,
-                ),
-            )
-            .await
-            .unwrap_err();
-            assert!(
-                matches!(refusal, PreparationRefusal::Conflict(_)),
-                "{refusal}"
-            );
-            assert_eq!(
-                cairn_vcs::resolve_coordinate(&store, "review-branch")
-                    .await
-                    .unwrap(),
-                head
-            );
-            let blocked = node_check_statuses(&f.orch, "job-a").await.unwrap();
-            let status = &blocked[0];
-            assert_eq!(status.state, NodeCheckState::Pending);
-            let annotation = format_status_annotation(status).unwrap();
-            for expected in [base.as_str(), "0291_shared.sql"] {
-                assert!(
-                    annotation.to_lowercase().contains(&expected.to_lowercase()),
-                    "{annotation}"
-                );
-            }
-            assert!(status.observation_id.is_none());
-            assert!(status.ran_at.is_none());
-            assert!(status.cached.is_none());
-            assert!(status.parser.is_none());
-            assert!(status.passed.is_none());
-            assert!(status.failed.is_none());
-            assert!(status.evidence.is_none());
-            assert!(status.failure_kind.is_none());
-            let read = landing_check_read(&f.orch, "job-a").await;
-            let diagnostic = current_base_conflict(&f.orch, "job-a").await;
-            assert!(diagnostic.is_some());
-            assert_eq!(read.base_conflict, diagnostic);
-            let read_status = &read.statuses.as_ref().unwrap()[0];
-            assert_eq!(read_status.state, NodeCheckState::Pending);
-            assert_eq!(
-                format_status_annotation(read_status),
-                format_status_annotation(status)
-            );
-            assert_eq!(read.head, Some(("review-branch".to_string(), head.clone())));
-        }
-        for (column, wrong) in [
-            ("observed_tip", original_base.as_str()),
-            ("destination_commit", original_base.as_str()),
-            ("target_branch", "different-base"),
-            ("store_path", "/different/store"),
-            ("outcome_kind", "conflict"),
-        ] {
-            let table = if matches!(column, "observed_tip" | "outcome_kind") {
-                "jj_reconcile_items"
-            } else {
-                "jj_reconcile_intents"
-            };
-            let original = if column == "observed_tip" {
-                head.as_str()
-            } else if column == "destination_commit" {
-                base.as_str()
-            } else if column == "target_branch" {
-                "main"
-            } else if column == "outcome_kind" {
-                "check_conflict"
-            } else {
-                store.to_str().unwrap()
-            };
-            f.db.execute(format!("UPDATE {table} SET {column}=?1"), (wrong,))
-                .await
-                .unwrap();
-            assert_eq!(
-                node_check_statuses(&f.orch, "job-a").await.unwrap(),
-                green,
-                "a different {column} must leave the green alone"
-            );
-            f.db.execute(format!("UPDATE {table} SET {column}=?1"), (original,))
-                .await
-                .unwrap();
-        }
-        let rows = current_verdict_rows(
-            f.db.clone(),
-            "project-a",
-            &f.checks,
-            Some(keys.keys()),
-            &HashMap::new(),
-        );
-        assert_eq!(rows.len(), 1, "the original green remains in history");
-        assert!(rows[0].row.passed);
-    }
-
-    #[tokio::test]
-    async fn an_own_checks_wait_follows_its_wave_through_its_own_open_turn() {
-        use crate::execution::checks_settlement::{ChecksTarget, Settlement};
-        use crate::runs::durable_suspend::{Condition, Record};
-        use crate::runs::owned_wait::{own_checks_condition, trigger};
-        let Some(bin) = jj_bin() else { return };
-        let mut f = Fixture::new("validate").await;
-        f.orch.jj_binary_path = bin.clone();
-        let yaml = "command: echo ok\nwhen: review\ntree: impact\nbaseRelative: true\nimpact: [input.txt]\nexecutor: {requiredToolchains: [bun]}\n";
-        f.checks = HashMap::from([("validate".into(), serde_yaml::from_str(yaml).unwrap())]);
-        let repo = f.root.path().join("repo");
-        std::fs::create_dir_all(repo.join(".cairn")).unwrap();
-        init_project(&repo);
-        let config = yaml
-            .lines()
-            .map(|line| format!("    {line}\n"))
-            .collect::<String>();
-        std::fs::write(
-            repo.join(".cairn/config.yaml"),
-            format!("checks:\n  validate:\n{config}"),
-        )
-        .unwrap();
-        std::fs::write(repo.join("input.txt"), "base").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "contract"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["checkout", "-qb", "review-branch"]);
-        std::fs::write(repo.join("input.txt"), "head").unwrap();
-        git(&repo, &["commit", "-qam", "the judged change"]);
-        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        f.db.execute(
-            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
-            (repo.to_string_lossy().into_owned(),),
-        )
-        .await
-        .unwrap();
-        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
-        f.db.execute_script(
-            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-               VALUES('issue-a','project-a',1,'I','active',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-               VALUES('exec-a','r','issue-a','project-a','running',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
-               VALUES('job-a','project-a','issue-a','exec-a','running','builder','builder','review-branch','main',1,1);
-             INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at)
-               VALUES ('session-a','job-a','open','handle-a',1,1);
-             INSERT INTO runs (id,issue_id,project_id,job_id,status,session_id,created_at,updated_at)
-               VALUES ('run-a','issue-a','project-a','job-a','live','session-a',1,1);
-             INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
-               VALUES ('turn-a','session-a','run-a','job-a',1,'running','initial',1,1);
-             UPDATE jobs SET current_session_id='session-a', current_turn_id='turn-a' WHERE id='job-a';",
-        ).await.unwrap();
-        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
-        let store =
-            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
-        let keys = captured_keys(&f, &jj, &store, &head, &base);
-        let target = ChecksTarget {
-            uri: "cairn://p/P/1/1/builder/checks".into(),
-            job_id: "job-a".into(),
-            label: "builder".into(),
-        };
-        let record = |condition: Condition| Record {
-            id: "wait-own".into(),
-            job_id: "job-a".into(),
-            run_id: "run-a".into(),
-            session_id: "session-a".into(),
-            turn_id: "turn-a".into(),
-            tool_use_id: "tool-a".into(),
-            condition,
-            deadline: None,
-            created: chrono::Utc::now().timestamp_millis(),
-        };
-
-        let Err(refusal) = own_checks_condition(&f.orch, target.clone(), None, None).await else {
-            panic!("a lane owed a verdict with no wave in flight must be refused");
-        };
-        assert!(
-            refusal.starts_with("Nothing is armed on your own check lanes yet: validate"),
-            "{refusal}"
-        );
-
-        f.orch.begin_write_checks("job-a");
-        let Ok((condition, ..)) = own_checks_condition(&f.orch, target.clone(), None, None).await
-        else {
-            panic!("a wave in flight arms the own wait");
-        };
-        assert!(matches!(condition, Condition::Checks { own: true, .. }));
-        let waiting =
-            cairn_common::task::spawn(trigger(f.orch.clone(), f.db.clone(), record(condition)));
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert!(!waiting.is_finished(), "the wave is still in flight");
-
-        f.observe(&keys, true, "review-pass");
-        f.orch.end_write_checks("job-a");
-        f.orch
-            .invalidate_node_check_status("job-a", "test-own-wait");
-        let live =
-            crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
-                .await
-                .unwrap();
-        assert!(matches!(live.settlement, Settlement::Moving(_)));
-        let answer = tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
-            .await
-            .expect("the own wait resolves once its wave lands")
-            .unwrap()
-            .unwrap();
-        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
-        assert_eq!(answer["verdict"], "passed", "{answer}");
-
-        let Ok((condition, ..)) = own_checks_condition(&f.orch, target.clone(), None, None).await
-        else {
-            panic!("every verdict in hand arms the own wait");
-        };
-        let answer = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            trigger(f.orch.clone(), f.db.clone(), record(condition)),
-        )
-        .await
-        .expect("with every verdict in hand the first poll answers")
-        .unwrap();
-        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
-        assert_eq!(answer["verdict"], "passed", "{answer}");
-
-        use crate::execution::checks_settlement::node_checks_settlement_for_waiter;
-        f.db.execute_script(
-            "INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,parent_job_id,created_at,updated_at)
-               VALUES('job-task','project-a','issue-a','exec-a','running','task','task','job-a',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,parent_job_id,created_at,updated_at)
-               VALUES('job-grand','project-a','issue-a','exec-a','running','grand','grand','job-task',1,1);",
-        )
-        .await
-        .unwrap();
-        let spawn = |id: &str, parent: &str, turn: &str, child: &str, background: bool| {
-            let packet: crate::models::DelegatedWorkPacket =
-                serde_json::from_value(serde_json::json!({
-                    "id": id,
-                    "parentJobId": parent,
-                    "parentTurnId": turn,
-                    "origin": "task_tool",
-                    "title": "Explore",
-                    "problemStatement": "x",
-                    "agentConfigId": "Explore",
-                    "ownership": { "cwd": "/tmp" },
-                    "outputContract": { "schemaType": "return" },
-                    "status": "running",
-                    "resultArtifactJobId": child,
-                    "background": background,
-                    "createdAt": 0
-                }))
-                .unwrap();
-            let db = f.db.clone();
-            async move {
-                cairn_workflow::delegated_packets::insert_db(&db, "exec-a", &packet)
-                    .await
-                    .unwrap();
-            }
-        };
-        spawn("pkt-task", "job-a", "turn-a", "job-task", false).await;
-        f.db.execute_script(
-            "INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at)
-               VALUES ('session-task','job-task','open','handle-task',1,1);
-             INSERT INTO turns (id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
-               VALUES ('turn-task','session-task','job-task',1,'running','initial',1,1);
-             UPDATE jobs SET current_session_id='session-task', current_turn_id='turn-task' WHERE id='job-task';",
-        )
-        .await
-        .unwrap();
-        let read = |waiter: &'static str| {
-            let orch = f.orch.clone();
-            async move {
-                orch.invalidate_node_check_status("job-a", "test-descendant-wait");
-                let (snapshot, parked) =
-                    node_checks_settlement_for_waiter(&orch, "job-a", None, waiter)
-                        .await
-                        .unwrap();
-                (snapshot.settlement.is_settled(), parked)
-            }
-        };
-        assert_eq!(
-            read("job-grand").await,
-            (false, false),
-            "the node is running"
-        );
-
-        f.db.execute(
-            "UPDATE turns SET state='yielded', yield_reason='permission' WHERE id='turn-a'",
-            (),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            read("job-grand").await,
-            (false, false),
-            "parked on an approval, the node resumes without its task"
-        );
-
-        f.db.execute(
-            "UPDATE turns SET yield_reason='dependency_wait' WHERE id='turn-a'",
-            (),
-        )
-        .await
-        .unwrap();
-        assert_eq!(read("job-task").await, (true, true), "parked on the task");
-        assert_eq!(
-            read("job-grand").await,
-            (false, false),
-            "the task is running, so it can return without its own task"
-        );
-        f.db.execute(
-            "UPDATE turns SET state='yielded', yield_reason='dependency_wait' WHERE id='turn-task'",
-            (),
-        )
-        .await
-        .unwrap();
-        spawn("pkt-grand-bg", "job-task", "turn-task", "job-grand", true).await;
-        assert_eq!(
-            read("job-grand").await,
-            (false, false),
-            "a background hop: the task returns without its grandchild"
-        );
-        spawn("pkt-grand", "job-task", "turn-task", "job-grand", false).await;
-        assert_eq!(
-            read("job-grand").await,
-            (true, true),
-            "every hop is a live blocking dependency"
-        );
-        assert_eq!(
-            read("job-a").await,
-            (false, false),
-            "the node is not parked on itself"
-        );
-        let stranger =
-            crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
-                .await
-                .unwrap();
-        assert!(
-            matches!(stranger.settlement, Settlement::Moving(_)),
-            "a waiter the node does not wait on still waits for its turn"
-        );
-        let descendant = Record {
-            id: "wait-descendant".into(),
-            job_id: "job-grand".into(),
-            ..record(Condition::Checks {
-                uri: target.uri.clone(),
-                job_id: "job-a".into(),
-                suite: Some("validate".into()),
-                own: false,
-            })
-        };
-        let answer = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            trigger(f.orch.clone(), f.db.clone(), descendant),
-        )
-        .await
-        .expect("the descendant's first poll answers")
-        .unwrap();
-        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
-        assert_eq!(answer["verdict"], "passed", "{answer}");
-        assert!(
-            answer["targetTurn"]
-                .as_str()
-                .is_some_and(|why| why.contains("parked on the sub-agent task")),
-            "{answer}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_same_key_manual_run_cannot_displace_the_write_verdict_at_its_head() {
-        let Some(bin) = jj_bin() else { return };
-        let mut f = Fixture::new("validate").await;
-        f.orch.jj_binary_path = bin.clone();
-        let yaml = "command: echo ok\nwhen: write\ntree: impact\nbaseRelative: true\nimpact: [input.txt]\nexecutor: {requiredToolchains: [bun]}\n";
-        f.checks = HashMap::from([("validate".into(), serde_yaml::from_str(yaml).unwrap())]);
-        let repo = f.root.path().join("repo");
-        std::fs::create_dir_all(repo.join(".cairn")).unwrap();
-        init_project(&repo);
-        let config = yaml
-            .lines()
-            .map(|line| format!("    {line}\n"))
-            .collect::<String>();
-        std::fs::write(
-            repo.join(".cairn/config.yaml"),
-            format!("checks:\n  validate:\n{config}"),
-        )
-        .unwrap();
-        std::fs::write(repo.join("input.txt"), "base").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "contract"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["checkout", "-qb", "review-branch"]);
-        std::fs::write(repo.join("input.txt"), "head").unwrap();
-        git(&repo, &["commit", "-qam", "the judged change"]);
-        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-
-        git(&repo, &["checkout", "-qb", "landing", &base]);
-        std::fs::write(repo.join("unrelated.txt"), "other change").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "the target advanced"]);
-        let target = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["cherry-pick", &head]);
-        let landed = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        f.db.execute(
-            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
-            (repo.to_string_lossy().into_owned(),),
-        )
-        .await
-        .unwrap();
-        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
-        f.db.execute_script(
-            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-               VALUES('issue-a','project-a',1,'I','active',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-               VALUES('exec-a','r','issue-a','project-a','running',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
-               VALUES('job-a','project-a','issue-a','exec-a','running','builder','builder','review-branch','main',1,1);",
-        ).await.unwrap();
-
-        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
-        let store =
-            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
-        let judged = captured_keys(&f, &jj, &store, &head, &base);
-        let carried = captured_keys(&f, &jj, &store, &landed, &target);
-        assert_eq!(judged.input_hashes, carried.input_hashes);
-        assert_ne!(judged.tree_hash, carried.tree_hash);
-        f.observe_at_cadence(&judged, true, "write-pass", "write");
-        for (passed, id) in [(true, "manual-pass"), (false, "manual-fail")] {
-            let expected = std::mem::replace(&mut f.tools, "rustc=foreign;bun=foreign".into());
-            f.observe_at_cadence(&carried, passed, id, "manual");
-            f.tools = expected;
-            let cached = f.db.query_one(
-                "SELECT source_observation_id FROM check_result_cache WHERE check_name='validate'",
-                (),
-                |row| row.text(0),
-            ).await.unwrap();
-            assert_eq!(cached, id);
-            f.orch
-                .invalidate_node_check_status("job-a", "test-same-key-overwrite");
-            let statuses = node_check_statuses_at_head(&f.orch, "job-a", &head)
-                .await
-                .unwrap();
-            let settlement =
-                crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
-                    .await
-                    .unwrap();
-            let snapshot = crate::merge_requests::lane_snapshot::lane_snapshot_for_test(
-                &f.orch, &f.db, "job-a", &head, &landed,
-            )
-            .await;
-            for projected in [&statuses, &settlement.statuses] {
-                assert_eq!(projected.len(), 1);
-                assert_eq!(projected[0].state, NodeCheckState::Passed);
-                assert_eq!(projected[0].observation_id.as_deref(), Some("write-pass"));
-            }
-            assert_eq!(snapshot["unverified"], serde_json::json!([]));
-            assert_eq!(snapshot["systematicChecks"][0]["state"], "passed");
-            assert_eq!(
-                snapshot["systematicChecks"][0]["observation"]["id"],
-                "write-pass"
-            );
-        }
-
-        let mut different_inputs = judged.clone();
-        different_inputs
-            .input_hashes
-            .insert("validate".into(), "another-key".into());
-        f.observe_at_cadence(&different_inputs, true, "different-key-pass", "write");
-        f.orch
-            .invalidate_node_check_status("job-a", "test-alias-key-mismatch");
-        let status = node_check_statuses_at_head(&f.orch, "job-a", &head)
-            .await
-            .unwrap();
-        assert_eq!(status[0].state, NodeCheckState::Pending);
-        assert!(status[0].observation_id.is_none());
-        let snapshot = crate::merge_requests::lane_snapshot::lane_snapshot_for_test(
-            &f.orch, &f.db, "job-a", &head, &landed,
-        )
-        .await;
-        assert_eq!(
-            snapshot["systematicChecks"][0]["noVerdict"]["reason"],
-            "neverRan"
-        );
-        assert_eq!(snapshot["unverified"], serde_json::json!(["validate"]));
-
-        f.observation_platform = "plan9".into();
-        f.observe_at_cadence(&judged, true, "foreign-platform-pass", "write");
-        for cache_present in [true, false] {
-            if !cache_present {
-                f.db.execute(
-                    "DELETE FROM check_result_cache WHERE source_observation_id='foreign-platform-pass'",
-                    (),
-                ).await.unwrap();
-            }
-            let status = node_check_statuses_at_head(&f.orch, "job-a", &head)
-                .await
-                .unwrap();
-            assert_eq!(status[0].state, NodeCheckState::Pending);
-            assert!(status[0].observation_id.is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn a_waiter_reads_the_planned_head_after_a_squash_landing_moved_the_branch() {
-        let Some(bin) = jj_bin() else { return };
-        let mut f = Fixture::new("lint-a").await;
-        f.orch.jj_binary_path = bin.clone();
-        let repo = f.root.path().join("repo");
-        for dir in [".cairn", "src", "docs"] {
-            std::fs::create_dir_all(repo.join(dir)).unwrap();
-        }
-        init_project(&repo);
-        let mut config = "checks:\n".to_string();
-        f.checks.clear();
-        for (name, impact) in [
-            ("lint-a", "src/**"),
-            ("tests-b", "src/**"),
-            ("docs-c", "docs/**"),
-        ] {
-            let yaml = format!(
-                "command: bun run {name}\nwhen: review\npolicy: advisory\nimpact: ['{impact}']\nexecutor: {{requiredToolchains: [bun]}}\n"
-            );
-            f.checks
-                .insert(name.into(), serde_yaml::from_str(&yaml).unwrap());
-            config.push_str(&format!("  {name}:\n"));
-            for line in yaml.lines() {
-                config.push_str(&format!("    {line}\n"));
-            }
-        }
-        std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
-        std::fs::write(repo.join("src/lib.txt"), "one").unwrap();
-        std::fs::write(repo.join("docs/guide.txt"), "guide").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "contract"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["checkout", "-qb", "review-branch"]);
-        std::fs::write(repo.join("src/lib.txt"), "two").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "the judged change"]);
-        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-
-        let recipe = serde_json::json!({
-            "recipe": {
-                "id": "r", "name": "Recipe", "description": null, "trigger": "manual",
-                "nodes": [{"id": "builder", "nodeType": "agent", "name": "Builder", "position": {"x": 0.0, "y": 0.0}}],
-                "edges": []
-            },
-            "agents": {}, "skills": {},
-            "triggerContext": {"issueId": "issue-a", "projectId": "project-a", "triggerType": "manual"},
-            "createdAt": 1
-        })
-        .to_string();
-        f.db.execute(
-            "UPDATE projects SET repo_path=?1 WHERE id='project-a'",
-            (repo.to_string_lossy().into_owned(),),
-        )
-        .await
-        .unwrap();
-        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
-        f.db.execute(
-            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-               VALUES('issue-a','project-a',1,'I','active',1,1)",
-            (),
-        )
-        .await
-        .unwrap();
-        f.db.execute(
-            "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,snapshot,started_at,seq)
-               VALUES('exec-a','r','issue-a','project-a','running',?1,1,1)",
-            (recipe,),
-        )
-        .await
-        .unwrap();
-        f.db.execute_script(
-            "INSERT INTO jobs(id,project_id,issue_id,execution_id,recipe_node_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
-               VALUES('job-a','project-a','issue-a','exec-a','builder','complete','builder','builder','review-branch','main',1,1);",
-        )
-        .await
-        .unwrap();
-
-        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
-        let store =
-            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
-        let judged = captured_keys(&f, &jj, &store, &head, &base);
-        let plan = WavePlan {
-            changed_paths: None,
-            base_lint: None,
-            capture: None,
-            governing_revision: None,
-            head: head.clone(),
-            base: base.clone(),
-            tree_hash: judged.tree_hash.clone(),
-            checks: f.checks.clone(),
-            applicable_names: HashSet::from(["lint-a".into(), "tests-b".into()]),
-            whole_suite_hashes: Default::default(),
-            input_hashes: judged.input_hashes.clone(),
-            expected_toolchain: judged.expected_toolchain.clone(),
-            unsupported: BTreeMap::new(),
-        };
-        f.db.execute(
-            "INSERT INTO turn_end_check_attempts(id,job_id,state,reason,sealed_commit,plan_json,created_at,updated_at)
-               VALUES('wave-1','job-a','completed','check wave completed',?1,?2,1,1)",
-            (head.clone(), serde_json::to_string(&plan).unwrap()),
-        )
-        .await
-        .unwrap();
-        f.name = "lint-a".into();
-        f.observe(&judged, true, "lint-a-pass");
-
-        git(&repo, &["checkout", "-q", "main"]);
-        git(&repo, &["merge", "-q", "--squash", "review-branch"]);
-        git(&repo, &["commit", "-qm", "squash of the judged change"]);
-        let landed = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["update-ref", "refs/heads/review-branch", &landed]);
-        cairn_core_base::jj::import_git(&jj, &store).unwrap();
-        assert_ne!(landed, head);
-        assert_eq!(
-            cairn_vcs::resolve_coordinate(&store, "review-branch")
-                .await
-                .unwrap(),
-            landed,
-            "the landing moved the node's branch"
-        );
-        f.orch.invalidate_node_check_status("job-a", "test-landing");
-
-        let snapshot =
-            crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
-                .await
-                .unwrap();
-        let state = |name: &str| {
-            snapshot
-                .statuses
-                .iter()
-                .find(|status| status.name == name)
-                .unwrap_or_else(|| panic!("{name} is a lane: {:?}", snapshot.statuses))
-                .state
-        };
-        assert_eq!(
-            state("lint-a"),
-            NodeCheckState::Passed,
-            "{:?}",
-            snapshot.lane_account(None).lines
-        );
-        assert_eq!(
-            state("tests-b"),
-            NodeCheckState::Pending,
-            "{:?}",
-            snapshot.lane_account(None).lines
-        );
-        assert_eq!(
-            state("docs-c"),
-            NodeCheckState::NotApplicable,
-            "{:?}",
-            snapshot.lane_account(None).lines
-        );
-        assert_eq!(
-            snapshot.verdict(),
-            "incomplete",
-            "{:?}",
-            snapshot.lane_account(None).lines
-        );
-    }
-
-    #[tokio::test]
-    async fn a_request_carried_heads_verdicts_survive_a_fast_forward_landing() {
-        let Some(bin) = jj_bin() else { return };
-        let mut f = Fixture::new("tests-a").await;
-        f.orch.jj_binary_path = bin.clone();
-        let repo = f.root.path().join("repo");
-        for dir in [".cairn", "src", "docs"] {
-            std::fs::create_dir_all(repo.join(dir)).unwrap();
-        }
-        init_project(&repo);
-        let mut config = "checks:\n".to_string();
-        f.checks.clear();
-        for (name, impact) in [
-            ("tests-a", "src/**"),
-            ("fmt-b", "src/**"),
-            ("docs-c", "docs/**"),
-        ] {
-            let yaml = format!(
-                "command: bun run {name}\nwhen: review\npolicy: advisory\nbaseRelative: true\nimpact: ['{impact}']\nexecutor: {{requiredToolchains: [bun]}}\n"
-            );
-            f.checks
-                .insert(name.into(), serde_yaml::from_str(&yaml).unwrap());
-            config.push_str(&format!("  {name}:\n"));
-            for line in yaml.lines() {
-                config.push_str(&format!("    {line}\n"));
-            }
-        }
-        std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
-        std::fs::write(repo.join("src/lib.txt"), "one").unwrap();
-        std::fs::write(repo.join("docs/guide.txt"), "guide").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "contract"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["checkout", "-qb", "review-branch"]);
-        std::fs::write(repo.join("src/lib.txt"), "two").unwrap();
-        git(&repo, &["commit", "-qam", "the carried change"]);
-        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        f.db.execute(
-            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
-            (repo.to_string_lossy().into_owned(),),
-        )
-        .await
-        .unwrap();
-        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
-        f.db.execute_script(
-            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-               VALUES('issue-a','project-a',1,'I','active',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-               VALUES('exec-a','r','issue-a','project-a','running',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
-               VALUES('job-a','project-a','issue-a','exec-a','complete','builder','builder','review-branch','main',1,1);",
-        ).await.unwrap();
-
-        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
-        let store =
-            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
-        let requested = captured_keys(&f, &jj, &store, &head, &base);
-        for (name, passed, id) in [
-            ("tests-a", false, "request-red"),
-            ("fmt-b", true, "request-green"),
-        ] {
-            f.name = name.into();
-            f.observe_at_cadence(&requested, passed, id, "manual");
-        }
-
-        git(&repo, &["update-ref", "refs/heads/main", &head]);
-        cairn_core_base::jj::import_git(&jj, &store).unwrap();
-
-        async fn read(
-            f: &Fixture,
-            head: &str,
-            reason: &'static str,
-        ) -> (
-            Vec<NodeCheckStatus>,
-            Vec<NodeCheckStatus>,
-            serde_json::Value,
-        ) {
-            f.orch.invalidate_node_check_status("job-a", reason);
-            let at_head = node_check_statuses_at_head(&f.orch, "job-a", head)
-                .await
-                .unwrap();
-            let settled =
-                crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
-                    .await
-                    .unwrap()
-                    .statuses;
-            let snapshot = crate::merge_requests::lane_snapshot::lane_snapshot_for_test(
-                &f.orch, &f.db, "job-a", head, head,
-            )
-            .await;
-            (at_head, settled, snapshot)
-        }
-        let lane = |statuses: &[NodeCheckStatus], name: &str| {
-            let status = statuses.iter().find(|status| status.name == name).unwrap();
-            (status.state, status.observation_id.clone())
-        };
-
-        let (at_head, _, snapshot) = read(&f, &head, "test-unprepared").await;
-        assert_eq!(lane(&at_head, "tests-a"), (NodeCheckState::Pending, None));
-        assert_ne!(lane(&at_head, "docs-c").0, NodeCheckState::NotApplicable);
-        assert_eq!(
-            snapshot["unverified"],
-            serde_json::json!(["docs-c", "fmt-b", "tests-a"]),
-            "with no recorded base the landed head is measured from itself"
-        );
-
-        f.db.execute(
-            "INSERT INTO branch_advance_acceptances(id,project_id,store_path,branch,head_before,head_after,base_branch,base_commit,captured_operation,dropped_commits_json,inherited_drops_json,status,created_at)
-               VALUES('carry-1','project-a','store','review-branch','earlier',?1,'main',?2,'op','[]','[]','accepted',1)",
-            (head.clone(), base.clone()),
-        )
-        .await
-        .unwrap();
-        let (at_head, settled, snapshot) = read(&f, &head, "test-prepared").await;
-        for statuses in [&at_head, &settled] {
-            assert_eq!(
-                lane(statuses, "tests-a"),
-                (NodeCheckState::Failed, Some("request-red".into()))
-            );
-            assert_eq!(
-                lane(statuses, "fmt-b"),
-                (NodeCheckState::Passed, Some("request-green".into()))
-            );
-            assert_eq!(lane(statuses, "docs-c").0, NodeCheckState::NotApplicable);
-        }
-        assert_eq!(snapshot["unverified"], serde_json::json!([]));
-        let lanes = snapshot["systematicChecks"].as_array().unwrap();
-        let at = |name: &str| lanes.iter().find(|lane| lane["name"] == name).unwrap();
-        assert_eq!(at("tests-a")["state"], "failed");
-        assert_eq!(at("tests-a")["observation"]["id"], "request-red");
-        assert_eq!(at("fmt-b")["state"], "passed");
-        assert_eq!(at("fmt-b")["observation"]["id"], "request-green");
-        assert_eq!(at("docs-c")["state"], "notApplicable");
-    }
-
-    #[tokio::test]
-    async fn a_recorded_plan_reads_a_whole_suite_green_for_its_scoped_lane() {
-        let mut f = Fixture::new("tests-a").await;
-        f.results_json = r#"{"parser":"vitest","complete":true,"selection":"full","passed":2,"failed":0,"skipped":0,"failures":[]}"#.into();
-        let keys = |input: &str| OwnedHeadVerdictKeys {
-            base_lint: None,
-            tree_hash: "tree-h".into(),
-            input_hashes: HashMap::from([("tests-a".to_string(), input.to_string())]),
-            job_id: "job-a".into(),
-            commit_sha: "head-h".into(),
-            base_commit: Some("base".into()),
-            earlier_builds: Vec::new(),
-            governing_revision: ConfigRevision::InTreeCommit("head-h".into()),
-            expected_toolchain: f.tools.clone(),
-        };
-        f.observe_at_cadence(&keys("ih-full"), true, "request-full", "manual");
-        let recorded = |whole_suite_hashes: HashMap<String, String>| {
-            let plan = WavePlan {
-                head: "head-h".into(),
-                governing_revision: Some(ConfigRevision::InTreeCommit("head-h".into())),
-                base: "base".into(),
-                tree_hash: "tree-h".into(),
-                checks: f.checks.clone(),
-                applicable_names: HashSet::from(["tests-a".to_string()]),
-                input_hashes: HashMap::from([("tests-a".to_string(), "ih-scoped".to_string())]),
-                whole_suite_hashes,
-                expected_toolchain: f.tools.clone(),
-                unsupported: BTreeMap::new(),
-                capture: None,
-                base_lint: None,
-                changed_paths: None,
-            };
-            Arc::new(
-                serde_json::from_str::<WavePlan>(&serde_json::to_string(&plan).unwrap()).unwrap(),
-            )
-        };
-        let db = &f.db;
-        let read = |plan: Arc<WavePlan>| async move {
-            plan_verdict_rows(db, "project-a", "job-a", &plan)
-                .await
-                .into_iter()
-                .map(|lane| (lane.row.input_hash, lane.row.passed))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            read(recorded(HashMap::from([(
-                "tests-a".to_string(),
-                "ih-full".to_string()
-            )])))
-            .await,
-            vec![("ih-full".to_string(), true)]
-        );
-        assert!(
-            read(recorded(HashMap::new())).await.is_empty(),
-            "a plan recorded without whole-suite keys reads only its lane keys"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_carried_heads_whole_suite_green_answers_its_scoped_lane() {
-        let Some(bin) = jj_bin() else { return };
-        let mut f = Fixture::new("tests-a").await;
-        f.orch.jj_binary_path = bin.clone();
-        let repo = f.root.path().join("repo");
-        for dir in [".cairn", "src"] {
-            std::fs::create_dir_all(repo.join(dir)).unwrap();
-        }
-        init_project(&repo);
-        let yaml = "command: bun run tests-a:scoped\nfullCommand: bun run tests-a\nwhen: review\npolicy: advisory\nbaseRelative: true\nimpact: ['src/**']\nexecutor: {requiredToolchains: [bun]}\n";
-        f.checks = HashMap::from([("tests-a".into(), serde_yaml::from_str(yaml).unwrap())]);
-        let mut config = "checks:\n  tests-a:\n".to_string();
-        for line in yaml.lines() {
-            config.push_str(&format!("    {line}\n"));
-        }
-        std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
-        std::fs::write(repo.join("src/lib.txt"), "one").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "contract"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["checkout", "-qb", "review-branch"]);
-        std::fs::write(repo.join("src/lib.txt"), "two").unwrap();
-        git(&repo, &["commit", "-qam", "the carried change"]);
-        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        f.db.execute(
-            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
-            (repo.to_string_lossy().into_owned(),),
-        )
-        .await
-        .unwrap();
-        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
-        f.db.execute_script(
-            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-               VALUES('issue-a','project-a',1,'I','active',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-               VALUES('exec-a','r','issue-a','project-a','running',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
-               VALUES('job-a','project-a','issue-a','exec-a','complete','builder','builder','review-branch','main',1,1);",
-        ).await.unwrap();
-        f.db.execute(
-            "INSERT INTO branch_advance_acceptances(id,project_id,store_path,branch,head_before,head_after,base_branch,base_commit,captured_operation,dropped_commits_json,inherited_drops_json,status,created_at)
-               VALUES('carry-1','project-a','store','review-branch','earlier',?1,'main',?2,'op','[]','[]','accepted',1)",
-            (head.clone(), base.clone()),
-        )
-        .await
-        .unwrap();
-
-        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
-        let store =
-            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
-        let lane = captured_keys(&f, &jj, &store, &head, &base);
-        let whole_suite = captured_whole_suite_keys(&f, &jj, &store, &head, &base);
-        assert_ne!(
-            lane.input_hashes["tests-a"], whole_suite.input_hashes["tests-a"],
-            "the whole suite and the scoped lane are different evaluations"
-        );
-
-        async fn read(
-            f: &Fixture,
-            head: &str,
-            reason: &'static str,
-        ) -> (
-            Option<(NodeCheckState, Option<String>)>,
-            Option<(NodeCheckState, Option<String>)>,
-            serde_json::Value,
-        ) {
-            f.orch.invalidate_node_check_status("job-a", reason);
-            let lane = |statuses: Vec<NodeCheckStatus>| {
-                statuses
-                    .into_iter()
-                    .find(|status| status.name == "tests-a")
-                    .map(|status| (status.state, status.observation_id))
-            };
-            let at_head = node_check_statuses_at_head(&f.orch, "job-a", head)
-                .await
-                .unwrap();
-            let settled =
-                crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
-                    .await
-                    .unwrap()
-                    .statuses;
-            let snapshot = crate::merge_requests::lane_snapshot::lane_snapshot_for_test(
-                &f.orch, &f.db, "job-a", head, head,
-            )
-            .await;
-            (lane(at_head), lane(settled), snapshot)
-        }
-
-        f.results_json = r#"{"parser":"vitest","complete":true,"selection":"full","passed":0,"failed":3,"skipped":0,"failures":[]}"#.into();
-        f.observe_at_cadence(&whole_suite, false, "request-full-red", "manual");
-        let (at_head, settled, snapshot) = read(&f, &head, "test-full-red").await;
-        for state in [at_head, settled] {
-            let (state, observation) = state.unwrap();
-            assert_ne!(state, NodeCheckState::Failed);
-            assert_ne!(state, NodeCheckState::Passed);
-            assert_eq!(observation, None);
-        }
-        assert_eq!(snapshot["unverified"], serde_json::json!(["tests-a"]));
-
-        f.results_json = r#"{"parser":"vitest","complete":true,"selection":"full","passed":3,"failed":0,"skipped":0,"failures":[]}"#.into();
-        f.observe_at_cadence(&whole_suite, true, "request-full", "manual");
-        let (at_head, settled, snapshot) = read(&f, &head, "test-full-green").await;
-        for state in [at_head, settled] {
-            assert_eq!(
-                state,
-                Some((NodeCheckState::Passed, Some("request-full".into())))
-            );
-        }
-        assert_eq!(snapshot["unverified"], serde_json::json!([]));
-        let lanes = snapshot["systematicChecks"].as_array().unwrap();
-        let tests_a = lanes.iter().find(|lane| lane["name"] == "tests-a").unwrap();
-        assert_eq!(tests_a["state"], "passed");
-        assert_eq!(tests_a["observation"]["id"], "request-full");
-        assert!(tests_a
-            .get("noVerdict")
-            .is_none_or(serde_json::Value::is_null));
-
-        f.results_json = r#"{"parser":"vitest","complete":true,"selection":"filtered","passed":2,"failed":1,"skipped":0,"failures":[]}"#.into();
-        f.observe_at_cadence(&lane, false, "lane-red", "review");
-        let (at_head, _, _) = read(&f, &head, "test-own-red").await;
-        assert_eq!(
-            at_head,
-            Some((NodeCheckState::Failed, Some("lane-red".into()))),
-            "the lane's own answer is never displaced by the whole suite's"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_retired_reading_lists_only_the_lanes_its_last_wave_planned() {
-        let Some(bin) = jj_bin() else { return };
-        let config = "checks:\n\
-            \x20 rust-lint:\n    command: bun run check:rust\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: advisory\n    impact: ['src-tauri/**/*.rs']\n\
-            \x20 rust-fmt:\n    command: bun run fmt:check\n    executor: {requiredToolchains: [bun]}\n    when: write\n    policy: advisory\n    impact: ['src-tauri/**/*.rs']\n\
-            \x20 docs-lint:\n    command: bun run docs:lint\n    executor: {requiredToolchains: [bun]}\n    when: write\n    policy: advisory\n    impact: ['docs/**']\n\
-            \x20 docs-fmt:\n    command: bun run docs:fmt\n    executor: {requiredToolchains: [bun]}\n    when: write\n    policy: advisory\n    impact: ['docs/**']\n";
-        let mut f = Fixture::new("rust-lint").await;
-        f.orch.jj_binary_path = bin.clone();
-        f.checks = crate::config::project_settings::parse_project_settings(config)
-            .unwrap()
-            .0
-            .checks
-            .unwrap();
-
-        let repo = f.root.path().join("repo");
-        for dir in [".cairn", "src-tauri/core", "docs"] {
-            std::fs::create_dir_all(repo.join(dir)).unwrap();
-        }
-        init_project(&repo);
-        std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
-        std::fs::write(repo.join("src-tauri/core/lib.rs"), "fn one() {}\n").unwrap();
-        std::fs::write(repo.join("docs/guide.md"), "guide\n").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "contract"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["checkout", "-qb", "review-branch"]);
-        std::fs::write(repo.join("src-tauri/core/lib.rs"), "fn two() {}\n").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "the judged change"]);
-        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-
-        f.db.execute(
-            "UPDATE projects SET repo_path=?1 WHERE id='project-a'",
-            (repo.to_string_lossy().into_owned(),),
-        )
-        .await
-        .unwrap();
-        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
-        f.db.execute_script(
-            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-               VALUES('issue-a','project-a',1,'I','merged',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,snapshot,started_at,seq)
-               VALUES('exec-a','r','issue-a','project-a','completed','{}',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,execution_id,recipe_node_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
-               VALUES('job-a','project-a','issue-a','exec-a','builder','complete','builder','builder','review-branch','main',1,1);",
-        )
-        .await
-        .unwrap();
-
-        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
-        let store =
-            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
-        let judged = captured_keys(&f, &jj, &store, &head, &base);
-        let plan = WavePlan {
-            changed_paths: None,
-            base_lint: None,
-            capture: None,
-            governing_revision: None,
-            head: head.clone(),
-            base: base.clone(),
-            tree_hash: judged.tree_hash.clone(),
-            checks: f.checks.clone(),
-            applicable_names: HashSet::from(["rust-lint".into(), "rust-fmt".into()]),
-            whole_suite_hashes: Default::default(),
-            input_hashes: judged.input_hashes.clone(),
-            expected_toolchain: judged.expected_toolchain.clone(),
-            unsupported: BTreeMap::new(),
-        };
-        f.db.execute(
-            "INSERT INTO turn_end_check_attempts(id,job_id,state,reason,sealed_commit,plan_json,created_at,updated_at)
-               VALUES('wave-1','job-a','failed','the issue resolved',?1,?2,1,1)",
-            (head.clone(), serde_json::to_string(&plan).unwrap()),
-        )
-        .await
-        .unwrap();
-        f.observe(&judged, true, "rust-lint-pass");
-        f.name = "docs-fmt".into();
-        f.observe(&judged, false, "docs-fmt-fail");
-
-        git(&repo, &["checkout", "-q", "main"]);
-        std::fs::write(
-            repo.join(".cairn/config.yaml"),
-            "checks:\n  new-lane:\n    command: true\n    when: write\n",
-        )
-        .unwrap();
-        git(&repo, &["commit", "-qam", "later config"]);
-
-        let mut stale = test_status(
-            "rust-fmt",
-            "advisory",
-            "write",
-            NodeCheckState::NotApplicable,
-        );
-        stale.job_id = "job-a".to_string();
-        f.orch
-            .node_check_status_cache
-            .get_or_compute("job-a", || async { Some(vec![stale.clone()]) })
-            .await
-            .unwrap();
-
-        let statuses = node_check_statuses(&f.orch, "job-a")
-            .await
-            .expect("a retired node with a recorded plan has lanes");
-        let lanes: Vec<(&str, NodeCheckState)> = statuses
-            .iter()
-            .map(|status| (status.name.as_str(), status.state))
-            .collect();
-        assert_eq!(
-            lanes,
-            [
-                ("docs-fmt", NodeCheckState::Failed),
-                ("rust-fmt", NodeCheckState::Pending),
-                ("rust-lint", NodeCheckState::Passed),
-            ],
-            "the planned lanes and every recorded verdict, nothing else"
-        );
-
-        let page = crate::execution::checks_turn_end::render_turn_end_checks_section(
-            &f.orch,
-            "job-a",
-            crate::execution::checks_turn_end::PlacementDetail::Full,
-        )
-        .await
-        .unwrap();
-        assert!(
-            page.contains("rust-fmt: no verdict recorded at this head"),
-            "{page}"
-        );
-        assert!(page.contains("docs-fmt"), "{page}");
-
-        let snapshot =
-            crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
-                .await
-                .unwrap();
-        let wake = crate::orchestrator::wakes::format_checks_settled_message(
-            "builder",
-            "cairn://p/p/1/1/builder/checks",
-            &snapshot,
-        );
-        assert!(
-            wake.starts_with(
-                "[Checks merged before settlement] `builder` \u{2014} failed \
-                 (1 passed, 1 failed, 1 no verdict)."
-            ),
-            "{wake}"
-        );
-        assert!(
-            wake.contains("- rust-fmt [no verdict recorded at this head]"),
-            "{wake}"
-        );
-        assert!(wake.contains("- docs-fmt [failed]"), "{wake}");
-        assert!(
-            wake.contains("These lanes had no verdict: rust-fmt."),
-            "{wake}"
-        );
-        for text in [&page, &wake] {
-            for absent in ["docs-lint", "new-lane", "not applicable"] {
-                assert!(!text.contains(absent), "{absent} in:\n{text}");
-            }
-        }
-    }
-
-    const RANGE_CONFIG: &str = "checks:\n  migrations:\n    command: bun run check:migrations\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: gate\n    baseRelative: true\n    impact: [src-tauri/**]\n  lint:\n    command: bun run check:lint\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: advisory\n    impact: [src/**]\n  rust-lint:\n    command: bun run check:rust\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: advisory\n    impact: [src-tauri/**]\n";
-
-    struct RangeFixture {
-        f: Fixture,
-        repo: std::path::PathBuf,
-        store: std::path::PathBuf,
-        jj: cairn_core_base::jj::JjEnv,
-        head: String,
-        base: String,
-    }
-
-    async fn range_fixture(config_on_base: bool) -> Option<RangeFixture> {
-        let bin = jj_bin()?;
-        let mut f = Fixture::new("migrations").await;
-        f.orch.jj_binary_path = bin.clone();
-        f.checks = crate::config::project_settings::parse_project_settings(RANGE_CONFIG)
-            .unwrap()
-            .0
-            .checks
-            .unwrap();
-        let repo = f.root.path().join("repo");
-        for dir in [".cairn", "src-tauri/turso_migrations", "src"] {
-            std::fs::create_dir_all(repo.join(dir)).unwrap();
-        }
-        init_project(&repo);
-        let sql = repo.join("src-tauri/turso_migrations/0291_shared.sql");
-        std::fs::write(&sql, "original\n").unwrap();
-        std::fs::write(repo.join("src/app.ts"), "export {};\n").unwrap();
-        if config_on_base {
-            std::fs::write(repo.join(".cairn/config.yaml"), RANGE_CONFIG).unwrap();
-        }
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "base"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["checkout", "-qb", "review-branch"]);
-        std::fs::write(repo.join(".cairn/config.yaml"), RANGE_CONFIG).unwrap();
-        std::fs::write(&sql, "branch\n").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-qm", "branch work"]);
-        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        f.db.execute(
-            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
-            (repo.to_string_lossy().into_owned(),),
-        )
-        .await
-        .unwrap();
-        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
-        f.db.execute_script(
-            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-               VALUES('issue-a','project-a',1,'I','active',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-               VALUES('exec-a','r','issue-a','project-a','running',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
-               VALUES('job-a','project-a','issue-a','exec-a','running','builder','builder','review-branch','main',1,1);",
-        )
-        .await
-        .unwrap();
-        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
-        cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
-        let store = cairn_core_base::jj::project_store_dir(&f.orch.config_dir, &repo);
-        Some(RangeFixture {
-            f,
-            repo,
-            store,
-            jj,
-            head,
-            base,
-        })
-    }
-
-    #[tokio::test]
-    async fn an_unchanged_range_derives_its_keys_once_across_invalidations() {
-        let Some(RangeFixture { f, store, .. }) = range_fixture(true).await else {
-            return;
-        };
-        let first = node_check_statuses(&f.orch, "job-a").await.unwrap();
-        let reads = cairn_core_base::jj::repository_reads(&store);
-        assert!(reads > 0, "the first read derives the range from the store");
-        for round in 0..5 {
-            f.orch.invalidate_project_check_results("project-a");
-            let again = node_check_statuses(&f.orch, "job-a").await.unwrap();
-            assert_eq!(again, first, "round {round}");
-            assert_eq!(
-                cairn_core_base::jj::repository_reads(&store),
-                reads,
-                "round {round} re-derived an unchanged range from the store"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_new_verdict_at_an_unchanged_range_shows_without_rederiving() {
-        let Some(RangeFixture {
-            f,
-            store,
-            jj,
-            head,
-            base,
-            ..
-        }) = range_fixture(true).await
-        else {
-            return;
-        };
-        let keys = captured_keys(&f, &jj, &store, &head, &base);
-        let lane = |statuses: &[NodeCheckStatus]| {
-            statuses
-                .iter()
-                .find(|status| status.name == "migrations")
-                .unwrap()
-                .state
-        };
-        let warm = node_check_statuses(&f.orch, "job-a").await.unwrap();
-        assert_eq!(lane(&warm), NodeCheckState::Pending);
-        let reads = cairn_core_base::jj::repository_reads(&store);
-
-        f.observe(&keys, true, "migrations-pass");
-        f.orch.invalidate_project_check_results("project-a");
-        let answered = node_check_statuses(&f.orch, "job-a").await.unwrap();
-        assert_eq!(lane(&answered), NodeCheckState::Passed);
-        assert_eq!(cairn_core_base::jj::repository_reads(&store), reads);
-    }
-
-    #[tokio::test]
-    async fn a_recorded_verdict_shows_while_a_wave_holds_the_node_without_a_plan() {
-        for turn_end in [false, true] {
-            let Some(RangeFixture {
-                f,
-                store,
-                jj,
-                head,
-                base,
-                ..
-            }) = range_fixture(true).await
-            else {
-                return;
-            };
-            let keys = captured_keys(&f, &jj, &store, &head, &base);
-            let lane = |statuses: &[NodeCheckStatus]| {
-                statuses
-                    .iter()
-                    .find(|status| status.name == "migrations")
-                    .unwrap()
-                    .clone()
-            };
-            let slot = if turn_end {
-                Some(f.orch.try_begin_turn_end_checks("job-a", "wave-1").unwrap())
-            } else {
-                f.orch.begin_write_checks("job-a");
-                None
-            };
-            assert!(f.orch.turn_end_check_runtime_status("job-a").is_none());
-
-            let waiting = node_check_statuses(&f.orch, "job-a").await.unwrap();
-            assert_eq!(lane(&waiting).state, NodeCheckState::Pending, "{turn_end}");
-
-            f.observe(&keys, true, "migrations-pass");
-            f.orch.invalidate_project_check_results("project-a");
-            let answered = lane(&node_check_statuses(&f.orch, "job-a").await.unwrap());
-            assert_eq!(answered.state, NodeCheckState::Passed, "{turn_end}");
-            assert_eq!(
-                answered.observation_id.as_deref(),
-                Some("migrations-pass"),
-                "{turn_end}"
-            );
-
-            match slot {
-                Some(slot) => drop(slot),
-                None => f.orch.end_write_checks("job-a"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_landed_base_set_rejudges_lint_lanes_and_only_a_moved_head_rederives() {
-        let Some(RangeFixture {
-            f,
-            repo,
-            store,
-            jj,
-            base,
-            ..
-        }) = range_fixture(true).await
-        else {
-            return;
-        };
-        let cache = &f.orch.node_check_status_cache;
-        let read = || async {
-            f.orch.invalidate_project_check_results("project-a");
-            let statuses = node_check_statuses(&f.orch, "job-a").await.unwrap();
-            (statuses, cairn_core_base::jj::repository_reads(&store))
-        };
-        let state = |statuses: &[NodeCheckStatus], name: &str| {
-            statuses
-                .iter()
-                .find(|status| status.name == name)
-                .unwrap()
-                .state
-        };
-        let (_, warm) = read().await;
-        let [first] = cache.remembered_ranges().try_into().unwrap();
-        let tree = first.tree_hash.clone().unwrap();
-
-        let lanes = [
-            (
-                "lint",
-                "eslint",
-                "eslint|rule|src/app.ts|message",
-                "eslint|rule|src-tauri/turso_migrations/0291_shared.sql|message",
-            ),
-            (
-                "rust-lint",
-                "rust-lint",
-                "clippy|rule|src-tauri/a.rs|message",
-                "clippy|rule|src-tauri/turso_migrations/0291_shared.sql|message",
-            ),
-        ];
-        let lane = |statuses: &[NodeCheckStatus], name: &str| {
-            statuses
-                .iter()
-                .find(|status| status.name == name)
-                .unwrap()
-                .clone()
-        };
-        let insert = |check: &str,
-                      input_hash: &str,
-                      tree_hash: &str,
-                      document: serde_json::Value| {
-            let db = f.db.clone();
-            let (check, input_hash, tree_hash) = (
-                check.to_string(),
-                input_hash.to_string(),
-                tree_hash.to_string(),
-            );
-            async move {
-                db.execute(
-                    "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name,
-                             exit_code, passed, output_tail, duration_ms, ran_at, target_results_json,
-                             verdict_platform)
-                         VALUES ('project-a', ?1, ?2, ?3, 0, 1, '', 1, 1, ?4, ?5)",
-                    (
-                        tree_hash,
-                        input_hash,
-                        check,
-                        document.to_string(),
-                        crate::execution::check_identity::gating_platform().to_string(),
-                    ),
-                )
-                .await
-                .unwrap();
-            }
-        };
-        for (name, parser, finding, in_diff) in lanes {
-            insert(
-                name,
-                &first.input_hashes[name],
-                &tree,
-                serde_json::json!({
-                    "schemaVersion": 1, "parser": parser, "complete": true, "selection": "unknown",
-                    "passed": 0, "failed": 0, "skipped": 0, "failures": [],
-                    "unverified": "no baseline for main",
-                    "lintFindings": { "tree": [finding, in_diff], "baseline": {
-                        "base": "main", "commit": base, "tree": "base-tree",
-                        "inputHash": format!("base-{name}"), "missing": "no recorded finding set"
-                    } }
-                }),
-            )
-            .await;
-        }
-        let (unjudged, reads) = read().await;
-        assert_eq!(reads, warm);
-        for (name, ..) in lanes {
-            assert_eq!(state(&unjudged, name), NodeCheckState::Unverified, "{name}");
-            let findings = lane(&unjudged, name).lint_findings.expect(name);
-            assert_eq!(
-                (findings.total, findings.in_branch_diff),
-                (2, Some(1)),
-                "{name}"
-            );
-            assert!(findings.shown[0].in_branch_diff, "{name}");
-            assert_eq!(
-                findings.shown[0].file,
-                "src-tauri/turso_migrations/0291_shared.sql"
-            );
-            assert!(!findings.shown[1].in_branch_diff, "{name}");
-        }
-
-        for (name, parser, finding, in_diff) in lanes {
-            let set: &[&str] = if name == "lint" {
-                &[finding, in_diff]
-            } else {
-                &[in_diff]
-            };
-            insert(
-                name,
-                &format!("base-{name}"),
-                "base-tree",
-                serde_json::json!({
-                    "schemaVersion": 1, "parser": parser, "complete": true, "selection": "unknown",
-                    "passed": 0, "failed": 0, "skipped": 0, "failures": [],
-                    "lintFindings": { "tree": set }
-                }),
-            )
-            .await;
-        }
-        let (judged, landed) = read().await;
-        assert_eq!(state(&judged, "lint"), NodeCheckState::Passed);
-        assert_eq!(state(&judged, "rust-lint"), NodeCheckState::Failed);
-        let rust_lint = judged
-            .iter()
-            .find(|status| status.name == "rust-lint")
-            .unwrap();
-        assert_eq!(rust_lint.failure_names, ["src-tauri/a.rs rule"]);
-        for (name, ..) in lanes {
-            assert_eq!(
-                lane(&judged, name).lint_findings,
-                None,
-                "{name}: a judged lane lists nothing beneath its verdict"
-            );
-        }
-        assert_eq!(
-            crate::execution::checks::requests::projected_seat_reason_for_test(rust_lint.clone()),
-            "verdict-on-head",
-            "a newly judged lint result does not need a promoted repair"
-        );
-        for (name, ..) in lanes {
-            let stored: (i64, String) =
-                f.db.query_one(
-                    "SELECT passed, target_results_json FROM check_result_cache
-                      WHERE check_name = ?1 AND input_hash = ?2",
-                    (name.to_string(), first.input_hashes[name].clone()),
-                    |row| Ok((row.i64(0)?, row.text(1)?)),
-                )
-                .await
-                .unwrap();
-            assert_eq!(stored.0, 1, "{name}: stored verdict unchanged");
-            assert!(
-                stored.1.contains("no baseline for main"),
-                "{name}: stored result unchanged: {}",
-                stored.1
-            );
-        }
-        assert_eq!(landed, warm, "a landed set re-derives nothing");
-        let [kept] = cache.remembered_ranges().try_into().unwrap();
-        assert_eq!(kept.input_hashes, first.input_hashes, "and moves no key");
-
-        std::fs::write(
-            repo.join("src-tauri/turso_migrations/0291_shared.sql"),
-            "moved\n",
-        )
-        .unwrap();
-        git(&repo, &["commit", "-qam", "more branch work"]);
-        cairn_core_base::jj::import_git(&jj, &store).unwrap();
-        let (_, moved) = read().await;
-        assert!(moved > landed, "a moved head re-derives its keys");
-        let trees: HashSet<_> = cache
-            .remembered_ranges()
-            .iter()
-            .map(|keys| keys.tree_hash.clone().unwrap())
-            .collect();
-        assert_eq!(trees.len(), 2, "the moved head is keyed by its own tree");
-        assert_eq!(read().await.1, moved, "and only once");
-    }
-
-    #[tokio::test]
-    async fn a_running_waves_finished_lint_lane_tags_its_branch_diff_findings() {
-        let Some(RangeFixture {
-            f,
-            store,
-            head,
-            base,
-            ..
-        }) = range_fixture(true).await
-        else {
-            return;
-        };
-        node_check_statuses(&f.orch, "job-a").await.unwrap();
-        let [keys] = f
-            .orch
-            .node_check_status_cache
-            .remembered_ranges()
-            .try_into()
-            .unwrap();
-        let in_diff = "src-tauri/z.rs";
-        let plan = Arc::new(WavePlan {
-            head: head.clone(),
-            governing_revision: None,
-            base: base.clone(),
-            tree_hash: keys.tree_hash.clone().unwrap(),
-            checks: f.checks.clone(),
-            applicable_names: f.checks.keys().cloned().collect(),
-            whole_suite_hashes: Default::default(),
-            input_hashes: keys.input_hashes.clone(),
-            expected_toolchain: f.tools.clone(),
-            unsupported: BTreeMap::new(),
-            capture: None,
-            changed_paths: Some(BTreeSet::from([in_diff.to_string()])),
-            base_lint: None,
-        });
-        let slot = f.orch.try_begin_turn_end_checks("job-a", "wave-1").unwrap();
-        slot.cancel().set_runtime_status("wave-1", plan.clone());
-        f.db.execute(
-            "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name,
-                     exit_code, passed, output_tail, duration_ms, ran_at, target_results_json,
-                     verdict_platform)
-                 VALUES ('project-a', ?1, ?2, 'rust-lint', 0, 1, '', 1, 1, ?3, ?4)",
-            (
-                plan.tree_hash.clone(),
-                plan.input_hashes["rust-lint"].clone(),
-                serde_json::json!({
-                    "schemaVersion": 1, "parser": "rust-lint", "complete": true,
-                    "selection": "unknown", "passed": 0, "failed": 0, "skipped": 0,
-                    "failures": [], "unverified": "no baseline for main",
-                    "lintFindings": { "tree": [
-                        "clippy|a_rule|src-tauri/a.rs|message",
-                        format!("clippy|z_rule|{in_diff}|message"),
-                    ] }
-                })
-                .to_string(),
-                crate::execution::check_identity::gating_platform().to_string(),
-            ),
-        )
-        .await
-        .unwrap();
-        let reads = cairn_core_base::jj::repository_reads(&store);
-        f.orch.invalidate_project_check_results("project-a");
-        let statuses = node_check_statuses(&f.orch, "job-a").await.unwrap();
-        let rust_lint = statuses
-            .iter()
-            .find(|status| status.name == "rust-lint")
-            .unwrap();
-        assert_eq!(rust_lint.state, NodeCheckState::Unverified);
-        let findings = rust_lint.lint_findings.as_ref().unwrap();
-        assert_eq!(findings.in_branch_diff, Some(1));
-        assert_eq!(findings.shown[0].file, in_diff);
-        assert!(findings.shown[0].in_branch_diff);
-        assert!(
-            statuses.iter().any(|status| matches!(
-                status.state,
-                NodeCheckState::Pending | NodeCheckState::Running
-            )),
-            "the wave's other lanes are still to come: {statuses:#?}"
-        );
-        assert_eq!(cairn_core_base::jj::repository_reads(&store), reads);
-        drop(slot);
-    }
-
-    #[tokio::test]
-    async fn an_incomplete_derivation_is_not_remembered() {
-        let Some(RangeFixture { f, store, .. }) = range_fixture(false).await else {
-            return;
-        };
-        node_check_statuses(&f.orch, "job-a").await.unwrap();
-        let first = cairn_core_base::jj::repository_reads(&store);
-        f.orch.invalidate_project_check_results("project-a");
-        node_check_statuses(&f.orch, "job-a").await.unwrap();
-        assert!(cairn_core_base::jj::repository_reads(&store) > first);
-        assert!(f
-            .orch
-            .node_check_status_cache
-            .remembered_ranges()
-            .is_empty());
-    }
-}
-
-#[cfg(test)]
-mod capture_provenance_tests {
-    use super::*;
-    use crate::execution::checks::CheckCapture;
-
-    fn plan() -> WavePlan {
-        WavePlan {
-            changed_paths: None,
-            base_lint: None,
-            head: "judged-original-head".into(),
-            governing_revision: None,
-            tree_hash: "original-logical-hash".into(),
-            base: "original-fork".into(),
-            checks: HashMap::new(),
-            applicable_names: HashSet::new(),
-            whole_suite_hashes: Default::default(),
-            input_hashes: HashMap::new(),
-            expected_toolchain: String::new(),
-            unsupported: BTreeMap::new(),
-            capture: Some(CheckCapture {
-                authority: "managed".into(),
-                authenticated_authority: None,
-                revision: "managed-branch".into(),
-                head_before: Some("before-preparation".into()),
-                head_after: "judged-original-head".into(),
-                git_tree: Some("actual-git-tree-object".into()),
-                base_branch: Some("integration-target".into()),
-                base_commit: Some("exact-target-commit".into()),
-                advanced: true,
-                attempts: Some(2),
-                warnings: vec!["export recovery is pending".into()],
-                declined_onto: None,
-                provenance: "accepted capture provenance".into(),
-            }),
-        }
-    }
-
-    #[test]
-    fn recorded_capture_round_trips() {
-        let plan = plan();
-        let decoded: WavePlan =
-            serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
-        assert_eq!(decoded, plan);
-    }
-}
-
-#[cfg(test)]
-mod projected_range_tests {
-    use super::NodeCheckStatusCache;
-
-    #[test]
-    fn an_older_waves_read_keeps_the_merged_heads_range_and_the_live_one() {
-        let cache = NodeCheckStatusCache::default();
-        cache.remember_live_range("job", "live", "base");
-        cache.remember_projected_range("job", "merged", "base");
-        cache.remember_projected_range("job", "older-wave", "older-base");
-        assert_eq!(
-            cache.projected_range("job", Some("merged")),
-            Some(("merged".to_string(), "base".to_string()))
-        );
-        assert_eq!(
-            cache.projected_range("job", Some("older-wave")),
-            Some(("older-wave".to_string(), "older-base".to_string()))
-        );
-        assert_eq!(
-            cache.projected_range("job", None),
-            Some(("live".to_string(), "base".to_string()))
-        );
-        assert_eq!(cache.projected_range("job", Some("landed")), None);
-        assert_eq!(cache.projected_range("other", None), None);
-    }
-}
-
-#[cfg(test)]
-mod absent_contract_tests {
-    use super::projection_testing::{
-        configured, submitted_node, Fixture, HeadConfig, NOT_UTF8_CONFIG, SETUP_ONLY_CONFIG,
-        UNPARSEABLE_CONFIG,
-    };
-    use super::*;
-    use cairn_core_base::jj::tests::git_stdout;
-
-    const MATRIX: [(HeadConfig, bool); 8] = [
-        (HeadConfig::InTree(None), true),
-        (HeadConfig::InTree(Some(SETUP_ONLY_CONFIG)), true),
-        (HeadConfig::Workspace(None), true),
-        (HeadConfig::Workspace(Some(SETUP_ONLY_CONFIG)), true),
-        (HeadConfig::InTree(Some(UNPARSEABLE_CONFIG)), false),
-        (HeadConfig::InTree(Some(NOT_UTF8_CONFIG)), false),
-        (HeadConfig::UntrustedInTree, false),
-        (HeadConfig::StorelessWorkspace, false),
-    ];
-
-    fn remembered(f: &Fixture) -> usize {
-        f.orch
-            .node_check_status_cache
-            .contracts
-            .lock()
-            .unwrap()
-            .len()
-    }
-
-    async fn read(f: &Fixture, repo: &Path, commit: &str) -> Option<Arc<CommitChecksContract>> {
-        f.orch
-            .node_check_status_cache
-            .contract_at_commit(&f.db, &f.orch.config_dir, "project-a", repo, commit)
-            .await
-    }
-
-    #[tokio::test]
-    async fn only_a_revision_declaring_no_checks_is_remembered_as_an_empty_contract() {
-        for (config, empty) in MATRIX {
-            let (f, repo) = configured(config).await;
-            let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-            let contract = read(&f, &repo, &head).await;
-            if !empty {
-                assert!(contract.is_none());
-                assert_eq!(remembered(&f), 0);
-                continue;
-            }
-            let contract = contract.expect("an empty contract");
-            assert!(contract.contract.checks.is_empty());
-            assert!(contract.contract.unsupported.is_empty());
-            if let HeadConfig::InTree(_) = config {
-                assert_eq!(
-                    contract.governing_revision,
-                    ConfigRevision::InTreeCommit(head.clone())
-                );
-            } else {
-                assert!(matches!(
-                    contract.governing_revision,
-                    ConfigRevision::WorkspaceCommit { .. }
-                ));
-            }
-            assert_eq!(remembered(&f), 1);
-            assert!(Arc::ptr_eq(
-                &contract,
-                &read(&f, &repo, &head).await.unwrap()
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn check_status_distinguishes_no_checks_from_an_unreadable_contract() {
-        for (config, clears) in MATRIX {
-            let Some(node) = submitted_node(config).await else {
-                return;
-            };
-            let expected: Option<Vec<NodeCheckStatus>> = clears.then(Vec::new);
-            assert_eq!(node_check_statuses(&node.orch, "job-a").await, expected);
-            assert_eq!(
-                node_check_statuses_at_head(&node.orch, "job-a", &node.head).await,
-                expected
-            );
-            if let HeadConfig::InTree(None) = config {
-                assert_eq!(
-                    crate::execution::checks_turn_end::render_turn_end_checks_section(
-                        &node.orch,
-                        "job-a",
-                        crate::execution::checks_turn_end::PlacementDetail::Full,
-                    )
-                    .await,
-                    None
-                );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod pin_bump_platform_tests {
-    use super::projection_testing::{submitted_node, HeadConfig};
-    use super::*;
-    use crate::execution::checks::requests::{self, Coordinate, PIN_BUMP_CADENCE};
-    use crate::execution::checks_settlement::{node_checks_settlement_reading, TurnReading};
-    use crate::execution::checks_turn_end::{render_turn_end_checks_section, PlacementDetail};
-
-    use crate::runs::durable_suspend::{park_for_test, testing::durable_env, Condition, Record};
-    use std::time::Duration;
-
-    const CONFIG: &[u8] = b"checks:\n  managed-pins:\n    command: echo pins\n    when: main\n    mainCadence: {platforms: [linux, macos], notify: testing}\n";
-
-    #[tokio::test]
-    async fn pin_bump_platforms_project_and_hold_settlement_without_a_review_plan() {
-        let node = submitted_node(HeadConfig::InTree(Some(CONFIG)))
-            .await
-            .expect("pinBump settlement test requires jj");
-        let snapshot =
-            || node_checks_settlement_reading(&node.orch, "job-a", None, TurnReading::OwnWaiter);
-        let render = || render_turn_end_checks_section(&node.orch, "job-a", PlacementDetail::Full);
-        let original = snapshot().await.unwrap();
-        assert!(original.settlement.is_settled());
-        assert_eq!(original.statuses[0].state, NodeCheckState::NotApplicable);
-        assert!(render()
-            .await
-            .unwrap()
-            .contains("main cadence only, not run on this branch"));
-
-        for state in ["skipped", "cache_covered"] {
-            node.db
-                .execute(
-                    "INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
-                 VALUES(?1,'job-a',?1,1,1)",
-                    (state,),
-                )
-                .await
-                .unwrap();
-            node.db
-                .execute(
-                    "UPDATE jobs SET turn_end_check_attempt_id=?1 WHERE id='job-a'",
-                    (state,),
-                )
-                .await
-                .unwrap();
-            let mut ids = Vec::new();
-            for platform in ["linux", "macos"] {
-                let mut spec = requests::testing::spec("managed-pins", Some(&node.head));
-                spec.project_id = "project-a".into();
-                spec.subject_job_id = "job-a".into();
-                spec.requester_job_id = Some("job-a".into());
-                spec.cadence = Some(PIN_BUMP_CADENCE);
-                spec.placement = Some(
-                    crate::execution::check_placement::CheckPlacementOverride::new(
-                        cairn_common::executor_protocol::ExecutorSelector {
-                            os: Some(platform.into()),
-                            ..Default::default()
-                        },
-                        cairn_common::executor_protocol::CheckSelectorSource::Explicit,
-                    )
-                    .unwrap(),
-                );
-                let accepted = requests::accept(
-                    &node.db,
-                    &spec,
-                    &spec.suite,
-                    &Coordinate::Commit(node.head.clone()),
-                )
-                .await
-                .unwrap();
-                ids.push(accepted.id);
-            }
-            node.db
-                .execute(
-                    "UPDATE check_requests SET state='running' WHERE id=?1",
-                    (ids[0].clone(),),
-                )
-                .await
-                .unwrap();
-            node.orch
-                .node_check_status_cache
-                .invalidate("job-a", "fixture accepted");
-            let current = snapshot().await.unwrap();
-            assert_eq!(current.wave_state.as_deref(), Some(state));
-            assert!(!current.settlement.is_settled());
-            assert_eq!(current.statuses.len(), 2);
-            assert_eq!(current.statuses[0].state, NodeCheckState::Running);
-            assert_eq!(current.statuses[1].state, NodeCheckState::Pending);
-            let checks = render().await.unwrap();
-            assert!(checks.contains("managed-pins (linux):"), "{checks}");
-            assert!(checks.contains("managed-pins (macos):"), "{checks}");
-            assert!(!checks.contains("main cadence only"), "{checks}");
-            assert!(!checks.contains("no lane has run it"), "{checks}");
-
-            let (waiter, base, _) = durable_env().await;
-            let record = Record {
-                condition: Condition::Checks {
-                    uri: "cairn://p/proj/1/1/builder/checks".into(),
-                    job_id: "job-a".into(),
-                    suite: None,
-                    own: true,
-                },
-                deadline: None,
-                ..base
-            };
-            park_for_test(&waiter.db.local, &record).await.unwrap();
-            let wait = crate::runs::owned_wait::trigger(
-                node.orch.clone(),
-                waiter.db.local.clone(),
-                record,
-            );
-            tokio::pin!(wait);
-            assert!(tokio::time::timeout(Duration::from_millis(100), &mut wait)
-                .await
-                .is_err());
-
-            for (id, passed) in ids.iter().zip([true, false]) {
-                let row = requests::load_request(&node.db, "project-a", id)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let result = serde_json::from_value(serde_json::json!({
-                    "checkName": "managed-pins", "commitSha": node.head,
-                    "treeHash": "tree", "inputHash": "input", "environmentFingerprint": "env",
-                    "reusable": true, "disposition": "fresh", "passed": passed, "verified": passed,
-                    "outputTail": ""
-                }))
-                .unwrap();
-                requests::settle(
-                    &node.orch,
-                    &node.db,
-                    &row,
-                    requests::CheckRequestAnswer::Complete { result },
-                )
-                .await;
-                let after = snapshot().await.unwrap();
-                if passed {
-                    assert!(!after.settlement.is_settled(), "macos is still queued");
-                    let target = crate::execution::checks_settlement::ChecksTarget {
-                        uri: "cairn://p/proj/1/1/builder/checks".into(),
-                        job_id: "job-a".into(),
-                        label: "builder".into(),
-                    };
-                    crate::runs::owned_wait::own_checks_condition(&node.orch, target, None, None)
-                        .await
-                        .expect("a queued platform is already armed");
-                    assert_eq!(after.statuses[0].state, NodeCheckState::Passed);
-                    assert!(tokio::time::timeout(Duration::from_millis(100), &mut wait)
-                        .await
-                        .is_err());
-                } else {
-                    assert!(after.settlement.is_settled());
-                    assert_eq!(after.verdict(), "failed");
-                    assert_eq!(after.statuses[1].state, NodeCheckState::Failed);
-                    let answer = tokio::time::timeout(Duration::from_secs(15), &mut wait)
-                        .await
-                        .expect("settled wait did not finish")
-                        .unwrap();
-                    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
-                    assert_eq!(answer["outcome"], "settled");
-                    assert_eq!(answer["verdict"], "failed");
-                }
-            }
-        }
     }
 }

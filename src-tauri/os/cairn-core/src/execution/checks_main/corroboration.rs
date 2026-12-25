@@ -1,10 +1,12 @@
 use super::*;
 use cairn_core_base::storage::DbResult;
 
-pub(super) const CORROBORATION_BOUND_MS: i64 = 6 * 60 * 60 * 1000;
+#[doc(hidden)]
+pub const CORROBORATION_BOUND_MS: i64 = 6 * 60 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HoldReason {
+#[doc(hidden)]
+pub enum HoldReason {
     Duration,
     HostCondition,
 }
@@ -20,8 +22,10 @@ pub(super) fn hold_reason(failure: Option<&Failure>, on_host: bool) -> Option<Ho
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Sighting {
-    pub(super) reference: String,
+#[doc(hidden)]
+pub struct Sighting {
+    #[doc(hidden)]
+    pub reference: String,
     pub(super) host: String,
     pub(super) executor_id: Option<String>,
     pub(super) commit: String,
@@ -30,13 +34,15 @@ pub(super) struct Sighting {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum WaitEnded {
+#[doc(hidden)]
+pub enum WaitEnded {
     NextSameHostRow(Sighting),
     Bound,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Release {
+#[doc(hidden)]
+pub enum Release {
     GreenElsewhere(Sighting),
     GreenLater(Sighting),
     Superseded(Sighting),
@@ -44,7 +50,8 @@ pub(super) enum Release {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Decision {
+#[doc(hidden)]
+pub enum Decision {
     Held { until_ms: i64 },
     Corroborated(Sighting),
     Uncorroborated(WaitEnded),
@@ -106,7 +113,8 @@ const AT_COMMIT: &str = "CASE WHEN o.commit_sha != ?5 AND EXISTS (
     THEN ?5 ELSE o.commit_sha END";
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn sightings(
+#[doc(hidden)]
+pub async fn sightings(
     db: &LocalDb,
     project: &str,
     key: &str,

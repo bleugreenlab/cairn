@@ -38,19 +38,29 @@ pub(crate) fn test_rows_for(
         .collect()
 }
 
-pub(crate) struct Fixture {
-    pub(crate) root: tempfile::TempDir,
-    pub(crate) orch: Orchestrator,
-    pub(crate) db: Arc<LocalDb>,
-    pub(crate) checks: HashMap<String, CheckCommand>,
-    pub(crate) tools: String,
-    pub(super) observation_platform: String,
-    pub(crate) name: String,
-    pub(super) results_json: String,
+#[doc(hidden)]
+pub struct Fixture {
+    #[doc(hidden)]
+    pub root: tempfile::TempDir,
+    #[doc(hidden)]
+    pub orch: Orchestrator,
+    #[doc(hidden)]
+    pub db: Arc<LocalDb>,
+    #[doc(hidden)]
+    pub checks: HashMap<String, CheckCommand>,
+    #[doc(hidden)]
+    pub tools: String,
+    #[doc(hidden)]
+    pub observation_platform: String,
+    #[doc(hidden)]
+    pub name: String,
+    #[doc(hidden)]
+    pub results_json: String,
 }
 
 impl Fixture {
-    pub(crate) async fn new(name: &str) -> Self {
+    #[doc(hidden)]
+    pub async fn new(name: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let db = Arc::new(
             LocalDb::open_migrated_for_test(root.path().join("checks.db"))
@@ -102,11 +112,13 @@ impl Fixture {
         )
     }
 
-    pub(crate) fn observe(&self, head: &OwnedHeadVerdictKeys, passed: bool, id: &str) {
+    #[doc(hidden)]
+    pub fn observe(&self, head: &OwnedHeadVerdictKeys, passed: bool, id: &str) {
         self.observe_at_cadence(head, passed, id, "review");
     }
 
-    pub(super) fn observe_at_cadence(
+    #[doc(hidden)]
+    pub fn observe_at_cadence(
         &self,
         head: &OwnedHeadVerdictKeys,
         passed: bool,
@@ -222,7 +234,8 @@ impl Fixture {
     }
 }
 
-pub(super) fn captured_keys(
+#[doc(hidden)]
+pub fn captured_keys(
     f: &Fixture,
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -232,8 +245,9 @@ pub(super) fn captured_keys(
     keys_by(f, jj, store, head, base, check_input_hashes)
 }
 
-#[cfg(test)]
-pub(super) fn captured_whole_suite_keys(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn captured_whole_suite_keys(
     f: &Fixture,
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -497,7 +511,7 @@ pub enum HeadConfig {
     StorelessWorkspace,
 }
 
-pub(crate) async fn configured(config: HeadConfig) -> (Fixture, std::path::PathBuf) {
+pub(super) async fn configured(config: HeadConfig) -> (Fixture, std::path::PathBuf) {
     let f = Fixture::new("unused").await;
     let repo = f.root.path().join("repo");
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();

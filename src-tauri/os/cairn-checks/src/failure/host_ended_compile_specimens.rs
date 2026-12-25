@@ -1,4 +1,5 @@
-pub(crate) const KILLED_RMCP_TAIL: &str = "error: could not compile `rmcp` (lib)\n\
+#[doc(hidden)]
+pub const KILLED_RMCP_TAIL: &str = "error: could not compile `rmcp` (lib)\n\
         …\n\
         /build-slots/cairn/slot-1109/src-tauri/target/debug/deps/libpin_project_lite-b547d44ab2a3e239.rmeta --extern tokio=/home/dev/.cairn-exec/build-slots/cairn/slot-1109/src-tauri/target/debug/deps/libtokio-c4d896466688d916.rmeta --cap-lints allow` (signal: 15, SIGTERM: termination signal)\n\
         warning: build failed, waiting for other jobs to finish...\n\
@@ -8,7 +9,8 @@ pub(crate) const KILLED_RMCP_TAIL: &str = "error: could not compile `rmcp` (lib)
         error: command `/home/dev/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu/bin/cargo test --no-run --message-format json-render-diagnostics --workspace --features test-utils` exited with code 101\n\
         error: script \"test:rust:full\" exited with code 101";
 
-pub(crate) const DISK_FULL_TAIL: &str = "warning: field `computed_at` is never read\n\
+#[doc(hidden)]
+pub const DISK_FULL_TAIL: &str = "warning: field `computed_at` is never read\n\
         \x20  --> os/cairn-core/src/projects/codemap.rs:138:9\n\
         \x20   |\n\
         error: could not write output to /Users/dev/.cairn-exec/build-slots/cairn/slot-705/src-tauri/target/debug/deps/cairn_core-a2de4dd904051819.f391dbsmm5xj2b3xuwpopitus.1cihbaz.rcgu.o: No space left on device\n\
@@ -17,7 +19,8 @@ pub(crate) const DISK_FULL_TAIL: &str = "warning: field `computed_at` is never r
         error: command `/Users/dev/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo test --no-run --message-format json-render-diagnostics --workspace --features test-utils` exited with code 101\n\
         error: script \"test:rust:full\" exited with code 101";
 
-pub(crate) const MIRROR_WRITE_DENIED_TAIL: &str = r#"check:external-host: assemble the public mirror in /Volumes/Builds/cairn-executor/tmp/cbf981ee2f28/cairn-external-host-5a853c8ef436/mirror
+#[doc(hidden)]
+pub const MIRROR_WRITE_DENIED_TAIL: &str = r#"check:external-host: assemble the public mirror in /Volumes/Builds/cairn-executor/tmp/cbf981ee2f28/cairn-external-host-5a853c8ef436/mirror
 check:external-host: the mirror drops an unpublished dev-dependency from cairn-core: cairn-exec = { path = "../../cairn-exec" }
 check:external-host: build the mirror's libraries and binaries
 
@@ -69,6 +72,8 @@ error: script "check:external-host" exited with code 101
 
 Exit code: 101"#;
 
-pub(crate) const MIRROR_WRITE_DENIED_EVIDENCE: &str = "error: error writing dependencies to `/Volumes/Builds/cairn-executor/tmp/cbf981ee2f28/cairn-external-host-5a853c8ef436/target/debug/deps/unicode_ident-c06507b1980ce130.d`: Operation not permitted (os error 1)";
+#[doc(hidden)]
+pub const MIRROR_WRITE_DENIED_EVIDENCE: &str = "error: error writing dependencies to `/Volumes/Builds/cairn-executor/tmp/cbf981ee2f28/cairn-external-host-5a853c8ef436/target/debug/deps/unicode_ident-c06507b1980ce130.d`: Operation not permitted (os error 1)";
 
-pub(crate) const COMPILE_ERROR_TAIL: &str = "error[E0425]: cannot find value `turn_id` in this scope\n   --> os/cairn-core/src/lib.rs:7:9\nerror: could not compile `cairn-core` (lib) due to 1 previous error";
+#[doc(hidden)]
+pub const COMPILE_ERROR_TAIL: &str = "error[E0425]: cannot find value `turn_id` in this scope\n   --> os/cairn-core/src/lib.rs:7:9\nerror: could not compile `cairn-core` (lib) due to 1 previous error";

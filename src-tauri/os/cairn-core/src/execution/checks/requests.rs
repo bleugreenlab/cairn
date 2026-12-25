@@ -604,7 +604,8 @@ pub async fn requests_pinned_to(
     Ok(pinned)
 }
 
-pub(crate) const PIN_BUMP_CADENCE: &str = "pin-bump";
+#[doc(hidden)]
+pub const PIN_BUMP_CADENCE: &str = "pin-bump";
 
 pub(crate) async fn pin_bump_requests_at(
     db: &LocalDb,
@@ -3063,8 +3064,9 @@ pub async fn request_value(
 #[path = "requests_tests.rs"]
 mod tests;
 
-#[cfg(test)]
-pub(in crate::execution) fn projected_seat_reason_for_test(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn projected_seat_reason_for_test(
     lane: crate::execution::checks_status::NodeCheckStatus,
 ) -> &'static str {
     seat::lane_reason(lane, None).code()

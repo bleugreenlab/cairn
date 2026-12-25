@@ -2,8 +2,6 @@ use cairn_checks::cache::CheckReuseScope;
 pub(crate) use cairn_checks::cache::{head_verdicts, head_verdicts_conn};
 #[cfg(test)]
 use cairn_checks::cache::{reusable_verdict_for_check_conn, ReusableCheckLookup};
-#[cfg(test)]
-pub(crate) use cairn_checks::check_identity::check_command_identity;
 pub use cairn_checks::check_identity::check_toolchain_identity;
 pub(crate) use cairn_checks::check_identity::{
     check_input_hash, check_platform_identity, check_result_key, is_base_relative,
@@ -97,12 +95,11 @@ pub(crate) use failure::{
 #[cfg(not(test))]
 pub(crate) use manual::ManualCaptureEvidence;
 pub(crate) use manual::{
-    attach_integration_cache_capture, classify_manual_check_revision, execute_adopted_check_item,
-    execute_check_contract, immutable_read_jj, record_unowned_adoption, recordable_without_adopter,
+    attach_integration_cache_capture, classify_manual_check_revision, execute_check_contract,
+    immutable_read_jj, record_unowned_adoption, recordable_without_adopter,
     recover_manual_check_result, resolve_check_contract_at_revision,
-    run_manual_configured_check_with_progress, CheckContractSnapshot, CheckRunProducer,
-    CheckRunTarget, ManualCheckError, ManualCheckRequest, ManualCheckRequestRow,
-    ManualCheckRevision, ManualSeat, NO_VERDICT_SUPPRESSED,
+    run_manual_configured_check_with_progress, CheckRunProducer, CheckRunTarget, ManualCheckError,
+    ManualCheckRequest, ManualCheckRequestRow, ManualCheckRevision, ManualSeat,
 };
 #[cfg(test)]
 use manual::{
@@ -110,6 +107,8 @@ use manual::{
     manual_check_no_verdict, manual_configured_check_result, manual_progress_update,
     require_snapshot_command, resolve_base_relative_change, resolve_check_contract_at_commit,
 };
+#[doc(hidden)]
+pub use manual::{execute_adopted_check_item, CheckContractSnapshot, NO_VERDICT_SUPPRESSED};
 pub use manual::{
     manual_check_cache_context, CheckCapture, CheckMachine, ManualCheckCacheContext,
     ManualCheckNoVerdict, ManualCheckProgressUpdate, ManualConfiguredCheckResult,
@@ -119,6 +118,8 @@ use manual::{uncached_retry_command, UNCACHED_RETRY_PREFIX};
 pub(crate) use manual::{AdoptedAttempt, BaseRelativeChange, NO_VERDICT_LEFT_RUNNING};
 pub use planning::cancel_stale_review_on_branch_advance;
 pub(crate) use planning::cancel_stale_review_on_branch_advance_except;
+#[doc(hidden)]
+pub use planning::complete_each_member_once;
 #[cfg(test)]
 use planning::effective_verdict_environment_hash;
 pub(crate) use planning::execute_job_verdict;
@@ -142,12 +143,12 @@ use planning::{
     attribute_capacity_wait, key_review_tree_plans, merge_batch_executor, record_cancelled_check,
     review_tree_gate_result, run_planned_checks_at_commit, run_planned_checks_at_commit_with_env,
 };
+use planning::{holds_no_verdict, needs_execution, sealed_coordinates, slot_check_env, GroupWait};
 #[cfg(test)]
 pub(crate) use planning::{
-    complete_each_member_once, refuse_unplaceable_items, reserve_batch_items, run_planned_checks,
+    refuse_unplaceable_items, reserve_batch_items, run_planned_checks,
     run_planned_checks_at_commit_with_coordinates,
 };
-use planning::{holds_no_verdict, needs_execution, sealed_coordinates, slot_check_env, GroupWait};
 pub use planning::{verify_review_tree, ReviewTreeGateResult};
 use render::{
     check_dispatch, describe_ms, live_node_base, narrate_dispatch, summary_annotation,
@@ -872,7 +873,8 @@ impl TryFrom<StoredCheckAdoptionRecordingPlan> for CheckAdoptionRecordingPlan {
 }
 
 impl CheckAdoptionRecordingPlan {
-    pub(crate) fn new(
+    #[doc(hidden)]
+    pub fn new(
         plan: &CheckPlan,
         coordinate: &crate::execution::cache::SealedCheckCoordinate,
         job_id: &str,
@@ -1125,9 +1127,10 @@ fn executor_base_content_bundle(
     serde_json::to_string(&content).map_err(|error| format!("serialize base content: {error}"))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[path = "../../../cairn-checks/src/failure/host_ended_compile_specimens.rs"]
-pub(crate) mod host_ended_compile_specimens;
+#[doc(hidden)]
+pub mod host_ended_compile_specimens;
 
 #[cfg(test)]
 #[path = "../../../cairn-checks/src/failure/git_credential_fetch_specimens.rs"]
@@ -1447,8 +1450,6 @@ pub async fn load_checks_contract_at_commit(
         .ok()
 }
 
-#[cfg(test)]
-pub(crate) use cairn_checks::selection::applicable_turn_end_checks;
 pub(crate) use cairn_checks::selection::{
     applicable_combined_tree_gate_checks, applicable_write_checks, baseline_delta_changed_files,
     replan_one_check, retain_gating_platform_plans, turn_end_plans,
@@ -1499,25 +1500,39 @@ fn selected_changed_files_for_miss(
 
 #[derive(Clone)]
 pub struct CheckOutcome {
-    pub(crate) consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
-    pub(crate) left_running: Option<cairn_fleet::execution_lifetime::LeftRunningAttempt>,
-    pub(crate) name: String,
-    pub(crate) passed: bool,
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) failure_kind: Option<CheckFailureKind>,
-    pub(crate) parsed: Option<ParsedCheckResult>,
-    pub(crate) output_tail: String,
-    pub(crate) cached: bool,
-    pub(crate) duration_ms: i64,
-    pub(crate) suppressed_after: Option<i64>,
+    #[doc(hidden)]
+    pub consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
+    #[doc(hidden)]
+    pub left_running: Option<cairn_fleet::execution_lifetime::LeftRunningAttempt>,
+    #[doc(hidden)]
+    pub name: String,
+    #[doc(hidden)]
+    pub passed: bool,
+    #[doc(hidden)]
+    pub exit_code: Option<i32>,
+    #[doc(hidden)]
+    pub failure_kind: Option<CheckFailureKind>,
+    #[doc(hidden)]
+    pub parsed: Option<ParsedCheckResult>,
+    #[doc(hidden)]
+    pub output_tail: String,
+    #[doc(hidden)]
+    pub cached: bool,
+    #[doc(hidden)]
+    pub duration_ms: i64,
+    #[doc(hidden)]
+    pub suppressed_after: Option<i64>,
     #[doc(hidden)]
     pub recorded: Option<cairn_domain::RecordedCheckObservation>,
-    pub(crate) not_recorded: Option<String>,
-    pub(crate) cancelled: Option<cairn_fleet::execution_lifetime::CancelCause>,
+    #[doc(hidden)]
+    pub not_recorded: Option<String>,
+    #[doc(hidden)]
+    pub cancelled: Option<cairn_fleet::execution_lifetime::CancelCause>,
 }
 
 impl CheckOutcome {
-    pub(crate) fn base_compile_held(name: String, line: String) -> Self {
+    #[doc(hidden)]
+    pub fn base_compile_held(name: String, line: String) -> Self {
         Self::not_attempted(name, CheckFailureKind::BaseCompileHeld, line)
     }
 
@@ -1540,7 +1555,8 @@ impl CheckOutcome {
         }
     }
 
-    pub(crate) fn is_genuine_failure(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_genuine_failure(&self) -> bool {
         !self.passed
             && self.left_running.is_none()
             && self.suppressed_after.is_none()
@@ -1766,7 +1782,8 @@ pub(crate) use cairn_checks::check_identity::{
     check_input_hashes, check_input_hashes_under_semantics, whole_suite_input_hashes,
 };
 
-pub(crate) use cairn_checks::cache::reusable_verdict_for_plan;
+#[doc(hidden)]
+pub use cairn_checks::cache::reusable_verdict_for_plan;
 
 fn unix_time_ms_for_checks() -> u64 {
     std::time::SystemTime::now()

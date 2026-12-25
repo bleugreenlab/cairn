@@ -1418,7 +1418,6 @@ fn fleet_entry(
 }
 
 pub(crate) trait TestsFleetInternal {
-    fn seed_cells_for_test(&self, cells: Vec<cairn_common::executor_protocol::PersistentCellState>);
     fn advertise_capabilities_for_test(
         &self,
         id: &str,
@@ -1434,15 +1433,6 @@ pub(crate) trait TestsFleetInternal {
 }
 
 impl TestsFleetInternal for Fleet {
-    fn seed_cells_for_test(
-        &self,
-        cells: Vec<cairn_common::executor_protocol::PersistentCellState>,
-    ) {
-        let (id, mut connection) = fleet_entry("executor-test", "linux", 0, &[]);
-        Arc::make_mut(&mut connection.snapshot).cells = cells;
-        self.lock_connections().insert(id, connection);
-    }
-
     fn advertise_capabilities_for_test(
         &self,
         id: &str,

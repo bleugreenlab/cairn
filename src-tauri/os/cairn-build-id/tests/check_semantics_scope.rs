@@ -133,9 +133,12 @@ fn declarations(file: &Path, strict: bool) -> Vec<Declaration> {
                 break;
             }
         }
-        let test_only = attributes
-            .iter()
-            .any(|attribute| attribute.starts_with("#[cfg(test)]"));
+        let test_only = attributes.iter().any(|attribute| {
+            matches!(
+                *attribute,
+                "#[cfg(test)]" | "#[cfg(any(test, feature = \"test-utils\"))]"
+            )
+        });
         let explicit = attributes.iter().find_map(|attribute| {
             attribute
                 .strip_prefix("#[path = \"")
@@ -333,6 +336,24 @@ fn a_runtime_path_declaration_from_outside_the_roots_is_caught() {
         test_named_files_compiled_at_runtime(root, std::slice::from_ref(&sneaky), &sources)
             .is_empty()
     );
+}
+
+#[test]
+fn only_the_test_utils_feature_can_share_a_test_only_module() {
+    let temp = tempfile::tempdir().unwrap();
+    let module = temp.path().join("lib.rs");
+    std::fs::write(
+        &module,
+        r#"#[cfg(any(test, feature = "test-utils"))]
+pub mod shared_specimens;
+#[cfg(any(test, feature = "internal-api"))]
+pub mod runtime;
+"#,
+    )
+    .unwrap();
+    let declarations = declarations(&module, true);
+    assert!(declarations[0].test_only);
+    assert!(!declarations[1].test_only);
 }
 
 #[test]

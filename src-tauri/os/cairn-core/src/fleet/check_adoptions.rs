@@ -2,15 +2,12 @@ use super::*;
 #[cfg(test)]
 use cairn_core_base::storage::{check_lane_adoptions as store, LocalDb};
 
-#[cfg(test)]
-pub(crate) trait CheckAdoptionsFleetInternal {
-    #[cfg(test)]
+#[doc(hidden)]
+pub trait CheckAdoptionsFleetInternal {
     fn remove_machine_for_check_adoption_test(&self, executor_id: &str, evidence: &str);
 }
 
-#[cfg(test)]
 impl CheckAdoptionsFleetInternal for Fleet {
-    #[cfg(test)]
     fn remove_machine_for_check_adoption_test(&self, executor_id: &str, evidence: &str) {
         self.settle_purpose_debts_for_lost_machine(executor_id, evidence);
     }

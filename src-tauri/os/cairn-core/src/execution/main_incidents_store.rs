@@ -34,12 +34,14 @@ pub(super) struct IncidentLink {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct PendingStatus {
+#[doc(hidden)]
+pub struct PendingStatus {
     pub count: i64,
     pub last_error: Option<String>,
 }
 
-pub(super) async fn pending_status(db: &LocalDb, project_id: &str) -> DbResult<PendingStatus> {
+#[doc(hidden)]
+pub async fn pending_status(db: &LocalDb, project_id: &str) -> DbResult<PendingStatus> {
     db.query_one(
         "SELECT COUNT(*), MAX(last_error) FROM main_incident_evidence
          WHERE project_id = ?1 AND filed_at IS NULL",

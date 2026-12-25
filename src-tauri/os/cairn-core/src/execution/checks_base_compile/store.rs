@@ -3,7 +3,8 @@ use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnec
 use cairn_db::turso::params;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct HoldKey {
+#[doc(hidden)]
+pub struct HoldKey {
     pub job_id: String,
     pub sealed_commit: String,
     pub attempt_id: String,
@@ -11,7 +12,8 @@ pub(crate) struct HoldKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HoldOrigin {
+#[doc(hidden)]
+pub enum HoldOrigin {
     Admission,
     Result {
         // WHY: A coalesced request records this same run's verdict without retiring the review hold.
@@ -46,7 +48,8 @@ impl HoldOrigin {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HoldEvidence {
+#[doc(hidden)]
+pub struct HoldEvidence {
     pub project_id: String,
     pub input_hash: String,
     pub origin: HoldOrigin,
@@ -83,14 +86,16 @@ impl HoldState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Successor {
+#[doc(hidden)]
+pub struct Successor {
     pub commit: String,
     pub merge_base: String,
     pub attempt_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HoldRecord {
+#[doc(hidden)]
+pub struct HoldRecord {
     pub key: HoldKey,
     pub evidence: HoldEvidence,
     pub successor: Option<Successor>,
@@ -99,7 +104,8 @@ pub(crate) struct HoldRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RearmDemand {
+#[doc(hidden)]
+pub struct RearmDemand {
     pub job_id: String,
     pub successor: Successor,
     pub reason: String,
@@ -107,7 +113,8 @@ pub(crate) struct RearmDemand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RearmOutcome {
+#[doc(hidden)]
+pub struct RearmOutcome {
     pub successor: Successor,
     pub newly_pending: u64,
     pub coalesced: bool,
@@ -264,7 +271,8 @@ async fn record_intent_conn(
     Ok(states)
 }
 
-pub(crate) async fn settle(
+#[doc(hidden)]
+pub async fn settle(
     db: &LocalDb,
     key: HoldKey,
     evidence: HoldEvidence,
@@ -347,7 +355,8 @@ async fn abandon_intent(db: &LocalDb, keys: &[HoldKey]) -> DbResult<u64> {
     .await
 }
 
-pub(crate) async fn held_for_head(
+#[doc(hidden)]
+pub async fn held_for_head(
     db: &LocalDb,
     job_id: &str,
     sealed_commit: &str,
@@ -415,7 +424,8 @@ pub(crate) async fn held(db: &LocalDb, project_id: Option<&str>) -> DbResult<Vec
     }
 }
 
-pub(crate) async fn request_rearm(
+#[doc(hidden)]
+pub async fn request_rearm(
     db: &LocalDb,
     keys: &[HoldKey],
     commit: &str,
@@ -508,10 +518,8 @@ pub(crate) async fn request_rearm(
     .await
 }
 
-pub(crate) async fn pending_rearms(
-    db: &LocalDb,
-    project_id: Option<&str>,
-) -> DbResult<Vec<RearmDemand>> {
+#[doc(hidden)]
+pub async fn pending_rearms(db: &LocalDb, project_id: Option<&str>) -> DbResult<Vec<RearmDemand>> {
     let records = match project_id {
         Some(project_id) => {
             db.query_all(

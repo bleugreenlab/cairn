@@ -39,7 +39,8 @@ pub(super) fn require_snapshot_command(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CheckContractSnapshot {
+#[doc(hidden)]
+pub struct CheckContractSnapshot {
     pub(crate) context: ManualCheckCacheContext,
     pub(super) sealed_coordinate: crate::execution::cache::SealedCheckCoordinate,
     pub(super) repository_path: String,
@@ -1305,7 +1306,8 @@ pub struct ManualCheckNoVerdict {
     pub cause: String,
 }
 
-pub(crate) const NO_VERDICT_SUPPRESSED: &str = "suppressed";
+#[doc(hidden)]
+pub const NO_VERDICT_SUPPRESSED: &str = "suppressed";
 
 pub(crate) const NO_VERDICT_LEFT_RUNNING: &str = "awaiting_adoption";
 
@@ -1784,7 +1786,8 @@ pub(crate) struct AdoptedAttempt {
     pub(crate) item_count: usize,
 }
 
-pub(crate) async fn execute_adopted_check_item(
+#[doc(hidden)]
+pub async fn execute_adopted_check_item(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     claim: &cairn_core_base::storage::check_lane_adoptions::Claim,

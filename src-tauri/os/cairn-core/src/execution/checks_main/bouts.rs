@@ -9,7 +9,8 @@ const REMEMBERED_MS: i64 = 24 * 60 * 60 * 1000;
 pub(super) const BOUT_KEY: &str = "main-cadence-bout:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum Fact {
+#[doc(hidden)]
+pub enum Fact {
     NewlyRed,
     FirstRed,
     AuditNewlyRed,
@@ -44,13 +45,16 @@ impl Fact {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Movement {
+#[doc(hidden)]
+pub struct Movement {
     pub(super) moves: Vec<String>,
-    pub(super) tests: Vec<(Fact, String)>,
+    #[doc(hidden)]
+    pub tests: Vec<(Fact, String)>,
 }
 
 impl Movement {
-    pub(super) fn moved(&self) -> bool {
+    #[doc(hidden)]
+    pub fn moved(&self) -> bool {
         !self.moves.is_empty() || self.tests.iter().any(|(fact, _)| fact.moves())
     }
 
@@ -72,7 +76,8 @@ impl Movement {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Outcome {
+#[doc(hidden)]
+pub enum Outcome {
     Row {
         green: bool,
         movement: Movement,
@@ -86,15 +91,24 @@ pub(super) enum Outcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct BoutRow {
-    pub(super) lane: LaneKey,
-    pub(super) host: Option<String>,
-    pub(super) commit: Option<String>,
-    pub(super) observation: Option<String>,
-    pub(super) merges: Vec<BracketMerge>,
-    pub(super) outcome: Outcome,
-    pub(super) notes: Vec<String>,
-    pub(super) announced: bool,
+#[doc(hidden)]
+pub struct BoutRow {
+    #[doc(hidden)]
+    pub lane: LaneKey,
+    #[doc(hidden)]
+    pub host: Option<String>,
+    #[doc(hidden)]
+    pub commit: Option<String>,
+    #[doc(hidden)]
+    pub observation: Option<String>,
+    #[doc(hidden)]
+    pub merges: Vec<BracketMerge>,
+    #[doc(hidden)]
+    pub outcome: Outcome,
+    #[doc(hidden)]
+    pub notes: Vec<String>,
+    #[doc(hidden)]
+    pub announced: bool,
 }
 
 #[derive(Debug, Default)]
@@ -112,20 +126,25 @@ struct Told {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Telling {
+#[doc(hidden)]
+pub struct Telling {
     pub(super) thread: String,
-    pub(super) content: String,
-    pub(super) wakes: bool,
+    #[doc(hidden)]
+    pub content: String,
+    #[doc(hidden)]
+    pub wakes: bool,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Bouts {
+#[doc(hidden)]
+pub struct Bouts {
     open: BTreeMap<(String, String), Bout>,
     told: HashMap<(String, String, Fact, String), Told>,
 }
 
 impl Bouts {
-    pub(super) fn armed(&mut self, project: &str, thread: &str, lane: LaneKey, tip: &str) {
+    #[doc(hidden)]
+    pub fn armed(&mut self, project: &str, thread: &str, lane: LaneKey, tip: &str) {
         let bout = self
             .open
             .entry((project.to_string(), thread.to_string()))
@@ -142,7 +161,8 @@ impl Bouts {
             .is_some_and(|bout| bout.pending.contains(lane))
     }
 
-    pub(super) fn record(&mut self, project: &str, thread: &str, row: BoutRow, now: i64) -> bool {
+    #[doc(hidden)]
+    pub fn record(&mut self, project: &str, thread: &str, row: BoutRow, now: i64) -> bool {
         let bout = self
             .open
             .entry((project.to_string(), thread.to_string()))
@@ -153,7 +173,8 @@ impl Bouts {
         first
     }
 
-    pub(super) fn released(&mut self, project: &str, lane: &LaneKey) {
+    #[doc(hidden)]
+    pub fn released(&mut self, project: &str, lane: &LaneKey) {
         for ((owner, _), bout) in &mut self.open {
             if owner == project {
                 bout.pending.remove(lane);
@@ -161,7 +182,8 @@ impl Bouts {
         }
     }
 
-    pub(super) fn due(&mut self, project: &str, arming: bool, now: i64) -> Vec<Telling> {
+    #[doc(hidden)]
+    pub fn due(&mut self, project: &str, arming: bool, now: i64) -> Vec<Telling> {
         let keys: Vec<(String, String)> = self
             .open
             .keys()

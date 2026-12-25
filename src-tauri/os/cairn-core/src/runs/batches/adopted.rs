@@ -147,14 +147,16 @@ async fn read_claim(db: &LocalDb, request_id: &str) -> Result<Option<Claim>, Str
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Adoption {
+#[doc(hidden)]
+pub enum Adoption {
     Adopted,
     HeldForCheckLane,
     Unclaimed,
     Undecided,
 }
 
-pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoption {
+#[doc(hidden)]
+pub async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoption {
     let UnboundResult {
         executor_id,
         machine,

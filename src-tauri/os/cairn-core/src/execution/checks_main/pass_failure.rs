@@ -440,7 +440,7 @@ async fn try_recover(orch: &Orchestrator, project_id: &str) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{count_rows, notifying_orchestrator};
+    use super::super::{count_rows, notifying_orchestrator};
     use super::*;
 
     const MESSAGES: &str =

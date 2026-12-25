@@ -545,7 +545,8 @@ fn outcome_of(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HandoffStanding {
+#[doc(hidden)]
+pub struct HandoffStanding {
     pub commit: Option<String>,
     pub open: bool,
     pub uri: String,
@@ -553,7 +554,8 @@ pub(crate) struct HandoffStanding {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct HandoffLanes {
+#[doc(hidden)]
+pub struct HandoffLanes {
     pub head: String,
     pub latest: HashMap<String, HandoffStanding>,
 }

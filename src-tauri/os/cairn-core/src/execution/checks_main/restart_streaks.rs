@@ -3,9 +3,12 @@ use serde::{Deserialize, Serialize};
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RestartStamp {
-    pub(crate) build_id: String,
-    pub(crate) source_commit: Option<String>,
+#[doc(hidden)]
+pub struct RestartStamp {
+    #[doc(hidden)]
+    pub build_id: String,
+    #[doc(hidden)]
+    pub source_commit: Option<String>,
 }
 
 impl RestartStamp {
@@ -19,22 +22,29 @@ impl RestartStamp {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RestartCancel {
+#[doc(hidden)]
+pub struct RestartCancel {
     pub(crate) stopped_at_ms: i64,
     pub(crate) cancelled_commit: String,
-    pub(crate) build_id: Option<String>,
+    #[doc(hidden)]
+    pub build_id: Option<String>,
     pub(crate) source_commit: Option<String>,
-    pub(crate) executor_id: Option<String>,
+    #[doc(hidden)]
+    pub executor_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RestartStreak {
+#[doc(hidden)]
+pub struct RestartStreak {
     pub(crate) project_id: String,
     pub(crate) check: String,
     pub(crate) platform: String,
-    pub(crate) cancels: Vec<RestartCancel>,
-    pub(crate) last_complete: Option<(String, i64)>,
-    pub(crate) announced: usize,
+    #[doc(hidden)]
+    pub cancels: Vec<RestartCancel>,
+    #[doc(hidden)]
+    pub last_complete: Option<(String, i64)>,
+    #[doc(hidden)]
+    pub announced: usize,
 }
 
 impl RestartStreak {
@@ -176,7 +186,8 @@ async fn load(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn load_all(db: &LocalDb) -> Result<Vec<RestartStreak>, String> {
+#[doc(hidden)]
+pub async fn load_all(db: &LocalDb) -> Result<Vec<RestartStreak>, String> {
     db.query_all(
         format!(
             "SELECT {COLUMNS} FROM main_cadence_restart_streaks
@@ -308,7 +319,8 @@ async fn last_complete(
         .max_by_key(|(_, ran_at)| *ran_at))
 }
 
-pub(crate) async fn record(
+#[doc(hidden)]
+pub async fn record(
     db: &LocalDb,
     project_db: Option<&LocalDb>,
     project_id: &str,
@@ -355,7 +367,8 @@ pub(crate) async fn record(
     Ok(streak)
 }
 
-pub(super) async fn transfer(
+#[doc(hidden)]
+pub async fn transfer(
     db: &LocalDb,
     project_db: Option<&LocalDb>,
     project_id: &str,
@@ -475,7 +488,8 @@ pub(super) async fn refresh(orch: &Orchestrator, project_id: &str, check: &str, 
     orch.main_cadence.lock().unwrap().set_restart_streak(streak);
 }
 
-pub(super) async fn announce_rise(
+#[doc(hidden)]
+pub async fn announce_rise(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,

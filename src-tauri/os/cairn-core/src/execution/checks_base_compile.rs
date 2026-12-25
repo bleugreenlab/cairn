@@ -6,7 +6,8 @@ pub use advisory::launch_advisory;
 pub(crate) use advisory::run_advisory;
 mod policy;
 mod review;
-pub(crate) mod store;
+#[doc(hidden)]
+pub mod store;
 
 pub(crate) use review::{
     attribute_review_compile, hold_line, recheck_compile_holds, review_compile_proofs,

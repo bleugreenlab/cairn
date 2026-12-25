@@ -5,6 +5,7 @@ pub(super) use cairn_fleet::testing::{
 };
 
 pub trait TestingFleetExt {
+    fn seed_cells_for_test(&self, cells: Vec<cairn_common::executor_protocol::PersistentCellState>);
     fn set_update_hold_for_test(&self, executor_id: &str, enabled: bool);
     fn route_job_home_for_test(
         &self,
@@ -33,6 +34,15 @@ pub trait TestingFleetExt {
 }
 
 impl TestingFleetExt for Fleet {
+    fn seed_cells_for_test(
+        &self,
+        cells: Vec<cairn_common::executor_protocol::PersistentCellState>,
+    ) {
+        let (id, mut connection) = fleet_entry_at("executor-test", "linux", 0, &[], NOW);
+        Arc::make_mut(&mut connection.snapshot).cells = cells;
+        self.lock_connections().insert(id, connection);
+    }
+
     fn set_update_hold_for_test(&self, executor_id: &str, enabled: bool) {
         runtime_update_hold_fixture(
             self.lock_connections()
