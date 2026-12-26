@@ -6627,6 +6627,48 @@ mod publication_triggers_migration_tests {
         );
     }
 
+    // WHY: on Turso before a999ec53e this boot left all three triggers listed twice in the
+    // main file (turso#9284). Only a reopen shows it: until then the engine lists its
+    // in-memory rows.
+    #[tokio::test]
+    async fn a_fold_after_a_table_rebuild_deletes_the_triggers_a_later_migration_dropped() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rebuild-then-drop.db");
+        let at = |name: &str| {
+            TURSO_MIGRATIONS
+                .iter()
+                .position(|migration| migration.name() == name)
+                .unwrap()
+        };
+        let boots = [at("channel_reply"), at("publication_live_legs") + 1];
+        for end in boots {
+            let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
+            MigrationRunner::new(TURSO_MIGRATIONS[..end].to_vec())
+                .run(&db)
+                .await
+                .unwrap();
+            let report = db
+                .checkpoint(
+                    3,
+                    std::time::Duration::from_millis(20),
+                    crate::storage::DrainBudget::fixed(std::time::Duration::from_millis(200)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(report.error, None);
+        }
+        let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
+        let duplicated = db
+            .query_all(
+                "SELECT name FROM sqlite_schema GROUP BY type, name HAVING count(*) > 1",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert!(duplicated.is_empty(), "{duplicated:?}");
+    }
+
     #[tokio::test]
     async fn the_integrity_sweep_reports_a_trigger_the_chain_would_not_create() {
         let db = migrated_test_db("stale-trigger-sweep").await;

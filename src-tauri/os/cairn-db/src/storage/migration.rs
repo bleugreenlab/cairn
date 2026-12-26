@@ -338,6 +338,58 @@ fn dropped_schema_objects(sql: &str) -> Vec<(&'static str, String)> {
     dropped
 }
 
+// WHY: Turso before a999ec53e could skip a dropped trigger's row at checkpoint
+// (turso#9284), so a store folded by such an engine can list one twice and then refuse
+// the next migration that recreates it. Triggers only: the engine refuses to open a store
+// that lists a view twice, and a duplicated table or index row owns B-tree pages.
+async fn repair_duplicated_triggers(db: &LocalDb) -> DbResult<Vec<String>> {
+    let duplicated = db
+        .query_all(
+            "SELECT name FROM sqlite_schema WHERE type = 'trigger' \
+             GROUP BY name HAVING count(*) > 1",
+            (),
+            |row| row.text(0),
+        )
+        .await?;
+    if duplicated.is_empty() {
+        return Ok(Vec::new());
+    }
+    db.exclusive(|conn| {
+        let duplicated = duplicated.clone();
+        Box::pin(async move {
+            let mut repaired = Vec::with_capacity(duplicated.len());
+            for name in &duplicated {
+                let copies = recorded_triggers(conn, name).await?;
+                let Some(newest) = copies.last() else {
+                    continue;
+                };
+                let drop = format!("DROP TRIGGER \"{}\"", name.replace('"', "\"\""));
+                while !recorded_triggers(conn, name).await?.is_empty() {
+                    conn.execute_batch(&drop).await?;
+                }
+                conn.execute_batch(newest).await?;
+                repaired.push(format!("{name} ({} rows)", copies.len()));
+            }
+            Ok(repaired)
+        })
+    })
+    .await
+}
+
+async fn recorded_triggers(conn: &TrackedConnection, name: &str) -> DbResult<Vec<String>> {
+    let mut rows = conn
+        .query(
+            "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1 ORDER BY rowid",
+            (name,),
+        )
+        .await?;
+    let mut copies = Vec::new();
+    while let Some(row) = rows.next().await? {
+        copies.push(row.text(0)?);
+    }
+    Ok(copies)
+}
+
 async fn refuse_duplicated_drops(conn: &TrackedConnection, sql: &str) -> DbResult<()> {
     let mut duplicated = Vec::new();
     for (kind, name) in dropped_schema_objects(sql) {
@@ -598,6 +650,15 @@ impl MigrationRunner {
             )",
         )
         .await?;
+
+        match repair_duplicated_triggers(db).await {
+            Ok(repaired) if repaired.is_empty() => {}
+            Ok(repaired) => log::warn!(
+                "trigger repair: recreated from the newest row: {}",
+                repaired.join(", ")
+            ),
+            Err(error) => log::error!("trigger repair: duplicated rows left in place: {error}"),
+        }
 
         let (recorded, provisional) = self.applied_versions(db).await?;
         let plan = self.plan(recorded, provisional);
@@ -918,6 +979,116 @@ mod tests {
                 "index j is missing: the migration chain creates it".to_string(),
             ]
         );
+    }
+
+    const LOG_INSERTS: Migration = Migration::new(
+        "0001",
+        "log_inserts",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY);
+         CREATE TABLE fired (body TEXT);
+         CREATE TRIGGER t_log AFTER INSERT ON t BEGIN INSERT INTO fired(body) VALUES ('old'); END;",
+    );
+    const REDEFINE_LOG: Migration = Migration::new(
+        "0002",
+        "redefine_log",
+        "DROP TRIGGER t_log;
+         CREATE TRIGGER t_log AFTER INSERT ON t BEGIN INSERT INTO fired(body) VALUES ('newest'); END;",
+    );
+    const NEWER_ROW: &str =
+        "CREATE TRIGGER t_log AFTER INSERT ON t BEGIN INSERT INTO fired(body) VALUES ('newer'); END";
+
+    async fn fold(db: &LocalDb) {
+        let report = db
+            .checkpoint(
+                3,
+                std::time::Duration::from_millis(20),
+                crate::storage::DrainBudget::fixed(std::time::Duration::from_millis(200)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.error, None);
+    }
+
+    async fn trigger_rows(db: &LocalDb) -> Vec<(i64, String)> {
+        db.query_all(
+            "SELECT rowid, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY rowid",
+            (),
+            |row| Ok((row.i64(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_trigger_recorded_twice_is_recreated_from_its_highest_rowid_before_migrating() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("duplicated.db");
+        let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
+        MigrationRunner::new([LOG_INSERTS]).run(&db).await.unwrap();
+        let highest = db
+            .query_one("SELECT max(rowid) FROM sqlite_schema", (), |row| row.i64(0))
+            .await
+            .unwrap();
+        fold(&db).await;
+        drop(db);
+        crate::storage::schema_row_fixture::append_master_row(
+            &path,
+            highest + 1,
+            ("trigger", "t_log", "t", 0, NEWER_ROW),
+        );
+
+        let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
+        let rows = trigger_rows(&db).await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].1.contains("'old'") && rows[1].1.contains("'newer'"));
+        let runner = MigrationRunner::new([LOG_INSERTS, REDEFINE_LOG]);
+        let refused = runner.run_standard(&db, &REDEFINE_LOG).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("already exists"),
+            "an unrepaired store refuses the migration: {refused}"
+        );
+
+        MigrationRunner::new([LOG_INSERTS]).run(&db).await.unwrap();
+        fold(&db).await;
+        drop(db);
+        let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
+        let rows = trigger_rows(&db).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(normalized_sql(&rows[0].1), normalized_sql(NEWER_ROW));
+        db.execute("INSERT INTO t(id) VALUES (1)", ())
+            .await
+            .unwrap();
+        let fired = db
+            .query_all("SELECT body FROM fired", (), |row| row.text(0))
+            .await
+            .unwrap();
+        assert_eq!(fired, ["newer"]);
+
+        assert_eq!(runner.run(&db).await.unwrap(), ["0002_redefine_log"]);
+    }
+
+    #[tokio::test]
+    async fn a_store_without_duplicates_is_not_written_by_the_repair() {
+        let db = test_db("healthy.db").await;
+        MigrationRunner::new([LOG_INSERTS]).run(&db).await.unwrap();
+        fold(&db).await;
+        let writer = db.connect().await.unwrap();
+        writer.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+        let log_bytes = db.logical_log_bytes();
+        let main_file = std::fs::read(db.path()).unwrap();
+
+        let repaired = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            repair_duplicated_triggers(&db),
+        )
+        .await
+        .expect("the repair waited for the write lock another connection holds")
+        .unwrap();
+
+        assert!(repaired.is_empty());
+        assert_eq!(db.logical_log_bytes(), log_bytes);
+        assert!(std::fs::read(db.path()).unwrap() == main_file);
+        writer.execute("ROLLBACK", ()).await.unwrap();
     }
 
     #[test]

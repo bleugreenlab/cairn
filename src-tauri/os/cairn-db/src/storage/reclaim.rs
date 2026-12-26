@@ -542,7 +542,7 @@ fn schema_key(entry: &SchemaEntry) -> (String, String) {
     (entry.kind.clone(), entry.name.clone())
 }
 
-// WHY: the pinned engine has let sqlite_master list one trigger twice, and
+// WHY: a store folded by Turso before a999ec53e can list one trigger twice, and
 // replaying both rows fails on the second CREATE.
 fn dedupe(rows: Vec<(i64, SchemaEntry)>) -> (Vec<SchemaEntry>, Vec<SchemaDuplicate>) {
     let last: BTreeMap<(String, String), usize> = rows

@@ -30,6 +30,8 @@ mod queue_metrics_sql_tests;
 #[cfg(test)]
 mod recipe_rename_migration_tests;
 mod runtime_admission;
+#[cfg(test)]
+mod schema_row_fixture;
 mod search_index;
 #[cfg(test)]
 mod session_last_model_request_tests;
