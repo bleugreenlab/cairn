@@ -40,7 +40,9 @@ the dependency versions Cairn ships.
 | [`cairn-mcp-server`](src-tauri/os/cairn-mcp-server/README.md) | The tool schema and MCP protocol server over stdio and streamable HTTP |
 | [`cairn-pr`](src-tauri/os/cairn-pr/README.md) | The pull-request host: serves the engine's PR port and starts forge reconciliation |
 | [`cairn-cmd`](src-tauri/os/cairn-cmd/README.md) | The `cairn` command-line helper agents and scripts use |
-| [`cairn-common`](src-tauri/os/cairn-common/README.md) | Shared types: the `cairn://` URI parser, the resource contract, authentication, and protocol types |
+| [`cairn-common`](src-tauri/os/cairn-common/README.md) | Shared contracts and host utilities for resources, authentication, callback and executor protocols, and processes |
+| [`cairn-uri`](src-tauri/os/cairn-uri/README.md) | Grammar, parser, and typed representation of `cairn://` resource addresses |
+| [`cairn-uri-wasm`](src-tauri/os/cairn-uri-wasm/README.md) | WebAssembly bindings for the shared URI grammar and resource address projections |
 
 **The models facet**, hostable outside Cairn
 
@@ -52,6 +54,7 @@ the dependency versions Cairn ships.
 | [`cairn-speech-wire`](src-tauri/os/cairn-speech-wire/README.md) | Speech wires: ElevenLabs' stream-input WebSocket and OpenAI-compatible `audio/speech` |
 | [`cairn-models-types`](src-tauri/os/cairn-models-types/README.md) | Facet vocabulary: provider ids, the provider catalog, usage windows and snapshots, pooled capacity |
 | [`cairn-credentials`](src-tauri/os/cairn-credentials/README.md) | Provider accounts, credential storage, leases, and selection |
+| [`cairn-inference`](src-tauri/os/cairn-inference/README.md) | Local model deployment inventory, serving capabilities, launch descriptions, and lifecycle transitions |
 
 Subscription mechanics (CLI sign-in, account-home placement, token refresh) are
 not published; `cairn-models` defines the `Subscriptions` seam a host implements.
@@ -73,6 +76,14 @@ not published; `cairn-models` defines the `Subscriptions` seam a host implements
 | [`cairn-gui-client`](src-tauri/os/cairn-gui-client/README.md) | Holder-authenticated client of a runner's remote GUI listener: pinned TLS with exporter binding, signed requests, device state and key rotation, and the content-hashed GUI bundle cache |
 | [`cairn-checkenv`](src-tauri/os/cairn-checkenv/README.md) | Check execution provenance and source-sensitive implementation identity |
 | [`cairn-cfg-gates`](src-tauri/os/cairn-cfg-gates/README.md) | Rust source gated to one operating system, found from a crate's module tree |
+| [`cairn-build-id`](src-tauri/os/cairn-build-id/README.md) | Build-time workspace and check-verdict implementation identities |
+| [`cairn-object-serve`](src-tauri/os/cairn-object-serve/README.md) | Authorized Git object fetches with bounded pack streams, coalescing, and caching |
+| [`cairn-procmem`](src-tauri/os/cairn-procmem/README.md) | Kernel process identity and shared process-tree sampling |
+| [`cairn-secret-store`](src-tauri/os/cairn-secret-store/README.md) | Sealed credential persistence and platform custody of the store's data key |
+| [`cairn-storage`](src-tauri/os/cairn-storage/README.md) | Object storage, disposable local content caching, and reusable backup primitives |
+| [`cairn-toks`](src-tauri/os/cairn-toks/README.md) | Exact token counts, encodings, and token-budget cuts through the toks library |
+| [`cairn-web`](src-tauri/os/cairn-web/README.md) | Shared page-to-Markdown pipeline for HTTP reads and already-fetched bodies, including rendered HTML |
+| [`cairn-workspace-hack`](src-tauri/os/cairn-workspace-hack/README.md) | Dependency feature unification so scoped Rust tests can reuse full-workspace build artifacts |
 
 ## Using these crates
 
@@ -93,9 +104,9 @@ To build everything here:
 cargo check --manifest-path src-tauri/Cargo.toml --workspace
 ```
 
-Every library, binary, and test builds, except `cairn-core`'s tests: its fleet
-tests drive Cairn's private executor runtime, and some of its unit tests read
-repository configuration that is not published.
+Every library and binary builds. The `cairn-core` and `cairn-resources` test
+suites require the private executor runtime. Some `cairn-core` unit tests also
+read private repository configuration.
 
 ## Documentation
 

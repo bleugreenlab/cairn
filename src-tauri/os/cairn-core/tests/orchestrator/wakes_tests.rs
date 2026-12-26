@@ -4774,6 +4774,125 @@ mod rebuild {
     }
 
     #[tokio::test]
+    async fn boot_scan_notifies_only_projects_with_config_refusals_and_survives_replay() {
+        use cairn_core::internal::orchestrator::check_config_boot::scan;
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (orch, db) = notice_fixture(temp.path()).await;
+        let checkout = temp.path().join("checkout");
+        let malformed = temp.path().join("malformed");
+        let ignored = temp.path().join("ignored");
+        let lanes: Vec<_> = (0..64)
+            .map(|i| format!("retired-runtime-check-lane-{i:02}"))
+            .collect();
+        let mut config = String::from("checks:\n  healthy: { command: d }\n  already-refused: { command: a, when: unknown-cadence }\n");
+        for lane in &lanes {
+            config.push_str(&format!("  {lane}: {{ command: a, runtime: [] }}\n"));
+        }
+        let retired = config.as_bytes();
+        for (path, content) in [
+            (&checkout, retired),
+            (&malformed, b"checks: [\n".as_slice()),
+            (&ignored, retired),
+        ] {
+            std::fs::create_dir_all(path.join(".cairn")).unwrap();
+            std::fs::write(path.join(".cairn/config.yaml"), content).unwrap();
+        }
+        db.execute(
+            "UPDATE projects SET repo_path = ?1, config_source = 'in_tree' WHERE id = 'p'",
+            params![checkout.to_string_lossy().into_owned()],
+        )
+        .await
+        .unwrap();
+        for (id, path, source) in [
+            ("malformed", &malformed, "in_tree"),
+            ("ignored", &ignored, "workspace"),
+        ] {
+            db.execute(
+                "INSERT INTO projects(id, workspace_id, name, key, repo_path, config_source, created_at, updated_at)
+                 SELECT ?1, workspace_id, ?1, ?1, ?2, ?3, 1, 1 FROM projects WHERE id = 'p'",
+                params![id, path.to_string_lossy().into_owned(), source],
+            )
+            .await
+            .unwrap();
+        }
+        cairn_core_base::project_config_store::ProjectConfigStore::initialize(
+            &orch.config_dir,
+            "ignored",
+            &cairn_common::identity::PrincipalRef::Machine {
+                device_id: "test-device".into(),
+            },
+        )
+        .unwrap();
+        let config_digest = format!("{:x}", Sha256::digest(retired));
+        let identity = serde_json::json!(["already-refused", "when", "unknown-cadence"]);
+        let signature = format!("{:x}", Sha256::digest(identity.to_string()));
+        let baseline = serde_json::json!([signature]).to_string();
+        db.execute(
+            "INSERT INTO project_config_boot_observations(project_id, build_id, config_digest, diagnostics)
+             VALUES ('p', 'old-build', ?1, ?2)",
+            params![config_digest.as_str(), baseline.as_str()],
+        )
+        .await
+        .unwrap();
+
+        scan(&orch, "new-build").await;
+        db.execute(
+            "UPDATE project_config_boot_observations SET build_id = 'old-build', diagnostics = ?1 WHERE project_id = 'p'",
+            params![baseline.as_str()],
+        )
+        .await
+        .unwrap();
+        scan(&orch, "new-build").await;
+        scan(&orch, "new-build").await;
+        scan(&orch, "later-build").await;
+        cairn_core::routes::drain_fact_log(&orch).await;
+
+        let notices = db
+            .query_all(
+                "SELECT project_id, fields_json FROM fact_log WHERE source = 'project_notice' ORDER BY project_id",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert_eq!(notices[0].0, "malformed");
+        assert!(notices[0].1.contains("Configuration could not be parsed"));
+        assert!(notices[1..].iter().all(|(id, _)| id == "p"));
+        let messages = told(&db, "n0-run").await;
+        let notice = messages
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(notice.contains(
+            "`runtime` is retired; declare host toolchains in `executor.requiredToolchains`"
+        ));
+        for lane in &lanes {
+            assert!(
+                notice.contains(&format!("`{lane}`")),
+                "missing {lane}: {notice}"
+            );
+        }
+        assert!(!notice.contains("already-refused"), "{notice}");
+        assert!(!notice.contains("healthy"), "{notice}");
+        assert_eq!(
+            std::fs::read(checkout.join(".cairn/config.yaml")).unwrap(),
+            retired
+        );
+        let (settings, _) = cairn_config::project_settings::parse_project_settings(
+            std::str::from_utf8(retired).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            settings.checks.unwrap().into_keys().collect::<Vec<_>>(),
+            ["healthy"]
+        );
+    }
+
+    #[tokio::test]
     async fn a_rebuild_notice_reaches_open_top_level_threads_passively() {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = notice_fixture(temp.path()).await;

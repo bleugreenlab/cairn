@@ -1325,7 +1325,7 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
                     &notice.project,
                     &notice.kind,
                     notice.author.as_deref(),
-                    summary,
+                    notice.text.as_deref().unwrap_or(summary),
                     &uri,
                 ));
                 authors.insert(notice.author);
@@ -1385,6 +1385,7 @@ struct RowNotice {
     project: String,
     kind: String,
     author: Option<String>,
+    text: Option<String>,
 }
 
 fn row_notice(row: &FactRow) -> Option<RowNotice> {
@@ -1393,9 +1394,13 @@ fn row_notice(row: &FactRow) -> Option<RowNotice> {
     }
     let fields: BTreeMap<String, Value> = serde_json::from_str(&row.fields_json).ok()?;
     let text = |key: &str| fields.get(key).and_then(Value::as_str).map(str::to_owned);
+    let kind = text("kind")?;
     Some(RowNotice {
         project: text("project")?,
-        kind: text("kind")?,
+        text: (kind == crate::project_notice::CHECK_CONFIG_NOTICE_KIND)
+            .then(|| text("text"))
+            .flatten(),
+        kind,
         author: text("author"),
     })
 }

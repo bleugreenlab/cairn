@@ -134,6 +134,7 @@ const SECURITY: &str = "security record, kept for audit";
 pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("job_history_revisions", "jobs"),
     owned("message_replacements", "jobs"),
+    owned("project_config_boot_observations", "projects"),
     owned("branch_conflict_clock", "projects"),
     owned("branch_conflict_episodes", "projects"),
     owned("upstream_sync_episodes", "projects"),

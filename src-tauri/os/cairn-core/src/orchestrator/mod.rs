@@ -18,6 +18,7 @@ pub mod branch_recovery;
 pub mod build_change;
 pub mod build_services;
 pub mod catch_up;
+pub mod check_config_boot;
 mod claude_credentials;
 pub mod config_resource;
 mod config_store_write;

@@ -75,6 +75,7 @@ const EXPORT_KEYED: &[(&str, &str)] = &[];
 
 const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("merge_intents", "this install's deferred landing authorization and pending delivery destination must not be replayed by an importing host"),
+    ("project_config_boot_observations", "this runner's last observation of a project configuration, tied to the build that parsed it; a destination runner makes its own observations"),
     ("thread_store_imports", "this install's receipt that a thread's old database file was copied in; the copied rows are exported themselves"),
     ("search_source_cursors", "this install's search-index state: what its index last ingested from each source; a destination indexes from scratch"),
     ("outbound_calls", "install-local egress audit, evicted after 90 days"),

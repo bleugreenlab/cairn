@@ -49,7 +49,7 @@ For project chat resources (`cairn://p/PROJECT/chat/NAME`), `NAME` is the stored
 
 ## The CairnResource Enum
 
-All URI variants are defined in a single Rust enum (`cairn-common/src/uri.rs`).
+All URI variants are defined in a single Rust enum (`src-tauri/os/cairn-uri/src/types.rs`).
 
 Project-level:
 - `Project`
@@ -104,13 +104,13 @@ Database-backed handlers then resolve node/task/project-chat resources by exact 
 
 ## Dispatch
 
-When an agent calls the `read` MCP tool with a `cairn://` URI, the URI flows through three layers:
+When an agent calls the `read` MCP tool with a `cairn://` URI:
 
-1. `cairn-cmd` parses the URI with `parse_uri()` and decides dispatch target. Terminal URIs (`NodeTerminal`, `ProjectTerminal`) route to a callback that reads terminal output. All other URIs route to issue-resource handlers.
-2. The host callback server receives the request and forwards it to cairn-core.
-3. `handle_read_issue_resource()` in cairn-core pattern-matches on the `CairnResource` variant and executes the appropriate database query.
+1. `cairn-mcp-server` resolves the read target and sends a `read_batch` callback to the host.
+2. `cairn-mcp` dispatches the batch. It reads terminal output through the terminal path and sends other resource targets to `ResourcePort::produce_resource`.
+3. `cairn-resources` implements that port. `produce_cairn_resource` classifies the address and dispatches to the matching resource reader.
 
-Terminal and non-terminal dispatch stay separate because terminal output lives in process/session state, not relational issue tables.
+The separate `read_issue_resource` callback enters through `cairn-mcp`'s `handle_read_issue_resource`. It checks whether the URI may be read without a run and calls `ResourcePort::read_resource`, which uses the same resource dispatcher.
 
 ## Segment Persistence And Backfill
 
