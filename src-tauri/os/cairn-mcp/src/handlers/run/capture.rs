@@ -292,6 +292,13 @@ mod tests {
     use cairn_core::internal::runs::batches::{ledger, testing};
     use serde_json::{json, Value};
 
+    fn recorded(call_number: i64) -> ledger::Recorded {
+        ledger::Recorded {
+            call_number: Some(call_number),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_inferred_call_binds_its_output_by_the_payload_it_was_sent_with() {
         cairn_common::scratch::testing::pin_private_root();
@@ -345,15 +352,7 @@ mod tests {
                 ..Default::default()
             };
             ledger::Ledger::default()
-                .open(
-                    &orch,
-                    &request,
-                    "run-x",
-                    false,
-                    0,
-                    Default::default(),
-                    Some(1),
-                )
+                .open(&orch, &request, "run-x", false, 0, recorded(1))
                 .await;
 
             let owners = register(
@@ -453,10 +452,10 @@ mod tests {
         let a_receipt = ledger::Ledger::default();
         let b_receipt = ledger::Ledger::default();
         a_receipt
-            .open(&orch, &a, "run-a", false, 0, Default::default(), Some(1))
+            .open(&orch, &a, "run-a", false, 0, recorded(1))
             .await;
         b_receipt
-            .open(&orch, &b, "run-b", false, 0, Default::default(), Some(2))
+            .open(&orch, &b, "run-b", false, 0, recorded(2))
             .await;
         let resolved = [(
             "true".into(),
@@ -469,15 +468,7 @@ mod tests {
         )];
         let ambiguous = ledger::Ledger::default();
         ambiguous
-            .open(
-                &orch,
-                &a,
-                "run-unmatched",
-                false,
-                0,
-                Default::default(),
-                None,
-            )
+            .open(&orch, &a, "run-unmatched", false, 0, Default::default())
             .await;
         let unbound = register(
             &orch,
@@ -500,16 +491,8 @@ mod tests {
         let mut sdk_request = a.clone();
         sdk_request.payload = input;
         let sdk = ledger::Ledger::default();
-        sdk.open(
-            &orch,
-            &sdk_request,
-            "run-sdk",
-            false,
-            0,
-            Default::default(),
-            Some(3),
-        )
-        .await;
+        sdk.open(&orch, &sdk_request, "run-sdk", false, 0, recorded(3))
+            .await;
         let sdk_owners = register(
             &orch,
             db,
