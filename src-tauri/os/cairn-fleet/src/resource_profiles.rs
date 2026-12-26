@@ -1,9 +1,10 @@
 use super::placement_facts::MemoryFit;
 use super::profile_reads::{Lookup, Writing};
 use crate::check_declaration::MemoryClass;
+use crate::process_evidence::ProcessSample;
 pub use crate::process_evidence::{
-    KillAdmission, MachineAdmission, ProcessDemand, ProcessEvidence, SlotTree, SuiteKill,
-    SuiteKills,
+    KillAdmission, MachineAdmission, ProcessDemand, ProcessEvidence, SlotTree, SoloOomEvidence,
+    SuiteKill, SuiteKills,
 };
 #[cfg(test)]
 use cairn_common::executor_protocol::BuildJobProcesses;
@@ -323,6 +324,35 @@ impl ResolvedResourceProfile {
         }
     }
 
+    pub fn charge_narrow_remeasurement(
+        &mut self,
+        effective_capacity_bytes: Option<u64>,
+        cargo_width: u32,
+        cpu_width: u32,
+        caller_floor_bytes: u64,
+    ) {
+        if self.rationale.stated_admission.is_some() {
+            return;
+        }
+        let floor = caller_floor_bytes
+            .max(self.memory_fit_floor_bytes.unwrap_or(0))
+            .max(self.rationale.memory_kill.as_ref().map_or(0, kill_floor));
+        if let Some(charge) = narrow_remeasurement_charge(
+            &self.reservation,
+            &self.process_evidence,
+            effective_capacity_bytes,
+            cargo_width,
+            cpu_width,
+            floor,
+        ) {
+            self.reservation.memory_bytes = charge;
+            self.reservation.measured_peak_bytes = None;
+            self.reservation.source = ResourceReservationSource::Unmeasured;
+            self.memory_fit_demand_bytes = None;
+            self.memory_fit = MemoryFit::Unknown;
+        }
+    }
+
     pub fn stamp_measured_peak(&mut self, memory_budget_bytes: Option<u64>, slot_width: u32) {
         stamp_measured_reservation(
             &mut self.reservation,
@@ -430,6 +460,35 @@ impl ResolvedResourceProfile {
     }
 }
 
+pub fn narrow_remeasurement_charge(
+    reservation: &ResourceReservation,
+    evidence: &ProcessEvidence,
+    effective_capacity_bytes: Option<u64>,
+    cargo_width: u32,
+    cpu_width: u32,
+    floor_bytes: u64,
+) -> Option<u64> {
+    let capacity = effective_capacity_bytes?;
+    let process = evidence.representative_suite_process.as_ref()?;
+    if cargo_width != 1
+        || cpu_width <= 1
+        || process.bytes == 0
+        || process.name.is_empty()
+        || reservation.source == ResourceReservationSource::Declared
+        || !evidence.unreadable_memory.is_empty()
+        || evidence.slot_tree_for(cargo_width).is_some()
+        || !(evidence
+            .slot_tree
+            .is_some_and(|tree| tree.jobs > cargo_width)
+            || evidence.slot_trees.keys().any(|&jobs| jobs > cargo_width))
+        || reservation.memory_charge_bytes() <= capacity
+    {
+        return None;
+    }
+    let charge = with_headroom(process.bytes).max(floor_bytes);
+    (charge <= capacity).then_some(charge)
+}
+
 pub fn stamp_measured_reservation(
     reservation: &mut ResourceReservation,
     evidence: &ProcessEvidence,
@@ -446,7 +505,7 @@ fn measured_figure(
     memory_budget_bytes: Option<u64>,
     slot_width: u32,
 ) -> (Option<SlotTree>, Option<u64>) {
-    let slot = evidence.slot_tree.filter(|tree| tree.jobs == slot_width);
+    let slot = evidence.slot_tree_for(slot_width);
     let own_tree_peak = match slot {
         Some(tree) => Some(tree.tree_bytes),
         None => reservation.measured_peak_bytes,
@@ -788,7 +847,14 @@ pub async fn resolve_process_demand(
             .as_ref()
             .and_then(|suite| suite.test_phase)
             .or(identity_phase),
-        slot_tree: own.and_then(|suite| suite.slot_tree),
+        slot_trees: own
+            .as_ref()
+            .map_or_else(BTreeMap::new, |suite| suite.slot_trees.clone()),
+        representative_suite_process: own
+            .as_ref()
+            .and_then(|suite| suite.representative_process.clone()),
+        solo_ooms: own.map_or_else(Vec::new, |suite| suite.solo_ooms),
+        slot_tree: None,
     }
 }
 
@@ -833,7 +899,9 @@ struct SuiteEvidence {
     kills_here: Option<SuiteKills>,
     elsewhere: Option<(u64, String, String, String)>,
     test_phase: Option<TestPhaseEvidence>,
-    slot_tree: Option<SlotTree>,
+    slot_trees: BTreeMap<u32, u64>,
+    solo_ooms: Vec<SoloOomEvidence>,
+    representative_process: Option<ProcessSample>,
 }
 
 async fn load_identity_process_peak(
@@ -953,10 +1021,11 @@ async fn load_suite_evidence(
                             oom_kill_memory_brake, oom_crowded_kill_count,
                             oom_crowded_most_co_resident, oom_crowded_memory_brake,
                             oom_crowded_killed_at_unix_ms, upper_test_phase_peak_bytes,
-                            upper_test_phase_bytes_per_test, slot_jobs, slot_tree_peak_bytes
+                            upper_test_phase_bytes_per_test, slot_trees_json, solo_oom_cleared_at_unix_ms,
+                            latest_non_oom_process_json
                      FROM suite_memory_evidence
                      WHERE suite_key=?1",
-                        params![suite_key],
+                        params![suite_key.clone()],
                     )
                     .await?;
                 let mut evidence = SuiteEvidence {
@@ -964,9 +1033,12 @@ async fn load_suite_evidence(
                     kills_here: None,
                     elsewhere: None,
                     test_phase: None,
-                    slot_tree: None,
+                    slot_trees: BTreeMap::new(),
+                    solo_ooms: Vec::new(),
+                    representative_process: None,
                 };
                 let mut any = false;
+                let mut cleared_at = None;
                 while let Some(row) = rows.next().await? {
                     any = true;
                     let executor_class = row.get::<String>(0)?;
@@ -1000,6 +1072,17 @@ async fn load_suite_evidence(
                                 Some((peak, row.get::<Option<String>>(2)?, executor_class.clone()));
                         }
                     }
+                    let sample = row.get::<Option<String>>(16)?
+                        .and_then(|json| serde_json::from_str::<(String, ProcessSample)>(&json).ok())
+                        .filter(|(toolchain, _)| toolchain == &context.toolchain_fingerprint)
+                        .map(|(_, sample)| sample);
+                    if let Some(sample) = sample {
+                        if evidence.representative_process.as_ref().is_none_or(|held| {
+                            (sample.observed_at_unix_ms, sample.bytes) > (held.observed_at_unix_ms, held.bytes)
+                        }) {
+                            evidence.representative_process = Some(sample);
+                        }
+                    }
                     if executor_class == context.executor_class {
                         let kills = suite_kills_from_row(&row, 3)?;
                         if kills.alone > 0 || kills.crowded.is_some() {
@@ -1013,17 +1096,51 @@ async fn load_suite_evidence(
                                 bytes_per_concurrent_test: per_test.max(0) as u64,
                             });
                         }
-                        evidence.slot_tree =
-                            match (row.get::<Option<i64>>(14)?, row.get::<Option<i64>>(15)?) {
-                                (Some(jobs), Some(tree)) if jobs > 0 && tree > 0 => {
-                                    Some(SlotTree {
-                                        jobs: u32::try_from(jobs).unwrap_or(u32::MAX),
-                                        tree_bytes: tree as u64,
-                                    })
-                                }
-                                _ => None,
-                            };
+                        evidence.slot_trees = serde_json::from_str(&row.get::<String>(14)?)
+                            .expect("suite slot trees written as JSON");
+                        cleared_at = Some(row.get::<i64>(15)?);
                     }
+                }
+                if let Some(cleared_at) = cleared_at {
+                        let executor_id = context.executor_class.rsplit_once(':')
+                            .map_or(context.executor_class.as_str(), |(_, id)| id);
+                        let mut repair = conn.query(
+                            "SELECT memory_kills_cleared_at_unix_ms FROM executor_repairs
+                             WHERE executor_id=?1",
+                            params![executor_id],
+                        ).await?;
+                        let cleared_at = match repair.next().await? {
+                            Some(row) => cleared_at.max(row.get::<i64>(0)?),
+                            None => cleared_at,
+                        };
+                        let mut kills = conn.query(
+                            "SELECT solo_oom_json FROM memory_kill_events
+                             WHERE scope_kind='suite' AND scope_key=?1 AND executor_class=?2
+                               AND os=?3 AND arch=?4 AND toolchain_fingerprint=?5
+                               AND killed_at_unix_ms>?6 AND solo_oom_json IS NOT NULL
+                             ORDER BY killed_at_unix_ms DESC",
+                            params![suite_key.clone(), context.executor_class.clone(), context.os.clone(),
+                                context.arch.clone(), context.toolchain_fingerprint.clone(), cleared_at],
+                        ).await?;
+                        let mut solo = BTreeMap::<_, SoloOomEvidence>::new();
+                        while let Some(kill_row) = kills.next().await? {
+                            let Ok(kill) = serde_json::from_str::<SoloOomEvidence>(&kill_row.get::<String>(0)?) else {
+                                continue;
+                            };
+                            if evidence.representative_process.as_ref().is_some_and(|sample| kill.superseded_by(sample)) {
+                                continue;
+                            }
+                            solo.entry((
+                                kill.jobs,
+                                kill.machine_total_bytes,
+                                kill.bound_bytes,
+                                kill.memory_budget_bytes,
+                                kill.memory_brake,
+                            ))
+                                .and_modify(|held| held.count = held.count.saturating_add(1))
+                                .or_insert(kill);
+                        }
+                        evidence.solo_ooms = solo.into_values().collect();
                 }
                 Ok(any.then_some(evidence))
             })
@@ -1184,6 +1301,24 @@ pub async fn observe_suite(
     machine: MachineAdmission,
     source: CompletedSource,
 ) {
+    observe_suite_with_budget(
+        db, suite_key, class, context, metadata, kind, machine, source, None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn observe_suite_with_budget(
+    db: Arc<LocalDb>,
+    suite_key: Option<&str>,
+    class: CellCommandClass,
+    context: &ProfileContext,
+    metadata: &CellExecutionMeta,
+    kind: CompletionKind,
+    machine: MachineAdmission,
+    source: CompletedSource,
+    memory_budget_bytes: Option<u64>,
+) {
     let Some(suite_key) = suite_key else { return };
     if kind == CompletionKind::SelectedNothing {
         return;
@@ -1194,6 +1329,7 @@ pub async fn observe_suite(
         .as_ref()
         .map(|peak| (peak.bytes, peak.name.clone()));
     let mut kills = KillsSeen::Neither;
+    let mut solo_oom = None;
     if let Some(CommandStop::OomKilled {
         rss_bytes,
         machine_total_bytes,
@@ -1206,6 +1342,29 @@ pub async fn observe_suite(
         if let Some(victim) = rss_bytes {
             if peak.as_ref().is_none_or(|(held, _)| victim > held) {
                 peak = Some((*victim, process_name.clone()));
+            }
+        }
+        let admission = KillAdmission::of(metadata, machine);
+        if class.compiles_rust() && admission.co_resident_commands == Some(0) {
+            let capacity_bytes = [*bound_bytes, memory_budget_bytes]
+                .into_iter()
+                .flatten()
+                .filter(|&bytes| bytes > 0)
+                .min();
+            if let (Some(jobs), Some(capacity_bytes)) = (observed_jobs(metadata), capacity_bytes) {
+                solo_oom = Some(SoloOomEvidence {
+                    count: 1,
+                    jobs,
+                    capacity_bytes,
+                    memory_brake: admission.memory_brake,
+                    machine_total_bytes: *machine_total_bytes,
+                    bound_bytes: *bound_bytes,
+                    memory_budget_bytes,
+                    victim_bytes: *rss_bytes,
+                    tree_bytes: metadata.peak_rss_bytes,
+                    process: observed_process(metadata),
+                    killed_at_unix_ms: metadata.finished_at_unix_ms,
+                });
             }
         }
         kills = KillsSeen::Killed(SuiteKill {
@@ -1221,7 +1380,7 @@ pub async fn observe_suite(
                 },
             }),
             machine_total_bytes: *machine_total_bytes,
-            admission: KillAdmission::of(metadata, machine),
+            admission,
         });
     } else if kind == CompletionKind::Succeeded
         && (!class.is_compile_class()
@@ -1242,6 +1401,13 @@ pub async fn observe_suite(
         metadata.test_phase,
         slot_sample(metadata),
         peak_source,
+        solo_oom,
+        (!matches!(kills, KillsSeen::Killed(_))
+            && metadata
+                .build_job_processes
+                .is_some_and(|jobs| jobs.speaks_for_a_typical_job()))
+        .then(|| observed_process(metadata))
+        .flatten(),
     )
     .await;
 }
@@ -1253,13 +1419,27 @@ pub struct SlotSample {
     pub cold: bool,
 }
 
+fn observed_process(metadata: &CellExecutionMeta) -> Option<ProcessSample> {
+    let peak = metadata
+        .peak_process
+        .as_ref()
+        .filter(|peak| peak.bytes > 0)?;
+    Some(ProcessSample {
+        name: peak.name.as_ref().filter(|name| !name.is_empty())?.clone(),
+        bytes: peak.bytes,
+        observed_at_unix_ms: metadata.finished_at_unix_ms,
+    })
+}
+
+fn observed_jobs(metadata: &CellExecutionMeta) -> Option<u32> {
+    let jobs = metadata.allocation.as_ref()?.build_jobs?;
+    (jobs.jobs > 0 && jobs.command_sets_jobs.is_none() && jobs.caller_stated.is_none())
+        .then_some(jobs.jobs)
+}
+
 pub fn slot_sample(metadata: &CellExecutionMeta) -> Option<SlotSample> {
-    let build_jobs = metadata.allocation.as_ref()?.build_jobs?;
-    if build_jobs.command_sets_jobs.is_some() || build_jobs.caller_stated.is_some() {
-        return None;
-    }
     Some(SlotSample {
-        jobs: build_jobs.jobs.max(1),
+        jobs: observed_jobs(metadata)?,
         tree_bytes: metadata.peak_rss_bytes?,
         cold: matches!(
             metadata.warmth,
@@ -1277,26 +1457,35 @@ enum KillsSeen {
 
 pub async fn forget_kills_on(db: &LocalDb, executor_id: &str) -> Result<u64, String> {
     let _written = Writing::of(db);
-    let suffix = format!(":{executor_id}");
-    let cleared = db
-        .execute(
-            format!(
-                "UPDATE suite_memory_evidence SET {FORGET_SUITE_KILLS}
-                 WHERE substr(executor_class, -?2) = ?1
-                   AND (oom_kill_count > 0 OR oom_crowded_kill_count > 0)"
-            ),
-            (suffix.clone(), suffix.len() as i64),
-        )
-        .await
-        .map_err(|error| format!("Failed to forget the machine's suite kills: {error}"))?;
-    db.execute(
-        "UPDATE command_resource_profiles SET oom_alone_machine_bytes = NULL
-         WHERE substr(executor_class, -?2) = ?1 AND oom_alone_machine_bytes IS NOT NULL",
-        (suffix.clone(), suffix.len() as i64),
-    )
-    .await
-    .map_err(|error| format!("Failed to forget the machine's solo kills: {error}"))?;
-    Ok(cleared)
+    let executor_id = executor_id.to_string();
+    let cleared_at = chrono::Utc::now().timestamp_millis();
+    db.write(move |conn| {
+        let executor_id = executor_id.clone();
+        Box::pin(async move {
+            let suffix = format!(":{executor_id}");
+            conn.execute(
+                "INSERT INTO executor_repairs (executor_id, repaired_at, memory_kills_cleared_at_unix_ms)
+                 VALUES (?1, 0, ?2)
+                 ON CONFLICT(executor_id) DO UPDATE SET memory_kills_cleared_at_unix_ms =
+                     MAX(executor_repairs.memory_kills_cleared_at_unix_ms, excluded.memory_kills_cleared_at_unix_ms)",
+                params![executor_id, cleared_at],
+            ).await?;
+            let cleared = conn.execute(
+                &format!(
+                    "UPDATE suite_memory_evidence SET {FORGET_SUITE_KILLS}
+                     WHERE substr(executor_class, -?2) = ?1
+                       AND (oom_kill_count > 0 OR oom_crowded_kill_count > 0)"
+                ),
+                params![suffix.clone(), suffix.len() as i64],
+            ).await?;
+            conn.execute(
+                "UPDATE command_resource_profiles SET oom_alone_machine_bytes = NULL
+                 WHERE substr(executor_class, -?2) = ?1 AND oom_alone_machine_bytes IS NOT NULL",
+                params![suffix.clone(), suffix.len() as i64],
+            ).await?;
+            Ok(cleared)
+        })
+    }).await.map_err(|error| format!("Failed to forget the machine's kills: {error}"))
 }
 
 const FORGET_SUITE_KILLS: &str = "oom_kill_count = 0, oom_machine_total_bytes = NULL,
@@ -1345,6 +1534,8 @@ pub async fn observe_suite_kill(
             killed: true,
             ..PeakSource::default()
         },
+        None,
+        None,
     )
     .await;
 }
@@ -1365,6 +1556,8 @@ async fn record_suite_evidence(
     test_phase: Option<TestPhaseMeasurement>,
     slot: Option<SlotSample>,
     peak_source: PeakSource,
+    solo_oom: Option<SoloOomEvidence>,
+    latest_process: Option<ProcessSample>,
 ) -> Result<(), String> {
     let _written = Writing::teaching(&db, super::profile_reads::suite_scopes(suite_key));
     if peak.is_none() && kills == KillsSeen::Neither && test_phase.is_none() && slot.is_none() {
@@ -1376,6 +1569,8 @@ async fn record_suite_evidence(
         let suite_key = suite_key.clone();
         let context = context.clone();
         let peak = peak.clone();
+        let solo_oom = solo_oom.clone();
+        let latest_process = latest_process.clone();
         Box::pin(async move {
             if let Some(pid) = resident_kill {
                 let inserted = conn
@@ -1407,13 +1602,14 @@ async fn record_suite_evidence(
                 context.os.clone(),
                 context.arch.clone()
             ];
-            let (held, policy_observed_at) = {
+            let (held, policy_observed_at, mut slots, cleared_at, held_process) = {
                 let mut rows = conn
                     .query(
                         "SELECT oom_kill_count, oom_machine_total_bytes, 0, 0,
                                 oom_kill_memory_brake, oom_crowded_kill_count,
                                 oom_crowded_most_co_resident, oom_crowded_memory_brake,
-                                oom_crowded_killed_at_unix_ms, oom_event_json, oom_policy_observed_at_unix_ms
+                                oom_crowded_killed_at_unix_ms, oom_event_json, oom_policy_observed_at_unix_ms,
+                                slot_trees_json, solo_oom_cleared_at_unix_ms, latest_non_oom_process_json
                          FROM suite_memory_evidence
                          WHERE suite_key=?1 AND executor_class=?2 AND os=?3 AND arch=?4",
                         key,
@@ -1423,17 +1619,25 @@ async fn record_suite_evidence(
                     Some(row) => {
                         let mut kills = suite_kills_from_row(&row, 0)?;
                         kills.event = row.get::<Option<String>>(9)?.and_then(|json| serde_json::from_str(&json).ok());
-                        (kills, row.get::<i64>(10)?.max(0) as u64)
+                        (
+                            kills,
+                            row.get::<i64>(10)?.max(0) as u64,
+                            serde_json::from_str::<BTreeMap<u32, u64>>(&row.get::<String>(11)?)
+                                .expect("suite slot trees written as JSON"),
+                            row.get::<i64>(12)?,
+                            row.get::<Option<String>>(13)?,
+                        )
                     },
-                    None => (SuiteKills::default(), 0),
+                    None => (SuiteKills::default(), 0, BTreeMap::new(), 0, None),
                 }
             };
             let mut new_kill = true;
             if let KillsSeen::Killed(kill) = kills {
                 if let Some(event) = kill.event {
                     let json = serde_json::to_string(&event).expect("kill event serializes");
-                    new_kill = conn.execute("INSERT INTO memory_kill_events (scope_kind, scope_key, executor_class, os, arch, toolchain_fingerprint, killed_at_unix_ms, event_json) VALUES ('suite',?1,?2,?3,?4,?5,?6,?7) ON CONFLICT DO NOTHING",
-                        params![suite_key.clone(), context.executor_class.clone(), context.os.clone(), context.arch.clone(), context.toolchain_fingerprint.clone(), event.killed_at_unix_ms as i64, json]).await? > 0;
+                    let solo_json = solo_oom.map(|kill| serde_json::to_string(&kill).expect("solo kill serializes"));
+                    new_kill = conn.execute("INSERT INTO memory_kill_events (scope_kind, scope_key, executor_class, os, arch, toolchain_fingerprint, killed_at_unix_ms, event_json, solo_oom_json) VALUES ('suite',?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT DO NOTHING",
+                        params![suite_key.clone(), context.executor_class.clone(), context.os.clone(), context.arch.clone(), context.toolchain_fingerprint.clone(), event.killed_at_unix_ms as i64, json, solo_json]).await? > 0;
                 }
             }
             let policy_at = if kills == KillsSeen::Neither { policy_observed_at } else { policy_observed_at.max(finished_at_unix_ms) };
@@ -1442,6 +1646,29 @@ async fn record_suite_evidence(
                 KillsSeen::CleanRun if finished_at_unix_ms > policy_observed_at => SuiteKills::default(),
                 _ => held,
             };
+            let cleared_at = if kills == KillsSeen::CleanRun {
+                cleared_at.max(finished_at_unix_ms as i64)
+            } else {
+                cleared_at
+            };
+            if let Some(slot) = slot.filter(|slot| slot.tree_bytes > 0) {
+                match slots.get_mut(&slot.jobs) {
+                    Some(held) if slot.tree_bytes >= *held => *held = slot.tree_bytes,
+                    Some(held) => *held -= (*held - slot.tree_bytes) / PEAK_DECAY_DIVISOR,
+                    None if slot.cold => { slots.insert(slot.jobs, slot.tree_bytes); }
+                    None => {}
+                }
+            }
+            let slot_json = serde_json::to_string(&slots).expect("slot trees serialize");
+            let held_sample = held_process.as_ref()
+                .and_then(|json| serde_json::from_str::<(String, ProcessSample)>(json).ok());
+            let latest_process = latest_process
+                .filter(|sample| held_sample.as_ref().is_none_or(|(_, held)| {
+                    sample.observed_at_unix_ms > held.observed_at_unix_ms
+                }))
+                .map(|sample| serde_json::to_string(&(&context.toolchain_fingerprint, sample))
+                    .expect("process sample serializes"))
+                .or(held_process);
             let event_json = ledger.event.map(|event| serde_json::to_string(&event).expect("kill event serializes"));
             let crowded = ledger.crowded.as_ref();
             let (peak_bytes, peak_name) = match &peak {
@@ -1449,8 +1676,8 @@ async fn record_suite_evidence(
                 None => (None, None),
             };
             conn.execute(
-                r#"INSERT INTO suite_memory_evidence (suite_key, executor_class, os, arch, upper_process_peak_bytes, process_peak_name, oom_kill_count, oom_machine_total_bytes, updated_at_unix_ms, oom_kill_memory_brake, oom_crowded_kill_count, oom_crowded_most_co_resident, oom_crowded_memory_brake, oom_crowded_killed_at_unix_ms, upper_test_phase_peak_bytes, upper_test_phase_bytes_per_test, oom_event_json, oom_policy_observed_at_unix_ms, slot_jobs, slot_tree_peak_bytes, process_peak_at_unix_ms)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, CASE WHEN ?21 THEN ?19 ELSE NULL END, CASE WHEN ?21 THEN ?20 ELSE NULL END, CASE WHEN ?5 IS NULL THEN NULL ELSE ?9 END)
+                r#"INSERT INTO suite_memory_evidence (suite_key, executor_class, os, arch, upper_process_peak_bytes, process_peak_name, oom_kill_count, oom_machine_total_bytes, updated_at_unix_ms, oom_kill_memory_brake, oom_crowded_kill_count, oom_crowded_most_co_resident, oom_crowded_memory_brake, oom_crowded_killed_at_unix_ms, upper_test_phase_peak_bytes, upper_test_phase_bytes_per_test, oom_event_json, oom_policy_observed_at_unix_ms, slot_trees_json, solo_oom_cleared_at_unix_ms, latest_non_oom_process_json, process_peak_at_unix_ms)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, CASE WHEN ?5 IS NULL THEN NULL ELSE ?9 END)
                    ON CONFLICT(suite_key, executor_class, os, arch) DO UPDATE SET
                      process_peak_at_unix_ms=CASE WHEN ?5 IS NULL THEN suite_memory_evidence.process_peak_at_unix_ms ELSE MAX(COALESCE(suite_memory_evidence.process_peak_at_unix_ms, 0), ?9) END,
                      upper_process_peak_bytes=CASE WHEN ?5 IS NULL THEN suite_memory_evidence.upper_process_peak_bytes WHEN suite_memory_evidence.upper_process_peak_bytes IS NULL OR ?5 >= suite_memory_evidence.upper_process_peak_bytes THEN ?5 ELSE suite_memory_evidence.upper_process_peak_bytes END,
@@ -1467,18 +1694,9 @@ async fn record_suite_evidence(
                      upper_test_phase_bytes_per_test=CASE WHEN ?16 IS NULL THEN suite_memory_evidence.upper_test_phase_bytes_per_test WHEN suite_memory_evidence.upper_test_phase_bytes_per_test IS NULL OR ?16 > suite_memory_evidence.upper_test_phase_bytes_per_test THEN ?16 ELSE suite_memory_evidence.upper_test_phase_bytes_per_test END,
                      oom_event_json=?17,
                      oom_policy_observed_at_unix_ms=?18,
-                     slot_tree_peak_bytes=CASE
-                       WHEN ?19 IS NULL THEN suite_memory_evidence.slot_tree_peak_bytes
-                       WHEN suite_memory_evidence.slot_jobs = ?19 THEN CASE
-                         WHEN ?20 >= COALESCE(suite_memory_evidence.slot_tree_peak_bytes, 0) THEN ?20
-                         ELSE suite_memory_evidence.slot_tree_peak_bytes - (suite_memory_evidence.slot_tree_peak_bytes - ?20) / ?22 END
-                       WHEN ?21 THEN ?20
-                       ELSE suite_memory_evidence.slot_tree_peak_bytes END,
-                     slot_jobs=CASE
-                       WHEN ?19 IS NULL THEN suite_memory_evidence.slot_jobs
-                       WHEN suite_memory_evidence.slot_jobs = ?19 THEN ?19
-                       WHEN ?21 THEN ?19
-                       ELSE suite_memory_evidence.slot_jobs END"#,
+                     slot_trees_json=?19,
+                     solo_oom_cleared_at_unix_ms=?20,
+                     latest_non_oom_process_json=?21"#,
                 // WHY: a Vec, because in a debug build an `execute` over an array of
                 // more than twenty parameters costs a 32 KiB poll frame.
                 params![
@@ -1500,10 +1718,9 @@ async fn record_suite_evidence(
                     test_phase.map(|phase| phase.bytes_per_concurrent_test() as i64),
                     event_json,
                     policy_at as i64,
-                    slot.map(|slot| i64::from(slot.jobs)),
-                    slot.map(|slot| slot.tree_bytes as i64),
-                    i64::from(slot.is_some_and(|slot| slot.cold)),
-                    PEAK_DECAY_DIVISOR as i64
+                    slot_json,
+                    cleared_at,
+                    latest_process
                 ]
                 .into_iter()
                 .collect::<cairn_db::turso::Result<Vec<_>>>()?,
@@ -2182,6 +2399,7 @@ pub fn cold_start_prior(
         concurrency_units: 1,
         source: ResourceReservationSource::Unmeasured,
         measured_peak_bytes: None,
+        cargo_worker_demand_bytes: None,
         test_phase: None,
         admission: Default::default(),
     }
@@ -2217,6 +2435,7 @@ fn fleet_prior(
         concurrency_units: class_prior.concurrency_units,
         source: ResourceReservationSource::Unmeasured,
         measured_peak_bytes: None,
+        cargo_worker_demand_bytes: None,
         test_phase: None,
         admission: Default::default(),
     })
@@ -2648,6 +2867,8 @@ pub async fn observe_completed(
                 Some(phase),
                 None,
                 PeakSource::of(metadata, class, kind, source),
+                None,
+                None,
             )
             .await;
         }
@@ -2887,6 +3108,7 @@ fn reservation_for_profile(
             false => prior.source,
         },
         measured_peak_bytes: None,
+        cargo_worker_demand_bytes: None,
         test_phase: None,
         admission: Default::default(),
     }
@@ -3405,11 +3627,7 @@ mod process_peak_tests {
                 "process_peak_name",
                 "identity_process_peak",
             ),
-            (
-                "suite_memory_evidence",
-                "slot_tree_peak_bytes",
-                "suite_evidence",
-            ),
+            ("suite_memory_evidence", "slot_trees_json", "suite_evidence"),
             (
                 "suite_memory_evidence",
                 "upper_process_peak_bytes",
@@ -3468,7 +3686,8 @@ mod process_peak_tests {
                 } else if query == "suite_evidence" {
                     assert_eq!(evidence.demand.as_ref().unwrap().peak_bytes, 9 * GIB);
                     assert_eq!(
-                        evidence.slot_tree, None,
+                        evidence.slot_tree_for(1),
+                        None,
                         "an unreadable slot tree prices nothing"
                     );
                     let resolved = resolve_reservation(
@@ -3563,7 +3782,7 @@ mod process_peak_tests {
                 .await;
             }
         };
-        let learned = |machine: &str| {
+        let learned = |machine: &str, width| {
             let db = db.clone();
             let suite = suite.clone();
             let context = context(machine);
@@ -3577,39 +3796,40 @@ mod process_peak_tests {
                     &context,
                 )
                 .await
-                .slot_tree
+                .slot_tree_for(width)
             }
         };
         let slot = |jobs, tree_bytes| Some(SlotTree { jobs, tree_bytes });
         let warm = ExecutionWarmth::PreparedWarmSlot;
         observe(run(10, 20 * GIB, warm)).await;
         assert_eq!(
-            learned("bginf-sp1:bginf-sp1").await,
+            learned("bginf-sp1:bginf-sp1", 10).await,
             None,
             "a warm run is never a width's first figure"
         );
         observe(run(10, 40 * GIB, ExecutionWarmth::Cold)).await;
-        assert_eq!(learned("bginf-sp1:bginf-sp1").await, slot(10, 40 * GIB));
+        assert_eq!(learned("bginf-sp1:bginf-sp1", 10).await, slot(10, 40 * GIB));
         observe(run(10, 8 * GIB, warm)).await;
         assert_eq!(
-            learned("bginf-sp1:bginf-sp1").await,
+            learned("bginf-sp1:bginf-sp1", 10).await,
             slot(10, 40 * GIB - 32 * GIB / 32),
             "a lighter run lowers it a thirty-second of the gap"
         );
         observe(run(10, 45 * GIB, warm)).await;
-        assert_eq!(learned("bginf-sp1:bginf-sp1").await, slot(10, 45 * GIB));
+        assert_eq!(learned("bginf-sp1:bginf-sp1", 10).await, slot(10, 45 * GIB));
         observe(run(20, 30 * GIB, warm)).await;
         assert_eq!(
-            learned("bginf-sp1:bginf-sp1").await,
+            learned("bginf-sp1:bginf-sp1", 10).await,
             slot(10, 45 * GIB),
             "a warm run at another width teaches nothing"
         );
         observe(run(20, 547 * GIB / 10, ExecutionWarmth::Cold)).await;
         assert_eq!(
-            learned("bginf-sp1:bginf-sp1").await,
+            learned("bginf-sp1:bginf-sp1", 20).await,
             slot(20, 547 * GIB / 10)
         );
-        assert_eq!(learned("fedora:fedora").await, None);
+        assert_eq!(learned("bginf-sp1:bginf-sp1", 10).await, slot(10, 45 * GIB));
+        assert_eq!(learned("fedora:fedora", 20).await, None);
     }
 
     #[test]
@@ -3681,7 +3901,7 @@ mod process_peak_tests {
             &spark,
         )
         .await;
-        assert_eq!(evidence.slot_tree, None);
+        assert_eq!(evidence.slot_tree_for(20), None);
     }
 
     #[test]
@@ -3696,6 +3916,7 @@ mod process_peak_tests {
             reservation: ResourceReservation {
                 memory_bytes: 73 * GIB,
                 measured_peak_bytes: Some(73 * GIB),
+                cargo_worker_demand_bytes: None,
                 source: ResourceReservationSource::Learned,
                 ..ResourceReservation::default()
             },
@@ -3802,6 +4023,44 @@ mod process_peak_tests {
             "a tree from another width is not this machine's figure now"
         );
         assert_eq!(stale.rationale.slot_price, None);
+
+        let mut narrower = resolved(90 * GIB);
+        narrower.process_evidence.slot_trees.insert(8, 45 * GIB);
+        narrower.charge_measured_peak(Some(60 * GIB), 8);
+        assert_eq!(narrower.reservation.memory_charge_bytes(), 45 * GIB);
+        assert_eq!(narrower.memory_fit, MemoryFit::Holds);
+
+        let mut retry = resolved(20 * GIB);
+        let small_bound = 10 * GIB + 3 * GIB / 4;
+        retry.process_evidence.representative_suite_process = Some(ProcessSample {
+            name: "rustc".into(),
+            bytes: 8 * GIB,
+            observed_at_unix_ms: 2,
+        });
+        retry.charge_measured_peak(Some(small_bound), 1);
+        assert!(retry.reservation.memory_charge_bytes() > small_bound);
+        let mut declared = retry.clone();
+        declared.reservation.source = ResourceReservationSource::Declared;
+        declared.charge_narrow_remeasurement(Some(small_bound), 1, 8, 0);
+        assert!(declared.reservation.memory_charge_bytes() > small_bound);
+        let mut no_proof = retry.clone();
+        no_proof.process_evidence.slot_tree = None;
+        no_proof.charge_narrow_remeasurement(Some(small_bound), 1, 8, 0);
+        assert!(no_proof.reservation.memory_charge_bytes() > small_bound);
+        let mut floor = retry.clone();
+        floor.charge_narrow_remeasurement(Some(small_bound), 1, 8, small_bound + 1);
+        assert!(floor.reservation.memory_charge_bytes() > small_bound);
+        retry.charge_narrow_remeasurement(Some(small_bound), 1, 8, 0);
+        assert_eq!(
+            retry.reservation.memory_charge_bytes(),
+            with_headroom(8 * GIB)
+        );
+        assert_eq!(
+            retry.reservation.source,
+            ResourceReservationSource::Unmeasured
+        );
+        assert_eq!(retry.reservation.measured_peak_bytes, None);
+        assert_eq!(retry.memory_fit, MemoryFit::Unknown);
 
         let mut killed = resolved(40 * GIB);
         killed.rationale.memory_kill = Some(MemoryKill {
@@ -4965,6 +5224,185 @@ mod process_peak_tests {
         .unwrap();
         let legacy = kills_on(db, "cairn/class:cargoTest", &ub).await.unwrap();
         assert_eq!((legacy.alone, legacy.memory_brake), (3, None));
+    }
+
+    #[tokio::test]
+    async fn solo_ooms_keep_their_own_regime_and_survive_as_audit_evidence_after_recovery() {
+        use cairn_common::executor_protocol::{BuildJobs, ExecutionAllocation, NoCapReason};
+
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db("suite-oom-regimes.db").await);
+        let host = context("machine-device:machine");
+        let suite = "cairn/rust-tests";
+        let at_width = |mut metadata: CellExecutionMeta, jobs| {
+            metadata.allocation = Some(
+                ExecutionAllocation::uncapped(jobs, NoCapReason::CapNotImplemented, None, 1)
+                    .with_build_jobs(BuildJobs::new(jobs)),
+            );
+            metadata
+        };
+        let kill = |at, jobs, victim, bound, co_resident| {
+            let mut metadata = at_width(rustc_killed(victim, 16 * GIB, co_resident, at), jobs);
+            metadata.peak_rss_bytes = Some(10 * GIB + GIB / 2);
+            metadata.peak_process = completed(8 * GIB, at).peak_process;
+            if let Some(CommandStop::OomKilled { bound_bytes, .. }) = &mut metadata.stop {
+                *bound_bytes = bound;
+            }
+            metadata
+        };
+        let observe = |metadata, kind, budget| {
+            let db = db.clone();
+            let host = host.clone();
+            async move {
+                observe_suite_with_budget(
+                    db,
+                    Some(suite),
+                    CellCommandClass::CargoTest,
+                    &host,
+                    &metadata,
+                    kind,
+                    MachineAdmission::default(),
+                    CompletedSource::default(),
+                    budget,
+                )
+                .await
+            }
+        };
+        let resolve = || {
+            resolve_process_demand(
+                db.clone(),
+                None,
+                Some(suite),
+                CellCommandClass::CargoTest,
+                None,
+                &host,
+            )
+        };
+        let cap = 10 * GIB + 3 * GIB / 4;
+        let first = kill(10, 2, 8 * GIB, Some(cap), 0);
+        observe(first.clone(), CompletionKind::Failed, Some(12 * GIB)).await;
+        observe(first, CompletionKind::Failed, Some(12 * GIB)).await;
+        observe(
+            kill(20, 2, 4 * GIB, Some(cap), 0),
+            CompletionKind::Failed,
+            Some(12 * GIB),
+        )
+        .await;
+        observe(
+            kill(30, 3, 3 * GIB, Some(12 * GIB), 0),
+            CompletionKind::Failed,
+            None,
+        )
+        .await;
+        observe(
+            kill(40, 2, 6 * GIB, Some(cap), 1),
+            CompletionKind::Failed,
+            None,
+        )
+        .await;
+        observe(kill(50, 2, 6 * GIB, None, 0), CompletionKind::Failed, None).await;
+
+        let evidence = resolve().await;
+        let matching = evidence
+            .matching_solo_oom(2, Some(16 * GIB), Some(cap), Some(12 * GIB), false)
+            .unwrap();
+        assert_eq!(matching.count, 2);
+        assert_eq!(matching.killed_at_unix_ms, 20);
+        assert_eq!(matching.victim_bytes, Some(4 * GIB));
+        assert_eq!(matching.tree_bytes, Some(10 * GIB + GIB / 2));
+        assert_eq!(matching.bound_bytes, Some(cap));
+        assert_eq!(matching.process.unwrap().bytes, 8 * GIB);
+        assert_eq!(
+            evidence
+                .matching_solo_oom(3, Some(16 * GIB), Some(12 * GIB), None, false)
+                .unwrap()
+                .count,
+            1
+        );
+        assert!(evidence
+            .matching_solo_oom(1, Some(16 * GIB), Some(cap), Some(12 * GIB), false)
+            .is_none());
+        assert!(evidence
+            .matching_solo_oom(2, Some(16 * GIB), Some(cap + 1), Some(12 * GIB), false)
+            .is_none());
+        assert!(evidence
+            .matching_solo_oom(2, Some(16 * GIB), Some(cap), Some(12 * GIB), true)
+            .is_none());
+        assert!(evidence
+            .matching_solo_oom(2, Some(16 * GIB), None, Some(12 * GIB), false)
+            .is_none());
+        assert!(evidence
+            .matching_solo_oom(2, Some(17 * GIB), Some(cap), Some(12 * GIB), false)
+            .is_none());
+        assert!(evidence
+            .matching_solo_oom(2, Some(16 * GIB), Some(cap), Some(13 * GIB), false)
+            .is_none());
+
+        let mut clean = at_width(completed(4 * GIB, 25), 2);
+        clean.build_job_processes = Some(BuildJobProcesses {
+            processes: 8,
+            largest_bytes: 4 * GIB,
+            typical_bytes: 2 * GIB,
+        });
+        let peer = context("peer-device:peer");
+        observe_suite_with_budget(
+            db.clone(),
+            Some(suite),
+            CellCommandClass::CargoTest,
+            &peer,
+            &clean,
+            CompletionKind::Succeeded,
+            MachineAdmission::default(),
+            CompletedSource::default(),
+            Some(16 * GIB),
+        )
+        .await;
+        assert!(resolve()
+            .await
+            .matching_solo_oom(2, Some(16 * GIB), Some(cap), Some(12 * GIB), false)
+            .is_none());
+        assert!(resolve()
+            .await
+            .matching_solo_oom(3, Some(16 * GIB), Some(12 * GIB), None, false)
+            .is_some());
+
+        clean.finished_at_unix_ms = 35;
+        observe(clean, CompletionKind::Succeeded, Some(cap)).await;
+        observe(
+            kill(34, 2, 7 * GIB, Some(cap), 0),
+            CompletionKind::Failed,
+            None,
+        )
+        .await;
+        assert!(resolve().await.solo_ooms.is_empty());
+
+        observe(
+            kill(60, 2, 7 * GIB, Some(cap), 0),
+            CompletionKind::Failed,
+            Some(12 * GIB),
+        )
+        .await;
+        assert!(resolve()
+            .await
+            .matching_solo_oom(2, Some(16 * GIB), Some(cap), Some(12 * GIB), false)
+            .is_some());
+        forget_kills_on(&db, "machine").await.unwrap();
+        observe(
+            kill(61, 2, 7 * GIB, Some(cap), 0),
+            CompletionKind::Failed,
+            None,
+        )
+        .await;
+        assert!(resolve().await.solo_ooms.is_empty());
+        let audited = db
+            .query_all(
+                "SELECT killed_at_unix_ms FROM memory_kill_events WHERE scope_key=?1
+               AND solo_oom_json IS NOT NULL ORDER BY killed_at_unix_ms",
+                (suite,),
+                |row| Ok(row.get::<i64>(0)?),
+            )
+            .await
+            .unwrap();
+        assert_eq!(audited, vec![10, 20, 30, 34, 60, 61]);
     }
 
     #[tokio::test]
@@ -6452,6 +6890,7 @@ mod tests {
             service_bounds: None,
             fence_unavailable: None,
             isolated_bucket_projections: false,
+            memory_limited_cargo_jobs: false,
         }
     }
 
@@ -6598,6 +7037,7 @@ mod tests {
                 concurrency_units,
                 source: ResourceReservationSource::Unmeasured,
                 measured_peak_bytes: None,
+                cargo_worker_demand_bytes: None,
                 test_phase: None,
                 admission: Default::default(),
             };
@@ -6631,6 +7071,7 @@ mod tests {
             concurrency_units: 1,
             source: ResourceReservationSource::Unmeasured,
             measured_peak_bytes: None,
+            cargo_worker_demand_bytes: None,
             test_phase: None,
             admission: Default::default(),
         };
@@ -6694,6 +7135,7 @@ mod tests {
             concurrency_units: 1,
             source: ResourceReservationSource::Unmeasured,
             measured_peak_bytes: None,
+            cargo_worker_demand_bytes: None,
             test_phase: None,
             admission: Default::default(),
         }
@@ -6819,6 +7261,7 @@ mod tests {
             concurrency_units: 1,
             source: ResourceReservationSource::Unmeasured,
             measured_peak_bytes: None,
+            cargo_worker_demand_bytes: None,
             test_phase: None,
             admission: Default::default(),
         };
@@ -7032,6 +7475,7 @@ mod tests {
                 concurrency_units: 1,
                 source: ResourceReservationSource::Unmeasured,
                 measured_peak_bytes: None,
+                cargo_worker_demand_bytes: None,
                 test_phase: None,
                 admission: Default::default(),
             },
@@ -7083,6 +7527,7 @@ mod tests {
             concurrency_units: 1,
             source: ResourceReservationSource::Unmeasured,
             measured_peak_bytes: None,
+            cargo_worker_demand_bytes: None,
             test_phase: None,
             admission: Default::default(),
         };

@@ -946,6 +946,8 @@ fn captured_raw_memory_fit_inputs_change_real_replay_placement() {
                 bound_bytes: None,
                 context: machine.into(),
                 kernel_kills: true,
+                cargo_jobs: None,
+                memory_brake: None,
                 memory_fit_demand_bytes: None,
                 memory_fit_floor_bytes: None,
             },
@@ -1034,6 +1036,8 @@ fn safety_audit_checks_admissible_alternatives_and_defends_process_refusals() {
                 bound_bytes: None,
                 context: machine.into(),
                 kernel_kills: true,
+                cargo_jobs: None,
+                memory_brake: None,
                 memory_fit_demand_bytes: (machine == "m01").then_some(budget * 2),
                 memory_fit_floor_bytes: None,
             },
@@ -1138,6 +1142,8 @@ pub(in crate::placement_sim) fn campaign_fixture() -> Corpus {
                     bound_bytes: None,
                     context: machine.into(),
                     kernel_kills: true,
+                    cargo_jobs: None,
+                    memory_brake: None,
                     memory_fit_demand_bytes: (clamped && machine == "m01").then_some(budget * 2),
                     memory_fit_floor_bytes: None,
                 },
@@ -1169,6 +1175,216 @@ pub(in crate::placement_sim) fn campaign_fixture() -> Corpus {
 }
 
 #[test]
+fn replay_prices_the_memory_limited_cargo_tree() {
+    use crate::placement_facts::HardKeyFacts;
+    use crate::process_evidence::{ProcessDemand, ProcessEvidence};
+    use cairn_common::executor_protocol::{CellCommandClass, ProcessDemandBasis};
+
+    const GIB: u64 = 1 << 30;
+    let mut corpus = fixture();
+    let machine = &corpus.machines[0];
+    let arrival = &mut corpus.traces[0].arrivals[0];
+    arrival.command_class = CellCommandClass::CargoClippy;
+    arrival.reservation = Default::default();
+    arrival.memory_charge_bytes_by_machine = None;
+    let bound = Some(43 * GIB / 4);
+    arrival.hard_key_facts_by_machine.insert(
+        machine.id.clone(),
+        HardKeyFacts {
+            total_bytes: Some(16 * GIB),
+            standing_bytes: None,
+            memory_budget_bytes: Some(machine.memory_budget_bytes),
+            bound_bytes: bound,
+            context: machine.id.clone(),
+            kernel_kills: true,
+            cargo_jobs: Some(1),
+            memory_brake: Some(true),
+            memory_fit_demand_bytes: None,
+            memory_fit_floor_bytes: None,
+        },
+    );
+    arrival.process_evidence_by_machine.insert(
+        machine.id.clone(),
+        ProcessEvidence {
+            demand: Some(ProcessDemand {
+                peak_bytes: 851 * GIB / 100,
+                name: Some("clippy-driver".into()),
+                suite: Some("rust-lint".into()),
+                measured_on: Some(machine.id.clone()),
+                kills_here: None,
+                basis: ProcessDemandBasis::ThisPlatform,
+            }),
+            slot_trees: [(1, 171 * GIB / 20), (8, 12 * GIB)].into(),
+            ..Default::default()
+        },
+    );
+    let reservation = replayed_reservation(arrival, machine).unwrap();
+    assert_eq!(
+        reservation.cargo_jobs(8, Some(machine.memory_budget_bytes), bound),
+        1
+    );
+    assert_eq!(
+        reservation.measured_peak_bytes,
+        Some(cairn_common::executor_protocol::with_measured_headroom(
+            171 * GIB / 20
+        ))
+    );
+}
+
+#[test]
+fn replay_charges_the_process_when_the_new_width_has_no_tree_yet() {
+    use crate::placement_facts::HardKeyFacts;
+    use crate::process_evidence::{ProcessEvidence, ProcessSample};
+    use cairn_common::executor_protocol::{
+        with_measured_headroom, CellCommandClass, ResourceReservationSource,
+    };
+
+    const GIB: u64 = 1 << 30;
+    let mut corpus = fixture();
+    let machine = &corpus.machines[0];
+    let arrival = &mut corpus.traces[0].arrivals[0];
+    arrival.command_class = CellCommandClass::CargoClippy;
+    let process = 851 * GIB / 100;
+    let demand = with_measured_headroom(process);
+    arrival.reservation = ResourceReservation {
+        memory_bytes: 12 * GIB,
+        cargo_worker_demand_bytes: Some(demand),
+        ..Default::default()
+    };
+    arrival.memory_charge_bytes_by_machine = None;
+    arrival.hard_key_facts_by_machine.insert(
+        machine.id.clone(),
+        HardKeyFacts {
+            total_bytes: Some(16 * GIB),
+            standing_bytes: None,
+            memory_budget_bytes: Some(machine.memory_budget_bytes),
+            bound_bytes: Some(43 * GIB / 4),
+            context: machine.id.clone(),
+            kernel_kills: true,
+            cargo_jobs: Some(1),
+            memory_brake: Some(true),
+            memory_fit_demand_bytes: None,
+            memory_fit_floor_bytes: Some(6 * GIB),
+        },
+    );
+    arrival.process_evidence_by_machine.insert(
+        machine.id.clone(),
+        ProcessEvidence {
+            slot_trees: [(8, 12 * GIB)].into(),
+            representative_suite_process: Some(ProcessSample {
+                bytes: process,
+                name: "clippy-driver".into(),
+                observed_at_unix_ms: 1,
+            }),
+            ..Default::default()
+        },
+    );
+    let reservation = replayed_reservation(arrival, machine).unwrap();
+    assert_eq!(reservation.memory_charge_bytes(), demand);
+    assert_eq!(reservation.source, ResourceReservationSource::Unmeasured);
+    assert_eq!(reservation.measured_peak_bytes, None);
+}
+
+#[test]
+fn repeat_solo_oom_excludes_only_the_same_cargo_regime() {
+    use super::super::super::{
+        placement_facts::HardKeyFacts,
+        process_evidence::{ProcessEvidence, SoloOomEvidence},
+    };
+
+    const GIB: u64 = 1 << 30;
+    let mut corpus = fixture();
+    let era =
+        super::super::protocol_era::PeerProtocolEra::of(corpus.header.peer_protocol_basis).unwrap();
+    let machine = &corpus.machines[0];
+    let entry = &mut corpus.traces[0].arrivals[0];
+    let bound = 43 * GIB / 4;
+    let facts = HardKeyFacts {
+        total_bytes: Some(16 * GIB),
+        standing_bytes: Some(0),
+        memory_budget_bytes: Some(12 * GIB),
+        bound_bytes: Some(bound),
+        context: machine.id.clone(),
+        kernel_kills: true,
+        cargo_jobs: Some(8),
+        memory_brake: Some(true),
+        memory_fit_demand_bytes: None,
+        memory_fit_floor_bytes: None,
+    };
+    let evidence = ProcessEvidence {
+        solo_ooms: vec![SoloOomEvidence {
+            count: 3,
+            jobs: 8,
+            capacity_bytes: bound,
+            memory_brake: true,
+            machine_total_bytes: Some(16 * GIB),
+            bound_bytes: Some(bound),
+            memory_budget_bytes: Some(12 * GIB),
+            victim_bytes: Some(6 * GIB),
+            tree_bytes: Some(11 * GIB),
+            process: None,
+            killed_at_unix_ms: 100,
+        }],
+        ..Default::default()
+    };
+    let refusal = facts.repeat_solo_oom(&evidence).expect("same regime");
+    let description = refusal.describe();
+    for fragment in ["3 solo OOM", "8 Cargo", "6.00 GiB", "11.00 GiB"] {
+        assert!(description.contains(fragment), "{description}");
+    }
+
+    entry
+        .process_evidence_by_machine
+        .insert(machine.id.clone(), evidence);
+    for (facts, excluded) in [
+        (facts.clone(), true),
+        (
+            HardKeyFacts {
+                cargo_jobs: Some(1),
+                ..facts.clone()
+            },
+            false,
+        ),
+        (
+            HardKeyFacts {
+                bound_bytes: Some(12 * GIB),
+                ..facts.clone()
+            },
+            false,
+        ),
+        (
+            HardKeyFacts {
+                total_bytes: Some(32 * GIB),
+                ..facts.clone()
+            },
+            false,
+        ),
+        (
+            HardKeyFacts {
+                memory_brake: Some(false),
+                ..facts.clone()
+            },
+            false,
+        ),
+        (
+            HardKeyFacts {
+                kernel_kills: false,
+                ..facts
+            },
+            false,
+        ),
+    ] {
+        entry
+            .hard_key_facts_by_machine
+            .insert(machine.id.clone(), facts);
+        assert_eq!(
+            audit::hard_violations(era, entry, machine).contains(&"repeat_solo_oom"),
+            excluded,
+        );
+    }
+}
+
+#[test]
 fn a_refused_prior_pair_has_no_charge_exposure() {
     use super::super::super::{placement_facts::HardKeyFacts, resource_profiles::ProcessDemand};
     use cairn_common::executor_protocol::ResourceReservationSource;
@@ -1187,6 +1403,8 @@ fn a_refused_prior_pair_has_no_charge_exposure() {
             bound_bytes: Some(45 * GIB / 4),
             context: machine.id.clone(),
             kernel_kills: true,
+            cargo_jobs: None,
+            memory_brake: None,
             memory_fit_demand_bytes: None,
             memory_fit_floor_bytes: None,
         },

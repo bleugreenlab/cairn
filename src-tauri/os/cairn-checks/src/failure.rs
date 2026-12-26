@@ -1498,6 +1498,7 @@ pub fn transient_placement_refusal(
         | Reason::ExceedsExecutorMemoryBound { .. }
         | Reason::StatedFloorExceedsBudget { .. }
         | Reason::MemoryKillExcluded { .. }
+        | Reason::RepeatSoloOom { .. }
         | Reason::ProcessTooLarge(_)
         | Reason::UntrustedVerdictPlatform { .. }
         | Reason::Drained

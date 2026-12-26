@@ -1426,21 +1426,6 @@ impl<H> FleetRuntime<H> {
         }
     }
 
-    pub fn machine_admission(
-        &self,
-        executor_id: &str,
-        batch_siblings: u32,
-    ) -> resource_profiles::MachineAdmission {
-        resource_profiles::MachineAdmission {
-            memory_brake: self
-                .connections
-                .lock()
-                .get(executor_id)
-                .is_some_and(memory_brake_exists),
-            batch_siblings,
-        }
-    }
-
     pub fn residency_link_is_fresh(&self, executor_id: &str, generation: u64) -> bool {
         self.connections
             .lock()
@@ -4117,15 +4102,19 @@ impl<H> FleetRuntime<H> {
                         &request.env,
                     )
                 };
-                crate::resource_profiles::observe_suite(
+                crate::resource_profiles::observe_suite_with_budget(
                     db.clone(),
                     learning.suite(learned_suite.as_deref()),
                     request.command_class,
                     profile_context,
                     metadata,
                     kind,
-                    self.machine_admission(&selected.executor_id, 0),
+                    resource_profiles::MachineAdmission {
+                        memory_brake: selected.memory_brake,
+                        batch_siblings: 0,
+                    },
                     source(true, learning),
+                    selected.capabilities.memory_budget_bytes,
                 )
                 .await;
                 crate::resource_profiles::observe_completed(
@@ -4164,14 +4153,14 @@ impl<H> FleetRuntime<H> {
                         expected_ms,
                     });
                 }
-                let machine = self.machine_admission(
-                    &selected.executor_id,
-                    if batch_items_share_the_machine {
+                let machine = resource_profiles::MachineAdmission {
+                    memory_brake: selected.memory_brake,
+                    batch_siblings: if batch_items_share_the_machine {
                         items.len().saturating_sub(1) as u32
                     } else {
                         0
                     },
-                );
+                };
                 let began_on_the_cell = |index: usize| index == 0 && !batch_items_share_the_machine;
                 let learned: Vec<_> = items
                     .iter()
@@ -4191,7 +4180,7 @@ impl<H> FleetRuntime<H> {
                         continue;
                     }
                     let learning = suite.learning;
-                    crate::resource_profiles::observe_suite(
+                    crate::resource_profiles::observe_suite_with_budget(
                         db.clone(),
                         learning.suite(learned[index].1.as_deref()),
                         suite.class,
@@ -4203,6 +4192,7 @@ impl<H> FleetRuntime<H> {
                         ),
                         machine,
                         source(began_on_the_cell(index), learning),
+                        selected.capabilities.memory_budget_bytes,
                     )
                     .await;
                 }
@@ -6155,6 +6145,7 @@ mod dispatch_connection_generation_tests {
             device_id: entry.identity.device_id.clone(),
             generation: entry.generation,
             capacity_revision: entry.capacity_revision,
+            memory_brake: false,
             sender: entry.sender.clone(),
             colocated: false,
             capabilities: entry.advertisement.capabilities.clone(),

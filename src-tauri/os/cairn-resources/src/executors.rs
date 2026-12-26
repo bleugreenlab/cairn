@@ -12843,6 +12843,7 @@ pub(crate) mod tests {
                     concurrency_units: 1,
                     source: ResourceReservationSource::Learned,
                     measured_peak_bytes: None,
+                    cargo_worker_demand_bytes: None,
                     test_phase: None,
                     admission: Default::default(),
                 },

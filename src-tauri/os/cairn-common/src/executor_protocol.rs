@@ -8385,6 +8385,11 @@ pub struct LearnedResourceEstimate {
 /// both lists, and an older executor decodes a refusal that carries
 /// `largest_directories` as it decodes any other.
 ///
+/// cairn/11109 does not move the number. Older executors omit the Cargo jobs
+/// capability, so the runner prices them at their existing CPU slot width
+/// and sends no worker demand. New executors enforce the memory ceiling only
+/// when the runner sends that optional demand; older runners do not send it.
+///
 /// cairn/5472 does not move the number. It adds
 /// [`PlacementOutcome::Waiting`] and
 /// [`PlacementRejectionReason::MemoryKillExcluded`], both of which only the
@@ -13441,6 +13446,8 @@ pub struct ExecutorCapabilities {
     pub fence_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolated_bucket_projections: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_limited_cargo_jobs: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -14003,6 +14010,8 @@ pub struct ResourceReservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_peak_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_worker_demand_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_phase: Option<TestPhaseEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stated: Option<StatedReservation>,
@@ -14144,6 +14153,7 @@ impl Default for ResourceReservation {
             concurrency_units: default_concurrency_units(),
             source: ResourceReservationSource::Unmeasured,
             measured_peak_bytes: None,
+            cargo_worker_demand_bytes: None,
             test_phase: None,
             stated: None,
             admission: AdmissionMode::Ordinary,
@@ -14160,6 +14170,21 @@ impl ResourceReservation {
 
     pub fn memory_charge_bytes(&self) -> u64 {
         self.memory_bytes.max(self.measured_peak_bytes.unwrap_or(0))
+    }
+
+    pub fn cargo_jobs(
+        &self,
+        cpu_width: u32,
+        budget_bytes: Option<u64>,
+        bound_bytes: Option<u64>,
+    ) -> u32 {
+        build_jobs::memory_limited_cargo_jobs(
+            cpu_width,
+            budget_bytes,
+            bound_bytes,
+            self.cargo_worker_demand_bytes
+                .or(Some(self.memory_charge_bytes())),
+        )
     }
 
     pub fn stated_exclusive(&self) -> bool {
@@ -14235,6 +14260,7 @@ mod lane_charge_tests {
     fn lane() -> ResourceReservation {
         ResourceReservation {
             measured_peak_bytes: Some(31 * GIB),
+            cargo_worker_demand_bytes: None,
             test_phase: Some(TestPhaseEvidence {
                 peak_bytes: 4 * GIB,
                 bytes_per_concurrent_test: GIB / 2,
@@ -18630,6 +18656,7 @@ impl ResidencyFootprint {
             concurrency_units: 0,
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
+            cargo_worker_demand_bytes: None,
             test_phase: None,
             admission: Default::default(),
         }
@@ -19007,6 +19034,7 @@ impl CellOccupancy {
             concurrency_units: 0,
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
+            cargo_worker_demand_bytes: None,
             test_phase: None,
             admission: Default::default(),
         };
@@ -25650,6 +25678,13 @@ pub enum PlacementRejectionReason {
         machine_total_bytes: u64,
         killed_at_unix_ms: u64,
     },
+    RepeatSoloOom {
+        count: u32,
+        jobs: u32,
+        capacity_bytes: u64,
+        victim_bytes: Option<u64>,
+        tree_bytes: Option<u64>,
+    },
     ProcessTooLarge(ProcessMisfit),
     ProcessDeferred(ProcessMisfit),
     OutrankedBy {
@@ -25933,6 +25968,15 @@ impl PlacementRejectionReason {
                 describe_gib(*machine_total_bytes),
                 describe_age(*killed_at_unix_ms)
             ),
+            Self::RepeatSoloOom { count, jobs, capacity_bytes, victim_bytes, tree_bytes } => {
+                let peak = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".to_owned(), describe_gib);
+                format!(
+                    "excluded after {count} solo OOM kill(s) at {jobs} Cargo build job(s) and {} memory capacity (victim RSS {}, tree peak {}); those runs started without co-resident commands, and the current memory and job regime matches",
+                    describe_gib(*capacity_bytes),
+                    peak(*victim_bytes),
+                    peak(*tree_bytes),
+                )
+            }
             Self::ProcessTooLarge(misfit) => misfit.describe(),
             Self::ProcessDeferred(misfit) => format!(
                 "deferred: {}; offered only when no machine that can hold that can take the work",
@@ -30719,6 +30763,7 @@ mod tests {
             concurrency_units: 1,
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
+            cargo_worker_demand_bytes: None,
             test_phase: None,
             admission: Default::default(),
         };
@@ -30789,6 +30834,7 @@ mod tests {
             concurrency_units,
             source: ResourceReservationSource::Declared,
             measured_peak_bytes: None,
+            cargo_worker_demand_bytes: None,
             test_phase: None,
             admission: Default::default(),
         }
@@ -31208,6 +31254,7 @@ mod tests {
                     concurrency_units: 1,
                     source: ResourceReservationSource::Learned,
                     measured_peak_bytes: None,
+                    cargo_worker_demand_bytes: None,
                     test_phase: None, admission: Default::default(), },
                 reservation_rationale: ReservationRationale { stated_admission: None,
                     declared_concurrency_units: Some(1),
@@ -31316,6 +31363,7 @@ mod tests {
                 concurrency_units: 1,
                 source: ResourceReservationSource::Unmeasured,
                 measured_peak_bytes: None,
+                cargo_worker_demand_bytes: None,
                 test_phase: None,
                 admission: Default::default(),
             },
@@ -31457,6 +31505,7 @@ mod tests {
                 service_bounds: None,
                 fence_unavailable: None,
                 isolated_bucket_projections: false,
+                memory_limited_cargo_jobs: false,
             },
             current_load: 1,
             observed_at_unix_ms: 4,
@@ -31946,6 +31995,7 @@ mod tests {
                 concurrency_units: 0,
                 source: ResourceReservationSource::Declared,
                 measured_peak_bytes: None,
+                cargo_worker_demand_bytes: None,
                 test_phase: None,
                 admission: Default::default(),
             }),
@@ -32125,6 +32175,7 @@ mod tests {
             concurrency_units: 1,
             source: ResourceReservationSource::Learned,
             measured_peak_bytes: None,
+            cargo_worker_demand_bytes: None,
             test_phase: None,
             admission: Default::default(),
         };

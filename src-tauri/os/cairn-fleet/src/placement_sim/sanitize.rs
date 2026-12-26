@@ -107,6 +107,14 @@ impl Sanitizer {
                 }
             }
         }
+        if let Some(process) = &mut evidence.representative_suite_process {
+            process.name = self.token(&process.name);
+        }
+        for kill in &mut evidence.solo_ooms {
+            if let Some(process) = &mut kill.process {
+                process.name = self.token(&process.name);
+            }
+        }
         evidence
     }
     pub fn source(&mut self, sanitized_row: &str, table: &str, event_id: &str, query: &str) {

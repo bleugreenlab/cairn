@@ -415,6 +415,7 @@ pub(crate) fn declared_check_reservation(
         concurrency_units: 0,
         source: ResourceReservationSource::Declared,
         measured_peak_bytes: None,
+        cargo_worker_demand_bytes: None,
         test_phase: None,
         admission: Default::default(),
     }

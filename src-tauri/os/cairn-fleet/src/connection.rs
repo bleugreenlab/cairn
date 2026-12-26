@@ -1341,6 +1341,7 @@ pub fn stated_floor_rejection(
 pub struct SelectedExecutor {
     pub executor_id: String,
     pub capacity_revision: u64,
+    pub memory_brake: bool,
     pub device_id: String,
     pub generation: u64,
     pub sender: mpsc::UnboundedSender<ExecutorMessage>,
@@ -1363,6 +1364,7 @@ pub fn selected_executor(entry: &ExecutorConnectionState) -> SelectedExecutor {
         device_id: entry.identity.device_id.clone(),
         generation: entry.generation,
         capacity_revision: entry.capacity_revision,
+        memory_brake: memory_brake_exists(entry),
         sender: entry.sender.clone(),
         colocated: entry.colocated,
         capabilities: entry.advertisement.capabilities.clone(),

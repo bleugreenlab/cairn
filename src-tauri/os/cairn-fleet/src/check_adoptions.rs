@@ -2697,6 +2697,7 @@ mod tests {
                 device_id: connection.identity.device_id.clone(),
                 generation: connection.generation,
                 capacity_revision: connection.capacity_revision,
+                memory_brake: false,
                 sender: connection.sender.clone(),
                 colocated: false,
                 capabilities: connection.advertisement.capabilities.clone(),

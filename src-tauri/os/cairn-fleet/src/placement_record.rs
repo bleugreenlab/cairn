@@ -133,6 +133,7 @@ pub fn placement_rejection_signature(reason: &PlacementRejectionReason) -> Strin
         PlacementRejectionReason::ExceedsExecutorMemoryBound { .. } => "exceedsExecutorMemoryBound",
         PlacementRejectionReason::StatedFloorExceedsBudget { .. } => "statedFloorExceedsBudget",
         PlacementRejectionReason::MemoryKillExcluded { .. } => "memoryKillExcluded",
+        PlacementRejectionReason::RepeatSoloOom { .. } => "repeatSoloOom",
         PlacementRejectionReason::ProcessTooLarge(_) => "processTooLarge",
         PlacementRejectionReason::ProcessDeferred(_) => "processDeferred",
         PlacementRejectionReason::OutrankedBy { .. } => "outrankedBy",

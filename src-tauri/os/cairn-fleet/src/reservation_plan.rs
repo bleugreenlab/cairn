@@ -1,10 +1,11 @@
 use crate::{
     check_declaration::{item_command, CompileClosure, SuiteLearning},
     eligibility::{aggregate_batch_learned_estimates, clamp_declared_concurrency},
-    placement_facts::{prior_share_ceiling, MemoryFit},
+    placement_facts::{cargo_slot_width, prior_share_ceiling, MemoryFit},
     profile_reads,
     resource_profiles::{self, StatedBatchAdmission},
 };
+use cairn_common::executor_protocol::build_jobs::cargo_memory_capacity;
 use cairn_common::executor_protocol::{
     CellRequest, CommandResourceIdentity, ExecutorCapabilities, ProcessBatch, ReservationRationale,
     ResourceReservation, ResourceReservationSource,
@@ -20,6 +21,7 @@ pub struct ReservationPlan {
     pub resolves: bool,
     pub stated: ResourceReservation,
     pub parallel_width: u32,
+    command_sets_cargo_jobs: bool,
     pub suite: Option<String>,
     pub batch_suites: Vec<BatchSuite>,
     needs_scopes: Vec<String>,
@@ -156,6 +158,18 @@ impl ReservationPlan {
         needs_scopes.sort();
         needs_scopes.dedup();
         let admission = batch.and_then(StatedBatchAdmission::of);
+        use cairn_common::executor_protocol::build_jobs::ShellJobs;
+        let sets_jobs = |text: &str, env: &[(String, String)]| {
+            ShellJobs::of(text) != ShellJobs::Unset
+                || env.iter().any(|(name, _)| name == "CARGO_BUILD_JOBS")
+        };
+        let command_sets_cargo_jobs = sets_jobs(&request.command, &request.env)
+            || batch.is_some_and(|batch| {
+                batch
+                    .items
+                    .iter()
+                    .any(|item| sets_jobs(&item.classified_command(), &item.env))
+            });
         Self {
             db,
             admission,
@@ -170,6 +184,7 @@ impl ReservationPlan {
             parallel_width: batch.filter(|batch| !batch.sequential).map_or(1, |batch| {
                 u32::try_from(batch.items.len()).unwrap_or(u32::MAX).max(1)
             }),
+            command_sets_cargo_jobs,
             suite,
             batch_suites,
             needs_scopes,
@@ -181,6 +196,24 @@ impl ReservationPlan {
     pub fn take_needs_worked_out(&self) -> u64 {
         self.needs_worked_out
             .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn has_managed_cargo_width(&self) -> bool {
+        self.parallel_width == 1
+            && !self.command_sets_cargo_jobs
+            && self.command_class.is_compile_class()
+    }
+
+    fn cargo_remeasurement_floor(&self) -> u64 {
+        self.stated
+            .stated
+            .and_then(|stated| stated.floor_bytes)
+            .max(
+                self.admission
+                    .as_ref()
+                    .and_then(|admission| admission.floor_bytes),
+            )
+            .unwrap_or(0)
     }
 
     pub fn needs_stamp(&self) -> profile_reads::NeedsStamp {
@@ -324,6 +357,10 @@ impl ReservationPlan {
         )
         .width;
         let compile = self.command_class.is_compile_class();
+        let budget = capabilities.memory_budget_bytes;
+        let bound = capabilities
+            .service_bounds
+            .and_then(|bounds| bounds.memory_max_bytes);
         if !self.resolves {
             let process_evidence = self.process_evidence(&context).await;
             let mut reservation = self.stated.clone();
@@ -343,7 +380,18 @@ impl ReservationPlan {
                 memory_fit_floor_bytes: None,
                 process_evidence,
             };
-            resolved.stamp_measured_peak(capabilities.memory_budget_bytes, slot_width);
+            let cargo_width = if compile && capabilities.memory_limited_cargo_jobs {
+                cargo_slot_width(
+                    &mut resolved.reservation,
+                    &resolved.process_evidence,
+                    slot_width,
+                    budget,
+                    bound,
+                )
+            } else {
+                slot_width
+            };
+            resolved.stamp_measured_peak(budget, cargo_width);
             if let Some(admission) = &self.admission {
                 admission.apply(&mut resolved);
             }
@@ -396,7 +444,31 @@ impl ReservationPlan {
         }
         if self.batch_suites.is_empty() || self.parallel_width > 1 {
             resolved.process_evidence = self.process_evidence(&context).await;
-            resolved.charge_measured_peak(capabilities.memory_budget_bytes, slot_width);
+            let cargo_width = if compile && capabilities.memory_limited_cargo_jobs {
+                cargo_slot_width(
+                    &mut resolved.reservation,
+                    &resolved.process_evidence,
+                    slot_width,
+                    budget,
+                    bound,
+                )
+            } else {
+                slot_width
+            };
+            if self.parallel_width > 1 && resolved.reservation.cargo_worker_demand_bytes.is_some() {
+                resolved.process_evidence.slot_tree = None;
+                resolved.process_evidence.slot_trees.clear();
+                resolved.process_evidence.solo_ooms.clear();
+            }
+            resolved.charge_measured_peak(budget, cargo_width);
+            if capabilities.memory_limited_cargo_jobs && self.has_managed_cargo_width() {
+                resolved.charge_narrow_remeasurement(
+                    cargo_memory_capacity(budget, bound),
+                    cargo_width,
+                    slot_width,
+                    self.cargo_remeasurement_floor(),
+                );
+            }
             resolved.charge_class_prior(prior_share_ceiling(capabilities));
         }
         if let Some(admission) = &self.admission {
@@ -486,6 +558,7 @@ impl ReservationPlan {
         let mut memory_fit_demand_bytes = None;
         let mut memory_fit_floor_bytes = None;
         let mut members = Vec::with_capacity(self.batch_suites.len());
+        let mut priced_items = Vec::with_capacity(self.batch_suites.len());
         let mut process_evidence = None;
         let slot_width = cairn_common::executor_protocol::CompileSlots::net(
             capabilities.admission_concurrency_budget(),
@@ -534,14 +607,57 @@ impl ReservationPlan {
                     context,
                 )
                 .await;
-                item.charge_measured_peak(memory_budget_bytes, slot_width);
-                item.charge_class_prior(prior_share_ceiling(capabilities));
                 process_evidence = Some(match process_evidence {
                     Some(held) => {
                         resource_profiles::ProcessEvidence::max(held, item.process_evidence.clone())
                     }
                     None => item.process_evidence.clone(),
                 });
+            }
+            priced_items.push(item);
+        }
+        let mut evidence = process_evidence.unwrap_or_default();
+        let cargo_width = if self.parallel_width == 1
+            && self.command_class.is_compile_class()
+            && capabilities.memory_limited_cargo_jobs
+        {
+            let fallback = priced_items
+                .iter()
+                .map(|item| item.reservation.memory_charge_bytes())
+                .max()
+                .unwrap_or_else(|| prior.memory_charge_bytes());
+            reservation.memory_bytes = fallback;
+            let width = cargo_slot_width(
+                &mut reservation,
+                &evidence,
+                slot_width,
+                memory_budget_bytes,
+                capabilities
+                    .service_bounds
+                    .and_then(|bounds| bounds.memory_max_bytes),
+            );
+            reservation.memory_bytes = 0;
+            width
+        } else {
+            slot_width
+        };
+        for mut item in priced_items {
+            if self.parallel_width == 1 {
+                item.charge_measured_peak(memory_budget_bytes, cargo_width);
+                if capabilities.memory_limited_cargo_jobs && self.has_managed_cargo_width() {
+                    item.charge_narrow_remeasurement(
+                        cargo_memory_capacity(
+                            memory_budget_bytes,
+                            capabilities
+                                .service_bounds
+                                .and_then(|bounds| bounds.memory_max_bytes),
+                        ),
+                        cargo_width,
+                        slot_width,
+                        self.cargo_remeasurement_floor(),
+                    );
+                }
+                item.charge_class_prior(prior_share_ceiling(capabilities));
                 members.push(item.reservation.clone());
             }
             reservation.memory_bytes = reservation.memory_bytes.max(item.reservation.memory_bytes);
@@ -570,7 +686,6 @@ impl ReservationPlan {
             learned_estimates.push(item.learned_estimate);
         }
         let mut memory_fit = MemoryFit::of_batch(memory_fits);
-        let mut evidence = process_evidence.unwrap_or_default();
         if self.parallel_width == 1 {
             if let Some(heaviest) = members
                 .iter()
@@ -579,6 +694,7 @@ impl ReservationPlan {
                 reservation = ResourceReservation {
                     disk_growth_bytes: reservation.disk_growth_bytes,
                     concurrency_units: reservation.concurrency_units,
+                    cargo_worker_demand_bytes: reservation.cargo_worker_demand_bytes,
                     ..heaviest.clone()
                 };
             }

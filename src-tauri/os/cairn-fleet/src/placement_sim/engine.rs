@@ -85,14 +85,60 @@ pub(super) fn replayed_reservation(
         .get(&machine.id)
         .filter(|_| !journaled)
     {
-        super::super::resource_profiles::stamp_measured_reservation(
+        stamp_replayed_memory(
+            entry,
+            machine,
+            compile_slots(machine).width,
             &mut reservation,
             evidence,
-            Some(machine.memory_budget_bytes),
-            compile_slots(machine).width,
         );
     }
     Ok(reservation)
+}
+
+pub(super) fn stamp_replayed_memory(
+    entry: &Arrival,
+    machine: &Machine,
+    cpu_width: u32,
+    reservation: &mut ResourceReservation,
+    evidence: &crate::process_evidence::ProcessEvidence,
+) {
+    use crate::{
+        placement_facts::cargo_slot_width,
+        resource_profiles::{narrow_remeasurement_charge, stamp_measured_reservation},
+    };
+    use cairn_common::executor_protocol::{
+        build_jobs::cargo_memory_capacity, ResourceReservationSource,
+    };
+
+    let facts = entry.hard_key_facts_by_machine.get(&machine.id);
+    let budget = facts.map_or(Some(machine.memory_budget_bytes), |facts| {
+        facts.memory_budget_bytes
+    });
+    let bound = facts.and_then(|facts| facts.bound_bytes);
+    let width = if entry.command_class.is_compile_class() {
+        cargo_slot_width(reservation, evidence, cpu_width, budget, bound)
+    } else {
+        cpu_width
+    };
+    stamp_measured_reservation(reservation, evidence, budget, width);
+    if reservation.stated.is_none() && facts.is_some_and(|facts| facts.cargo_jobs == Some(width)) {
+        let floor = facts
+            .and_then(|facts| facts.memory_fit_floor_bytes)
+            .unwrap_or(0);
+        if let Some(charge) = narrow_remeasurement_charge(
+            reservation,
+            evidence,
+            cargo_memory_capacity(budget, bound),
+            width,
+            cpu_width,
+            floor,
+        ) {
+            reservation.memory_bytes = charge;
+            reservation.measured_peak_bytes = None;
+            reservation.source = ResourceReservationSource::Unmeasured;
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntryOutcome {

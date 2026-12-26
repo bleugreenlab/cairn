@@ -83,10 +83,7 @@ fn refuse(
     let evidence = resource_profiles::ProcessEvidence {
         demand: Some(demand.clone()),
         unattributed: None,
-        unmeasured_compile: false,
-        test_phase: None,
-        unreadable_memory: Vec::new(),
-        slot_tree: None,
+        ..resource_profiles::ProcessEvidence::default()
     };
     match judge_process_evidence(
         &evidence,
@@ -187,10 +184,7 @@ fn an_unnamed_peak_is_waived_on_any_platform_with_its_arithmetic_shown() {
             kills_here: None,
             basis: Default::default(),
         }),
-        unmeasured_compile: false,
-        test_phase: None,
-        unreadable_memory: Vec::new(),
-        slot_tree: None,
+        ..resource_profiles::ProcessEvidence::default()
     };
     let budget = Some(24 * GIB / 100 * 85);
     for kernel_kills in [false, true] {
@@ -211,10 +205,7 @@ fn a_named_misfit_is_waived_only_where_nothing_kills() {
     let evidence = resource_profiles::ProcessEvidence {
         demand: Some(rustc(10 * GIB, None)),
         unattributed: None,
-        unmeasured_compile: false,
-        test_phase: None,
-        unreadable_memory: Vec::new(),
-        slot_tree: None,
+        ..resource_profiles::ProcessEvidence::default()
     };
     let judge = |kernel_kills| {
         judge_process_evidence(
@@ -252,10 +243,7 @@ fn a_fitting_unnamed_peak_leaves_no_record() {
             name: None,
             ..rustc(2 * GIB, None)
         }),
-        unmeasured_compile: false,
-        test_phase: None,
-        unreadable_memory: Vec::new(),
-        slot_tree: None,
+        ..resource_profiles::ProcessEvidence::default()
     };
     assert_eq!(
         judge_process_evidence(

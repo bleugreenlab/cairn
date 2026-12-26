@@ -136,6 +136,7 @@ pub fn fleet_entry_at(
                 service_bounds: None,
                 fence_unavailable: None,
                 isolated_bucket_projections: false,
+                memory_limited_cargo_jobs: false,
             },
             current_load: load,
             observed_at_unix_ms,

@@ -1,5 +1,80 @@
 use super::AloneReason;
 
+pub fn cargo_memory_capacity(budget: Option<u64>, bound: Option<u64>) -> Option<u64> {
+    [budget, bound].into_iter().flatten().min()
+}
+
+pub fn memory_limited_cargo_jobs(
+    cpu_width: u32,
+    memory_budget_bytes: Option<u64>,
+    memory_bound_bytes: Option<u64>,
+    worker_demand_bytes: Option<u64>,
+) -> u32 {
+    let cpu_width = cpu_width.max(1);
+    let capacity = cargo_memory_capacity(memory_budget_bytes, memory_bound_bytes);
+    match (capacity, worker_demand_bytes.filter(|demand| *demand > 0)) {
+        (Some(capacity), Some(demand)) => (capacity / demand).clamp(1, u64::from(cpu_width)) as u32,
+        _ => cpu_width,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cargo_jobs_fit_the_tighter_memory_ceiling() {
+    use super::with_measured_headroom;
+
+    const GIB: u64 = 1 << 30;
+    let demand = Some(with_measured_headroom(851 * GIB / 100));
+    assert_eq!(
+        memory_limited_cargo_jobs(8, Some(64 * GIB), Some(43 * GIB / 4), demand),
+        1
+    );
+    assert_eq!(
+        memory_limited_cargo_jobs(4, Some(64 * GIB), None, demand),
+        4
+    );
+    assert_eq!(
+        memory_limited_cargo_jobs(8, Some(128 * GIB), None, demand),
+        8
+    );
+    assert_eq!(
+        memory_limited_cargo_jobs(8, Some(15 * GIB), None, Some(7 * GIB)),
+        2
+    );
+    assert_eq!(memory_limited_cargo_jobs(8, Some(GIB), None, None), 8);
+    assert_eq!(memory_limited_cargo_jobs(0, None, None, demand), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn cargo_memory_policy_is_opt_in_on_both_wire_messages() {
+    use super::{ExecutorCapabilities, ResourceReservation};
+
+    let legacy_caps = serde_json::json!({"os":"linux","arch":"x86_64","logicalCores":8});
+    let capabilities: ExecutorCapabilities = serde_json::from_value(legacy_caps).unwrap();
+    assert!(!capabilities.memory_limited_cargo_jobs);
+    assert!(serde_json::to_value(&capabilities)
+        .unwrap()
+        .get("memoryLimitedCargoJobs")
+        .is_none());
+
+    let legacy_reservation = serde_json::json!({"memoryBytes":1,"diskGrowthBytes":0});
+    let mut reservation: ResourceReservation = serde_json::from_value(legacy_reservation).unwrap();
+    assert!(reservation.cargo_worker_demand_bytes.is_none());
+    assert!(serde_json::to_value(&reservation)
+        .unwrap()
+        .get("cargoWorkerDemandBytes")
+        .is_none());
+
+    reservation.cargo_worker_demand_bytes = Some(42);
+    let sent = serde_json::to_value(&reservation).unwrap();
+    assert_eq!(sent["cargoWorkerDemandBytes"], 42);
+    assert_eq!(
+        serde_json::from_value::<ResourceReservation>(sent).unwrap(),
+        reservation
+    );
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellJobs {
     Unset,

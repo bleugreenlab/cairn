@@ -863,6 +863,22 @@ pub fn hard_key_facts(
         kernel_kills: crate::connection::kernel_kills_for_memory(
             &machine.advertisement.capabilities.os,
         ),
+        cargo_jobs: resolved.reservation.cargo_worker_demand_bytes.map(|_| {
+            let caps = &machine.advertisement.capabilities;
+            let slot = CompileSlots::net(
+                crate::connection::effective_concurrency_budget(machine),
+                machine
+                    .room
+                    .as_ref()
+                    .map_or(0, |held| held.room.standing.cores),
+            );
+            resolved.reservation.cargo_jobs(
+                slot.width,
+                caps.memory_budget_bytes,
+                crate::connection::executor_memory_bound(machine),
+            )
+        }),
+        memory_brake: Some(crate::connection::memory_brake_exists(machine)),
         memory_fit_demand_bytes: resolved.memory_fit_demand_bytes,
         memory_fit_floor_bytes: resolved.memory_fit_floor_bytes,
     }
@@ -1043,7 +1059,9 @@ fn figure_candidate(input: FigureCandidate<'_>) -> FiguredCandidate {
     let reservation = resolved.map_or(&request.resource_reservation, |resolved| {
         &resolved.reservation
     });
-    if let Some(reason) = hard_process_refusal(machine, resolved)
+    if let Some(reason) = evidence
+        .and_then(|input| input.hard_key.repeat_solo_oom(&input.process_evidence))
+        .or_else(|| hard_process_refusal(machine, resolved))
         .or_else(|| executor_bound_rejection(machine, reservation))
         .or_else(|| {
             resource_profiles::stated_floor_rejection(
@@ -1189,11 +1207,15 @@ impl<H> FleetRuntime<H> {
                         )
                     })
                     .await;
+                    let mut hard_key = hard_key_facts(machine, &resolved);
+                    if !plan.has_managed_cargo_width() {
+                        hard_key.cargo_jobs = None;
+                    }
                     process_evidence.insert(
                         executor_id.clone(),
                         PlacementReplayInputs {
                             process_evidence: resolved.process_evidence.clone(),
-                            hard_key: hard_key_facts(machine, &resolved),
+                            hard_key,
                         },
                     );
                     self.record_memory_lookup_failures(&mut resolved, &executor_id);
@@ -4936,6 +4958,78 @@ mod room_short_tests {
 
 #[cfg(test)]
 mod candidate_assembly_tests {
+    #[test]
+    fn solo_oom_removes_the_only_candidate_until_cargo_width_changes() {
+        use super::{figure_candidate, FigureCandidate, FiguredCandidate};
+        use crate::placement_facts::HardKeyFacts;
+        use crate::placement_record::PlacementReplayInputs;
+        use crate::process_evidence::{ProcessEvidence, SoloOomEvidence};
+        use crate::testing::{fleet_entry, targeted_request};
+        use cairn_common::executor_protocol::PlacementRejectionReason;
+
+        const GIB: u64 = 1 << 30;
+        let (_, machine) = fleet_entry("small", "linux", 0, &[]);
+        let request = targeted_request("linux");
+        let capacity_bytes = 43 * GIB / 4;
+        let bound = Some(capacity_bytes);
+        let mut replay = PlacementReplayInputs {
+            process_evidence: ProcessEvidence {
+                solo_ooms: vec![SoloOomEvidence {
+                    count: 3,
+                    jobs: 8,
+                    capacity_bytes,
+                    memory_brake: true,
+                    machine_total_bytes: Some(16 * GIB),
+                    bound_bytes: bound,
+                    memory_budget_bytes: None,
+                    victim_bytes: Some(4 * GIB),
+                    tree_bytes: Some(12 * GIB),
+                    process: None,
+                    killed_at_unix_ms: 1,
+                }],
+                ..Default::default()
+            },
+            hard_key: HardKeyFacts {
+                total_bytes: Some(16 * GIB),
+                standing_bytes: None,
+                memory_budget_bytes: None,
+                bound_bytes: bound,
+                context: "device:small".into(),
+                kernel_kills: true,
+                cargo_jobs: Some(8),
+                memory_brake: Some(true),
+                memory_fit_demand_bytes: None,
+                memory_fit_floor_bytes: None,
+            },
+        };
+        let candidate = |evidence: &PlacementReplayInputs| {
+            figure_candidate(FigureCandidate {
+                machine: &machine,
+                request: &request,
+                resolved: None,
+                evidence: Some(evidence),
+                interactive: false,
+                execution_residency: None,
+                hosted_work: None,
+                away: false,
+                returns: false,
+            })
+        };
+        let FiguredCandidate::Excluded(rejection) = candidate(&replay) else {
+            panic!("the same Cargo regime is excluded before ranking");
+        };
+        assert!(matches!(
+            rejection.reason,
+            PlacementRejectionReason::RepeatSoloOom {
+                count: 3,
+                jobs: 8,
+                ..
+            }
+        ));
+        replay.hard_key.cargo_jobs = Some(1);
+        assert!(matches!(candidate(&replay), FiguredCandidate::Candidate(_)));
+    }
+
     use crate::candidate::{assemble_candidate, CandidateInputs};
     use crate::dispatcher::Preference;
     use crate::dispatcher::{Candidate, HardKey};

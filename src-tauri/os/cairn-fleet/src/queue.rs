@@ -2573,6 +2573,8 @@ pub mod tests {
                 bound_bytes: None,
                 context: "device:machine".into(),
                 kernel_kills: true,
+                cargo_jobs: None,
+                memory_brake: None,
                 memory_fit_demand_bytes: Some(1234),
                 memory_fit_floor_bytes: None,
             },

@@ -19,6 +19,14 @@ pub(super) fn hard_violations(
     machine: &Machine,
 ) -> Vec<&'static str> {
     let mut violations = Vec::new();
+    if entry
+        .hard_key_facts_by_machine
+        .get(&machine.id)
+        .zip(entry.process_evidence_by_machine.get(&machine.id))
+        .is_some_and(|(facts, evidence)| facts.repeat_solo_oom(evidence).is_some())
+    {
+        violations.push("repeat_solo_oom");
+    }
     if hard_process_refusal(entry, &machine.id) {
         violations.push("process_fit");
     }
@@ -161,11 +169,12 @@ pub(super) fn executor_need_with_options(
         .get(&machine.id)
         .filter(|_| !journaled)
     {
-        super::super::resource_profiles::stamp_measured_reservation(
+        super::engine::stamp_replayed_memory(
+            entry,
+            machine,
+            slots.width,
             &mut reservation,
             evidence,
-            Some(machine.memory_budget_bytes),
-            slots.width,
         );
     }
     let need = Need::of(

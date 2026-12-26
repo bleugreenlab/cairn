@@ -2,6 +2,8 @@ use cairn_common::executor_protocol::{
     CellExecutionMeta, CrowdedKills, MemoryKillEvent, ProcessDemandBasis, TestPhaseEvidence,
 };
 
+use std::collections::BTreeMap;
+
 const KILL_TOTAL_MARGIN_DIVISOR: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -146,6 +148,38 @@ pub struct SuiteKill {
     pub admission: KillAdmission,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SoloOomEvidence {
+    pub count: u32,
+    pub jobs: u32,
+    pub capacity_bytes: u64,
+    pub memory_brake: bool,
+    pub machine_total_bytes: Option<u64>,
+    pub bound_bytes: Option<u64>,
+    pub memory_budget_bytes: Option<u64>,
+    pub victim_bytes: Option<u64>,
+    pub tree_bytes: Option<u64>,
+    pub process: Option<ProcessSample>,
+    pub killed_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProcessSample {
+    pub name: String,
+    pub bytes: u64,
+    pub observed_at_unix_ms: u64,
+}
+
+impl SoloOomEvidence {
+    pub(crate) fn superseded_by(&self, newer: &ProcessSample) -> bool {
+        self.process.as_ref().is_some_and(|at_kill| {
+            newer.observed_at_unix_ms > self.killed_at_unix_ms
+                && newer.name == at_kill.name
+                && newer.bytes <= at_kill.bytes - at_kill.bytes.div_ceil(KILL_TOTAL_MARGIN_DIVISOR)
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProcessEvidence {
     pub unreadable_memory: Vec<cairn_common::executor_protocol::MemoryEvidenceFailure>,
@@ -156,9 +190,45 @@ pub struct ProcessEvidence {
     pub unmeasured_compile: bool,
     pub test_phase: Option<TestPhaseEvidence>,
     pub slot_tree: Option<SlotTree>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slot_trees: BTreeMap<u32, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solo_ooms: Vec<SoloOomEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub representative_suite_process: Option<ProcessSample>,
 }
 
 impl ProcessEvidence {
+    pub fn slot_tree_for(&self, jobs: u32) -> Option<SlotTree> {
+        self.slot_trees
+            .get(&jobs)
+            .map(|&tree_bytes| SlotTree { jobs, tree_bytes })
+            .or_else(|| self.slot_tree.filter(|tree| tree.jobs == jobs))
+    }
+
+    pub fn matching_solo_oom(
+        &self,
+        jobs: u32,
+        machine_total_bytes: Option<u64>,
+        bound_bytes: Option<u64>,
+        memory_budget_bytes: Option<u64>,
+        memory_brake: bool,
+    ) -> Option<SoloOomEvidence> {
+        self.solo_ooms
+            .iter()
+            .filter(|kill| {
+                kill.count > 0
+                    && kill.jobs == jobs
+                    && kill.capacity_bytes > 0
+                    && kill.machine_total_bytes == machine_total_bytes
+                    && kill.bound_bytes == bound_bytes
+                    && kill.memory_budget_bytes == memory_budget_bytes
+                    && kill.memory_brake == memory_brake
+            })
+            .max_by_key(|kill| (kill.count, kill.killed_at_unix_ms))
+            .cloned()
+    }
+
     pub fn max(left: Self, right: Self) -> Self {
         let slot_tree = match (left.slot_tree, right.slot_tree) {
             (Some(left), Some(right)) if left.jobs == right.jobs => Some(SlotTree {
@@ -167,6 +237,25 @@ impl ProcessEvidence {
             }),
             _ => None,
         };
+        let slot_trees = left
+            .slot_trees
+            .keys()
+            .chain(left.slot_tree.as_ref().map(|tree| &tree.jobs))
+            .filter_map(|&jobs| {
+                Some((
+                    jobs,
+                    left.slot_tree_for(jobs)?
+                        .tree_bytes
+                        .max(right.slot_tree_for(jobs)?.tree_bytes),
+                ))
+            })
+            .collect();
+        let mut solo_ooms = left.solo_ooms;
+        for kill in right.solo_ooms {
+            if !solo_ooms.contains(&kill) {
+                solo_ooms.push(kill);
+            }
+        }
         let mut unreadable_memory = left.unreadable_memory.clone();
         for failure in &right.unreadable_memory {
             if !unreadable_memory.contains(failure) {
@@ -176,6 +265,9 @@ impl ProcessEvidence {
         Self {
             unreadable_memory,
             slot_tree,
+            slot_trees,
+            solo_ooms,
+            representative_suite_process: None,
             demand: ProcessDemand::max(left.demand, right.demand),
             unattributed: ProcessDemand::max(left.unattributed, right.unattributed),
             unmeasured_compile: left.unmeasured_compile || right.unmeasured_compile,

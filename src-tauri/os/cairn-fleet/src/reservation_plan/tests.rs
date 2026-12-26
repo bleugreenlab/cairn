@@ -11,6 +11,92 @@ use cairn_common::wire_vocabulary::CellPriority;
 const GIB: u64 = 1 << 30;
 
 #[tokio::test]
+async fn rust_lint_prices_the_width_its_executor_will_run() {
+    use cairn_common::executor_protocol::{
+        BuildJobs, ExecutionAllocation, NoCapReason, PeakProcess,
+    };
+    use cairn_common::wire_vocabulary::ServiceBounds;
+
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("cargo-width.db").await);
+    let mut request = provenance_request();
+    request.command = "cargo clippy --workspace".into();
+    request.command_class = CellCommandClass::CargoClippy;
+    request.command_resource_identity.as_mut().unwrap().suite = Some("rust-lint".into());
+    let plan = ReservationPlan::new(db.clone(), &request, None);
+    let mut caps = capabilities_with_cores(8);
+    caps.memory_budget_bytes = Some(14 * GIB);
+    caps.service_bounds = Some(ServiceBounds {
+        memory_max_bytes: Some(43 * GIB / 4),
+        ..Default::default()
+    });
+    let context = ReservationPlan::context_for("device", "executor", &caps);
+    for (jobs, tree) in [(8, 12 * GIB), (1, 171 * GIB / 20)] {
+        let metadata = CellExecutionMeta {
+            stop: None,
+            allocation: Some(
+                ExecutionAllocation::uncapped(jobs, NoCapReason::CapNotImplemented, None, 1)
+                    .with_build_jobs(BuildJobs::new(jobs)),
+            ),
+            peak_rss_bytes: Some(tree),
+            peak_process: Some(PeakProcess {
+                bytes: 851 * GIB / 100,
+                name: Some("clippy-driver".into()),
+            }),
+            warmth: Some(ExecutionWarmth::Cold),
+            ..resource_profiles::oom_killed_for_test(GIB, None, 0, u64::from(9 - jobs))
+        };
+        resource_profiles::observe_suite(
+            db.clone(),
+            plan.suite.as_deref(),
+            request.command_class,
+            &context,
+            &metadata,
+            resource_profiles::CompletionKind::Succeeded,
+            resource_profiles::MachineAdmission::default(),
+            resource_profiles::CompletedSource::default(),
+        )
+        .await;
+    }
+    for (supports_narrowing, expected_width) in [(false, 8), (true, 1)] {
+        caps.memory_limited_cargo_jobs = supports_narrowing;
+        let resolved = plan
+            .resolve_for(
+                &request,
+                "device",
+                "executor",
+                &caps,
+                0,
+                resource_profiles::DurationContext {
+                    class: request.command_class,
+                    warmth: ExecutionWarmth::Cold,
+                    now_unix_ms: NOW,
+                },
+            )
+            .await;
+        assert_eq!(
+            resolved
+                .rationale
+                .slot_price
+                .expect("width-specific tree")
+                .jobs,
+            expected_width
+        );
+        assert_eq!(resolved.reservation.concurrency_units, 8);
+        if supports_narrowing {
+            assert_eq!(
+                resolved
+                    .reservation
+                    .cargo_jobs(8, caps.memory_budget_bytes, Some(43 * GIB / 4)),
+                1
+            );
+            assert!(resolved.reservation.memory_charge_bytes() <= 43 * GIB / 4);
+        } else {
+            assert!(resolved.reservation.cargo_worker_demand_bytes.is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measurement() {
     use cairn_common::executor_protocol::{StatedAdmission, StatedMemorySetBy};
     let db = Arc::new(cairn_core_base::storage::migrated_test_db("stated-admission.db").await);
@@ -749,6 +835,7 @@ async fn a_declared_concurrency_and_a_learned_lookup_are_both_on_the_record() {
         concurrency_units: 1,
         source: ResourceReservationSource::Declared,
         measured_peak_bytes: None,
+        cargo_worker_demand_bytes: None,
         test_phase: None,
         admission: Default::default(),
     };

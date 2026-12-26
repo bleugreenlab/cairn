@@ -1344,6 +1344,7 @@ pub(crate) mod tests {
         let reservation = |exclusive| ResourceReservation {
             memory_bytes: 18 << 30,
             measured_peak_bytes: Some(12 << 30),
+            cargo_worker_demand_bytes: None,
             stated: Some(StatedReservation {
                 floor_bytes: Some(18 << 30),
                 exclusive,

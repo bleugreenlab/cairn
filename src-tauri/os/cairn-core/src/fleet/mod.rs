@@ -429,6 +429,7 @@ impl CoreFleetExt for Fleet {
                 projects_served: vec![project.into()],
                 fence_unavailable: None,
                 isolated_bucket_projections: false,
+                memory_limited_cargo_jobs: false,
                 disk_budget_bytes: None,
                 memory_budget_bytes: None,
                 sandbox: None,

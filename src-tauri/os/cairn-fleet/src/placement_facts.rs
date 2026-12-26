@@ -153,11 +153,38 @@ pub struct HardKeyFacts {
     pub bound_bytes: Option<u64>,
     pub context: String,
     pub kernel_kills: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_jobs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_brake: Option<bool>,
     pub memory_fit_demand_bytes: Option<u64>,
     pub memory_fit_floor_bytes: Option<u64>,
 }
 
 impl HardKeyFacts {
+    pub fn repeat_solo_oom(
+        &self,
+        evidence: &process_evidence::ProcessEvidence,
+    ) -> Option<PlacementRejectionReason> {
+        if !self.kernel_kills {
+            return None;
+        }
+        let kill = evidence.matching_solo_oom(
+            self.cargo_jobs?,
+            self.total_bytes,
+            self.bound_bytes,
+            self.memory_budget_bytes,
+            self.memory_brake?,
+        )?;
+        Some(PlacementRejectionReason::RepeatSoloOom {
+            count: kill.count,
+            jobs: kill.jobs,
+            capacity_bytes: kill.capacity_bytes,
+            victim_bytes: kill.victim_bytes,
+            tree_bytes: kill.tree_bytes,
+        })
+    }
+
     pub fn as_inputs(&self) -> HardKeyInputs<'_> {
         HardKeyInputs {
             total_bytes: self.total_bytes,
@@ -243,6 +270,25 @@ pub fn unresolved_rationale(stated: &ResourceReservation) -> ReservationRational
         class_prior: None,
         unreadable_memory: Vec::new(),
     }
+}
+
+pub fn cargo_slot_width(
+    reservation: &mut ResourceReservation,
+    evidence: &process_evidence::ProcessEvidence,
+    cpu_width: u32,
+    budget_bytes: Option<u64>,
+    bound_bytes: Option<u64>,
+) -> u32 {
+    let demand = evidence
+        .demand
+        .as_ref()
+        .filter(|demand| demand.peak_bytes > 0)
+        .map(process_evidence::ProcessDemand::demand_bytes);
+    if reservation.cargo_worker_demand_bytes.is_none() {
+        reservation.cargo_worker_demand_bytes =
+            Some(demand.unwrap_or_else(|| reservation.memory_charge_bytes()));
+    }
+    reservation.cargo_jobs(cpu_width, budget_bytes, bound_bytes)
 }
 
 pub fn prior_share_ceiling(capabilities: &ExecutorCapabilities) -> Option<u64> {

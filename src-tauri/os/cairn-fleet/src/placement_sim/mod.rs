@@ -1478,6 +1478,8 @@ mod envelope_tests {
                 bound_bytes: bound,
                 context: "fixture".into(),
                 kernel_kills: true,
+                cargo_jobs: None,
+                memory_brake: None,
                 memory_fit_demand_bytes: None,
                 memory_fit_floor_bytes: None,
             };

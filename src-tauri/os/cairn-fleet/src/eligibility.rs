@@ -191,6 +191,7 @@ pub fn describe_memory_rejections(rejected: &[PlacementRejection]) -> Option<Str
             matches!(
                 rejection.reason,
                 PlacementRejectionReason::MemoryKillExcluded { .. }
+                    | PlacementRejectionReason::RepeatSoloOom { .. }
                     | PlacementRejectionReason::ProcessTooLarge(_)
                     | PlacementRejectionReason::ExceedsMemoryCeiling { .. }
             )
@@ -1213,6 +1214,7 @@ pub fn capabilities_with_cores(logical_cores: usize) -> ExecutorCapabilities {
         service_bounds: None,
         fence_unavailable: None,
         isolated_bucket_projections: false,
+        memory_limited_cargo_jobs: false,
     }
 }
 
@@ -1500,6 +1502,7 @@ mod peer_contract_tests {
             service_bounds: None,
             fence_unavailable: None,
             isolated_bucket_projections: false,
+            memory_limited_cargo_jobs: false,
         }
     }
 

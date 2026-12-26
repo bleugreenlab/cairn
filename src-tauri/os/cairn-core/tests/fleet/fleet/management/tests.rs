@@ -123,6 +123,7 @@ async fn a_renamed_machine_answers_only_to_its_enrolled_name() {
             service_bounds: None,
             fence_unavailable: None,
             isolated_bucket_projections: false,
+            memory_limited_cargo_jobs: false,
         },
         current_load: 0,
         observed_at_unix_ms: 0,
