@@ -757,12 +757,44 @@ pub(crate) async fn agent_sql_read(
     }
 }
 
+pub(super) async fn require_installation_read(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    resource: &str,
+) -> Result<(), String> {
+    use cairn_core_base::run_context::InstallationReadAccess;
+
+    let reason = match orch.installation_read_access(request).await {
+        Ok(
+            InstallationReadAccess::DesktopOperator
+            | InstallationReadAccess::BrowserOperator
+            | InstallationReadAccess::PersonalWorkspace,
+        ) => {
+            return Ok(());
+        }
+        Ok(InstallationReadAccess::Project { .. }) => {
+            "This caller represents a team project, not the installation operator.".to_owned()
+        }
+        Ok(InstallationReadAccess::EnrolledRemoteClient) => {
+            "This read is not available through the enrolled remote client command surface."
+                .to_owned()
+        }
+        Err(reason) => reason,
+    };
+    Err(format!(
+        "{resource} is a cross-project record reserved for the installation operator. {reason}"
+    ))
+}
+
 async fn produce_db_sql_resource(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     params: &[QueryParam],
     affordance: Option<Affordance>,
 ) -> RenderedResource {
+    if let Err(reason) = require_installation_read(orch, request, "cairn://db").await {
+        return RenderedResource::failed(reason, affordance);
+    }
     let read = agent_sql_read(orch, request, params).await;
     produce_sql_resource(
         orch.db.local.as_ref(),
@@ -1004,6 +1036,9 @@ async fn produce_db_rows_resource(
             .await
         }
         _ => {
+            if let Err(reason) = require_installation_read(orch, request, "cairn://db").await {
+                return RenderedResource::failed(reason, affordance);
+            }
             let store = Store {
                 db: orch.db.local.as_ref(),
                 root: "cairn://db".to_string(),
@@ -2320,7 +2355,12 @@ async fn produce_record_page(
         CairnResource::ProjectEventFeedback { project } => {
             super::events::feedback_page(orch, project, params, limits).await
         }
-        CairnResource::Requests => super::requests::list_page(orch, params, limits).await,
+        CairnResource::Requests => {
+            match require_installation_read(orch, request, "cairn://requests").await {
+                Ok(()) => super::requests::list_page(orch, params, limits).await,
+                Err(reason) => Err(reason),
+            }
+        }
         CairnResource::Rebuilds => super::rebuilds::list_page(&orch.db.local, params, limits).await,
         CairnResource::ProjectPublish { project } => {
             super::publications::list_page(orch, project, params, limits).await
@@ -2829,9 +2869,13 @@ async fn render_resource_body(
             crate::operator::render_transport(orch, request, &provider, &params, ReadLimits::for_request(request)).await
         }).await?,
         CairnResource::Requests => off_frame(|| async move {
+            require_installation_read(orch, request, "cairn://requests").await?;
             crate::requests::read_requests(orch, &params, ReadLimits::for_request(request)).await
         }).await?,
-        CairnResource::Request { id } => off_frame(|| async move {crate::requests::read_request(orch, &id, &params).await}).await?,
+        CairnResource::Request { id } => off_frame(|| async move {
+            let access = orch.installation_read_access(request).await;
+            crate::requests::read_request(orch, access, &id, &params).await
+        }).await?,
         CairnResource::Grants => off_frame(|| async move {match find_query_value(&params, "view") {
             Some("decisions") => crate::grants::read_decisions(&orch.db.local).await,
             Some("leases") => Ok(crate::grants::read_leases()),
@@ -5867,15 +5911,10 @@ mod tests {
 
     fn read_request() -> McpCallbackRequest {
         McpCallbackRequest {
-            callback_id: None,
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: String::new(),
-            run_id: None,
             tool: "read".to_string(),
             payload: serde_json::json!({}),
-            tool_use_id: None,
-            origin: None,
+            origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+            ..Default::default()
         }
     }
 
@@ -7101,7 +7140,7 @@ line2', X'0001020AFF', 2.5),
             tool: "read".to_string(),
             payload: serde_json::json!({}),
             tool_use_id: None,
-            origin: None,
+            origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
             callback_id: None,
         };
         let rendered = produce_cairn_resource(orch, &request, uri).await;

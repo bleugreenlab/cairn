@@ -476,3 +476,32 @@ fn db_project_from_row(row: &cairn_db::turso::Row) -> Result<DbProject, DbError>
         upstream_auto_sync: row.i64(22)? != 0,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::labels::crud::DEFAULT_WORKSPACE_ID;
+    use crate::services::RealClock;
+
+    #[tokio::test]
+    async fn local_project_creation_does_not_take_workspace_from_the_input() {
+        let db = crate::storage::migrated_test_db("project-workspace-admission.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at)
+             VALUES ('team', 'Team', 1, 1);",
+        )
+        .await
+        .unwrap();
+        let input: CreateProject = serde_json::from_value(serde_json::json!({
+            "key": "local",
+            "name": "Local",
+            "repoPath": "/tmp/local",
+            "configSource": "in_tree",
+            "workspaceId": "team",
+        }))
+        .unwrap();
+
+        let project = create_db(&db, &RealClock, &input).await.unwrap();
+        assert_eq!(project.workspace_id, DEFAULT_WORKSPACE_ID);
+    }
+}

@@ -1456,7 +1456,7 @@ pub async fn handle_read_file(orch: &Orchestrator, request: &McpCallbackRequest)
             tool: request.tool.clone(),
             payload: serde_json::json!({ "uri": payload.path }),
             tool_use_id: request.tool_use_id.clone(),
-            origin: None,
+            origin: request.origin.clone(),
             callback_id: request.callback_id.clone(),
         };
         return match &resource {

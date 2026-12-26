@@ -158,7 +158,7 @@ pub async fn page_badge_state(
 ) -> Result<Option<PageBadgeState>, PageCallError> {
     let page = resolve(orch, &request.project_id, &request.page, request.version).await?;
     let subject = BadgeSubject::of_page(&page.project_id, &page.address, &page.owner, &page.row);
-    Ok(evaluate(orch, &subject, &PageReader::FrameViewer, actor).await)
+    Ok(evaluate(orch, &subject, &PageReader::OwnerBadge, actor).await)
 }
 
 const REMEMBERED_FAILURES: usize = 1024;

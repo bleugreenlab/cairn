@@ -7,6 +7,8 @@ use cairn_core::internal::fleet::OperatorActFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core::operator_requests;
+use cairn_core_base::run_context::InstallationReadAccess;
+use cairn_db::storage::RowExt;
 
 const COLLECTION_HEADING: &str =
     "# Operator requests\n\nActs agents have asked the operator to accept, such as a rebuild.\n";
@@ -685,12 +687,180 @@ pub(super) async fn dated_lifecycle_rows(
         .collect())
 }
 
+async fn render_project_request(
+    orch: &Orchestrator,
+    request: &OperatorRequest,
+    project_id: String,
+    json: bool,
+    output_only: bool,
+    missing: impl Fn() -> String,
+) -> Result<String, String> {
+    let request_id = request.id.clone();
+    let lookup_project = project_id.clone();
+    let (proven, memberships) = orch
+        .db
+        .local
+        .read(move |conn| {
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT c.id, c.run_id FROM request_requesters c
+                 JOIN runs r ON r.id = c.run_id
+                 JOIN jobs j ON j.id = r.job_id AND j.project_id = r.project_id
+                 WHERE c.request_id = ?1 AND j.project_id = ?2",
+                        (request_id.clone(), lookup_project),
+                    )
+                    .await?;
+                let mut proven = std::collections::BTreeSet::new();
+                while let Some(row) = rows.next().await? {
+                    proven.insert((row.text(0)?, row.text(1)?));
+                }
+                drop(rows);
+                let mut rows = conn
+                    .query(
+                        "SELECT attempt_id, contributions_json FROM request_attempt_members
+                 WHERE request_id = ?1",
+                        (request_id,),
+                    )
+                    .await?;
+                let mut memberships = std::collections::BTreeMap::new();
+                while let Some(row) = rows.next().await? {
+                    let Ok(snapshot) = serde_json::from_str::<
+                        Vec<cairn_common::requests::RequestContribution>,
+                    >(&row.text(1)?) else {
+                        continue;
+                    };
+                    memberships.insert(row.text(0)?, snapshot);
+                }
+                Ok((proven, memberships))
+            })
+        })
+        .await
+        .map_err(|_| missing())?;
+    let own = request
+        .requesters
+        .iter()
+        .filter(|contribution| {
+            proven.contains(&(contribution.id.clone(), contribution.run_id.clone()))
+        })
+        .collect::<Vec<_>>();
+    if own.is_empty() {
+        return Err(missing());
+    }
+
+    let exclusive = own.len() == request.requesters.len()
+        && request.member_request_ids.as_slice() == [request.id.as_str()];
+    let mut scoped = request.clone();
+    scoped.attempts.retain(|attempt| {
+        exclusive
+            && attempt.acceptance.request_ids.as_slice() == [request.id.as_str()]
+            && attempt.acceptance.attempt_id == attempt.id
+            && attempt
+                .acceptance
+                .policy_project_id
+                .as_ref()
+                .is_none_or(|id| id == &project_id)
+            && memberships.get(&attempt.id).is_some_and(|snapshot| {
+                !snapshot.is_empty()
+                    && snapshot.iter().all(|contribution| {
+                        contribution.request_id == request.id
+                            && proven
+                                .contains(&(contribution.id.clone(), contribution.run_id.clone()))
+                    })
+            })
+            && (request.kind != RequestKind::FencedCommand
+                || operator_requests::fenced_command::decode_act(
+                    attempt.acceptance.target.as_deref(),
+                )
+                .is_ok_and(|act| act.project_id == project_id))
+    });
+    let safe_output = request.kind == RequestKind::FencedCommand
+        && exclusive
+        && scoped.attempts.len() == request.attempts.len();
+    let live = safe_output.then(|| ActLive::read(orch, &scoped)).flatten();
+    let output = safe_output.then(|| render_run_output(&scoped, live.as_ref()));
+    if output_only {
+        return output.ok_or_else(|| "No output attributable solely to this project.".into());
+    }
+    let contributions: Vec<_> = own
+        .iter()
+        .map(|contribution| {
+            serde_json::json!({
+                "id": contribution.id,
+                "originUri": contribution.origin_uri,
+                "active": contribution.active,
+                "createdAt": contribution.created_at,
+                "satisfied": contribution.satisfied_by_attempt.is_some(),
+            })
+        })
+        .collect();
+    let attempts: Vec<_> = scoped
+        .attempts
+        .iter()
+        .map(|attempt| {
+            serde_json::json!({
+                "state": attempt.state,
+                "outcome": attempt.outcome,
+                "updatedAt": attempt.updated_at,
+            })
+        })
+        .collect();
+    let mut projection = serde_json::json!({
+        "uri": request.uri,
+        "kind": request.kind,
+        "contributions": contributions,
+        "attempts": attempts,
+    });
+    let withheld = !(exclusive && scoped.attempts.len() == request.attempts.len());
+    let notice = "Lifecycle, outcomes, and output that cannot be attributed solely to this project are withheld.";
+    if withheld {
+        projection["withheld"] = serde_json::json!(notice);
+        if scoped.attempts.is_empty() {
+            projection.as_object_mut().unwrap().remove("attempts");
+        }
+    } else {
+        projection["state"] = serde_json::json!(request.state);
+    }
+    if json {
+        if let Some(output) = output {
+            projection["output"] = output.into();
+        }
+        return serde_json::to_string_pretty(&projection).map_err(|error| error.to_string());
+    }
+    let mut body = format!(
+        "# Operator request\n\n{}",
+        fenced_output(&projection.to_string())
+    );
+    if withheld {
+        body.push_str(&format!("\n{notice}\n"));
+    }
+    if let Some(output) = output {
+        body.push_str("\n## Output\n\n");
+        body.push_str(&fenced_output(&output));
+    }
+    Ok(body)
+}
+
 pub(super) async fn read_request(
     orch: &Orchestrator,
+    access: Result<InstallationReadAccess, String>,
     id: &str,
     params: &[QueryParam],
 ) -> Result<String, String> {
     use cairn_db::storage::address_numbers::with_legacy_line;
+    let missing = || format!("Operator request '{id}' does not exist");
+    let project_id = match access {
+        Ok(
+            InstallationReadAccess::DesktopOperator
+            | InstallationReadAccess::BrowserOperator
+            | InstallationReadAccess::PersonalWorkspace,
+        ) => None,
+        Ok(InstallationReadAccess::Project { project_id }) => Some(project_id),
+        Ok(InstallationReadAccess::EnrolledRemoteClient) => {
+            return Err("Operator request detail is not available through the enrolled remote client command surface.".into());
+        }
+        Err(reason) => return Err(format!("Cannot read operator request detail: {reason}")),
+    };
     let output_only = match params.iter().find(|param| param.key == "section") {
         None => false,
         Some(param) if param.value == "output" => true,
@@ -715,7 +885,6 @@ pub(super) async fn read_request(
         return Err("format=json returns the whole stored record; omit section=output".into());
     }
     let unreadable = |error: String| format!("Unable to read operator request '{id}': {error}");
-    let missing = || format!("Operator request '{id}' does not exist");
     let resolved = operator_requests::resolve_address(orch, id)
         .await
         .map_err(|error| unreadable(error.to_string()))?
@@ -724,6 +893,10 @@ pub(super) async fn read_request(
         .await
         .map_err(|error| unreadable(error.to_string()))?
         .ok_or_else(missing)?;
+    if let Some(project_id) = project_id {
+        return render_project_request(orch, &request, project_id, json, output_only, missing)
+            .await;
+    }
     let live = ActLive::read(orch, &request);
     let execution = live.as_ref().and_then(|live| live.execution.clone());
     if json {
@@ -983,14 +1156,25 @@ mod tests {
         assert!(paged.more);
         assert!(!paged.body.contains(uris.last().unwrap()));
         let id = uris[2].rsplit('/').next().unwrap();
-        let text = read_request(&orch, id, &[]).await.unwrap();
+        let text = read_request(&orch, Ok(InstallationReadAccess::DesktopOperator), id, &[])
+            .await
+            .unwrap();
         assert!(text.contains("Inspect operator credentials"));
         assert!(text.contains("gh auth status"));
         assert!(text.contains("state: open"));
         assert!(text.contains("profile-canary"));
         let params = cairn_common::query::parse_query_params("format=json").unwrap();
-        let raw: OperatorRequest =
-            serde_json::from_str(&read_request(&orch, id, &params).await.unwrap()).unwrap();
+        let raw: OperatorRequest = serde_json::from_str(
+            &read_request(
+                &orch,
+                Ok(InstallationReadAccess::DesktopOperator),
+                id,
+                &params,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(raw.facts.as_ref().unwrap().document["generated"], profile);
         let callback = cairn_core::internal::callback::types::McpCallbackRequest {
             answer_bound_ms: None,
@@ -1000,7 +1184,7 @@ mod tests {
             tool: "read".into(),
             payload: serde_json::json!({}),
             tool_use_id: None,
-            origin: None,
+            origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
             callback_id: None,
         };
         let public = crate::read::produce_cairn_resource(
@@ -1016,6 +1200,229 @@ mod tests {
         );
         let public_record: OperatorRequest = serde_json::from_str(&public.content).unwrap();
         assert_eq!(public_record, raw);
+    }
+
+    #[tokio::test]
+    async fn project_request_reads_preserve_exclusive_stored_attempt_output() {
+        use cairn_db::storage::requests::{file_request, NormalizedRequest};
+        let db = cairn_core_base::storage::migrated_test_db("scoped-request.db").await;
+        let orch = crate::test_support::test_orchestrator(db);
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('team','Team',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES('p','team','Own','renamed','/tmp/own',1,1);
+             INSERT INTO threads(id,project_id,name,status,created_at,updated_at)
+             VALUES('thread','p','own','active',1,1);
+             INSERT INTO jobs(id,project_id,thread_id,status,created_at,updated_at)
+             VALUES('job','p','thread','running',1,1);
+             INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+             VALUES('run','p','job','live',1,1);",
+            )
+            .await
+            .unwrap();
+
+        let fixture = profile_request();
+        let filed = file_request(
+            &orch.db.local,
+            &NormalizedRequest {
+                workspace_id: "default".into(),
+                kind: RequestKind::FencedCommand,
+                target: fixture.target.clone(),
+                target_identity: "scoped-command".into(),
+                coalescing_key: None,
+                contribution: fixture.requesters[0].clone(),
+            },
+            1,
+        )
+        .await
+        .unwrap()
+        .request;
+        assert_eq!(
+            filed.member_request_ids.as_slice(),
+            std::slice::from_ref(&filed.id)
+        );
+        let mut acceptance = fixture.attempts[0].acceptance.clone();
+        acceptance.attempt_id = "scoped-attempt".into();
+        acceptance.request_ids = vec![filed.id.clone()];
+        acceptance.cohort_id = filed.cohort_id.clone();
+        acceptance.kind = filed.kind;
+        acceptance.target = filed.target.clone();
+        acceptance.policy_project_id = Some("p".into());
+        let sql_json = |value: serde_json::Value| value.to_string().replace('\'', "''");
+        let acceptance = sql_json(serde_json::json!(acceptance));
+        let snapshot = sql_json(serde_json::json!(filed.requesters));
+        let report = sql_json(serde_json::json!({"evidence": {
+            "ran":true,"exitCode":0,"output":"own command output","cellRequestId":"cell","cellAttemptId":"scoped-attempt"
+        }}));
+        orch.db.local.execute_script(format!(
+            "INSERT INTO authorization_events(id,scope_key,place_kind,action,scope_json,mutation,summary,outcome,reason,principal_json,audience_json,workspace_id,decided_at,actor_principal_json,appearance_snapshot_json,request_acceptance_json)
+             VALUES('scoped-event','scope','resource','run','{{}}','update','accept','request_accepted','accepted','{{}}','{{}}','default',2,'{{}}','{{}}','{acceptance}');
+             INSERT INTO request_attempts(id,cohort_id,authorization_event_id,acceptance_json,state,outcome,report_json,settled,updated_at)
+             VALUES('scoped-attempt','{cohort_id}','scoped-event','{acceptance}','done','done','{report}',1,2);
+             INSERT INTO request_attempt_members(attempt_id,request_id,contributions_json)
+             VALUES('scoped-attempt','{request_id}','{snapshot}');
+             UPDATE requests SET state='done', current_attempt='scoped-attempt', fulfilled_by_attempt='scoped-attempt', updated_at=2 WHERE id='{request_id}';
+             UPDATE request_cohorts SET state='done', updated_at=2 WHERE id='{cohort_id}';",
+            cohort_id = filed.cohort_id, request_id = filed.id,
+        )).await.unwrap();
+
+        let caller = cairn_core::internal::callback::types::McpCallbackRequest {
+            tool: "read".into(),
+            run_id: Some("run".into()),
+            origin: Some(cairn_common::protocol::DispatchOrigin::VerifiedRunLineage),
+            ..Default::default()
+        };
+        let detail = crate::read::produce_cairn_resource(
+            &orch,
+            &caller,
+            &format!("{}?format=json", filed.uri),
+        )
+        .await;
+        assert!(!detail.failed, "{}", detail.content);
+        let detail: serde_json::Value = serde_json::from_str(&detail.content).unwrap();
+        assert_eq!(
+            detail["contributions"][0]["originUri"],
+            "cairn://p/p/1/1/builder"
+        );
+        assert_eq!(detail["state"], "done");
+        assert_eq!(detail["attempts"][0]["outcome"], "done");
+        assert_eq!(detail["output"], "own command output");
+        assert!(detail.get("report").is_none());
+        let output = crate::read::produce_cairn_resource(
+            &orch,
+            &caller,
+            &format!("{}?section=output", filed.uri),
+        )
+        .await;
+        assert!(!output.failed, "{}", output.content);
+        assert_eq!(output.content.trim(), "own command output");
+
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES('foreign','team','Foreign','foreign','/tmp/foreign',1,1);
+             INSERT INTO threads(id,project_id,name,status,created_at,updated_at)
+             VALUES('foreign','foreign','foreign','active',1,1);
+             INSERT INTO jobs(id,project_id,thread_id,status,created_at,updated_at)
+             VALUES('foreign','foreign','foreign','running',1,1);
+             INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+             VALUES('foreign','foreign','foreign','live',1,1);",
+            )
+            .await
+            .unwrap();
+
+        let foreign = cairn_core::internal::callback::types::McpCallbackRequest {
+            run_id: Some("foreign".into()),
+            ..caller.clone()
+        };
+        let missing = "cairn://requests/99999";
+        let existing = crate::read::produce_cairn_resource(&orch, &foreign, &filed.uri).await;
+        let absent = crate::read::produce_cairn_resource(&orch, &foreign, missing).await;
+        assert!(existing.failed && absent.failed);
+        assert_eq!(
+            existing
+                .content
+                .replace(&filed.uri, "<address>")
+                .replace(filed.uri.rsplit('/').next().unwrap(), "<id>"),
+            absent
+                .content
+                .replace(missing, "<address>")
+                .replace("99999", "<id>"),
+        );
+
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO request_requesters
+             (id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,
+              requirements_json,normalized_target_json,filing_key,active,created_at)
+             SELECT 'foreign-contribution',request_id,'cairn://p/foreign/1/1/builder',
+                    'foreign',principal_json,wake_destination,'foreign contribution',
+                    requirements_json,normalized_target_json,'foreign-filing',1,3
+             FROM request_requesters;",
+            )
+            .await
+            .unwrap();
+        for query in ["format=json", "grep=withheld"] {
+            let mixed = crate::read::produce_cairn_resource(
+                &orch,
+                &caller,
+                &format!("{}?{query}", filed.uri),
+            )
+            .await;
+            assert!(!mixed.failed, "{}", mixed.content);
+            assert!(mixed
+                .content
+                .contains("cannot be attributed solely to this project"));
+            assert!(!mixed.content.contains("foreign-contribution"));
+            assert!(!mixed.content.contains("own command output"));
+            if query == "format=json" {
+                let projection: serde_json::Value = serde_json::from_str(&mixed.content).unwrap();
+                assert_eq!(projection["contributions"].as_array().unwrap().len(), 1);
+                for key in ["state", "attempts", "output"] {
+                    assert!(projection.get(key).is_none(), "{projection}");
+                }
+            }
+        }
+        let withheld_output = crate::read::produce_cairn_resource(
+            &orch,
+            &caller,
+            &format!("{}?section=output", filed.uri),
+        )
+        .await;
+        assert!(withheld_output.failed);
+        assert!(withheld_output
+            .content
+            .contains("No output attributable solely to this project."));
+
+        let statuses = crate::status::read_statuses(&orch, &caller, &[&filed.uri, missing]).await;
+        assert_eq!(statuses[0], statuses[1]);
+        assert!(statuses[0]
+            .as_ref()
+            .unwrap()
+            .starts_with("No record at this address."));
+        let desktop = cairn_core::internal::callback::types::McpCallbackRequest {
+            origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+            run_id: None,
+            ..caller
+        };
+        let statuses = crate::status::read_statuses(&orch, &desktop, &[&filed.uri, missing]).await;
+        assert!(statuses[0]
+            .as_ref()
+            .unwrap()
+            .contains("fenced_command · done"));
+        let mut pointers = crate::db_rows::RowPointers::default();
+        pointers.collect_refs(std::slice::from_ref(&filed.uri));
+        let suffix = crate::status::pointer_suffix(&orch, &desktop, None, None, pointers).await;
+        assert!(suffix.contains("fenced_command · done"), "{suffix}");
+
+        let seed = || {
+            let mut pointers = crate::db_rows::RowPointers::default();
+            pointers.collect_refs(std::slice::from_ref(&filed.uri));
+            crate::status::seed_pointer_section(
+                &orch.db.local,
+                "job",
+                "cairn://p/renamed/own",
+                pointers,
+                1,
+                1,
+            )
+        };
+        let team = seed().await;
+        assert!(!team.contains("fenced_command · done"), "{team}");
+        orch.db
+            .local
+            .execute(
+                "UPDATE projects SET workspace_id = 'default' WHERE id = 'p'",
+                (),
+            )
+            .await
+            .unwrap();
+        let personal = seed().await;
+        assert!(personal.contains("fenced_command · done"), "{personal}");
     }
 
     #[test]

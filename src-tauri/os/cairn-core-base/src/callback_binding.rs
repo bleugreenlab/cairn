@@ -1,4 +1,4 @@
-use cairn_common::protocol::CallbackRequest;
+use cairn_common::protocol::{CallbackRequest, DispatchOrigin};
 
 // WHY: Codex stamps a thread even on non-pooled calls; discard it so that it cannot reattribute the authenticated run.
 pub fn bind_request_to_run(request: &mut CallbackRequest, run_id: &str) -> Result<(), String> {
@@ -13,6 +13,7 @@ pub fn bind_request_to_run(request: &mut CallbackRequest, run_id: &str) -> Resul
         )),
         _ => {
             request.run_id = Some(run_id.to_string());
+            request.origin = Some(DispatchOrigin::RunCredential);
             Ok(())
         }
     }

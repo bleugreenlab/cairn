@@ -15,6 +15,7 @@ pub enum FloorRule {
     },
     PerRequestKind,
     InForce,
+    ResourceScoped,
 }
 
 impl FloorRule {
@@ -22,6 +23,7 @@ impl FloorRule {
         match self {
             Self::Fixed(level) | Self::PerAct { max: level, .. } => level,
             Self::InForce => LocalUserVerification,
+            Self::ResourceScoped => OperatorCredential,
             Self::PerRequestKind => RequestKind::ALL
                 .into_iter()
                 .map(RequestKind::verification_floor)
@@ -149,6 +151,18 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         OperatorCredential,
         Evidence::Any,
         "Revoking a remote device only removes authority; it cannot change which keys verify future acts",
+    ),
+    fixed(
+        "list_operator_requests",
+        OperatorCredential,
+        Evidence::Any,
+        "Lists the installation's operator requests",
+    ),
+    fixed(
+        "get_operator_request",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads or refreshes an installation operator request",
     ),
     OperatorFloor {
         command: "accept_operator_request",
@@ -807,6 +821,18 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         Evidence::Any,
         "Changes an execution output item's chat chart pins",
     ),
+    OperatorFloor {
+        command: "read_db",
+        rule: FloorRule::ResourceScoped,
+        evidence: Evidence::Any,
+        reason: "The installation database requires operator authority; thread databases retain project scope",
+    },
+    OperatorFloor {
+        command: "read_address",
+        rule: FloorRule::ResourceScoped,
+        evidence: Evidence::Any,
+        reason: "The addressed resource decides whether installation operator authority is required",
+    },
     fixed(
         "write_db_rows",
         OperatorCredential,
@@ -1093,7 +1119,7 @@ pub fn remote_client_scope(command: &str) -> Option<RemoteClientScope> {
     if declaration(command).is_some_and(|entry| {
         !matches!(
             entry.rule,
-            FloorRule::Fixed(VerificationLevel::OperatorCredential)
+            FloorRule::Fixed(VerificationLevel::OperatorCredential) | FloorRule::ResourceScoped
         )
     }) {
         return None;
@@ -1111,6 +1137,7 @@ pub fn floor_for(command: &str, args: &Value) -> Option<VerificationLevel> {
     let rule = declaration(command)?.rule;
     Some(match rule {
         FloorRule::Fixed(level) => level,
+        FloorRule::ResourceScoped => return None,
         FloorRule::PerAct { classify, .. } => classify(args),
         FloorRule::InForce
             if command == "operator_settings_save" && !is_agent_definition_save(args) =>

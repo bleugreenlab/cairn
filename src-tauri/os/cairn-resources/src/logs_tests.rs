@@ -418,57 +418,6 @@ fn a_merged_window_continues_with_no_gap_or_duplicate() {
     }
 }
 
-// WHY: the explicit cfg(test) keeps the channels door's origin scan, which reads
-// this file apart from its module, from counting this fixture as a production origin.
-#[cfg(test)]
-#[test]
-fn owner_rule_serves_only_readers_acting_for_the_install_owner() {
-    assert_eq!(owner_rule(LogReader::DesktopOperator, None), Ok(()));
-    assert_eq!(owner_rule(LogReader::JobRun, Some("default")), Ok(()));
-
-    let team = owner_rule(LogReader::JobRun, Some("ws-team")).unwrap_err();
-    assert!(
-        team.contains("cross-project record") && team.contains("team workspace"),
-        "{team}"
-    );
-    let client = owner_rule(LogReader::ApiClient, None).unwrap_err();
-    assert!(client.contains("API client"), "{client}");
-    let local = owner_rule(LogReader::UnverifiedLocal, None).unwrap_err();
-    assert!(local.contains("speaks for no run"), "{local}");
-    let run_less = owner_rule(LogReader::RunLess, None).unwrap_err();
-    assert!(run_less.contains("no verified run"), "{run_less}");
-
-    let request = |run_id: Option<&str>, origin| McpCallbackRequest {
-        run_id: run_id.map(str::to_string),
-        origin,
-        ..Default::default()
-    };
-    use cairn_common::protocol::DispatchOrigin;
-    assert_eq!(
-        classify_log_reader(&request(Some("run-1"), None)),
-        LogReader::JobRun
-    );
-    assert_eq!(
-        classify_log_reader(&request(None, None)),
-        LogReader::RunLess
-    );
-    assert_eq!(
-        classify_log_reader(&request(Some(""), None)),
-        LogReader::RunLess
-    );
-    assert_eq!(
-        classify_log_reader(&request(
-            Some("run-1"),
-            Some(DispatchOrigin::UnverifiedLocal)
-        )),
-        LogReader::UnverifiedLocal
-    );
-    assert_eq!(
-        classify_log_reader(&request(None, Some(DispatchOrigin::DesktopOperator))),
-        LogReader::DesktopOperator
-    );
-}
-
 #[test]
 fn window_seeks_to_exactly_the_entries_inside_it_despite_out_of_order_lines() {
     let dir = tempfile::tempdir().unwrap();

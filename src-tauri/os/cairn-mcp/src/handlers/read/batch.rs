@@ -1588,7 +1588,7 @@ pub mod testing {
             tool: "read_batch".to_string(),
             payload,
             tool_use_id: None,
-            origin: None,
+            origin: run_id.map(|_| cairn_common::protocol::DispatchOrigin::VerifiedRunLineage),
             callback_id: None,
         };
         let result = handle_read_batch(orch, &request).await;

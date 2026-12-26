@@ -141,6 +141,7 @@ pub fn bind_request_to_pool_thread(
         )),
         _ => {
             request.run_id = Some(binding.run_id);
+            request.origin = Some(cairn_common::protocol::DispatchOrigin::RunCredential);
             Ok(())
         }
     }

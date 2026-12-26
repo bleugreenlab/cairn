@@ -1,3 +1,4 @@
+use cairn_common::protocol::DispatchOrigin;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::pages::read::envelope_or_error;
@@ -524,8 +525,125 @@ fn read_request(paths: &[&str], purpose: PageReadPurpose) -> PageReadRequest {
         paths: paths.iter().map(|p| p.to_string()).collect(),
         include_bodies: true,
         purpose,
-        reader: PageReader::FrameViewer,
+        reader: PageReader::Operator,
     }
+}
+
+#[tokio::test]
+async fn only_a_personal_workspace_page_can_read_the_app_database() {
+    let (orch, _) = seeded_for_writes().await;
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+         VALUES ('team','w','Team','team','/tmp/team',1,1),
+                ('personal','default','Personal','personal','/tmp/personal',1,1);
+         INSERT INTO threads(id,project_id,name,status,created_at,updated_at)
+         VALUES ('team-thread','team','team','active',1,1),
+                ('personal-thread','personal','personal','active',1,1);
+         INSERT INTO jobs(id,project_id,thread_id,status,created_at,updated_at)
+         VALUES ('team-job','team','team-thread','running',1,1),
+                ('personal-job','personal','personal-thread','running',1,1);
+         INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+         VALUES ('team-run','team','team-job','live',1,1),
+                ('personal-run','personal','personal-job','live',1,1);",
+        )
+        .await
+        .unwrap();
+    let app = "cairn://db?sql=SELECT title FROM issues";
+    let read_as = |reader: PageReader, purpose| {
+        let orch = &orch;
+        async move {
+            page_read(
+                orch,
+                &PageReadRequest {
+                    reader,
+                    ..read_request(&[app], purpose)
+                },
+                &json!({"kind": "anonymous"}),
+            )
+            .await
+        }
+    };
+    let reader = |run_id: &'static str| {
+        let orch = &orch;
+        async move {
+            PageReader::for_request(
+                orch,
+                &McpCallbackRequest {
+                    origin: Some(DispatchOrigin::VerifiedRunLineage),
+                    run_id: Some(run_id.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    };
+
+    for viewer in [
+        PageReader::Operator,
+        PageReader::BrowserOperator,
+        reader("node-run").await,
+    ] {
+        let response = read_as(viewer, PageReadPurpose::Read).await.unwrap();
+        assert!(
+            response["result"].as_str().unwrap().contains("Draft work"),
+            "{response}"
+        );
+    }
+    for viewer in [PageReader::FrameViewer, reader("team-run").await] {
+        for purpose in [PageReadPurpose::Read, PageReadPurpose::SubscribeRefresh] {
+            let refusal = read_as(viewer.clone(), purpose)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refusal.contains("viewer has no installation authority"),
+                "{refusal}"
+            );
+        }
+    }
+
+    for target in ["cairn://requests", "cairn://logs?process=orch"] {
+        let refusal = page_read(
+            &orch,
+            &read_request(&[target], PageReadPurpose::Read),
+            &json!({"kind": "anonymous"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("a page reads only database rows"),
+            "{refusal}"
+        );
+    }
+
+    orch.db
+        .local
+        .execute("UPDATE projects SET workspace_id = 'w' WHERE id = 'p'", ())
+        .await
+        .unwrap();
+    let refusal = read_as(reader("personal-run").await, PageReadPurpose::Read)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("page belongs to a team project"),
+        "{refusal}"
+    );
+    let response = page_read(
+        &orch,
+        &read_request(&["cairn:~/db/attempts"], PageReadPurpose::Read),
+        &json!({"kind": "anonymous"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        response["result"].as_str().unwrap().contains("attempts"),
+        "{response}"
+    );
 }
 
 #[tokio::test]
@@ -615,7 +733,7 @@ async fn page_read_answers_rows_as_the_owner_with_scopes_and_logs_each_call() {
     );
     assert!(rows
         .iter()
-        .all(|(_, _, actor)| actor == r#"{"kind":"anonymous"}"#));
+        .all(|(_, _, actor)| actor == r#"{"kind":"desktop_operator"}"#));
 
     let missing = page_read(
         &orch,
@@ -722,6 +840,23 @@ async fn an_inline_page_queries_rows_with_live_scopes_without_storing_a_page() {
             "{project}, {home}"
         );
     }
+
+    let paths = ["cairn://db/issues".into()];
+    let read_app_rows =
+        || inline_page_read(&orch, "p", thread, &paths, true, &PageReader::Operator);
+    let response = read_app_rows().await.unwrap();
+    let envelope = envelope_or_error(response["result"].as_str().unwrap()).unwrap();
+    assert!(envelope.bodies.unwrap()[0].contains("Draft work"));
+
+    orch.db
+        .local
+        .execute("UPDATE projects SET workspace_id = 'w' WHERE id = 'p'", ())
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_app_rows().await,
+        Err(PageCallError::Refused(why)) if why.contains("page belongs to a team project")
+    ));
 }
 
 #[tokio::test]
@@ -906,9 +1041,13 @@ async fn a_page_read_carries_a_large_target_without_a_size_refusal() {
     let (orch, _) = seeded().await;
     let description = seed_large_issue(&orch).await;
 
-    let raw =
-        cairn_core::pages::read::dispatch_as_owner(&orch, &["cairn://p/prj/7".to_string()], true)
-            .await;
+    let raw = cairn_core::pages::read::dispatch_as_owner(
+        &orch,
+        "p",
+        &["cairn://p/prj/7".to_string()],
+        true,
+    )
+    .await;
     let envelope = envelope_or_error(&raw).unwrap();
     let segment = &envelope.segments[0];
     assert_eq!(segment.kind, cairn_common::read::SegmentKind::Resource);
@@ -1507,6 +1646,7 @@ async fn a_reader_whose_grants_cannot_be_represented_is_refused_every_read() {
         &orch,
         &McpCallbackRequest {
             run_id: Some("no-such-run".into()),
+            origin: Some(DispatchOrigin::VerifiedRunLineage),
             ..request()
         },
     )
@@ -1519,7 +1659,7 @@ async fn a_reader_whose_grants_cannot_be_represented_is_refused_every_read() {
         &orch,
         &PageReadRequest {
             reader,
-            ..read_request(&["cairn://db/issues"], PageReadPurpose::Read)
+            ..read_request(&["cairn:~/db/attempts"], PageReadPurpose::Read)
         },
         &json!({"kind": "anonymous"}),
     )
@@ -1543,14 +1683,7 @@ async fn an_agent_reader_is_recorded_as_the_viewer() {
     write(&orch, uri, ChangeMode::Create, page(index_js()))
         .await
         .unwrap();
-    let reader = PageReader::for_request(
-        &orch,
-        &McpCallbackRequest {
-            run_id: Some("node-run".into()),
-            ..request()
-        },
-    )
-    .await;
+    let reader = PageReader::for_request(&orch, &agent_request()).await;
     page_read(
         &orch,
         &PageReadRequest {
@@ -1570,7 +1703,7 @@ async fn an_agent_reader_is_recorded_as_the_viewer() {
 
 #[tokio::test]
 async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
-    use cairn_common::protocol::{DispatchOrigin, RelayedProcess};
+    use cairn_common::protocol::RelayedProcess;
     use cairn_core::internal::callback::api_client;
 
     let (orch, _) = seeded().await;
@@ -1654,15 +1787,24 @@ async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
             .await
         }
     };
-    for reader in [no_origin, session_token, relayed, PageReader::Operator] {
-        let response = read_as(reader.clone(), &["cairn://db/issues"])
+    for reader in [no_origin, session_token, relayed] {
+        let refused = read_as(reader.clone(), &["cairn://db/issues"])
             .await
-            .unwrap_or_else(|error| panic!("{reader:?}: {error}"));
+            .unwrap_err();
         assert!(
-            response["result"].as_str().unwrap().contains("Draft work"),
-            "{reader:?}: {response}"
+            refused
+                .to_string()
+                .contains("viewer has no installation authority"),
+            "{reader:?}: {refused}"
         );
     }
+    let response = read_as(PageReader::Operator, &["cairn://db/issues"])
+        .await
+        .unwrap();
+    assert!(
+        response["result"].as_str().unwrap().contains("Draft work"),
+        "{response}"
+    );
     for paths in [&["cairn://db/issues"][..], &["cairn:~/db/attempts"][..]] {
         let refused = read_as(client.clone(), paths).await.unwrap_err();
         assert!(
@@ -1701,6 +1843,7 @@ fn renders_here(test: &str) -> bool {
 fn agent_request() -> McpCallbackRequest {
     McpCallbackRequest {
         run_id: Some("node-run".into()),
+        origin: Some(DispatchOrigin::VerifiedRunLineage),
         ..request()
     }
 }
@@ -2174,6 +2317,7 @@ async fn an_unrepresentable_reader_sees_refusals_not_the_owners_content() {
         &orch,
         &McpCallbackRequest {
             run_id: Some("no-such-run".into()),
+            origin: Some(DispatchOrigin::VerifiedRunLineage),
             ..request()
         },
         uri,
@@ -2184,7 +2328,10 @@ async fn an_unrepresentable_reader_sees_refusals_not_the_owners_content() {
         "owner-authority content reached the reader:\n{body}"
     );
     assert!(body.contains("### Refused reads"), "{body}");
-    assert!(body.contains("does not resolve to an agent"), "{body}");
+    assert!(
+        body.contains("viewer has no installation authority"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -2752,6 +2899,7 @@ async fn the_page_listings_show_the_same_badge_counts() {
         &orch,
         &McpCallbackRequest {
             run_id: Some("no-such-run".into()),
+            origin: Some(DispatchOrigin::VerifiedRunLineage),
             ..request()
         },
         "cairn://p/prj/roadmap/pages",

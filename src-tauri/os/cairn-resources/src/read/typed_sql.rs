@@ -28,7 +28,12 @@ pub(crate) async fn read_typed_sql(
         .await
         .map_err(TypedSqlError::refused)?;
     let (db, database): (Box<dyn SqlSource>, String) = match resolved.resource {
-        CairnResource::Db => (Box::new(orch.db.local.clone()), "cairn://db".to_string()),
+        CairnResource::Db => {
+            super::require_installation_read(orch, request, "cairn://db")
+                .await
+                .map_err(TypedSqlError::refused)?;
+            (Box::new(orch.db.local.clone()), "cairn://db".to_string())
+        }
         CairnResource::ThreadDb { project, home } => {
             sql_policy::refuse_retired_rulings(&read.sql).map_err(TypedSqlError::refused)?;
             let database = format!("{}/db", cairn_uri::build_thread_uri(&project, &home));
@@ -115,6 +120,7 @@ mod tests {
         McpCallbackRequest {
             tool: "read".to_string(),
             payload: serde_json::json!({}),
+            origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
             ..Default::default()
         }
     }

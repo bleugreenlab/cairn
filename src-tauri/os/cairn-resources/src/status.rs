@@ -352,18 +352,17 @@ pub(crate) async fn read_statuses(
     let at = chrono::Utc::now();
     let observed =
         cairn_core::internal::clock::stamp(at.timestamp()).unwrap_or_else(|| at.to_rfc3339());
-    let outcomes = lookup_statuses(
-        Some(request),
-        &orch.db.local,
-        identities
-            .iter()
-            .map(|uri| {
-                normalize(uri, &home)
-                    .and_then(|resource| target_refusal(request, uri).map_or(Ok(resource), Err))
-            })
-            .collect(),
-    )
-    .await;
+    let resources = identities
+        .iter()
+        .map(|uri| {
+            normalize(uri, &home)
+                .and_then(|resource| target_refusal(request, uri).map_or(Ok(resource), Err))
+        })
+        .collect::<Vec<_>>();
+    let request_status = operator_request_status_allowed(Some((orch, request)), &resources).await;
+    let outcomes =
+        lookup_statuses_with_authority(Some(request), &orch.db.local, resources, request_status)
+            .await;
     outcomes
         .into_iter()
         .map(|outcome| outcome.map(|status| status.explicit(&observed)))
@@ -380,7 +379,7 @@ pub(super) async fn pointer_suffix(
     let observed = chrono::Utc::now().format("%Y-%m-%d %H:%M");
     let started = std::time::Instant::now();
     let (resolved, omitted) = resolve_pointers(
-        Some(request),
+        PointerViewer::Callback(orch, request),
         &orch.db.local,
         source_home,
         source_project,
@@ -420,13 +419,14 @@ pub(super) const SEED_POINTER_LOOKUPS: usize = 48;
 
 pub(super) async fn seed_pointer_section(
     db: &LocalDb,
+    job_id: &str,
     home: &str,
     pointers: super::db_rows::RowPointers,
     tracked: usize,
     now: i64,
 ) -> String {
     let (resolved, omitted) = resolve_pointers(
-        None,
+        PointerViewer::SeedJob(job_id),
         db,
         Some(home),
         None,
@@ -463,8 +463,13 @@ pub(super) async fn seed_pointer_section(
     )
 }
 
+enum PointerViewer<'a> {
+    Callback(&'a Orchestrator, &'a McpCallbackRequest),
+    SeedJob(&'a str),
+}
+
 async fn resolve_pointers(
-    caller: Option<&McpCallbackRequest>,
+    viewer: PointerViewer<'_>,
     db: &LocalDb,
     source_home: Option<&str>,
     source_project: Option<&str>,
@@ -519,13 +524,46 @@ async fn resolve_pointers(
     if resources.is_empty() {
         return (Vec::new(), omitted);
     }
-    let statuses = lookup_statuses(caller, db, resources).await;
+    let (caller, request_status) = match viewer {
+        PointerViewer::Callback(orch, request) => (
+            Some(request),
+            operator_request_status_allowed(Some((orch, request)), &resources).await,
+        ),
+        PointerViewer::SeedJob(job_id) => {
+            let allowed = resources
+                .iter()
+                .any(|resource| matches!(resource, Ok(CairnResource::Request { .. })))
+                && seed_job_can_read_request_status(db, job_id).await;
+            (None, allowed)
+        }
+    };
+    let statuses = lookup_statuses_with_authority(caller, db, resources, request_status).await;
     let resolved = spellings
         .into_iter()
         .zip(statuses)
         .map(|((index, spelling), status)| (index, spelling, status))
         .collect();
     (resolved, omitted)
+}
+
+async fn seed_job_can_read_request_status(db: &LocalDb, job_id: &str) -> bool {
+    use cairn_core_base::run_context::{
+        project_installation_read_access_in_db, InstallationReadAccess,
+    };
+
+    let Ok(Some(project_id)) = db
+        .query_text(
+            "SELECT project_id FROM jobs WHERE id = ?1",
+            (job_id.to_owned(),),
+        )
+        .await
+    else {
+        return false;
+    };
+    matches!(
+        project_installation_read_access_in_db(db, &project_id).await,
+        Ok(InstallationReadAccess::PersonalWorkspace)
+    )
 }
 
 fn pointer_line(spelling: &str, fact: &str) -> String {
@@ -579,10 +617,35 @@ impl Status {
     }
 }
 
+async fn operator_request_status_allowed(
+    caller: Option<(&Orchestrator, &McpCallbackRequest)>,
+    resources: &[Result<CairnResource, String>],
+) -> bool {
+    let Some((orch, request)) = caller else {
+        return false;
+    };
+    resources
+        .iter()
+        .any(|resource| matches!(resource, Ok(CairnResource::Request { .. })))
+        && super::read::require_installation_read(orch, request, "cairn://requests")
+            .await
+            .is_ok()
+}
+
+#[cfg(test)]
 pub(super) async fn lookup_statuses(
     caller: Option<&McpCallbackRequest>,
     db: &LocalDb,
     resources: Vec<Result<CairnResource, String>>,
+) -> Vec<Result<Status, String>> {
+    lookup_statuses_with_authority(caller, db, resources, false).await
+}
+
+async fn lookup_statuses_with_authority(
+    caller: Option<&McpCallbackRequest>,
+    db: &LocalDb,
+    resources: Vec<Result<CairnResource, String>>,
+    request_status: bool,
 ) -> Vec<Result<Status, String>> {
     let mut replies = Vec::with_capacity(resources.len());
     let mut projects = BTreeMap::<String, ProjectInputs>::new();
@@ -594,7 +657,9 @@ pub(super) async fn lookup_statuses(
                 continue;
             }
         };
-        if caller.is_some_and(|caller| target_refusal(caller, &resource.to_uri()).is_some()) {
+        if (matches!(resource, CairnResource::Request { .. }) && !request_status)
+            || caller.is_some_and(|caller| target_refusal(caller, &resource.to_uri()).is_some())
+        {
             replies.push(Ok(Status::Denied));
             continue;
         }
@@ -1361,11 +1426,26 @@ mod tests {
             found
         };
         let home = "cairn://p/prj/topic";
-        let bogus = seed_pointer_section(&orch.db.local, home, seeded(&refs), refs.len(), 1).await;
+        let bogus = seed_pointer_section(
+            &orch.db.local,
+            "not-needed",
+            home,
+            seeded(&refs),
+            refs.len(),
+            1,
+        )
+        .await;
         assert!(bogus.is_empty(), "{bogus}");
         refs.push("cairn://p/prj/2".into());
-        let section =
-            seed_pointer_section(&orch.db.local, home, seeded(&refs), refs.len(), 1).await;
+        let section = seed_pointer_section(
+            &orch.db.local,
+            "not-needed",
+            home,
+            seeded(&refs),
+            refs.len(),
+            1,
+        )
+        .await;
         assert!(
             section.contains("`cairn://p/prj/2` · Private fact"),
             "{section}"

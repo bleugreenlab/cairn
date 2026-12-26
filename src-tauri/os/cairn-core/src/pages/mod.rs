@@ -39,7 +39,7 @@ pub mod testing {
             .execute_script(
                 "INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1);
                  INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
-                   VALUES ('p','w','P','prj','/tmp/p',1,1);
+                   VALUES ('p','default','P','prj','/tmp/p',1,1);
                  INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
                    VALUES ('i','p',7,'Draft work','active',1,1);
                  INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)

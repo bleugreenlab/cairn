@@ -408,6 +408,7 @@ pub(crate) async fn compose_thread_seed_with_policy(
     generated.truncate(seed_cut(&generated, generated_budget));
     let pointers = super::status::seed_pointer_section(
         db,
+        job_id,
         &coordinates.base_uri,
         record.pointers.found,
         record.pointers.tracked,

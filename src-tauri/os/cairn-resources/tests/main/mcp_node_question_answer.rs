@@ -62,7 +62,26 @@ async fn insert_thread_question_fixture(db: &LocalDb) {
 
 #[tokio::test]
 async fn stored_text_search_hits_open_their_resources() {
-    use crate::callback_fixtures::read_resource;
+    use cairn_common::protocol::DispatchOrigin;
+    use cairn_mcp::handlers::issue_resources::handle_read_issue_resource;
+
+    let read_resource = |orch, uri: String| async move {
+        handle_read_issue_resource(
+            orch,
+            &McpCallbackRequest {
+                answer_bound_ms: None,
+                thread_id: None,
+                cwd: String::new(),
+                run_id: None,
+                tool: "read_issue_resource".into(),
+                payload: json!({ "uri": uri }),
+                tool_use_id: None,
+                origin: Some(DispatchOrigin::DesktopOperator),
+                callback_id: None,
+            },
+        )
+        .await
+    };
 
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
@@ -138,7 +157,7 @@ async fn stored_text_search_hits_open_their_resources() {
     ] {
         let result = read_resource(&orch, format!("cairn://search?q={word}&kind={kind}")).await;
         assert!(result.contains(uri), "{kind} must link to {uri}: {result}");
-        let read = read_resource(&orch, uri).await;
+        let read = read_resource(&orch, uri.to_string()).await;
         assert!(
             read.contains(readable_text),
             "{uri} must render {readable_text}: {read}"

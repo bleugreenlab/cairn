@@ -11,7 +11,8 @@ use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::sql_policy::{referenced_tables, CatalogEntry};
 use crate::threads::namespace::{query_all, SqlSource};
-use cairn_common::protocol::ApiClientOrigin;
+use cairn_common::protocol::{ApiClientOrigin, DispatchOrigin};
+use cairn_core_base::run_context::{project_installation_read_access, InstallationReadAccess};
 use cairn_core_base::storage::RowExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +60,10 @@ pub(crate) fn is_page_read(request: &McpCallbackRequest) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageReader {
     FrameViewer,
+    OwnerBadge,
     Operator,
+    BrowserOperator,
+    InstallationWorker(Box<PageReader>),
     Agent(AgentReader),
     Client(Box<ApiClientOrigin>),
     Unattributed(UnattributedReader),
@@ -91,6 +95,21 @@ pub struct AgentReader {
 
 impl PageReader {
     pub async fn for_request(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
+        let reader = Self::for_viewer(orch, request).await;
+        if matches!(
+            orch.installation_read_access(request).await,
+            Ok(InstallationReadAccess::PersonalWorkspace)
+        ) {
+            Self::InstallationWorker(Box::new(reader))
+        } else {
+            reader
+        }
+    }
+
+    async fn for_viewer(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
+        if matches!(request.origin, Some(DispatchOrigin::BrowserOperator)) {
+            return Self::BrowserOperator;
+        }
         if request.is_desktop_operator() {
             return Self::Operator;
         }
@@ -120,8 +139,10 @@ impl PageReader {
 
     pub(crate) fn actor(&self) -> Option<Value> {
         match self {
-            Self::FrameViewer => None,
+            Self::FrameViewer | Self::OwnerBadge => None,
             Self::Operator => Some(json!({ "kind": "desktop_operator" })),
+            Self::BrowserOperator => Some(json!({ "kind": "browser_operator" })),
+            Self::InstallationWorker(reader) => reader.actor(),
             Self::Agent(agent) => Some(json!({
                 "kind": "agent",
                 "node": agent.home,
@@ -144,27 +165,42 @@ impl PageReader {
         }
     }
 
-    pub(crate) fn narrow(&self, targets: &[PageTarget]) -> Result<(), Vec<String>> {
-        let refuse = |why: &dyn Fn(&str) -> Option<String>| {
-            let refusals: Vec<String> = targets
-                .iter()
-                .filter_map(|target| why(&target.uri).map(|why| format!("{}: {why}", target.uri)))
-                .collect();
-            if refusals.is_empty() {
-                Ok(())
-            } else {
-                Err(refusals)
-            }
-        };
+    pub(crate) fn viewer(&self) -> &Self {
         match self {
-            Self::FrameViewer | Self::Operator | Self::Agent(_) => Ok(()),
-            Self::Client(client) => {
-                refuse(&|uri| api_client::origin_read_target_refusal(client, uri))
+            Self::InstallationWorker(reader) => reader,
+            _ => self,
+        }
+    }
+
+    fn target_refusal(&self, target: &PageTarget) -> Option<String> {
+        match self {
+            Self::Client(client) => api_client::origin_read_target_refusal(client, &target.uri),
+            Self::Operator | Self::BrowserOperator => None,
+            Self::InstallationWorker(_) if matches!(target.store, PageStore::App) => None,
+            Self::InstallationWorker(reader) => reader.target_refusal(target),
+            _ if matches!(target.store, PageStore::App) => Some(
+                "this viewer has no installation authority to read the application database".into(),
+            ),
+            Self::FrameViewer | Self::OwnerBadge | Self::Agent(_) => None,
+            Self::Unattributed(_) => {
+                (!is_run_less_readable(&target.uri)).then(|| RUN_LESS_HOST_READ_REFUSAL.to_owned())
             }
-            Self::Unattributed(_) => refuse(&|uri| {
-                (!is_run_less_readable(uri)).then(|| RUN_LESS_HOST_READ_REFUSAL.to_string())
-            }),
-            Self::Unrepresentable(why) => refuse(&|_| Some(why.clone())),
+            Self::Unrepresentable(why) => Some(why.clone()),
+        }
+    }
+
+    pub(crate) fn narrow(&self, targets: &[PageTarget]) -> Result<(), Vec<String>> {
+        let refusals: Vec<_> = targets
+            .iter()
+            .filter_map(|target| {
+                self.target_refusal(target)
+                    .map(|why| format!("{}: {why}", target.uri))
+            })
+            .collect();
+        if refusals.is_empty() {
+            Ok(())
+        } else {
+            Err(refusals)
         }
     }
 }
@@ -483,6 +519,7 @@ async fn statement_tables(db: &dyn SqlSource, sql: &str) -> Result<Vec<String>, 
 
 pub async fn dispatch_as_owner(
     orch: &Orchestrator,
+    project_id: &str,
     targets: &[String],
     include_bodies: bool,
 ) -> String {
@@ -498,7 +535,9 @@ pub async fn dispatch_as_owner(
         }),
         tool_use_id: None,
         thread_id: None,
-        origin: None,
+        origin: Some(cairn_common::protocol::DispatchOrigin::PageOwnerRead {
+            project_id: project_id.to_owned(),
+        }),
         callback_id: None,
     };
     orch.callbacks().read_for_page_owner(orch, &request).await
@@ -560,27 +599,34 @@ pub async fn page_read(
     let reader_actor = request.reader.actor();
     let actor = reader_actor.as_ref().unwrap_or(actor);
     let gated = gate_targets(&page.address, &request.paths);
-    let (raw, envelope, scopes, targets) =
-        match read_rows(orch, gated, &request.reader, request.include_bodies).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                let outcome = match error {
-                    PageCallError::Refused(_) => PageCallOutcome::Refused,
-                    _ => PageCallOutcome::Error,
-                };
-                log_call(
-                    orch,
-                    &page,
-                    actor,
-                    verb,
-                    &request.paths,
-                    outcome,
-                    &error.to_string(),
-                )
-                .await;
-                return Err(error);
-            }
-        };
+    let (raw, envelope, scopes, targets) = match read_rows(
+        orch,
+        &page.project_id,
+        gated,
+        &request.reader,
+        request.include_bodies,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            let outcome = match error {
+                PageCallError::Refused(_) => PageCallOutcome::Refused,
+                _ => PageCallOutcome::Error,
+            };
+            log_call(
+                orch,
+                &page,
+                actor,
+                verb,
+                &request.paths,
+                outcome,
+                &error.to_string(),
+            )
+            .await;
+            return Err(error);
+        }
+    };
 
     if request.purpose != PageReadPurpose::SubscribeRefresh {
         let errors = segment_errors(&envelope);
@@ -602,6 +648,7 @@ pub async fn page_read(
 
 async fn read_rows(
     orch: &Orchestrator,
+    project_id: &str,
     gated: Result<Vec<PageTarget>, Vec<String>>,
     reader: &PageReader,
     include_bodies: bool,
@@ -609,12 +656,31 @@ async fn read_rows(
     let targets = gated
         .and_then(|targets| reader.narrow(&targets).map(|()| targets))
         .map_err(|refusals| PageCallError::Refused(refusals.join("\n")))?;
+    if targets
+        .iter()
+        .any(|target| matches!(target.store, PageStore::App))
+    {
+        match project_installation_read_access(&orch.db, project_id).await {
+            Ok(InstallationReadAccess::PersonalWorkspace) => {}
+            Ok(_) => {
+                return Err(PageCallError::Refused(
+                    "This page belongs to a team project and cannot read the application database."
+                        .into(),
+                ));
+            }
+            Err(reason) => {
+                return Err(PageCallError::Refused(format!(
+                    "Could not verify the page's application database scope: {reason}"
+                )));
+            }
+        }
+    }
     let mut scopes = Vec::with_capacity(targets.len());
     for target in &targets {
         scopes.push(target_scope(orch, target).await?);
     }
     let targets: Vec<_> = targets.into_iter().map(|target| target.uri).collect();
-    let raw = dispatch_as_owner(orch, &targets, include_bodies).await;
+    let raw = dispatch_as_owner(orch, project_id, &targets, include_bodies).await;
     let envelope = envelope_or_error(&raw).map_err(PageCallError::Failed)?;
     Ok((raw, envelope, scopes, targets))
 }
@@ -661,7 +727,7 @@ pub async fn inline_page_read(
     let (project, home) = resolve_inline_thread(orch, project_id, thread).await?;
     let thread = cairn_uri::build_thread_uri(&project, &home);
     let gated = gate_targets_at(&thread, &project, true, paths);
-    let (raw, _, scopes, _) = read_rows(orch, gated, reader, include_bodies).await?;
+    let (raw, _, scopes, _) = read_rows(orch, project_id, gated, reader, include_bodies).await?;
     Ok(json!({ "result": raw, "reminders": [], "scopes": scopes }))
 }
 

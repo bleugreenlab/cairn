@@ -44,6 +44,7 @@ mod execution_supersession_fixtures;
 mod fenced_command_direct_run;
 mod from_core;
 mod grant_revocation;
+mod installation_read;
 #[cfg(unix)]
 mod launch_credentials;
 mod library_layer_writes;

@@ -10,7 +10,7 @@ fn request() -> McpCallbackRequest {
         tool: "read".to_string(),
         payload: serde_json::json!({}),
         tool_use_id: None,
-        origin: None,
+        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
         callback_id: None,
     }
 }

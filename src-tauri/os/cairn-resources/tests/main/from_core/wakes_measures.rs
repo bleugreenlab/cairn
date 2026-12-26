@@ -22,7 +22,7 @@ async fn fixture(name: &str) -> (Arc<DbState>, String) {
         .execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES('p','w','P','p','/tmp',1,1);
+               VALUES('p','default','P','p','/tmp',1,1);
              INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
                VALUES('issue-7','p',7,'Judged change','active',1,1);
              INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
@@ -192,6 +192,25 @@ async fn due_measures_deliver_rows_or_their_error_and_fire_once() {
         );
     }
     assert_eq!(next_measure_due(&db.local).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_team_measure_cannot_read_installation_database_rows() {
+    let (db, job_id) = fixture("team-measure.db").await;
+    db.local
+        .execute("UPDATE projects SET workspace_id = 'w' WHERE id = 'p'", ())
+        .await
+        .unwrap();
+    let measure = file(&db.local, "SELECT label FROM samples", None).await;
+    let orch = orchestrator_over(db.clone());
+    fire_due_measures(&orch, measure.due_at).await.unwrap();
+
+    let pushes = delivered(&db.local, &job_id).await;
+    let [report] = pushes.as_slice() else {
+        panic!("expected one measurement report, got {pushes:?}");
+    };
+    assert!(report.contains("installation operator"), "{report}");
+    assert!(!report.contains("alpha"), "{report}");
 }
 
 #[tokio::test]

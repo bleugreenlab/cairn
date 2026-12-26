@@ -12,8 +12,6 @@ use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::ReadLimits;
 use cairn_core::internal::resource_support::values::GrepWindow;
-use cairn_core_base::db::DbState;
-use cairn_core_base::run_context;
 use cairn_mcp::handlers::search::{grep_reader, GrepPayload};
 use cairn_uri::CairnResource;
 use chrono::{DateTime, NaiveDate, NaiveTime, SecondsFormat, TimeDelta, Utc};
@@ -221,69 +219,11 @@ fn earliest_head(heads: impl Iterator<Item = Option<Option<DateTime<Utc>>>>) -> 
     earliest.map(|(index, _)| index)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LogReader {
-    DesktopOperator,
-    JobRun,
-    ApiClient,
-    UnverifiedLocal,
-    RunLess,
-}
-
-fn classify_log_reader(request: &McpCallbackRequest) -> LogReader {
-    if request.api_client().is_some() {
-        LogReader::ApiClient
-    } else if request.is_unverified_local() {
-        LogReader::UnverifiedLocal
-    } else if request.is_desktop_operator() {
-        LogReader::DesktopOperator
-    } else if request.row_write_origin().is_some()
-        || request.run_id.as_deref().is_none_or(str::is_empty)
-    {
-        LogReader::RunLess
-    } else {
-        LogReader::JobRun
-    }
-}
-
-const PERSONAL_WORKSPACE_ID: &str = "default";
-
-const OWNER_RECORD: &str = "The orchestrator and executor logs (process=orch|exec) are the install owner's cross-project record, served only to a run acting for the install owner; a project-scoped log read does not exist yet.";
-
-fn owner_rule(reader: LogReader, run_workspace: Option<&str>) -> Result<(), String> {
-    let why = match reader {
-        LogReader::DesktopOperator => return Ok(()),
-        LogReader::JobRun => match run_workspace {
-            Some(PERSONAL_WORKSPACE_ID) => return Ok(()),
-            Some(_) => "This run's project is in a team workspace, and Cairn cannot yet resolve which person a team run acts for.",
-            None => "This run's project could not be found.",
-        },
-        LogReader::ApiClient => "An enrolled API client acts for no run.",
-        LogReader::UnverifiedLocal => "This request comes from a local process that speaks for no run.",
-        LogReader::RunLess => "This request carries no verified run.",
-    };
-    Err(format!("{OWNER_RECORD} {why}"))
-}
-
-pub(crate) async fn log_reader_acts_for_install_owner(
-    dbs: &DbState,
+async fn log_reader_acts_for_install_owner(
+    orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Result<(), String> {
-    let reader = classify_log_reader(request);
-    if reader != LogReader::JobRun {
-        return owner_rule(reader, None);
-    }
-    let workspace = match run_context::lookup_run_routed(dbs, request).await {
-        Ok((run, db)) => db
-            .query_text(
-                "SELECT workspace_id FROM projects WHERE id = ?1",
-                (run.project_id.clone(),),
-            )
-            .await
-            .map_err(|error| format!("Failed to load the run's project: {error}"))?,
-        Err(_) => None,
-    };
-    owner_rule(reader, workspace.as_deref())
+    super::read::require_installation_read(orch, request, "cairn://logs?process=orch|exec").await
 }
 
 pub(crate) async fn read_logs_body(
@@ -293,7 +233,7 @@ pub(crate) async fn read_logs_body(
 ) -> Result<String, String> {
     let query = LogsQuery::parse(params)?;
     if query.owner_only() {
-        log_reader_acts_for_install_owner(&orch.db, request).await?;
+        log_reader_acts_for_install_owner(orch, request).await?;
     }
     let dir = cairn_common::paths::cairn_log_dir();
     let limits = ReadLimits::for_request(request);
@@ -359,7 +299,7 @@ async fn grep_logs_inner(
 ) -> Result<GrepWindow, String> {
     let query = LogsQuery::parse(params)?;
     if query.owner_only() {
-        log_reader_acts_for_install_owner(&orch.db, request).await?;
+        log_reader_acts_for_install_owner(orch, request).await?;
     }
     let dir = cairn_common::paths::cairn_log_dir();
     let params = params.to_vec();

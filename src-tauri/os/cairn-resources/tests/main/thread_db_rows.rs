@@ -1177,14 +1177,23 @@ async fn a_rows_short_block_names_the_address_that_returns_its_full_block() {
 async fn the_application_database_reads_rows_and_refuses_every_write() {
     let fixture = fixture().await;
     let project_row = format!("cairn://db/projects/project-{PROJECT}");
-    let row = crate::callback_fixtures::read_resource(&fixture.orch, &project_row).await;
+    let request = cairn_common::protocol::CallbackRequest {
+        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+        ..Default::default()
+    };
+    let row =
+        cairn_resources::testing::produce_cairn_resource(&fixture.orch, &request, &project_row)
+            .await
+            .content;
     assert!(row.contains(&format!("| key | {PROJECT} |")), "{row}");
 
-    let collection = crate::callback_fixtures::read_resource(
+    let collection = cairn_resources::testing::produce_cairn_resource(
         &fixture.orch,
-        format!("cairn://db/projects?where=key={PROJECT}&format=json"),
+        &request,
+        &format!("cairn://db/projects?where=key={PROJECT}&format=json"),
     )
-    .await;
+    .await
+    .content;
     assert_eq!(json_document(&collection)["total"], 1);
 
     for target in ["cairn://db", "cairn://db/projects", project_row.as_str()] {

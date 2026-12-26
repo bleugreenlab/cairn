@@ -712,7 +712,7 @@ async fn placement_evidence_tables_read_through_the_db_resource() {
         tool: "read".to_string(),
         payload: serde_json::json!({}),
         tool_use_id: None,
-        origin: None,
+        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
         callback_id: None,
     };
     for (index, (table, _)) in tables.iter().enumerate() {

@@ -287,6 +287,7 @@ async fn status_callback_batches_key_steps_and_keeps_target_order() {
     assert!(reply.segments.iter().all(|s| s.kind == SegmentKind::Error));
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn status_providers_use_current_versions_generations_and_event_dates() {
     use cairn_common::identity::PrincipalRef;
@@ -326,6 +327,7 @@ async fn status_providers_use_current_versions_generations_and_event_dates() {
 
     let mut request = request();
     request.tool = "read_batch".into();
+    request.origin = Some(cairn_common::protocol::DispatchOrigin::DesktopOperator);
     request.payload = serde_json::json!({ "paths": [
         "cairn://p/proj/7/1/builder/plan?status",
         "cairn://p/proj/7/1/builder/artifact?status",

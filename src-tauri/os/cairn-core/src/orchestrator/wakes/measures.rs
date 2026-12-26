@@ -1574,7 +1574,7 @@ pub fn thread_read_request(run_id: &str) -> McpCallbackRequest {
         tool: "read".to_string(),
         payload,
         tool_use_id: None,
-        origin: None,
+        origin: Some(cairn_common::protocol::DispatchOrigin::VerifiedRunLineage),
     }
 }
 

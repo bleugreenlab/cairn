@@ -1086,8 +1086,10 @@ pub async fn thread_drain_actor(
     orch: &Orchestrator,
     request: &cairn_common::protocol::CallbackRequest,
 ) -> Result<ThreadDrainActor, String> {
-    if request.origin.is_some()
-        || request.run_id.as_deref().is_none_or(str::is_empty)
+    if !matches!(
+        request.origin,
+        None | Some(cairn_common::protocol::DispatchOrigin::RunCredential)
+    ) || request.run_id.as_deref().is_none_or(str::is_empty)
         || request
             .run_id
             .as_deref()

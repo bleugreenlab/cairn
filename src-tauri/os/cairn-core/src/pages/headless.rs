@@ -133,7 +133,7 @@ struct ReaderSlot<'a> {
 
 impl<'a> ReaderSlot<'a> {
     fn take(slots: &'a RenderSlots, reader: &PageReader) -> Result<Self, String> {
-        let key = match reader {
+        let key = match reader.viewer() {
             PageReader::Agent(agent) => agent.run_id.clone(),
             PageReader::Client(client) => format!("client:{}", client.client_id),
             _ => return Ok(Self { slots, key: None }),

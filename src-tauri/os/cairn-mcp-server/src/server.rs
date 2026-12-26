@@ -93,9 +93,15 @@ impl CairnMcpServer {
     }
 
     fn origin(&self) -> Option<cairn_common::protocol::DispatchOrigin> {
-        self.client.as_ref().map(|client| {
-            cairn_common::protocol::DispatchOrigin::ApiClient(Box::new((**client).clone()))
-        })
+        use cairn_common::protocol::DispatchOrigin;
+
+        if let Some(client) = &self.client {
+            Some(DispatchOrigin::ApiClient(Box::new((**client).clone())))
+        } else if self.per_request && self.run_id.is_some() {
+            Some(DispatchOrigin::RunCredential)
+        } else {
+            None
+        }
     }
 
     #[cfg(test)]

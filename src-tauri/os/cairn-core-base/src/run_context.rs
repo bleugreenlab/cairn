@@ -282,6 +282,46 @@ fn run_context_from_row(row: &cairn_db::turso::Row) -> DbResult<RunContext> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallationReadAccess {
+    DesktopOperator,
+    BrowserOperator,
+    PersonalWorkspace,
+    Project { project_id: String },
+    EnrolledRemoteClient,
+}
+
+pub async fn project_installation_read_access(
+    dbs: &crate::db::DbState,
+    project_id: &str,
+) -> Result<InstallationReadAccess, String> {
+    let db = crate::routing::owning_db_for_project(dbs, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    project_installation_read_access_in_db(&db, project_id).await
+}
+
+pub async fn project_installation_read_access_in_db(
+    db: &LocalDb,
+    project_id: &str,
+) -> Result<InstallationReadAccess, String> {
+    let workspace_id = db
+        .query_text(
+            "SELECT workspace_id FROM projects WHERE id = ?1",
+            (project_id.to_string(),),
+        )
+        .await
+        .map_err(|error| format!("Could not load the owning project: {error}"))?
+        .ok_or("The owning project could not be found")?;
+    if workspace_id == crate::labels::crud::DEFAULT_WORKSPACE_ID {
+        Ok(InstallationReadAccess::PersonalWorkspace)
+    } else {
+        Ok(InstallationReadAccess::Project {
+            project_id: project_id.to_string(),
+        })
+    }
+}
+
 pub async fn project_id_by_key(db: &LocalDb, key: &str) -> Result<String, String> {
     let key = cairn_uri::canonical_project(key);
     db.query_text(

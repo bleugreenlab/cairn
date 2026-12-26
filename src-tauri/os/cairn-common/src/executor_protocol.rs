@@ -12074,6 +12074,11 @@ pub struct LearnedResourceEstimate {
 /// are compiled only for tests or the test-utils feature. No frame, field or
 /// default a runner sends or reads differs, so an older executor sees nothing new.
 ///
+/// The runner records run authority after validating a callback's existing
+/// executor generation, relay context and run ID. It writes only the in-memory
+/// callback origin, which Serde skips in both directions. Older executors send
+/// the same callback frames and need no additional field or capability.
+///
 /// The domains test binary reaches runner-side thread, bucket, backup and service
 /// declarations through wider Rust visibility, and their fixture hooks and shortened
 /// retry and probe times are compiled only for tests or the test-utils feature. A

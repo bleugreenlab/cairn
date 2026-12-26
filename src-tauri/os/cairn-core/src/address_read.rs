@@ -1,3 +1,4 @@
+use cairn_common::protocol::DispatchOrigin;
 use cairn_common::query::split_target_query;
 use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
 use cairn_core_base::git::object_read::ObjectReadService;
@@ -108,6 +109,7 @@ pub async fn read_address(
     orch: &Orchestrator,
     uri: &str,
     project_id: Option<&str>,
+    origin: DispatchOrigin,
 ) -> Result<AddressRead, AddressReadError> {
     let target = uri.trim();
     if target.starts_with("file:") {
@@ -133,6 +135,7 @@ pub async fn read_address(
     let request = McpCallbackRequest {
         tool: "read_batch".to_string(),
         payload: json!({ "paths": [target], "include_bodies": true }),
+        origin: Some(origin),
         ..Default::default()
     };
     let output = orch
@@ -321,5 +324,13 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    async fn read_address(
+        orch: &Orchestrator,
+        uri: &str,
+        project_id: Option<&str>,
+    ) -> Result<AddressRead, AddressReadError> {
+        super::read_address(orch, uri, project_id, DispatchOrigin::DesktopOperator).await
     }
 }

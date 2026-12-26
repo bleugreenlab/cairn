@@ -27,10 +27,15 @@ pub fn mint_callback_id() -> String {
 pub enum DispatchOrigin {
     InProcessModel,
     VerifiedRunLineage,
+    RunCredential,
     RowWrite(Box<RowWriteOrigin>),
     UnverifiedLocal,
     RelayedRunLessProcess(RelayedProcess),
     DesktopOperator,
+    BrowserOperator,
+    PageOwnerRead {
+        project_id: String,
+    },
     EnrolledRemoteClient {
         enrollment_id: String,
         principal: Box<crate::identity::PrincipalRef>,
@@ -123,10 +128,13 @@ impl CallbackRequest {
             Some(
                 DispatchOrigin::InProcessModel
                 | DispatchOrigin::VerifiedRunLineage
+                | DispatchOrigin::RunCredential
                 | DispatchOrigin::UnverifiedLocal
                 | DispatchOrigin::RelayedRunLessProcess(_)
                 | DispatchOrigin::RelayedJobProcess(_)
                 | DispatchOrigin::DesktopOperator
+                | DispatchOrigin::BrowserOperator
+                | DispatchOrigin::PageOwnerRead { .. }
                 | DispatchOrigin::EnrolledRemoteClient { .. }
                 | DispatchOrigin::ApiClient(_)
                 | DispatchOrigin::StandingService { .. },

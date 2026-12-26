@@ -256,6 +256,17 @@ impl Crossing {
             "request": request,
             "item_stream_id": self.item_stream_id,
         });
+        if let Some(payload) = stored["request"]["payload"].as_object_mut() {
+            payload.remove("verified_read_run");
+        }
+        if matches!(self.verb, "read" | "read_batch")
+            && matches!(
+                request.origin,
+                Some(cairn_common::protocol::DispatchOrigin::RunCredential)
+            )
+        {
+            stored["verified_read_run"] = serde_json::json!(request.run_id);
+        }
         if !self.call_notes.is_empty() {
             stored["call_notes"] = serde_json::json!(self.call_notes);
         }
@@ -417,6 +428,9 @@ pub(crate) async fn raise_fence_with_handoff(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let mut embedded = request.clone();
+    if embedded.run_id.as_deref() != Some(run_id) {
+        embedded.origin = None;
+    }
     embedded.run_id = Some(run_id.to_string());
     embedded.tool_use_id = Some(tool_use_id.clone());
 
@@ -767,6 +781,71 @@ pub async fn fence_policy_for_run(orch: &Orchestrator, run_id: &str) -> Result<F
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[tokio::test]
+    async fn an_approved_read_recovers_only_the_verified_run_from_its_permission_record() {
+        use cairn_common::protocol::DispatchOrigin;
+        use cairn_core_base::run_context::InstallationReadAccess;
+
+        let orch = permission::testing::test_orchestrator().await;
+        permission::testing::seed_permission_lineage(&orch).await;
+        orch.db
+            .local
+            .execute(
+                "UPDATE projects SET workspace_id = 'default' WHERE id = 'project-1'",
+                (),
+            )
+            .await
+            .unwrap();
+
+        let crossing = Crossing {
+            verb: "read_batch",
+            ..Crossing::read_denied(Path::new("/test/approved"))
+        };
+        let mut request = McpCallbackRequest {
+            run_id: Some("run-1".into()),
+            tool: "read_batch".into(),
+            payload: serde_json::json!({"paths": ["file:/test/approved", "cairn://db"]}),
+            origin: Some(DispatchOrigin::RunCredential),
+            ..Default::default()
+        };
+        let detail = |request: &McpCallbackRequest| {
+            super::super::permission::parse_crossing_detail(
+                &crossing.stored_tool_input("read", request).to_string(),
+            )
+            .unwrap()
+        };
+
+        let replay = detail(&request).replay_request("run-1");
+        assert_eq!(replay.origin, Some(DispatchOrigin::RunCredential));
+        assert_eq!(
+            orch.installation_read_access(&replay).await.unwrap(),
+            InstallationReadAccess::PersonalWorkspace
+        );
+        assert_eq!(detail(&request).replay_request("other-run").origin, None);
+        request.origin = None;
+        assert_eq!(detail(&request).replay_request("run-1").origin, None);
+
+        request.payload["verified_read_run"] = serde_json::json!("run-1");
+        let mut stored = crossing.stored_tool_input("read", &request);
+        assert!(stored.get("verified_read_run").is_none());
+        assert!(stored["request"]["payload"]
+            .get("verified_read_run")
+            .is_none());
+        let detail = |stored: &serde_json::Value| {
+            super::super::permission::parse_crossing_detail(&stored.to_string()).unwrap()
+        };
+        let replay = detail(&stored).replay_request("run-1");
+        assert_eq!(replay.origin, None);
+        assert!(orch.installation_read_access(&replay).await.is_err());
+
+        stored["verified_read_run"] = serde_json::json!("unrelated");
+        assert_eq!(detail(&stored).replay_request("run-1").origin, None);
+
+        stored["verified_read_run"] = serde_json::json!("run-1");
+        stored["verb"] = serde_json::json!("write");
+        assert_eq!(detail(&stored).replay_request("run-1").origin, None);
+    }
 
     #[test]
     fn shell_command_crossing_normalizes_descriptor() {

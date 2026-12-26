@@ -13,6 +13,11 @@ async fn row_pointer_status_replay_keeps_the_captured_provider_prefix() {
     seed_home_run(&orch).await;
     exec(
         &orch,
+        "UPDATE projects SET workspace_id = 'default' WHERE id = 'proj-rb'",
+    )
+    .await;
+    exec(
+        &orch,
         "CREATE TABLE pointer_replay(id INTEGER PRIMARY KEY, note TEXT)",
     )
     .await;

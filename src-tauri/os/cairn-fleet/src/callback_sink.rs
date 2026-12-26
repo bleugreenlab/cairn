@@ -299,7 +299,7 @@ pub fn authorize_mcp_relay(
     executor_id: &str,
     generation: u64,
     runner_context_id: &str,
-    request: &CallbackRequest,
+    request: &mut CallbackRequest,
     describe_unheld: impl FnOnce() -> String,
 ) -> Result<(), String> {
     if request.thread_id.is_some() {
@@ -338,10 +338,11 @@ pub fn authorize_mcp_relay(
                 .as_ref()
                 .map(|context| context.run_id.as_str())
         });
-    if request.run_id.as_deref() != expected_run_id || expected_run_id.is_none() {
+    let Some(run_id) = expected_run_id.filter(|run_id| request.run_id.as_deref() == Some(*run_id))
+    else {
         return Err("relayed MCP request run identity does not match its process batch".into());
-    }
-    Ok(())
+    };
+    cairn_core_base::callback_binding::bind_request_to_run(request, run_id)
 }
 
 pub struct RunnerContextEntry {
@@ -420,7 +421,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
         executor_id: &str,
         generation: u64,
         runner_context_id: &str,
-        request: &cairn_common::protocol::CallbackRequest,
+        request: &mut CallbackRequest,
     ) -> Result<(), String> {
         authorize_mcp_relay(
             &self.runner_contexts,
@@ -873,9 +874,13 @@ mod relay_binding_tests {
         let pool = crate::runtime::FleetRuntime::<()>::default();
         insert_bound_relay_context(&pool);
 
-        assert!(pool
-            .authorize_mcp_relay("executor-1", 7, "context", &relay_request(Some("run-1")))
-            .is_ok());
+        let mut request = relay_request(Some("run-1"));
+        pool.authorize_mcp_relay("executor-1", 7, "context", &mut request)
+            .unwrap();
+        assert_eq!(
+            request.origin,
+            Some(cairn_common::protocol::DispatchOrigin::RunCredential)
+        );
         for (executor, generation, context, run_id) in [
             ("executor-2", 7, "context", Some("run-1")),
             ("executor-1", 8, "context", Some("run-1")),
@@ -883,15 +888,17 @@ mod relay_binding_tests {
             ("executor-1", 7, "context", Some("run-2")),
             ("executor-1", 7, "context", None),
         ] {
+            let mut request = relay_request(run_id);
             assert!(pool
-                .authorize_mcp_relay(executor, generation, context, &relay_request(run_id))
+                .authorize_mcp_relay(executor, generation, context, &mut request)
                 .is_err());
+            assert_eq!(request.origin, None);
         }
 
         let mut foreign_thread = relay_request(Some("run-1"));
         foreign_thread.thread_id = Some("thread-owned-by-another-run".into());
         assert!(pool
-            .authorize_mcp_relay("executor-1", 7, "context", &foreign_thread)
+            .authorize_mcp_relay("executor-1", 7, "context", &mut foreign_thread)
             .unwrap_err()
             .contains("thread identity"));
     }
@@ -918,7 +925,7 @@ mod relay_binding_tests {
                 COLOCATED_EXECUTOR_ID,
                 generation,
                 "context",
-                &relay_request(Some("run-1")),
+                &mut relay_request(Some("run-1")),
             )
         };
         insert_bound_relay_context(&pool);
@@ -1044,7 +1051,7 @@ mod relay_binding_tests {
                 "executor-1",
                 7,
                 "never-issued",
-                &relay_request(Some("run-1"))
+                &mut relay_request(Some("run-1"))
             )
             .unwrap_err()
             .starts_with("unknown runner callback context: not issued by this runner process"));

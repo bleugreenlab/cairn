@@ -400,6 +400,7 @@ fn actor_label(actor: &Value) -> String {
             str_field(actor, "issuer").unwrap_or("unknown issuer")
         ),
         Some("desktop_operator") => "the desktop operator".to_string(),
+        Some("browser_operator") => "a signed-in browser operator".to_string(),
         Some("agent") => format!("agent {}", str_field(actor, "node").unwrap_or("unknown")),
         Some("client") => format!(
             "client {} ({})",

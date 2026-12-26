@@ -1600,6 +1600,8 @@ pub struct CrossingDetail {
     summary: String,
     request: McpCallbackRequest,
     #[serde(default)]
+    verified_read_run: Option<String>,
+    #[serde(default)]
     item_stream_id: Option<String>,
     #[serde(default)]
     #[doc(hidden)]
@@ -1663,6 +1665,17 @@ pub(crate) fn parses_as_crossing(tool_input: &str) -> Option<String> {
 }
 
 impl CrossingDetail {
+    pub(super) fn replay_request(&self, run_id: &str) -> McpCallbackRequest {
+        let mut request = self.request.clone();
+        if matches!(self.verb.as_str(), "read" | "read_batch")
+            && self.verified_read_run.as_deref() == Some(run_id)
+            && request.run_id.as_deref() == Some(run_id)
+        {
+            let _ = cairn_core_base::callback_binding::bind_request_to_run(&mut request, run_id);
+        }
+        request
+    }
+
     fn is_batch(&self) -> bool {
         self.verb == "run" && !self.is_terminal_origin()
     }
@@ -3031,7 +3044,8 @@ pub async fn resume_suspended_permission(
                             None => return Ok(()),
                         }
                     } else {
-                        let reply = re_dispatch_verb(orch, detail).await;
+                        let request = detail.replay_request(&resume.run_id);
+                        let reply = re_dispatch_request(orch, &detail.verb, &request).await;
                         drop(approved_call);
                         if has_pending_permission_request(owning_db, &resume.run_id)
                             .await
@@ -3602,10 +3616,6 @@ async fn a_failed_pending_permission_lookup_is_not_a_negative_answer() {
     .await
     .unwrap();
     assert!(has_pending_permission_request(&db, "run-1").await.is_err());
-}
-
-async fn re_dispatch_verb(orch: &Orchestrator, detail: &CrossingDetail) -> (String, bool) {
-    re_dispatch_request(orch, &detail.verb, &detail.request).await
 }
 
 async fn re_dispatch_request(

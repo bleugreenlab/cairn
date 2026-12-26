@@ -610,7 +610,7 @@ async fn relay_test_callback(
 async fn answer_batch(
     relay: &TestMcpRelay,
     context: &str,
-    request: McpCallbackRequest,
+    mut request: McpCallbackRequest,
 ) -> Response {
     if let Err(down) = relay.await_announced_link().await {
         return down;
@@ -619,7 +619,7 @@ async fn answer_batch(
         relay.executor_id,
         relay.generation.load(Ordering::Acquire),
         context,
-        &request,
+        &mut request,
     ) {
         return (StatusCode::FORBIDDEN, diagnostic).into_response();
     }

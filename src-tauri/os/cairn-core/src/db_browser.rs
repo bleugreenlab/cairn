@@ -1,4 +1,4 @@
-use cairn_common::protocol::{RowWriteInstrument, RowWriteOrigin};
+use cairn_common::protocol::{DispatchOrigin, RowWriteInstrument, RowWriteOrigin};
 use cairn_uri::{canonical_project, parse_uri, CairnResource};
 use serde_json::{json, Value};
 
@@ -79,6 +79,7 @@ pub async fn read_db(
     orch: &Orchestrator,
     project_id: &str,
     paths: &[String],
+    origin: DispatchOrigin,
 ) -> Result<Value, DbBrowserError> {
     if paths.is_empty() || paths.len() > MAX_READ_PATHS {
         return Err(DbBrowserError::BadRequest(format!(
@@ -98,6 +99,7 @@ pub async fn read_db(
     let request = McpCallbackRequest {
         tool: "read_batch".to_string(),
         payload: json!({ "paths": targets, "include_bodies": true }),
+        origin: Some(origin),
         ..Default::default()
     };
     let output = orch

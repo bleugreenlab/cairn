@@ -401,7 +401,7 @@ mod tests {
             if !source.contains(ORIGIN) {
                 return false;
             }
-            fn test_items(node: &SymbolNode<'_>, ranges: &mut Vec<std::ops::Range<usize>>) {
+            fn non_constructions(node: &SymbolNode<'_>, ranges: &mut Vec<std::ops::Range<usize>>) {
                 let mut test_only = false;
                 for child in node.children() {
                     match child.kind().as_ref() {
@@ -415,10 +415,10 @@ mod tests {
                         }
                         "line_comment" | "block_comment" => {}
                         _ => {
-                            if test_only {
+                            if test_only || child.kind().as_ref() == "tuple_struct_pattern" {
                                 ranges.push(child.range());
                             } else {
-                                test_items(&child, ranges);
+                                non_constructions(&child, ranges);
                             }
                             test_only = false;
                         }
@@ -429,7 +429,7 @@ mod tests {
             // constructors also carry an explicit cfg(test).
             let ast = parse(source, SupportLang::Rust);
             let mut ranges = Vec::new();
-            test_items(&ast.root(), &mut ranges);
+            non_constructions(&ast.root(), &mut ranges);
             let mut production = source.as_bytes().to_vec();
             for range in ranges {
                 production[range].fill(b' ');
@@ -448,6 +448,13 @@ mod tests {
         )));
         assert!(has_production_origin(&format!(
             "mod nested {{ fn operator() {{ {construction}; }} }}"
+        )));
+
+        assert!(!has_production_origin(&format!(
+            "fn read(origin: Option<DispatchOrigin>) {{ match origin {{ {construction} => (), _ => () }} }}"
+        )));
+        assert!(has_production_origin(&format!(
+            "fn write(origin: Option<DispatchOrigin>) {{ match origin {{ None => {construction}, other => other }}; }}"
         )));
 
         fn visit(dir: &std::path::Path, found: &mut Vec<String>) {

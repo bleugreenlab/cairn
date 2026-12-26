@@ -760,7 +760,7 @@ pub fn authorize(
         "executor-1",
         generation,
         "context",
-        &relay_request(Some("run-1")),
+        &mut relay_request(Some("run-1")),
     )
 }
 

@@ -1477,6 +1477,7 @@ mod callback_surface {
             ..agent_snapshot()
         };
         let (temp, db, orch, cwd) = setup_with_agent(run_id, false, planner).await;
+        db.execute("UPDATE projects SET workspace_id = 'default' WHERE id = (SELECT project_id FROM runs WHERE id = ?1)", (run_id,)).await.unwrap();
         let title = format!("replyfixture {}", "sample ".repeat(18));
         let excerpt = format!("replyfixture {}", "description ".repeat(12));
         db.execute(
@@ -1526,6 +1527,7 @@ mod callback_surface {
             let mut payload = json!({"js": source});
             stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
             let mut request = request(&cwd, Some(run_id), payload);
+            request.origin = Some(cairn_common::protocol::DispatchOrigin::InProcessModel);
             request.tool = tool.into();
             let orch = &orch;
             async move {
@@ -1619,7 +1621,7 @@ mod callback_surface {
     #[tokio::test]
     async fn javascript_read_many_crosses_large_ordered_batches_in_both_profiles() {
         use cairn_common::js_call::CellEnvelope;
-        use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+        use cairn_common::protocol::{stamp_callback_origin, DispatchOrigin, MODEL_FACING_ORIGIN};
 
         let run_id = "run-javascript-large-read";
         let (temp, _db, orch, cwd) = setup_with_agent(run_id, false, agent_snapshot()).await;
@@ -1651,12 +1653,6 @@ mod callback_surface {
                     const single = await cairn.read(paths[0]);
                     if (single.error || single.body !== records[0].body)
                         throw new Error("read differs from readMany");
-                    const rows = await cairn.db(
-                        "WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 3500) SELECT n AS numbered_value_for_the_middle_row_of_a_multi_thousand_row_javascript_database_reply FROM seq"
-                    );
-                    if (rows.length !== 3500 ||
-                        rows[1749].numbered_value_for_the_middle_row_of_a_multi_thousand_row_javascript_database_reply !== 1750)
-                        throw new Error("database rows missing");
                 }
                 let good = 0;
                 for (let i = 0; i < records.length; i++) {
@@ -1678,10 +1674,14 @@ mod callback_surface {
             .replace("REJECTED", &rejected.to_string())
             .replace("BYTES", &bytes.to_string());
 
-            let dispatch = |tool: &str, source: &str| {
+            let dispatch = |tool: &str, source: &str, origin: DispatchOrigin| {
+                let model = origin == DispatchOrigin::InProcessModel;
                 let mut payload = json!({"js": source});
-                stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
-                let mut request = request(&cwd, Some(run_id), payload);
+                if model {
+                    stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+                }
+                let mut request = request(&cwd, model.then_some(run_id), payload);
+                request.origin = Some(origin);
                 request.tool = tool.into();
                 let orch = &orch;
                 async move {
@@ -1693,9 +1693,24 @@ mod callback_surface {
             };
 
             for tool in ["read_batch", "run"] {
-                let cell = dispatch(tool, &code).await;
+                let cell = dispatch(tool, &code, DispatchOrigin::InProcessModel).await;
                 assert!(!cell.js_failed, "{tool}: {}", cell.text);
                 assert_eq!(returned(&cell), count.to_string());
+
+                if count == 1 {
+                    let query = r#"
+                        const rows = await cairn.db(
+                            "WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 3500) SELECT n AS numbered_value_for_the_middle_row_of_a_multi_thousand_row_javascript_database_reply FROM seq"
+                        );
+                        if (rows.length !== 3500 ||
+                            rows[1749].numbered_value_for_the_middle_row_of_a_multi_thousand_row_javascript_database_reply !== 1750)
+                            throw new Error("database rows missing");
+                        return rows.length;
+                    "#;
+                    let cell = dispatch(tool, query, DispatchOrigin::DesktopOperator).await;
+                    assert!(!cell.js_failed, "{tool}: {}", cell.text);
+                    assert_eq!(returned(&cell), "3500");
+                }
             }
 
             if count == 32 {
@@ -1703,7 +1718,7 @@ mod callback_surface {
                     "const paths = {}; await Promise.all([cairn.readMany(paths), cairn.readMany(paths)]);",
                     json!(paths)
                 );
-                let cell = dispatch("read_batch", &parallel).await;
+                let cell = dispatch("read_batch", &parallel, DispatchOrigin::InProcessModel).await;
                 assert!(cell.js_failed);
                 assert!(
                     cell.text.contains(

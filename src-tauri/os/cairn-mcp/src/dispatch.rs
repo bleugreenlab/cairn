@@ -460,8 +460,8 @@ async fn serve_tool(
         if let Some(cwd) = project {
             projected.cwd = cwd;
         }
-        // WHY: Verified model provenance is for containment admission, not downstream authority.
-        projected.origin = None;
+        // WHY: Containment consumes model provenance; downstream tools get only run authority.
+        projected.origin = Some(cairn_common::protocol::DispatchOrigin::RunCredential);
         projected
     });
     let request = projected.as_ref().unwrap_or(request);
@@ -1306,6 +1306,8 @@ mod tests {
         request.origin = None;
         assert!(!benchmark_model_request(&request));
         request.origin = Some(DispatchOrigin::UnverifiedLocal);
+        assert!(!benchmark_model_request(&request));
+        request.origin = Some(DispatchOrigin::RunCredential);
         assert!(!benchmark_model_request(&request));
         request.origin = Some(DispatchOrigin::VerifiedRunLineage);
         assert!(benchmark_model_request(&request));

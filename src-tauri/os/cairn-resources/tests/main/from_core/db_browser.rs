@@ -1,4 +1,5 @@
 use crate::from_core::pages::{attempt_count, operator, read, seeded_for_writes, ATTEMPTS};
+use cairn_common::protocol::DispatchOrigin;
 use cairn_core::db_browser::*;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
@@ -50,7 +51,9 @@ async fn a_browser_read_answers_database_uris_exactly_as_the_read_verb_does() {
         "cairn://p/prj/roadmap/db?table=attempts&format=json".to_string(),
         "cairn://db/projects?format=json&limit=1".to_string(),
     ];
-    let response = read_db(&orch, "p", &targets).await.unwrap();
+    let response = read_db(&orch, "p", &targets, DispatchOrigin::DesktopOperator)
+        .await
+        .unwrap();
     let bodies = bodies(&response);
     assert_eq!(bodies.len(), 3);
     assert!(bodies[0].starts_with("{"), "{}", bodies[0]);
@@ -79,9 +82,14 @@ async fn a_browser_read_admits_only_database_uris_in_its_own_project() {
         "cairn:~/db/attempts",
         "cairn://p/elsewhere/roadmap/db/attempts",
     ] {
-        let refused = read_db(&orch, "p", &[target.to_string()])
-            .await
-            .unwrap_err();
+        let refused = read_db(
+            &orch,
+            "p",
+            &[target.to_string()],
+            DispatchOrigin::UnverifiedLocal,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&refused, DbBrowserError::Refused(message) if message.starts_with(target)),
             "{target}: {refused:?}"
@@ -91,11 +99,12 @@ async fn a_browser_read_admits_only_database_uris_in_its_own_project() {
         &orch,
         "p",
         &[ATTEMPTS.to_string(), "cairn://p/prj/tenets/1".to_string()],
+        DispatchOrigin::UnverifiedLocal,
     )
     .await;
     assert!(matches!(mixed, Err(DbBrowserError::Refused(_))));
     assert!(matches!(
-        read_db(&orch, "p", &[]).await,
+        read_db(&orch, "p", &[], DispatchOrigin::UnverifiedLocal).await,
         Err(DbBrowserError::BadRequest(_))
     ));
 }
@@ -119,6 +128,7 @@ async fn a_browser_read_of_a_page_past_the_agent_budget_is_one_whole_document() 
         &orch,
         "p",
         &[format!("{ATTEMPTS}?limit=100&offset=0&format=json")],
+        DispatchOrigin::UnverifiedLocal,
     )
     .await
     .unwrap();
@@ -164,9 +174,14 @@ async fn a_browser_read_is_scrubbed_like_a_model_visible_read() {
             SecretMaterial::from_string(SECRET.to_string()),
         )
         .unwrap();
-    let response = read_db(&orch, "p", &[format!("{ATTEMPTS}?format=json")])
-        .await
-        .unwrap();
+    let response = read_db(
+        &orch,
+        "p",
+        &[format!("{ATTEMPTS}?format=json")],
+        DispatchOrigin::UnverifiedLocal,
+    )
+    .await
+    .unwrap();
     let body = &bodies(&response)[0];
     assert!(!body.contains(SECRET), "{body}");
     assert!(body.contains("\"problem\":\"p\""), "{body}");

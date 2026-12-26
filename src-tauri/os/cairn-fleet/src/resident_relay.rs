@@ -993,11 +993,13 @@ mod tests {
             assert_eq!(request.run_id.as_deref(), Some(run));
             assert_eq!(
                 request.origin,
-                (token == "standing").then(|| {
+                Some(if token == "standing" {
                     cairn_common::protocol::DispatchOrigin::StandingService {
                         run_id: run.to_string(),
                         generation: 2,
                     }
+                } else {
+                    cairn_common::protocol::DispatchOrigin::RunCredential
                 })
             );
             let wire = serde_json::to_value(&request).unwrap();

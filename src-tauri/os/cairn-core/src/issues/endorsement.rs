@@ -29,10 +29,12 @@ pub(crate) async fn calling_thread(
     request: &CallbackRequest,
 ) -> Result<ThreadId, NotAThread> {
     if request.run_id.as_deref().is_none_or(str::is_empty)
-        || request
-            .origin
-            .as_ref()
-            .is_some_and(|origin| !matches!(origin, DispatchOrigin::RelayedJobProcess(_)))
+        || request.origin.as_ref().is_some_and(|origin| {
+            !matches!(
+                origin,
+                DispatchOrigin::RelayedJobProcess(_) | DispatchOrigin::RunCredential
+            )
+        })
     {
         return Err(NotAThread::Caller);
     }
