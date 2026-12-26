@@ -690,15 +690,19 @@ impl SegmentMount<'_> {
         let result = (|| loop {
             // WHY: a packer the serving engine cannot fetch from answers every rebuild with the
             // same ID, so the last one takes only what that engine itself holds or builds.
-            let engine_only =
-                !self.target.packers.is_empty() && rebuilds > 0 && rebuilds == self.max_rebuilds;
+            let last_rebuild = rebuilds > 0 && rebuilds == self.max_rebuilds;
+            let builders = if last_rebuild && !self.target.packers.is_empty() {
+                Builders::EngineOnly
+            } else {
+                Builders::PackersThenEngine
+            };
             let (built, stats) = ensure(
                 complete,
                 self.target,
                 self.sources,
                 self.ids,
                 timeout,
-                engine_only,
+                builders,
             )?;
             observe(stats);
             match send(&built) {
@@ -737,7 +741,14 @@ pub fn ensure_segments(
     ids: &SegmentIds,
     timeout: &Timeout<'_>,
 ) -> Result<(Vec<String>, SegmentStats), CompletionError> {
-    ensure(complete, target, sources, ids, timeout, false)
+    ensure(
+        complete,
+        target,
+        sources,
+        ids,
+        timeout,
+        Builders::PackersThenEngine,
+    )
 }
 
 fn ensure(
@@ -746,9 +757,9 @@ fn ensure(
     sources: &[SegmentSource],
     ids: &SegmentIds,
     timeout: &Timeout<'_>,
-    engine_only: bool,
+    builders: Builders,
 ) -> Result<(Vec<String>, SegmentStats), CompletionError> {
-    let packing = Packing::new(complete, target, ids, timeout, engine_only);
+    let packing = Packing::new(complete, target, ids, timeout, builders);
     let keys: Vec<_> = sources.iter().map(|source| key(target, source)).collect();
     let mut held = packing.held_segments(&keys)?;
     let mut stats = SegmentStats {
@@ -769,14 +780,26 @@ pub fn warm_segments(
     timeout: &Timeout<'_>,
     failed: &(dyn Fn(CompletionError) + Sync),
 ) {
-    let packing = Packing::new(complete, target, ids, timeout, false);
+    let builders = if target.packers.is_empty() {
+        Builders::PackersThenEngine
+    } else {
+        Builders::PackersOnly
+    };
+    let packing = Packing::new(complete, target, ids, timeout, builders);
     let keys: Vec<_> = sources.iter().map(|source| key(target, source)).collect();
-    let held = packing.held_segments(&keys).unwrap_or_else(|error| {
-        failed(error);
-        keys.iter()
-            .filter_map(|key| Some((key, ids.cached_for(key, false)?.0)))
-            .collect()
-    });
+    let held = match packing.held_segments(&keys) {
+        Ok(held) => held,
+        Err(error) => {
+            let expired = matches!(error, CompletionError::Timeout);
+            failed(error);
+            if expired {
+                return;
+            }
+            keys.iter()
+                .filter_map(|key| Some((key, ids.cached_for(key, false)?.0)))
+                .collect()
+        }
+    };
     if let Err(error) = packing.build_missing(sources, &keys, &held, Some(failed)) {
         failed(error);
     }
@@ -877,12 +900,20 @@ struct PackerTurn {
     dropped: AtomicBool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Builders {
+    PackersThenEngine,
+    EngineOnly,
+    PackersOnly,
+}
+
 struct Packing<'a> {
     complete: &'a dyn Complete,
     target: SegmentTarget<'a>,
     ids: &'a SegmentIds,
     timeout: &'a Timeout<'a>,
-    engine_only: bool,
+    builders: Builders,
+    warming_timed_out: AtomicBool,
     packers: Vec<PackerTurn>,
     serving: Mutex<()>,
 }
@@ -895,10 +926,13 @@ impl<'a> Packing<'a> {
         target: SegmentTarget<'a>,
         ids: &'a SegmentIds,
         timeout: &'a Timeout<'a>,
-        engine_only: bool,
+        builders: Builders,
     ) -> Self {
         let target = SegmentTarget {
-            packers: if engine_only { &[] } else { target.packers },
+            packers: match builders {
+                Builders::EngineOnly => &[],
+                Builders::PackersThenEngine | Builders::PackersOnly => target.packers,
+            },
             ..target
         };
         Self {
@@ -906,7 +940,8 @@ impl<'a> Packing<'a> {
             target,
             ids,
             timeout,
-            engine_only,
+            builders,
+            warming_timed_out: AtomicBool::new(false),
             packers: target
                 .packers
                 .iter()
@@ -914,6 +949,10 @@ impl<'a> Packing<'a> {
                 .collect(),
             serving: Mutex::default(),
         }
+    }
+
+    fn engine_only(&self) -> bool {
+        self.builders == Builders::EngineOnly
     }
 
     fn held_segments<'k>(
@@ -924,7 +963,7 @@ impl<'a> Packing<'a> {
         let mut held = HashMap::new();
         let mut stale = HashMap::new();
         for key in keys {
-            if let Some((id, fresh)) = ids.cached_for(key, self.engine_only) {
+            if let Some((id, fresh)) = ids.cached_for(key, self.engine_only()) {
                 if fresh { &mut held } else { &mut stale }.insert(key, id);
             }
         }
@@ -968,6 +1007,12 @@ impl<'a> Packing<'a> {
             && self.ids.is_reachable(&self.target.packers[packer])
     }
 
+    fn ends_warming(&self, error: &CompletionError) -> bool {
+        matches!(error, CompletionError::Timeout)
+            || (self.builders == Builders::PackersOnly
+                && !(0..self.packers.len()).any(|packer| self.is_available(packer)))
+    }
+
     fn build_missing<'k>(
         &self,
         sources: &'k [SegmentSource],
@@ -1002,8 +1047,8 @@ impl<'a> Packing<'a> {
                 }
                 match (self.build(&job, &mut stats), failed) {
                     (Ok(id), _) => built.push((job.key, id)),
-                    (Err(error), Some(failed)) => failed(error),
-                    (Err(error), None) => {
+                    (Err(error), Some(failed)) if !self.ends_warming(&error) => failed(error),
+                    (Err(error), _) => {
                         lock(&stopped).get_or_insert(error);
                     }
                 }
@@ -1038,7 +1083,7 @@ impl<'a> Packing<'a> {
     // calls waiting on each other's segments cannot deadlock.
     fn build(&self, job: &Job<'_>, stats: &mut SegmentStats) -> Result<String, CompletionError> {
         let lead = loop {
-            let shared = match self.ids.claim(job.key, self.engine_only) {
+            let shared = match self.ids.claim(job.key, self.engine_only()) {
                 Claim::Fresh(id) => Some(id),
                 Claim::Join(build) => build.wait((self.timeout)()?)?,
                 Claim::Lead(lead) => break lead,
@@ -1067,9 +1112,13 @@ impl<'a> Packing<'a> {
             frame: self.target.frame.map(str::to_string),
         }
         .body();
+        let mut last_error = None;
         for &index in &job.packers {
             let state = &self.packers[index];
             let _turn = lock(&state.turn);
+            if self.warming_timed_out.load(Ordering::Relaxed) {
+                return Err(CompletionError::Timeout);
+            }
             if !self.is_available(index) {
                 continue;
             }
@@ -1080,14 +1129,26 @@ impl<'a> Packing<'a> {
                 Ok(reply) => return Ok((reply, false)),
                 Err(error) => {
                     self.ids.packer_failed(packer, &error);
+                    if self.builders == Builders::PackersOnly
+                        && matches!(error, CompletionError::Timeout)
+                    {
+                        self.warming_timed_out.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
                     if matches!(
                         error,
                         CompletionError::Timeout | CompletionError::Unreachable(_)
                     ) {
                         state.dropped.store(true, Ordering::Relaxed);
                     }
+                    last_error = Some(error);
                 }
             }
+        }
+        if self.builders == Builders::PackersOnly {
+            return Err(last_error.unwrap_or_else(|| {
+                CompletionError::Unreachable("no segment packer is available".into())
+            }));
         }
         let _turn = lock(&self.serving);
         let reply = self.post(self.target.endpoint, body, (self.timeout)()?)?;
@@ -1442,9 +1503,16 @@ mod tests {
             release: Mutex::new(released),
         };
         let recover = || {
-            ensure(&servers, target, &sources, &ids, &|| Ok(LONG), true)
-                .unwrap()
-                .0
+            ensure(
+                &servers,
+                target,
+                &sources,
+                &ids,
+                &|| Ok(LONG),
+                Builders::EngineOnly,
+            )
+            .unwrap()
+            .0
         };
         ids.put(key(target, &sources[0]), "a".into());
         ids.invalidate(target, &sources, &["a".into()]);

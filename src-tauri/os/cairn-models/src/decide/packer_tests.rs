@@ -464,7 +464,166 @@ fn warming_goes_on_past_a_file_no_server_can_pack() {
     );
     assert_eq!(*failures.lock().unwrap(), [upstream()]);
     assert_eq!(ids.len(), 7);
-    assert_eq!(fleet.asked("engine"), 1);
+    assert_eq!(fleet.asked("engine"), 0);
+}
+
+fn warm(
+    fleet: &Fleet<'_>,
+    packers: &[DecisionsEndpoint],
+    sources: &[SegmentSource],
+    ids: &SegmentIds,
+    timeout: Option<Duration>,
+) -> Vec<CompletionError> {
+    let failures = Mutex::new(Vec::new());
+    warm_segments(
+        fleet,
+        target(&endpoint("engine"), packers),
+        sources,
+        ids,
+        &|| timeout.ok_or(CompletionError::Timeout),
+        &|error| failures.lock().unwrap().push(error),
+    );
+    failures.into_inner().unwrap()
+}
+
+#[test]
+fn warming_leaves_the_engine_alone_and_stops_once_no_packer_answers() {
+    let packers = [endpoint("sp1"), endpoint("sp2")];
+    for hangs in [false, true] {
+        let ids = SegmentIds::default();
+        let fleet = Fleet::new(|host, body| match host {
+            "engine" => segment(body),
+            _ if hangs => Err(CompletionError::Timeout),
+            host => Err(CompletionError::Unreachable(host.into())),
+        });
+        let failures = warm(&fleet, &packers, &files(12), &ids, Some(LONG));
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(fleet.asked("engine"), 0);
+        assert!(fleet.asked("sp1") <= 1 && fleet.asked("sp2") <= 1);
+        assert!(ids.is_empty());
+    }
+}
+
+#[test]
+fn a_warming_timeout_ends_the_wave_without_trying_a_healthy_packer() {
+    let packers = [endpoint("sp1"), endpoint("sp2")];
+    let sources = files(12);
+    let share = assignment(&packers, &sources);
+    let ids = SegmentIds::default();
+    let fleet = Fleet::new(|host, body| match host {
+        "sp1" => Err(CompletionError::Timeout),
+        _ => segment(body),
+    });
+    assert_eq!(
+        warm(&fleet, &packers, &sources, &ids, Some(LONG)),
+        [CompletionError::Timeout]
+    );
+    assert_eq!((fleet.asked("sp1"), fleet.asked("engine")), (1, 0));
+    for (host, path) in fleet.builds() {
+        assert_eq!(share[&path], host, "{path} moved after the timeout");
+    }
+}
+
+#[test]
+fn a_shard_waiting_for_a_packer_sends_nothing_after_that_packer_times_out() {
+    let packers = [endpoint("sp1"), endpoint("sp2")];
+    let ids = SegmentIds::default();
+    let refused = Mutex::new(false);
+    let changed = Condvar::new();
+    let fleet = Fleet::new(|host, _| {
+        if host == "sp1" {
+            *refused.lock().unwrap() = true;
+            changed.notify_all();
+            return Err(upstream());
+        }
+        let (refused, _) = changed
+            .wait_timeout_while(refused.lock().unwrap(), LONG, |refused| !*refused)
+            .unwrap();
+        assert!(*refused, "sp1 was never asked");
+        drop(refused);
+        thread::sleep(Duration::from_millis(20));
+        Err(CompletionError::Timeout)
+    });
+    assert_eq!(
+        warm(&fleet, &packers, &files(12), &ids, Some(LONG)),
+        [CompletionError::Timeout]
+    );
+    assert_eq!(
+        (
+            fleet.asked("sp1"),
+            fleet.asked("sp2"),
+            fleet.asked("engine")
+        ),
+        (1, 1, 0)
+    );
+}
+
+#[test]
+fn warming_without_packers_builds_on_the_engine_until_it_times_out() {
+    let ids = SegmentIds::default();
+    let up = Fleet::new(|_, body| segment(body));
+    assert_eq!(warm(&up, &[], &files(4), &ids, Some(LONG)), []);
+    assert_eq!((up.asked("engine"), ids.len()), (4, 4));
+
+    let ids = SegmentIds::default();
+    let slow = Fleet::new(|_, body| match body["path"].as_str() {
+        Some("src/1.rs") => Err(CompletionError::Timeout),
+        _ => segment(body),
+    });
+    assert_eq!(
+        warm(&slow, &[], &files(4), &ids, Some(LONG)),
+        [CompletionError::Timeout]
+    );
+    assert_eq!((slow.asked("engine"), ids.len()), (2, 1));
+}
+
+#[test]
+fn warming_past_its_deadline_reports_once_and_sends_nothing() {
+    let two = [endpoint("sp1"), endpoint("sp2")];
+    let sources = files(12);
+    for packers in [&two[..], &[]] {
+        for stale in [false, true] {
+            let ids = SegmentIds::default().with_confirmation_window(Duration::ZERO);
+            let fleet = Fleet::new(|_, body| segment(body));
+            if stale {
+                assert_eq!(warm(&fleet, packers, &sources[..1], &ids, Some(LONG)), []);
+                fleet.requests.lock().unwrap().clear();
+            }
+            assert_eq!(
+                warm(&fleet, packers, &sources, &ids, None),
+                [CompletionError::Timeout]
+            );
+            assert!(fleet.requests.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_mount_still_falls_back_to_the_engine_when_packers_fail() {
+    let engine = endpoint("engine");
+    let packers = [endpoint("sp1"), endpoint("sp2")];
+    let sources = files(3);
+    let ids = SegmentIds::default();
+    let fleet = Fleet::new(|host, body| match host {
+        "engine" => segment(body),
+        _ => Err(CompletionError::Timeout),
+    });
+    let mounted = SegmentMount {
+        target: target(&engine, &packers),
+        sources: &sources,
+        ids: &ids,
+        max_rebuilds: 1,
+    }
+    .send(
+        &fleet,
+        &|| Ok(LONG),
+        |_| {},
+        |_| {},
+        |mounted| Ok(mounted.to_vec()),
+    )
+    .unwrap();
+    assert_eq!(mounted, paths(&sources));
+    assert_eq!(fleet.asked("engine"), 3);
 }
 
 #[test]

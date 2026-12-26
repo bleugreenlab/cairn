@@ -20,7 +20,12 @@ use crate::orchestrator::{inference_route, Orchestrator};
 const FRAME: &str = "inkling-file-v1";
 const PREFERRED_CODEC: &str = "rht_lm_k3v2";
 const DEADLINE: Duration = Duration::from_secs(20);
-const MAX_FILE_BYTES: usize = 512 * 1024;
+// WHY: a packer builds about 3.3 KiB/s and one request may use three quarters of the time left,
+// so 48 KiB is what a single packer can finish inside DEADLINE.
+const MAX_FILE_BYTES: usize = 48 * 1024;
+const MAX_WAVE_BYTES: usize = 48 * 1024;
+const MAX_IGNORE_BYTES: usize = 512 * 1024;
+const EXPIRED: &str = "the wave deadline passed before packing";
 const MAX_FILES: usize = 16;
 const MAX_CANDIDATES: usize = 32;
 const MAX_DEPTH: usize = 32;
@@ -97,10 +102,9 @@ pub(crate) fn start(
         match tokio::time::timeout_at(deadline.into(), &mut worker).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => log::debug!("segment warmer worker: {error}"),
-            Err(_) => {
-                worker.abort();
-                log::debug!("segment warmer exceeded its wave deadline");
-            }
+            // WHY: abort only cancels a worker that has not started. A running one reports the
+            // deadline itself, so logging here would report it twice.
+            Err(_) => worker.abort(),
         }
     });
 }
@@ -151,7 +155,7 @@ fn warm(
     let mut target = None;
     for (model, codec) in candidates(catalog.models().into_iter().flat_map(|entry| entry.offers)) {
         if Instant::now() >= deadline {
-            return Ok(());
+            return Err(EXPIRED.into());
         }
         match run_db_blocking(|| {
             inference_route::resident_completion_route(orch, &model, codec, FRAME)
@@ -173,8 +177,11 @@ fn warm(
             .map_err(|error| error.to_string())
     })?;
     let config = ProjectSourceContext::load_blocking(&db, project)?;
-    if untrusted_checkout(&config.source()).is_some() || Instant::now() >= deadline {
+    if untrusted_checkout(&config.source()).is_some() {
         return Ok(());
+    }
+    if Instant::now() >= deadline {
+        return Err(EXPIRED.into());
     }
     let readable = crate::projects::impact::readable(orch, &config.checkout);
     let repository_readable = (repository != config.checkout)
@@ -279,6 +286,10 @@ fn visit_sources(
         max_blob_bytes: Some(MAX_FILE_BYTES),
         ..ObjectReadLimits::default()
     };
+    let ignore_limits = ObjectReadLimits {
+        max_blob_bytes: Some(MAX_IGNORE_BYTES),
+        ..limits.clone()
+    };
     let parent;
     let old = match old {
         Some(old) => old,
@@ -346,11 +357,13 @@ fn visit_sources(
         oid,
         mode: 0o100644,
     }));
-    let visible = visible_entries(entries, "", |oid| store.blob(oid, &limits).map(Into::into))
-        .map_err(|error| error.to_string())?;
-    let mut warmed = 0;
+    let visible = visible_entries(entries, "", |oid| {
+        store.blob(oid, &ignore_limits).map(Into::into)
+    })
+    .map_err(|error| error.to_string())?;
+    let mut sources = Vec::new();
     for entry in visible {
-        if warmed == MAX_FILES || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             break;
         }
         if !canonical(&entry.path) {
@@ -369,12 +382,22 @@ fn visit_sources(
             continue;
         }
         if let Ok(content) = String::from_utf8(bytes) {
-            pack(SegmentSource {
+            sources.push(SegmentSource {
                 path: entry.path,
                 content,
             });
-            warmed += 1;
         }
+    }
+    sources.sort_unstable_by(|a, b| {
+        (a.content.len(), a.path.as_str()).cmp(&(b.content.len(), b.path.as_str()))
+    });
+    let mut wave_bytes = 0;
+    for source in sources.into_iter().take(MAX_FILES) {
+        wave_bytes += source.content.len();
+        if wave_bytes > MAX_WAVE_BYTES {
+            break;
+        }
+        pack(source);
     }
     Ok(())
 }
@@ -544,7 +567,50 @@ mod tests {
             seen.iter()
                 .map(|source| source.path.as_str())
                 .collect::<Vec<_>>(),
-            ["old.rs", "src/a.rs"]
+            ["src/a.rs", "old.rs"]
+        );
+    }
+
+    #[test]
+    fn a_wave_takes_the_smallest_files_that_fit_its_byte_budget() {
+        let repo = tempfile::tempdir().unwrap();
+        let path = repo.path();
+        init_repo(path);
+        write_file(
+            path,
+            ".gitignore",
+            &b"unrelated\n".repeat(MAX_FILE_BYTES / 8),
+        );
+        let base = commit_all(path, "base");
+        let changed = |files: &[(&str, usize)]| {
+            for (name, size) in files {
+                write_file(path, name, &vec![b'x'; *size]);
+            }
+            let tip = commit_all(path, "changed");
+            let mut seen = Vec::new();
+            visit_sources(
+                path,
+                Some(&base),
+                &tip,
+                Instant::now() + DEADLINE,
+                |_| true,
+                |source| seen.push(source.path),
+            )
+            .unwrap();
+            seen
+        };
+        assert_eq!(
+            changed(&[("a.rs", MAX_FILE_BYTES + 1), ("b.rs", MAX_FILE_BYTES)]),
+            ["b.rs"]
+        );
+        assert_eq!(
+            changed(&[
+                ("c.rs", MAX_WAVE_BYTES / 2),
+                ("d.rs", MAX_WAVE_BYTES / 4),
+                ("e.rs", MAX_WAVE_BYTES / 4),
+                ("f.rs", MAX_WAVE_BYTES / 2 + 1),
+            ]),
+            ["d.rs", "e.rs", "c.rs"]
         );
     }
 
@@ -616,7 +682,7 @@ mod tests {
             let mut calls = self.0.lock().unwrap();
             calls.push((endpoint.clone(), call.body));
             if calls.len() == 1 {
-                return Err(CompletionError::Timeout);
+                return Err(CompletionError::Upstream("HTTP 503".into()));
             }
             Ok(CompletionReply::Segment(
                 serde_json::from_value(json!({"segment": "resident-id", "built": true})).unwrap(),
@@ -688,7 +754,7 @@ mod tests {
         init_repo(path);
         write_file(path, "base.rs", b"base");
         let base = commit_all(path, "base");
-        write_file(path, "a.rs", b"times out");
+        write_file(path, "a.rs", b"refused");
         let raw = "  let text = \"é\";\r\n";
         write_file(path, "src/b.rs", raw.as_bytes());
         let tip = commit_all(path, "new");
