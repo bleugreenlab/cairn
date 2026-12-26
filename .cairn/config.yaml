@@ -576,6 +576,7 @@ checks:
     # The Cargo path-dependency graph that classifies each wire file's side.
     - src-tauri/Cargo.toml
     - src-tauri/**/Cargo.toml
+    - src-tauri/**/*.rs
     - scripts/check-executor-protocol*
     - scripts/executor-wire-paths.json
     - scripts/lib/cgroup-memory.ts

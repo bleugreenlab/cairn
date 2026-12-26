@@ -18,39 +18,39 @@ the dependency versions Cairn ships.
 
 | Crate | Purpose |
 |---|---|
-| `cairn-core` | Orchestration engine: recipe-based DAG execution, agent backend processes, configuration resolution, memory capture, and the business logic, with no Tauri dependency |
-| `cairn-core-base` | Application data and infrastructure below the engine: storage, repository operations, terminal services, and browser persistence |
-| `cairn-checks` | Check substrate below the engine: placement policy, status boards, input selection, result parsing and failure evidence, verdict storage and reuse, lint baselines, platform coverage, and lane bookkeeping |
-| `cairn-fleet` | Executor connections and admission, executor and model placement, execution queue and journal, durable check recovery, and project service infrastructure below the engine |
-| `cairn-resources` | The `cairn://` resource surface: read and write dispatch and every resource renderer, above `cairn-core`, which calls it through its `ResourcePort` |
-| `cairn-workflow` | Durable recipe advancement, effect processing, and workflow persistence |
-| `cairn-session` | Agent session runtime and provider process protocols |
-| `cairn-attention` | Durable agent attention, wake subscriptions, and delivery policy |
-| `cairn-db` | Database records, domain conversions, and Turso + Tantivy storage |
-| `cairn-domain` | Domain values, serialization, and pure transformations |
-| `cairn-workflow-core` | Pure workflow lifecycle decisions |
-| `cairn-config` | Configuration files, defaults, validation, and preset resolution |
-| `cairn-packs` | Pack schemas, ownership, and filesystem installation |
-| `cairn-channels` | Channel message contracts and the Telegram transport adapter |
-| `cairn-analytics` | Agent-economics SQL aggregates, pricing, and tool extraction |
-| `cairn-mcp` | The callback host: serves the engine's callback port and provides the archived-file renderer |
-| `cairn-js-cell` | The sandboxed JavaScript cell behind `read({js})` and `run({js})`, with the budget and view rules of `cairn.ask` |
-| `cairn-export-project` | Standalone offline project history exporter |
-| `cairn-mcp-server` | The tool schema and MCP protocol server over stdio and streamable HTTP |
-| `cairn-pr` | The pull-request host: serves the engine's PR port and starts forge reconciliation |
-| `cairn-cmd` | The `cairn` command-line helper agents and scripts use |
-| `cairn-common` | Shared types: the `cairn://` URI parser, the resource contract, authentication, and protocol types |
+| [`cairn-core`](src-tauri/os/cairn-core/README.md) | Orchestration engine: recipe-based DAG execution, agent backend processes, configuration resolution, memory capture, and the business logic, with no Tauri dependency |
+| [`cairn-core-base`](src-tauri/os/cairn-core-base/README.md) | Application data and infrastructure below the engine: storage, repository operations, terminal services, and browser persistence |
+| [`cairn-checks`](src-tauri/os/cairn-checks/README.md) | Check substrate below the engine: placement policy, status boards, input selection, result parsing and failure evidence, verdict storage and reuse, lint baselines, platform coverage, and lane bookkeeping |
+| [`cairn-fleet`](src-tauri/os/cairn-fleet/README.md) | Executor connections and admission, executor and model placement, execution queue and journal, durable check recovery, and project service infrastructure below the engine |
+| [`cairn-resources`](src-tauri/os/cairn-resources/README.md) | The `cairn://` resource surface: read and write dispatch and every resource renderer, above `cairn-core`, which calls it through its `ResourcePort` |
+| [`cairn-workflow`](src-tauri/os/cairn-workflow/README.md) | Durable recipe advancement, effect processing, and workflow persistence |
+| [`cairn-session`](src-tauri/os/cairn-session/README.md) | Agent session runtime and provider process protocols |
+| [`cairn-attention`](src-tauri/os/cairn-attention/README.md) | Durable agent attention, wake subscriptions, and delivery policy |
+| [`cairn-db`](src-tauri/os/cairn-db/README.md) | Database records, domain conversions, and Turso + Tantivy storage |
+| [`cairn-domain`](src-tauri/os/cairn-domain/README.md) | Domain values, serialization, and pure transformations |
+| [`cairn-workflow-core`](src-tauri/os/cairn-workflow-core/README.md) | Pure workflow lifecycle decisions |
+| [`cairn-config`](src-tauri/os/cairn-config/README.md) | Configuration files, defaults, validation, and preset resolution |
+| [`cairn-packs`](src-tauri/os/cairn-packs/README.md) | Pack schemas, ownership, and filesystem installation |
+| [`cairn-channels`](src-tauri/os/cairn-channels/README.md) | Channel message contracts and the Telegram transport adapter |
+| [`cairn-analytics`](src-tauri/os/cairn-analytics/README.md) | Agent-economics SQL aggregates, pricing, and tool extraction |
+| [`cairn-mcp`](src-tauri/os/cairn-mcp/README.md) | The callback host: serves the engine's callback port and provides the archived-file renderer |
+| [`cairn-js-cell`](src-tauri/os/cairn-js-cell/README.md) | The sandboxed JavaScript cell behind `read({js})` and `run({js})`, with the budget and view rules of `cairn.ask` |
+| [`cairn-export-project`](src-tauri/os/cairn-export-project/README.md) | Standalone offline project history exporter |
+| [`cairn-mcp-server`](src-tauri/os/cairn-mcp-server/README.md) | The tool schema and MCP protocol server over stdio and streamable HTTP |
+| [`cairn-pr`](src-tauri/os/cairn-pr/README.md) | The pull-request host: serves the engine's PR port and starts forge reconciliation |
+| [`cairn-cmd`](src-tauri/os/cairn-cmd/README.md) | The `cairn` command-line helper agents and scripts use |
+| [`cairn-common`](src-tauri/os/cairn-common/README.md) | Shared types: the `cairn://` URI parser, the resource contract, authentication, and protocol types |
 
 **The models facet**, hostable outside Cairn
 
 | Crate | Purpose |
 |---|---|
-| `cairn-models` | HTTP protocols, provider vocabulary, accounts and routing, and usage as data |
-| `cairn-llm-wire` | Model wires: HTTP protocol families with generation assembly and replay, and the Claude and Codex CLI streams |
-| `cairn-image-wire` | Image wires: OpenRouter's Image API and the OpenAI Images API, with image sniffing |
-| `cairn-speech-wire` | Speech wires: ElevenLabs' stream-input WebSocket and OpenAI-compatible `audio/speech` |
-| `cairn-models-types` | Facet vocabulary: provider ids, the provider catalog, usage windows and snapshots, pooled capacity |
-| `cairn-credentials` | Provider accounts, credential storage, leases, and selection |
+| [`cairn-models`](src-tauri/os/cairn-models/README.md) | HTTP protocols, provider vocabulary, accounts and routing, and usage as data |
+| [`cairn-llm-wire`](src-tauri/os/cairn-llm-wire/README.md) | Model wires: HTTP protocol families with generation assembly and replay, and the Claude and Codex CLI streams |
+| [`cairn-image-wire`](src-tauri/os/cairn-image-wire/README.md) | Image wires: OpenRouter's Image API and the OpenAI Images API, with image sniffing |
+| [`cairn-speech-wire`](src-tauri/os/cairn-speech-wire/README.md) | Speech wires: ElevenLabs' stream-input WebSocket and OpenAI-compatible `audio/speech` |
+| [`cairn-models-types`](src-tauri/os/cairn-models-types/README.md) | Facet vocabulary: provider ids, the provider catalog, usage windows and snapshots, pooled capacity |
+| [`cairn-credentials`](src-tauri/os/cairn-credentials/README.md) | Provider accounts, credential storage, leases, and selection |
 
 Subscription mechanics (CLI sign-in, account-home placement, token refresh) are
 not published; `cairn-models` defines the `Subscriptions` seam a host implements.
@@ -59,19 +59,19 @@ not published; `cairn-models` defines the `Subscriptions` seam a host implements
 
 | Crate | Purpose |
 |---|---|
-| `cairn-codec` | Tagged event-payload compression, and the in-process git object, packfile, and diff substrate |
-| `cairn-symbols` | Structural code intelligence over ast-grep |
-| `cairn-impact` | A repository's change-impact graph: co-change history and imports, ranked for a set of changed files, with a branch's changes applied in memory |
-| `ast-grep-outline` | Code outline model for ast-grep (a vendored subset) |
-| `cairn-tokenize` | Offline Claude token-count estimator derived from ctok |
-| `cairn-vcs` | Repository operations and publication transactions; its public boundary uses paths and hexadecimal object ids, so no jj-lib or gix type reaches `cairn-core`, and it never imports core or its database |
-| `cairn-cell` | Shared build-cell policy and filesystem primitives |
-| `cairn-sandbox` | OS-level filesystem sandbox applied where commands are spawned |
-| `cairn-platform` | Filesystem and process support shared by Cairn hosts |
-| `cairn-tls` | The process's one TLS client trust configuration: the platform root store, loaded once, and the HTTP and WebSocket client configs built on it |
-| `cairn-gui-client` | Holder-authenticated client of a runner's remote GUI listener: pinned TLS with exporter binding, signed requests, device state and key rotation, and the content-hashed GUI bundle cache |
-| `cairn-checkenv` | Check execution provenance and source-sensitive implementation identity |
-| `cairn-cfg-gates` | Rust source gated to one operating system, found from a crate's module tree |
+| [`cairn-codec`](src-tauri/os/cairn-codec/README.md) | Tagged event-payload compression, and the in-process git object, packfile, and diff substrate |
+| [`cairn-symbols`](src-tauri/os/cairn-symbols/README.md) | Structural code intelligence over ast-grep |
+| [`cairn-impact`](src-tauri/os/cairn-impact/README.md) | A repository's change-impact graph: co-change history and imports, ranked for a set of changed files, with a branch's changes applied in memory |
+| [`ast-grep-outline`](src-tauri/os/ast-grep-outline/README.md) | Code outline model for ast-grep (a vendored subset) |
+| [`cairn-tokenize`](src-tauri/os/cairn-tokenize/README.md) | Offline Claude token-count estimator derived from ctok |
+| [`cairn-vcs`](src-tauri/os/cairn-vcs/README.md) | Repository operations and publication transactions; its public boundary uses paths and hexadecimal object ids, so no jj-lib or gix type reaches `cairn-core`, and it never imports core or its database |
+| [`cairn-cell`](src-tauri/os/cairn-cell/README.md) | Shared build-cell policy and filesystem primitives |
+| [`cairn-sandbox`](src-tauri/os/cairn-sandbox/README.md) | OS-level filesystem sandbox applied where commands are spawned |
+| [`cairn-platform`](src-tauri/os/cairn-platform/README.md) | Filesystem and process support shared by Cairn hosts |
+| [`cairn-tls`](src-tauri/os/cairn-tls/README.md) | The process's one TLS client trust configuration: the platform root store, loaded once, and the HTTP and WebSocket client configs built on it |
+| [`cairn-gui-client`](src-tauri/os/cairn-gui-client/README.md) | Holder-authenticated client of a runner's remote GUI listener: pinned TLS with exporter binding, signed requests, device state and key rotation, and the content-hashed GUI bundle cache |
+| [`cairn-checkenv`](src-tauri/os/cairn-checkenv/README.md) | Check execution provenance and source-sensitive implementation identity |
+| [`cairn-cfg-gates`](src-tauri/os/cairn-cfg-gates/README.md) | Rust source gated to one operating system, found from a crate's module tree |
 
 ## Using these crates
 
