@@ -5,7 +5,8 @@ pub mod absence;
 mod assignments;
 pub use cairn_fleet::placement_dispatch::ParkedRequest;
 #[cfg(any(test, feature = "test-utils"))]
-mod check_adoptions;
+#[doc(hidden)]
+pub mod check_adoptions;
 pub(crate) use cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY;
 pub(crate) type CheckConsumerGuard = cairn_fleet::check_adoptions::CheckConsumerGuard<()>;
 use cairn_fleet::coalescing;
@@ -13,7 +14,7 @@ pub(crate) use cairn_fleet::operator_adoptions::OperatorActRecovery;
 pub use cairn_fleet::operator_adoptions::OperatorActStanding;
 pub mod containment_gate;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 use cairn_fleet::dispatcher;
 mod drain_projection;
 pub mod executor_hosts;
@@ -21,14 +22,16 @@ pub mod initialization;
 pub mod leases;
 #[doc(hidden)]
 pub mod lift_drain;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 use cairn_fleet::link_clock;
 use cairn_fleet::load;
 pub mod machine_services;
 pub mod management;
 pub mod models;
-mod narrow_compile;
-mod object_mirrors;
+#[doc(hidden)]
+pub mod narrow_compile;
+#[doc(hidden)]
+pub mod object_mirrors;
 mod run_batch_adapter;
 use cairn_fleet::occupancy;
 #[doc(hidden)]
@@ -45,8 +48,6 @@ pub mod purpose;
 use cairn_fleet::queue;
 #[cfg(any(test, feature = "test-utils"))]
 mod queue_testing;
-#[cfg(test)]
-use cairn_fleet::repair;
 pub mod residency;
 pub use cairn_common::executor_protocol::memory_reservation_cap;
 #[cfg(any(test, feature = "test-utils"))]
@@ -71,30 +72,9 @@ pub const fn desktop_executor() -> &'static str {
     COLOCATED_EXECUTOR_ID
 }
 
-#[cfg(test)]
-use crate::orchestrator::Orchestrator;
 use cairn_common::executor_protocol::executor_names_match;
-#[cfg(test)]
-use cairn_common::executor_protocol::CellCommandClass;
-#[cfg(test)]
-use cairn_common::executor_protocol::FleetSnapshot;
-#[cfg(test)]
-use cairn_common::executor_protocol::MachineModelResident;
-#[cfg(test)]
-use cairn_common::executor_protocol::MachineSample;
 pub(crate) use cairn_common::executor_protocol::PublicationCustody;
 use cairn_common::executor_protocol::PublishIsolationEvidence;
-#[cfg(test)]
-use cairn_common::executor_protocol::SandboxCapabilityEvidence;
-#[cfg(test)]
-use cairn_common::executor_protocol::{
-    DeclineReason, ExecutorSubstrateReport, PlacementRejectionReason,
-};
-#[cfg(test)]
-use cairn_common::executor_protocol::{
-    ExecutionWarmth, ExecutorConfig, ExecutorSubstrateState, PlacementMobility, ProcessBatch,
-    ProcessSandboxMode,
-};
 use cairn_common::executor_protocol::{
     ExecutorMessage, ExecutorSelector, ObjectTransferCoordinate, PlacementDecision,
     PlacementOutcome, PlacementRejection, ProcessBatchItem, RemoteConnectionTransition,
@@ -103,7 +83,7 @@ use cairn_common::executor_protocol::{
     LOCAL_EXECUTOR_NAME, RESIDENCY_ACQUIRE_ATTEMPT_ID,
 };
 use cairn_common::wire_vocabulary::CellAdmissionKind;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 use cairn_fleet::connection::ExecutorConnectionState;
 use cairn_fleet::connection::{executor_public_name, ConnectionsGuard};
 use serde::{Deserialize, Serialize};
@@ -112,26 +92,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
-#[cfg(test)]
-use tokio::time::Instant;
 
 pub(crate) use cairn_common::executor_protocol::{
     CellOutcome, CellRequest, CommandResourceIdentity, MutationDelta, MutationPolicy,
     PlacementWorkClass,
 };
 use cairn_common::executor_protocol::{CellUnavailableReason, ProjectPlacementRequirements};
-#[cfg(test)]
-use cairn_common::executor_protocol::{
-    PersistentCellState, ResourceReservation, ResourceReservationSource,
-};
 use cairn_common::toolchain_requirements::project_placement_requirements;
 pub(crate) use cairn_common::wire_vocabulary::CellPriority;
 
 mod colocated;
 mod dispatch;
 mod health;
-#[cfg(test)]
-use cairn_fleet::host_memory;
 mod listener;
 mod relay_authority;
 mod requirements;
@@ -139,36 +111,20 @@ mod residency_routes;
 mod selection;
 
 pub(crate) use cairn_fleet::candidate_survey::UnplaceableReason;
-pub(crate) use selection::PlacementStall;
+#[doc(hidden)]
+pub use selection::PlacementStall;
 
-#[cfg(test)]
-use cairn_fleet::callback_sink::{BatchLink, RunnerContextExecutorBinding};
 use cairn_fleet::callback_sink::{RunnerCallbackContext, RunnerContextEntry};
-#[cfg(test)]
-use cairn_fleet::candidate_survey::survey_candidates;
 use cairn_fleet::connection::matches_selector;
 use cairn_fleet::connection::{selected_executor, SelectedExecutor};
-#[cfg(test)]
-use cairn_fleet::eligibility::PlacementScope;
-#[cfg(test)]
-use cairn_fleet::eligibility::PLACEMENT_REJECTION_REPORT_INTERVAL;
-#[cfg(test)]
-use cairn_fleet::execution_lifetime::residency_queue_entry_id;
-#[cfg(test)]
-use cairn_fleet::execution_lifetime::WithdrawalCause;
 use cairn_fleet::execution_lifetime::{selected_link_dispatch_error, withdraw_claim};
 pub use cairn_fleet::health_snapshot::evidence_context;
 #[cfg(test)]
-use cairn_fleet::residency_store::residency_placement_request;
-#[cfg(test)]
-use cairn_fleet::residency_store::{EnvironmentEviction, EvictionCause};
-#[cfg(test)]
-use cairn_fleet::residency_store::{HomePrices, ResidencyRoute};
-#[cfg(test)]
-use cairn_fleet::rollout_evidence::EXECUTOR_TELEMETRY_STALE_AFTER_MS;
+use cairn_fleet::residency_store::ResidencyRoute;
 pub use coalescing::CancelOutcome;
-#[cfg(test)]
-use dispatch::scrub_cell_outcome;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use dispatch::scrub_cell_outcome;
 use dispatch::EntryDropGuard;
 pub(crate) use dispatch::RunBatchHold;
 pub use listener::{
@@ -178,52 +134,30 @@ pub use listener::{
 };
 pub use purpose::default_wait_horizon_unix_ms;
 pub use purpose::BlockedQuestion;
-#[cfg(test)]
-pub(crate) use residency_routes::residency_placement_request_for_test;
-
-#[cfg(test)]
-use cairn_common::executor_protocol::{
-    CellExecutionMeta, ExecutorHealthStatus, ProcessBatchExecution, RunnerCallback,
-    RunnerCallbackResult,
-};
-#[cfg(test)]
-use cairn_config::fleet::PlacementStance;
-#[cfg(test)]
-use cairn_fleet::execution_lifetime::residency_core_failure;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use residency_routes::residency_placement_request_for_test;
 
 use cairn_fleet::callback_sink::check_index_from_stream_id;
 
 use cairn_fleet::RequestIdentity;
 
 use cairn_domain::CheckResultIdentity;
-#[cfg(test)]
-use coalescing::{CoalescingKey, PlacementDemand};
 
-type CoalescedSubscriber = coalescing::CoalescedSubscriber<CoalescedDelivery>;
-
-#[cfg(test)]
-use cairn_fleet::placement_state::CheckDispatchPhase;
-#[cfg(test)]
-use cairn_fleet::placement_state::{CheckCandidateStatus, PinnedPlacement};
+#[doc(hidden)]
+pub type CoalescedSubscriber = coalescing::CoalescedSubscriber<CoalescedDelivery>;
 
 #[doc(hidden)]
 pub type PublicationCoordination = coalescing::PublicationCoordination<CheckConsumerGuard>;
 pub(crate) type PublicationRole = coalescing::PublicationRole<CheckConsumerGuard>;
 
-#[cfg(test)]
-pub(crate) type CoalescedCellOutcome = coalescing::CoalescedCellOutcome<()>;
 #[doc(hidden)]
 pub type CoalescedDelivery = coalescing::CoalescedDelivery<()>;
 pub(crate) use coalescing::CoalescedWaitError;
 
-#[cfg(test)]
-use cairn_fleet::execution_lifetime::CancelCause;
-
-#[cfg(test)]
-pub(crate) use cairn_fleet::check_recovery::AdoptionOwner;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KnownMachinePlatform {
+#[doc(hidden)]
+pub struct KnownMachinePlatform {
     pub executor_id: String,
     pub name: String,
     pub os: String,
@@ -240,6 +174,16 @@ pub struct PureVerdictBatchItem {
     pub manual_request_id: Option<String>,
     pub result_identity: CheckResultIdentity,
     pub process: ProcessBatchItem,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn register_check_publications_for_test(
+    db: &cairn_core_base::storage::LocalDb,
+    project_id: String,
+    publications: Vec<(String, String)>,
+) -> Result<(), String> {
+    register_manual_check_publications(db, project_id, publications).await
 }
 
 async fn register_manual_check_publications(
@@ -324,7 +268,8 @@ pub fn open_test_fleet() -> Fleet {
         .with_facts_observer(republish_run_request_facts)
 }
 
-pub(crate) struct FleetHooks<'a>(pub(crate) &'a Fleet);
+#[doc(hidden)]
+pub struct FleetHooks<'a>(pub &'a Fleet);
 
 impl std::ops::Deref for FleetHooks<'_> {
     type Target = Fleet;
@@ -396,71 +341,12 @@ impl CoreFleetInternal2 for Fleet {
 // WHY: test modules keep their pre-split names, because the per-test outcome ledger and open
 // incidents key tests by full module path.
 
-#[cfg(test)]
-use cairn_fleet::rollout_runtime::rollout_candidate;
-
 use cairn_fleet::runtime::FleetRuntime;
 use cairn_fleet::unix_time_ms;
 
 #[cfg(any(test, feature = "test-utils"))]
-const NOW: u64 = 1_000_000_000;
-
-#[cfg(test)]
-mod publication_gate_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn an_observed_upload_lives_until_its_result_is_acknowledged_or_lost() {
-        let fleet = crate::fleet::open_test_fleet();
-        fleet.observe_result_upload("publishing", "a1", None);
-        let first = fleet.observed_publication("publishing").unwrap();
-        fleet.observe_result_upload("publishing", "a1", Some(12_000_000));
-        let sized = fleet.observed_publication("publishing").unwrap();
-        assert_eq!(sized.delta_bytes, Some(12_000_000));
-        assert_eq!(sized.since_ms, first.since_ms, "since is the first sight");
-        fleet.observe_result_upload("publishing", "a1", None);
-        assert_eq!(
-            fleet
-                .observed_publication("publishing")
-                .unwrap()
-                .delta_bytes,
-            Some(12_000_000)
-        );
-        fleet.settle_request_publication("publishing");
-        assert!(!fleet.request_is_publishing("publishing"));
-
-        fleet.observe_result_upload("retried", "a1", Some(1));
-        fleet.retire_attempt_publication("retried", "a1");
-        assert!(
-            !fleet.request_is_publishing("retried"),
-            "lost with its wait"
-        );
-        fleet.observe_result_upload("retried", "a2", Some(2));
-        fleet.retire_attempt_publication("retried", "a1");
-        fleet.send_result_ack("disconnected", "retried", "a1");
-        assert_eq!(
-            fleet.observed_publication("retried").unwrap().attempt_id,
-            "a2"
-        );
-        fleet.send_result_ack("disconnected", "retried", "a2");
-        assert!(!fleet.request_is_publishing("retried"));
-
-        let settlement = fleet.defer_result_ack("no-result");
-        fleet.observe_result_upload("no-result", "attempt", None);
-        drop(settlement);
-        assert!(fleet.observed_publication("no-result").is_none());
-
-        fleet.observe_result_upload("offline", "attempt", None);
-        fleet.send_result_ack("disconnected", "offline", "attempt");
-        assert!(fleet.observed_publication("offline").is_none());
-
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        fleet.attach_executor(sender);
-        fleet.observe_result_upload("colocated", "attempt", None);
-        fleet.send_result_ack(super::COLOCATED_EXECUTOR_ID, "colocated", "attempt");
-        assert!(fleet.observed_publication("colocated").is_none());
-    }
-}
+#[doc(hidden)]
+pub const NOW: u64 = 1_000_000_000;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub trait CoreFleetExt {
@@ -638,15 +524,6 @@ impl CoreFleetExt for Fleet {
 #[cfg(any(test, feature = "test-utils"))]
 mod testing;
 
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod loop_regressions;
-
-#[cfg(test)]
-mod handoff_tests;
-
 #[cfg(any(test, feature = "test-utils"))]
 pub trait CoreFleetExt2 {
     fn execution_meta_for_test(&self) -> cairn_common::executor_protocol::CellExecutionMeta;
@@ -668,9 +545,14 @@ use cairn_fleet::preparation::ActivePlacementPolicy;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use assignments::AssignmentsFleetExt;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use assignments::AssignmentsFleetInternal;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) use assignments::AssignmentsFleetInternal;
-#[cfg(test)]
-pub(crate) use assignments::AssignmentsFleetInternal2;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use assignments::AssignmentsFleetInternal2;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use check_adoptions::CheckAdoptionsFleetInternal;
@@ -679,29 +561,39 @@ pub use dispatch::DispatchFleetExt;
 #[doc(hidden)]
 pub use dispatch::DispatchFleetInternal;
 pub use drain_projection::DrainProjectionFleetExt;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use drain_projection::DrainProjectionFleetInternal;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) use drain_projection::DrainProjectionFleetInternal;
 pub use health::HealthFleetExt;
 pub use health::HealthFleetExt2;
-#[cfg(test)]
-pub(crate) use health::HealthFleetInternal;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use health::HealthFleetInternal;
 pub use leases::LeasesFleetExt;
 pub use leases::LeasesFleetExt2;
 pub use leases::LeasesFleetExt3;
-#[cfg(test)]
-pub(crate) use leases::LeasesFleetInternal;
-#[cfg(test)]
-pub(crate) use leases::LeasesFleetInternal2;
-#[cfg(test)]
-pub(crate) use leases::LeasesFleetInternal3;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use leases::LeasesFleetInternal;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use leases::LeasesFleetInternal2;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use leases::LeasesFleetInternal3;
 pub use listener::ListenerFleetExt;
 pub(crate) use management::ManagementFleetInternal;
 pub use models::ModelsFleetExt;
-pub(crate) use models::ModelsFleetInternal;
+#[doc(hidden)]
+pub use models::ModelsFleetInternal;
 pub use operator_act::OperatorActFleetExt;
 pub(crate) use operator_act::OperatorActFleetInternal;
 pub use publishers::PublishersFleetExt;
 pub(crate) use publishers::PublishersFleetInternal;
-pub(crate) use purpose::PurposeFleetInternal2;
+#[doc(hidden)]
+pub use purpose::PurposeFleetInternal2;
 #[cfg(any(test, feature = "test-utils"))]
 pub use queue_testing::QueueTestingFleetExt;
 pub use relay_authority::RelayAuthorityFleetExt;
@@ -713,11 +605,16 @@ pub use residency_routes::ResidencyRoutesFleetInternal;
 #[doc(hidden)]
 pub use residency_routes::ResidencyRoutesFleetInternal2;
 pub use selection::SelectionFleetExt;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use selection::SelectionFleetInternal;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) use selection::SelectionFleetInternal;
 #[cfg(any(test, feature = "test-utils"))]
 pub use testing::TestingFleetExt;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use testing::TestingFleetInternal2;
-#[cfg(test)]
-pub(crate) use tests::TestsFleetInternal;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use testing::TestsFleetInternal;

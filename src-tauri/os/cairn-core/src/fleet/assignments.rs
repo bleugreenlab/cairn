@@ -1,15 +1,16 @@
 // WHY: lock order is `connections`, then `placing`, then the queue; nothing takes the queue's lock
 // while holding `placing`.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 use super::dispatcher::Dispatcher;
 use super::*;
 
 use cairn_fleet::placement_state::Delivery;
 
-pub(crate) trait AssignmentsFleetInternal {
+#[doc(hidden)]
+pub trait AssignmentsFleetInternal {
     fn reseat_leader(&self, leader: &RequestIdentity);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::result_large_err)]
     fn join_dispatcher(
         &self,
@@ -27,7 +28,7 @@ pub(crate) trait AssignmentsFleetInternal {
         policy: &ActivePlacementPolicy,
         deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>,
     ) -> impl std::future::Future<Output = Result<Placement, CellOutcome>> + Send;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn dispatcher_declined(&self, entry_id: &str, executor_id: &str);
     fn dispatcher_attached(&self, executor_id: &str, generation: u64);
     fn machine_facts_posted(&self, executor_id: &str);
@@ -41,7 +42,7 @@ impl AssignmentsFleetInternal for Fleet {
             .reseat_leader(leader, |rooms| self.note_room_refusal(rooms));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::result_large_err)]
     async fn join_dispatcher(
         &self,
@@ -80,7 +81,7 @@ impl AssignmentsFleetInternal for Fleet {
             .await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn dispatcher_declined(&self, entry_id: &str, executor_id: &str) {
         self.as_ref()
             .dispatcher_declined(entry_id, executor_id, |machines| {
@@ -151,13 +152,14 @@ impl AssignmentsFleetExt for Fleet {
     }
 }
 
-#[cfg(test)]
-pub(crate) trait AssignmentsFleetInternal2 {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub trait AssignmentsFleetInternal2 {
     fn with_dispatcher_for_test<T>(&self, act: impl FnOnce(&mut Dispatcher) -> T) -> T;
     fn with_placement_held_for_test<T>(&self, act: impl FnOnce() -> T) -> T;
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl AssignmentsFleetInternal2 for Fleet {
     fn with_dispatcher_for_test<T>(&self, act: impl FnOnce(&mut Dispatcher) -> T) -> T {
         act(&mut self.lock_placing().core)

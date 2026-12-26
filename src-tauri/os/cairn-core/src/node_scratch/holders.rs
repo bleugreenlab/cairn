@@ -137,7 +137,8 @@ pub struct Affinity {
     pub note: String,
 }
 
-pub(crate) fn affinity_among(
+#[doc(hidden)]
+pub fn affinity_among(
     machines: &[(String, Vec<ScratchHolder>)],
     can_take: impl Fn(&str) -> bool,
     price_ms: impl Fn(&str) -> u64,

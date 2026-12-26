@@ -1,20 +1,21 @@
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 use super::ExecutorConnectionState;
 use super::{load, Fleet};
 use crate::fleet::*;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 use cairn_common::executor_protocol::{ExecutorAdvertisement, MachineRole};
 use cairn_common::executor_protocol::{ExecutorSubstrateReport, FleetSnapshot, MachineSample};
 
-pub(crate) trait HealthFleetInternal {
-    #[cfg(test)]
+#[doc(hidden)]
+pub trait HealthFleetInternal {
+    #[cfg(any(test, feature = "test-utils"))]
     fn apply_machine_sample(
         &self,
         executor_id: &str,
         generation: u64,
         sample: MachineSample,
     ) -> bool;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn update_advertisement_with(
         &self,
         executor_id: &str,
@@ -22,7 +23,7 @@ pub(crate) trait HealthFleetInternal {
         advertisement: ExecutorAdvertisement,
         update: impl FnOnce(&mut ExecutorConnectionState),
     ) -> bool;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn publish_advertisement_changes(
         &self,
         executor_id: &str,
@@ -37,12 +38,12 @@ pub(crate) trait HealthFleetInternal {
         health: ExecutorSubstrateReport,
         advances_progress: bool,
     ) -> bool;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn live_machine_role_for_test(&self, executor_id: &str) -> Option<MachineRole>;
 }
 
 impl HealthFleetInternal for Fleet {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn apply_machine_sample(
         &self,
         executor_id: &str,
@@ -55,7 +56,7 @@ impl HealthFleetInternal for Fleet {
             })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn update_advertisement_with(
         &self,
         executor_id: &str,
@@ -69,7 +70,7 @@ impl HealthFleetInternal for Fleet {
         self.publish_advertisement_changes(executor_id, generation, changes)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn publish_advertisement_changes(
         &self,
         executor_id: &str,
@@ -103,7 +104,7 @@ impl HealthFleetInternal for Fleet {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn live_machine_role_for_test(&self, executor_id: &str) -> Option<MachineRole> {
         self.lock_connections()
             .get(executor_id)

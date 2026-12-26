@@ -1609,7 +1609,8 @@ pub fn profile_refused_commands(
         .collect()
 }
 
-pub(crate) fn append_executor_withheld_logins(
+#[doc(hidden)]
+pub fn append_executor_withheld_logins(
     orch: &Orchestrator,
     executor: &str,
     typed: &[Option<String>],

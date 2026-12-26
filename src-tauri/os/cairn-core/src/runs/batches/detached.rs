@@ -2067,19 +2067,20 @@ pub fn cancel_evidence(by: &str, at: chrono::DateTime<chrono::Utc>) -> String {
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 thread_local! {
     static PINNED_CANCEL_CLOCK: std::cell::Cell<Option<(chrono::DateTime<chrono::Utc>, chrono::Duration)>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(crate) fn pin_cancel_clock(at: chrono::DateTime<chrono::Utc>, step: chrono::Duration) {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn pin_cancel_clock(at: chrono::DateTime<chrono::Utc>, step: chrono::Duration) {
     PINNED_CANCEL_CLOCK.with(|clock| clock.set(Some((at, step))));
 }
 
 fn cancel_clock() -> chrono::DateTime<chrono::Utc> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if let Some((at, step)) = PINNED_CANCEL_CLOCK.with(std::cell::Cell::get) {
         PINNED_CANCEL_CLOCK.with(|clock| clock.set(Some((at + step, step))));
         return at;

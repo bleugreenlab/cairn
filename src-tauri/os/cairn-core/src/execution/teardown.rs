@@ -520,8 +520,9 @@ pub const ISSUE_RESOURCE_JOBS_SQL: &str = "WITH RECURSIVE seed(id) AS (
              UNION SELECT j.id FROM jobs j JOIN owned o ON j.parent_job_id=o.id
          ) SELECT id FROM owned";
 
-#[cfg(test)]
-pub(crate) async fn release_settled_job_environments(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn release_settled_job_environments(
     orch: &Orchestrator,
     db: &LocalDb,
     job_ids: &[String],

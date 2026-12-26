@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 use super::link_clock;
 use super::{
     executor_unavailable, queue, runs_project_setup, selected_executor,
@@ -114,7 +114,7 @@ pub trait ResidencyRoutesFleetInternal2 {
         operation: ResidencyOperation,
         scratch_host: Option<&Orchestrator>,
     ) -> impl std::future::Future<Output = ResidencyResult> + Send;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn stage_link_absent(&self, executor_id: &str, ago_ms: u64);
     #[allow(clippy::result_large_err)]
     fn resolve_residency_acquire_route(
@@ -761,7 +761,7 @@ impl ResidencyRoutesFleetInternal2 for Fleet {
         .await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn stage_link_absent(&self, executor_id: &str, ago_ms: u64) {
         self.link_absence_since.lock().unwrap().insert(
             executor_id.to_string(),
@@ -1119,10 +1119,9 @@ impl ResidencyRoutesFleetExt for Fleet {
 
 use cairn_fleet::execution_lifetime::residency_queue_entry_id;
 
-#[cfg(test)]
-pub(crate) fn residency_placement_request_for_test(
-    request: &ResidencyAcquireRequest,
-) -> CellRequest {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn residency_placement_request_for_test(request: &ResidencyAcquireRequest) -> CellRequest {
     residency_placement_request(request)
 }
 

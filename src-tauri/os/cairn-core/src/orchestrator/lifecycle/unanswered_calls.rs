@@ -185,10 +185,11 @@ async fn stopped_write_result(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct LedgerRow {
-    pub(crate) report: String,
-    pub(crate) finalized: bool,
-    pub(crate) outcome_id: Option<String>,
+#[doc(hidden)]
+pub struct LedgerRow {
+    pub report: String,
+    pub finalized: bool,
+    pub outcome_id: Option<String>,
 }
 
 const RESTART_OPENING: &str =
@@ -216,7 +217,8 @@ const TURN_ENDED_OPENING: &str = "Your turn ended before this call answered.";
 const PROCESS_END_WRITE_OUTSIDE_UNKNOWN: &str = "Files it targets outside the worktree are written as it goes and never rolled back, so some may have been written. Read them before re-sending it.";
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Loss<'a> {
+#[doc(hidden)]
+pub enum Loss<'a> {
     // WHY: A host restart cannot drain writes before using the ledger as evidence.
     HostRestart,
     RunnerOutage {
@@ -239,7 +241,8 @@ impl Loss<'_> {
     }
 }
 
-pub(crate) fn process_end_opening(exit_reason: &str) -> String {
+#[doc(hidden)]
+pub fn process_end_opening(exit_reason: &str) -> String {
     use super::stop::{PROVIDER_SILENCE_RECOVERY_EXIT_REASON, WATCHDOG_ARM_FAILED_EXIT_REASON};
     let stopped_by_cairn = |why: &str| {
         format!("Cairn stopped the agent process serving this call ({why}) before its result reached you.")
@@ -264,10 +267,11 @@ pub(crate) fn process_end_opening(exit_reason: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct LostCallAnswer {
-    pub(crate) text: String,
-    pub(crate) effect: CallEffect,
-    pub(crate) seal_report: Option<String>,
+#[doc(hidden)]
+pub struct LostCallAnswer {
+    pub text: String,
+    pub effect: CallEffect,
+    pub seal_report: Option<String>,
 }
 
 fn answer_saying(loss: Loss<'_>, detail: &str, effect: CallEffect) -> LostCallAnswer {
@@ -382,7 +386,8 @@ fn lost_write_answer(
     )
 }
 
-pub(crate) fn lost_call_answer(
+#[doc(hidden)]
+pub fn lost_call_answer(
     loss: Loss<'_>,
     name: &str,
     input: &serde_json::Value,
@@ -1097,8 +1102,9 @@ fn pending_tool_results(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn pending_tool_result_ids(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn pending_tool_result_ids(
     orch: &Orchestrator,
     run_id: &str,
     turn_id: &str,
@@ -1228,7 +1234,8 @@ pub(crate) fn settle_unanswered_calls_unpublished(
     Ok(changes)
 }
 
-pub(crate) fn settle_calls_cut_off_by_process_end(
+#[doc(hidden)]
+pub fn settle_calls_cut_off_by_process_end(
     orch: &Orchestrator,
     run_id: &str,
     turn_id: &str,

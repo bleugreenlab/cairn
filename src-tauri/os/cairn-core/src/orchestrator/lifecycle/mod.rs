@@ -92,6 +92,9 @@ pub use stop::park_owned_turn;
 pub use stop::park_queue_boundary;
 #[cfg(test)]
 pub(crate) use stop::resolution_kill_gate;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use stop::revoke_descendants_for_test;
 #[doc(hidden)]
 pub use stop::stop_session_with_confirmed_call_settlement;
 pub(crate) use stop::suspend_owned_run_after_handoff_then;
@@ -102,10 +105,7 @@ pub(crate) use stop::{
     kill_session_with_reason_launch_locked, settle_live_turn, TurnSettlement,
     OPERATOR_COMPACT_EXIT_REASON, PROVIDER_SILENCE_RECOVERY_EXIT_REASON,
 };
-pub(crate) use stop::{
-    end_resolution_runs, retain_resolution_responses, revoke_for_resolution, settle_revoked_calls,
-    RevokeRoots,
-};
+pub(crate) use stop::{end_resolution_runs, retain_resolution_responses, settle_revoked_calls};
 pub use stop::{
     finish_resolution_run, interrupt_turn_for_message, kill_session, kill_session_with_reason,
     live_run_id_for_job, operator_stop_job, operator_stop_run, resolution_exit_reason,
@@ -116,6 +116,7 @@ pub use stop::{
     CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON, CODEX_POOLED_RESUME_FAILED_EXIT_REASON,
     RUNNER_SHUTDOWN_EXIT_REASON, SUSPEND_HANDOFF_GRACE,
 };
+pub(crate) use stop::{revoke_for_resolution, RevokeRoots};
 #[doc(hidden)]
 pub use unanswered_calls::open_call_names;
 pub use unanswered_calls::settle_late_set_aside;
@@ -126,17 +127,10 @@ pub(crate) use unanswered_calls::{
     USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
 };
 #[cfg(test)]
-pub(crate) use unanswered_calls::{
-    lost_call_answer, pending_tool_result_ids, process_end_opening, CallEffect, LedgerRow, Loss,
-    LostCallAnswer,
-};
+pub(crate) use unowned_running::sweep_unowned_running_in;
 #[cfg(test)]
 pub(crate) use unowned_running::UNOWNED_OWED_SECS;
 pub(crate) use unowned_running::{render_unowned_push_body, sweep_unowned_running};
-#[cfg(any(test, feature = "test-utils"))]
-pub(crate) use unowned_running::{
-    sweep_unowned_running_in, UnownedSweep, CANDIDATE_SQL as UNOWNED_CANDIDATE_SQL,
-};
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use watchdog_notice::{deliver_owed_filer_notices, deliver_owed_filer_notices_at};

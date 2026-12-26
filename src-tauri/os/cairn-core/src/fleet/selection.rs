@@ -25,7 +25,8 @@ const _: () =
     assert!(2 * OFFER_ANSWER_TIMEOUT_MS < cairn_fleet::residency_store::RUNTIME_CONFIG_WAIT_MS);
 const _: () = assert!(OFFER_ANSWER_TIMEOUT_MS < EXECUTOR_PROGRESS_FRESHNESS_MS);
 
-pub(crate) trait SelectionFleetInternal {
+#[doc(hidden)]
+pub trait SelectionFleetInternal {
     fn occupancy_for(&self, scope: PlacementScope<'_>) -> occupancy::MachineOccupancy;
     fn known_machine_platforms(&self) -> Vec<KnownMachinePlatform>;
     fn check_candidates_intentionally_held(
@@ -34,7 +35,7 @@ pub(crate) trait SelectionFleetInternal {
         verdict_platforms: &[String],
         cross_verdict_targets: &[cairn_common::executor_protocol::CrossVerdictTarget],
     ) -> bool;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn placements_naming(&self, executor_id: &str) -> Vec<PlacementDecision>;
     fn offer_once(
         &self,
@@ -52,7 +53,7 @@ pub(crate) trait SelectionFleetInternal {
         entry_id: Option<&str>,
         rejected: Vec<PlacementRejection>,
     ) -> CellOutcome;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn offer_went_unanswered(
         &self,
         executor_id: &str,
@@ -60,11 +61,11 @@ pub(crate) trait SelectionFleetInternal {
         answers_seen: u64,
         now_unix_ms: u64,
     ) -> Option<OfferSilence>;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn schedule_offer_cooldown(&self, executor_id: &str, generation: u64, silence: OfferSilence);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn offer_answers(&self, executor_id: &str, generation: u64) -> Option<u64>;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn offer_answered(&self, executor_id: &str, generation: u64);
     fn cadence_precedence(&self) -> queue::CadencePrecedence;
     fn unplaced_wait(&self, request_id: &str) -> Option<String>;
@@ -188,7 +189,7 @@ impl SelectionFleetInternal for Fleet {
             })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn placements_naming(&self, executor_id: &str) -> Vec<PlacementDecision> {
         self.as_ref()
             .placements_by_executor(std::iter::once(executor_id))
@@ -233,7 +234,7 @@ impl SelectionFleetInternal for Fleet {
             })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn offer_went_unanswered(
         &self,
         executor_id: &str,
@@ -251,7 +252,7 @@ impl SelectionFleetInternal for Fleet {
         Some(silence)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn schedule_offer_cooldown(&self, executor_id: &str, generation: u64, silence: OfferSilence) {
         cairn_fleet::runtime::FleetRuntime::schedule_offer_cooldown(
             self,
@@ -262,12 +263,12 @@ impl SelectionFleetInternal for Fleet {
         );
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn offer_answers(&self, executor_id: &str, generation: u64) -> Option<u64> {
         self.as_ref().offer_answers(executor_id, generation)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn offer_answered(&self, executor_id: &str, generation: u64) {
         self.as_ref()
             .offer_answered(executor_id, generation, |id| self.machine_facts_posted(id));
@@ -348,11 +349,12 @@ impl SelectionFleetExt for Fleet {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PlacementStall {
-    pub(crate) request_id: String,
-    pub(crate) since_unix_ms: u64,
-    pub(crate) structural: bool,
-    pub(crate) account: String,
+#[doc(hidden)]
+pub struct PlacementStall {
+    pub request_id: String,
+    pub since_unix_ms: u64,
+    pub structural: bool,
+    pub account: String,
 }
 
 pub(super) fn declared_project_requirements_at(

@@ -883,16 +883,18 @@ impl Condition {
 }
 
 #[derive(Clone)]
-pub(crate) struct ConditionColumns {
-    pub(crate) json: String,
-    pub(crate) kind: &'static str,
-    pub(crate) due_at_ms: Option<i64>,
-    pub(crate) next_poll_at_ms: Option<i64>,
-    pub(crate) pending_prompt_id: Option<String>,
+#[doc(hidden)]
+pub struct ConditionColumns {
+    pub json: String,
+    pub kind: &'static str,
+    pub due_at_ms: Option<i64>,
+    pub next_poll_at_ms: Option<i64>,
+    pub pending_prompt_id: Option<String>,
 }
 
 impl ConditionColumns {
-    pub(crate) fn of(condition: &Condition, deadline_ms: Option<i64>) -> Result<Self, String> {
+    #[doc(hidden)]
+    pub fn of(condition: &Condition, deadline_ms: Option<i64>) -> Result<Self, String> {
         let json = serde_json::to_string(condition).map_err(|error| error.to_string())?;
         let schedule = match condition {
             Condition::McpContinuation { state } => mcp_continuation::schedule(state, deadline_ms),
@@ -929,6 +931,17 @@ pub(crate) async fn store_condition(
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn store_columns_for_test(
+    conn: &cairn_db::storage::TrackedConnection,
+    wait_id: &str,
+    columns: &ConditionColumns,
+    deadline_ms: Option<i64>,
+) -> DbResult<bool> {
+    store_columns_conn(conn, wait_id, columns, deadline_ms).await
 }
 
 pub(crate) async fn store_columns_conn(
@@ -4143,62 +4156,6 @@ async fn resolution_after_restart(
     }
 }
 
-#[cfg(test)]
-mod activity_tests {
-    use super::*;
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn wait_writers_store_the_activity_they_leave() {
-        use crate::execution::queue::testing::{assert_activity, seed_project, seed_turn_job};
-        let db = std::sync::Arc::new(
-            cairn_core_base::storage::migrated_test_db("wait-activity.db").await,
-        );
-        seed_project(&db).await;
-        seed_turn_job(&db, 1, "running", "yielded").await;
-        db.execute_script(
-            "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
-               VALUES('w','j1','r-j1','s-j1','t1','call','{\"kind\":\"duration\"}','pending',1,'duration');",
-        )
-        .await
-        .unwrap();
-        crate::execution::queue::testing::seed_stored_status(&db).await;
-        assert_activity(&db, "e1", "active", "seeding").await;
-
-        let store = |condition: Condition| {
-            let db = db.clone();
-            async move {
-                let columns = ConditionColumns::of(&condition, None).unwrap();
-                db.write(move |conn| {
-                    let columns = columns.clone();
-                    Box::pin(async move { store_columns_conn(conn, "w", &columns, None).await })
-                })
-                .await
-                .unwrap()
-            }
-        };
-        let person = Condition::OperatorRequest {
-            request_id: "request".into(),
-            contribution_id: None,
-            settled_attempts: Vec::new(),
-        };
-        assert!(store(person.clone()).await);
-        assert_activity(&db, "e1", "dormant", "conversion to a person's wait").await;
-        assert!(store(Condition::Duration).await);
-        assert_activity(&db, "e1", "active", "conversion back to a timer").await;
-        assert!(store(person).await);
-        assert_activity(&db, "e1", "dormant", "conversion to a person's wait again").await;
-
-        assert!(mark_abandoned(&db, "w", AbandonCause::Superseded)
-            .await
-            .unwrap());
-        assert_activity(&db, "e1", "active", "abandonment (resolving)").await;
-        cancel_abandoned(&db, "w", AbandonCause::Superseded)
-            .await
-            .unwrap();
-        assert_activity(&db, "e1", "dormant", "cancel the abandoned wait").await;
-    }
-}
-
 #[cfg(any(test, feature = "test-utils"))]
 #[cfg_attr(not(test), allow(unused_imports, dead_code))]
 pub mod testing {
@@ -4742,324 +4699,5 @@ pub mod testing {
         insert(&orch.db.local, record).await.unwrap();
         reconcile(orch).await;
         assert_eq!(wait_state(orch).await, "pending");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{testing::*, *};
-
-    mod adoption {
-        use super::*;
-        use crate::fleet::{DispatchFleetExt as _, TestingFleetExt as _};
-        use crate::runs::batches::{adopted, PersistedSettlement};
-        use cairn_common::executor_protocol::{ExecutorMessage, ReauthorizedTransfer};
-
-        #[tokio::test]
-        async fn a_loss_whose_call_was_never_resumed_resumes_it_after_a_restart() {
-            use crate::runs::batches::{cancel, detached};
-            let lost_at = chrono::DateTime::parse_from_rfc3339("2026-12-11T15:50:59Z")
-                .unwrap()
-                .to_utc();
-            for retry_by_cancel in [false, true] {
-                let (orch, base, _) = durable_env().await;
-                park_record(&orch, &run_batch_record(&base, false)).await;
-                detached::pin_cancel_clock(
-                    lost_at + chrono::Duration::minutes(1),
-                    chrono::Duration::minutes(1),
-                );
-                detached::insert(
-                    &orch.db.local,
-                    &detached::DetachedBatch {
-                        request_id: "request-1".into(),
-                        job_id: "job-1".into(),
-                        run_id: "run-1".into(),
-                        label: None,
-                        identity: None,
-                        commits: false,
-                        holds_branch: false,
-                        state: detached::DetachedState::Lost,
-                        verdict: None,
-                        output: None,
-                        commit_id: None,
-                        reason: "test".into(),
-                        lost_evidence: Some(detached::cancel_evidence("operator", lost_at)),
-                        created_ms: 1,
-                        settled_ms: Some(2),
-                        notified_ms: Some(2),
-                        settlement: None,
-                        waiting_on: None,
-                        late_report: None,
-                        published_ms: None,
-                        notice_undeliverable: None,
-                        number: None,
-                        owner_home: None,
-                    },
-                )
-                .await
-                .unwrap();
-                let _frames = orch
-                    .fleet
-                    .attach_reported_machine_for_test("exec-a", &[("request-1", "attempt-1")]);
-
-                if retry_by_cancel {
-                    let report = cancel::cancel_batch(
-                        &orch,
-                        &orch.db.local,
-                        "request-1",
-                        "operator",
-                        Duration::ZERO,
-                    )
-                    .await;
-                    assert_eq!(report, cancel::CancelReport::SettledUnheld);
-                } else {
-                    adopted::judge_unheard(&orch).await;
-                }
-                assert_eq!(
-                    resolution(&orch).await,
-                    detached::lost_text_for_wait(
-                        &detached::handle_for(&orch, "request-1").await,
-                        &detached::cancel_evidence("operator", lost_at),
-                        false
-                    ),
-                    "retry by cancel: {retry_by_cancel}"
-                );
-                assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
-                adopted::judge_unheard(&orch).await;
-                assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
-            }
-        }
-
-        #[tokio::test]
-        async fn cancelling_a_parked_batch_nothing_holds_resumes_its_call_once() {
-            use crate::runs::batches::{cancel, detached};
-            let (orch, base, _) = durable_env().await;
-            park_record(&orch, &run_batch_record(&base, false)).await;
-            let cancelled_at = chrono::DateTime::parse_from_rfc3339("2026-12-11T15:50:59Z")
-                .unwrap()
-                .to_utc();
-            detached::pin_cancel_clock(cancelled_at, chrono::Duration::minutes(1));
-
-            let report = cancel::cancel_batch(
-                &orch,
-                &orch.db.local,
-                "request-1",
-                "operator",
-                Duration::ZERO,
-            )
-            .await;
-            assert_eq!(report, cancel::CancelReport::SettledUnheld);
-            assert!(report.reached());
-            let lost = detached::load(&orch.db.local, "request-1")
-                .await
-                .unwrap()
-                .expect("the cancelled batch has a durable record");
-            assert_eq!(lost.state, detached::DetachedState::Lost);
-            assert_eq!(
-                lost.lost_evidence,
-                Some(detached::cancel_evidence("operator", cancelled_at))
-            );
-            assert_eq!(
-                resolution(&orch).await,
-                detached::lost_text_for_wait(
-                    &detached::handle_for(&orch, "request-1").await,
-                    &detached::cancel_evidence("operator", cancelled_at),
-                    false
-                )
-            );
-            assert_eq!(resolution(&orch).await, detached::lost_wait_text(&lost));
-            assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
-
-            let mut frames = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
-            adopted::start(&orch);
-            let sealed = "d".repeat(40);
-            orch.fleet.handle_executor_message(
-                "exec-a",
-                1,
-                result(completed(&orch, "late output", Some(&sealed))),
-            );
-            assert!(is_ack(&next_frame(&mut frames, is_ack).await));
-            let late = detached::load(&orch.db.local, "request-1")
-                .await
-                .unwrap()
-                .unwrap()
-                .late_report
-                .expect("the late result is recorded");
-            assert_eq!(late.commit.as_deref(), Some(sealed.as_str()));
-            let late_notice: Option<String> = orch
-                .db
-                .local
-                .query_opt_text(
-                    "SELECT content FROM suppressed_wakes WHERE id='run-batch:request-1:late'",
-                    (),
-                )
-                .await
-                .unwrap();
-            assert!(
-                late_notice
-                    .as_deref()
-                    .is_some_and(|notice| notice.contains("was not published")),
-                "{late_notice:?}"
-            );
-            assert_eq!(
-                adopted_state(&orch).await,
-                None,
-                "the cancelled wait no longer claims its result"
-            );
-            assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
-        }
-
-        #[tokio::test]
-        async fn a_commit_whose_delta_is_gone_gets_the_precise_report() {
-            let (orch, base, _) = durable_env().await;
-            let mut record = run_batch_record(&base, true);
-            with_settlement(
-                &mut record,
-                PersistedSettlement::for_test(
-                    Some("feat: the batch"),
-                    Some(orch.fleet.cell_request_for_test("request-1")),
-                    None,
-                ),
-            );
-            park_record(&orch, &record).await;
-            let mut frames = orch
-                .fleet
-                .attach_reported_machine_for_test("exec-a", &[("request-1", "attempt-1")]);
-            adopted::start(&orch);
-
-            let delta = "d".repeat(40);
-            orch.fleet.handle_executor_message(
-                "exec-a",
-                1,
-                result(completed(&orch, "built it", Some(&delta))),
-            );
-            let asked = next_frame(&mut frames, |frame| {
-                matches!(frame, ExecutorMessage::ReauthorizeTransfers { .. })
-            })
-            .await;
-            let ExecutorMessage::ReauthorizeTransfers {
-                request_id,
-                attempt_id,
-            } = asked
-            else {
-                unreachable!()
-            };
-            orch.fleet.handle_executor_message(
-                "exec-a",
-                1,
-                ExecutorMessage::TransfersReauthorized {
-                    request_id,
-                    attempt_id,
-                    transfers: vec![ReauthorizedTransfer::Delta(Err(
-                        "pin gone: this machine no longer pins it".into(),
-                    ))],
-                },
-            );
-
-            let resolution = resolution(&orch).await;
-            assert!(
-                resolution.starts_with(crate::runs::batches::records::RUN_NOT_PUBLISHED),
-                "{resolution}"
-            );
-            assert!(resolution.contains("pin gone"), "{resolution}");
-            assert!(
-                resolution.contains("built it"),
-                "the full output follows: {resolution}"
-            );
-        }
-    }
-
-    const ELAPSED: &str = r#"{"outcome":"elapsed","elapsedMs":1,"deadlineMs":1}"#;
-    #[tokio::test]
-    async fn durable_duration_resolves_once_with_single_successor_and_resumes_warm() {
-        use crate::execution::queue::testing::{admit, assert_a_claim_spares, seed_stored_status};
-        let (orch, record, _) = durable_env().await;
-        seed_stored_status(&orch.db.local).await;
-        admit(&orch, "job-1").await;
-        assert_a_claim_spares(&orch, "e", "with the turn running").await;
-        insert(&orch.db.local, &record).await.unwrap();
-        assert_a_claim_spares(&orch, "e", "with the turn parked on its wait").await;
-        register_warm(&orch);
-
-        resolve(&orch, &orch.db.local, &record, ELAPSED, false)
-            .await
-            .unwrap();
-        assert_a_claim_spares(&orch, "e", "once the wait resumes its successor").await;
-
-        let successors = wait_resolved_turns(&orch).await;
-        assert_eq!(successors.len(), 1, "exactly one WaitResolved successor");
-        assert_eq!(successors[0].1, "running", "successor started on resume");
-        assert_eq!(tool_result_count(&orch).await, 1);
-        assert_eq!(turn_state_of(&orch, "pred-turn").await, "yielded");
-        assert_eq!(wait_state(&orch).await, "resolved");
-        assert_eq!(
-            orch.process_state.get_current_turn_id("run-1").as_deref(),
-            Some(successors[0].0.as_str()),
-            "warm process resumed onto the successor turn"
-        );
-    }
-    #[tokio::test]
-    async fn resolving_replay_reuses_persisted_successor_without_second_continuation() {
-        let (orch, record, _) = durable_env().await;
-        insert(&orch.db.local, &record).await.unwrap();
-        register_warm(&orch);
-
-        resolve(&orch, &orch.db.local, &record, ELAPSED, false)
-            .await
-            .unwrap();
-        let successor_id = wait_resolved_turns(&orch).await[0].0.clone();
-
-        orch.db
-            .local
-            .execute(
-                "UPDATE agent_waits SET state='resolving' WHERE id='wait-1'",
-                (),
-            )
-            .await
-            .unwrap();
-        crate::execution::queue::testing::seed_stored_status(&orch.db.local).await;
-
-        resolve(&orch, &orch.db.local, &record, ELAPSED, true)
-            .await
-            .unwrap();
-
-        let successors = wait_resolved_turns(&orch).await;
-        assert_eq!(successors.len(), 1);
-        assert_eq!(successors[0].0, successor_id);
-        assert_eq!(tool_result_count(&orch).await, 1);
-        assert_eq!(wait_state(&orch).await, "resolved");
-    }
-    #[tokio::test]
-    async fn a_completed_wait_whose_row_stayed_active_does_not_block_the_next_one() {
-        let (orch, record, _) = durable_env().await;
-        insert(&orch.db.local, &record).await.unwrap();
-        register_warm(&orch);
-        resolve(&orch, &orch.db.local, &record, ELAPSED, false)
-            .await
-            .unwrap();
-        let successor = wait_resolved_turns(&orch).await[0].0.clone();
-        orch.db
-            .local
-            .execute(
-                "UPDATE agent_waits SET state='resolving' WHERE id='wait-1'",
-                (),
-            )
-            .await
-            .unwrap();
-        crate::execution::queue::testing::seed_stored_status(&orch.db.local).await;
-
-        let next = Record {
-            id: "wait-2".into(),
-            turn_id: successor,
-            tool_use_id: "tool-2".into(),
-            ..record.clone()
-        };
-        suspend(&orch, &orch.db.local, &next).await.unwrap();
-
-        assert_eq!(wait_row(&orch, "wait-2").await.0, "pending");
-        assert_eq!(active_wait_count(&orch).await, 1);
-        let results = tool_results(&orch).await;
-        assert_eq!(results.len(), 1);
-        assert!(results[0].1.contains("elapsed"));
     }
 }

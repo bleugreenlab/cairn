@@ -22,15 +22,15 @@ async fn orchestrator(dir: &std::path::Path) -> Arc<Orchestrator> {
         .await
         .unwrap();
     let search = Arc::new(SearchIndex::open_or_create(dir.join("search")).unwrap());
-    Arc::new(
-        Orchestrator::builder(
-            Arc::new(DbState::new(Arc::new(local), search)),
-            Arc::new(TestServicesBuilder::new().build()),
-            dir.to_path_buf(),
-            crate::surface_testing::surface_ports(),
-        )
-        .build(),
+    let orch = Orchestrator::builder(
+        Arc::new(DbState::new(Arc::new(local), search)),
+        Arc::new(TestServicesBuilder::new().build()),
+        dir.to_path_buf(),
+        cairn_core::surface_testing::surface_ports(),
     )
+    .build();
+    crate::unit_defaults(&orch);
+    Arc::new(orch)
 }
 
 fn room(full: bool) -> AnnouncedRoom {

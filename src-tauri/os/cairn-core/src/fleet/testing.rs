@@ -252,3 +252,24 @@ impl TestingFleetInternal2 for Fleet {
         });
     }
 }
+
+#[doc(hidden)]
+pub trait TestsFleetInternal {
+    fn advertise_capabilities_for_test(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut cairn_common::executor_protocol::ExecutorCapabilities),
+    );
+}
+
+impl TestsFleetInternal for Fleet {
+    fn advertise_capabilities_for_test(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut cairn_common::executor_protocol::ExecutorCapabilities),
+    ) {
+        let mut connections = self.lock_connections();
+        let connection = connections.get_mut(id).expect("the executor is attached");
+        change(&mut Arc::make_mut(&mut connection.advertisement).capabilities);
+    }
+}

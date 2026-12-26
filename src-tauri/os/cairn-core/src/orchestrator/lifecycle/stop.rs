@@ -1181,6 +1181,19 @@ pub(crate) struct RevokedRun {
     pub in_flight: bool,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn revoke_descendants_for_test(
+    orch: &Orchestrator,
+    db: &cairn_core_base::storage::LocalDb,
+    roots: &[String],
+    resolution: crate::transitions::Resolution,
+) -> Result<Vec<String>, String> {
+    revoke_for_resolution(orch, db, roots, RevokeRoots::Descend, resolution, None)
+        .await
+        .map(|revocation| revocation.jobs)
+}
+
 pub(crate) async fn revoke_for_resolution(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,

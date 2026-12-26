@@ -69,7 +69,8 @@ pub async fn publish_and_seal_slot_delta_replayable(
     .await
 }
 
-pub(crate) fn delta_paths_outside(
+#[doc(hidden)]
+pub fn delta_paths_outside(
     repository: &Path,
     delta: &crate::fleet::MutationDelta,
     admits: &(dyn Fn(&str) -> bool + Send + Sync),
@@ -427,7 +428,8 @@ async fn land_prepared_check_delta(
     }
 }
 
-pub(crate) fn validate_publication_identity(
+#[doc(hidden)]
+pub fn validate_publication_identity(
     managed_project_id: &str,
     request: &CellRequest,
 ) -> Result<(), String> {
@@ -2293,7 +2295,8 @@ pub async fn climb_landing_rungs(
     }
 }
 
-pub(crate) fn publication_mode(
+#[doc(hidden)]
+pub fn publication_mode(
     message: &str,
     head_description: Option<&str>,
 ) -> (cairn_vcs::PublicationMode, bool) {
@@ -2374,7 +2377,8 @@ pub(crate) fn stranded_ref_name(job_id: Option<&str>, attempt_id: &str) -> Strin
 
 // WHY: Offer inspection rather than replay: a committing batch settles before
 // conflicts can be resolved, and a non-committing batch restores changed paths.
-pub(crate) fn straddle_inspection_commands(head: &str, delta_commit: &str) -> [String; 2] {
+#[doc(hidden)]
+pub fn straddle_inspection_commands(head: &str, delta_commit: &str) -> [String; 2] {
     [
         format!("git show {delta_commit}"),
         format!("git diff {head} {delta_commit}"),
@@ -2407,169 +2411,3 @@ pub fn finalize_delta_receipt(
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
-
-#[cfg(test)]
-mod publication_mode_tests {
-    use super::testing::identity_request;
-    use super::*;
-
-    #[test]
-    fn an_unmoved_amend_selects_managed_amend_publication() {
-        let (mode, converted) = publication_mode("^", None);
-        assert_eq!(mode, cairn_vcs::PublicationMode::Amend);
-        assert!(!converted);
-    }
-
-    #[test]
-    fn the_inspection_commands_work_from_either_state_a_straddle_leaves() {
-        for still_dirty in [false, true] {
-            let repo = tempfile::tempdir().unwrap();
-            let path = std::fs::canonicalize(repo.path()).unwrap();
-            cairn_core_base::jj::tests::git(&path, &["init", "-q", "-b", "main"]);
-            cairn_core_base::jj::tests::git(&path, &["config", "user.email", "p@e.com"]);
-            cairn_core_base::jj::tests::git(&path, &["config", "user.name", "p"]);
-            std::fs::write(path.join("shared.rs"), "one\ntwo\nthree\n").unwrap();
-            cairn_core_base::jj::tests::git(&path, &["add", "-A"]);
-            cairn_core_base::jj::tests::git(&path, &["commit", "-q", "-m", "base"]);
-            let base = cairn_core_base::jj::tests::git_stdout(&path, &["rev-parse", "HEAD"]);
-
-            std::fs::write(path.join("shared.rs"), "one\nTHE BRANCH\nthree\n").unwrap();
-            cairn_core_base::jj::tests::git(&path, &["add", "-A"]);
-            cairn_core_base::jj::tests::git(&path, &["commit", "-q", "-m", "a sibling lands"]);
-            let head = cairn_core_base::jj::tests::git_stdout(&path, &["rev-parse", "HEAD"]);
-
-            cairn_core_base::jj::tests::git(&path, &["checkout", "-q", "--detach", &base]);
-            std::fs::write(path.join("shared.rs"), "one\nTHE BATCH\nthree\n").unwrap();
-            cairn_core_base::jj::tests::git(&path, &["add", "-A"]);
-            cairn_core_base::jj::tests::git(&path, &["commit", "-q", "-m", "the batch"]);
-            let delta = cairn_core_base::jj::tests::git_stdout(&path, &["rev-parse", "HEAD"]);
-
-            cairn_core_base::jj::tests::git(&path, &["checkout", "-q", "--detach", &head]);
-            if still_dirty {
-                std::fs::write(path.join("shared.rs"), "one\nTHE BATCH\nthree\n").unwrap();
-            }
-
-            for command in straddle_inspection_commands(&head, &delta) {
-                let output = std::process::Command::new("sh")
-                    .args(["-c", &command])
-                    .current_dir(&path)
-                    .output()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "`{command}` failed (dirty={still_dirty}): {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert!(
-                    String::from_utf8_lossy(&output.stdout).contains("THE BATCH"),
-                    "`{command}` did not show the batch's own version (dirty={still_dirty})"
-                );
-            }
-        }
-    }
-    #[test]
-    fn publication_identity_keeps_project_and_repository_ids_distinct() {
-        let request = identity_request("project", "repository");
-        assert!(validate_publication_identity("project", &request).is_ok());
-        assert!(validate_publication_identity("other-project", &request).is_err());
-    }
-}
-
-#[cfg(test)]
-mod delta_restriction_tests {
-    use super::delta_paths_outside;
-
-    #[test]
-    fn a_delta_names_every_changed_path_its_restriction_refuses() {
-        let repo = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(repo.path())
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
-        };
-        let write = |path: &str, text: &str| {
-            let path = repo.path().join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.email", "tests@cairn.local"]);
-        git(&["config", "user.name", "Cairn tests"]);
-        write("gen/out", "old\n");
-        write("src/a", "a\n");
-        write("src/gone", "gone\n");
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "base"]);
-        let base = git(&["rev-parse", "HEAD"]);
-        write("gen/out", "new\n");
-        write("gen/added", "added\n");
-        write("src/a", "a changed\n");
-        std::fs::remove_file(repo.path().join("src/gone")).unwrap();
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "regenerated"]);
-        let delta = crate::fleet::MutationDelta {
-            base_commit: base,
-            delta_commit: git(&["rev-parse", "HEAD"]),
-            upload_receipt: None,
-        };
-        let admits = |path: &str| path.starts_with("gen/");
-        assert_eq!(
-            delta_paths_outside(repo.path(), &delta, &admits).unwrap(),
-            ["src/a", "src/gone"]
-        );
-        let everything = |_: &str| true;
-        assert!(delta_paths_outside(repo.path(), &delta, &everything)
-            .unwrap()
-            .is_empty());
-    }
-}
-
-#[cfg(test)]
-mod barrier_lock_scope_tests {
-    // WHY: The source-order test covers batch settlement's lock boundary without
-    // requiring a settlement harness.
-    #[test]
-    fn the_barrier_releases_the_store_lock_before_any_routed_arm_finalizes() {
-        let source = include_str!("publication.rs");
-        let start = source
-            .find("async fn prepared_barrier(")
-            .expect("the prepared barrier");
-        let body = &source[start..];
-        let body = &body[..body.find("\n}\n").expect("the barrier's body ends")];
-        let landing = body
-            .find("land_prepared_slot_delta(")
-            .expect("the barrier lands a prepared delta under its guard");
-        let release = landing
-            + body[landing..]
-                .find("drop(guard);")
-                .expect("the barrier releases its guard after landing");
-        let returned = release
-            + body[release..]
-                .find("PreparedBarrier {")
-                .expect("and only then returns");
-        assert!(landing < release && release < returned);
-        assert!(!body.contains("finalize_delta_receipt("));
-        assert!(!body.contains("climb_landing_rungs("));
-        let settlement = include_str!("batches/settlement.rs");
-        let settle = settlement
-            .find("let (routed, barrier_drained, barrier_sealed) = logical_commit_barrier(")
-            .expect("settlement publishes through the prepared barrier");
-        let arms = settle
-            + settlement[settle..]
-                .find("match routed {")
-                .expect("the routed arms follow the barrier");
-        let finalize = arms
-            + settlement[arms..]
-                .find("finalize_delta_receipt(")
-                .expect("routed arms finalize receipts");
-        assert!(settle < arms && arms < finalize);
-    }
-}

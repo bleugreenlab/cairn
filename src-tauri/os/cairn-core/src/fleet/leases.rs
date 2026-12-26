@@ -62,13 +62,14 @@ impl LeasesFleetExt for Fleet {
     }
 }
 
-pub(crate) trait LeasesFleetInternal {
+#[doc(hidden)]
+pub trait LeasesFleetInternal {
     fn begin_lease_rehydration(&self);
     fn finish_lease_rehydration(&self);
     fn publish_lease(&self, view: LeaseView);
     fn withdraw_lease(&self, executor_id: &str, lease_id: &str) -> bool;
     fn executing_on(&self, executor_id: &str) -> Vec<ExecutingCellRequest>;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn publish_lease_for_test(&self, lease: ExecutorLease, family: &[&str]);
 }
 
@@ -140,7 +141,7 @@ impl LeasesFleetInternal for Fleet {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn publish_lease_for_test(&self, lease: ExecutorLease, family: &[&str]) {
         self.publish_lease(LeaseView {
             lease,
@@ -311,7 +312,8 @@ impl LeasesFleetExt2 for Fleet {
     }
 }
 
-pub(crate) trait LeasesFleetInternal2 {
+#[doc(hidden)]
+pub trait LeasesFleetInternal2 {
     fn foreign_work(&self, view: &LeaseView, now: u64) -> Vec<String>;
     fn holder_runs(&self, view: &LeaseView, request: &ExecutingCellRequest) -> bool;
     fn lease_admitted_at(&self, lease_id: &str) -> Option<u64>;
@@ -384,7 +386,8 @@ pub async fn unquiet(orch: &Orchestrator, view: &LeaseView) -> Result<Unquiet, S
     })
 }
 
-pub(crate) trait LeasesFleetInternal3 {
+#[doc(hidden)]
+pub trait LeasesFleetInternal3 {
     fn holder_active_before_deadline(&self, view: &LeaseView) -> bool;
 }
 
@@ -518,10 +521,11 @@ pub fn spawn(orch: &Orchestrator) {
 }
 
 tokio::task_local! {
-    pub(crate) static CALLER_JOB: Option<String>;
+    pub static CALLER_JOB: Option<String>;
 }
 
-pub(crate) fn current_caller() -> Option<String> {
+#[doc(hidden)]
+pub fn current_caller() -> Option<String> {
     CALLER_JOB.try_with(Clone::clone).ok().flatten()
 }
 

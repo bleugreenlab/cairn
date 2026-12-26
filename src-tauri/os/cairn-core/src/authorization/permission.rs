@@ -39,23 +39,24 @@ pub enum PermissionWait {
     Withdrawn(WithdrawalCause),
 }
 
-pub(crate) mod test_hooks {
-    #[cfg(test)]
+#[doc(hidden)]
+pub mod test_hooks {
+    #[cfg(any(test, feature = "test-utils"))]
     thread_local! {
         static EARLY_WITHDRAWN_READ_MISSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    #[cfg(test)]
-    pub(crate) fn miss_early_withdrawn_read(miss: bool) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn miss_early_withdrawn_read(miss: bool) {
         EARLY_WITHDRAWN_READ_MISSES.with(|cell| cell.set(miss));
     }
 
     pub(super) fn early_withdrawn_read_misses() -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         {
             EARLY_WITHDRAWN_READ_MISSES.with(|cell| cell.get())
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-utils")))]
         {
             false
         }

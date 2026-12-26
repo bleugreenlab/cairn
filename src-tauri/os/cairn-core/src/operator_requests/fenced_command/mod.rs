@@ -168,7 +168,8 @@ pub fn filed_sandbox(act: &FencedCommandAct) -> ProcessSandboxMode {
 #[doc(hidden)]
 pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
-pub(crate) fn credential_floor_envelope() -> WorkloadEnvelope {
+#[doc(hidden)]
+pub fn credential_floor_envelope() -> WorkloadEnvelope {
     WorkloadEnvelope {
         process_class: ProcessClass::BatchSpawn,
         edges: vec![EdgeRequirement {

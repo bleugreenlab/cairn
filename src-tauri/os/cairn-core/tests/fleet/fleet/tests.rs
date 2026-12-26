@@ -1,13 +1,12 @@
-use super::run_batch_adapter::serialize_process_batch;
-pub(super) use super::testing::fleet_entry_at;
-use super::testing::{materialization_read_cell, runtime_update_hold_fixture};
+use super::serialize_process_batch;
 use super::*;
-use crate::runs::batches::types::{ResolvedRunBatch, RunSpec};
+use cairn_core::runs::batches::types::{ResolvedRunBatch, RunSpec};
 use cairn_core_base::storage::RowExt;
 use cairn_fleet::candidate::HostedWork;
 use cairn_fleet::eligibility::capabilities_with_cores;
 use cairn_fleet::placement;
 use cairn_fleet::testing::executing;
+pub(super) use cairn_fleet::testing::fleet_entry_at;
 use cairn_fleet::testing::fleet_residency_request;
 use cairn_fleet::testing::pipes_reading;
 use cairn_fleet::testing::place;
@@ -16,6 +15,7 @@ use cairn_fleet::testing::{
     claim_entry, colocated_link_with_executing_leader, completed_for, enqueue_owned_entry,
     provenance_request, result_identity,
 };
+use cairn_fleet::testing::{materialization_read_cell, runtime_update_hold_fixture};
 use tokio::sync::oneshot;
 
 mod resolved_batches;
@@ -31,13 +31,21 @@ pub(super) async fn test_orchestrator(config_dir: &Path) -> Orchestrator {
         .await
         .unwrap();
     let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
-    Orchestrator::builder(
+    let orch = Orchestrator::builder(
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
-    .build()
+    .build();
+    crate::unit_defaults(&orch);
+    orch
+}
+
+fn routed_fleet(path: std::path::PathBuf) -> Fleet {
+    let fleet = Fleet::with_residency_route_path(path);
+    fleet.enter_test_admission();
+    fleet
 }
 
 fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
@@ -64,7 +72,7 @@ fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
 
 #[test]
 fn an_operator_act_needs_no_gate_for_the_login_shell() {
-    let act = crate::operator_requests::fenced_command::OperatorAct::for_test(
+    let act = cairn_core::operator_requests::fenced_command::OperatorAct::for_test(
         cairn_common::requests::FencedCommandAct {
             executor_id: "exec-1".into(),
             device_id: "device-1".into(),
@@ -91,7 +99,7 @@ fn an_operator_act_needs_no_gate_for_the_login_shell() {
 
 #[tokio::test]
 async fn an_elapsed_horizon_under_a_live_substrate_diagnoses_rather_than_panicking() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.declare_colocated_substrate(ExecutorSubstrateState::CapacityBusy);
     let mut request = targeted_request("linux");
     request.executor = None;
@@ -209,10 +217,10 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
     assert_eq!(bytes, 24 * GIB / 4 * 5);
     assert!(basis.contains("the heavy class prior"), "{basis}");
 
-    let fixture = crate::execution::inputs::fixtures::real_workspace();
+    let fixture = cairn_core::execution::inputs::fixtures::real_workspace();
     let entries = fixture.entries();
-    let snapshot = crate::execution::inputs::TreeSnapshot::new(Some(&entries), &fixture);
-    let declaration = crate::config::project_settings::NarrowMemoryClass {
+    let snapshot = cairn_core::execution::inputs::TreeSnapshot::new(Some(&entries), &fixture);
+    let declaration = cairn_core::config::project_settings::NarrowMemoryClass {
         excludes_crates: vec!["cairn-core".into(), "cairn".into()],
         excludes_selected: vec!["cairn-sandbox".into(), "cairn-vcs".into()],
     };
@@ -306,10 +314,10 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
     let core = "cargo test -p cairn-core";
     let compound = "cargo test -p cairn-common && cargo test -p cairn-core";
     let opaque = "cargo test -p cairn-common && cargo nextest run -p cairn-core";
-    let fixture = crate::execution::inputs::fixtures::real_workspace();
+    let fixture = cairn_core::execution::inputs::fixtures::real_workspace();
     let entries = fixture.entries();
-    let snapshot = crate::execution::inputs::TreeSnapshot::new(Some(&entries), &fixture);
-    let declaration = crate::config::project_settings::NarrowMemoryClass {
+    let snapshot = cairn_core::execution::inputs::TreeSnapshot::new(Some(&entries), &fixture);
+    let declaration = cairn_core::config::project_settings::NarrowMemoryClass {
         excludes_crates: vec!["cairn-core".into(), "cairn".into()],
         excludes_selected: vec!["cairn-sandbox".into(), "cairn-vcs".into()],
     };
@@ -354,7 +362,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
         ),
     ];
     for (commands, closures, sequential, refused, deferred) in cases {
-        let pool = crate::fleet::open_test_fleet();
+        let pool = cairn_core::internal::fleet::open_test_fleet();
         *pool.lock_connections() = HashMap::from([
             (SMALL.into(), make_machine(SMALL, TOTAL, BOUND, Some(BOUND))),
             (LARGE.into(), make_machine(LARGE, 62 * GIB, 0, None)),
@@ -478,7 +486,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
 
 #[test]
 fn unplaced_wait_quotes_the_queued_account_until_claimed() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let key = ("parked-summary".to_string(), "attempt".to_string());
     let entry = enqueue_owned_entry(&pool, &key);
     pool.unplaced_wait(&key.0).unwrap();
@@ -505,7 +513,7 @@ fn unplaced_wait_quotes_the_queued_account_until_claimed() {
 async fn a_pinned_request_names_every_machine_its_selector_matches() {
     let policy = ActivePlacementPolicy::default_profile();
     let now = unix_time_ms();
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let mut connections = HashMap::new();
     for (id, os) in [
         ("local", "macos"),
@@ -565,9 +573,12 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
             warmth: false,
         })
     );
-    let held =
-        crate::execution::checks::describe_queued_hold(&declines, Some(&account), turn.as_ref())
-            .unwrap();
+    let held = cairn_core::execution::checks::describe_queued_hold(
+        &declines,
+        Some(&account),
+        turn.as_ref(),
+    )
+    .unwrap();
     for phrase in [
         "pinned to local, so not offered to bginf-studio, bgsrv-mac",
         "local: no announced room fits: needs ",
@@ -577,11 +588,12 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
     }
     for mac in ["bginf-studio", "bgsrv-mac"] {
         assert_eq!(
-            crate::execution::checks::describe_machine_standing(&account, mac).as_deref(),
+            cairn_core::execution::checks::describe_machine_standing(&account, mac).as_deref(),
             Some("not offered it: the request is pinned to local")
         );
     }
-    let local = crate::execution::checks::describe_machine_standing(&account, "local").unwrap();
+    let local =
+        cairn_core::execution::checks::describe_machine_standing(&account, "local").unwrap();
     assert!(local.starts_with("no announced room fits"), "{local}");
 }
 
@@ -605,7 +617,7 @@ fn status_kind(status: &CheckCandidateStatus) -> &'static str {
 
 fn account_fleet(now: u64) -> Fleet {
     const GIB: u64 = 1 << 30;
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let mut connections = HashMap::new();
     for id in ["refuser", "small", "silent", "stale", "private-away"] {
         let (id, mut entry) = fleet_entry_at(id, "linux", 0, &[], now);
@@ -717,7 +729,7 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
             .iter()
             .map(|machine| (machine.executor_name.as_str(), status_kind(&machine.status)))
             .collect();
-        let held = crate::execution::checks::describe_queued_hold(
+        let held = cairn_core::execution::checks::describe_queued_hold(
             &declines,
             Some(&account),
             turn.as_ref(),
@@ -780,7 +792,7 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
                 .unwrap();
             assert_eq!(status_kind(&refuser.status), "declined");
             assert!(refuser.superseded.is_none());
-            crate::execution::checks::describe_queued_hold(&declines, Some(&account), None)
+            cairn_core::execution::checks::describe_queued_hold(&declines, Some(&account), None)
                 .unwrap();
 
             pool.announce_room_with_memory_for_test("refuser", 1, Some((0, 256 << 30)));
@@ -805,7 +817,7 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
                     .map(|old| (old.decline.room_seq, old.current_seq)),
                 Some((Some(1), Some(3)))
             );
-            crate::execution::checks::describe_queued_hold(&declines, Some(&account), None)
+            cairn_core::execution::checks::describe_queued_hold(&declines, Some(&account), None)
                 .unwrap();
         }
     }
@@ -813,7 +825,7 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
 
 #[tokio::test]
 async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_remains() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let now = unix_time_ms();
     let (executor_id, mut connection) = fleet_entry_at("bbs", "linux", 0, &[], now);
     connection.executor_build_id = Some("build-0759".into());
@@ -941,7 +953,7 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
     };
     const GIB: u64 = 1 << 30;
     const CATALOGUE: &str = "the operator credential operator_auth_secret in /Users/op/.cairn-dev-agent-cairn-1-builder-0";
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let now = unix_time_ms();
     let (local_id, mut local) = fleet_entry_at(COLOCATED_EXECUTOR_ID, "macos", 0, &[], now);
     let capabilities = &mut Arc::make_mut(&mut local.advertisement).capabilities;
@@ -1072,7 +1084,7 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
 
 #[tokio::test]
 async fn detached_targeted_requests_wait_only_within_the_return_bound() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.declare_enrolled_remote("win", "windows-builder", "windows", "x86_64");
     let mut request = targeted_request("windows");
     request.repository = spillable_request().repository;
@@ -1122,7 +1134,7 @@ async fn detached_targeted_requests_wait_only_within_the_return_bound() {
     pool.unplaced_wait(&request.request_id).unwrap();
 
     for named in [false, true] {
-        let pool = crate::fleet::open_test_fleet();
+        let pool = cairn_core::internal::fleet::open_test_fleet();
         pool.declare_enrolled_remote("win", "windows-builder", "windows", "x86_64");
         let mut pinned = request.clone();
         pinned.executor = None;
@@ -1208,7 +1220,7 @@ async fn an_unanswered_offer_behind_the_runners_backlog_charges_no_cooldown() {
 
 #[tokio::test]
 async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.declare_colocated_substrate(ExecutorSubstrateState::ProtocolAttaching);
     let attaching = pool.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1297,7 +1309,7 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
 
 #[tokio::test]
 async fn wedged_submission_times_out_cancels_and_does_not_block_the_next_attempt() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let (sender, mut executor) = mpsc::unbounded_channel();
     let generation = pool.attach_executor(sender);
 
@@ -1351,7 +1363,7 @@ async fn wedged_submission_times_out_cancels_and_does_not_block_the_next_attempt
 
 #[tokio::test]
 async fn absent_executor_fails_fast_with_typed_unavailable() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let request = CellRequest {
         cross_verdict_targets: Vec::new(),
         request_id: "r".into(),
@@ -1417,26 +1429,6 @@ fn fleet_entry(
     fleet_entry_at(id, os, load, warm, NOW)
 }
 
-pub(crate) trait TestsFleetInternal {
-    fn advertise_capabilities_for_test(
-        &self,
-        id: &str,
-        change: impl FnOnce(&mut cairn_common::executor_protocol::ExecutorCapabilities),
-    );
-}
-
-impl TestsFleetInternal for Fleet {
-    fn advertise_capabilities_for_test(
-        &self,
-        id: &str,
-        change: impl FnOnce(&mut cairn_common::executor_protocol::ExecutorCapabilities),
-    ) {
-        let mut connections = self.lock_connections();
-        let connection = connections.get_mut(id).expect("the executor is attached");
-        change(&mut Arc::make_mut(&mut connection.advertisement).capabilities);
-    }
-}
-
 pub(super) fn measured_at(
     entry: &mut ExecutorConnectionState,
     cpu_utilization: f64,
@@ -1478,7 +1470,7 @@ pub(super) fn measured_at(
 
 #[tokio::test]
 async fn immobile_work_waits_out_its_homes_pipe_floor_and_places_on_recovery() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let now = unix_time_ms();
     let degraded_at = now - 10_000;
     let (local_id, mut local) = fleet_entry_at(COLOCATED_EXECUTOR_ID, "macos", 0, &[], now);
@@ -1633,7 +1625,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 
 #[test]
 fn an_unplaced_retry_under_the_same_request_id_stays_suppressed() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let request_id = "residency-acquire:service:channel-imessage".to_string();
     let mut request = targeted_request("linux");
     request.request_id = request_id.clone();
@@ -1729,7 +1721,7 @@ fn a_refusals_notices_name_only_machines_its_selector_names() {
         name: Some("bglab-sp1".into()),
         ..ExecutorSelector::default()
     });
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     *fleet.lock_connections() = connections;
     let outcome = fleet.as_ref().wait_horizon_outcome(&request, &[]);
     let CellOutcome::Unavailable {
@@ -1756,7 +1748,7 @@ fn a_refusals_notices_name_only_machines_its_selector_names() {
     assert!(!target.outside_target);
     fleet.lock_connections().remove("bgpub");
     assert_eq!(
-        crate::resource_notices::notice_machines(&outcome),
+        cairn_core::resource_notices::notice_machines(&outcome),
         std::collections::BTreeSet::from([target.executor_name.clone()])
     );
 }
@@ -1786,7 +1778,7 @@ fn demand(gib: u64, source: ResourceReservationSource) -> ResourceReservation {
 
 #[tokio::test]
 async fn attach_and_hydrate_stamp_the_machine_role_in_either_order() {
-    let attached_first = crate::fleet::open_test_fleet();
+    let attached_first = cairn_core::internal::fleet::open_test_fleet();
     let (sender, _executor) = mpsc::unbounded_channel();
     attached_first.attach_executor(sender);
     assert_eq!(
@@ -1806,7 +1798,7 @@ async fn attach_and_hydrate_stamp_the_machine_role_in_either_order() {
         "adopting a config with no role clears the stamp"
     );
 
-    let hydrated_first = crate::fleet::open_test_fleet();
+    let hydrated_first = cairn_core::internal::fleet::open_test_fleet();
     hydrated_first.hydrate_machine_roles([(
         COLOCATED_EXECUTOR_ID.to_string(),
         MachineRole::InferenceOnly,
@@ -1821,8 +1813,8 @@ async fn attach_and_hydrate_stamp_the_machine_role_in_either_order() {
 
 #[test]
 fn a_beat_that_brings_a_stale_link_back_republishes_run_request_facts() {
-    use crate::operator_requests::republish::{signalled, FactsInput};
-    let pool = crate::fleet::open_test_fleet();
+    use cairn_core::operator_requests::republish::{signalled, FactsInput};
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let (executor_id, connection) = fleet_entry("came-back", "macos", 0, &[]);
     let advertisement = connection.advertisement.as_ref().clone();
     pool.lock_connections()
@@ -1870,7 +1862,7 @@ fn a_beat_that_brings_a_stale_link_back_republishes_run_request_facts() {
 
 #[tokio::test]
 async fn work_naming_a_machine_installing_its_update_waits_for_its_return() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.declare_enrolled_remote("bbs", "bbs", "linux", "x86_64");
     let now = unix_time_ms();
     let (executor_id, mut connection) = fleet_entry_at("bbs", "linux", 0, &[], now);
@@ -1917,7 +1909,7 @@ async fn work_naming_a_machine_installing_its_update_waits_for_its_return() {
 
 #[tokio::test]
 async fn stored_fleet_suppression_rearms_on_telemetry_recovery_and_declared_repair() {
-    use crate::execution::cache::{
+    use cairn_core::execution::cache::{
         get_suppressed_check_result,
         testing::{die_against_fleet, fleet_scopes},
     };
@@ -1928,8 +1920,8 @@ async fn stored_fleet_suppression_rearms_on_telemetry_recovery_and_declared_repa
     request.placement_work_class = PlacementWorkClass::ReviewChecks;
     let scope = PlacementScope::of(&request);
     for repair in [false, true] {
-        let db = crate::execution::cache::testing::cache_db().await;
-        let pool = crate::fleet::open_test_fleet();
+        let db = cairn_core::execution::cache::testing::cache_db().await;
+        let pool = cairn_core::internal::fleet::open_test_fleet();
         let now = unix_time_ms();
         let (id, mut entry) = fleet_entry_at("fedora", "linux", 0, &[], now);
         measured_at(
@@ -2172,7 +2164,7 @@ async fn operator_act_batches_reach_the_colocated_machine_without_the_build_serv
     let temp = tempfile::tempdir().unwrap();
     let state_dir = temp.path().join("sccache-state").display().to_string();
     std::fs::write(
-        crate::config::settings::get_settings_path(temp.path()),
+        cairn_core::config::settings::get_settings_path(temp.path()),
         format!(
             "buildServices:\n  sccache:\n    enabled: true\n    stateDir: {state_dir:?}\n    start:\n      - /opt/sccache\n    env:\n      RUSTC_WRAPPER: \"{{cairnHome}}/bin/cache-wrapper.sh\"\n      SCCACHE_SERVER_PORT: \"4227\"\n"
         ),
@@ -2271,7 +2263,7 @@ async fn operator_act_batches_reach_the_colocated_machine_without_the_build_serv
         .prepare_execution(orch.residency_ports().as_ref(), &mut request)
         .await
         .unwrap_or_else(|outcome| panic!("a colocated request prepares: {outcome:?}"));
-    let act = crate::operator_requests::fenced_command::OperatorAct::for_test(
+    let act = cairn_core::operator_requests::fenced_command::OperatorAct::for_test(
         cairn_common::requests::FencedCommandAct {
             executor_id: COLOCATED_EXECUTOR_ID.into(),
             device_id: "device".into(),
@@ -2346,7 +2338,7 @@ async fn assert_machine_released(
 
 #[test]
 fn a_pending_route_binds_its_owner_only_while_that_executor_answers() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.lock_connections().extend([
         answering_fleet_entry("first", "linux", 10, &[]),
         answering_fleet_entry("second", "linux", 0, &[]),
@@ -2414,7 +2406,7 @@ fn a_runners_own_sleep_is_not_charged_to_a_machine_whose_link_closed() {
 
 #[test]
 fn an_absent_machine_is_lost_only_past_the_grace_and_until_it_returns() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.stage_link_absent("pi1", 10_000);
     machine_left(&pool, "pi1");
     assert!(pool.machine_lost_past_grace("pi1"));
@@ -2430,7 +2422,7 @@ fn pool_with_a_silent_home(
     ResidencyAcquireRequest,
     mpsc::UnboundedReceiver<ExecutorMessage>,
 ) {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.declare_enrolled_remote("bbs", "bbs", "linux", "x86_64");
     let (sender, inbox) = mpsc::unbounded_channel();
     let (id, mut entry) = fleet_entry("bbs", "linux", 0, &[]);
@@ -2473,7 +2465,7 @@ fn pool_with_a_silent_home(
 
 #[test]
 fn a_link_that_dropped_is_not_yet_a_machine_that_left() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.lock_connections().extend([
         fleet_entry("first", "linux", 0, &[]),
         fleet_entry("second", "linux", 0, &[]),
@@ -2523,7 +2515,7 @@ fn a_link_that_dropped_is_not_yet_a_machine_that_left() {
 fn runner_restart_does_not_bind_an_owner_to_a_machine_that_never_returns() {
     let temp = tempfile::tempdir().unwrap();
     let route_path = temp.path().join("lifetime-routes.json");
-    let first = Fleet::with_residency_route_path(route_path.clone());
+    let first = routed_fleet(route_path.clone());
     let request = dev_instance_request("lease-restart");
     first
         .reserve_pending_residency_route(ResidencyRoute {
@@ -2535,7 +2527,7 @@ fn runner_restart_does_not_bind_an_owner_to_a_machine_that_never_returns() {
         .unwrap();
     drop(first);
 
-    let replacement = Fleet::with_residency_route_path(route_path.clone());
+    let replacement = routed_fleet(route_path.clone());
     replacement
         .lock_connections()
         .insert("second".into(), fleet_entry("second", "linux", 0, &[]).1);
@@ -2546,7 +2538,7 @@ fn runner_restart_does_not_bind_an_owner_to_a_machine_that_never_returns() {
         .unwrap()
         .is_none());
     assert!(replacement.residency_routes.lock().unwrap().is_empty());
-    assert!(Fleet::with_residency_route_path(route_path)
+    assert!(routed_fleet(route_path)
         .residency_routes
         .lock()
         .unwrap()
@@ -2555,7 +2547,7 @@ fn runner_restart_does_not_bind_an_owner_to_a_machine_that_never_returns() {
 
 #[test]
 fn an_environment_whose_executor_is_gone_is_rebuilt_rather_than_refused() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.lock_connections()
         .insert("second".into(), fleet_entry("second", "linux", 0, &[]).1);
     let mut request = fleet_residency_request(ResidencyHolder::Job {
@@ -2590,7 +2582,7 @@ fn an_environment_whose_executor_is_gone_is_rebuilt_rather_than_refused() {
 
 #[test]
 fn an_environment_waits_out_a_colocated_link_the_runner_is_restoring() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let mut request = fleet_residency_request(ResidencyHolder::Job {
         job_id: "bouncing".into(),
     });
@@ -2634,7 +2626,7 @@ fn an_environment_waits_out_a_colocated_link_the_runner_is_restoring() {
 
 #[test]
 fn a_job_home_on_a_departed_machine_is_not_read_as_occupancy() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.lock_connections()
         .extend([fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[])]);
     let holder = ResidencyHolder::Job {
@@ -2676,7 +2668,7 @@ async fn shared_publication_registration_allows_pending_retry_but_not_settled_mo
     let first = PublicationCoordination::new();
     let retry = PublicationCoordination::new();
     for publication in [&first, &retry] {
-        register_manual_check_publications(
+        register_check_publications_for_test(
             &db,
             "p".into(),
             vec![("pending".into(), publication.id().into())],
@@ -2694,7 +2686,7 @@ async fn shared_publication_registration_allows_pending_retry_but_not_settled_mo
         .unwrap();
     assert_eq!(registered, retry.id());
     for handle in ["receipt", "attached"] {
-        assert!(register_manual_check_publications(
+        assert!(register_check_publications_for_test(
             &db,
             "p".into(),
             vec![(handle.into(), retry.id().into())]
@@ -2707,7 +2699,7 @@ async fn shared_publication_registration_allows_pending_retry_but_not_settled_mo
         (), |row| row.text(0),
     ).await.unwrap();
     assert_eq!(bindings, vec!["attached-group", "receipt-group"]);
-    assert!(register_manual_check_publications(
+    assert!(register_check_publications_for_test(
         &db,
         "p".into(),
         vec![
@@ -2731,8 +2723,8 @@ async fn shared_publication_registration_allows_pending_retry_but_not_settled_mo
 
 const RESIDENT_SECRET: &str = "resident-Qa9Zm2Xp7Lr4";
 
-fn register_resident_secret(id: &str) -> crate::security::SecretGuard<'static> {
-    use crate::security::{registry, SecretCategory, SecretId, SecretMaterial};
+fn register_resident_secret(id: &str) -> cairn_core::security::SecretGuard<'static> {
+    use cairn_core::security::{registry, SecretCategory, SecretId, SecretMaterial};
     registry()
         .register(
             SecretId::new(id),
@@ -3034,7 +3026,7 @@ async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
     else {
         panic!("the cadence run is offered");
     };
-    let seats = |orch: &crate::orchestrator::Orchestrator| {
+    let seats = |orch: &cairn_core::internal::orchestrator::Orchestrator| {
         (
             orch.fleet.queue.with_entry(&entry_id, |entry| entry.seat()),
             orch.fleet
@@ -3396,7 +3388,7 @@ async fn claim_until_granted(
 }
 
 fn spawn_requested_check(
-    orch: &crate::orchestrator::Orchestrator,
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
     request_id: &str,
 ) -> tokio::task::JoinHandle<CoalescedDelivery> {
     let mut request = provenance_request();
@@ -3939,7 +3931,7 @@ async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
     request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
     let mut process = cache_batch_item(Vec::new());
     process.stream_id = "turn-checks:storage:check-0".into();
-    let board = crate::execution::checks::CheckStatusBoard::observed("storage", Arc::new(|_| {}));
+    let board = cairn_checks::board::CheckStatusBoard::observed("storage", Arc::new(|_| {}));
     let check = cairn_common::task::spawn({
         let orch = orch.clone();
         let board = board.clone();
@@ -4047,7 +4039,7 @@ async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
         ),
         "the only recordable delivery is an infrastructure storage failure"
     );
-    let result = crate::execution::checks::check_result_from_cell_outcome(
+    let result = cairn_core::execution::checks::failure::check_result_from_cell_outcome(
         delivered.outcome,
         &delivered.account,
         None,
@@ -4055,8 +4047,8 @@ async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
     assert!(
         matches!(
             result,
-            Err(crate::execution::checks::CheckExecutionFailure::Substrate(ref failure))
-                if failure.shape() == crate::execution::checks::SubstrateFailureShape::Storage
+            Err(cairn_checks::failure::CheckExecutionFailure::Substrate(ref failure))
+                if failure.shape() == cairn_checks::failure::SubstrateFailureShape::Storage
         ),
         "no reusable check result may be produced from the only delivery"
     );
@@ -4066,7 +4058,7 @@ async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
 
 #[tokio::test]
 async fn work_refused_a_model_s_room_waits_reports_the_refusal_and_places_when_it_returns() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let (sender, _colocated) = mpsc::unbounded_channel();
     pool.attach_executor(sender);
     let (generation, _remote) = residency_queue_attach(&pool, "remote");
@@ -4146,7 +4138,7 @@ async fn work_refused_a_model_s_room_waits_reports_the_refusal_and_places_when_i
 
 #[tokio::test]
 async fn unmeasured_work_waits_out_a_loading_model_and_places_once_it_is_healthy() {
-    let pool = crate::fleet::open_test_fleet();
+    let pool = cairn_core::internal::fleet::open_test_fleet();
     let (sender, _colocated) = mpsc::unbounded_channel();
     pool.attach_executor(sender);
     let (generation, _remote) = residency_queue_attach(&pool, "remote");
@@ -4220,7 +4212,7 @@ async fn unmeasured_work_waits_out_a_loading_model_and_places_once_it_is_healthy
 }
 
 fn windows_check_fleet() -> Fleet {
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     let mut connections = fleet.lock_connections();
     connections.extend([
         fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[]),
@@ -4303,7 +4295,7 @@ fn test_lease(
 
 #[test]
 fn a_leased_machine_admits_only_its_holders_non_check_work() {
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     let (id, entry) = fleet_entry("leased", "linux", 0, &[]);
     fleet.lock_connections().insert(id.clone(), entry);
     let decide = |request: &CellRequest| {
@@ -4367,10 +4359,10 @@ fn a_leased_machine_admits_only_its_holders_non_check_work() {
 #[tokio::test]
 async fn merge_revocation_spares_a_granted_fenced_command_attributed_to_the_filing_job() {
     use super::operator_act::{attribute_operator_act_request, operator_act_submission};
-    use crate::operator_requests::fenced_command::OperatorAct;
-    use crate::orchestrator::lifecycle::{revoke_for_resolution, RevokeRoots};
     use cairn_common::executor_protocol::ExecutorMessage;
     use cairn_common::requests::fenced_command_cell_request_id;
+    use cairn_core::internal::orchestrator::lifecycle::revoke_descendants_for_test;
+    use cairn_core::operator_requests::fenced_command::OperatorAct;
     use cairn_fleet::drain_projection::{admits, LeaseView};
     use cairn_fleet::leases::family_of;
     use cairn_fleet::testing::{claim_queued_entry, enqueue_request};
@@ -4427,17 +4419,15 @@ async fn merge_revocation_spares_a_granted_fenced_command_attributed_to_the_fili
     let (entry, _result) = enqueue_request(&orch.fleet, request);
     claim_queued_entry(&orch.fleet, &entry, &executor_id, generation);
 
-    let revocation = revoke_for_resolution(
+    let revoked = revoke_descendants_for_test(
         &orch,
         db,
         &["job".into()],
-        RevokeRoots::Descend,
-        crate::transitions::Resolution::Merged,
-        None,
+        cairn_core::transitions::Resolution::Merged,
     )
     .await
     .unwrap();
-    assert!(revocation.jobs.iter().any(|job| job == "job"));
+    assert!(revoked.iter().any(|job| job == "job"));
     assert!(!std::iter::from_fn(|| frames.try_recv().ok()).any(
         |frame| matches!(frame, ExecutorMessage::Cancel { request_id: cancelled, .. } if cancelled == request_id)
     ));
@@ -4455,9 +4445,9 @@ async fn merge_revocation_spares_a_granted_fenced_command_attributed_to_the_fili
 #[tokio::test]
 async fn a_leased_machine_admits_fenced_commands_from_thread_job_families() {
     use super::operator_act::{attribute_operator_act_request, operator_act_submission};
-    use crate::operator_requests::fenced_command::OperatorAct;
     use cairn_common::executor_protocol::PeerProtocol;
     use cairn_common::requests::FencedCommandAct;
+    use cairn_core::operator_requests::fenced_command::OperatorAct;
     use cairn_fleet::leases::{family_of, holder_runs};
 
     let db = cairn_core_base::storage::migrated_test_db("thread-act-lease.db").await;
@@ -4479,7 +4469,7 @@ async fn a_leased_machine_admits_fenced_commands_from_thread_job_families() {
     .await
     .unwrap();
 
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     let (id, mut entry) = fleet_entry("leased", "macos", 0, &[]);
     entry.colocated = true;
     fleet.lock_connections().insert(id.clone(), entry);
@@ -4570,7 +4560,7 @@ async fn a_leased_machine_admits_fenced_commands_from_thread_job_families() {
 
 #[test]
 fn a_lease_is_quiet_only_on_reports_made_after_its_hold() {
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     let view = |baseline| cairn_fleet::drain_projection::LeaseView {
         lease: test_lease("l1", "quiet-box", "holder-job"),
         family: ["holder-job".to_string()].into_iter().collect(),
@@ -4615,7 +4605,7 @@ fn a_lease_is_quiet_only_on_reports_made_after_its_hold() {
 #[test]
 fn a_holders_running_check_keeps_its_lease_from_quiet() {
     use cairn_common::wire_vocabulary::CellPriority;
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     let view = cairn_fleet::drain_projection::LeaseView {
         lease: test_lease("l1", "busy-box", "holder-job"),
         family: ["holder-job".to_string()].into_iter().collect(),
@@ -4664,7 +4654,7 @@ fn a_holders_running_check_keeps_its_lease_from_quiet() {
 #[test]
 fn holder_work_admitted_before_the_deadline_renews_a_lease_ticked_after_it() {
     use cairn_fleet::leases::{expiry_step, ExpiryStep};
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     let mut lease = test_lease("l1", "edge-box", "holder-job");
     lease.renewed_at_ms = 1_000;
     lease.expires_at_ms = 10_000;
@@ -4787,7 +4777,7 @@ fn main_check_capacity_defers_when_every_candidate_is_leased_or_operator_drained
 
 #[test]
 fn executor_pins_use_enrolled_names_and_remember_advertised_labels() {
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     fleet.declare_enrolled_remote("halo-id", "bginf-halo", "linux", "x86_64");
     fleet.declare_enrolled_remote("bbs-id", "bbs", "linux", "x86_64");
     let (_, mut entry) = fleet_entry("halo-id", "linux", 0, &[]);
@@ -5081,11 +5071,12 @@ async fn a_guess_does_not_send_a_job_back_to_the_machine_that_refused_its_home()
         );
         let (_holder_generation, _holder) = residency_queue_attach(&orch.fleet, "b-holder");
 
-        let holder_on = |executor_id: &str| crate::node_scratch::holders::ScratchHolder {
-            process: format!("terminal on {executor_id}"),
-            executor_id: executor_id.into(),
-            job_id: "thread".into(),
-        };
+        let holder_on =
+            |executor_id: &str| cairn_core::internal::node_scratch::holders::ScratchHolder {
+                process: format!("terminal on {executor_id}"),
+                executor_id: executor_id.into(),
+                job_id: "thread".into(),
+            };
         let machines = vec![
             ("a-broken".to_string(), vec![holder_on("a-broken")]),
             ("b-holder".to_string(), vec![holder_on("b-holder")]),
@@ -5099,15 +5090,16 @@ async fn a_guess_does_not_send_a_job_back_to_the_machine_that_refused_its_home()
             orch.fleet
                 .scratch_holder_can_take(executor_id, &request.holder)
         };
-        let chosen =
-            crate::node_scratch::holders::affinity_among(&machines, can_take, price, None, name)
-                .unwrap();
+        let chosen = cairn_core::internal::node_scratch::holders::affinity_among(
+            &machines, can_take, price, None, name,
+        )
+        .unwrap();
         assert_eq!(
             chosen.executor_id.as_deref(),
             Some("b-holder"),
             "the warmer machine refused this job's home, so the guess passes it over"
         );
-        let chosen = crate::node_scratch::holders::affinity_among(
+        let chosen = cairn_core::internal::node_scratch::holders::affinity_among(
             &machines[..1],
             can_take,
             price,
@@ -5136,7 +5128,7 @@ async fn residency_queue_claim_then_route_persistence_failure_has_no_object_auth
             let mut orch = test_orchestrator(temp.path()).await;
             let route_parent = temp.path().join("route-parent");
             let route_path = route_parent.join("routes.json");
-            orch.replace_fleet_for_test(Fleet::with_residency_route_path(route_path));
+            orch.replace_fleet_for_test(routed_fleet(route_path));
             let repository_path = temp.path().join("repository");
             std::fs::create_dir_all(&repository_path).unwrap();
             orch.db.local.execute_script(format!(
@@ -5195,13 +5187,13 @@ async fn residency_queue_claim_then_route_persistence_failure_has_no_object_auth
 
 #[tokio::test]
 async fn resolved_environment_retries_after_response_guard_and_resident_exit() {
-    use crate::execution::teardown::{
-        reconcile_resolved_resources, release_settled_job_environments,
-    };
-    use crate::issues::status::SettlementOutcome;
     use cairn_common::executor_protocol::{
         ResidentProcess, ResidentProcessKind, ResidentProcessStatus,
     };
+    use cairn_core::execution::teardown::{
+        reconcile_resolved_resources, release_settled_job_environments,
+    };
+    use cairn_core::issues::status::SettlementOutcome;
     residency_queue_scenario(async {
         let temp = tempfile::tempdir().unwrap();
         let orch = test_orchestrator(temp.path()).await;
@@ -5216,14 +5208,14 @@ async fn resolved_environment_retries_after_response_guard_and_resident_exit() {
                VALUES('response','p','job','exited',1,1);"
         ).await.unwrap();
         orch.db.local.write(|conn| Box::pin(async move {
-            crate::execution::resolution_cleanups::record_acquisition(
-                conn, "i", crate::transitions::Resolution::Merged,
+            cairn_core::execution::resolution_cleanups::record_acquisition_for_test(
+                conn, "i", cairn_core::transitions::Resolution::Merged,
             ).await
         })).await.unwrap();
         let (generation, mut remote) = residency_queue_attach(&orch.fleet, "remote");
         let mut cell = residency_grant_on_remote(&orch, &mut remote, generation, "job").await;
         let holder = cell.residency.as_ref().unwrap().holder.clone();
-        orch.resolution_responses.lock().unwrap().insert("response".into(), Some(crate::transitions::Resolution::Merged));
+        orch.resolution_responses.lock().unwrap().insert("response".into(), Some(cairn_core::transitions::Resolution::Merged));
         let pending = release_settled_job_environments(&orch, &orch.db.local, &["job".into()], "cairn://").await;
         assert_eq!(pending[0].outcome, SettlementOutcome::CleanupPending);
         assert!(pending[0].diagnostic.as_deref().unwrap().contains("response transport"));
@@ -5281,7 +5273,7 @@ async fn resolved_environment_retries_after_response_guard_and_resident_exit() {
 
 #[test]
 fn shared_settlement_prefix_is_acknowledged_without_opening_warming_admission() {
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     fleet.hydrate_host_memory_groups(std::collections::BTreeMap::from([(
         "host".into(),
         cairn_config::fleet::HostMemoryGroup {
@@ -5416,7 +5408,7 @@ mod run_batch_stop {
 
     #[tokio::test]
     async fn an_orderly_stop_withholds_cancel_from_a_remote_run_batch_a_durable_row_claims() {
-        let fleet = crate::fleet::open_test_fleet();
+        let fleet = cairn_core::internal::fleet::open_test_fleet();
         let hooks = FleetHooks(&fleet);
         let Granted {
             guard, mut machine, ..
@@ -5434,7 +5426,7 @@ mod run_batch_stop {
 
     #[tokio::test]
     async fn a_caller_that_goes_away_still_cancels_a_held_run_batch() {
-        let fleet = crate::fleet::open_test_fleet();
+        let fleet = cairn_core::internal::fleet::open_test_fleet();
         let hooks = FleetHooks(&fleet);
         let Granted {
             guard, mut machine, ..
@@ -5447,7 +5439,7 @@ mod run_batch_stop {
 
     #[tokio::test]
     async fn an_orderly_stop_cancels_a_remote_run_batch_nothing_claims() {
-        let fleet = crate::fleet::open_test_fleet();
+        let fleet = cairn_core::internal::fleet::open_test_fleet();
         let hooks = FleetHooks(&fleet);
         let Granted {
             guard, mut machine, ..
@@ -5459,7 +5451,7 @@ mod run_batch_stop {
 
     #[tokio::test]
     async fn an_orderly_stop_cancels_a_colocated_run_batch_even_when_held() {
-        let fleet = crate::fleet::open_test_fleet();
+        let fleet = cairn_core::internal::fleet::open_test_fleet();
         let hooks = FleetHooks(&fleet);
         let Granted {
             guard, mut machine, ..
@@ -5472,7 +5464,7 @@ mod run_batch_stop {
 
     #[tokio::test]
     async fn a_hold_whose_row_was_never_written_cancels_the_batch_the_stop_kept() {
-        let fleet = crate::fleet::open_test_fleet();
+        let fleet = cairn_core::internal::fleet::open_test_fleet();
         let hooks = FleetHooks(&fleet);
         let Granted {
             guard, mut machine, ..
@@ -5487,7 +5479,7 @@ mod run_batch_stop {
 
     #[tokio::test]
     async fn a_hold_dropped_after_the_stop_began_still_counts() {
-        let fleet = crate::fleet::open_test_fleet();
+        let fleet = cairn_core::internal::fleet::open_test_fleet();
         let hooks = FleetHooks(&fleet);
         let Granted {
             guard, mut machine, ..
@@ -5505,7 +5497,7 @@ mod run_batch_stop {
 async fn capacity_policy_waits_for_current_revision_after_resize_and_reconnect() {
     use cairn_common::executor_protocol::WorkPolicyStatus;
 
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = cairn_core::internal::fleet::open_test_fleet();
     let (id, entry) = fleet_entry_at("policy-host", "linux", 0, &[], 1);
     let advertisement = (*entry.advertisement).clone();
     let total = advertisement.capabilities.logical_cores as u32;
@@ -5594,8 +5586,8 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
         "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n",
     )
     .unwrap();
-    crate::config::trust_for_test(project.path(), "project");
-    let declared = crate::runs::batches::sandbox_policy::DeclaredChecks::read(project.path());
+    cairn_core::config::trust_for_test(project.path(), "project");
+    let declared = cairn_core::runs::batches::sandbox_policy::DeclaredChecks::read(project.path());
     let check = "bun run test:rust src-tauri/os/cairn-core/tests/main/node_scratch_acceptance.rs";
     let shell = |command: &str, args: Vec<String>| {
         (
@@ -5692,8 +5684,8 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
         "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n",
     )
     .unwrap();
-    crate::config::trust_for_test(project.path(), "project");
-    let declared = crate::runs::batches::sandbox_policy::DeclaredChecks::read(project.path());
+    cairn_core::config::trust_for_test(project.path(), "project");
+    let declared = cairn_core::runs::batches::sandbox_policy::DeclaredChecks::read(project.path());
     let serialize = |mode| {
         serialize_process_batch(
             ResolvedRunBatch {

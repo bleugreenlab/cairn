@@ -1,14 +1,14 @@
 use super::*;
-use crate::agent_process::process::RunHandle;
-use crate::authorization::permission::testing::{
+use cairn_common::executor_protocol::SandboxDenial;
+use cairn_common::executor_protocol::{CrossingAccess, CrossingRerun};
+use cairn_core::authorization::permission::testing::{
     desktop_approval, seed_allow_all_permission, test_orchestrator,
 };
-use crate::authorization::permission::{
+use cairn_core::authorization::permission::{
     resolve_permission_request, test_hooks, AnswerSurface, PermissionAnswer, PermissionDecision,
     PermissionScope,
 };
-use cairn_common::executor_protocol::SandboxDenial;
-use cairn_common::executor_protocol::{CrossingAccess, CrossingRerun};
+use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core_base::storage::RowExt;
 
 const RUN: &str = "run-1";
@@ -25,6 +25,7 @@ async fn fence_orchestrator(with_process: bool) -> Orchestrator {
 
 async fn fence_orchestrator_for(with_process: bool, payload: serde_json::Value) -> Orchestrator {
     let orch = test_orchestrator().await;
+    crate::unit_defaults(&orch);
     seed_allow_all_permission(&orch).await;
     orch.db
         .local
@@ -252,7 +253,7 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
         Some("gh pr view".into()),
         Some("gh pr view".into()),
     ];
-    crate::runs::batches::settlement::append_executor_withheld_logins(
+    cairn_core::runs::batches::settlement::append_executor_withheld_logins(
         &orch,
         "executor-1",
         &typed,
@@ -264,13 +265,14 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
     assert_eq!(items[2].exit_code, Some(17));
     assert_eq!(items[3].body, legacy);
     let legacy_offer =
-        crate::authorization::fence::withheld_login_offer(&orch, "executor-1", "gh pr view");
+        cairn_core::authorization::fence::withheld_login_offer(&orch, "executor-1", "gh pr view");
     assert_eq!(items[4].body, format!("{legacy_note}\n\n{legacy_offer}"));
     let item = &items[1];
     assert!(item.succeeded);
     assert_eq!(item.exit_code, Some(0));
     assert!(item.body.starts_with(raw));
-    let offer = crate::authorization::fence::withheld_login_offer(&orch, "executor-1", command);
+    let offer =
+        cairn_core::authorization::fence::withheld_login_offer(&orch, "executor-1", command);
     assert_eq!(item.body, format!("{raw}\n\n{refusal}\n\n{offer}"));
     assert!(item.body.contains("read your node's PR artifact"));
     assert!(offer.contains("not available here:"));

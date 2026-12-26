@@ -1,8 +1,8 @@
 use super::*;
-use crate::execution::teardown::{release_settled_job_environments, settle_issue_resources};
-use crate::issues::status::{SettlementOutcome, SettlementResource};
-use crate::runs::batches::{detached, BatchControl};
-use crate::transitions::Resolution;
+use cairn_core::execution::teardown::{release_settled_job_environments, settle_issue_resources};
+use cairn_core::issues::status::{SettlementOutcome, SettlementResource};
+use cairn_core::runs::batches::{detached, BatchControl};
+use cairn_core::transitions::Resolution;
 
 async fn resolved_issue(orch: &Orchestrator, jobs: &[&str]) {
     let db = &orch.db.local;

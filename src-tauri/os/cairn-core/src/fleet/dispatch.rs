@@ -32,7 +32,8 @@ use cairn_platform::stack::off_frame;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-pub(super) fn scrub_cell_outcome(outcome: &mut CellOutcome) {
+#[doc(hidden)]
+pub fn scrub_cell_outcome(outcome: &mut CellOutcome) {
     use crate::security::{Crossing, DetectionReport, Sanitizer};
 
     let mut sanitizer = Sanitizer::exact();

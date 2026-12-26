@@ -86,7 +86,8 @@ impl DrainProjectionFleetExt for Fleet {
     }
 }
 
-pub(crate) trait DrainProjectionFleetInternal {
+#[doc(hidden)]
+pub trait DrainProjectionFleetInternal {
     #[cfg(any(test, feature = "test-utils"))]
     fn send_new_admission(
         &self,

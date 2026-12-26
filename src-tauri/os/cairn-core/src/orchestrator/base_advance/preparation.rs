@@ -498,10 +498,10 @@ pub enum BusyReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseConflict {
-    pub(crate) branch: String,
+    pub branch: String,
     #[doc(hidden)]
     pub head: String,
-    pub(crate) base_branch: String,
+    pub base_branch: String,
     #[doc(hidden)]
     pub base_commit: String,
     #[doc(hidden)]

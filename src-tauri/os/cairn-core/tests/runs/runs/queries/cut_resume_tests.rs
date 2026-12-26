@@ -1,4 +1,4 @@
-use super::restart_resume_tests::{
+use cairn_core::runs::queries::restart_resume_tests::{
     host, launched_turns, ledger, seed_delivery_node_job, seed_idle_delivery_builder,
     seed_node_job, seed_turn, status, tick, BOOT_AT,
 };
@@ -118,6 +118,7 @@ async fn cut_turns_at_head(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clean_idle_delivery_head_is_no_cut_while_a_cut_delivery_builder_is_resumed() {
     let (orch, db, _prompts, _backend) = host("cut-resume-idle-delivery").await;
+    crate::unit_defaults(&orch);
     seed_idle_delivery_builder(&db, "j-clean", 1).await;
     for (number, job, end_reason) in [
         (2, "j-crash", "crash"),
@@ -172,6 +173,7 @@ async fn a_clean_idle_delivery_head_is_no_cut_while_a_cut_delivery_builder_is_re
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crashed_node_is_resumed_by_the_ledger_after_its_grace_and_never_by_advancement() {
     let (orch, db, prompts, _backend) = host("cut-resume-crash").await;
+    crate::unit_defaults(&orch);
     seed_node_job(&db, "j", 1, "active").await;
     seed_turn(
         &db,
@@ -230,6 +232,7 @@ async fn a_crashed_node_is_resumed_by_the_ledger_after_its_grace_and_never_by_ad
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_cut_relaunches_give_the_episode_up_and_tell_the_operator_once() {
     let (orch, db, prompts, _backend) = host("cut-resume-chain").await;
+    crate::unit_defaults(&orch);
     seed_node_job(&db, "j", 1, "active").await;
     let turns = ["t1", "t2", "t3", "t4"];
     for (seq, turn) in turns.iter().enumerate() {
@@ -285,6 +288,7 @@ async fn three_cut_relaunches_give_the_episode_up_and_tell_the_operator_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_provider_holds_the_cut_without_charging_it() {
     let (orch, db, prompts, _backend) = host("cut-resume-unreachable").await;
+    crate::unit_defaults(&orch);
     seed_node_job(&db, "j", 1, "active").await;
     seed_turn(
         &db,
@@ -344,6 +348,7 @@ async fn an_unreachable_provider_holds_the_cut_without_charging_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refusals_count_across_the_cuts_of_one_episode() {
     let (orch, db, prompts, _backend) = host("cut-resume-episode-refusals").await;
+    crate::unit_defaults(&orch);
     seed_node_job(&db, "j", 1, "active").await;
     for (seq, turn) in [(1, "t1"), (2, "t2")] {
         seed_turn(
@@ -383,6 +388,7 @@ async fn refusals_count_across_the_cuts_of_one_episode() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_outage_after_a_refusal_does_not_spend_the_window() {
     let (orch, db, _prompts, _backend) = host("cut-resume-frozen-clock").await;
+    crate::unit_defaults(&orch);
     seed_node_job(&db, "j", 1, "active").await;
     seed_turn(
         &db,
@@ -406,29 +412,37 @@ async fn an_outage_after_a_refusal_does_not_spend_the_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outage_holds_release_on_the_providers_answer_not_on_an_account_change() {
     let (orch, db, prompts, _backend) = host("cut-resume-outage-probe").await;
+    crate::unit_defaults(&orch);
     seed_unreachable_cut(&db, "j1", 1).await;
     seed_unreachable_cut(&db, "j2", 2).await;
     let pass = tick(&orch, BOOT_AT).await;
     assert_eq!(pass.held, 2, "{pass:?}");
 
     assert_eq!(
-        crate::orchestrator::wakes::release_holds_on_supply_change(&orch, BOOT_AT + 1).await,
+        cairn_core::internal::orchestrator::wakes::release_holds_on_supply_change(
+            &orch,
+            BOOT_AT + 1
+        )
+        .await,
         0,
         "credentials do not say the provider answers"
     );
-    let mut holds: Vec<_> = crate::orchestrator::wakes::load_active_provider_limit_holds(&db)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|hold| hold.is_provider_outage())
-        .collect();
+    let mut holds: Vec<_> =
+        cairn_core::internal::orchestrator::wakes::load_active_provider_limit_holds(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|hold| hold.is_provider_outage())
+            .collect();
     assert_eq!(holds.len(), 2);
     holds.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-    let due = BOOT_AT + crate::orchestrator::wakes::SUPPLY_RECHECK_SECS + 1;
+    let due = BOOT_AT + cairn_core::internal::orchestrator::wakes::SUPPLY_RECHECK_SECS + 1;
     assert!(
-        !crate::orchestrator::wakes::resolve_provider_limit_hold(&orch, &holds[1], due)
-            .await
-            .unwrap(),
+        !cairn_core::internal::orchestrator::wakes::resolve_provider_limit_hold(
+            &orch, &holds[1], due
+        )
+        .await
+        .unwrap(),
         "only the oldest hold probes"
     );
 
@@ -451,7 +465,11 @@ async fn outage_holds_release_on_the_providers_answer_not_on_an_account_change()
     .await
     .unwrap();
     assert_eq!(
-        crate::orchestrator::wakes::release_answered_outage_holds(&orch, BOOT_AT + 10).await,
+        cairn_core::internal::orchestrator::wakes::release_answered_outage_holds(
+            &orch,
+            BOOT_AT + 10
+        )
+        .await,
         2
     );
     for _ in 0..200 {
@@ -470,6 +488,7 @@ async fn only_a_lease_the_watchdog_sweep_owns_keeps_a_cut_from_the_ledger() {
         ("provider_silence_already_terminal_reconciled", false),
     ] {
         let (orch, db, _prompts, _backend) = host(&format!("cut-resume-lease-{owed}")).await;
+        crate::unit_defaults(&orch);
         seed_node_job(&db, "j", 1, "active").await;
         seed_turn(
             &db,
@@ -500,6 +519,7 @@ async fn only_a_lease_the_watchdog_sweep_owns_keeps_a_cut_from_the_ledger() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unowned_active_runs_block_cut_resume_selection_and_locked_recheck() {
     let (orch, db, prompts, _backend) = host("cut-unowned-active-run").await;
+    crate::unit_defaults(&orch);
     seed_node_job(&db, "j", 1, "active").await;
     seed_turn(
         &db,
@@ -535,10 +555,12 @@ async fn unowned_active_runs_block_cut_resume_selection_and_locked_recheck() {
 
         let (orch, owed) = (orch.clone(), selected[0].clone());
         assert!(matches!(
-            tokio::task::spawn_blocking(move || super::attend_owed_resume(&orch, &owed, BOOT_AT))
-                .await
-                .unwrap()
-                .unwrap(),
+            tokio::task::spawn_blocking(move || super::attend_owed_resume_for_test(
+                &orch, &owed, BOOT_AT
+            ))
+            .await
+            .unwrap()
+            .unwrap(),
             super::Attended::Skipped
         ));
         assert!(ledger(&db, "cut").await.is_empty(), "{active}");

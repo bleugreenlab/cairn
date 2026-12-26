@@ -135,7 +135,8 @@ impl ModelsFleetExt for Fleet {
     }
 }
 
-pub(crate) trait ModelsFleetInternal {
+#[doc(hidden)]
+pub trait ModelsFleetInternal {
     fn note_room_refusal(&self, machines: impl IntoIterator<Item = String>);
     fn set_model_residents(&self, by_machine: HashMap<String, Vec<MachineModelResident>>);
 }

@@ -502,7 +502,8 @@ pub async fn sweep_unresumed_in(
     Ok(sweep)
 }
 
-pub(crate) async fn sweep_unresumed_children(orch: &Orchestrator) -> UnresumedSweep {
+#[doc(hidden)]
+pub async fn sweep_unresumed_children(orch: &Orchestrator) -> UnresumedSweep {
     let sweep = match sweep_unresumed_in(&orch.db.local, &orch.claimed_launch_job_ids()).await {
         Ok(sweep) => sweep,
         Err(error) => {
@@ -535,7 +536,8 @@ pub(crate) async fn sweep_unresumed_children(orch: &Orchestrator) -> UnresumedSw
     sweep
 }
 
-pub(crate) async fn render_unresumed_push_body(
+#[doc(hidden)]
+pub async fn render_unresumed_push_body(
     orch: &Orchestrator,
     recipient_job_id: &str,
     node_uri: &str,

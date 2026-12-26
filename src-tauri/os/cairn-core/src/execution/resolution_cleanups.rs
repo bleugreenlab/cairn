@@ -72,6 +72,16 @@ pub async fn record_issue(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn record_acquisition_for_test(
+    conn: &TrackedConnection,
+    issue_id: &str,
+    resolution: Resolution,
+) -> DbResult<()> {
+    record_acquisition(conn, issue_id, resolution).await
+}
+
 pub(crate) async fn record_acquisition(
     conn: &TrackedConnection,
     issue_id: &str,

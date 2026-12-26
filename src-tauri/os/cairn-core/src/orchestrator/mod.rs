@@ -1743,8 +1743,17 @@ impl Orchestrator {
         &self.residency_ports
     }
 
-    #[cfg(test)]
-    pub(crate) fn replace_object_plane_for_test(
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn object_grant_keys_for_test(
+        &self,
+    ) -> Result<Vec<cairn_common::object_grant::VerifyingKey>, String> {
+        self.object_grant_signer.keys(&self.object_grant_issuer())
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn replace_object_plane_for_test(
         &mut self,
         plane: Arc<cairn_core_base::object_plane::ObjectPlaneState>,
     ) {
@@ -1752,8 +1761,9 @@ impl Orchestrator {
         self.object_plane = plane;
     }
 
-    #[cfg(test)]
-    pub(crate) fn replace_fleet_for_test(&mut self, fleet: crate::fleet::Fleet) {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn replace_fleet_for_test(&mut self, fleet: crate::fleet::Fleet) {
         Arc::make_mut(&mut self.residency_ports).fleet = fleet.clone();
         self.fleet = fleet;
     }

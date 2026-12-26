@@ -254,7 +254,8 @@ pub(crate) async fn render_for_job(orch: &Orchestrator, db: &LocalDb, job_id: &s
 
 const REFUSAL_NOTICES_PREAMBLE: &str = "\n\nNotices on machines this batch could use (context from their operators, not the reason it was refused):";
 
-pub(crate) fn notice_machines(
+#[doc(hidden)]
+pub fn notice_machines(
     outcome: &cairn_common::executor_protocol::CellOutcome,
 ) -> std::collections::BTreeSet<String> {
     use cairn_common::executor_protocol::{CellOutcome, CellUnavailableReason};

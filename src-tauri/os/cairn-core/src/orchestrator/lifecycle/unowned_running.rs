@@ -18,7 +18,8 @@ pub(crate) const CONTINUATION_BUDGET: u32 = 3;
 
 const OWED_MARGIN_SECS: i64 = 30;
 
-pub(crate) const UNOWNED_OWED_SECS: i64 =
+#[doc(hidden)]
+pub const UNOWNED_OWED_SECS: i64 =
     UNOWNED_GRACE_SECS + crate::orchestrator::PROCESS_SWEEP_INTERVAL_SECS as i64 + OWED_MARGIN_SECS;
 
 #[doc(hidden)]
@@ -179,7 +180,8 @@ fn unowned_push_key(node_uri: &str) -> String {
     cairn_uri::canonicalize_uri_identity(&format!("{CHILD_UNOWNED_PUSH_PREFIX}:{node_uri}"))
 }
 
-pub(crate) const CANDIDATE_SQL: &str = concat!(
+#[doc(hidden)]
+pub const CANDIDATE_SQL: &str = concat!(
     "SELECT j.id, j.current_session_id, i.id, p.key, i.number, e.seq,
             j.uri_segment, j.parent_job_id IS NULL
               AND (i.parent_issue_id IS NOT NULL OR i.parent_thread_id IS NOT NULL)
@@ -381,7 +383,7 @@ async fn withdraw_settled(db: &LocalDb, reported: &HashSet<String>) -> Result<us
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct UnownedSweep {
-    pub(crate) rederived: Vec<String>,
+    pub rederived: Vec<String>,
     #[doc(hidden)]
     pub reported: Vec<(String, Vec<String>)>,
     pub(crate) withdrawn: usize,

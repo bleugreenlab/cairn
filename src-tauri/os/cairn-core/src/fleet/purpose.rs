@@ -19,7 +19,8 @@ pub(super) fn record_check_interruptions<'a>(
     Box::pin(crate::execution::checks_main::record_adoption_interruptions(db, claim, checks))
 }
 
-pub(crate) trait PurposeFleetInternal2 {
+#[doc(hidden)]
+pub trait PurposeFleetInternal2 {
     fn attach_purpose_debt_journal(&self, db: Arc<LocalDb>);
 }
 

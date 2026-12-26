@@ -192,8 +192,10 @@ pub struct RestartResumeSummary {
 
 #[doc(hidden)]
 pub const RESTART_RESUME_RETRY_SECS: i64 = crate::orchestrator::PROCESS_SWEEP_INTERVAL_SECS as i64;
-pub(crate) const RESTART_RESUME_WINDOW_SECS: i64 = 600;
-pub(crate) const RESTART_RESUME_MAX_ATTEMPTS: i64 = 10;
+#[doc(hidden)]
+pub const RESTART_RESUME_WINDOW_SECS: i64 = 600;
+#[doc(hidden)]
+pub const RESTART_RESUME_MAX_ATTEMPTS: i64 = 10;
 
 use cairn_db::storage::cut_resume_ledger::{self, Transition, OUTAGE_HELD};
 pub(crate) use cairn_db::storage::cut_resume_ledger::{
@@ -440,15 +442,17 @@ fn warm_or_resting(
 const REFUSED_LINKS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OwedResume {
-    pub(crate) job_id: String,
-    pub(crate) head_turn_id: String,
-    pub(crate) cut: CutTurn,
+#[doc(hidden)]
+pub struct OwedResume {
+    pub job_id: String,
+    pub head_turn_id: String,
+    pub cut: CutTurn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CutTurn {
-    pub(crate) id: String,
+#[doc(hidden)]
+pub struct CutTurn {
+    pub id: String,
     pub(crate) session_id: String,
     pub(crate) ledger_run_id: String,
     pub(crate) ended_at: i64,
@@ -458,7 +462,8 @@ pub(crate) struct CutTurn {
 // WHY: this runs every 30 seconds for the life of the host. The statuses are the ones
 // OWED_RESTING_SQL admits, named first so the read seeks unresolved jobs, and the cut heads are
 // materialized so the resting test, which walks a job's runs and turns, runs only for those.
-static OWED_RESUMES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+#[doc(hidden)]
+pub static OWED_RESUMES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     use cairn_core_base::jobs::queries::JOB_HEAD_JOIN_SQL;
     format!(
         "WITH cut_heads AS MATERIALIZED (
@@ -480,7 +485,8 @@ static OWED_RESUMES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(
     )
 });
 
-fn select_owed_resumes(
+#[doc(hidden)]
+pub fn select_owed_resumes(
     orch: &crate::orchestrator::Orchestrator,
 ) -> Result<Vec<OwedResume>, String> {
     use cairn_core_base::storage::RowExt as _;
@@ -565,7 +571,8 @@ async fn cut_turn_behind_refusals(
     Ok(None)
 }
 
-async fn cut_turn(
+#[doc(hidden)]
+pub async fn cut_turn(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     turn_id: &str,
@@ -596,16 +603,17 @@ async fn cut_turn(
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ResumeLedger {
-    pub(crate) attempts: i64,
-    pub(crate) first_attempt_at: Option<i64>,
-    pub(crate) window_from: Option<i64>,
-    pub(crate) last_attempt_at: Option<i64>,
-    pub(crate) outage_held: Option<String>,
-    pub(crate) last_refusal: Option<String>,
-    pub(crate) legacy_attempt: bool,
-    pub(crate) given_up: Option<GivenUp>,
-    pub(crate) refusal_secs: i64,
+#[doc(hidden)]
+pub struct ResumeLedger {
+    pub attempts: i64,
+    pub first_attempt_at: Option<i64>,
+    pub window_from: Option<i64>,
+    pub last_attempt_at: Option<i64>,
+    pub outage_held: Option<String>,
+    pub last_refusal: Option<String>,
+    pub legacy_attempt: bool,
+    pub given_up: Option<GivenUp>,
+    pub refusal_secs: i64,
     pub(crate) carried_attempts: i64,
 }
 
@@ -627,13 +635,15 @@ impl ResumeLedger {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GivenUp {
-    pub(crate) reason: String,
-    pub(crate) permanent: bool,
+#[doc(hidden)]
+pub struct GivenUp {
+    pub reason: String,
+    pub permanent: bool,
     pub(crate) at: i64,
 }
 
-pub(crate) async fn resume_ledger(
+#[doc(hidden)]
+pub async fn resume_ledger(
     db: &cairn_core_base::storage::LocalDb,
     turn_id: &str,
 ) -> Result<ResumeLedger, String> {
@@ -710,7 +720,8 @@ pub(crate) async fn resume_ledger_if_ready(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Attended {
+#[doc(hidden)]
+pub enum Attended {
     NotDue,
     Admitted,
     Skipped,
@@ -745,6 +756,16 @@ fn bound_spent_reason(ledger: &ResumeLedger, now: i64) -> Option<String> {
     } else {
         None
     }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn attend_owed_resume_for_test(
+    orch: &crate::orchestrator::Orchestrator,
+    owed: &OwedResume,
+    now: i64,
+) -> Result<Attended, String> {
+    attend_owed_resume(orch, owed, now)
 }
 
 fn attend_owed_resume(
@@ -1259,6 +1280,17 @@ fn ledger_event(
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn insert_ledger_event_for_test(
+    orch: &crate::orchestrator::Orchestrator,
+    cut: &CutTurn,
+    transition: Transition,
+    now: i64,
+) -> Result<(), String> {
+    insert_ledger_event(orch, cut, transition, now)
+}
+
 fn insert_ledger_event(
     orch: &crate::orchestrator::Orchestrator,
     cut: &CutTurn,
@@ -1450,9 +1482,11 @@ fn deliver_give_up(
     Ok(())
 }
 
-type UntoldGiveUp = (String, String, String, String, Option<String>);
+#[doc(hidden)]
+pub type UntoldGiveUp = (String, String, String, String, Option<String>);
 
-pub(crate) async fn untold_give_ups(
+#[doc(hidden)]
+pub async fn untold_give_ups(
     db: &cairn_core_base::storage::LocalDb,
 ) -> Result<Vec<UntoldGiveUp>, String> {
     use cairn_core_base::storage::RowExt as _;
@@ -1612,7 +1646,8 @@ pub(crate) static RUNNING_WITH_NOTHING_BEHIND_SQL: std::sync::LazyLock<String> =
         )
     });
 
-pub(crate) async fn jobs_running_with_nothing_behind(
+#[doc(hidden)]
+pub async fn jobs_running_with_nothing_behind(
     db: &cairn_core_base::storage::LocalDb,
     ended_before: i64,
 ) -> Result<Vec<(String, Option<String>)>, String> {
@@ -1699,7 +1734,3 @@ fn settle_stranded_thread_tasks(
 #[cfg(any(test, feature = "test-utils"))]
 #[path = "restart_resume_tests.rs"]
 pub mod restart_resume_tests;
-
-#[cfg(test)]
-#[path = "cut_resume_tests.rs"]
-mod cut_resume_tests;

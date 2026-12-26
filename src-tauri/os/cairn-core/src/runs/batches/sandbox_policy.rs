@@ -145,8 +145,9 @@ impl DeclaredChecks {
         Self { checks, scripts }
     }
 
-    #[cfg(test)]
-    pub(crate) fn read(source: &std::path::Path) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn read(source: &std::path::Path) -> Self {
         Self {
             checks: crate::config::project_settings::load_checks(
                 &crate::config::project_source::ProjectConfigSource::InTree { checkout: source },

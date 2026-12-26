@@ -12062,6 +12062,11 @@ pub struct LearnedResourceEstimate {
 /// longer be repeated. The rule and its cache file stay on that machine, and the
 /// manifests, digests and uploads it sends keep their form. An older executor may
 /// still miss a same-size rewrite within one clock tick, as it did before.
+///
+/// The fleet and runs test binaries reach runner-side placement, lease, residency
+/// and run-batch declarations with wider Rust visibility, and their fixture hooks
+/// are compiled only for tests or the test-utils feature. No frame, field or
+/// default a runner sends or reads differs, so an older executor sees nothing new.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]
