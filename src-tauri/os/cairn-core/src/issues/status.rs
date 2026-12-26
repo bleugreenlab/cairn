@@ -967,12 +967,13 @@ async fn issue_uri_of(db: &LocalDb, issue_id: &str) -> String {
 }
 
 async fn settle_measures(orch: &Orchestrator, resolution: Resolution, issue_uri: &str) {
-    if resolution == Resolution::Merged {
-        crate::orchestrator::wakes::metrics::wake_scheduler();
-    } else if let Err(error) =
-        crate::orchestrator::wakes::measures::settle_closed_issue(orch, issue_uri).await
-    {
-        log::warn!("Could not settle pending measurements for {issue_uri}: {error}");
+    crate::orchestrator::wakes::metrics::wake_scheduler();
+    if resolution != Resolution::Merged {
+        if let Err(error) =
+            crate::orchestrator::wakes::measures::settle_closed_issue(orch, issue_uri).await
+        {
+            log::warn!("Could not settle pending measurements for {issue_uri}: {error}");
+        }
     }
 }
 

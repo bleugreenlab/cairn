@@ -6033,3 +6033,271 @@ async fn scratch_resource_reads_synced_bytes_without_opening_or_scheduling() {
         "{reopened}"
     );
 }
+
+#[tokio::test]
+async fn live_wake_writes_wait_latch_deliver_and_cancel_across_reopen() {
+    use cairn_core::internal::orchestrator::wakes::{
+        self, live, measures, Containment, RunnerBoot,
+    };
+    use serde_json::json;
+
+    use cairn_core_base::storage::RowExt;
+
+    const LANDING: &str = "1111111111111111111111111111111111111111";
+    const BOOTED: i64 = 1_800_000_000;
+    const LONG_SOAK: i64 = 14 * 24 * 60 * 60;
+
+    struct Ancestry;
+    impl Containment for Ancestry {
+        fn contains<'a>(
+            &'a self,
+            project: &'a str,
+            target: &'a str,
+            boot: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async move {
+                assert_eq!(project, "cairn");
+                assert_eq!(target, LANDING);
+                Ok(boot == "contains-landing")
+            })
+        }
+    }
+
+    async fn reopen(orch: Orchestrator) -> Orchestrator {
+        let path = orch.db.local.path().to_owned();
+        drop(orch);
+        let local = Arc::new(LocalDb::open(path).await.unwrap());
+        let search =
+            Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
+        OrchestratorBuilder::new(
+            Arc::new(DbState::new(local, search)),
+            Arc::new(TestServicesBuilder::new().build()),
+            tempfile::tempdir().unwrap().keep(),
+            crate::test_support::test_surface_ports(),
+        )
+        .build()
+    }
+
+    fn boot(stamp: &str, booted_at: i64) -> RunnerBoot {
+        RunnerBoot {
+            booted_at,
+            version: "test".into(),
+            build_id: "test".into(),
+            source_commit: Some(stamp.into()),
+            build_change: None,
+        }
+    }
+
+    let orch = seeded_orch().await;
+    let (target, _, number) = seed_checks_node(&orch, true).await;
+    let issue = format!("cairn://p/cairn/{number}");
+    let schedule_payload = |target_issue: &str, delay: &str, reason: &str| json!({"schedule": {"starts":"live", "contains":target_issue, "in":delay, "reason":reason}});
+    for payload in [
+        schedule_payload(&issue, "15m", "soaked reminder"),
+        json!({"measure": {"starts":"live", "issue":issue, "in":"14d",
+                           "sql":"SELECT 654321 AS live_sample", "reason":"soaked measurement"}}),
+    ] {
+        apply(
+            &orch,
+            &change_item(&target, ChangeMode::Append, Some(payload)),
+        )
+        .await
+        .unwrap();
+    }
+    let invalid = json!({"schedule": {"starts":"live", "contains":issue, "in":"0s", "every":"1h", "reason":"not recurring"}});
+    assert!(apply(
+        &orch,
+        &change_item(&target, ChangeMode::Append, Some(invalid))
+    )
+    .await
+    .is_err());
+
+    let orch = reopen(orch).await;
+    let db = &orch.db.local;
+    let waiting = crate::node::render_job_wakes(db, "test", &target, "job-checks")
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting
+            .matches("waiting for a live build containing")
+            .count(),
+        2
+    );
+
+    let qualifying = boot("contains-landing", BOOTED);
+    live::settle_pending(&orch, Some(&qualifying), &Ancestry)
+        .await
+        .unwrap();
+    assert_eq!(measures::next_measure_due(db).await.unwrap(), None);
+    assert!(!measures::fire_due_measures(&orch, BOOTED + LONG_SOAK * 2)
+        .await
+        .unwrap());
+    assert!(wakes::load_active_wake_schedules(db)
+        .await
+        .unwrap()
+        .iter()
+        .all(|row| row.due_at(BOOTED + LONG_SOAK * 2).is_none()));
+
+    db.execute_script(format!(
+        "INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch,
+                                    target_branch, status, opened_at, updated_at, merged_commit, merged_at)
+         SELECT 'live-mr', id, project_id, issue_id, 'Live wake', 'agent/test', 'main',
+                'merged', 1, 5, '{LANDING}', 5 FROM jobs WHERE id='job-checks';"
+    )).await.unwrap();
+    db.write(|conn| {
+        Box::pin(async move {
+            let job =
+                cairn_core::threads::ensure_thread_session_conn(conn, "t-checks", None).await?;
+            conn.execute(
+                "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
+             SELECT 'live-wake-run', project_id, id, 'live', 2, 2 FROM jobs WHERE id=?1",
+                cairn_db::turso::params![job.as_str()],
+            )
+            .await?;
+            conn.execute(
+                "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                                   created_at, updated_at)
+                 SELECT 'live-wake-turn', current_session_id, 'live-wake-run', id, 1, 'running',
+                        'initial', 2, 2 FROM jobs WHERE id=?1",
+                cairn_db::turso::params![job.as_str()],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+
+    let old_boot = boot("too-old", BOOTED - LONG_SOAK * 2);
+    live::settle_pending(&orch, Some(&old_boot), &Ancestry)
+        .await
+        .unwrap();
+    assert_eq!(measures::next_measure_due(db).await.unwrap(), None);
+    assert!(wakes::load_active_wake_schedules(db)
+        .await
+        .unwrap()
+        .iter()
+        .all(|row| row.due_at(BOOTED + LONG_SOAK * 2).is_none()));
+    live::settle_pending(&orch, Some(&qualifying), &Ancestry)
+        .await
+        .unwrap();
+
+    let orch = reopen(orch).await;
+    let db = &orch.db.local;
+    let newer_boot = boot("contains-landing", BOOTED + 60);
+    live::settle_pending(&orch, Some(&newer_boot), &Ancestry)
+        .await
+        .unwrap();
+    let schedule = wakes::load_active_wake_schedules(db)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(schedule.live_at, Some(BOOTED));
+    assert_eq!(schedule.due_at(BOOTED + 899), None);
+    assert_eq!(schedule.due_at(BOOTED + 900), Some(BOOTED + 900));
+    assert!(wakes::fire_wake_schedule(&orch, &schedule, BOOTED + 900)
+        .await
+        .unwrap());
+    assert_eq!(
+        measures::next_measure_due(db).await.unwrap(),
+        Some(BOOTED + LONG_SOAK)
+    );
+    assert!(!measures::fire_due_measures(&orch, BOOTED + LONG_SOAK - 1)
+        .await
+        .unwrap());
+    measures::fire_due_measures(&orch, BOOTED + LONG_SOAK)
+        .await
+        .unwrap();
+    let measured = measures::list_wake_measures(db, "t-checks").await.unwrap();
+    assert_eq!(measured.len(), 1);
+    assert_eq!(measured[0].outcome.as_deref(), Some("rows"));
+    assert_eq!(measured[0].fired_at, Some(BOOTED + LONG_SOAK));
+
+    apply(
+        &orch,
+        &change_item(
+            &target,
+            ChangeMode::Append,
+            Some(schedule_payload(&issue, "0s", "already live reminder")),
+        ),
+    )
+    .await
+    .unwrap();
+    let project_id = db
+        .query_opt_text("SELECT project_id FROM jobs WHERE id='job-checks'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    let (closed_id, closed_number) = add_issue(&orch, &project_id, "Cancelled live target").await;
+    let closed_uri = format!("cairn://p/cairn/{closed_number}");
+    for payload in [
+        schedule_payload(&closed_uri, "0s", "cancelled reminder"),
+        json!({"measure": {"starts":"live", "contains":closed_uri, "in":"0s",
+                           "sql":"SELECT 987654 AS cancelled_sample", "reason":"cancelled measurement"}}),
+    ] {
+        apply(
+            &orch,
+            &change_item(&target, ChangeMode::Append, Some(payload)),
+        )
+        .await
+        .unwrap();
+    }
+    db.execute(
+        "UPDATE issues SET status='closed' WHERE id=?1",
+        (closed_id,),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        live::settle_pending(&orch, Some(&newer_boot), &Ancestry)
+            .await
+            .unwrap();
+    }
+    let schedule = wakes::load_active_wake_schedules(db)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(schedule.due_at(BOOTED + 61), Some(BOOTED + 60));
+    assert!(wakes::fire_wake_schedule(&orch, &schedule, BOOTED + 61)
+        .await
+        .unwrap());
+    assert!(wakes::load_active_wake_schedules(db)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(measures::next_measure_due(db).await.unwrap(), None);
+    let reports = db
+        .query_all(
+            "SELECT m.content FROM messages m JOIN message_recipients r ON r.message_id=m.id
+         JOIN jobs j ON j.id=r.recipient_job_id WHERE j.thread_id='t-checks'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    for expected in [
+        "soaked reminder",
+        "654321",
+        "already live reminder",
+        "cancelled reminder",
+        "cancelled measurement",
+    ] {
+        assert_eq!(
+            reports
+                .iter()
+                .filter(|report| report.contains(expected))
+                .count(),
+            1,
+            "{expected}: {reports:?}"
+        );
+    }
+    assert_eq!(
+        reports
+            .iter()
+            .filter(|report| report.contains("resolved without merging"))
+            .count(),
+        2
+    );
+}

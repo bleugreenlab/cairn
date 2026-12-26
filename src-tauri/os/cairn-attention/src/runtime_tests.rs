@@ -373,7 +373,85 @@ async fn scheduled_occurrence_survives_failed_nudge_without_duplicate_delivery()
         list_wake_schedules(&host.db, "thread").await.unwrap()[0].last_fired_occurrence_at,
         Some(now)
     );
+    assert_live_schedule_settlement(&runtime, &host).await;
 }
+
+async fn assert_live_schedule_settlement(runtime: &AttentionRuntime, host: &Host) {
+    let db = &host.db;
+    let ready = schedules::create_live_wake_schedule(
+        db,
+        "thread",
+        "check logs",
+        "agent",
+        "commit",
+        "proj",
+        0,
+    )
+    .await
+    .unwrap();
+    assert!(schedules::latch_live_wake_schedule(db, &ready.id, 100)
+        .await
+        .unwrap());
+    let ready = schedules::load_active_wake_schedules(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == ready.id)
+        .unwrap();
+    assert!(!fire_wake_schedule(runtime, &ready, 99).await.unwrap());
+    assert_eq!(
+        fire_wake_schedule(runtime, &ready, 100).await.unwrap_err(),
+        "executor unavailable"
+    );
+    assert!(!fire_wake_schedule(runtime, &ready, 101).await.unwrap());
+
+    let waiting = schedules::create_live_wake_schedule(
+        db,
+        "thread",
+        "check rollout",
+        "agent",
+        "cairn://p/proj/1",
+        "proj",
+        900,
+    )
+    .await
+    .unwrap();
+    assert!(schedules::mute_wake_schedule(db, "thread", &waiting.id)
+        .await
+        .unwrap());
+    let reason = "issue closed without merging";
+    assert_eq!(
+        schedules::cancel_live_wake_schedule(runtime, &waiting, reason)
+            .await
+            .unwrap_err(),
+        "executor unavailable"
+    );
+    assert!(
+        !schedules::cancel_live_wake_schedule(runtime, &waiting, reason)
+            .await
+            .unwrap()
+    );
+    assert!(!schedules::latch_live_wake_schedule(db, &waiting.id, 200)
+        .await
+        .unwrap());
+    assert!(!schedules::unmute_wake_schedule(db, "thread", &waiting.id)
+        .await
+        .unwrap());
+
+    let persisted = list_wake_schedules(db, "thread").await.unwrap();
+    let fired = persisted.iter().find(|row| row.id == ready.id).unwrap();
+    assert_eq!(fired.state, "fired");
+    assert_eq!(fired.last_fired_occurrence_at, Some(100));
+    assert_eq!(fired.due_at(200), None);
+    let cancelled = persisted.iter().find(|row| row.id == waiting.id).unwrap();
+    assert_eq!(cancelled.state, "cancelled");
+    assert_eq!(cancelled.live_cancel_reason.as_deref(), Some(reason));
+    assert_eq!(cancelled.last_fired_occurrence_at, None);
+    assert_eq!(count(db, "SELECT COUNT(*) FROM messages").await, 3);
+    assert_eq!(push::list_pending(db, "job").await.unwrap().len(), 3);
+    assert_eq!(*host.nudges.lock().unwrap(), 3);
+}
+
 #[tokio::test]
 async fn conditional_edge_survives_failed_nudge_without_repeating_the_message() {
     let (runtime, host) = fixture().await;

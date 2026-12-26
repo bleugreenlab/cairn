@@ -283,6 +283,113 @@ async fn closing_an_open_issue_cancels_its_measure_once() {
     assert!(pushes[0].contains(&measure.id) && pushes[0].contains("cancelled"));
 }
 
+async fn file_live(orch: &Orchestrator, target: &str, delay_secs: i64) -> WakeMeasure {
+    create_live_wake_measure(
+        &orch.db.local,
+        "thread",
+        MeasureSpec {
+            due_at: 1,
+            source: APP_DB_SOURCE.to_string(),
+            sql: "SELECT count(*) FROM samples".to_string(),
+            reason: "measure after production boot".to_string(),
+            issue_uri: None,
+            validation: MeasureValidation::Validated,
+        },
+        "agent",
+        target,
+        "p",
+        delay_secs,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn live_measure_deadline_survives_reopen_and_never_relatches() {
+    let (db, _) = fixture("measure-live-latch.db").await;
+    let path = db.local.path().to_path_buf();
+    let orch = orchestrator_over(db);
+    let live_at = boot(CONTAINING).booted_at;
+    let measure = file_live(&orch, "cairn://p/p/7", 900).await;
+    assert!(!fire_due_measures(&orch, live_at).await.unwrap());
+    assert_eq!(listed(&orch).await.state, "pending");
+    drop(orch);
+
+    let db = cairn_core_base::storage::LocalDb::open(&path)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_live_measures(&db).await.unwrap(),
+        vec![measure.clone()]
+    );
+    assert_eq!(next_measure_due(&db).await.unwrap(), None);
+    assert!(latch_live_measure(&db, &measure.id, live_at).await.unwrap());
+    drop(db);
+
+    let db = cairn_core_base::storage::LocalDb::open(&path)
+        .await
+        .unwrap();
+    assert!(!latch_live_measure(&db, &measure.id, live_at + 300)
+        .await
+        .unwrap());
+    assert!(pending_live_measures(&db).await.unwrap().is_empty());
+    let due_at = live_at + 900;
+    assert_eq!(next_measure_due(&db).await.unwrap(), Some(due_at));
+    let measures = list_wake_measures(&db, "thread").await.unwrap();
+    assert_eq!(measures[0].live_at, Some(live_at));
+    assert_eq!(measures[0].due_at, due_at);
+    let search =
+        Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
+    let orch = orchestrator_over(Arc::new(DbState::new(Arc::new(db), search)));
+    orch.db
+        .local
+        .execute(
+            "UPDATE threads SET status = 'closed' WHERE id = 'thread'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(!fire_due_measures(&orch, due_at - 1).await.unwrap());
+    assert_eq!(listed(&orch).await.state, "pending");
+    assert!(!fire_due_measures(&orch, due_at).await.unwrap());
+    assert_eq!(listed(&orch).await.fired_at, Some(due_at));
+    assert_eq!(next_measure_due(&orch.db.local).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn closing_live_anchor_cancels_already_validated_measure_without_comment_issue() {
+    let (orch, _) = merged_fixture("measure-live-close.db").await;
+    let measure = file_live(&orch, "cairn://p/p/8", 0).await;
+    orch.db
+        .local
+        .execute(
+            "UPDATE issues SET status = 'closed' WHERE id = 'issue-8'",
+            (),
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        settle_closed_issue(&orch, "cairn://p/p/8").await.unwrap();
+    }
+    let saved = listed(&orch).await;
+    assert_eq!(saved.validation, MeasureValidation::Validated);
+    assert_eq!(saved.outcome.as_deref(), Some("closed"));
+    assert!(saved
+        .live_cancel_reason
+        .unwrap()
+        .contains("without merging"));
+    assert!(pending_live_measures(&orch.db.local)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!latch_live_measure(&orch.db.local, &measure.id, 100)
+        .await
+        .unwrap());
+    let pushes = validation_pushes(&orch).await;
+    assert_eq!(pushes.len(), 1);
+    assert!(pushes[0].contains(&measure.id) && pushes[0].contains(&measure.reason));
+}
+
 fn boot(source_commit: &str) -> RunnerBoot {
     RunnerBoot {
         booted_at: 1_800_000_000,
@@ -685,4 +792,136 @@ fn the_due_time_is_in_the_future_and_bounded() {
     parse_due(Some("2026-12-18"), None, now).unwrap_err();
     parse_due(Some("1970-01-12T13:46:41Z"), Some("1s"), now).unwrap_err();
     parse_due(None, None, now).unwrap_err();
+}
+
+#[tokio::test]
+async fn validation_failure_for_a_different_live_target_has_no_wall_clock_deadline() {
+    let (orch, _) = merged_fixture("measure-live-validation-fail.db").await;
+    create_live_wake_measure(
+        &orch.db.local,
+        "thread",
+        MeasureSpec {
+            due_at: 0,
+            source: APP_DB_SOURCE.to_string(),
+            sql: UNDEPLOYED_SQL.to_string(),
+            reason: "measure after a different deployment".to_string(),
+            issue_uri: Some("cairn://p/p/7".to_string()),
+            validation: MeasureValidation::Pending,
+        },
+        "agent",
+        "cairn://p/p/8",
+        "p",
+        900,
+    )
+    .await
+    .unwrap();
+    validate_pending_measures(&orch, &boot(CONTAINING), &Graph)
+        .await
+        .unwrap();
+    let pushes = validation_pushes(&orch).await;
+    assert_eq!(pushes.len(), 1);
+    assert!(pushes[0].contains("contains p/7 now"), "{pushes:?}");
+    assert!(
+        pushes[0].contains("waiting for a live build containing cairn://p/p/8"),
+        "{pushes:?}"
+    );
+    assert!(pushes[0].contains("900s soak"), "{pushes:?}");
+    assert_eq!(next_measure_due(&orch.db.local).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_stalled_live_boot_probe_does_not_hold_the_scheduler_or_other_targets() {
+    use cairn_core::internal::orchestrator::wakes::{self, live::LiveWakeResolver};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const STALLED: &str = "1111111111111111111111111111111111111111";
+    const READY: &str = "2222222222222222222222222222222222222222";
+
+    #[derive(Default)]
+    struct SelectiveStore {
+        stalled_reads: AtomicUsize,
+        release: tokio::sync::Notify,
+    }
+
+    impl Containment for SelectiveStore {
+        fn contains<'a>(
+            &'a self,
+            _project: &'a str,
+            target: &'a str,
+            _boot: &'a str,
+        ) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async move {
+                if target == STALLED {
+                    self.stalled_reads.fetch_add(1, Ordering::Relaxed);
+                    self.release.notified().await;
+                    return Ok(false);
+                }
+                assert_eq!(target, READY);
+                Ok(true)
+            })
+        }
+    }
+
+    let (orch, _) = merged_fixture("live-wake-isolation.db").await;
+    file_live(&orch, STALLED, 0).await;
+    let resolver = LiveWakeResolver::default();
+    let store = Arc::new(SelectiveStore::default());
+    let boot = boot(CONTAINING);
+    assert!(resolver.kick(&orch, Some(&boot), store.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.stalled_reads.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let ready = file_live(&orch, READY, 900).await;
+    let cancel = wakes::create_live_wake_schedule(
+        &orch.db.local,
+        "thread",
+        "cancel while another probe hangs",
+        "agent",
+        "cairn://p/p/8",
+        "p",
+        0,
+    )
+    .await
+    .unwrap();
+    orch.db
+        .local
+        .execute("UPDATE issues SET status='closed' WHERE id='issue-8'", ())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            resolver.kick(&orch, Some(&boot), store.clone());
+            let due = next_measure_due(&orch.db.local).await.unwrap();
+            let schedules = wakes::list_wake_schedules(&orch.db.local, "thread")
+                .await
+                .unwrap();
+            if due == Some(boot.booted_at + 900)
+                && schedules
+                    .iter()
+                    .any(|schedule| schedule.id == cancel.id && schedule.state == "cancelled")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(store.stalled_reads.load(Ordering::Relaxed), 1);
+    let measures = list_wake_measures(&orch.db.local, "thread").await.unwrap();
+    assert!(measures
+        .iter()
+        .any(|measure| measure.id == ready.id && measure.live_at == Some(boot.booted_at)));
+    assert!(measures.iter().any(
+        |measure| measure.live_target.as_deref() == Some(STALLED) && measure.live_at.is_none()
+    ));
+    store.release.notify_one();
 }

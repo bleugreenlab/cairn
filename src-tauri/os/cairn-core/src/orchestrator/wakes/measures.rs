@@ -43,6 +43,11 @@ pub struct WakeMeasure {
     pub created_at: i64,
     pub validation: MeasureValidation,
     pub validation_error: Option<String>,
+    pub live_target: Option<String>,
+    pub live_project: Option<String>,
+    pub live_delay_secs: Option<i64>,
+    pub live_at: Option<i64>,
+    pub live_cancel_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -763,7 +768,8 @@ pub async fn validate_measure_issue(orch: &Orchestrator, raw: &str) -> Result<St
 }
 
 const SELECT_MEASURE: &str = "SELECT id, home_id, due_at, source, sql, reason, issue_uri, state, \
-     outcome, fired_at, created_by, created_at, validation, validation_error FROM wake_measures";
+     outcome, fired_at, created_by, created_at, validation, validation_error, \
+     live_target, live_project, live_delay_secs, live_at, live_cancel_reason FROM wake_measures";
 
 fn measure_from_row(row: &cairn_db::turso::Row) -> Result<WakeMeasure, DbError> {
     Ok(WakeMeasure {
@@ -781,6 +787,11 @@ fn measure_from_row(row: &cairn_db::turso::Row) -> Result<WakeMeasure, DbError> 
         created_at: row.i64(11)?,
         validation: MeasureValidation::parse(&row.text(12)?)?,
         validation_error: row.opt_text(13)?,
+        live_target: row.opt_text(14)?,
+        live_project: row.opt_text(15)?,
+        live_delay_secs: row.opt_i64(16)?,
+        live_at: row.opt_i64(17)?,
+        live_cancel_reason: row.opt_text(18)?,
     })
 }
 
@@ -823,6 +834,38 @@ pub async fn create_wake_measure(
     spec: MeasureSpec,
     created_by: &str,
 ) -> Result<WakeMeasure, String> {
+    insert_wake_measure(db, thread_id, spec, created_by, None).await
+}
+
+pub async fn create_live_wake_measure(
+    db: &LocalDb,
+    thread_id: &str,
+    spec: MeasureSpec,
+    created_by: &str,
+    target: &str,
+    project: &str,
+    delay_secs: i64,
+) -> Result<WakeMeasure, String> {
+    if !(0..=MAX_MEASURE_DELAY_SECS).contains(&delay_secs) {
+        return Err("A live measurement needs a delay between zero and 180 days".into());
+    }
+    insert_wake_measure(
+        db,
+        thread_id,
+        spec,
+        created_by,
+        Some((target, project, delay_secs)),
+    )
+    .await
+}
+
+async fn insert_wake_measure(
+    db: &LocalDb,
+    thread_id: &str,
+    spec: MeasureSpec,
+    created_by: &str,
+    live: Option<(&str, &str, i64)>,
+) -> Result<WakeMeasure, String> {
     if spec.reason.trim().is_empty() {
         return Err("Measure reason cannot be empty".into());
     }
@@ -832,7 +875,7 @@ pub async fn create_wake_measure(
     let measure = WakeMeasure {
         id: uuid::Uuid::new_v4().to_string(),
         home_id: thread_id.to_string(),
-        due_at: spec.due_at,
+        due_at: if live.is_some() { 0 } else { spec.due_at },
         source: spec.source,
         sql: spec.sql.trim().to_string(),
         reason: spec.reason.trim().to_string(),
@@ -844,6 +887,11 @@ pub async fn create_wake_measure(
         created_at: chrono::Utc::now().timestamp(),
         validation: spec.validation,
         validation_error: None,
+        live_target: live.map(|(target, _, _)| target.to_owned()),
+        live_project: live.map(|(_, project, _)| project.to_owned()),
+        live_delay_secs: live.map(|(_, _, delay)| delay),
+        live_at: None,
+        live_cancel_reason: None,
     };
     let saved = measure.clone();
     db.write(move |conn| {
@@ -865,8 +913,9 @@ pub async fn create_wake_measure(
             }
             conn.execute(
                 "INSERT INTO wake_measures (id, home_kind, home_id, due_at, source, sql, reason, \
-                 issue_uri, state, created_by, created_at, updated_at, validation) \
-                 VALUES (?1, 'thread', ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?9, ?10)",
+                 issue_uri, state, created_by, created_at, updated_at, validation, \
+                 live_target, live_project, live_delay_secs) \
+                 VALUES (?1, 'thread', ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     m.id.as_str(),
                     m.home_id.as_str(),
@@ -877,7 +926,10 @@ pub async fn create_wake_measure(
                     m.issue_uri.as_deref(),
                     m.created_by.as_str(),
                     m.created_at,
-                    m.validation.as_str()
+                    m.validation.as_str(),
+                    m.live_target.as_deref(),
+                    m.live_project.as_deref(),
+                    m.live_delay_secs
                 ],
             )
             .await?;
@@ -908,9 +960,34 @@ pub async fn delete_wake_measure(db: &LocalDb, thread_id: &str, id: &str) -> Res
     .map_err(|error| error.to_string())
 }
 
+const PENDING_LIVE: &str = "state = 'pending' AND live_target IS NOT NULL AND live_at IS NULL";
+const PENDING_DUE: &str = "state = 'pending' AND (live_target IS NULL OR live_at IS NOT NULL)";
+
+pub async fn pending_live_measures(db: &LocalDb) -> Result<Vec<WakeMeasure>, String> {
+    query_measures(
+        db,
+        format!("{SELECT_MEASURE} WHERE {PENDING_LIVE} ORDER BY id"),
+        Vec::new(),
+    )
+    .await
+}
+
+pub async fn latch_live_measure(db: &LocalDb, id: &str, live_at: i64) -> Result<bool, String> {
+    db.execute(
+        format!(
+            "UPDATE wake_measures SET live_at = ?1, due_at = ?1 + live_delay_secs, updated_at = ?2 \
+             WHERE id = ?3 AND {PENDING_LIVE}"
+        ),
+        params![live_at, chrono::Utc::now().timestamp(), id],
+    )
+    .await
+    .map(|changed| changed > 0)
+    .map_err(|error| error.to_string())
+}
+
 pub async fn next_measure_due(db: &LocalDb) -> Result<Option<i64>, String> {
     db.query_opt_i64(
-        "SELECT MIN(due_at) FROM wake_measures WHERE state = 'pending'",
+        format!("SELECT MIN(due_at) FROM wake_measures WHERE {PENDING_DUE}"),
         (),
     )
     .await
@@ -921,7 +998,7 @@ async fn due_measures(db: &LocalDb, now: i64) -> Result<Vec<WakeMeasure>, String
     query_measures(
         db,
         format!(
-            "{SELECT_MEASURE} WHERE state = 'pending' AND due_at <= ?1 \
+            "{SELECT_MEASURE} WHERE {PENDING_DUE} AND due_at <= ?1 \
              ORDER BY due_at, id LIMIT {DUE_PAGE}"
         ),
         vec![now.into()],
@@ -997,6 +1074,9 @@ pub async fn fire_wake_measure(
     measure: &WakeMeasure,
     now: i64,
 ) -> Result<MeasureFiring, String> {
+    if measure.live_target.is_some() && measure.live_at.is_none() {
+        return Ok(MeasureFiring::Waiting);
+    }
     if measure.validation == MeasureValidation::Pending {
         if let Some(issue) = measure.issue_uri.as_deref() {
             match issue_deployment(orch, issue, None, &StoreContainment::new(orch)).await? {
@@ -1153,9 +1233,34 @@ pub async fn settle_closed_issue(orch: &Orchestrator, issue_uri: &str) -> Result
     let containment = StoreContainment::new(orch);
     let metrics =
         super::metrics::settle_pending_metrics(orch, None, &containment, Some(issue_uri)).await;
+    let live = settle_closed_live_measures(orch, issue_uri, &containment).await;
     let measures = settle_pending_measures(orch, None, &containment, Some(issue_uri)).await;
+    live?;
     metrics?;
     measures?;
+    Ok(())
+}
+
+async fn settle_closed_live_measures(
+    orch: &Orchestrator,
+    issue_uri: &str,
+    containment: &dyn Containment,
+) -> Result<(), String> {
+    let measures = query_measures(
+        &orch.db.local,
+        format!("{SELECT_MEASURE} WHERE {PENDING_LIVE} AND live_target = ?1 COLLATE NOCASE"),
+        vec![issue_uri.into()],
+    )
+    .await?;
+    if !measures.is_empty() {
+        if let IssueDeployment::Closed(reason) =
+            issue_deployment(orch, issue_uri, None, containment).await?
+        {
+            for measure in measures {
+                cancel_live_measure(orch, &measure, &reason).await?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1232,7 +1337,43 @@ async fn report_validation_failure(
     error: &str,
     cancelled: bool,
 ) -> Result<bool, String> {
-    let content = if cancelled {
+    let report = if cancelled {
+        MeasureFailure::ValidationCancelled
+    } else {
+        MeasureFailure::InvalidSql
+    };
+    report_measure_failure(orch, measure, error, report).await
+}
+
+pub async fn cancel_live_measure(
+    orch: &Orchestrator,
+    measure: &WakeMeasure,
+    reason: &str,
+) -> Result<bool, String> {
+    report_measure_failure(orch, measure, reason, MeasureFailure::LiveCancelled).await
+}
+
+#[derive(Clone, Copy)]
+enum MeasureFailure {
+    InvalidSql,
+    ValidationCancelled,
+    LiveCancelled,
+}
+
+async fn report_measure_failure(
+    orch: &Orchestrator,
+    measure: &WakeMeasure,
+    error: &str,
+    report: MeasureFailure,
+) -> Result<bool, String> {
+    let cancelled = !matches!(report, MeasureFailure::InvalidSql);
+    let live_cancelled = matches!(report, MeasureFailure::LiveCancelled);
+    let content = if live_cancelled {
+        format!(
+            "Scheduled measurement `{}` ({}) was cancelled: {error}.",
+            measure.id, measure.reason
+        )
+    } else if cancelled {
         format!(
             "Scheduled measurement `{}` was cancelled: {error}.",
             measure.id
@@ -1258,13 +1399,15 @@ async fn report_validation_failure(
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT validation FROM wake_measures WHERE id = ?1 AND state = 'pending'",
-                        params![id.as_str()],
+                        "SELECT 1 FROM wake_measures WHERE id = ?1 AND state = 'pending'
+                         AND CASE WHEN ?2 THEN live_target IS NOT NULL AND live_at IS NULL
+                                  ELSE validation = 'pending' END",
+                        params![id.as_str(), i64::from(live_cancelled)],
                     )
                     .await?;
-                let validation = rows.next().await?.map(|row| row.text(0)).transpose()?;
+                let eligible = rows.next().await?.is_some();
                 drop(rows);
-                if validation.as_deref() != Some("pending") {
+                if !eligible {
                     return Ok(ValidationReport::Settled);
                 }
                 let recipient = thread_recipient_conn(conn, &thread_id).await?;
@@ -1272,7 +1415,10 @@ async fn report_validation_failure(
                     return Ok(ValidationReport::Waiting);
                 }
                 conn.execute(
-                    "UPDATE wake_measures SET validation = 'failed', validation_error = ?1,
+                    "UPDATE wake_measures SET
+                     validation = CASE WHEN ?5 THEN validation ELSE 'failed' END,
+                     validation_error = CASE WHEN ?5 THEN validation_error ELSE ?1 END,
+                     live_cancel_reason = CASE WHEN ?5 THEN ?1 ELSE live_cancel_reason END,
                      updated_at = ?2, state = CASE WHEN ?4 THEN 'fired' ELSE state END,
                      outcome = CASE WHEN ?4 THEN 'closed' ELSE outcome END,
                      fired_at = CASE WHEN ?4 THEN ?2 ELSE fired_at END WHERE id = ?3",
@@ -1280,7 +1426,8 @@ async fn report_validation_failure(
                         error.as_str(),
                         chrono::Utc::now().timestamp(),
                         id.as_str(),
-                        i64::from(cancelled)
+                        i64::from(cancelled),
+                        i64::from(live_cancelled)
                     ],
                 )
                 .await?;
@@ -1340,9 +1487,19 @@ fn render_validation_failure(measure: &WakeMeasure, error: &str) -> String {
         .as_deref()
         .map(issue_label)
         .unwrap_or_else(|| "its issue".to_string());
-    let due = crate::clock::stamp(measure.due_at).unwrap_or_else(|| measure.due_at.to_string());
+    let timing = match (&measure.live_target, measure.live_at) {
+        (Some(target), None) => {
+            let soak = measure.live_delay_secs.unwrap_or_default();
+            format!("It is still waiting for a live build containing {target}, with a {soak}s soak before it runs.")
+        }
+        _ => {
+            let due =
+                crate::clock::stamp(measure.due_at).unwrap_or_else(|| measure.due_at.to_string());
+            format!("It stays scheduled for {due} and would deliver this error then.")
+        }
+    };
     format!(
-        "Scheduled measurement `{id}` ({reason}) was accepted before {issue} was deployed, and the running build contains {issue} now, but its query still does not prepare:\n```\n{error}\n```\n\nQuery on {source}:\n```sql\n{sql}\n```\n\nIt stays scheduled for {due} and would deliver this error then. Re-file it corrected and cancel this one with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}.",
+        "Scheduled measurement `{id}` ({reason}) was accepted before {issue} was deployed, and the running build contains {issue} now, but its query still does not prepare:\n```\n{error}\n```\n\nQuery on {source}:\n```sql\n{sql}\n```\n\n{timing} Re-file it corrected and cancel this one with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}.",
         id = measure.id,
         reason = measure.reason,
         source = measure.source,
@@ -1372,7 +1529,11 @@ pub async fn validate_pending_measures_at_boot(orch: &Orchestrator) {
 pub fn describe_measure_state(measure: &WakeMeasure) -> String {
     if measure.state != "pending" {
         if measure.outcome.as_deref() == Some("closed") {
-            if let Some(reason) = &measure.validation_error {
+            if let Some(reason) = measure
+                .live_cancel_reason
+                .as_ref()
+                .or(measure.validation_error.as_ref())
+            {
                 return format!("cancelled: {reason}");
             }
         }

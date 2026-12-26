@@ -406,8 +406,8 @@ usage_window_readings id:0o provider:0o account_id:0o window_id:0o window_name:0
 vibe_axes model:0o dims:0o axes:0o counts:0o created_at:0o
 vibe_axis_samples model:0o event_id:0o run_progress:0o dist_prev_error:0o in_distribution:0o embedding:0o dims:0o
 wake_conditions id:0o home_kind:0o home_id:0o sql:0o reason:0o once:0o state:0o last_outcome:0o last_error:0o last_fired_at:0o last_evaluated_at:0o created_by:0o created_at:0o updated_at:0o
-wake_measures id:0o home_kind:0o home_id:0o due_at:0o source:0o sql:0o reason:0o issue_uri:0o state:0o outcome:0o fired_at:0o created_by:0o created_at:0o updated_at:0o validation:0o validation_error:0o
-wake_schedules id:0o home_kind:0o home_id:0o every_ms:0o anchor_at:0o reason:0o state:0o condition_json:0o last_fired_occurrence_at:0o last_evaluated_at:0o created_by:0o created_at:0o updated_at:0o
+wake_measures id:0o home_kind:0o home_id:0o due_at:0o source:0o sql:0o reason:0o issue_uri:0o state:0o outcome:0o fired_at:0o created_by:0o created_at:0o updated_at:0o validation:0o validation_error:0o live_target:0o live_project:0o live_delay_secs:0o live_at:0o live_cancel_reason:0o
+wake_schedules id:0o home_kind:0o home_id:0o every_ms:0o anchor_at:0o reason:0o state:0o condition_json:0o last_fired_occurrence_at:0o last_evaluated_at:0o created_by:0o created_at:0o updated_at:0o live_target:0o live_project:0o live_delay_secs:0o live_at:0o live_cancel_reason:0o
 wake_subscriptions id:0o job_id:0o source_kind:0o source_ref:0o fact_kinds_json:0o state:0o mute_until_kind:0o mute_until_ref:0o created_by:0o created_at:0o updated_at:0o one_shot:0o match_phrase:0o request_settlement_key:0o
 watchdog_give_up_notices notice_id:0o run_id:0o session_id:0o provider_turn_id:0o generation:0o job_id:0o settlement:0o ready_at:0o created_at:0o
 workflow_call run_id:0o workflow_run_id:0o ordinal:0o prompt_hash:0o created_at:0o

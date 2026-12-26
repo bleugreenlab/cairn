@@ -315,8 +315,12 @@ fn due_at(
 
 async fn run_scheduler_loop(orch: Orchestrator) {
     log::info!("Recipe scheduler started");
+    use crate::orchestrator::wakes::{current_boot, live, StoreContainment};
+    let live_wakes = live::LiveWakeResolver::default();
+    let containment = std::sync::Arc::new(StoreContainment::new(&orch));
 
     loop {
+        live_wakes.kick(&orch, current_boot(), containment.clone());
         let timezone = get_timezone();
         let recipes = load_scheduled_recipes(&orch).await;
         let wake_schedules = crate::orchestrator::wakes::load_active_wake_schedules(&orch.db.local)

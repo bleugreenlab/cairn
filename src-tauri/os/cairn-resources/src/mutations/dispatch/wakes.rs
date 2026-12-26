@@ -114,14 +114,56 @@ pub(super) async fn dispatch(
                     }
                 }
             } else if let Some(value) = payload.get("schedule") {
-                let schedule = parse_schedule_create(index, item, value)?;
+                let obj = value.as_object().ok_or_else(|| {
+                    build_failure(index, item, "payload.schedule must be an object")
+                })?;
+                let live = parse_live_timing(index, item, obj, None)?;
                 let thread_id = cairn_core::internal::orchestrator::wakes::thread_home_for_job(
                     orch.db.for_project(project).await.as_ref(),
                     &job_id,
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                if dry_run {
+                if let Some(live) = live {
+                    use cairn_core::internal::orchestrator::wakes;
+                    if let Some(key) = obj
+                        .keys()
+                        .find(|key| !["starts", "contains", "in", "reason"].contains(&key.as_str()))
+                    {
+                        return Err(build_failure(
+                            index,
+                            item,
+                            format!("unknown live schedule key: {key}"),
+                        ));
+                    }
+                    let reason = schedule_reason(index, item, obj)?;
+                    let clause = wakes::live::resolve_target(orch, &live.contains, project)
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                    let target = clause.target.canonical();
+                    let timing = live.describe(&target);
+                    if dry_run {
+                        format!("Would schedule one reminder {timing}: {reason}")
+                    } else {
+                        let created = wakes::create_live_wake_schedule(
+                            orch.db.for_project(project).await.as_ref(),
+                            &thread_id,
+                            &reason,
+                            created_by,
+                            &target,
+                            &clause.project,
+                            live.soak_secs,
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                        wakes::metrics::scheduler_wake().notify_one();
+                        format!(
+                            "Scheduled one reminder {timing}: {reason} (id {})",
+                            created.id
+                        )
+                    }
+                } else if dry_run {
+                    let schedule = parse_schedule_create(index, item, value)?;
                     let first_wake =
                         chrono::Utc::now().timestamp() + (schedule.every_ms + 999) / 1_000;
                     let first_wake = cairn_core::internal::clock::stamp(first_wake)
@@ -131,6 +173,7 @@ pub(super) async fn dispatch(
                         schedule.every, schedule.reason, first_wake
                     )
                 } else {
+                    let schedule = parse_schedule_create(index, item, value)?;
                     let created = cairn_core::internal::orchestrator::wakes::create_wake_schedule(
                         orch.db.for_project(project).await.as_ref(),
                         &thread_id,
@@ -162,30 +205,64 @@ pub(super) async fn dispatch(
                         format!("A measurement belongs to a durable thread home: {error}"),
                     )
                 })?;
+                use cairn_core::internal::orchestrator::wakes::{self, measures};
+                let live = match &parsed.live {
+                    Some(live) => {
+                        let clause = wakes::live::resolve_target(orch, &live.contains, project)
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?;
+                        Some((clause, live.soak_secs))
+                    }
+                    None => None,
+                };
+                let due = match (&parsed.live, &live) {
+                    (Some(timing), Some((clause, _))) => {
+                        timing.describe(&clause.target.canonical())
+                    }
+                    _ => String::new(),
+                };
                 let (spec, deferred) = resolve_measure(orch, index, item, parsed, project).await?;
-                let due = cairn_core::internal::clock::stamp(spec.due_at)
-                    .unwrap_or_else(|| spec.due_at.to_string());
+                let due = if live.is_some() {
+                    due
+                } else {
+                    format!(
+                        "for {}",
+                        cairn_core::internal::clock::stamp(spec.due_at)
+                            .unwrap_or_else(|| spec.due_at.to_string())
+                    )
+                };
                 let pending = deferred
                     .map(|deferred| format!(" {}", deferred.describe()))
                     .unwrap_or_default();
                 if dry_run {
                     format!(
-                        "Would schedule measurement for {due}: {}.{pending}",
+                        "Would schedule measurement {due}: {}.{pending}",
                         spec.reason
                     )
                 } else {
                     let source = spec.source.clone();
-                    let created =
-                        cairn_core::internal::orchestrator::wakes::measures::create_wake_measure(
-                            db.as_ref(),
-                            &thread_id,
-                            spec,
-                            created_by,
-                        )
-                        .await
-                        .map_err(|error| build_failure(index, item, error))?;
+                    let created = match live {
+                        Some((clause, delay)) => {
+                            measures::create_live_wake_measure(
+                                db.as_ref(),
+                                &thread_id,
+                                spec,
+                                created_by,
+                                &clause.target.canonical(),
+                                &clause.project,
+                                delay,
+                            )
+                            .await
+                        }
+                        None => {
+                            measures::create_wake_measure(db.as_ref(), &thread_id, spec, created_by)
+                                .await
+                        }
+                    }
+                    .map_err(|error| build_failure(index, item, error))?;
+                    wakes::metrics::scheduler_wake().notify_one();
                     format!(
-                        "Scheduled measurement {id} for {due}: {reason} — runs on {source} and wakes this thread with the result{issue}; cancel with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}.{pending}",
+                        "Scheduled measurement {id} {due}: {reason} — runs on {source} and wakes this thread with the result{issue}; cancel with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}.{pending}",
                         id = created.id,
                         reason = created.reason,
                         issue = created
@@ -1098,18 +1175,24 @@ pub(super) fn parse_schedule_create(
     let every_ms = cairn_core_base::duration::parse_duration_ms(every)
         .and_then(|value| i64::try_from(value).map_err(|_| "duration too large".to_string()))
         .map_err(|error| build_failure(index, item, format!("invalid schedule every: {error}")))?;
-    let reason = obj
-        .get("reason")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| build_failure(index, item, "payload.schedule.reason is required"))?
-        .trim()
-        .to_string();
     Ok(ScheduleCreatePayload {
         every: every.to_string(),
         every_ms,
-        reason,
+        reason: schedule_reason(index, item, obj)?,
     })
+}
+
+fn schedule_reason(
+    index: usize,
+    item: &ChangeItem,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> ResourceMutationResult<String> {
+    obj.get("reason")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| build_failure(index, item, "payload.schedule.reason is required"))
 }
 
 #[derive(Clone, Copy)]
@@ -1149,9 +1232,12 @@ struct MeasureCreate {
     source: String,
     reason: String,
     issue: Option<String>,
+    live: Option<LiveTiming>,
 }
 
-const MEASURE_KEYS: &[&str] = &["at", "in", "sql", "source", "reason", "issue"];
+const MEASURE_KEYS: &[&str] = &[
+    "at", "in", "sql", "source", "reason", "issue", "starts", "contains",
+];
 
 fn parse_measure_create(
     index: usize,
@@ -1188,6 +1274,8 @@ fn parse_measure_create(
         text(key)?
             .ok_or_else(|| build_failure(index, item, format!("payload.measure.{key} is required")))
     };
+    let issue = text("issue")?;
+    let live = parse_live_timing(index, item, obj, issue.as_deref())?;
     Ok(MeasureCreate {
         at: text("at")?,
         after: text("in")?,
@@ -1196,7 +1284,8 @@ fn parse_measure_create(
             cairn_core::internal::orchestrator::wakes::measures::APP_DB_SOURCE.to_string()
         }),
         reason: required("reason")?,
-        issue: text("issue")?,
+        issue,
+        live,
     })
 }
 
@@ -1212,12 +1301,16 @@ async fn resolve_measure(
 )> {
     use cairn_core::internal::orchestrator::wakes::measures;
     let fail = |error: String| build_failure(index, item, error);
-    let due_at = measures::parse_due(
-        parsed.at.as_deref(),
-        parsed.after.as_deref(),
-        chrono::Utc::now().timestamp(),
-    )
-    .map_err(fail)?;
+    let due_at = if parsed.live.is_some() {
+        0
+    } else {
+        measures::parse_due(
+            parsed.at.as_deref(),
+            parsed.after.as_deref(),
+            chrono::Utc::now().timestamp(),
+        )
+        .map_err(fail)?
+    };
     let source = measures::canonical_source(&parsed.source, project).map_err(fail)?;
     let issue_uri = match parsed.issue.as_deref() {
         Some(issue) => Some(
@@ -1254,6 +1347,62 @@ async fn resolve_measure(
         },
         deferred,
     ))
+}
+
+struct LiveTiming {
+    contains: String,
+    soak_secs: i64,
+}
+
+impl LiveTiming {
+    fn describe(&self, target: &str) -> String {
+        format!(
+            "{}s after a build containing {target} goes live",
+            self.soak_secs
+        )
+    }
+}
+
+fn parse_live_timing(
+    index: usize,
+    item: &ChangeItem,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    fallback_issue: Option<&str>,
+) -> ResourceMutationResult<Option<LiveTiming>> {
+    let fail = |message: &str| build_failure(index, item, message);
+    match obj.get("starts").and_then(serde_json::Value::as_str) {
+        Some("live") => {}
+        _ if obj.contains_key("starts") || obj.contains_key("contains") => {
+            return Err(fail("live wake timing requires starts: \"live\""));
+        }
+        _ => return Ok(None),
+    }
+    if obj.contains_key("at") || obj.contains_key("every") {
+        return Err(fail("starts: \"live\" takes in, not at or every"));
+    }
+    let contains = match obj.get("contains") {
+        Some(value) => value.as_str(),
+        None => fallback_issue,
+    }
+    .map(str::trim)
+    .filter(|target| !target.is_empty())
+    .ok_or_else(|| fail("starts: \"live\" requires contains (or the measure's issue)"))?;
+    let after = obj
+        .get("in")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| fail("starts: \"live\" requires an in duration (use \"0s\" for no soak)"))?;
+    let millis = cairn_core_base::duration::parse_duration_ms(after).map_err(|error| {
+        build_failure(index, item, format!("invalid live wake duration: {error}"))
+    })?;
+    let seconds = millis.div_ceil(1_000);
+    if seconds > cairn_core::internal::orchestrator::wakes::measures::MAX_MEASURE_DELAY_SECS as u64
+    {
+        return Err(fail("live wake soak must be at most 180d"));
+    }
+    Ok(Some(LiveTiming {
+        contains: contains.to_string(),
+        soak_secs: seconds as i64,
+    }))
 }
 
 struct ConditionCreate {

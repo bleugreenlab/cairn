@@ -5,6 +5,7 @@ pub mod checks;
 pub mod child;
 pub mod conditions;
 mod launch_admission;
+pub mod live;
 #[doc(hidden)]
 pub mod matching;
 pub mod measures;

@@ -174,17 +174,17 @@ pub trait Containment: Send + Sync {
     }
 }
 
-pub struct StoreContainment<'a> {
-    orch: &'a Orchestrator,
+pub struct StoreContainment {
+    orch: Orchestrator,
 }
 
-impl<'a> StoreContainment<'a> {
-    pub fn new(orch: &'a Orchestrator) -> Self {
-        Self { orch }
+impl StoreContainment {
+    pub fn new(orch: &Orchestrator) -> Self {
+        Self { orch: orch.clone() }
     }
 }
 
-impl Containment for StoreContainment<'_> {
+impl Containment for StoreContainment {
     fn contains<'a>(
         &'a self,
         project: &'a str,
@@ -195,7 +195,7 @@ impl Containment for StoreContainment<'_> {
             let db = self.orch.db.for_project(project).await;
             let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
             let store =
-                crate::runs::branch::resolve_for_project_read(self.orch, &project_id, "main")
+                crate::runs::branch::resolve_for_project_read(&self.orch, &project_id, "main")
                     .await?
                     .repository_path;
             cairn_vcs::history::contains(&store, target_commit, boot_commit)
@@ -214,7 +214,7 @@ impl Containment for StoreContainment<'_> {
             let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
                 .await
                 .map_err(CommitRefusal::Unresolvable)?;
-            crate::runs::branch::resolve_project_commit(self.orch, &project_id, revision).await
+            crate::runs::branch::resolve_project_commit(&self.orch, &project_id, revision).await
         })
     }
 }
@@ -429,7 +429,11 @@ pub(super) async fn issue_merge_commit(
         .map_err(|error| format!("could not read {project}/{number}'s merge: {error}"))
 }
 
-async fn issue_exists(orch: &Orchestrator, project: &str, number: i32) -> Result<bool, String> {
+pub(super) async fn issue_exists(
+    orch: &Orchestrator,
+    project: &str,
+    number: i32,
+) -> Result<bool, String> {
     orch.db
         .for_project(project)
         .await

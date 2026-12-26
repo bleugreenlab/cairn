@@ -22,6 +22,16 @@ pub struct WakeSchedule {
     pub created_by: String,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_delay_secs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_cancel_reason: Option<String>,
 }
 
 pub async fn thread_home_for_job(db: &LocalDb, job_id: &str) -> Result<String, String> {
@@ -45,12 +55,27 @@ pub async fn thread_home_for_job(db: &LocalDb, job_id: &str) -> Result<String, S
 }
 
 impl WakeSchedule {
+    pub fn live_due_at(&self) -> Option<i64> {
+        self.live_at?.checked_add(self.live_delay_secs?)
+    }
+
     pub fn next_due_at(&self, now: i64) -> Option<i64> {
+        if self.live_target.is_some() {
+            return self
+                .live_due_at()
+                .filter(|due| self.state == "active" && *due > now);
+        }
         next_occurrence(self.anchor_at, self.every_ms, now)
     }
+
     pub fn due_at(&self, now: i64) -> Option<i64> {
-        due_occurrence(self.anchor_at, self.every_ms, now)
-            .filter(|due| self.last_fired_occurrence_at.is_none_or(|last| *due > last))
+        let due = if self.live_target.is_some() {
+            self.live_due_at()
+                .filter(|due| self.state == "active" && *due <= now)
+        } else {
+            due_occurrence(self.anchor_at, self.every_ms, now)
+        };
+        due.filter(|due| self.last_fired_occurrence_at.is_none_or(|last| *due > last))
     }
 }
 
@@ -91,10 +116,15 @@ fn schedule_from_row(row: &cairn_db::turso::Row) -> Result<WakeSchedule, DbError
         created_by: row.text(9)?,
         created_at: row.i64(10)?,
         updated_at: row.i64(11)?,
+        live_target: row.opt_text(12)?,
+        live_project: row.opt_text(13)?,
+        live_delay_secs: row.opt_i64(14)?,
+        live_at: row.opt_i64(15)?,
+        live_cancel_reason: row.opt_text(16)?,
     })
 }
 
-const SELECT_SCHEDULE: &str = "SELECT id, home_kind, home_id, every_ms, anchor_at, reason, state, last_fired_occurrence_at, last_evaluated_at, created_by, created_at, updated_at FROM wake_schedules";
+const SELECT_SCHEDULE: &str = "SELECT id, home_kind, home_id, every_ms, anchor_at, reason, state, last_fired_occurrence_at, last_evaluated_at, created_by, created_at, updated_at, live_target, live_project, live_delay_secs, live_at, live_cancel_reason FROM wake_schedules";
 
 pub async fn list_wake_schedules(
     db: &LocalDb,
@@ -125,43 +155,96 @@ pub async fn create_wake_schedule(
     if !(MIN_EVERY_MS..=MAX_EVERY_MS).contains(&every_ms) {
         return Err("Schedule interval must be between 5 minutes and 30 days".into());
     }
+    persist_schedule(db, thread_id, every_ms, reason, created_by, None).await
+}
+
+pub async fn create_live_wake_schedule(
+    db: &LocalDb,
+    thread_id: &str,
+    reason: &str,
+    created_by: &str,
+    target: &str,
+    project: &str,
+    delay_secs: i64,
+) -> Result<WakeSchedule, String> {
+    if delay_secs < 0 || target.trim().is_empty() || project.trim().is_empty() {
+        return Err("A live wake requires a target, project, and nonnegative delay".into());
+    }
+    persist_schedule(
+        db,
+        thread_id,
+        0,
+        reason,
+        created_by,
+        Some((target, project, delay_secs)),
+    )
+    .await
+}
+
+async fn persist_schedule(
+    db: &LocalDb,
+    thread_id: &str,
+    every_ms: i64,
+    reason: &str,
+    created_by: &str,
+    live: Option<(&str, &str, i64)>,
+) -> Result<WakeSchedule, String> {
     if reason.trim().is_empty() {
         return Err("Schedule reason cannot be empty".into());
     }
     if !matches!(created_by, "agent" | "user" | "system") {
         return Err("Schedule creator must be agent, user, or system".into());
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    let thread_id = thread_id.to_string();
-    let reason = reason.trim().to_string();
-    let created_by = created_by.to_string();
     let created_at = chrono::Utc::now().timestamp();
-    let anchor_at = created_at + (every_ms + 999) / 1_000;
-    let saved_id = id.clone();
+    let schedule = WakeSchedule {
+        id: uuid::Uuid::new_v4().to_string(),
+        home_kind: "thread".into(),
+        home_id: thread_id.to_string(),
+        every_ms,
+        anchor_at: created_at + (every_ms + 999) / 1_000,
+        reason: reason.trim().to_string(),
+        state: "active".into(),
+        last_fired_occurrence_at: None,
+        last_evaluated_at: None,
+        created_by: created_by.to_string(),
+        created_at,
+        updated_at: created_at,
+        live_target: live.map(|(target, _, _)| target.to_string()),
+        live_project: live.map(|(_, project, _)| project.to_string()),
+        live_delay_secs: live.map(|(_, _, delay_secs)| delay_secs),
+        live_at: None,
+        live_cancel_reason: None,
+    };
     db.write(move |conn| {
-        let saved_id = saved_id.clone();
-        let thread_id = thread_id.clone();
-        let reason = reason.clone();
-        let created_by = created_by.clone();
+        let schedule = schedule.clone();
         Box::pin(async move {
-        let mut rows = conn.query("SELECT status FROM threads WHERE id = ?1", params![thread_id.as_str()]).await?;
-        let status = rows.next().await?.map(|row| row.text(0)).transpose()?;
-        drop(rows);
-        if status.as_deref() != Some("active") {
-            return Err(DbError::Internal(format!("thread is not active: {thread_id}")));
-        }
-        conn.execute(
-            "INSERT INTO wake_schedules (id, home_kind, home_id, every_ms, anchor_at, reason, state, created_by, created_at, updated_at) VALUES (?1, 'thread', ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?7)",
-            params![saved_id.as_str(), thread_id.as_str(), every_ms, anchor_at, reason.as_str(), created_by.as_str(), created_at],
-        ).await?;
-        Ok(WakeSchedule {
-            id: saved_id, home_kind: "thread".into(), home_id: thread_id,
-            every_ms, anchor_at, reason, state: "active".into(),
-            last_fired_occurrence_at: None, last_evaluated_at: None,
-            created_by, created_at, updated_at: created_at,
-        })
+            if !thread_is_active(conn, &schedule.home_id).await? {
+                return Err(DbError::Internal(format!("thread is not active: {}", schedule.home_id)));
+            }
+            conn.execute(
+                "INSERT INTO wake_schedules (id, home_kind, home_id, every_ms, anchor_at, reason, state, created_by, created_at, updated_at, live_target, live_project, live_delay_secs)
+                 VALUES (?1, 'thread', ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?7, ?8, ?9, ?10)",
+                params![schedule.id.as_str(), schedule.home_id.as_str(), schedule.every_ms,
+                    schedule.anchor_at, schedule.reason.as_str(), schedule.created_by.as_str(), schedule.created_at,
+                    schedule.live_target.as_deref(), schedule.live_project.as_deref(), schedule.live_delay_secs],
+            ).await?;
+            Ok(schedule)
         })
     }).await.map_err(|error| error.to_string())
+}
+
+async fn thread_is_active(
+    conn: &cairn_db::storage::TrackedConnection,
+    thread_id: &str,
+) -> Result<bool, DbError> {
+    let mut rows = conn
+        .query(
+            "SELECT status FROM threads WHERE id = ?1",
+            params![thread_id],
+        )
+        .await?;
+    let status = rows.next().await?.map(|row| row.text(0)).transpose()?;
+    Ok(status.as_deref() == Some("active"))
 }
 
 async fn set_schedule_state(
@@ -181,7 +264,7 @@ async fn set_schedule_state(
         let state = state.clone();
         Box::pin(async move {
         Ok(conn.execute(
-            "UPDATE wake_schedules SET state = ?1, updated_at = unixepoch() WHERE id = ?2 AND home_kind = 'thread' AND home_id = ?3",
+            "UPDATE wake_schedules SET state = ?1, updated_at = unixepoch() WHERE id = ?2 AND home_kind = 'thread' AND home_id = ?3 AND state IN ('active', 'muted')",
             params![state.as_str(), schedule_id.as_str(), thread_id.as_str()],
         ).await? > 0)
         })
@@ -201,7 +284,7 @@ pub async fn unmute_wake_schedule(db: &LocalDb, thread_id: &str, id: &str) -> Re
             let mut rows = conn
                 .query(
                     "SELECT anchor_at, every_ms FROM wake_schedules
-             WHERE id = ?1 AND home_kind = 'thread' AND home_id = ?2",
+             WHERE id = ?1 AND home_kind = 'thread' AND home_id = ?2 AND state IN ('active', 'muted')",
                     params![id.as_str(), thread_id.as_str()],
                 )
                 .await?;
@@ -246,11 +329,27 @@ pub async fn delete_wake_schedule(db: &LocalDb, thread_id: &str, id: &str) -> Re
 }
 
 pub async fn load_active_wake_schedules(db: &LocalDb) -> Result<Vec<WakeSchedule>, String> {
-    db.read(|conn| {
+    load_schedules(
+        db,
+        "state = 'active' AND (live_target IS NULL OR live_at IS NOT NULL)",
+    )
+    .await
+}
+
+pub async fn load_pending_live_wake_schedules(db: &LocalDb) -> Result<Vec<WakeSchedule>, String> {
+    load_schedules(
+        db,
+        "state IN ('active', 'muted') AND live_target IS NOT NULL AND live_at IS NULL",
+    )
+    .await
+}
+
+async fn load_schedules(db: &LocalDb, filter: &'static str) -> Result<Vec<WakeSchedule>, String> {
+    db.read(move |conn| {
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    &format!("{SELECT_SCHEDULE} WHERE state = 'active' ORDER BY anchor_at, id"),
+                    &format!("{SELECT_SCHEDULE} WHERE {filter} ORDER BY anchor_at, id"),
                     (),
                 )
                 .await?;
@@ -265,6 +364,29 @@ pub async fn load_active_wake_schedules(db: &LocalDb) -> Result<Vec<WakeSchedule
     .map_err(|error| error.to_string())
 }
 
+pub async fn latch_live_wake_schedule(
+    db: &LocalDb,
+    id: &str,
+    live_at: i64,
+) -> Result<bool, String> {
+    let id = id.to_string();
+    db.write(move |conn| {
+        let id = id.clone();
+        Box::pin(async move {
+            Ok(conn
+                .execute(
+                    "UPDATE wake_schedules SET live_at = ?1, updated_at = unixepoch()
+                     WHERE id = ?2 AND state IN ('active', 'muted') AND live_target IS NOT NULL AND live_at IS NULL
+                       AND live_delay_secs <= 9223372036854775807 - MAX(0, ?1)",
+                    params![live_at, id.as_str()],
+                )
+                .await? > 0)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
 pub async fn fire_wake_schedule(
     runtime: &AttentionRuntime,
     schedule: &WakeSchedule,
@@ -273,77 +395,125 @@ pub async fn fire_wake_schedule(
     let Some(due) = schedule.due_at(now) else {
         return Ok(false);
     };
+    settle_wake_schedule(runtime, schedule, now, ScheduleSettlement::Due(due)).await
+}
+
+pub async fn cancel_live_wake_schedule(
+    runtime: &AttentionRuntime,
+    schedule: &WakeSchedule,
+    reason: &str,
+) -> Result<bool, String> {
+    settle_wake_schedule(
+        runtime,
+        schedule,
+        chrono::Utc::now().timestamp(),
+        ScheduleSettlement::Cancel(reason.to_string()),
+    )
+    .await
+}
+
+#[derive(Clone)]
+enum ScheduleSettlement {
+    Due(i64),
+    Cancel(String),
+}
+
+async fn settle_wake_schedule(
+    runtime: &AttentionRuntime,
+    schedule: &WakeSchedule,
+    now: i64,
+    settlement: ScheduleSettlement,
+) -> Result<bool, String> {
     let schedule_id = schedule.id.clone();
     let thread_id = schedule.home_id.clone();
-    let reason = schedule.reason.clone();
-    let every_ms = schedule.every_ms;
     let host = runtime.host.clone();
     let outcome = runtime.private_db.write(move |conn| {
         let host = host.clone();
         let schedule_id = schedule_id.clone();
         let thread_id = thread_id.clone();
-        let reason = reason.clone();
+        let settlement = settlement.clone();
         Box::pin(async move {
-        let mut current = conn.query(
-            "SELECT state, last_fired_occurrence_at FROM wake_schedules WHERE id = ?1 AND home_kind = 'thread' AND home_id = ?2",
-            params![schedule_id.as_str(), thread_id.as_str()],
-        ).await?;
-        let Some(row) = current.next().await? else { return Ok(None) };
-        let state = row.text(0)?;
-        let last = row.opt_i64(1)?;
-        drop(current);
-        if state != "active" || last.is_some_and(|last| last >= due) { return Ok(None); }
-        let mut thread = conn.query("SELECT status FROM threads WHERE id = ?1", params![thread_id.as_str()]).await?;
-        let status = thread.next().await?.map(|row| row.text(0)).transpose()?;
-        drop(thread);
-        if status.as_deref() != Some("active") {
-            conn.execute(
-                "UPDATE wake_schedules SET last_fired_occurrence_at = ?1, last_evaluated_at = ?2, updated_at = ?2 WHERE id = ?3",
-                params![due, now, schedule_id.as_str()],
+            let mut rows = conn.query(
+                &format!("{SELECT_SCHEDULE} WHERE id = ?1 AND home_kind = 'thread' AND home_id = ?2 AND state IN ('active', 'muted')"),
+                params![schedule_id.as_str(), thread_id.as_str()],
             ).await?;
-            return Ok(None);
-        }
-        let job_id = host.ensure_thread_session(conn, &thread_id).await?;
-        let mut runs = conn.query(
-            "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC LIMIT 1",
-            params![job_id.as_str()],
-        ).await?;
-        let run_id = runs.next().await?.map(|row| row.text(0)).transpose()?;
-        drop(runs);
-        let Some(run_id) = run_id else {
+            let Some(row) = rows.next().await? else { return Ok((false, None)) };
+            let current = schedule_from_row(&row)?;
+            drop(rows);
+            let is_live = current.live_target.is_some();
+            let (due, cancel_reason) = match settlement {
+                ScheduleSettlement::Due(due) if current.state == "active" && current.due_at(now) == Some(due) => (Some(due), None),
+                ScheduleSettlement::Cancel(reason) if is_live && current.live_at.is_none() => (None, Some(reason)),
+                _ => return Ok((false, None)),
+            };
+            let active = thread_is_active(conn, &thread_id).await?;
+            let mut job_to_nudge = None;
+            if active {
+                let job_id = host.ensure_thread_session(conn, &thread_id).await?;
+                let mut runs = conn.query(
+                    "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                    params![job_id.as_str()],
+                ).await?;
+                let run_id = runs.next().await?.map(|row| row.text(0)).transpose()?;
+                drop(runs);
+                if let Some(reason) = &cancel_reason {
+                    let content = format!(
+                        "Scheduled wake `{}` ({}) was cancelled: {reason}",
+                        current.id, current.reason,
+                    );
+                    crate::direct::settle_direct_for_job_conn(
+                        conn, &job_id, run_id.as_deref(), "system", &content, DeliveryUrgency::Steer,
+                        &uuid::Uuid::new_v4().to_string(), None, cairn_domain::WakeCause::System,
+                    ).await?;
+                } else if let Some(run_id) = run_id {
+                    let skipped = match (due, current.last_fired_occurrence_at) {
+                        (Some(due), Some(last)) if !is_live =>
+                            ((due - last) * 1_000 / current.every_ms).saturating_sub(1),
+                        _ => 0,
+                    };
+                    let content = if skipped > 0 {
+                        format!(
+                            "{}\n\n{skipped} scheduled occurrence(s) were skipped while this thread was unavailable.",
+                            current.reason,
+                        )
+                    } else {
+                        current.reason
+                    };
+                    let push_key = format!("schedule:{schedule_id}");
+                    crate::direct::insert_system_direct_push_with_key_conn(
+                        conn, &job_id, &run_id, &content, DeliveryUrgency::Steer, Some(&push_key),
+                    ).await?;
+                } else {
+                    conn.execute(
+                        "UPDATE wake_schedules SET last_evaluated_at = ?1, updated_at = ?1 WHERE id = ?2",
+                        params![now, schedule_id.as_str()],
+                    ).await?;
+                    return Ok((false, None));
+                }
+                job_to_nudge = Some(job_id);
+            }
+            let cancel_reason = cancel_reason.as_deref().or_else(||
+                (is_live && !active).then_some("owning thread is not active")
+            );
+            let state = if cancel_reason.is_some() {
+                "cancelled"
+            } else if is_live {
+                "fired"
+            } else {
+                "active"
+            };
             conn.execute(
-                "UPDATE wake_schedules SET last_evaluated_at = ?1, updated_at = ?1 WHERE id = ?2",
-                params![now, schedule_id.as_str()],
+                "UPDATE wake_schedules SET last_fired_occurrence_at = ?1, last_evaluated_at = ?2,
+                    updated_at = ?2, state = ?3, live_cancel_reason = ?4 WHERE id = ?5",
+                params![due.filter(|_| cancel_reason.is_none()), now, state, cancel_reason, schedule_id.as_str()],
             ).await?;
-            return Ok(None);
-        };
-        let skipped = last
-            .map(|last| ((due - last) * 1_000 / every_ms).saturating_sub(1))
-            .unwrap_or(0);
-        let content = if skipped > 0 {
-            format!(
-                "{reason}\n\n{skipped} scheduled occurrence(s) were skipped while this thread was unavailable."
-            )
-        } else {
-            reason.clone()
-        };
-        let push_key = format!("schedule:{schedule_id}");
-        crate::direct::insert_system_direct_push_with_key_conn(
-            conn, &job_id, &run_id, &content, DeliveryUrgency::Steer, Some(&push_key),
-        ).await?;
-        conn.execute(
-            "UPDATE wake_schedules SET last_fired_occurrence_at = ?1, last_evaluated_at = ?2, updated_at = ?2 WHERE id = ?3",
-            params![due, now, schedule_id.as_str()],
-        ).await?;
-        Ok(Some(job_id))
+            Ok((cancel_reason.is_some() || job_to_nudge.is_some(), job_to_nudge))
         })
     }).await.map_err(|error| error.to_string())?;
-    if let Some(job_id) = outcome {
+    if let Some(job_id) = outcome.1 {
         runtime.host.nudge(&job_id, DeliveryUrgency::Steer)?;
-        Ok(true)
-    } else {
-        Ok(false)
     }
+    Ok(outcome.0)
 }
 
 #[cfg(test)]
@@ -385,6 +555,11 @@ mod tests {
             created_by: "agent".into(),
             created_at: created,
             updated_at: created,
+            live_target: None,
+            live_project: None,
+            live_delay_secs: None,
+            live_at: None,
+            live_cancel_reason: None,
         };
         assert_eq!(schedule.due_at(created), None);
         assert_eq!(schedule.due_at(anchor - 1), None);
@@ -406,6 +581,7 @@ mod tests {
         assert_eq!(persisted.anchor_at, persisted.created_at + EVERY_MS / 1_000);
         assert_eq!(created, persisted);
         assert_eq!(persisted.due_at(persisted.created_at + 1), None);
+        assert_live_schedule_deadline(&db, created).await;
     }
 
     #[tokio::test]
@@ -430,6 +606,52 @@ mod tests {
             Some(persisted.anchor_at)
         );
     }
+    async fn assert_live_schedule_deadline(db: &LocalDb, recurring: WakeSchedule) {
+        let live =
+            create_live_wake_schedule(db, "thread", "check logs", "agent", "target", "P", 900)
+                .await
+                .unwrap();
+        assert_eq!(
+            load_pending_live_wake_schedules(db).await.unwrap(),
+            vec![live.clone()]
+        );
+        assert_eq!(
+            load_active_wake_schedules(db).await.unwrap(),
+            vec![recurring]
+        );
+        assert_eq!(live.due_at(i64::MAX), None);
+        assert!(mute_wake_schedule(db, "thread", &live.id).await.unwrap());
+        let muted = load_pending_live_wake_schedules(db).await.unwrap();
+        assert_eq!(muted[0].id, live.id);
+        assert_eq!(muted[0].state, "muted");
+        assert!(latch_live_wake_schedule(db, &live.id, 100).await.unwrap());
+        assert!(!latch_live_wake_schedule(db, &live.id, 200).await.unwrap());
+        assert!(load_pending_live_wake_schedules(db)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!load_active_wake_schedules(db)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.id == live.id));
+        assert!(unmute_wake_schedule(db, "thread", &live.id).await.unwrap());
+        let live = load_active_wake_schedules(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == live.id)
+            .unwrap();
+        assert_eq!(live.live_target.as_deref(), Some("target"));
+        assert_eq!(live.live_project.as_deref(), Some("P"));
+        assert_eq!(live.live_at, Some(100));
+        assert_eq!(live.next_due_at(999), Some(1000));
+        assert_eq!(live.due_at(999), None);
+        assert_eq!(live.due_at(1000), Some(1000));
+        assert_eq!(live.due_at(2000), Some(1000));
+        assert_eq!(live.next_due_at(1000), None);
+    }
+
     #[test]
     fn anchored_occurrences_do_not_drift_when_evaluated_late() {
         assert_eq!(due_occurrence(100, 10_000, 137), Some(130));
@@ -459,6 +681,11 @@ mod tests {
             created_by: "agent".into(),
             created_at: 100,
             updated_at: 100,
+            live_target: None,
+            live_project: None,
+            live_delay_secs: None,
+            live_at: None,
+            live_cancel_reason: None,
         };
         assert_eq!(schedule.due_at(139), None);
         assert_eq!(schedule.due_at(140), Some(140));
