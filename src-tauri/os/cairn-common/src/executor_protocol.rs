@@ -12129,6 +12129,11 @@ pub struct LearnedResourceEstimate {
 /// deployment command carries the same script fields and returns the same result;
 /// an older executor can run the script and does not reclaim source checkouts.
 ///
+/// Inference retention uses the shared nonblocking exclusive file lock for
+/// executor-local coordination. On Linux it still contends with the launch
+/// script's flock on the same file. No request or reply changes, and older
+/// peers need no different behavior.
+///
 /// Version 224 (cairn/8044) protects outside-agent key files under the Cairn home
 /// with the executor's operator credential floor. Before this version, a refused
 /// operator credential read says nothing about those files.
