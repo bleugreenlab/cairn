@@ -1,3 +1,4 @@
+pub mod address;
 pub mod dependency;
 pub mod engine;
 pub mod grammar;

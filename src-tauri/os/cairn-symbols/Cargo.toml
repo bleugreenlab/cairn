@@ -9,6 +9,7 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
+cairn-uri = { path = "../cairn-uri" }
 # Path, glob, and formatting helpers re-exported into cairn-core so store-native
 # and direct byte renderers share one canonical implementation.
 globset = "0.4"

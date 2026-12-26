@@ -1,4 +1,5 @@
 use crate::handlers::read::{error_segment, Produced};
+use cairn_common::query::file_read_accepted_keys;
 use cairn_common::query::{split_target_query, QueryParam};
 use cairn_common::read::{ImageBlock, NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
 use cairn_core::internal::callback::target::invalid_target_error;
@@ -1202,53 +1203,6 @@ pub(super) fn missing_hash_hint(target: &str) -> Option<String> {
         file_address(identity, branch, [("symbol", fragment.into())])
     }?;
     Some(format!("\nUse `{address}` to address a declaration or a line range rather than a literal '#' filename."))
-}
-
-pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'static str] {
-    if find_query_value(params, "symbol").is_some() {
-        &["symbol", "branch"]
-    } else if find_query_value(params, "grep").is_some() {
-        &[
-            "grep",
-            "glob",
-            "type",
-            "output_mode",
-            "context",
-            "-A",
-            "-B",
-            "-C",
-            "-i",
-            "-n",
-            "head_limit",
-            "head_offset",
-            "offset",
-            "limit",
-            "multiline",
-            "only_matching",
-            "exclude",
-            "branch",
-        ]
-    } else if find_query_value(params, "ast").is_some() {
-        &["ast", "glob", "branch"]
-    } else if outline_requested(params) {
-        &["outline", "glob", "branch"]
-    } else if find_query_value(params, "glob").is_some() {
-        &["glob", "offset", "limit", "output_mode", "branch"]
-    } else {
-        &[
-            "offset",
-            "limit",
-            "issue_history",
-            "annotations",
-            "char_offset",
-            "branch",
-        ]
-    }
-}
-
-fn outline_requested(params: &[QueryParam]) -> bool {
-    cairn_common::query::parse_flag(find_query_value(params, "outline"), "outline")
-        == Ok(Some(true))
 }
 
 fn parse_file_projection(

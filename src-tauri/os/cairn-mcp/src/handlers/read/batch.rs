@@ -1,4 +1,5 @@
 use cairn_common::protocol::RefusalClass;
+use cairn_common::query::{bare_path_file_target, BARE_PATH};
 use cairn_common::query::{encode_query_params, split_target_query, QueryParam};
 use cairn_common::read::{NaturalUnit, ReadBatchEnvelope, ReadSegment, SegmentKind, SegmentMeta};
 use cairn_core::internal::callback::read_policy::{is_cairn_resource_target, target_refusal};
@@ -662,42 +663,6 @@ async fn produce_file_target(
     .await
 }
 
-const BARE_PATH: &str =
-    "a target with no scheme that names a project path reads as that `file:` path";
-
-fn bare_path_file_target(target: &str) -> Option<(String, cairn_common::adjustment::Adjustment)> {
-    let (identity, query) = match target.split_once('?') {
-        Some((identity, query)) => (identity, Some(query)),
-        None => (target, None),
-    };
-    let schemed = identity.split_once(':').is_some_and(|(scheme, _)| {
-        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    });
-    let path = identity.trim_start_matches("./");
-    if schemed
-        || path.is_empty()
-        || path.starts_with(['/', '\\', '~'])
-        || std::path::Path::new(path).is_absolute()
-    {
-        return None;
-    }
-    let file_identity = format!("file:{path}");
-    let adjustment = cairn_common::adjustment::Adjustment::new(
-        "address",
-        format!("`{identity}`"),
-        format!("`{file_identity}`"),
-        BARE_PATH,
-    );
-    let file_target = match query {
-        Some(query) => format!("{file_identity}?{query}"),
-        None => file_identity,
-    };
-    Some((file_target, adjustment))
-}
-
 fn branch_only(target: &str) -> String {
     let Ok(split) = split_target_query(target) else {
         return target.to_string();
@@ -750,7 +715,7 @@ fn drop_unread_file_keys(target: &str) -> (String, Vec<cairn_common::adjustment:
     if split.params.iter().any(|param| param.key == "symbol") {
         return (target.to_string(), Vec::new());
     }
-    let accepted = super::file::file_read_accepted_keys(&split.params);
+    let accepted = cairn_common::query::file_read_accepted_keys(&split.params);
     let unread: Vec<&str> = split
         .params
         .iter()

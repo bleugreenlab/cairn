@@ -475,6 +475,10 @@ A sole `{waitFor:...}` item suspends until the thing it names happens, and resum
     }
 }
 
+pub fn served_tools() -> Vec<rmcp::model::Tool> {
+    CairnMcpServer::tool_router().list_all()
+}
+
 fn is_cell(result: &str) -> bool {
     serde_json::from_str::<cairn_common::js_call::CellEnvelope>(result).is_ok()
 }

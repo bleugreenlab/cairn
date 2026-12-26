@@ -6,6 +6,7 @@ use cairn_core_base::db::DbState;
 use cairn_core_base::jj;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::SearchIndex;
+use cairn_impact::address::DEFAULT_LIMIT;
 use serde_json::Value;
 
 use super::*;

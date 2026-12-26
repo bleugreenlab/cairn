@@ -194,6 +194,96 @@ pub fn parse_flag(value: Option<&str>, key: &str) -> Result<Option<bool>, String
     }
 }
 
+pub fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'static str] {
+    let has = |key: &str| params.iter().any(|param| param.key == key);
+    if has("symbol") {
+        &["symbol", "branch"]
+    } else if has("grep") {
+        &[
+            "grep",
+            "glob",
+            "type",
+            "output_mode",
+            "context",
+            "-A",
+            "-B",
+            "-C",
+            "-i",
+            "-n",
+            "head_limit",
+            "head_offset",
+            "offset",
+            "limit",
+            "multiline",
+            "only_matching",
+            "exclude",
+            "branch",
+        ]
+    } else if has("ast") {
+        &["ast", "glob", "branch"]
+    } else if outline_requested(params) {
+        &["outline", "glob", "branch"]
+    } else if has("glob") {
+        &["glob", "offset", "limit", "output_mode", "branch"]
+    } else {
+        &[
+            "offset",
+            "limit",
+            "issue_history",
+            "annotations",
+            "char_offset",
+            "branch",
+        ]
+    }
+}
+
+fn outline_requested(params: &[QueryParam]) -> bool {
+    parse_flag(
+        params
+            .iter()
+            .rev()
+            .find(|param| param.key == "outline")
+            .map(|param| param.value.as_str()),
+        "outline",
+    ) == Ok(Some(true))
+}
+
+pub const BARE_PATH: &str =
+    "a target with no scheme that names a project path reads as that `file:` path";
+
+pub fn bare_path_file_target(target: &str) -> Option<(String, crate::adjustment::Adjustment)> {
+    let (identity, query) = match target.split_once('?') {
+        Some((identity, query)) => (identity, Some(query)),
+        None => (target, None),
+    };
+    let schemed = identity.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    let path = identity.trim_start_matches("./");
+    if schemed
+        || path.is_empty()
+        || path.starts_with(['/', '\\', '~'])
+        || std::path::Path::new(path).is_absolute()
+    {
+        return None;
+    }
+    let file_identity = format!("file:{path}");
+    let adjustment = crate::adjustment::Adjustment::new(
+        "address",
+        format!("`{identity}`"),
+        format!("`{file_identity}`"),
+        BARE_PATH,
+    );
+    let file_target = match query {
+        Some(query) => format!("{file_identity}?{query}"),
+        None => file_identity,
+    };
+    Some((file_target, adjustment))
+}
+
 pub fn read_modifier_label(key: &str, grammar: &str) -> String {
     match grammar {
         "bool" => format!("{key}[=true|false|1|0]"),

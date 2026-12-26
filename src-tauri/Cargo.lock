@@ -2001,6 +2001,7 @@ dependencies = [
  "ast-grep-core",
  "ast-grep-language",
  "ast-grep-outline",
+ "cairn-uri",
  "globset",
  "grep-regex",
  "ignore",

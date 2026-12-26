@@ -4,22 +4,11 @@ use cairn_common::query::QueryParam;
 
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::symbols::engine::lang_for_path;
-use cairn_core::symbols::nav::{query as symbol_query, query_bytes, NavProjection, SymbolOp};
+use cairn_core::symbols::nav::{query as symbol_query, query_bytes};
 use cairn_core_base::storage::RowExt;
+use cairn_symbols::symbols::address::parse_query;
 
-use super::common::{load_node_job, parse_optional_usize_param, read_resource, NodeCoordinate};
-use cairn_core::internal::resource_support::query::find_query_value;
-
-const SYMBOL_KEYS: &[&str] = &[
-    "op",
-    "in",
-    "-A",
-    "-B",
-    "-C",
-    "context",
-    "head_limit",
-    "limit",
-];
+use super::common::{load_node_job, read_resource, NodeCoordinate};
 
 pub(crate) async fn read_node_symbols(
     orch: &Orchestrator,
@@ -200,30 +189,6 @@ async fn project_repo_path(
     }
 }
 
-fn parse_query(
-    params: &[QueryParam],
-) -> Result<(Option<SymbolOp>, Option<String>, NavProjection), String> {
-    if let Some(unsupported) = params
-        .iter()
-        .find(|param| !SYMBOL_KEYS.contains(&param.key.as_str()))
-    {
-        return Err(format!(
-            "Unsupported query parameter '{}' for symbol resources (supported: {})",
-            unsupported.key,
-            SYMBOL_KEYS.join(", ")
-        ));
-    }
-    let glob = find_query_value(params, "in").map(str::to_string);
-    if let Some(glob) = &glob {
-        cairn_core::symbols::walk::build_globset(glob)?;
-    }
-    let op = match find_query_value(params, "op") {
-        None | Some("") => None,
-        Some(name) => Some(SymbolOp::from_name(name).ok_or_else(|| format!("Unknown symbol op '{name}' (card|definition|references|callers|implementations; default: card)"))?),
-    };
-    Ok((op, glob, build_projection(params)?))
-}
-
 pub(super) fn dispatch(
     worktree: &Path,
     symbol: Option<&str>,
@@ -234,31 +199,6 @@ pub(super) fn dispatch(
         return Ok(usage());
     };
     Ok(symbol_query(worktree, worktree, op, symbol, glob.as_deref(), &projection).body)
-}
-
-fn build_projection(params: &[QueryParam]) -> Result<NavProjection, String> {
-    let u = |key: &str| parse_optional_usize_param(params, key);
-    let ctx = match (u("-C")?, u("context")?) {
-        (Some(c), _) => Some(c),
-        (None, c) => c,
-    };
-    let mut before = ctx.unwrap_or(0);
-    let mut after = ctx.unwrap_or(0);
-    if let Some(a) = u("-A")? {
-        after = a;
-    }
-    if let Some(b) = u("-B")? {
-        before = b;
-    }
-    let limit = match (u("head_limit")?, u("limit")?) {
-        (Some(h), _) => Some(h),
-        (None, l) => l,
-    };
-    Ok(NavProjection {
-        before,
-        after,
-        limit,
-    })
 }
 
 fn usage() -> String {
@@ -329,7 +269,6 @@ mod tests {
 
     #[test]
     fn bad_integer_returns_error_message() {
-        build_projection(&[qp("-C", "abc")]).unwrap_err();
         dispatch(Path::new("."), Some("Symbol"), &[qp("-C", "abc")]).unwrap_err();
         dispatch(Path::new("."), Some("Symbol"), &[qp("in", "[")]).unwrap_err();
         assert!(base_provenance("main", "0123456789abcdef")

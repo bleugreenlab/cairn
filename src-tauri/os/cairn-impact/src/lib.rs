@@ -1,3 +1,4 @@
+pub mod address;
 mod bloom;
 mod calibration;
 mod context;
