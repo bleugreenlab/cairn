@@ -21,7 +21,6 @@ fn version(name: &str) -> &str {
         .unwrap()
 }
 fn main() {
-    cairn_checkenv::install_checkout_identity(env!("CARGO_MANIFEST_DIR"));
     println!(
         "// Canonical protocol v{}, framing v{}",
         version("COMPANION_PROTOCOL_VERSION"),

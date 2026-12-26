@@ -48,7 +48,7 @@ mcpServers:
     headers:
       Authorization: Bearer ${BUGS_TOKEN}
 checks:
-  # Write runs compile-free checks. Review covers feedback checks; main carries
+  # Write avoids workspace builds. Review covers feedback checks; main carries
   # the full Rust runs.
   # docs/checks.md ("This repository's checks") describes the cadence budgets.
   #
@@ -621,6 +621,40 @@ checks:
     - scripts/lib/pinned-download.ts
     - scripts/lib/cache-home.ts
     - package.json
+  ios-wire:
+    command: bun run ios:wire:check
+    when: write
+    executor:
+      requiredToolchains: [bun, rust]
+    verdictPlatforms: [linux]
+    impact:
+    - package.json
+    - rust-toolchain.toml
+    - scripts/ios-wire-*.ts
+    - src-tauri/os/cairn-core/examples/generate_ios_companion_wire.rs
+    - src-tauri/os/cairn-common/src/companion_protocol.rs
+    - src-tauri/os/cairn-core/src/companion_projection.rs
+    - ios/Cairn/Companion/GeneratedCompanionWire.swift
+  ios-approvals-wire:
+    command: bun run ios:approvals:wire:check
+    when: write
+    executor:
+      requiredToolchains: [bun, rust]
+    verdictPlatforms: [linux]
+    impact:
+    - package.json
+    - rust-toolchain.toml
+    - scripts/ios-approvals-wire-*.ts
+    - src-tauri/os/cairn-core/examples/generate_ios_approvals_wire.rs
+    - src-tauri/os/cairn-common/src/approvals.rs
+    - src-tauri/os/cairn-common/src/approvals_display_ranges.rs
+    - src-tauri/os/cairn-common/src/identity.rs
+    - api/src/lib/approvals.ts
+    - api/src/lib/approvals-companion.ts
+    - api/src/lib/approvals-display-ranges.ts
+    - api/src/routes/approvals.ts
+    - contracts/approvals-phone-v1.openapi.json
+    - ios/Cairn/Approvals/GeneratedApprovalsWire.swift
   containment-inventory:
     command: bun run containment:inventory:check
     executor:

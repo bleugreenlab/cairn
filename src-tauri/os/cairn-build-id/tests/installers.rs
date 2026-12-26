@@ -5,7 +5,12 @@ const INSTALL: &str = "cairn_build_id::install();";
 const EXAMPLE_INSTALL: &str = "cairn_checkenv::install_checkout_identity(";
 
 // WHY: Frozen-input replay must not hash the live checkout.
-const NO_IDENTITY_EXAMPLES: [(&str, &str); 1] = [("cairn-fleet", "execution_placement")];
+const NO_IDENTITY_EXAMPLES: [(&str, &str); 3] = [
+    ("cairn-fleet", "execution_placement"),
+    // WHY: The iOS wire checks compile these text-only examples with standalone rustc.
+    ("cairn-core", "generate_ios_companion_wire"),
+    ("cairn-core", "generate_ios_approvals_wire"),
+];
 
 fn workspace_metadata() -> Value {
     let output = std::process::Command::new(env!("CARGO"))

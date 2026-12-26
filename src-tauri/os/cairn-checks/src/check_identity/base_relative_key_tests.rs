@@ -964,6 +964,8 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "claude-contract"
             | "uri-wasm"
             | "uri-wasm-inputs"
+            | "ios-wire"
+            | "ios-approvals-wire"
             | "macos-tests"
             | "macos-app-compile"
             | "windows-tests"

@@ -1,11 +1,9 @@
-use std::{env, fs, path::PathBuf};
+use std::fs;
 
 fn main() {
-    cairn_checkenv::install_checkout_identity(env!("CARGO_MANIFEST_DIR"));
-    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
-    let approvals = fs::read_to_string(root.join("src-tauri/os/cairn-common/src/approvals.rs"))
+    let approvals = fs::read_to_string("src-tauri/os/cairn-common/src/approvals.rs")
         .expect("read canonical approvals owner");
-    let identity = fs::read_to_string(root.join("src-tauri/os/cairn-common/src/identity.rs"))
+    let identity = fs::read_to_string("src-tauri/os/cairn-common/src/identity.rs")
         .expect("read canonical identity owner");
 
     for marker in [
