@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cairn_common::authorization::{
-    AuthorityAction, AuthorityAudience, AuthorityConstraintSet, AuthorityGrant, AuthorityLifetime,
+    AuthorityAction, AuthorityAudience, AuthorityConstraintSet, AuthorityGrant,
     AuthorityLifetimeKind, AuthorityMutation, AuthorityPlace, AuthorityPrincipal,
     AuthorityProvenance, AuthorityRequest, AuthorityScope,
 };
@@ -551,17 +551,7 @@ pub async fn standing_grants(
     db: &LocalDb,
     client: &ServedApiClient,
 ) -> Result<Vec<AuthorityGrant>, String> {
-    let principal = principal(client);
-    let now = now_secs();
-    Ok(authorization::list_grants(db, 10_000)
-        .await?
-        .into_iter()
-        .filter(|grant| {
-            matches!(grant.lifetime, AuthorityLifetime::Standing)
-                && grant.principal.actor.as_ref() == Some(&principal)
-                && !grant.is_spent(now)
-        })
-        .collect())
+    authorization::live_standing_grants_for_external_principal(db, &principal(client)).await
 }
 
 pub async fn grant_remote(
@@ -778,6 +768,54 @@ mod tests {
             rationale: None,
             delegated_from: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn oldest_standing_grant_survives_spent_workspace_history() {
+        use crate::callback::api_client;
+        use crate::orchestrator::attention_delivery::testing::test_orchestrator;
+
+        let db = Arc::new(
+            cairn_core_base::storage::migrated_test_db("served-api-oldest-grant.db").await,
+        );
+        let (client, _) = mint(&db, "dig").await.unwrap();
+        let scope = messages_scope();
+        let old = grant_standing(&db, &client, scope.clone(), "original".into(), provenance())
+            .await
+            .unwrap();
+
+        db.execute_script(
+            "UPDATE authority_grants SET created_at=1;
+             WITH RECURSIVE n(x) AS (SELECT 2 UNION ALL SELECT x+1 FROM n WHERE x<501)
+             INSERT INTO authority_grants
+                (id, scope_key, place_kind, action, scope_json, constraints_json,
+                 principal_json, audience_json, workspace_id, lifetime_kind,
+                 provenance_json, created_at, revoked_at)
+             SELECT 'spent-'||x, scope_key, place_kind, action, scope_json, constraints_json,
+                    principal_json, audience_json, workspace_id, lifetime_kind,
+                    provenance_json, x, x
+             FROM authority_grants CROSS JOIN n WHERE created_at=1;",
+        )
+        .await
+        .unwrap();
+
+        let listed = standing_grants(&db, &client).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, old.id);
+
+        let orch = test_orchestrator(db.clone());
+        let origin = api_client::origin(&client).unwrap();
+        assert!(api_client::holds(&orch, &origin, &scope).await);
+
+        let existing = grant_standing(&db, &client, scope.clone(), "repeat".into(), provenance())
+            .await
+            .unwrap();
+        assert_eq!(existing.id, old.id);
+        let stored =
+            cairn_db::storage::authority::candidate_grants(&db, WORKSPACE_ID, &scope.shorthand())
+                .await
+                .unwrap();
+        assert_eq!(stored.len(), 501);
     }
 
     #[tokio::test]

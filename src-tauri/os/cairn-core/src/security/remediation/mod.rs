@@ -9,7 +9,7 @@ use cairn_common::security::{registry, SecretCategory, SecretId};
 use cairn_db::storage::{quarantine, DbResult, LocalDb};
 
 pub use inventory::{AffectedRecord, Inventory, InventoryRoots};
-pub use revoke::Revoked;
+pub use revoke::{RevocationFailure, Revoked};
 pub use rotation::{rotation_hook, RotationHook};
 pub use sink::{Disposition, Gate, Reach, RecordClass, SinkKind, ALL_SINKS};
 pub use store::{DiscoveredVia, IncidentRecord, IncidentStatus};
@@ -121,9 +121,30 @@ pub async fn respond_in(
     )
     .await?;
 
+    if !revoked.failures.is_empty() {
+        store::set_status(db, &incident_id, IncidentStatus::ActionRequired, at).await?;
+        let detail = revoked
+            .failures
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        store::journal(
+            db,
+            &incident_id,
+            "revocation_incomplete",
+            SYSTEM_ACTOR,
+            Some(&detail),
+            at,
+        )
+        .await?;
+    }
+
     let snapshot = registry().snapshot();
     let inventory = inventory::take_inventory_in(db, &snapshot, secret_id, roots).await?;
-    store::set_status(db, &incident_id, IncidentStatus::Inventoried, at).await?;
+    if revoked.failures.is_empty() {
+        store::set_status(db, &incident_id, IncidentStatus::Inventoried, at).await?;
+    }
     store::journal(
         db,
         &incident_id,
@@ -185,7 +206,7 @@ pub async fn respond_in(
         at,
     )
     .await?;
-    let status = if reported > 0 {
+    let status = if reported > 0 || !revoked.failures.is_empty() {
         IncidentStatus::ActionRequired
     } else {
         IncidentStatus::Contained
@@ -207,11 +228,12 @@ pub async fn respond_in(
     .await?;
 
     log::warn!(
-        "disclosure incident {incident_id} for {secret_id}: revoked {} lease(s) and {} grant(s); \
+        "disclosure incident {incident_id} for {secret_id}: revoked {} lease(s) and {} grant(s), {} revocation failure(s); \
          withheld {quarantined} record(s), {reported} still served in ungated stores, purged \
          {purged}, invalidated {}; rotation required at {}",
         revoked.leases,
         revoked.grants,
+        revoked.failures.len(),
         rebuilt.invalidated,
         rotation.provider,
     );

@@ -1,5 +1,5 @@
 use cairn_common::security::SecretId;
-use cairn_db::storage::LocalDb;
+use cairn_db::storage::{authority, LocalDb};
 
 use crate::authorization;
 use crate::security::leases;
@@ -9,11 +9,36 @@ pub struct Revoked {
     pub leases: usize,
     pub grants: usize,
     pub scopes: Vec<String>,
+    pub failures: Vec<RevocationFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevocationFailure {
+    GrantLookup,
+    ScopeMismatch { grant_id: String },
+    GrantRevoke { grant_id: String },
+}
+
+impl std::fmt::Display for RevocationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GrantLookup => f.write_str("could not look up authority grants"),
+            Self::ScopeMismatch { grant_id } => {
+                write!(
+                    f,
+                    "authority grant {grant_id} did not match the disclosed scopes"
+                )
+            }
+            Self::GrantRevoke { grant_id } => {
+                write!(f, "could not revoke authority grant {grant_id}")
+            }
+        }
+    }
 }
 
 impl Revoked {
     pub fn is_empty(&self) -> bool {
-        self.leases == 0 && self.grants == 0
+        self.leases == 0 && self.grants == 0 && self.failures.is_empty()
     }
 }
 
@@ -23,41 +48,52 @@ pub async fn revoke_authority(db: &LocalDb, secret_id: &SecretId) -> Revoked {
     let scopes = leases().scopes_for_secret(secret_id);
     let revoked_leases = leases().revoke_secret(secret_id);
 
-    let mut grants = 0;
-    if !scopes.is_empty() {
-        match authorization::list_grants(db, GRANT_SCAN_LIMIT).await {
-            Ok(all) => {
-                for grant in all {
-                    if grant.revoked_at.is_some() {
-                        continue;
-                    }
-                    if !scopes.contains(&grant.scope.shorthand()) {
-                        continue;
-                    }
-                    match authorization::revoke_grant(db, &grant.id, Some(REVOKED_BY)).await {
-                        Ok(true) => grants += 1,
-                        Ok(false) => {}
-                        Err(error) => log::warn!(
-                            "disclosure response could not revoke grant {}: {error}",
-                            grant.id
-                        ),
-                    }
-                }
-            }
+    let mut revoked = Revoked {
+        leases: revoked_leases,
+        scopes,
+        ..Revoked::default()
+    };
+    let candidates = match authority::candidate_grants_for_keys(
+        db,
+        authorization::WORKSPACE_ID,
+        &revoked.scopes,
+    )
+    .await
+    {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            log::warn!("disclosure response could not look up authority grants: {error}");
+            revoked.failures.push(RevocationFailure::GrantLookup);
+            return revoked;
+        }
+    };
+
+    for grant in candidates {
+        if !revoked.scopes.contains(&grant.scope.shorthand()) {
+            revoked
+                .failures
+                .push(RevocationFailure::ScopeMismatch { grant_id: grant.id });
+            continue;
+        }
+        if grant.revoked_at.is_some() {
+            continue;
+        }
+        match authorization::revoke_grant(db, &grant.id, Some(REVOKED_BY)).await {
+            Ok(true) => revoked.grants += 1,
+            Ok(false) => {}
             Err(error) => {
-                log::warn!("disclosure response could not list authority grants: {error}")
+                log::warn!(
+                    "disclosure response could not revoke grant {}: {error}",
+                    grant.id
+                );
+                revoked
+                    .failures
+                    .push(RevocationFailure::GrantRevoke { grant_id: grant.id });
             }
         }
     }
-
-    Revoked {
-        leases: revoked_leases,
-        grants,
-        scopes,
-    }
+    revoked
 }
-
-const GRANT_SCAN_LIMIT: i64 = 10_000;
 
 const REVOKED_BY: &str = "disclosure-response";
 

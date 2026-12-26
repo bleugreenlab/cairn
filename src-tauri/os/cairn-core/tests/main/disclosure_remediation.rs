@@ -1,12 +1,18 @@
 use crate::common;
 
+use cairn_common::authorization::{
+    AuthorityAudience, AuthorityGrant, AuthorityLifetime, AuthorityPrincipal,
+};
+use cairn_common::security::LeaseAudience;
+use cairn_core::internal::authorization::WORKSPACE_ID;
 use cairn_core::internal::security::remediation::{
     self, sink::Reach, Disclosure, InventoryRoots, SinkKind, ALL_SINKS,
 };
+use cairn_core::internal::security::{leases, CredentialLease, CredentialSource, LeaseTerms};
 use cairn_core::internal::security::{
     registry, SecretCategory, SecretGuard, SecretId, SecretMaterial,
 };
-use cairn_db::storage::{quarantine, LocalDb};
+use cairn_db::storage::{authority, quarantine, LocalDb};
 
 // WHY: the secret registry is process-wide and these tests share one binary, so
 // each test registers a credential carrying its own tag.
@@ -450,4 +456,187 @@ async fn outbox_ops(
     })
     .await
     .unwrap()
+}
+
+fn disclosure_grant(id: &str, source: &CredentialSource, created_at: i64) -> AuthorityGrant {
+    AuthorityGrant {
+        id: id.into(),
+        scope: source.scope(),
+        principal: AuthorityPrincipal::default(),
+        audience: AuthorityAudience::workspace(WORKSPACE_ID),
+        lifetime: AuthorityLifetime::Standing,
+        constraints: Default::default(),
+        provenance: Default::default(),
+        created_at,
+        expires_at: None,
+        consumed_at: None,
+        revoked_at: None,
+        lapsed_at: None,
+    }
+}
+
+fn issue_disclosure_lease(source: &CredentialSource, tag: &str) -> CredentialLease {
+    leases().issue(
+        LeaseTerms {
+            source,
+            audience: LeaseAudience::https("api.github.com"),
+            expires_at: chrono::Utc::now().timestamp() + 3_600,
+            purpose: "disclosure remediation test",
+        },
+        format!("ghs_{}", credential(tag)),
+    )
+}
+
+#[tokio::test]
+async fn disclosure_revokes_the_oldest_matching_grant_beyond_spent_history() {
+    let (temp, db) = common::migrated_db().await;
+    let source = CredentialSource::GitHubInstallation {
+        installation_id: 819201,
+    };
+    let unrelated = CredentialSource::GitHubInstallation {
+        installation_id: 819202,
+    };
+    let oldest = disclosure_grant("oldest", &source, 1);
+    authority::insert_grant(&db, &oldest).await.unwrap();
+    authority::insert_grant(&db, &disclosure_grant("unrelated", &unrelated, 2))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            "WITH RECURSIVE spent(created) AS (
+                 VALUES (3) UNION ALL SELECT created + 1 FROM spent WHERE created < 503
+             )
+             INSERT INTO authority_grants (
+                 id, scope_key, place_kind, action, scope_json, constraints_json, principal_json,
+                 audience_json, workspace_id, lifetime_kind, provenance_json, created_at, revoked_at
+             )
+             SELECT 'spent-' || created, scope_key, place_kind, action, scope_json, constraints_json,
+                    principal_json, audience_json, workspace_id, lifetime_kind, provenance_json,
+                    created, 504
+             FROM spent, authority_grants WHERE id = 'oldest'",
+            (),
+        )
+        .await
+        .unwrap(),
+        501
+    );
+
+    let lease = issue_disclosure_lease(&source, "oldest");
+    let response = remediation::respond_in(
+        &db,
+        &Disclosure::declared(lease.secret_id().clone(), None),
+        &empty_roots(&temp),
+    )
+    .await
+    .unwrap();
+
+    assert!(lease
+        .present(&LeaseAudience::https("api.github.com"))
+        .is_err());
+    assert_eq!(response.revoked.leases, 1);
+    assert_eq!(response.revoked.grants, 1);
+    assert!(response.revoked.failures.is_empty());
+    assert!(authority::get_grant(&db, "oldest")
+        .await
+        .unwrap()
+        .unwrap()
+        .revoked_at
+        .is_some());
+    assert!(authority::get_grant(&db, "unrelated")
+        .await
+        .unwrap()
+        .unwrap()
+        .revoked_at
+        .is_none());
+}
+
+async fn assert_revocation_action_required(
+    db: &LocalDb,
+    response: &remediation::Response,
+    failure: remediation::RevocationFailure,
+) {
+    assert_eq!(response.revoked.leases, 1);
+    assert_eq!(response.revoked.grants, 0);
+    assert_eq!(
+        response.revoked.failures.as_slice(),
+        std::slice::from_ref(&failure)
+    );
+    assert_eq!(response.reported, 0);
+    let incident = remediation::store::get_incident(db, &response.incident_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(incident.status, remediation::IncidentStatus::ActionRequired);
+    let actions = remediation::store::actions_for(db, &response.incident_id)
+        .await
+        .unwrap();
+    let entry = actions
+        .iter()
+        .find(|action| action.action == "revocation_incomplete")
+        .expect("incomplete revocation must be journaled");
+    assert_eq!(entry.detail.as_deref(), Some(failure.to_string().as_str()));
+}
+
+#[tokio::test]
+async fn disclosure_with_failed_grant_lookup_requires_action() {
+    let (temp, db) = common::migrated_db().await;
+    let source = CredentialSource::GitHubInstallation {
+        installation_id: 819203,
+    };
+    authority::insert_grant(&db, &disclosure_grant("bad-scope", &source, 1))
+        .await
+        .unwrap();
+    db.execute(
+        "UPDATE authority_grants SET scope_json = '{}' WHERE id = 'bad-scope'",
+        (),
+    )
+    .await
+    .unwrap();
+
+    let lease = issue_disclosure_lease(&source, "failedlookup");
+    let response = remediation::respond_in(
+        &db,
+        &Disclosure::declared(lease.secret_id().clone(), None),
+        &empty_roots(&temp),
+    )
+    .await
+    .unwrap();
+
+    assert_revocation_action_required(&db, &response, remediation::RevocationFailure::GrantLookup)
+        .await;
+}
+
+#[tokio::test]
+async fn disclosure_with_failed_grant_revoke_requires_action() {
+    let (temp, db) = common::migrated_db().await;
+    let source = CredentialSource::GitHubInstallation {
+        installation_id: 819204,
+    };
+    authority::insert_grant(&db, &disclosure_grant("blocked-revoke", &source, 1))
+        .await
+        .unwrap();
+    db.execute_script(
+        "CREATE TRIGGER block_disclosure_revoke BEFORE UPDATE OF revoked_at ON authority_grants
+         BEGIN SELECT RAISE(ABORT, 'injected revocation failure'); END;",
+    )
+    .await
+    .unwrap();
+
+    let lease = issue_disclosure_lease(&source, "failedrevoke");
+    let response = remediation::respond_in(
+        &db,
+        &Disclosure::declared(lease.secret_id().clone(), None),
+        &empty_roots(&temp),
+    )
+    .await
+    .unwrap();
+
+    assert_revocation_action_required(
+        &db,
+        &response,
+        remediation::RevocationFailure::GrantRevoke {
+            grant_id: "blocked-revoke".into(),
+        },
+    )
+    .await;
 }

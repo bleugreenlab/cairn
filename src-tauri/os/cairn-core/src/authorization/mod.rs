@@ -846,10 +846,23 @@ pub async fn get_grant(db: &LocalDb, grant_id: &str) -> Result<Option<AuthorityG
         .map_err(|e| format!("could not read authority grant: {e}"))
 }
 
-pub async fn list_grants(db: &LocalDb, limit: i64) -> Result<Vec<AuthorityGrant>, String> {
-    store::list_grants(db, WORKSPACE_ID, limit)
+pub async fn live_standing_grants_for_external_principal(
+    db: &LocalDb,
+    principal: &cairn_common::identity::PrincipalRef,
+) -> Result<Vec<AuthorityGrant>, String> {
+    store::live_standing_grants_for_external_principal(db, WORKSPACE_ID, principal, now())
         .await
-        .map_err(|e| format!("could not list authority grants: {e}"))
+        .map_err(|e| format!("could not list standing authority grants: {e}"))
+}
+
+pub async fn grant_history(
+    db: &LocalDb,
+    at: i64,
+    spent_limit: i64,
+) -> Result<store::GrantHistory, String> {
+    store::grant_history(db, WORKSPACE_ID, at, spent_limit)
+        .await
+        .map_err(|e| format!("could not list authority grant history: {e}"))
 }
 
 pub async fn events_citing(

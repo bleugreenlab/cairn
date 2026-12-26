@@ -417,24 +417,48 @@ pub async fn summarize_grant(db: &LocalDb, grant: &AuthorityGrant) -> GrantSumma
     grant_summary(grant, now(), &names)
 }
 
-pub async fn list_grant_summaries(db: &LocalDb) -> Result<Vec<GrantSummary>, String> {
+const SPENT_HISTORY_LIMIT: i64 = 200;
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantHistorySummary {
+    pub active: Vec<GrantSummary>,
+    pub spent: Vec<GrantSummary>,
+    pub spent_truncated: bool,
+}
+
+pub async fn list_grant_summaries(db: &LocalDb) -> Result<GrantHistorySummary, String> {
     let at = now();
-    let grants = authorization::list_grants(db, 200).await?;
-    let names = thread_names(db, &grants.iter().collect::<Vec<_>>()).await;
-    Ok(grants
+    let history = authorization::grant_history(db, at, SPENT_HISTORY_LIMIT).await?;
+    let grants = history
+        .active
         .iter()
-        .map(|grant| grant_summary(grant, at, &names))
-        .collect())
+        .chain(&history.spent)
+        .collect::<Vec<_>>();
+    let names = thread_names(db, &grants).await;
+    let summarize = |grants: &[AuthorityGrant]| {
+        grants
+            .iter()
+            .map(|grant| grant_summary(grant, at, &names))
+            .collect()
+    };
+    Ok(GrantHistorySummary {
+        active: summarize(&history.active),
+        spent: summarize(&history.spent),
+        spent_truncated: history.spent_truncated,
+    })
 }
 
 pub async fn read_grants(db: &LocalDb) -> Result<String, String> {
     let at = now();
-    let grants = authorization::list_grants(db, 200)
+    let history = authorization::grant_history(db, at, SPENT_HISTORY_LIMIT)
         .await
         .map_err(|error| format!("Could not read grants: {error}"))?;
+    let active = &history.active;
+    let spent = &history.spent;
 
     let mut out = String::from("# Authority grants\n\n");
-    if grants.is_empty() {
+    if active.is_empty() && spent.is_empty() && !history.spent_truncated {
         out.push_str(
             "No authority grants. Ordinary project work needs none — a grant appears here only \
              when an operator approves a named authority boundary, such as installing a \
@@ -443,22 +467,25 @@ pub async fn read_grants(db: &LocalDb) -> Result<String, String> {
         return Ok(out);
     }
 
-    let (active, spent): (Vec<_>, Vec<_>) = grants.iter().partition(|grant| !grant.is_spent(at));
-    let names = thread_names(db, &grants.iter().collect::<Vec<_>>()).await;
+    let grants = active.iter().chain(spent).collect::<Vec<_>>();
+    let names = thread_names(db, &grants).await;
 
     out.push_str(&format!("## Active ({})\n\n", active.len()));
     if active.is_empty() {
         out.push_str("None.\n");
     } else {
-        for grant in &active {
+        for grant in active {
             out.push_str(&render_grant_row(grant, at, &names));
             out.push('\n');
         }
     }
 
-    if !spent.is_empty() {
+    if !spent.is_empty() || history.spent_truncated {
         out.push_str(&format!("\n## Spent ({})\n\n", spent.len()));
-        for grant in &spent {
+        if history.spent_truncated {
+            out.push_str("Older spent grants are omitted.\n\n");
+        }
+        for grant in spent {
             out.push_str(&render_grant_row(grant, at, &names));
             out.push('\n');
         }
@@ -848,6 +875,55 @@ mod tests {
             run_id: Some("run-a".into()),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn both_views_show_old_active_grants_and_disclose_truncated_spent_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::LocalDb::open_migrated_for_test(dir.path().join("grants.db"))
+            .await
+            .unwrap();
+        let mut active = grant(
+            mcp("linear"),
+            AuthorityAction::Write,
+            AuthorityLifetime::Standing,
+            AuthorityPrincipal::default(),
+        );
+        active.id = "old-active-grant".into();
+        cairn_db::storage::authority::insert_grant(&db, &active)
+            .await
+            .unwrap();
+
+        db.execute_script(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<501)
+             INSERT INTO authority_grants
+                (id, scope_key, place_kind, action, scope_json, constraints_json,
+                 principal_json, audience_json, workspace_id, lifetime_kind,
+                 provenance_json, created_at, revoked_at)
+             SELECT printf('spent-grant-%03d', x), scope_key, place_kind, action, scope_json,
+                    constraints_json, principal_json, audience_json, workspace_id, lifetime_kind,
+                    provenance_json, created_at+x, created_at+x
+             FROM authority_grants CROSS JOIN n WHERE id='old-active-grant';",
+        )
+        .await
+        .unwrap();
+
+        let summary = super::list_grant_summaries(&db).await.unwrap();
+        assert_eq!(summary.active.len(), 1);
+        assert_eq!(summary.active[0].id, active.id);
+        assert_eq!(summary.active[0].status, "active");
+        assert!(summary.spent_truncated);
+        assert_eq!(summary.spent.len(), 200);
+        assert_eq!(summary.spent[0].id, "spent-grant-501");
+        assert_eq!(summary.spent[199].id, "spent-grant-302");
+
+        let rendered = super::read_grants(&db).await.unwrap();
+        let (active_section, spent_section) = rendered.split_once("## Spent (200)").unwrap();
+        assert!(active_section.contains("## Active (1)"));
+        assert!(active_section.contains("old-active-grant"));
+        assert!(spent_section.contains("Older spent grants are omitted."));
+        assert!(spent_section.contains("spent-grant-501"));
+        assert!(!spent_section.contains("spent-grant-301"));
     }
 
     #[test]

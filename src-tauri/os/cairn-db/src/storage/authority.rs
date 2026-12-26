@@ -688,20 +688,99 @@ pub async fn slot_grant_generations(
     Ok(highest)
 }
 
-pub async fn list_grants(
+pub async fn live_standing_grants_for_external_principal(
     db: &LocalDb,
     workspace_id: &str,
-    limit: i64,
+    principal: &PrincipalRef,
+    at: i64,
 ) -> DbResult<Vec<AuthorityGrant>> {
-    db.query_all(
-        format!(
-            "SELECT {GRANT_COLUMNS} FROM authority_grants \
-             WHERE workspace_id=?1 ORDER BY created_at DESC LIMIT ?2"
-        ),
-        (workspace_id.to_string(), limit.clamp(1, 500)),
-        grant_from_row,
-    )
-    .await
+    let PrincipalRef::External {
+        provider,
+        namespace,
+        id,
+    } = principal
+    else {
+        return Err(DbError::internal("expected an external grant principal"));
+    };
+    let mut grants = db
+        .query_all(
+            format!(
+                "SELECT {GRANT_COLUMNS} FROM authority_grants
+                 WHERE workspace_id=?1 AND lifetime_kind='standing'
+                   AND json_extract(principal_json, '$.actor.kind')='external'
+                   AND json_extract(principal_json, '$.actor.provider')=?2
+                   AND json_extract(principal_json, '$.actor.namespace')=?3
+                   AND json_extract(principal_json, '$.actor.id')=?4
+                   AND {LIVE_GRANT} AND (expires_at IS NULL OR expires_at>?5)
+                 ORDER BY created_at DESC, rowid DESC"
+            ),
+            (
+                workspace_id.to_string(),
+                provider.clone(),
+                namespace.clone(),
+                id.clone(),
+                at,
+            ),
+            grant_from_row,
+        )
+        .await?;
+    if grants.iter().any(|grant| {
+        grant.principal.actor.as_ref() != Some(principal)
+            || !matches!(grant.lifetime, AuthorityLifetime::Standing)
+    }) {
+        return Err(DbError::internal(
+            "authority holder query returned a grant for a different principal or lifetime",
+        ));
+    }
+    grants.retain(|grant| !grant.is_spent(at));
+    Ok(grants)
+}
+
+pub struct GrantHistory {
+    pub active: Vec<AuthorityGrant>,
+    pub spent: Vec<AuthorityGrant>,
+    pub spent_truncated: bool,
+}
+
+pub async fn grant_history(
+    db: &LocalDb,
+    workspace_id: &str,
+    at: i64,
+    spent_limit: i64,
+) -> DbResult<GrantHistory> {
+    if !(1..=500).contains(&spent_limit) {
+        return Err(DbError::internal(
+            "spent grant history limit must be 1 through 500",
+        ));
+    }
+    let active = format!("{LIVE_GRANT} AND (expires_at IS NULL OR expires_at>?2)");
+    let grants = db
+        .query_all(
+            format!(
+                "WITH spent AS (
+                     SELECT {GRANT_COLUMNS} FROM authority_grants
+                     WHERE workspace_id=?1 AND NOT ({active})
+                     ORDER BY created_at DESC, id DESC LIMIT ?3
+                 )
+                 SELECT {GRANT_COLUMNS} FROM authority_grants
+                 WHERE workspace_id=?1 AND {active}
+                 UNION ALL SELECT {GRANT_COLUMNS} FROM spent
+                 ORDER BY created_at DESC, id DESC"
+            ),
+            (workspace_id.to_string(), at, spent_limit + 1),
+            grant_from_row,
+        )
+        .await?;
+    let (active, mut spent): (Vec<_>, Vec<_>) =
+        grants.into_iter().partition(|grant| !grant.is_spent(at));
+    let spent_limit = spent_limit as usize;
+    let spent_truncated = spent.len() > spent_limit;
+    spent.truncate(spent_limit);
+    Ok(GrantHistory {
+        active,
+        spent,
+        spent_truncated,
+    })
 }
 
 #[derive(Debug, Clone)]
