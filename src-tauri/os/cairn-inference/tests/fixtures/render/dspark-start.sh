@@ -218,20 +218,107 @@ cairn_fetch() {
   fi
   cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")$more"
 }
-src="${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources/f3d76450f3d76450f3d76450f3d76450f3d76450"
-cairn_begin 1 source
-if [ ! -d "$src/.git" ]; then rm -rf "$src.part"; mkdir -p "$src.part"; git -C "$src.part" init -q; git -C "$src.part" fetch -q --depth 1 'https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark' 'f3d76450f3d76450f3d76450f3d76450f3d76450'; git -C "$src.part" checkout -q FETCH_HEAD; mv "$src.part" "$src"; cairn_end 1 source false; else cairn_end 1 source true; fi
 cairn_fetch 1 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp@6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' 727 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' blob '8b4b87fc69023e7a224eb6563753aaf3223d8b98'
 cairn_fetch 1 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp@6821d6ad3681a4b137b066b76094fa82ebd0a380/tokenizer.json' 11422947 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/tokenizer.json' "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/tokenizer.json' sha256 'a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8'
 cairn_fetch 1 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp@6821d6ad3681a4b137b066b76094fa82ebd0a380/model-00001-of-00049.safetensors' 1073741824 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/model-00001-of-00049.safetensors' "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/model-00001-of-00049.safetensors' sha256 '0000000000000000000000000000000000000000000000000000000000000000'
 mkdir -p "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp'
 cairn_begin 1 image
 if "$rt" image inspect 'ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8' >/dev/null 2>&1; then cairn_end 1 image true; else "$rt" pull 'ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8'; cairn_end 1 image false; fi
-"$rt" rm -f 'cairn-dsv4f-r1' >/dev/null 2>&1 || true
+source_root="${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources/coordinated"
+source_refs="$source_root/.refs"
+source_locked=0
+cairn_lock_sources() {
+  [[ -d "$source_root" && ! -L "$source_root" && ! -L "$source_root/.retention.lock" ]] || return 1
+  exec 9>>"$source_root/.retention.lock" || return 1
+  flock -x 9 || return 1
+  source_locked=1
+}
+cairn_remove_source_refs() {
+  [[ "$(uname -s)" == Linux && -d "$source_root" && ! -L "$source_root" && -d "$source_refs" && ! -L "$source_refs" ]] || return 0
+  local dir ref id inspected removed
+  for dir in "$source_refs"/*; do
+    [[ -d "$dir" && ! -L "$dir" && "${dir##*/}" =~ ^[0-9a-f]{40}$ ]] || continue
+    for ref in "$dir/$rt-"*; do
+      [[ -f "$ref" && ! -L "$ref" ]] || continue
+      id="${ref##*/}"
+      id="${id#"$rt-"}"
+      [[ "$id" =~ ^[0-9a-f]{64}$ ]] || continue
+      cmp -s -- "$ref" <(printf '%s\n' "$name") || continue
+      inspected=$("$rt" container inspect --format '{{.Id}}' -- "$id" 2>/dev/null) || continue
+      [[ "$inspected" == "$id" ]] || continue
+      removed=$("$rt" rm -f -- "$id" 2>/dev/null) || continue
+      [[ "$removed" == "$id" ]] || continue
+      rm -- "$ref" || return 1
+    done
+  done
+}
+cairn_resolve_source_bind() {
+  if [[ "$source_locked" != 1 ]]; then
+    printf '%s\n' "$1"
+    return
+  fi
+  local resolved
+  resolved=$(realpath -m -- "$1") || return 1
+  case "$resolved" in
+    *:*) printf 'invalid source bind path: %s\n' "$resolved" >&2; return 1 ;;
+    "$source_checkout"|"$source_checkout"/*) printf '%s\n' "$resolved" ;;
+    *) printf 'source bind escapes checkout: %s\n' "$1" >&2; return 1 ;;
+  esac
+}
+cairn_unlock_sources() {
+  if [[ "$source_locked" == 1 ]]; then
+    exec 9>&-
+    source_locked=0
+  fi
+}
+name='cairn-dsv4f-r1'
+src="$source_root/f3d76450f3d76450f3d76450f3d76450f3d76450"
+source_commit_refs="$source_refs/f3d76450f3d76450f3d76450f3d76450f3d76450"
+if [[ "$(uname -s)" == Linux ]]; then
+  mkdir -p "$source_root"
+  cairn_lock_sources
+  [[ ! -L "$src" ]]
+  mkdir -p "$source_refs"
+  [[ -d "$source_refs" && ! -L "$source_refs" ]]
+  if [[ ! -e "$source_commit_refs" && ! -L "$source_commit_refs" ]]; then
+    if [[ -e "$src" || -L "$src" ]]; then
+      untracked=$(mktemp -d "$source_refs/.untracked-XXXXXXXXXX")
+      touch "$untracked/.unknown"
+      sync -f "$untracked"
+      mv -T -- "$untracked" "$source_commit_refs"
+    else
+      mkdir "$source_commit_refs"
+    fi
+  fi
+  [[ -d "$source_commit_refs" && ! -L "$source_commit_refs" && ! -L "$src" ]]
+fi
+cairn_begin 1 source
+if [ ! -d "$src/.git" ]; then rm -rf "$src.part"; mkdir -p "$src.part"; git -C "$src.part" init -q; git -C "$src.part" fetch -q --depth 1 'https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark' 'f3d76450f3d76450f3d76450f3d76450f3d76450'; git -C "$src.part" checkout -q FETCH_HEAD; mv "$src.part" "$src"; cairn_end 1 source false; else cairn_end 1 source true; fi
+touch -- "$src"
+if [[ "$source_locked" == 1 ]]; then
+  source_checkout=$(realpath -e -- "$src")
+fi
+source_bind_0=$(cairn_resolve_source_bind "$src"/'patches')
+cairn_remove_source_refs || true
+"$rt" rm -f "$name" >/dev/null 2>&1 || true
 if [ "$rt" = docker ]; then gpu=(--gpus all); else gpu=(--device nvidia.com/gpu=all); fi
 if [ "$rt" = podman ]; then extra=(--security-opt label=disable --group-add keep-groups); else extra=(); fi
+if [[ "$source_locked" == 1 ]]; then
+  source_pending=$(mktemp "$source_commit_refs/.pending-XXXXXXXXXX")
+  sync -f "$source_pending"
+fi
+container_id=$("$rt" create --restart no --name 'cairn-dsv4f-r1' --ipc host --network host --shm-size '64gb' "${gpu[@]}" --ulimit 'memlock=-1:-1' "${extra[@]}" -v "${source_bind_0}":'/opt/patches:ro' -v "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp':'/root/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp:ro' -e 'HEADLESS=1' -e 'NCCL_CUMEM_ENABLE=0' -e 'VLLM_HOST_IP=10.0.1.2' -e 'HF_HUB_OFFLINE=1' --entrypoint '' 'ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8' 'bash' '-c' '/opt/patches/apply.sh && exec vllm serve deepseek-ai/DeepSeek-V4-Flash-Vision-Exp --revision 6821d6ad3681a4b137b066b76094fa82ebd0a380 --served-model-name deepseek-ai/DeepSeek-V4-Flash-Vision-Exp --port 8888 --tensor-parallel-size 2 --nnodes 2 --node-rank 1 --master-addr 10.0.1.1 --speculative-config '\''{"method":"dspark","num_speculative_tokens":5}'\'''
+)
+if [[ "$source_locked" == 1 ]]; then
+  [[ "$rt" == docker || "$rt" == podman ]]
+  [[ "$container_id" =~ ^[0-9a-f]{64}$ ]]
+  (set -o noclobber; printf '%s\n' "$name" >"$source_commit_refs/$rt-$container_id")
+  sync -f "$source_commit_refs"
+  rm -- "$source_pending"
+  cairn_unlock_sources
+fi
 cairn_event engineStart 1
-"$rt" run -d --restart no --name 'cairn-dsv4f-r1' --ipc host --network host --shm-size '64gb' "${gpu[@]}" --ulimit 'memlock=-1:-1' "${extra[@]}" -v "$src"/'patches':'/opt/patches:ro' -v "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp':'/root/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp:ro' -e 'HEADLESS=1' -e 'NCCL_CUMEM_ENABLE=0' -e 'VLLM_HOST_IP=10.0.1.2' -e 'HF_HUB_OFFLINE=1' --entrypoint '' 'ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8' 'bash' '-c' '/opt/patches/apply.sh && exec vllm serve deepseek-ai/DeepSeek-V4-Flash-Vision-Exp --revision 6821d6ad3681a4b137b066b76094fa82ebd0a380 --served-model-name deepseek-ai/DeepSeek-V4-Flash-Vision-Exp --port 8888 --tensor-parallel-size 2 --nnodes 2 --node-rank 1 --master-addr 10.0.1.1 --speculative-config '\''{"method":"dspark","num_speculative_tokens":5}'\'''
+"$rt" start "$container_id"
 CAIRN_RANK_1
 # rank 0 on bginf-sp1
 set -euo pipefail
@@ -446,20 +533,107 @@ cairn_fetch() {
   fi
   cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")$more"
 }
-src="${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources/f3d76450f3d76450f3d76450f3d76450f3d76450"
-cairn_begin 0 source
-if [ ! -d "$src/.git" ]; then rm -rf "$src.part"; mkdir -p "$src.part"; git -C "$src.part" init -q; git -C "$src.part" fetch -q --depth 1 'https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark' 'f3d76450f3d76450f3d76450f3d76450f3d76450'; git -C "$src.part" checkout -q FETCH_HEAD; mv "$src.part" "$src"; cairn_end 0 source false; else cairn_end 0 source true; fi
 cairn_fetch 0 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp@6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' 727 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' blob '8b4b87fc69023e7a224eb6563753aaf3223d8b98'
 cairn_fetch 0 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp@6821d6ad3681a4b137b066b76094fa82ebd0a380/tokenizer.json' 11422947 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/tokenizer.json' "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/tokenizer.json' sha256 'a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8'
 cairn_fetch 0 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp@6821d6ad3681a4b137b066b76094fa82ebd0a380/model-00001-of-00049.safetensors' 1073741824 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/model-00001-of-00049.safetensors' "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/model-00001-of-00049.safetensors' sha256 '0000000000000000000000000000000000000000000000000000000000000000'
 mkdir -p "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp'
 cairn_begin 0 image
 if "$rt" image inspect 'ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8' >/dev/null 2>&1; then cairn_end 0 image true; else "$rt" pull 'ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8'; cairn_end 0 image false; fi
-"$rt" rm -f 'cairn-dsv4f-r0' >/dev/null 2>&1 || true
+source_root="${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources/coordinated"
+source_refs="$source_root/.refs"
+source_locked=0
+cairn_lock_sources() {
+  [[ -d "$source_root" && ! -L "$source_root" && ! -L "$source_root/.retention.lock" ]] || return 1
+  exec 9>>"$source_root/.retention.lock" || return 1
+  flock -x 9 || return 1
+  source_locked=1
+}
+cairn_remove_source_refs() {
+  [[ "$(uname -s)" == Linux && -d "$source_root" && ! -L "$source_root" && -d "$source_refs" && ! -L "$source_refs" ]] || return 0
+  local dir ref id inspected removed
+  for dir in "$source_refs"/*; do
+    [[ -d "$dir" && ! -L "$dir" && "${dir##*/}" =~ ^[0-9a-f]{40}$ ]] || continue
+    for ref in "$dir/$rt-"*; do
+      [[ -f "$ref" && ! -L "$ref" ]] || continue
+      id="${ref##*/}"
+      id="${id#"$rt-"}"
+      [[ "$id" =~ ^[0-9a-f]{64}$ ]] || continue
+      cmp -s -- "$ref" <(printf '%s\n' "$name") || continue
+      inspected=$("$rt" container inspect --format '{{.Id}}' -- "$id" 2>/dev/null) || continue
+      [[ "$inspected" == "$id" ]] || continue
+      removed=$("$rt" rm -f -- "$id" 2>/dev/null) || continue
+      [[ "$removed" == "$id" ]] || continue
+      rm -- "$ref" || return 1
+    done
+  done
+}
+cairn_resolve_source_bind() {
+  if [[ "$source_locked" != 1 ]]; then
+    printf '%s\n' "$1"
+    return
+  fi
+  local resolved
+  resolved=$(realpath -m -- "$1") || return 1
+  case "$resolved" in
+    *:*) printf 'invalid source bind path: %s\n' "$resolved" >&2; return 1 ;;
+    "$source_checkout"|"$source_checkout"/*) printf '%s\n' "$resolved" ;;
+    *) printf 'source bind escapes checkout: %s\n' "$1" >&2; return 1 ;;
+  esac
+}
+cairn_unlock_sources() {
+  if [[ "$source_locked" == 1 ]]; then
+    exec 9>&-
+    source_locked=0
+  fi
+}
+name='cairn-dsv4f-r0'
+src="$source_root/f3d76450f3d76450f3d76450f3d76450f3d76450"
+source_commit_refs="$source_refs/f3d76450f3d76450f3d76450f3d76450f3d76450"
+if [[ "$(uname -s)" == Linux ]]; then
+  mkdir -p "$source_root"
+  cairn_lock_sources
+  [[ ! -L "$src" ]]
+  mkdir -p "$source_refs"
+  [[ -d "$source_refs" && ! -L "$source_refs" ]]
+  if [[ ! -e "$source_commit_refs" && ! -L "$source_commit_refs" ]]; then
+    if [[ -e "$src" || -L "$src" ]]; then
+      untracked=$(mktemp -d "$source_refs/.untracked-XXXXXXXXXX")
+      touch "$untracked/.unknown"
+      sync -f "$untracked"
+      mv -T -- "$untracked" "$source_commit_refs"
+    else
+      mkdir "$source_commit_refs"
+    fi
+  fi
+  [[ -d "$source_commit_refs" && ! -L "$source_commit_refs" && ! -L "$src" ]]
+fi
+cairn_begin 0 source
+if [ ! -d "$src/.git" ]; then rm -rf "$src.part"; mkdir -p "$src.part"; git -C "$src.part" init -q; git -C "$src.part" fetch -q --depth 1 'https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark' 'f3d76450f3d76450f3d76450f3d76450f3d76450'; git -C "$src.part" checkout -q FETCH_HEAD; mv "$src.part" "$src"; cairn_end 0 source false; else cairn_end 0 source true; fi
+touch -- "$src"
+if [[ "$source_locked" == 1 ]]; then
+  source_checkout=$(realpath -e -- "$src")
+fi
+source_bind_0=$(cairn_resolve_source_bind "$src"/'patches')
+cairn_remove_source_refs || true
+"$rt" rm -f "$name" >/dev/null 2>&1 || true
 if [ "$rt" = docker ]; then gpu=(--gpus all); else gpu=(--device nvidia.com/gpu=all); fi
 if [ "$rt" = podman ]; then extra=(--security-opt label=disable --group-add keep-groups); else extra=(); fi
+if [[ "$source_locked" == 1 ]]; then
+  source_pending=$(mktemp "$source_commit_refs/.pending-XXXXXXXXXX")
+  sync -f "$source_pending"
+fi
+container_id=$(VLLM_API_KEY="$CAIRN_INFERENCE_API_KEY" "$rt" create --restart no --name 'cairn-dsv4f-r0' --ipc host --network host --shm-size '64gb' "${gpu[@]}" --ulimit 'memlock=-1:-1' "${extra[@]}" -v "${source_bind_0}":'/opt/patches:ro' -v "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp':'/root/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp:ro' -e 'NCCL_CUMEM_ENABLE=0' -e 'VLLM_HOST_IP=10.0.1.1' -e VLLM_API_KEY -e 'HF_HUB_OFFLINE=1' --entrypoint '' 'ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8' 'bash' '-c' '/opt/patches/apply.sh && exec vllm serve deepseek-ai/DeepSeek-V4-Flash-Vision-Exp --revision 6821d6ad3681a4b137b066b76094fa82ebd0a380 --served-model-name deepseek-ai/DeepSeek-V4-Flash-Vision-Exp --port 8888 --tensor-parallel-size 2 --nnodes 2 --node-rank 0 --master-addr 10.0.1.1 --speculative-config '\''{"method":"dspark","num_speculative_tokens":5}'\'''
+)
+if [[ "$source_locked" == 1 ]]; then
+  [[ "$rt" == docker || "$rt" == podman ]]
+  [[ "$container_id" =~ ^[0-9a-f]{64}$ ]]
+  (set -o noclobber; printf '%s\n' "$name" >"$source_commit_refs/$rt-$container_id")
+  sync -f "$source_commit_refs"
+  rm -- "$source_pending"
+  cairn_unlock_sources
+fi
 cairn_event engineStart 0
-VLLM_API_KEY="$CAIRN_INFERENCE_API_KEY" "$rt" run -d --restart no --name 'cairn-dsv4f-r0' --ipc host --network host --shm-size '64gb' "${gpu[@]}" --ulimit 'memlock=-1:-1' "${extra[@]}" -v "$src"/'patches':'/opt/patches:ro' -v "$hf"/'hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp':'/root/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4-Flash-Vision-Exp:ro' -e 'NCCL_CUMEM_ENABLE=0' -e 'VLLM_HOST_IP=10.0.1.1' -e VLLM_API_KEY -e 'HF_HUB_OFFLINE=1' --entrypoint '' 'ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8' 'bash' '-c' '/opt/patches/apply.sh && exec vllm serve deepseek-ai/DeepSeek-V4-Flash-Vision-Exp --revision 6821d6ad3681a4b137b066b76094fa82ebd0a380 --served-model-name deepseek-ai/DeepSeek-V4-Flash-Vision-Exp --port 8888 --tensor-parallel-size 2 --nnodes 2 --node-rank 0 --master-addr 10.0.1.1 --speculative-config '\''{"method":"dspark","num_speculative_tokens":5}'\'''
+"$rt" start "$container_id"
 while true; do
   if curl -fsS -o /dev/null --max-time 5 -H @<(printf 'Authorization: Bearer %s\n' "$CAIRN_INFERENCE_API_KEY") 'http://10.20.20.40:8888/v1/models'; then exit 0; fi
   if [ "$("$rt" inspect -f '{{.State.Running}}' 'cairn-dsv4f-r0' 2>/dev/null)" != true ]; then

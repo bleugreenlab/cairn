@@ -244,6 +244,12 @@ fn inference_is_enforced_and_its_orchestrator_cache_is_its_own() {
         classify("inference", Some("engine-pins")).unwrap().rule,
         HomeRule::Replaced { .. }
     ));
+    assert!(matches!(
+        classify("inference", Some(crate::executor_paths::INFERENCE_SOURCES_DIR))
+            .unwrap()
+            .rule,
+        HomeRule::Lifecycle { enforcer, .. } if enforcer.starts_with("cairn-exec inference_retention:")
+    ));
     // WHY: The home's inference directory holds orchestrator engine pins, so former-root retirement excludes it.
     assert!(!FORMER_BUILD_ROOT_ENTRIES.contains(&crate::executor_paths::INFERENCE_DIR));
 }

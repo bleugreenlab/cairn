@@ -30,23 +30,21 @@ fn edge(id: &str, source: &str, target: &str, edge_type: &str) -> DbRecipeEdge {
 }
 
 #[test]
-fn reachable_nodes_ignore_context_edges_and_stop_cycles() {
+fn reachable_nodes_reject_control_cycles() {
     let nodes = vec![
         node("trigger", "trigger"),
         node("planner", "agent"),
-        node("context-only", "agent"),
         node("cycle", "agent"),
     ];
     let edges = vec![
         edge("e1", "trigger", "planner", "control"),
-        edge("e2", "planner", "context-only", "context"),
         edge("e3", "planner", "cycle", "control"),
         edge("e4", "cycle", "planner", "control"),
     ];
 
     assert_eq!(
         find_reachable_nodes(&nodes, &edges),
-        vec!["trigger", "planner", "cycle"]
+        Err("Reachable workflow control edges contain a cycle")
     );
 }
 
@@ -62,10 +60,12 @@ fn reachable_nodes_include_each_trigger_component() {
     let edges = vec![
         edge("e1", "issue-trigger", "issue-planner", "control"),
         edge("e2", "event-trigger", "event-planner", "control"),
+        edge("e3", "issue-planner", "orphan", "context"),
+        edge("e4", "orphan", "issue-planner", "control"),
     ];
 
     assert_eq!(
-        find_reachable_nodes(&nodes, &edges),
+        find_reachable_nodes(&nodes, &edges).unwrap(),
         vec![
             "issue-trigger",
             "event-trigger",

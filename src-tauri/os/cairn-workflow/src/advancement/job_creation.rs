@@ -144,6 +144,7 @@ pub async fn create_jobs_for_new_nodes_conn(
     }
 
     let node_ids: Vec<String> = crate::dag::find_reachable_nodes(&db_nodes, &db_edges)
+        .map_err(db_internal)?
         .into_iter()
         .filter(|node_id| new_node_ids.contains(node_id))
         .collect();
@@ -591,6 +592,87 @@ mod tests {
                 }
                 let mut rows = conn.query("SELECT COUNT(*) FROM jobs", ()).await?;
                 assert_eq!(rows.next().await?.unwrap().i64(0)?, 0);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inherit_job_links_to_parent_on_the_longer_control_path() {
+        let db = migrated_db().await;
+        db.write(|conn| {
+            Box::pin(async move {
+                conn.execute(
+                    "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+                     VALUES ('proj-1', 'default', 'Project', 'proj', '/repo', 'main', 1, 1)",
+                    (),
+                )
+                .await?;
+                let nodes = [
+                    ("trigger", "trigger"),
+                    ("short", "action"),
+                    ("long", "action"),
+                    ("transit", "action"),
+                    ("parent", "agent"),
+                    ("join", "agent"),
+                ]
+                .map(|(id, node_type)| {
+                    let mut node = serde_json::json!({
+                        "id": id, "nodeType": node_type, "name": id,
+                        "position": {"x": 0.0, "y": 0.0},
+                    });
+                    if id == "join" {
+                        node["agentConfig"] = serde_json::json!({
+                            "agentConfigId": "Explore", "gitConfig": {"branchMode": "inherit"},
+                        });
+                    }
+                    node
+                });
+                let edges = [
+                    ("trigger", "short"),
+                    ("trigger", "long"),
+                    ("short", "join"),
+                    ("long", "transit"),
+                    ("transit", "parent"),
+                    ("parent", "join"),
+                ]
+                .map(|(source, target)| {
+                    serde_json::json!({
+                        "id": format!("{source}-{target}"),
+                        "sourceNodeId": source, "targetNodeId": target,
+                        "sourceHandle": "", "targetHandle": "", "edgeType": "control",
+                    })
+                });
+                let snapshot = serde_json::json!({
+                    "recipe": {
+                        "id": "r", "name": "R", "description": null, "trigger": "manual",
+                        "nodes": nodes, "edges": edges,
+                    },
+                    "agents": {}, "skills": {},
+                    "triggerContext": {"projectId": "proj-1", "triggerType": "manual"},
+                    "createdAt": 1,
+                });
+                conn.execute(
+                    "INSERT INTO executions (id, recipe_id, project_id, status, started_at, snapshot)
+                     VALUES ('e', 'r', 'proj-1', 'running', 1, ?1)",
+                    (snapshot.to_string(),),
+                )
+                .await?;
+                create_jobs_for_execution_conn(conn, &*in_tree_defaults(), "e").await?;
+
+                let mut rows = conn
+                    .query(
+                        "SELECT child.parent_job_id, parent.id
+                         FROM jobs child JOIN jobs parent ON parent.execution_id = child.execution_id
+                         WHERE child.execution_id = 'e' AND child.recipe_node_id = 'join'
+                           AND parent.recipe_node_id = 'parent'",
+                        (),
+                    )
+                    .await?;
+                let row = rows.next().await?.expect("both jobs were created");
+                assert_eq!(row.opt_text(0)?, Some(row.text(1)?));
                 Ok(())
             })
         })

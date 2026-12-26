@@ -75,35 +75,65 @@ pub fn recipe_edge_to_db(edge: &RecipeEdge, recipe_id: &str) -> DbRecipeEdge {
     }
 }
 
-pub fn find_reachable_nodes(nodes: &[DbRecipeNode], edges: &[DbRecipeEdge]) -> Vec<String> {
-    let triggers: Vec<_> = nodes
+pub fn find_reachable_nodes(
+    nodes: &[DbRecipeNode],
+    edges: &[DbRecipeEdge],
+) -> Result<Vec<String>, &'static str> {
+    let triggers = nodes
         .iter()
-        .filter(|n| n.node_type == "trigger")
-        .map(|n| n.id.clone())
-        .collect();
-
-    let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
-    for edge in edges {
-        if edge.edge_type == "control" {
-            adjacency
-                .entry(edge.source_node_id.clone())
-                .or_default()
-                .push(edge.target_node_id.clone());
-        }
+        .filter(|node| node.node_type == "trigger")
+        .map(|node| node.id.as_str());
+    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in edges.iter().filter(|edge| edge.edge_type == "control") {
+        adjacency
+            .entry(&edge.source_node_id)
+            .or_default()
+            .push(&edge.target_node_id);
     }
 
-    let mut reachable_ordered = Vec::new();
+    let mut reachable = Vec::new();
     let mut visited = HashSet::new();
-    let mut queue: VecDeque<String> = triggers.into();
-
+    let mut queue: VecDeque<_> = triggers.collect();
     while let Some(node_id) = queue.pop_front() {
-        if visited.insert(node_id.clone()) {
-            reachable_ordered.push(node_id.clone());
-            if let Some(neighbors) = adjacency.get(&node_id) {
-                queue.extend(neighbors.iter().cloned());
+        if visited.insert(node_id) {
+            reachable.push(node_id);
+            if let Some(neighbors) = adjacency.get(node_id) {
+                queue.extend(neighbors);
             }
         }
     }
 
-    reachable_ordered
+    let mut indegree: HashMap<_, usize> = reachable.iter().map(|&node_id| (node_id, 0)).collect();
+    for node_id in &reachable {
+        if let Some(neighbors) = adjacency.get(node_id) {
+            for neighbor in neighbors {
+                *indegree.get_mut(neighbor).unwrap() += 1;
+            }
+        }
+    }
+
+    queue.extend(
+        reachable
+            .iter()
+            .copied()
+            .filter(|node_id| indegree[node_id] == 0),
+    );
+    let mut ordered = Vec::with_capacity(reachable.len());
+    while let Some(node_id) = queue.pop_front() {
+        ordered.push(node_id.to_owned());
+        if let Some(neighbors) = adjacency.get(node_id) {
+            for neighbor in neighbors {
+                let remaining = indegree.get_mut(neighbor).unwrap();
+                *remaining -= 1;
+                if *remaining == 0 {
+                    queue.push_back(neighbor);
+                }
+            }
+        }
+    }
+
+    if ordered.len() != reachable.len() {
+        return Err("Reachable workflow control edges contain a cycle");
+    }
+    Ok(ordered)
 }

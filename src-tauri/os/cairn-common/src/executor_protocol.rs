@@ -12118,6 +12118,11 @@ pub struct LearnedResourceEstimate {
 /// attempt joins or the handoff expires. Executors receive no handoff message.
 /// The detached attempt uses the existing offer, headroom and grant messages;
 /// its lack of a warmth pin does not require any different executor behavior.
+///
+/// Inference source retention coordinates with generated launch scripts on the
+/// executor's filesystem and consumes references written by those scripts. The
+/// deployment command carries the same script fields and returns the same result;
+/// an older executor can run the script and does not reclaim source checkouts.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

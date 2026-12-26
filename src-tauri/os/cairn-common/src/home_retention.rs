@@ -198,8 +198,10 @@ const INFERENCE_CHILDREN: &[HomeEntry] = &[
         crate::executor_paths::INFERENCE_SOURCES_DIR,
         "cairn-inference render: container ranks' pinned source checkouts",
         "models",
-        Undecided {
-            issue: "cairn://p/cairn/8359",
+        Lifecycle {
+            keyed_on: "the pinned source commit and container bind mounts",
+            enforcer: "cairn-exec inference_retention: idle coordinated Linux checkouts with no \
+                       outstanding container references; keep uncoordinated checkouts",
         },
     ),
 ];

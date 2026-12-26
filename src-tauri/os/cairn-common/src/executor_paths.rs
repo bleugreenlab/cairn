@@ -17,6 +17,9 @@ pub const INFERENCE_RUN_DIR: &str = "run";
 pub const INFERENCE_ADAPTERS_DIR: &str = "adapters";
 pub const INFERENCE_ARTIFACTS_DIR: &str = "artifacts";
 pub const INFERENCE_SOURCES_DIR: &str = "sources";
+pub const INFERENCE_COORDINATED_SOURCES_DIR: &str = "coordinated";
+pub const INFERENCE_SOURCE_RETENTION_LOCK: &str = ".retention.lock";
+pub const INFERENCE_SOURCE_REFS_DIR: &str = ".refs";
 
 // WHY: A peer reached over ssh never receives INFERENCE_DIR_ENV from the head, so its
 // scripts still keep their state here.

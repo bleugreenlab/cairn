@@ -7,9 +7,9 @@ use crate::inventory::ValidationError;
 use crate::machine::MachineName;
 use crate::model::ModelFacts;
 use crate::profile::{
-    is_folder_name, placeholders, secret_references, AcceleratorFamily, AcceleratorRuntime,
-    Container, DraftModel, Engine, InferenceProfile, MountSource, Native, Packaging, Server,
-    WeightFile,
+    is_commit_sha, is_folder_name, placeholders, secret_references, AcceleratorFamily,
+    AcceleratorRuntime, Container, DraftModel, Engine, InferenceProfile, MountSource, Native,
+    Packaging, Server, WeightFile,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +118,11 @@ pub fn engine_names_on(deployment: &Deployment, machine: &str) -> Vec<String> {
 // a test holds the two equal.
 pub const INFERENCE_DIR_ENV: &str = "CAIRN_INFERENCE_DIR";
 
-const SOURCES: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources";
+const COORDINATED_SOURCES: &str =
+    "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources/coordinated";
+
+const SOURCE_RETENTION_LOCK: &str = ".retention.lock";
+const SOURCE_REFS: &str = ".refs";
 
 const ARTIFACTS: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/artifacts";
 
@@ -354,7 +358,7 @@ pub fn render_dedicated_ranks(
 
 pub fn dedicated_rank_stop(deployment: &Deployment, rank: usize) -> String {
     let name = quote(&container_name(deployment.id.as_str(), rank));
-    format!(
+    let mut out = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
 case "$CAIRN_DEDICATED_INFERENCE_RUNTIME" in
@@ -363,12 +367,18 @@ case "$CAIRN_DEDICATED_INFERENCE_RUNTIME" in
     *) exit 1 ;;
 esac
 name={name}
-names=$("$rt" ps -a --format '{{{{.Names}}}}')
+"#
+    );
+    source_coordination(&mut out);
+    out.push_str(
+        r#"cairn_remove_source_refs || true
+names=$("$rt" ps -a --format '{{.Names}}')
 if grep -Fxq -- "$name" <<<"$names"; then
     "$rt" rm -f "$name"
 fi
-"#
-    )
+"#,
+    );
+    out
 }
 
 struct Ranks<'a> {
@@ -487,13 +497,13 @@ fn fill(
                     "profile {} uses {{{name}}}, which cannot be filled in: {}",
                     profile.id,
                     why_unfilled(name, ranks, rank)
-                )))
+                )));
             }
             None => {
                 return Err(Refusal(format!(
                     "profile {} uses unknown placeholder {{{name}}}",
                     profile.id
-                )))
+                )));
             }
         };
         out = out.replace(&format!("{{{name}}}"), value);
@@ -892,7 +902,9 @@ pub fn render_container_credential_witness(
         DedicatedContainerRuntime::RootlessPodman => String::from("65534:65534"),
     };
     let mut flags = vec![
-        format!("--pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=64m --pids-limit=16 --user={identity}"),
+        format!(
+            "--pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=64m --pids-limit=16 --user={identity}"
+        ),
         format!(
             "--name {} --label {CONTAINER_WITNESS_ARGV_MARKER} --label {} --entrypoint /cairn-credential-witness",
             quote(name),
@@ -905,7 +917,7 @@ pub fn render_container_credential_witness(
     let key_name = server
         .api_key_env()
         .expect("credential witness engine API key");
-    carrier.write_run(&mut start, true, &flags, &image, &[key_name.into()]);
+    carrier.write_launch(&mut start, "run", true, &flags, &image, &[key_name.into()]);
     ContainerCredentialWitness {
         name: name.into(),
         start,
@@ -925,9 +937,10 @@ impl ContainerKeyCarrier {
         }
     }
 
-    fn write_run(
+    fn write_launch(
         &self,
         out: &mut String,
+        verb: &str,
         foreground_exec: bool,
         flags: &[String],
         image: &str,
@@ -939,12 +952,65 @@ impl ContainerKeyCarrier {
         if foreground_exec {
             out.push_str("exec ");
         }
-        let _ = write!(out, "\"$rt\" run {} {}", flags.join(" "), quote(image));
+        let _ = write!(out, "\"$rt\" {verb} {} {}", flags.join(" "), quote(image));
         for part in command {
             let _ = write!(out, " {part}");
         }
         out.push('\n');
     }
+}
+
+fn source_coordination(out: &mut String) {
+    let _ = writeln!(
+        out,
+        r#"source_root="{COORDINATED_SOURCES}"
+source_refs="$source_root/{SOURCE_REFS}"
+source_locked=0
+cairn_lock_sources() {{
+  [[ -d "$source_root" && ! -L "$source_root" && ! -L "$source_root/{SOURCE_RETENTION_LOCK}" ]] || return 1
+  exec 9>>"$source_root/{SOURCE_RETENTION_LOCK}" || return 1
+  flock -x 9 || return 1
+  source_locked=1
+}}
+cairn_remove_source_refs() {{
+  [[ "$(uname -s)" == Linux && -d "$source_root" && ! -L "$source_root" && -d "$source_refs" && ! -L "$source_refs" ]] || return 0
+  local dir ref id inspected removed
+  for dir in "$source_refs"/*; do
+    [[ -d "$dir" && ! -L "$dir" && "${{dir##*/}}" =~ ^[0-9a-f]{{40}}$ ]] || continue
+    for ref in "$dir/$rt-"*; do
+      [[ -f "$ref" && ! -L "$ref" ]] || continue
+      id="${{ref##*/}}"
+      id="${{id#"$rt-"}}"
+      [[ "$id" =~ ^[0-9a-f]{{64}}$ ]] || continue
+      cmp -s -- "$ref" <(printf '%s\n' "$name") || continue
+      inspected=$("$rt" container inspect --format '{{{{.Id}}}}' -- "$id" 2>/dev/null) || continue
+      [[ "$inspected" == "$id" ]] || continue
+      removed=$("$rt" rm -f -- "$id" 2>/dev/null) || continue
+      [[ "$removed" == "$id" ]] || continue
+      rm -- "$ref" || return 1
+    done
+  done
+}}
+cairn_resolve_source_bind() {{
+  if [[ "$source_locked" != 1 ]]; then
+    printf '%s\n' "$1"
+    return
+  fi
+  local resolved
+  resolved=$(realpath -m -- "$1") || return 1
+  case "$resolved" in
+    *:*) printf 'invalid source bind path: %s\n' "$resolved" >&2; return 1 ;;
+    "$source_checkout"|"$source_checkout"/*) printf '%s\n' "$resolved" ;;
+    *) printf 'source bind escapes checkout: %s\n' "$1" >&2; return 1 ;;
+  esac
+}}
+cairn_unlock_sources() {{
+  if [[ "$source_locked" == 1 ]]; then
+    exec 9>&-
+    source_locked=0
+  fi
+}}"#,
+    );
 }
 
 fn rank_script(
@@ -972,17 +1038,6 @@ fn rank_script(
         cache_prelude(&mut out);
     }
 
-    if let Some(files) = &container.files {
-        no_newline(profile, &files.url)?;
-        let _ = writeln!(out, "src=\"{SOURCES}/{}\"", files.commit);
-        let _ = writeln!(
-            out,
-            "cairn_begin {rank} source\nif [ ! -d \"$src/.git\" ]; then rm -rf \"$src.part\"; mkdir -p \"$src.part\"; git -C \"$src.part\" init -q; git -C \"$src.part\" fetch -q --depth 1 {} {}; git -C \"$src.part\" checkout -q FETCH_HEAD; mv \"$src.part\" \"$src\"; cairn_end {rank} source false; else cairn_end {rank} source true; fi",
-            quote(&files.url),
-            quote(&files.commit)
-        );
-    }
-
     if cache {
         fetch_pinned(&mut out, profile, rank)?;
     }
@@ -994,19 +1049,69 @@ fn rank_script(
         "cairn_begin {rank} image\nif \"$rt\" image inspect {image} >/dev/null 2>&1; then cairn_end {rank} image true; else \"$rt\" pull {image}; cairn_end {rank} image false; fi"
     );
 
-    let _ = writeln!(
-        out,
-        "\"$rt\" rm -f {} >/dev/null 2>&1 || true",
-        quote(&name)
-    );
+    source_coordination(&mut out);
+    let _ = writeln!(out, "name={}", quote(&name));
+    let source_backed = container.files.is_some();
+    if let Some(files) = &container.files {
+        no_newline(profile, &files.url)?;
+        if !is_commit_sha(&files.commit) {
+            return Err(Refusal(
+                ValidationError::BadSourceCommit {
+                    profile: profile.id.clone(),
+                    commit: files.commit.clone(),
+                }
+                .to_string(),
+            ));
+        }
+        let _ = writeln!(
+            out,
+            r#"src="$source_root/{commit}"
+source_commit_refs="$source_refs/{commit}"
+if [[ "$(uname -s)" == Linux ]]; then
+  mkdir -p "$source_root"
+  cairn_lock_sources
+  [[ ! -L "$src" ]]
+  mkdir -p "$source_refs"
+  [[ -d "$source_refs" && ! -L "$source_refs" ]]
+  if [[ ! -e "$source_commit_refs" && ! -L "$source_commit_refs" ]]; then
+    if [[ -e "$src" || -L "$src" ]]; then
+      untracked=$(mktemp -d "$source_refs/.untracked-XXXXXXXXXX")
+      touch "$untracked/.unknown"
+      sync -f "$untracked"
+      mv -T -- "$untracked" "$source_commit_refs"
+    else
+      mkdir "$source_commit_refs"
+    fi
+  fi
+  [[ -d "$source_commit_refs" && ! -L "$source_commit_refs" && ! -L "$src" ]]
+fi"#,
+            commit = files.commit,
+        );
+        let _ = writeln!(
+            out,
+            "cairn_begin {rank} source\nif [ ! -d \"$src/.git\" ]; then rm -rf \"$src.part\"; mkdir -p \"$src.part\"; git -C \"$src.part\" init -q; git -C \"$src.part\" fetch -q --depth 1 {} {}; git -C \"$src.part\" checkout -q FETCH_HEAD; mv \"$src.part\" \"$src\"; cairn_end {rank} source false; else cairn_end {rank} source true; fi",
+            quote(&files.url),
+            quote(&files.commit)
+        );
+        out.push_str(
+            r#"touch -- "$src"
+if [[ "$source_locked" == 1 ]]; then
+  source_checkout=$(realpath -e -- "$src")
+fi
+"#,
+        );
+    }
 
-    let mut flags: Vec<String> = vec![
-        "-d".into(),
+    let mut flags = Vec::new();
+    if !source_backed {
+        flags.push("-d".into());
+    }
+    flags.extend([
         "--restart".into(),
         "no".into(),
         "--name".into(),
         quote(&name),
-    ];
+    ]);
     if let Some(runtime) = runtime {
         let ram = container.host.startup_host_ram_bytes.ok_or_else(|| {
             Refusal("dedicated inference requires explicit startup host RAM bytes".into())
@@ -1086,7 +1191,7 @@ fn rank_script(
                 return Err(Refusal(format!(
                     "profile {} runs a container on Apple hardware, which has no GPU passthrough",
                     profile.id
-                )))
+                )));
             }
         }
     }
@@ -1111,7 +1216,7 @@ fn rank_script(
         "if [ \"$rt\" = podman ]; then extra=(--security-opt label=disable --group-add keep-groups); else extra=(); fi\n",
     );
     flags.push("\"${extra[@]}\"".into());
-    for mount in &container.mounts {
+    for (mount_index, mount) in container.mounts.iter().enumerate() {
         no_newline(profile, &mount.to)?;
         if runtime.is_some() && !mount.read_only {
             return Err(Refusal("dedicated inference mounts are read-only".into()));
@@ -1134,13 +1239,25 @@ fn rank_script(
                 continue;
             }
             MountSource::Source { path } => {
+                if !source_backed {
+                    return Err(Refusal(
+                        ValidationError::UnpinnedSourceMount {
+                            profile: profile.id.clone(),
+                            path: path.clone(),
+                        }
+                        .to_string(),
+                    ));
+                }
                 no_newline(profile, path)?;
                 let path = path.trim_start_matches("./");
-                if path.is_empty() || path == "." {
+                let host_path = if path.is_empty() || path == "." {
                     "\"$src\"".to_string()
                 } else {
                     format!("\"$src\"/{}", quote(path))
-                }
+                };
+                let var = format!("source_bind_{mount_index}");
+                let _ = writeln!(out, "{var}=$(cairn_resolve_source_bind {host_path})");
+                format!("\"${{{var}}}\"")
             }
         };
         let ro = if mount.read_only { ":ro" } else { "" };
@@ -1198,9 +1315,47 @@ fn rank_script(
     for arg in &container.args {
         command.push(quote(&fill(arg)?));
     }
+    out.push_str(
+        "cairn_remove_source_refs || true\n\"$rt\" rm -f \"$name\" >/dev/null 2>&1 || true\n",
+    );
     out.push_str(&runtime_flags);
+    if source_backed {
+        // WHY: a cancelled client can leave a created container that can be started later.
+        out.push_str(
+            r#"if [[ "$source_locked" == 1 ]]; then
+  source_pending=$(mktemp "$source_commit_refs/.pending-XXXXXXXXXX")
+  sync -f "$source_pending"
+fi
+"#,
+        );
+        out.push_str("container_id=$(");
+        carrier.write_launch(
+            &mut out,
+            "create",
+            false,
+            &flags,
+            &container.image,
+            &command,
+        );
+        out.push_str(
+            r#")
+if [[ "$source_locked" == 1 ]]; then
+  [[ "$rt" == docker || "$rt" == podman ]]
+  [[ "$container_id" =~ ^[0-9a-f]{64}$ ]]
+  (set -o noclobber; printf '%s\n' "$name" >"$source_commit_refs/$rt-$container_id")
+  sync -f "$source_commit_refs"
+  rm -- "$source_pending"
+  cairn_unlock_sources
+fi
+"#,
+        );
+    }
     let _ = writeln!(out, "cairn_event engineStart {rank}");
-    carrier.write_run(&mut out, false, &flags, &container.image, &command);
+    if source_backed {
+        out.push_str("\"$rt\" start \"$container_id\"\n");
+    } else {
+        carrier.write_launch(&mut out, "run", false, &flags, &container.image, &command);
+    }
     Ok(out)
 }
 
@@ -1635,22 +1790,25 @@ fn native_stop_script(native: &Native, deployment: &Deployment) -> String {
     out
 }
 
+fn write_rank_stop(out: &mut String, deployment: &Deployment, rank: usize) {
+    source_coordination(out);
+    let _ = writeln!(
+        out,
+        "name={}\ncairn_remove_source_refs || true\n\"$rt\" rm -f \"$name\" >/dev/null 2>&1 || true",
+        quote(&container_name(deployment.id.as_str(), rank))
+    );
+}
+
 fn stop_script(ranks: &Ranks<'_>, deployment: &Deployment) -> String {
     let mut out = format!(
         "#!/usr/bin/env bash\n# Rendered by Cairn for deployment {}: remove every rank's container.\nset -uo pipefail\n{RUNTIME}\n",
         deployment.id
     );
-    let _ = writeln!(
-        out,
-        "\"$rt\" rm -f {} >/dev/null 2>&1 || true",
-        quote(&container_name(deployment.id.as_str(), 0))
-    );
+    write_rank_stop(&mut out, deployment, 0);
     for (rank, peer) in ranks.machines.iter().enumerate().skip(1) {
         let address = peer.address.as_deref().unwrap_or_default();
-        let remote = format!(
-            "{RUNTIME}; \"$rt\" rm -f {} >/dev/null 2>&1 || true",
-            quote(&container_name(deployment.id.as_str(), rank))
-        );
+        let mut remote = format!("{RUNTIME}\n");
+        write_rank_stop(&mut remote, deployment, rank);
         let _ = writeln!(
             out,
             "ssh -o BatchMode=yes {} {} || echo {}",
@@ -2112,6 +2270,184 @@ exit 2
         run(&rendered.start, "LLAMA_API_KEY", &key, true);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_rank_persists_references_before_start_and_releases_only_acknowledged_ids() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = r#"#!/bin/bash
+set -eu
+lock="$CAIRN_INFERENCE_DIR/sources/coordinated/.retention.lock"
+if [[ "$0" == */git ]]; then
+    if flock -nx "$lock" true; then exit 2; fi
+    [[ "$3" != init ]] || mkdir -p "$2/.git" "$2/patches"
+    exit 0
+fi
+rt="${0##*/}"
+case "$1" in
+    image|ps) ;;
+    create)
+        if flock -nx "$lock" true; then exit 2; fi
+        test "$VLLM_API_KEY" = local-test-key
+        shift
+        name=
+        mount=
+        while [[ "$#" != 0 ]]; do
+            case "$1" in
+                -d) exit 2 ;;
+                --name) name=$2; shift ;;
+                -v) mount=$2; shift ;;
+            esac
+            shift
+        done
+        case "$mount" in
+            "$CAIRN_INFERENCE_DIR"/sources/coordinated/*/patches:/opt/patches:ro)
+                test -d "${mount%%:*}" ;;
+            *) exit 2 ;;
+        esac
+        pending=("$CAIRN_INFERENCE_DIR/sources/coordinated/.refs/"*/.pending-*)
+        test -f "${pending[0]}"
+        if [[ "$FAIL" == create ]]; then exit 42; fi
+        printf '%s\n' "$name" >"$rt-$ID"
+        echo "$ID"
+        ;;
+    start)
+        test "$2" = "$ID"
+        files=("$CAIRN_INFERENCE_DIR/sources/coordinated/.refs/"*/"$rt-$ID")
+        test "${#files[@]}" = 1
+        cmp -s -- "${files[0]}" "$rt-$ID"
+        flock -nx "$lock" true
+        touch "started-$rt-$ID"
+        ;;
+    container)
+        test "$2" = inspect
+        [[ "$FAIL" != store && -f "$rt-${!#}" ]] || exit 1
+        echo "${!#}"
+        ;;
+    rm)
+        if [[ "$3" == -- ]]; then
+            [[ "$FAIL" != remove && -f "$rt-$4" ]] || exit 1
+            rm -- "$rt-$4"
+            echo "$4"
+        fi
+        ;;
+    *) exit 2 ;;
+esac
+"#;
+        for name in ["git", "docker", "podman"] {
+            let path = dir.path().join(name);
+            fs::write(&path, shim).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut profile = dspark();
+        let Engine::Container(container) = &mut profile.engine else {
+            unreachable!();
+        };
+        container
+            .mounts
+            .retain(|mount| matches!(mount.from, MountSource::Source { .. }));
+        let Engine::Container(container) = &profile.engine else {
+            unreachable!();
+        };
+        let machines = sparks();
+        let deployment_for = |name| deployment(name, &["bginf-sp1", "bginf-sp2"], 8888);
+        for (runtime, runtime_env) in [
+            (
+                DedicatedContainerRuntime::Docker {
+                    uid: std::num::NonZeroU32::new(1200).unwrap(),
+                    gid: std::num::NonZeroU32::new(1200).unwrap(),
+                },
+                "docker",
+            ),
+            (DedicatedContainerRuntime::RootlessPodman, "rootless-podman"),
+        ] {
+            let rt = runtime.command();
+            let inference = dir.path().join(format!("inference-{rt}"));
+            let commit = &container.files.as_ref().unwrap().commit;
+            let legacy = inference.join("sources").join(commit);
+            fs::create_dir_all(legacy.join(".git")).unwrap();
+            fs::create_dir(legacy.join("patches")).unwrap();
+            let coordinated = inference.join("sources/coordinated");
+            let refs = coordinated.join(".refs").join(commit);
+            let run = |script: &str, id: &str, fail: &str| {
+                Command::new("/bin/bash")
+                    .args(["-c", script])
+                    .current_dir(dir.path())
+                    .env_clear()
+                    .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                    .env(INFERENCE_DIR_ENV, &inference)
+                    .env(API_KEY_ENV, "local-test-key")
+                    .env("CAIRN_DEDICATED_INFERENCE_RUNTIME", runtime_env)
+                    .env("ID", id)
+                    .env("FAIL", fail)
+                    .output()
+                    .unwrap()
+            };
+            let start = |deployment: &Deployment| {
+                let ranks = Ranks::of(&profile, deployment, &machines).unwrap();
+                rank_script(&profile, container, deployment, &ranks, 0, Some(runtime)).unwrap()
+            };
+            let first = deployment_for("source-first");
+            let second = deployment_for("source-second");
+            let first_id = "a".repeat(64);
+            let second_id = "b".repeat(64);
+            let first_ref = refs.join(format!("{rt}-{first_id}"));
+            let second_ref = refs.join(format!("{rt}-{second_id}"));
+            let failed = run(&start(&first), &first_id, "create");
+            assert_eq!(failed.status.code(), Some(42), "{failed:?}");
+            assert!(!first_ref.exists());
+            let pending = fs::read_dir(&refs).unwrap().next().unwrap().unwrap();
+            assert!(pending
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".pending-"));
+            for (deployment, id) in [(&first, &first_id), (&second, &second_id)] {
+                let passed = run(&start(deployment), id, "");
+                assert!(passed.status.success(), "{passed:?}");
+                assert!(dir.path().join(format!("started-{rt}-{id}")).exists());
+            }
+            assert!(legacy.join(".git").is_dir());
+            assert!(coordinated.join(commit).join(".git").is_dir());
+
+            let patches = coordinated.join(commit).join("patches");
+            let original = patches.with_extension("original");
+            fs::rename(&patches, &original).unwrap();
+            std::os::unix::fs::symlink(legacy.join("patches"), &patches).unwrap();
+            let escaped = run(&start(&first), &"c".repeat(64), "");
+            assert!(!escaped.status.success(), "{escaped:?}");
+            assert!(
+                String::from_utf8_lossy(&escaped.stderr).contains("source bind escapes checkout")
+            );
+            assert!(first_ref.exists() && second_ref.exists());
+            fs::remove_file(&patches).unwrap();
+            fs::rename(original, patches).unwrap();
+
+            let stop = dedicated_rank_stop(&first, 0);
+            for failure in ["store", "remove"] {
+                let output = run(&stop, "", failure);
+                assert!(output.status.success(), "{output:?}");
+                assert!(first_ref.exists());
+                assert!(second_ref.exists());
+            }
+            let lock_path = coordinated.join(SOURCE_RETENTION_LOCK);
+            let lock = fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+            lock.lock().unwrap();
+            let output = run(&stop, "", "");
+            assert!(output.status.success(), "{output:?}");
+            assert!(!first_ref.exists());
+            assert!(second_ref.exists());
+            drop(lock);
+            fs::remove_file(&lock_path).unwrap();
+            fs::create_dir(&lock_path).unwrap();
+            let output = run(&dedicated_rank_stop(&second, 0), "", "");
+            assert!(output.status.success(), "{output:?}");
+            let mut remaining = fs::read_dir(&refs).unwrap();
+            assert_eq!(remaining.next().unwrap().unwrap().path(), pending.path());
+            assert!(remaining.next().is_none());
+        }
+    }
+
     #[test]
     fn dedicated_docker_ranks_use_fixed_non_root_authority_without_ssh() {
         let runtime = DedicatedContainerRuntime::Docker {
@@ -2375,7 +2711,7 @@ exit 2
     fn volumes(script: &str) -> Vec<(String, String)> {
         script
             .lines()
-            .filter(|line| line.contains("\"$rt\" run "))
+            .filter(|line| line.contains("\"$rt\" run ") || line.contains("\"$rt\" create "))
             .flat_map(|line| {
                 let words: Vec<&str> = line.split(' ').collect();
                 words
@@ -3463,13 +3799,22 @@ exit "$status"
             executor::INFERENCE_DIR
         );
         assert_eq!(
-            SOURCES,
-            format!("{inference}/{}", executor::INFERENCE_SOURCES_DIR)
+            COORDINATED_SOURCES,
+            format!(
+                "{inference}/{}/{}",
+                executor::INFERENCE_SOURCES_DIR,
+                executor::INFERENCE_COORDINATED_SOURCES_DIR
+            )
+        );
+        assert_eq!(
+            SOURCE_RETENTION_LOCK,
+            executor::INFERENCE_SOURCE_RETENTION_LOCK
         );
         assert_eq!(
             ARTIFACTS,
             format!("{inference}/{}", executor::INFERENCE_ARTIFACTS_DIR)
         );
+        assert_eq!(SOURCE_REFS, executor::INFERENCE_SOURCE_REFS_DIR);
         assert_eq!(RUN, format!("{inference}/{}", executor::INFERENCE_RUN_DIR));
         assert_eq!(
             ADAPTERS,
@@ -3499,11 +3844,9 @@ exit "$status"
                 .find(&format!("cairn_event engineStart {rank}\n"))
                 .unwrap();
             assert!(pull < launch);
-            assert!(start[launch..]
-                .lines()
-                .nth(1)
-                .unwrap()
-                .contains("\"$rt\" run -d"));
+            assert!(start[launch..].starts_with(&format!(
+                "cairn_event engineStart {rank}\n\"$rt\" start \"$container_id\"\n"
+            )));
             assert!(start.contains(&format!(
                 "cairn_begin {rank} source\nif [ ! -d \"$src/.git\" ]"
             )));
@@ -3700,7 +4043,9 @@ exit "$status"
             let wrong = "0".repeat(64);
             let ran = run(
                 dir.path(),
-                &format!("cairn_fetch 0 'o/m@r/b' - \"file://$src\" \"$d/hf/b\" sha256 {wrong}\necho unreachable\n"),
+                &format!(
+                    "cairn_fetch 0 'o/m@r/b' - \"file://$src\" \"$d/hf/b\" sha256 {wrong}\necho unreachable\n"
+                ),
             );
             assert!(!ran.ok);
             assert_eq!(
@@ -4041,9 +4386,7 @@ local_line() { printf '%s %s %s - %s %s\n' "$(cairn_size "$1")" "$(cairn_mtime "
             );
             let learned = learned(dir.path());
             assert!(
-                learned
-                    .iter()
-                    .all(|line| !line.contains("/elsewhere/")),
+                learned.iter().all(|line| !line.contains("/elsewhere/")),
                 "no candidate was hashed: the first was trusted, the liar had moved, the third's hash differs: {learned:?}"
             );
         }
