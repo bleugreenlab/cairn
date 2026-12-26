@@ -4382,6 +4382,104 @@ pub(super) struct ArtifactCoordinates<'a> {
     pub node_name: &'a str,
 }
 
+pub(super) async fn dated_batch_rows(
+    conn: &TrackedConnection,
+    keys: Vec<(String, String)>,
+) -> cairn_db::storage::DbResult<Vec<((String, String), String)>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds = vec!["(?,?)"; keys.len()].join(",");
+    let sql = format!(
+        "WITH asked(request_id, job_id) AS (VALUES {binds})
+         SELECT a.request_id, COALESCE(t.name, j.uri_segment, a.job_id),
+                CASE WHEN json_valid(p.payload_json)
+                     THEN substr(json_extract(p.payload_json, '$.commands[0].description'), 1, 100)
+                END,
+                substr(r.machine, 1, 100),
+                COALESCE(r.result_outcome, CASE WHEN d.state IN ('settled','lost') THEN substr(d.verdict, 1, 100) END),
+                COALESCE(r.result_ms, CASE WHEN d.state IN ('settled','lost') THEN d.settled_ms END),
+                COALESCE(substr(r.ran_commit, 1, 65), CASE WHEN json_valid(d.settlement_json)
+                     THEN substr(json_extract(d.settlement_json, '$.snapshot_attribution.ran_commit'), 1, 65)
+                END), r.started_ms, a.job_id
+           FROM asked a
+           LEFT JOIN run_batch_requests r ON r.request_id=a.request_id AND r.job_id=a.job_id
+           LEFT JOIN run_batch_detached d ON d.request_id=a.request_id AND d.job_id=a.job_id
+           LEFT JOIN run_batch_payloads p ON p.request_id=a.request_id AND p.job_id=a.job_id
+           JOIN jobs j ON j.id=a.job_id
+           LEFT JOIN threads t ON t.id=j.thread_id AND t.session_job_id=j.id
+          WHERE r.request_id IS NOT NULL OR d.request_id IS NOT NULL"
+    );
+    let binds: Vec<_> = keys
+        .into_iter()
+        .flat_map(|(id, owner)| [id, owner])
+        .collect();
+    let mut rows = conn.query(&sql, binds).await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        use crate::status::{dated_fact, label};
+        let owner = label(&row.text(1)?);
+        let name = row
+            .opt_text(2)?
+            .map(|name| label(&name))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Batch".into());
+        let mut fact = format!("{name} · owner {owner}");
+        if let Some(machine) = row.opt_text(3)? {
+            fact.push_str(&format!(" · on {}", label(&machine)));
+        }
+        if let Some(commit) = row.opt_text(6)?.filter(|commit| {
+            matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            fact.push_str(&format!(" · against {commit}"));
+        }
+        let settled_ms = row.opt_i64(5)?;
+        let outcome = row.opt_text(4)?;
+        let fact = if settled_ms.is_some() || outcome.is_some() {
+            if let Some(outcome) = outcome {
+                let outcome = match outcome.as_str() {
+                    "succeeded"
+                    | "failed"
+                    | "timed out"
+                    | "finished"
+                    | "it was cancelled"
+                    | "it could not execute"
+                    | "its outcome is unknown"
+                    | "its commands ran but their changes could not be published"
+                    | "suspended on an item's own approval" => outcome.as_str(),
+                    _ if recorded_item_failure(&outcome) => outcome.as_str(),
+                    _ if outcome.starts_with("it was never placed") => "it was never placed",
+                    _ => "no specific recorded outcome",
+                };
+                fact.push_str(&format!(" · {outcome}"));
+            }
+            dated_fact(fact, "settled", settled_ms.map(|ms| ms.div_euclid(1000)))
+        } else {
+            fact.push_str(" · no recorded outcome");
+            dated_fact(
+                fact,
+                "started",
+                row.opt_i64(7)?.map(|ms| ms.div_euclid(1000)),
+            )
+        };
+        out.push(((row.text(0)?, row.text(8)?), fact));
+    }
+    Ok(out)
+}
+
+fn recorded_item_failure(outcome: &str) -> bool {
+    let Some((failed, total)) = outcome
+        .strip_suffix(" items failed")
+        .and_then(|counts| counts.split_once(" of "))
+    else {
+        return false;
+    };
+    match (failed.parse::<usize>(), total.parse::<usize>()) {
+        (Ok(failed), Ok(total)) => failed > 0 && failed <= total,
+        _ => false,
+    }
+}
+
 pub(super) async fn dated_artifact_rows(
     conn: &TrackedConnection,
     ids: Vec<String>,

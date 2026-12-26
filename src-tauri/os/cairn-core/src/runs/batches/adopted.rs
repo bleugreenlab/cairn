@@ -625,6 +625,7 @@ async fn settle(
             None,
         ));
     };
+    super::ledger::record_adopted_result(db, &row.request_id, &outcome).await;
     let Some(settlement) = claim.settlement.as_ref() else {
         let unpublished = claim.commits.then_some(
             "its durable record predates what Cairn needs to publish it after a restart",
@@ -1588,6 +1589,67 @@ mod parked_cancel_tests {
             attempt_id: "attempt-1".into(),
         }
     }
+    #[tokio::test]
+    async fn adopted_settlement_records_the_observed_checkout_before_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let (orch, db) = fixture(root.path()).await;
+        let id = "adopted-execution-facts";
+        let commit = "b313e89820c1bcd0b3cfa35cca3e4522feefda43";
+        let result_ms = 1_798_262_900_123_i64;
+        park_condition(
+            &db,
+            "wait-adopted-evidence",
+            Condition::RunBatch {
+                request_id: id.into(),
+                commits: true,
+                label: None,
+                host: false,
+                identity: None,
+                verdict_only: false,
+                settlement: None,
+                bound: None,
+            },
+        )
+        .await;
+        db.execute(
+            "INSERT INTO run_batch_requests(request_id,job_id,run_id,project_id,received_ms,item_count) VALUES(?1,'job-1','run-1','p',1,1)",
+            params![id],
+        )
+        .await
+        .unwrap();
+        let outcome = CellOutcome::Completed {
+            request_id: id.into(),
+            attempt_id: "attempt-1".into(),
+            exit_code: Some(0),
+            output: serde_json::json!([{
+                "header": "shell", "body": "", "succeeded": true, "suspended": false,
+                "exitCode": 0, "startedAtUnixMs": 100, "finishedAtUnixMs": 101, "durationMs": 1
+            }])
+            .to_string(),
+            timed_out: false,
+            metadata: serde_json::from_value(serde_json::json!({
+                "slotId": "cell", "cellEpoch": 1, "startedAtUnixMs": 100,
+                "finishedAtUnixMs": result_ms, "checkoutCommit": commit
+            }))
+            .unwrap(),
+            mutation_delta: None,
+            sandbox_denials: Vec::new(),
+            tracked_modifications: None,
+            node_scratch: None,
+        };
+        let row = adopted(&db, id, &outcome).await;
+        assert!(settle(&orch, &db, &row).await.is_ok());
+        let facts = db
+            .query_one(
+                "SELECT result_outcome, ran_commit, result_ms FROM run_batch_requests WHERE request_id=?1",
+                params![id],
+                |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(facts, ("succeeded".into(), commit.into(), result_ms));
+    }
+
     #[tokio::test]
     async fn an_adopted_failed_batch_records_the_commit_it_landed() {
         let root = tempfile::tempdir().unwrap();

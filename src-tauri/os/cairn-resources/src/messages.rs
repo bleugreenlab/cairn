@@ -330,60 +330,124 @@ fn push_direct_messages(
     ends
 }
 
-async fn message_in_project(
-    db: &LocalDb,
-    msg: &cairn_core::models::Message,
-    project_key: &str,
-) -> Result<bool, String> {
-    use cairn_core::models::ChannelType;
-    let key = cairn_uri::canonical_project(project_key);
-    match msg.channel_type {
-        ChannelType::Direct => {
-            let jobs: Vec<String> = msg
-                .recipients
-                .iter()
-                .filter_map(|recipient| recipient.job_id.clone())
-                .collect();
-            for job in jobs {
-                let project = db
-                    .query_opt_text(
-                        "SELECT p.key FROM jobs j
-                           LEFT JOIN issues i ON i.id = j.issue_id
-                           JOIN projects p ON p.id = COALESCE(i.project_id, j.project_id)
-                          WHERE j.id = ?1",
-                        (job,),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if project.is_some_and(|project| cairn_uri::canonical_project(&project) == key) {
-                    return Ok(true);
+pub(super) async fn dated_message_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    resolved: Vec<Option<(String, String)>>,
+) -> cairn_db::storage::DbResult<Vec<Option<String>>> {
+    use crate::status::{dated_fact, label};
+    use cairn_db::storage::RowExt;
+    let (indices, bindings): (Vec<_>, Vec<_>) = resolved
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pair)| {
+            pair.as_ref()
+                .map(|(project, id)| (i, [project.clone(), id.clone()]))
+        })
+        .unzip();
+    let mut out = vec![None; resolved.len()];
+    if bindings.is_empty() {
+        return Ok(out);
+    }
+    let values = vec!["(?,?)"; bindings.len()].join(",");
+    let sql = format!(
+        "WITH asked(project_id, message_id) AS (VALUES {values})
+         SELECT a.project_id, m.id, substr(m.sender_name, 1, 100), m.channel_type,
+                substr(CASE WHEN m.channel_type='thread'
+                            THEN COALESCE(parent.name || '/', '') || channel.name
+                            ELSE m.channel_id END, 1, 100), m.created_at,
+                CASE WHEN m.channel_type='direct' THEN (
+                    SELECT substr(CASE WHEN t.id IS NOT NULL
+                                       THEN COALESCE(tp.name || '/', '') || t.name ||
+                                            CASE WHEN j.parent_job_id IS NOT NULL
+                                                 THEN ' task ' || COALESCE(j.uri_segment, j.node_name, j.id)
+                                                 ELSE '' END
+                                       WHEN i.id IS NOT NULL THEN p.key || '/' || i.number || ' ' || COALESCE(j.uri_segment, j.node_name, j.id)
+                                       ELSE COALESCE(j.uri_segment, j.id) END, 1, 100)
+                      FROM message_recipients r JOIN jobs j ON j.id=r.recipient_job_id
+                      LEFT JOIN issues i ON i.id=j.issue_id
+                      LEFT JOIN threads t ON t.id=j.thread_id AND t.project_id=p.id
+                      LEFT JOIN threads tp ON tp.id=t.parent_thread_id AND tp.project_id=p.id
+                     WHERE r.message_id=m.id AND COALESCE(i.project_id, j.project_id)=p.id
+                     ORDER BY r.position LIMIT 1
+                ) END,
+                CASE WHEN m.channel_type='direct' THEN (
+                    SELECT COUNT(*) FROM message_recipients r JOIN jobs j ON j.id=r.recipient_job_id
+                      LEFT JOIN issues i ON i.id=j.issue_id
+                     WHERE r.message_id=m.id AND COALESCE(i.project_id, j.project_id)=p.id
+                ) END
+           FROM asked a JOIN messages m ON m.id=a.message_id JOIN projects p ON p.id=a.project_id
+           LEFT JOIN threads channel ON m.channel_type='thread' AND channel.id=m.channel_id AND channel.project_id=p.id
+           LEFT JOIN threads parent ON parent.id=channel.parent_thread_id AND parent.project_id=p.id
+          WHERE CASE m.channel_type
+              WHEN 'direct' THEN EXISTS (
+                  SELECT 1 FROM message_recipients r JOIN jobs j ON j.id=r.recipient_job_id
+                  LEFT JOIN issues i ON i.id=j.issue_id
+                  WHERE r.message_id=m.id AND COALESCE(i.project_id, j.project_id)=p.id
+              )
+              WHEN 'project' THEN lower(m.channel_id)=lower(p.key)
+              WHEN 'issue' THEN lower(substr(m.channel_id, 1, instr(m.channel_id, '/') - 1))=lower(p.key)
+              WHEN 'thread' THEN channel.id IS NOT NULL
+              ELSE 0 END"
+    );
+    let mut rows = conn
+        .query(&sql, bindings.into_iter().flatten().collect::<Vec<_>>())
+        .await?;
+    let mut facts = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next().await? {
+        let sender = label(&row.text(2)?);
+        let channel = row.text(3)?;
+        let scope = match (channel.as_str(), row.opt_text(4)?) {
+            ("direct", _) => {
+                let first = label(&row.text(6)?);
+                match row.i64(7)?.saturating_sub(1) {
+                    0 => format!("direct recipient {first}"),
+                    more => format!("direct recipient {first} (+{more} more in this project)"),
                 }
             }
-            Ok(false)
-        }
-        ChannelType::Project => Ok(msg
-            .channel_id
-            .as_deref()
-            .is_some_and(|channel| cairn_uri::canonical_project(channel) == key)),
-        ChannelType::Issue => Ok(msg
-            .channel_id
-            .as_deref()
-            .and_then(|channel| channel.split_once('/'))
-            .is_some_and(|(project, _)| cairn_uri::canonical_project(project) == key)),
-        ChannelType::Thread => {
-            let Some(thread_id) = msg.channel_id.clone() else {
-                return Ok(false);
-            };
-            let project = db
-                .query_opt_text(
-                    "SELECT p.key FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
-                    (thread_id,),
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(project.is_some_and(|project| cairn_uri::canonical_project(&project) == key))
-        }
+            (_, Some(id)) => format!("{channel} {}", label(&id)),
+            _ => channel,
+        };
+        let fact = dated_fact(
+            format!("From {sender} · to {scope}"),
+            "sent",
+            row.opt_i64(5)?,
+        );
+        facts.insert((row.text(0)?, row.text(1)?), fact);
     }
+    for i in indices {
+        out[i] = resolved[i]
+            .as_ref()
+            .and_then(|pair| facts.get(pair))
+            .cloned();
+    }
+    Ok(out)
+}
+
+async fn message_in_project(
+    db: &LocalDb,
+    message_id: &str,
+    project_key: &str,
+) -> Result<bool, String> {
+    let project_id = db
+        .query_opt_text(
+            "SELECT id FROM projects WHERE key = ?1",
+            (cairn_uri::canonical_project(project_key),),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(project_id) = project_id else {
+        return Ok(false);
+    };
+    let message_id = message_id.to_owned();
+    db.read(|conn| {
+        let pair = (project_id.clone(), message_id.clone());
+        Box::pin(async move {
+            let facts = dated_message_rows(conn, vec![Some(pair)]).await?;
+            Ok(facts.first().is_some_and(Option::is_some))
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub(super) async fn read_project_message(
@@ -417,7 +481,7 @@ pub(super) async fn read_project_message(
         Ok(None) => return Err(not_found()),
         Err(error) => return Err(format!("Failed to read {uri}: {error}")),
     };
-    match message_in_project(db, &msg, project_key).await {
+    match message_in_project(db, &resolved.id, project_key).await {
         Ok(true) => {}
         Ok(false) => return Err(not_found()),
         Err(error) => return Err(format!("Failed to read {uri}: {error}")),

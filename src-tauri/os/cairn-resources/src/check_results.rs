@@ -33,6 +33,44 @@ struct CheckResultsQuery {
     offset: usize,
 }
 
+pub(super) async fn dated_observation_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    ids: Vec<String>,
+) -> cairn_db::storage::DbResult<Vec<(String, String)>> {
+    use crate::status::{dated_fact, label};
+    use cairn_db::storage::RowExt;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds = cairn_db::sql::placeholders(ids.len());
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT id, substr(check_name, 1, 100), verdict, exit_code,
+                substr(executor_id, 1, 100), substr(commit_sha, 1, 100), ran_at
+           FROM check_result_observations WHERE id IN ({binds})"
+            ),
+            ids,
+        )
+        .await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let suite = label(&row.text(1)?);
+        let verdict = row.text(2)?;
+        let code = row.i64(3)?;
+        let commit = label(&row.text(5)?);
+        let mut fact = format!("{suite} · recorded {verdict} (exit {code}) · against {commit}");
+        if let Some(host) = row.opt_text(4)? {
+            fact.push_str(&format!(" · on {}", label(&host)));
+        }
+        out.push((
+            row.text(0)?,
+            dated_fact(fact, "ran", row.opt_i64(6)?.map(|ms| ms.div_euclid(1000))),
+        ));
+    }
+    Ok(out)
+}
+
 pub(super) async fn read_project_check_observation(
     orch: &Orchestrator,
     project: &str,

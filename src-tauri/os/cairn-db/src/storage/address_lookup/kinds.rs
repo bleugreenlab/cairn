@@ -62,8 +62,8 @@ pub fn lookup(kind: K) -> Lookup {
         K::NodeArtifact | K::NodePage => node_then!(ARTIFACT_HEAD),
         K::TaskArtifact => task_then!(ARTIFACT_HEAD),
         K::NodeEra => node_then!(ERA_BY_SEQ),
-        K::NodeBatch => node_then!(RUN_BATCH_BY_NUMBER),
-        K::TaskBatch => task_then!(RUN_BATCH_BY_NUMBER),
+        K::NodeBatch => rec!(PROJECT_BY_KEY, ISSUE_BY_NUMBER, EXECUTION_BY_SEQ, NODE_JOB_BY_SEGMENT, RUN_BATCH_BY_NUMBER; RUN_BATCH_BY_ID, DETACHED_BATCH_BY_ID),
+        K::TaskBatch => rec!(PROJECT_BY_KEY, ISSUE_BY_NUMBER, EXECUTION_BY_SEQ, NODE_JOB_BY_SEGMENT, TASK_JOB_BY_SEGMENT, RUN_BATCH_BY_NUMBER; RUN_BATCH_BY_ID, DETACHED_BATCH_BY_ID),
         K::NodeCall => node_then!(TOOL_CALL_BY_NUMBER),
         K::TaskCall => task_then!(TOOL_CALL_BY_NUMBER),
         K::NodeWrite => node_then!(WRITE_BY_CALLBACK),
@@ -83,11 +83,11 @@ pub fn lookup(kind: K) -> Lookup {
         K::Thread => thread_then!(),
         K::ThreadQuestion => thread_then!(THREAD_SESSION_JOB, QUESTION_BY_SEGMENT),
         K::ThreadService => thread_then!(THREAD_SERVICE_HEAD, THREAD_SERVICE_BY_VERSION),
-        K::ProjectMessage => rec!(MESSAGE_BY_NUMBER),
+        K::ProjectMessage => rec!(MESSAGE_BY_NUMBER; MESSAGE_BY_ID),
         K::Request => rec!(OPERATOR_REQUEST_BY_NUMBER; OPERATOR_REQUEST_BY_ID),
         K::ProjectCheckRequest => rec!(PROJECT_BY_KEY, CHECK_REQUEST_BY_NUMBER; CHECK_REQUEST_BY_ID),
         K::ProjectCheckObservation => {
-            rec!(PROJECT_BY_KEY, CHECK_OBSERVATION_BY_NUMBER)
+            rec!(PROJECT_BY_KEY, CHECK_OBSERVATION_BY_NUMBER; CHECK_OBSERVATION_BY_ID, CHECK_OBSERVATION_BY_HANDLE)
         }
         K::ProjectTenet => rec!(PROJECT_BY_KEY, TENET_BY_NUMBER; TENET_BY_SLUG),
         K::ProjectMetric => rec!(PROJECT_BY_KEY, METRIC_BY_NAME),

@@ -277,6 +277,41 @@ pub static RUN_BATCH_BY_NUMBER: KeyStep = KeyStep::point(
     "SELECT request_id FROM run_batch_requests WHERE number = ?1 AND job_id = ?2 LIMIT 6",
 );
 
+pub static RUN_BATCH_BY_ID: KeyStep = KeyStep::point(
+    "run batch by legacy id",
+    "run_batch_requests",
+    &["request_id"],
+    "SELECT request_id FROM run_batch_requests WHERE job_id = ?1 AND request_id = ?2",
+);
+
+pub static DETACHED_BATCH_BY_ID: KeyStep = KeyStep::point(
+    "detached batch by legacy id",
+    "run_batch_detached",
+    &["request_id"],
+    "SELECT request_id FROM run_batch_detached WHERE job_id = ?1 AND request_id = ?2",
+);
+
+pub static MESSAGE_BY_ID: KeyStep = KeyStep::point(
+    "message by legacy id",
+    "messages",
+    &["id"],
+    "SELECT id FROM messages WHERE id = ?1 AND number IS NOT NULL",
+);
+
+pub static CHECK_OBSERVATION_BY_ID: KeyStep = KeyStep::point(
+    "check observation by legacy id",
+    "check_result_observations",
+    &["id"],
+    "SELECT id FROM check_result_observations WHERE id = ?1 AND project_id = ?2",
+);
+
+pub static CHECK_OBSERVATION_BY_HANDLE: KeyStep = KeyStep::point(
+    "check observation by legacy handle",
+    "check_result_observations",
+    &["project_id", "public_handle"],
+    "SELECT id FROM check_result_observations WHERE public_handle = ?1 AND project_id = ?2 AND public_handle IS NOT NULL",
+);
+
 pub static TOOL_CALL_BY_NUMBER: KeyStep = KeyStep::point(
     "tool call by number",
     "tool_calls",

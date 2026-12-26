@@ -243,6 +243,7 @@ async fn status_callback_batches_key_steps_and_keeps_target_order() {
         "cairn://p/proj/9?status",
         "cairn://p/proj/7?status&format=json",
         "cairn://p/proj/check-observations/321?status",
+        "cairn://p/proj/agents?status",
     ];
     request.payload = serde_json::json!({ "paths": paths, "include_bodies": true });
     let (result, steps) = record_steps(handle_read_batch(&orch, &request)).await;
@@ -266,7 +267,8 @@ async fn status_callback_batches_key_steps_and_keeps_target_order() {
     assert!(bodies[2].starts_with("Second · closed "), "{}", bodies[2]);
     assert!(bodies[4].starts_with("No record at this address."));
     assert_eq!(reply.segments[5].kind, SegmentKind::Error);
-    assert!(bodies[6].starts_with("No status:"));
+    assert!(bodies[6].starts_with("No record at this address."));
+    assert!(bodies[7].starts_with("No status:"));
     assert_eq!(
         steps
             .iter()
@@ -400,6 +402,141 @@ async fn status_providers_use_current_versions_generations_and_event_dates() {
         assert_eq!(lines[a], lines[b]);
     }
     assert!(!reply.text.contains("must not render"));
+}
+
+#[tokio::test]
+async fn status_reads_stored_provenance_without_rendering_bodies() {
+    use cairn_mcp::handlers::read::batch::handle_read_batch;
+
+    let orch = seeded().await;
+    orch.db.local.execute_script(r#"
+        INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+          VALUES('other','w','Other','other','/other',1,1);
+        UPDATE threads SET name='performance',session_job_id='tj' WHERE id='th';
+        INSERT INTO jobs(id,parent_job_id,execution_id,issue_id,project_id,status,uri_segment,node_name,created_at,updated_at)
+          VALUES('task','j','e','i','p','complete','outer','outer',1,1),
+                ('nested','task','e','i','p','complete','inner','inner',1,1);
+        INSERT INTO jobs(id,thread_id,parent_job_id,project_id,status,uri_segment,node_name,created_at,updated_at)
+          VALUES('thread-task','th','tj','p','complete','audit','audit',1,1);
+        INSERT INTO run_batch_requests(request_id,job_id,run_id,project_id,received_ms,machine,
+                                      started_ms,ended_ms,"end",label,verdict_branch,number)
+          VALUES('specimen','tj','tr','p',1798260000000,'local',1798261000000,1798262000000,
+                 'answered','RAW SHELL COMMAND','requested-branch',159),
+                ('old-inline','j','r1','p',1704067200000,'local',1704067200000,1704067300000,
+                 'answered','RAW SHELL COMMAND','requested-branch',2),
+                ('inline','j','r1','p',1704067200000,'local',1704067200000,1704067300000,
+                 'answered','RAW SHELL COMMAND','requested-branch',3);
+        UPDATE run_batch_requests SET result_outcome='failed',
+               ran_commit='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',result_ms=1704067201000
+         WHERE request_id='inline';
+        INSERT INTO run_batch_detached(request_id,job_id,run_id,state,verdict,output,commit_id,
+                                       reason,created_ms,settled_ms,settlement_json)
+          VALUES('specimen','tj','tr','settled','succeeded','PRIVATE OUTPUT','published-commit',
+                 'inline capture',1798260000000,1798262900732,
+                 '{"snapshot_attribution":{"ran_commit":"b313e89820c1bcd0b3cfa35cca3e4522feefda43"}}'),
+                ('legacy-detached','tj','tr','settled','1 of 2 items failed','PRIVATE OUTPUT',NULL,
+                 'legacy capture',1704067200000,1704067202000,NULL),
+                ('unpublished','tj','tr','settled','its commands ran but their changes could not be published',
+                 'PRIVATE OUTPUT',NULL,'legacy capture',1704067200000,1704067203000,NULL);
+        INSERT INTO run_batch_payloads(request_id,job_id,payload_json,payload_bytes,received_ms)
+          VALUES('specimen','tj','{"commands":[{"description":"Verify batch","command":"RAW SHELL COMMAND"}]}',100,1798260000000);
+        INSERT INTO tool_calls(id,job_id,run_id,number,verb,payload_json,payload_bytes,withheld,
+                               source_uri,received_ms,expires_ms)
+          VALUES('call','nested','r1',4,'read','{"paths":["PRIVATE CALL INPUT"]}',22,1,
+                 'cairn://p/proj/7?credential=PRIVATE QUERY',1704067203000,1800000000000),
+                ('undated','nested','r1',5,'write',NULL,0,0,NULL,0,1800000000000),
+                ('read-target','nested','r1',6,'read','{"paths":["cairn://p/proj/7?credential=PRIVATE QUERY"]}',100,0,NULL,1704067209000,1800000000000);
+        INSERT INTO messages(id,channel_type,channel_id,sender_name,content,created_at,number)
+          VALUES('message','direct',NULL,'Sender','PRIVATE MESSAGE',1704067204,16),
+                ('thread-message','thread','th','Thread sender','PRIVATE MESSAGE',1704067205,17),
+                ('node-message','direct',NULL,'Node sender','PRIVATE MESSAGE',1704067206,18),
+                ('thread-task-message','direct',NULL,'Task sender','PRIVATE MESSAGE',1704067210,20);
+        INSERT INTO message_recipients(message_id,position,recipient_job_id,created_at)
+          VALUES('message',0,'tj',1704067204), ('message',1,'nested',1704067204),
+                ('node-message',0,'j',1704067206), ('thread-task-message',0,'thread-task',1704067210);
+        INSERT INTO check_result_observations(id,public_handle,project_id,commit_sha,tree_hash,
+                   check_name,input_hash,environment_fingerprint,exit_code,verdict,complete,reusable,
+                   parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail,executor_id,number)
+          VALUES('43de564f-1b7a-4c1a-ac91-bd19276dcbe2','a1b2c3d4e5f6a1b2c3d4e5f6','p',
+                 'actual-check-head','tree','rust-tests','in','env',1,'failed',1,0,1,1,1704067206000,10,
+                 'review','PRIVATE CHECK','host-fixture',19);
+        INSERT INTO posts(id,project_id,content,author_principal_json,appearance_snapshot_json,created_at)
+          VALUES(70,'p','PRIVATE POST','{"kind":"human","issuer":"fixture","subject":"Author"}','{}',1704067207),
+                (71,NULL,'PRIVATE POST','{"kind":"human","issuer":"fixture","subject":"Author"}','{}',1704067207);
+        INSERT INTO post_comments(id,post_id,content,author_principal_json,appearance_snapshot_json,created_at)
+          VALUES(80,70,'PRIVATE COMMENT','{"kind":"human","issuer":"fixture","subject":"Commenter"}','{}',1704067208);
+    "#).await.unwrap();
+
+    let mut request = request();
+    request.tool = "read_batch".into();
+    request.payload = serde_json::json!({"include_bodies":true,"paths":[
+        "cairn://p/proj/performance/batches/159?status",
+        "cairn://p/proj/formerly/batches/specimen?status",
+        "cairn://p/proj/7/1/builder/batches/specimen?status",
+        "cairn://p/proj/7/1/builder/batches/2?status",
+        "cairn://p/proj/7/1/builder/task/outer/task/inner/calls/4?status",
+        "cairn://p/proj/7/1/builder/task/outer/calls/4?status",
+        "cairn://p/proj/7/1/builder/task/outer/task/inner/calls/5?status",
+        "cairn://p/proj/messages/16?status",
+        "cairn://p/proj/messages/message?status",
+        "cairn://p/other/messages/16?status",
+        "cairn://p/proj/messages/17?status",
+        "cairn://p/proj/check-observations/19?status",
+        "cairn://p/proj/check-observations/43DE564F-1B7A-4C1A-AC91-BD19276DCBE2?status",
+        "cairn://p/proj/check-observations/a1b2c3d4e5f6a1b2c3d4e5f6?status",
+        "cairn://p/other/check-observations/19?status",
+        "cairn://posts/70?status",
+        "cairn://posts/70/comments/80?status",
+        "cairn://posts/71/comments/80?status",
+        "cairn://p/proj/7/1/builder/task/outer/task/inner/calls/6?status",
+        "cairn://p/proj/7/1/builder/batches/3?status",
+        "cairn://p/proj/performance/batches/legacy-detached?status",
+        "cairn://p/proj/7/1/builder/batches/legacy-detached?status",
+        "cairn://p/proj/performance/batches/unpublished?status",
+        "cairn://p/proj/messages/18?status",
+        "cairn://p/proj/messages/20?status"
+    ]});
+    let result = handle_read_batch(&orch, &request).await;
+    let reply: cairn_common::read::ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
+    assert!(reply.affordances.is_empty());
+    let lines = reply.bodies.unwrap();
+    for (i, prefix) in [
+        (0, "Verify batch · owner performance · on local · against b313e89820c1bcd0b3cfa35cca3e4522feefda43 · succeeded · settled 2026-12-26 05:28:20 UTC"),
+        (3, "Batch · owner builder · on local · no recorded outcome · started 2024-01-01 00:00:00 UTC"),
+        (4, "read · owner inner · received 2024-01-01 00:00:03 UTC"),
+        (6, "Status unavailable: no persisted date for received."),
+        (7, "From Sender · to direct recipient performance (+1 more in this project) · sent 2024-01-01 00:00:04 UTC"),
+        (10, "From Thread sender · to thread performance · sent 2024-01-01 00:00:05 UTC"),
+        (11, "rust-tests · recorded failed (exit 1) · against actual-check-head · on host-fixture · ran 2024-01-01 00:00:06 UTC"),
+        (15, "Post · author Author · written 2024-01-01 00:00:07 UTC"),
+        (16, "Comment · author Commenter · written 2024-01-01 00:00:08 UTC"),
+        (18, "read · owner inner · target issue · received 2024-01-01 00:00:09 UTC"),
+        (19, "Batch · owner builder · on local · against bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb · failed · settled 2024-01-01 00:00:01 UTC"),
+        (20, "Batch · owner performance · 1 of 2 items failed · settled 2024-01-01 00:00:02 UTC"),
+        (22, "Batch · owner performance · its commands ran but their changes could not be published · settled 2024-01-01 00:00:03 UTC"),
+        (23, "From Node sender · to direct recipient proj/7 builder · sent 2024-01-01 00:00:06 UTC"),
+        (24, "From Task sender · to direct recipient performance task audit · sent 2024-01-01 00:00:10 UTC"),
+    ] {
+        assert!(lines[i].starts_with(prefix), "{i}: {:?}", lines[i]);
+    }
+    for (a, b) in [(0, 1), (7, 8), (11, 12), (11, 13)] {
+        assert_eq!(lines[a], lines[b]);
+    }
+    for i in [2, 5, 9, 14, 17, 21] {
+        assert!(
+            lines[i].starts_with("No record at this address."),
+            "{i}: {:?}",
+            lines[i]
+        );
+    }
+    for withheld in [
+        "PRIVATE",
+        "RAW SHELL",
+        "published-commit",
+        "requested-branch",
+    ] {
+        assert!(!reply.text.contains(withheld), "leaked {withheld}");
+    }
 }
 
 #[tokio::test]

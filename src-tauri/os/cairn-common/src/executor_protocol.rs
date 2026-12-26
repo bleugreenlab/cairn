@@ -12114,6 +12114,11 @@ pub struct LearnedResourceEstimate {
 /// rather than sent as invalid frames. An older executor still sends the same
 /// wire format, with its existing risk of exceeding the receiver's limit.
 ///
+/// Contained batches now fill the existing optional checkout commit with the
+/// HEAD already verified at opening. Older executors may omit it, in which
+/// case the ledger leaves the checkout unknown. Older runners understand the
+/// field and its original meaning; no result version or field shape changes.
+///
 /// A warmth handoff debits room in the runner's dispatcher until the detached
 /// attempt joins or the handoff expires. Executors receive no handoff message.
 /// The detached attempt uses the existing offer, headroom and grant messages;

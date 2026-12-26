@@ -148,6 +148,27 @@ pub(crate) async fn read(
     })
 }
 
+pub(super) async fn dated_receipt_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    ids: Vec<String>,
+) -> cairn_db::storage::DbResult<Vec<(String, String)>> {
+    use crate::status::{dated_fact, label};
+    Ok(tool_calls::receipt_rows(conn, ids)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let mut fact = format!("{} · owner {}", row.verb, label(&row.owner));
+            if let Some(target) = row.target {
+                fact.push_str(&format!(" · {target}"));
+            }
+            (
+                row.id,
+                dated_fact(fact, "received", Some(row.received_ms.div_euclid(1000))),
+            )
+        })
+        .collect())
+}
+
 fn age(call: &ToolCall) -> String {
     let elapsed = (chrono::Utc::now().timestamp_millis() - call.received_ms).max(0) / 1000;
     match elapsed {

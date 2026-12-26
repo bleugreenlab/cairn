@@ -22,6 +22,12 @@ enum StatusProvider {
     Tenet,
     Metric,
     ThreadRow,
+    Batch,
+    Call,
+    Observation,
+    Message,
+    Post,
+    PostComment,
 }
 
 #[derive(Clone, Copy)]
@@ -56,17 +62,19 @@ fn status_source(kind: K) -> StatusSource {
         K::ProjectTenet => StatusSource::Provider(StatusProvider::Tenet),
         K::ProjectMetric => StatusSource::Provider(StatusProvider::Metric),
         K::ThreadDbRow => StatusSource::Provider(StatusProvider::ThreadRow),
-        K::ProjectCheckObservation
-        | K::ProjectMessage
-        | K::IssueComment
+        K::NodeBatch | K::TaskBatch => StatusSource::Provider(StatusProvider::Batch),
+        K::NodeCall | K::TaskCall => StatusSource::Provider(StatusProvider::Call),
+        K::ProjectCheckObservation => StatusSource::Provider(StatusProvider::Observation),
+        K::ProjectMessage => StatusSource::Provider(StatusProvider::Message),
+        K::Post => StatusSource::Provider(StatusProvider::Post),
+        K::PostComment => StatusSource::Provider(StatusProvider::PostComment),
+        K::IssueComment
         | K::NodeChatTurn
         | K::NodeChatEvent
         | K::TaskChatTurn
         | K::TaskChatEvent
         | K::ProjectImage
         | K::ProjectAttachment
-        | K::NodeCall
-        | K::TaskCall
         | K::NodeWrite
         | K::TaskWrite
         | K::NodeEra
@@ -247,8 +255,6 @@ fn status_source(kind: K) -> StatusSource {
         | K::ModelsSession
         | K::Mcp => StatusSource::Unavailable(UnavailableReason::Live),
         K::Project
-        | K::Post
-        | K::PostComment
         | K::ProjectRequest
         | K::Thread
         | K::ThreadService
@@ -259,8 +265,6 @@ fn status_source(kind: K) -> StatusSource {
         | K::NodePreview
         | K::NodeProgress
         | K::Task
-        | K::NodeBatch
-        | K::TaskBatch
         | K::ExecutionOutput
         | K::NodeQuestion
         | K::NodePermission
@@ -378,7 +382,7 @@ pub(super) async fn pointer_suffix(
 ) -> String {
     let observed = chrono::Utc::now().format("%Y-%m-%d %H:%M");
     let started = std::time::Instant::now();
-    let (resolved, omitted) = resolve_pointers(
+    let (resolved, omissions) = resolve_pointers(
         PointerViewer::Callback(orch, request),
         &orch.db.local,
         source_home,
@@ -408,7 +412,7 @@ pub(super) async fn pointer_suffix(
     render_pointers(
         &format!("\n\n**Pointer statuses · read {observed} UTC**"),
         lines,
-        omitted,
+        omissions,
         400,
     )
 }
@@ -425,7 +429,7 @@ pub(super) async fn seed_pointer_section(
     tracked: usize,
     now: i64,
 ) -> String {
-    let (resolved, omitted) = resolve_pointers(
+    let (resolved, omissions) = resolve_pointers(
         PointerViewer::SeedJob(job_id),
         db,
         Some(home),
@@ -458,9 +462,15 @@ pub(super) async fn seed_pointer_section(
     render_pointers(
         &format!("## Pointers in this record · read {observed}\n"),
         lines,
-        omitted,
+        omissions,
         SEED_POINTER_BUDGET_TOKENS,
     )
+}
+
+#[derive(Default)]
+struct PointerOmissions {
+    lookup: usize,
+    scan_clipped: bool,
 }
 
 enum PointerViewer<'a> {
@@ -476,14 +486,20 @@ async fn resolve_pointers(
     pointers: super::db_rows::RowPointers,
     limit: usize,
     keeps_undated: impl Fn(usize, Option<UnavailableReason>) -> bool,
-) -> (Vec<(usize, String, Result<Status, String>)>, bool) {
+) -> (
+    Vec<(usize, String, Result<Status, String>)>,
+    PointerOmissions,
+) {
     let home = source_home
         .map(str::to_owned)
         .ok_or_else(|| "Relative pointer has no source home.".to_owned());
     let mut seen = std::collections::BTreeSet::new();
     let mut spellings = Vec::new();
     let mut resources = Vec::new();
-    let mut omitted = pointers.incomplete;
+    let mut omissions = PointerOmissions {
+        scan_clipped: pointers.incomplete,
+        ..PointerOmissions::default()
+    };
     for (index, spelling) in pointers.spellings.into_iter().enumerate() {
         let base = if cairn_uri::project_relative_suffix(&spelling).is_some() {
             source_project
@@ -515,14 +531,14 @@ async fn resolve_pointers(
             continue;
         }
         if resources.len() == limit {
-            omitted = true;
-            break;
+            omissions.lookup += 1;
+            continue;
         }
         resources.push(resource);
         spellings.push((index, spelling));
     }
     if resources.is_empty() {
-        return (Vec::new(), omitted);
+        return (Vec::new(), omissions);
     }
     let (caller, request_status) = match viewer {
         PointerViewer::Callback(orch, request) => (
@@ -543,7 +559,7 @@ async fn resolve_pointers(
         .zip(statuses)
         .map(|((index, spelling), status)| (index, spelling, status))
         .collect();
-    (resolved, omitted)
+    (resolved, omissions)
 }
 
 async fn seed_job_can_read_request_status(db: &LocalDb, job_id: &str) -> bool {
@@ -571,27 +587,45 @@ fn pointer_line(spelling: &str, fact: &str) -> String {
     format!("\n- `{spelling}` · {fact}")
 }
 
-fn render_pointers(head: &str, lines: Vec<String>, omitted: bool, budget: u32) -> String {
-    const OMITTED: &str = "\n- More pointers omitted by scan or output limits.";
-    if lines.is_empty() && !omitted {
+fn render_pointers(
+    head: &str,
+    lines: Vec<String>,
+    omissions: PointerOmissions,
+    budget: u32,
+) -> String {
+    let notice = |omitted| {
+        let mut text = String::new();
+        if omitted > 0 {
+            text = format!("\n- Pointers omitted by lookup or output limits: {omitted}.");
+        }
+        if omissions.scan_clipped {
+            text.push_str(
+                "\n- Pointer scan clipped by the byte limit; additional omissions unknown.",
+            );
+        }
+        text
+    };
+    if lines.is_empty() && omissions.lookup == 0 && !omissions.scan_clipped {
         return String::new();
     }
     let fits = |text: &str| cairn_tokenize::count(text, cairn_tokenize::Family::V5) <= budget;
-    if !omitted {
-        let whole = format!("{head}{}", lines.concat());
-        if fits(&whole) {
-            return whole;
-        }
+    let whole = format!("{head}{}{}", lines.concat(), notice(omissions.lookup));
+    if fits(&whole) {
+        return whole;
     }
+
     let mut section = head.to_owned();
+    let mut omitted = omissions.lookup + lines.len();
     for line in lines {
-        if fits(&format!("{section}{line}{OMITTED}")) {
+        let after_admitting = notice(omitted - 1);
+        if fits(&format!("{section}{line}{after_admitting}")) {
             section.push_str(&line);
-        } else if fits(&format!("{head}{line}{OMITTED}")) {
+            omitted -= 1;
+        } else if fits(&format!("{head}{line}{after_admitting}")) {
             break;
         }
     }
-    section + OMITTED
+    section + &notice(omitted)
 }
 
 #[derive(Clone)]
@@ -688,17 +722,24 @@ async fn lookup_statuses_with_authority(
 enum Key {
     Number(i64),
     Text(String),
-    Artifact(ArtifactKey),
+    Job(JobKey, JobRecord),
+    Comment(i64, i64),
     ThreadRow(ThreadRowKey),
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct ArtifactKey {
+struct JobKey {
     issue: i64,
     execution: i64,
     node: String,
     task_path: Vec<String>,
-    name: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum JobRecord {
+    Artifact(Option<String>),
+    Number(i64),
+    Id(String),
 }
 
 impl Key {
@@ -706,7 +747,7 @@ impl Key {
         match self {
             Self::Number(number) => Value::Integer(*number),
             Self::Text(text) => Value::Text(text.clone()),
-            Self::Artifact(_) => unreachable!("artifact coordinates are resolved in stages"),
+            Self::Job(..) | Self::Comment(..) => unreachable!("composite status key"),
             Self::ThreadRow(_) => unreachable!("thread rows have their own reader"),
         }
     }
@@ -742,9 +783,95 @@ fn scoped_address(resource: CairnResource, provider: StatusProvider) -> (String,
             project,
             Key::ThreadRow(ThreadRowKey::new(&home, &table, pk)),
         ),
-        (StatusProvider::CheckRequest, CairnResource::ProjectCheckRequest { project, id }) => {
+        (StatusProvider::CheckRequest, CairnResource::ProjectCheckRequest { project, id })
+        | (StatusProvider::Message, CairnResource::ProjectMessage { project, id }) => {
             (project, numbered_key(id))
         }
+        (
+            StatusProvider::Observation,
+            CairnResource::ProjectCheckObservation { project, handle },
+        ) => {
+            let segment = crate::check_results::request_handle(&handle).unwrap_or(handle);
+            (project, numbered_key(segment))
+        }
+        (StatusProvider::Post, CairnResource::Post { id }) => (String::new(), Key::Number(id)),
+        (
+            StatusProvider::PostComment,
+            CairnResource::PostComment {
+                post_id,
+                comment_id,
+            },
+        ) => (String::new(), Key::Comment(post_id, comment_id)),
+        (
+            StatusProvider::Batch,
+            CairnResource::NodeBatch {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                request_id,
+            },
+        ) => job_address(
+            project,
+            number,
+            exec_seq,
+            node_id,
+            None,
+            job_record(request_id),
+        ),
+        (
+            StatusProvider::Batch,
+            CairnResource::TaskBatch {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                request_id,
+            },
+        ) => job_address(
+            project,
+            number,
+            exec_seq,
+            node_id,
+            Some(task_name),
+            job_record(request_id),
+        ),
+        (
+            StatusProvider::Call,
+            CairnResource::NodeCall {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                call,
+            },
+        ) => job_address(
+            project,
+            number,
+            exec_seq,
+            node_id,
+            None,
+            JobRecord::Number(call.into()),
+        ),
+        (
+            StatusProvider::Call,
+            CairnResource::TaskCall {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                call,
+            },
+        ) => job_address(
+            project,
+            number,
+            exec_seq,
+            node_id,
+            Some(task_name),
+            JobRecord::Number(call.into()),
+        ),
         (
             StatusProvider::Artifact,
             CairnResource::NodeArtifact {
@@ -754,7 +881,14 @@ fn scoped_address(resource: CairnResource, provider: StatusProvider) -> (String,
                 node_id,
                 name,
             },
-        ) => artifact_address(project, number, exec_seq, node_id, None, name),
+        ) => job_address(
+            project,
+            number,
+            exec_seq,
+            node_id,
+            None,
+            JobRecord::Artifact(name),
+        ),
         (
             StatusProvider::Artifact,
             CairnResource::TaskArtifact {
@@ -765,18 +899,25 @@ fn scoped_address(resource: CairnResource, provider: StatusProvider) -> (String,
                 task_name,
                 name,
             },
-        ) => artifact_address(project, number, exec_seq, node_id, Some(task_name), name),
+        ) => job_address(
+            project,
+            number,
+            exec_seq,
+            node_id,
+            Some(task_name),
+            JobRecord::Artifact(name),
+        ),
         _ => unreachable!("provider declared for an incompatible address"),
     }
 }
 
-fn artifact_address(
+fn job_address(
     project: String,
     number: i32,
     exec_seq: i32,
     node: String,
     task: Option<String>,
-    name: Option<String>,
+    record: JobRecord,
 ) -> (String, Key) {
     let task_path = task
         .as_deref()
@@ -788,14 +929,24 @@ fn artifact_address(
         .unwrap_or_default();
     (
         project,
-        Key::Artifact(ArtifactKey {
-            issue: number.into(),
-            execution: exec_seq.into(),
-            node,
-            task_path,
-            name,
-        }),
+        Key::Job(
+            JobKey {
+                issue: number.into(),
+                execution: exec_seq.into(),
+                node,
+                task_path,
+            },
+            record,
+        ),
     )
+}
+
+fn job_record(segment: String) -> JobRecord {
+    match numbered_key(segment) {
+        Key::Number(number) => JobRecord::Number(number),
+        Key::Text(id) => JobRecord::Id(id),
+        _ => unreachable!("number or storage id"),
+    }
 }
 
 fn numbered_key(segment: String) -> Key {
@@ -849,7 +1000,10 @@ async fn read_project_groups(
     let mut groups = BTreeMap::<StatusProvider, ProviderInputs>::new();
     for ((_, inputs), project_id) in projects.into_iter().zip(project_rows) {
         for ((provider, key), indices) in inputs {
-            if provider == StatusProvider::Request {
+            if matches!(
+                provider,
+                StatusProvider::Request | StatusProvider::Post | StatusProvider::PostComment
+            ) {
                 groups
                     .entry(provider)
                     .or_default()
@@ -907,8 +1061,17 @@ async fn read_scoped(
     provider: StatusProvider,
     inputs: Vec<(String, Key)>,
 ) -> DbResult<Vec<Option<String>>> {
-    if provider == StatusProvider::Artifact {
-        return read_artifacts(conn, inputs).await;
+    if matches!(
+        provider,
+        StatusProvider::Artifact | StatusProvider::Batch | StatusProvider::Call
+    ) {
+        return read_job_records(conn, provider, inputs).await;
+    }
+    if matches!(provider, StatusProvider::Post | StatusProvider::PostComment) {
+        return read_posts(conn, provider, inputs).await;
+    }
+    if provider == StatusProvider::Message {
+        return read_messages(conn, inputs).await;
     }
     let kind = match provider {
         StatusProvider::Issue => K::Issue,
@@ -916,10 +1079,17 @@ async fn read_scoped(
         StatusProvider::Metric => K::ProjectMetric,
         StatusProvider::Request => K::Request,
         StatusProvider::CheckRequest => K::ProjectCheckRequest,
-        StatusProvider::Artifact => unreachable!("artifact uses a job lookup chain"),
+        StatusProvider::Observation => K::ProjectCheckObservation,
+        StatusProvider::Artifact
+        | StatusProvider::Batch
+        | StatusProvider::Call
+        | StatusProvider::Message
+        | StatusProvider::Post
+        | StatusProvider::PostComment => unreachable!("provider has a separate lookup chain"),
         StatusProvider::ThreadRow => unreachable!("thread rows have their own reader"),
     };
     use cairn_db::storage::address_lookup::{
+        CHECK_OBSERVATION_BY_HANDLE, CHECK_OBSERVATION_BY_ID, CHECK_OBSERVATION_BY_NUMBER,
         CHECK_REQUEST_BY_ID, CHECK_REQUEST_BY_NUMBER, ISSUE_BY_NUMBER, METRIC_BY_NAME,
         OPERATOR_REQUEST_BY_ID, OPERATOR_REQUEST_BY_NUMBER, TENET_BY_NUMBER, TENET_BY_SLUG,
     };
@@ -947,6 +1117,21 @@ async fn read_scoped(
                 (&ISSUE_BY_NUMBER, vec![project, key.bind()])
             }
             (StatusProvider::Metric, Key::Text(_)) => (&METRIC_BY_NAME, vec![project, key.bind()]),
+            (StatusProvider::Observation, Key::Number(_)) => {
+                (&CHECK_OBSERVATION_BY_NUMBER, vec![key.bind(), project])
+            }
+            (StatusProvider::Observation, Key::Text(segment)) => {
+                let step = if crate::check_results::request_handle(segment).is_some() {
+                    &CHECK_OBSERVATION_BY_ID
+                } else if segment.len() == 24
+                    && segment.bytes().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    &CHECK_OBSERVATION_BY_HANDLE
+                } else {
+                    continue;
+                };
+                (step, vec![key.bind(), project])
+            }
             _ => unreachable!("key does not belong to its status provider"),
         };
         if !declared
@@ -1036,7 +1221,7 @@ async fn read_scoped(
                 .keys()
                 .filter_map(|id| match id {
                     Key::Number(id) => Some(*id),
-                    Key::Text(_) | Key::Artifact(_) | Key::ThreadRow(_) => None,
+                    _ => None,
                 })
                 .collect();
             crate::metrics::dated_reading_rows(conn, ids)
@@ -1059,8 +1244,14 @@ async fn read_scoped(
                 .map(|(id, fact)| (Key::Text(id), fact))
                 .collect()
         }
-        StatusProvider::Artifact => unreachable!("artifact uses a job lookup chain"),
-        StatusProvider::ThreadRow => unreachable!("thread rows have their own reader"),
+        StatusProvider::Observation => {
+            crate::check_results::dated_observation_rows(conn, text_ids(by_id.keys()))
+                .await?
+                .into_iter()
+                .map(|(id, fact)| (Key::Text(id), fact))
+                .collect()
+        }
+        _ => unreachable!("provider has a separate lookup chain"),
     };
     for (id, fact) in projected {
         for index in by_id.remove(&id).into_iter().flatten() {
@@ -1164,34 +1355,25 @@ pub(super) async fn resolve_threads(
     Ok(current)
 }
 
-async fn read_artifacts(
+async fn resolve_jobs(
     conn: &TrackedConnection,
-    inputs: Vec<(String, Key)>,
+    mut current: Vec<Option<String>>,
+    coords: &[JobKey],
 ) -> DbResult<Vec<Option<String>>> {
-    use cairn_db::storage::address_lookup::ARTIFACT_LATEST_FOR_JOB;
     let Lookup::Record {
-        chain: [_, issue, execution, node, artifact],
+        chain: [_, issue, execution, node],
         ..
-    } = lookup(K::NodeArtifact)
+    } = lookup(K::Node)
     else {
-        unreachable!("node artifact lookup")
+        unreachable!("node lookup")
     };
     let Lookup::Record {
-        chain: [_, _, _, _, task, _],
+        chain: [_, _, _, _, task],
         ..
-    } = lookup(K::TaskArtifact)
+    } = lookup(K::Task)
     else {
-        unreachable!("task artifact lookup")
+        unreachable!("task lookup")
     };
-    let (mut current, coords): (Vec<_>, Vec<_>) = inputs
-        .into_iter()
-        .map(|(project, key)| {
-            let Key::Artifact(coords) = key else {
-                unreachable!("artifact coordinates")
-            };
-            (Some(project), coords)
-        })
-        .unzip();
     let id_key = |id: &str| Key::Text(id.to_string());
     let homes: Vec<_> = coords
         .iter()
@@ -1254,36 +1436,195 @@ async fn read_artifacts(
         })
         .await?;
     }
-    advance(conn, artifact, &mut current, |i, id| {
-        coords[i]
-            .name
-            .as_ref()
-            .map(|name| vec![id_key(id), Key::Text(name.clone())])
-    })
-    .await?;
-    advance(conn, &ARTIFACT_LATEST_FOR_JOB, &mut current, |i, id| {
-        coords[i].name.is_none().then(|| vec![id_key(id)])
-    })
-    .await?;
+    Ok(current)
+}
+
+async fn read_job_records(
+    conn: &TrackedConnection,
+    provider: StatusProvider,
+    inputs: Vec<(String, Key)>,
+) -> DbResult<Vec<Option<String>>> {
+    use cairn_db::storage::address_lookup::{
+        ARTIFACT_HEAD, ARTIFACT_LATEST_FOR_JOB, DETACHED_BATCH_BY_ID, RUN_BATCH_BY_ID,
+        RUN_BATCH_BY_NUMBER, TOOL_CALL_BY_NUMBER,
+    };
+    let (projects, keys): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
+    let (coords, records): (Vec<_>, Vec<_>) = keys
+        .into_iter()
+        .map(|key| match key {
+            Key::Job(coords, record) => (coords, record),
+            _ => unreachable!("job record coordinates"),
+        })
+        .unzip();
+    let owners = resolve_jobs(conn, projects.into_iter().map(Some).collect(), &coords).await?;
+    let mut current = vec![None; owners.len()];
+    let steps: &[&KeyStep] = match provider {
+        StatusProvider::Artifact => &[&ARTIFACT_HEAD, &ARTIFACT_LATEST_FOR_JOB],
+        StatusProvider::Batch => &[
+            &RUN_BATCH_BY_NUMBER,
+            &RUN_BATCH_BY_ID,
+            &DETACHED_BATCH_BY_ID,
+        ],
+        StatusProvider::Call => &[&TOOL_CALL_BY_NUMBER],
+        _ => unreachable!("not a job record provider"),
+    };
+    for step in steps {
+        let mut matching = owners.clone();
+        for ((owner, record), resolved) in matching.iter_mut().zip(&records).zip(&current) {
+            let selected = match record {
+                JobRecord::Artifact(Some(_)) => std::ptr::eq(*step, &ARTIFACT_HEAD),
+                JobRecord::Artifact(None) => std::ptr::eq(*step, &ARTIFACT_LATEST_FOR_JOB),
+                JobRecord::Number(_) => {
+                    std::ptr::eq(*step, &RUN_BATCH_BY_NUMBER)
+                        || std::ptr::eq(*step, &TOOL_CALL_BY_NUMBER)
+                }
+                JobRecord::Id(_) => {
+                    std::ptr::eq(*step, &RUN_BATCH_BY_ID)
+                        || (resolved.is_none() && std::ptr::eq(*step, &DETACHED_BATCH_BY_ID))
+                }
+            };
+            if !selected {
+                *owner = None;
+            }
+        }
+        advance(conn, step, &mut matching, |i, id| {
+            let mut keys = vec![Key::Text(id.to_owned())];
+            match &records[i] {
+                JobRecord::Artifact(Some(name)) | JobRecord::Id(name) => {
+                    keys.push(Key::Text(name.clone()))
+                }
+                JobRecord::Artifact(None) => {}
+                JobRecord::Number(number) => {
+                    keys.insert(0, Key::Number(*number));
+                }
+            }
+            Some(keys)
+        })
+        .await?;
+        for (found, matched) in current.iter_mut().zip(matching) {
+            if matched.is_some() {
+                *found = matched;
+            }
+        }
+    }
+    if provider == StatusProvider::Batch {
+        let addressed: Vec<_> = current
+            .into_iter()
+            .zip(owners)
+            .map(|(id, owner)| id.zip(owner))
+            .collect();
+        let keys = addressed
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let facts: BTreeMap<_, _> = crate::node::dated_batch_rows(conn, keys.into_iter().collect())
+            .await?
+            .into_iter()
+            .collect();
+        return Ok(addressed
+            .into_iter()
+            .map(|key| key.and_then(|key| facts.get(&key).cloned()))
+            .collect());
+    }
     let ids = current
         .iter()
         .flatten()
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    let facts: BTreeMap<_, _> = crate::node::dated_artifact_rows(conn, ids.into_iter().collect())
-        .await?
-        .into_iter()
-        .collect();
+    let ids = ids.into_iter().collect();
+    let rows = match provider {
+        StatusProvider::Artifact => crate::node::dated_artifact_rows(conn, ids).await?,
+        StatusProvider::Call => crate::calls::dated_receipt_rows(conn, ids).await?,
+        _ => unreachable!("not a job record provider"),
+    };
+    let facts: BTreeMap<_, _> = rows.into_iter().collect();
     Ok(current
         .into_iter()
         .map(|id| id.and_then(|id| facts.get(&id).cloned()))
         .collect())
 }
 
+async fn read_messages(
+    conn: &TrackedConnection,
+    inputs: Vec<(String, Key)>,
+) -> DbResult<Vec<Option<String>>> {
+    use cairn_db::storage::address_lookup::{MESSAGE_BY_ID, MESSAGE_BY_NUMBER};
+    let mut resolved = vec![None; inputs.len()];
+    for (step, numeric) in [(&MESSAGE_BY_NUMBER, true), (&MESSAGE_BY_ID, false)] {
+        let (indices, keys): (Vec<_>, Vec<_>) = inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, key))| matches!(key, Key::Number(_)) == numeric)
+            .map(|(i, (_, key))| (i, vec![key.bind()]))
+            .unzip();
+        for (i, rows) in indices
+            .into_iter()
+            .zip(step.fetch_key_set(conn, &keys).await?)
+        {
+            if let [row] = rows.as_slice() {
+                resolved[i] = Some((inputs[i].0.clone(), row.text(1)?));
+            }
+        }
+    }
+    crate::messages::dated_message_rows(conn, resolved).await
+}
+
+async fn read_posts(
+    conn: &TrackedConnection,
+    provider: StatusProvider,
+    inputs: Vec<(String, Key)>,
+) -> DbResult<Vec<Option<String>>> {
+    use cairn_db::storage::address_lookup::{POST_BY_ID, POST_COMMENT_BY_ID};
+    let comment = provider == StatusProvider::PostComment;
+    let keys: Vec<_> = inputs
+        .into_iter()
+        .map(|(_, key)| match key {
+            Key::Number(id) => vec![Value::Integer(id)],
+            Key::Comment(post, id) => vec![Value::Integer(id), Value::Integer(post)],
+            _ => unreachable!("post or comment identity"),
+        })
+        .collect();
+    let step = if comment {
+        &POST_COMMENT_BY_ID
+    } else {
+        &POST_BY_ID
+    };
+    let ids = step
+        .fetch_key_set(conn, &keys)
+        .await?
+        .iter()
+        .map(|rows| match rows.as_slice() {
+            [row] => row.i64(1).map(Some),
+            _ => Ok(None),
+        })
+        .collect::<DbResult<Vec<_>>>()?;
+    let facts: BTreeMap<_, _> =
+        crate::posts::dated_post_rows(conn, ids.iter().flatten().copied().collect(), comment)
+            .await?
+            .into_iter()
+            .collect();
+    Ok(ids
+        .into_iter()
+        .map(|id| id.and_then(|id| facts.get(&id).cloned()))
+        .collect())
+}
+
+pub(super) fn dated_fact(fact: String, event: &str, seconds: Option<i64>) -> String {
+    match seconds
+        .filter(|seconds| *seconds > 0)
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+    {
+        Some(at) => format!("{fact} · {event} {at}"),
+        None => format!("Status unavailable: no persisted date for {event}."),
+    }
+}
+
 fn text_ids<'a>(ids: impl Iterator<Item = &'a Key>) -> Vec<String> {
     ids.filter_map(|id| match id {
         Key::Text(id) => Some(id.clone()),
-        Key::Number(_) | Key::Artifact(_) | Key::ThreadRow(_) => None,
+        _ => None,
     })
     .collect()
 }
@@ -1408,6 +1749,11 @@ mod tests {
             many.spellings.push(format!("cairn:@/{number}"));
             many.spellings.push(format!("cairn://p/prj/{number}"));
         }
+        many.spellings.extend([
+            "cairn://p/prj/27".into(),
+            "cairn:@/27".into(),
+            "cairn://p/prj/agents".into(),
+        ]);
         let capped = pointer_suffix(&orch, &viewer, None, project, many).await;
         assert_eq!(
             capped.matches("Status unavailable.").count(),
@@ -1417,7 +1763,48 @@ mod tests {
         assert!(capped.contains("`cairn:@/25`"), "{capped}");
         assert!(!capped.contains("cairn:@/26"), "{capped}");
         assert!(!capped.contains("cairn://p/prj"), "{capped}");
-        assert!(capped.contains("More pointers omitted"), "{capped}");
+        assert!(
+            capped.ends_with("Pointers omitted by lookup or output limits: 2."),
+            "{capped}"
+        );
+        assert!(cairn_tokenize::count(&capped, cairn_tokenize::Family::V5) <= 400);
+
+        let refs = (0..20)
+            .map(|n| format!("cairn://p/prj/metrics/{}-{n}", "x".repeat(100)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        orch.db
+            .local
+            .execute_script(format!(
+                "CREATE TABLE pointer_test(id INTEGER PRIMARY KEY, note TEXT);
+             INSERT INTO pointer_test VALUES (1, '{refs}');"
+            ))
+            .await
+            .unwrap();
+        let rendered =
+            crate::read::produce_cairn_resource(&orch, &viewer, "cairn://db/pointer_test/1").await;
+        let (_, suffix) = rendered
+            .content
+            .split_once("\n\n**Pointer statuses")
+            .unwrap();
+        let displayed = suffix
+            .lines()
+            .filter(|line| line.starts_with("- `"))
+            .count();
+        assert!((1..16).contains(&displayed), "{suffix}");
+        assert!(
+            suffix.ends_with(&format!(
+                "Pointers omitted by lookup or output limits: {}.",
+                20 - displayed
+            )),
+            "{suffix}"
+        );
+        assert!(
+            cairn_tokenize::count(
+                &format!("\n\n**Pointer statuses{suffix}"),
+                cairn_tokenize::Family::V5
+            ) <= 400
+        );
 
         let mut refs: Vec<String> = (0..60).map(|n| format!("cairn:bogus/{n}")).collect();
         let seeded = |refs: &[String]| {
@@ -1462,23 +1849,28 @@ mod tests {
         );
         let last = "\n- `cairn://p/cairn/2` · closed · changed 2025-01-01".to_owned();
         let head = "\n\n**Pointer statuses · read 2026-12-20 17:00 UTC**";
-        let suffix = render_pointers(head, vec![first.clone(), huge, last.clone()], false, 400);
+        let suffix = render_pointers(
+            head,
+            vec![first.clone(), huge, last.clone()],
+            PointerOmissions::default(),
+            400,
+        );
         assert!(suffix.contains(&first));
         assert!(suffix.contains(&last), "one oversized line hides no other");
         assert!(!suffix.contains("測"));
-        assert!(suffix.ends_with("More pointers omitted by scan or output limits."));
+        assert!(suffix.ends_with("Pointers omitted by lookup or output limits: 1."));
         assert!(cairn_tokenize::count(&suffix, cairn_tokenize::Family::V5) <= 400);
-        assert!(render_pointers(head, vec![], false, 400).is_empty());
+        assert!(render_pointers(head, vec![], PointerOmissions::default(), 400).is_empty());
 
         let normal = format!("{first} after a somewhat longer title than its neighbours");
         let tight = cairn_tokenize::count(
-            &format!("{head}{first}{last}\n- More pointers omitted by scan or output limits."),
+            &format!("{head}{first}{last}\n- Pointers omitted by lookup or output limits: 2."),
             cairn_tokenize::Family::V5,
         );
         let ordered = render_pointers(
             head,
             vec![first.clone(), normal.clone(), last.clone()],
-            false,
+            PointerOmissions::default(),
             tight,
         );
         assert!(ordered.contains(&first) && !ordered.contains(&normal));
@@ -1486,7 +1878,20 @@ mod tests {
             !ordered.contains(&last),
             "nothing is admitted past the first line that ran out of room: {ordered}"
         );
-        assert!(render_pointers(head, vec![normal.clone()], true, tight).contains(&normal));
+        assert!(ordered.ends_with("Pointers omitted by lookup or output limits: 2."));
+        let clipped = render_pointers(
+            head,
+            vec![normal.clone()],
+            PointerOmissions {
+                lookup: 1,
+                scan_clipped: true,
+            },
+            400,
+        );
+        assert!(clipped.contains(&normal));
+        assert!(clipped.contains("Pointers omitted by lookup or output limits: 1."));
+        assert!(clipped
+            .ends_with("Pointer scan clipped by the byte limit; additional omissions unknown."));
     }
 
     #[test]

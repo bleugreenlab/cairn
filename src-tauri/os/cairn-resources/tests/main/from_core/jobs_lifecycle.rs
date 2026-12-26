@@ -721,19 +721,32 @@ async fn session_events(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() {
     const HEADING: &str = "## Pointers in this record";
+    const BATCH: &str = "cairn://p/p/tracker/batches/159";
+    const RAN_COMMIT: &str = "b313e89820c1bcd0b3cfa35cca3e4522feefda43";
+
+    async fn read_status(orch: &Orchestrator, address: &str) -> String {
+        cairn_mcp::handlers::read::batch::testing::read_batch_envelope(
+            orch,
+            serde_json::json!([format!("{address}?status")]),
+        )
+        .await
+        .text
+    }
+
     let (orch, db) = thread_with_foldable_history("seed-status-prefix").await;
     let thread = format!("seed-status-{}", uuid::Uuid::new_v4());
     db.execute_script(format!(
         "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
            VALUES('{thread}','p','tracker','active','none',1,1);
-         UPDATE jobs SET thread_id = '{thread}' WHERE id = 'j';"
+         UPDATE jobs SET thread_id = '{thread}' WHERE id = 'j';
+         UPDATE threads SET session_job_id = 'j' WHERE id = '{thread}';"
     ))
     .await
     .unwrap();
     cairn_core::threads::testing::seed_record(&db, &thread)
         .await
         .execute(
-            "UPDATE intent SET working = 'Tracking cairn://p/p/77.' WHERE id = 1",
+            "UPDATE intent SET working = 'Tracking cairn://p/p/77; measured in cairn://p/p/tracker/batches/159.' WHERE id = 1",
             (),
         )
         .await
@@ -753,6 +766,31 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
          UPDATE runs SET status = 'exited' WHERE id = 'r1';
          UPDATE events SET created_at = -7200 WHERE id = 'e-request';
          UPDATE sessions SET last_model_request_at = -7200 WHERE id = 's1';",
+    )
+    .await
+    .unwrap();
+
+    db.execute_script(
+        "INSERT INTO run_batch_requests
+             (request_id, job_id, run_id, project_id, received_ms, label, machine, started_ms, ended_ms, \"end\", number)
+           VALUES ('measurement', 'j', 'r1', 'p', 1798262003000, 'logical-log census', 'local',
+                   1798262012000, 1798262004000, 'detached', 159);",
+    )
+    .await
+    .unwrap();
+    let settlement = serde_json::json!({
+        "request": cairn_core::internal::callback::types::McpCallbackRequest::default(),
+        "cwd": "/tmp/p",
+        "tool_use_id": "toolu_measurement",
+        "snapshot_attribution": {"ran_commit": RAN_COMMIT, "branch": "main", "current_commit": null},
+        "placed_on": {"executor_id": "local", "name": "local"}
+    });
+    db.execute(
+        "INSERT INTO run_batch_detached
+             (request_id, job_id, run_id, label, state, reason, created_ms, settled_ms, verdict, settlement_json, output)
+           VALUES ('measurement', 'j', 'r1', 'logical-log census', 'settled', 'call answered early',
+                   1798262003000, 1798262900732, 'succeeded', ?1, 'private measurement body')",
+        params![settlement.to_string()],
     )
     .await
     .unwrap();
@@ -879,12 +917,33 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
     let session = current_session(&db).await;
     assert_ne!(session, "s1", "the cold thread was rebuilt");
     let prefix = sent.lock().unwrap().clone();
-    let wire: serde_json::Value = serde_json::from_slice(&prefix).unwrap();
-    let opening = wire["message"]["content"].as_str().unwrap();
+    let input: serde_json::Value = serde_json::from_slice(&prefix).unwrap();
+    let opening = input["message"]["content"].as_str().unwrap();
     assert!(
         opening.contains(HEADING) && opening.contains("`cairn://p/p/77` · Tracked work · closed"),
         "{opening}"
     );
+    let provenance = opening
+        .lines()
+        .find(|line| line.starts_with(&format!("- `{BATCH}`")))
+        .unwrap_or_else(|| {
+            panic!("the provider receives no separate batch provenance line:\n{opening}")
+        });
+    for fact in ["local", "succeeded", RAN_COMMIT, "2026-12-26 05:28"] {
+        assert!(provenance.contains(fact), "{provenance}");
+    }
+    assert!(!opening.contains("private measurement body"), "{opening}");
+    let status = read_status(&orch, BATCH).await;
+    for fact in [
+        "tracker",
+        "local",
+        "succeeded",
+        RAN_COMMIT,
+        "2026-12-26 05:28",
+    ] {
+        assert!(status.contains(fact), "{status}");
+    }
+    assert!(!status.contains("private measurement body"), "{status}");
     let pointer = opening
         .lines()
         .find(|line| line.contains("`cairn://p/p/77` · Tracked work · closed"))

@@ -107,8 +107,39 @@ impl Execution {
     }
 }
 
+struct ExecutionResult {
+    outcome: &'static str,
+    ran_commit: Option<String>,
+    result_ms: Option<i64>,
+    item_count: i64,
+}
+
+impl ExecutionResult {
+    fn from_process(
+        items: &[cairn_common::executor_protocol::ProcessBatchItemOutcome],
+        metadata: &cairn_common::executor_protocol::CellExecutionMeta,
+    ) -> Option<Self> {
+        if items.is_empty() || items.iter().any(|item| item.suspended) {
+            return None;
+        }
+        Some(Self {
+            outcome: if items.iter().any(|item| !item.succeeded) {
+                "failed"
+            } else {
+                "succeeded"
+            },
+            ran_commit: metadata.checkout_commit.clone(),
+            result_ms: i64::try_from(metadata.finished_at_unix_ms)
+                .ok()
+                .filter(|ms| *ms > 0),
+            item_count: i64::try_from(items.len()).ok()?,
+        })
+    }
+}
+
 enum Write {
     Describe(Description),
+    Result(ExecutionResult),
     Look {
         started_ms: i64,
     },
@@ -389,6 +420,16 @@ impl Ledger {
         });
     }
 
+    pub(super) fn record_process_result(
+        &self,
+        items: &[cairn_common::executor_protocol::ProcessBatchItemOutcome],
+        metadata: &cairn_common::executor_protocol::CellExecutionMeta,
+    ) {
+        if let Some(result) = ExecutionResult::from_process(items, metadata) {
+            self.send(Write::Result(result));
+        }
+    }
+
     pub fn note_refusal(&self, detail: &str) {
         let mut refusal = self.refusal.lock().unwrap_or_else(|p| p.into_inner());
         if refusal.is_none() {
@@ -442,6 +483,11 @@ async fn write_ledger(
                 Some(Write::Describe(description)) => {
                     if let Err(error) = describe(&db, &id, &description).await {
                         log::warn!("run batch {id}: could not record what it became: {error}");
+                    }
+                }
+                Some(Write::Result(result)) => {
+                    if let Err(error) = record_result(&db, &id, &result).await {
+                        log::warn!("run batch {id}: could not record execution result: {error}");
                     }
                 }
                 Some(Write::Look { started_ms }) => {
@@ -952,6 +998,46 @@ async fn record_execution(db: &LocalDb, id: &str, execution: &Execution) -> Resu
     .map_err(|error| error.to_string())
 }
 
+pub(super) async fn record_adopted_result(
+    db: &LocalDb,
+    id: &str,
+    outcome: &cairn_common::executor_protocol::CellOutcome,
+) {
+    use cairn_common::executor_protocol::{CellOutcome, ProcessBatchItemOutcome};
+
+    let CellOutcome::Completed {
+        output, metadata, ..
+    } = outcome
+    else {
+        return;
+    };
+    let result = serde_json::from_str::<Vec<ProcessBatchItemOutcome>>(output)
+        .ok()
+        .and_then(|items| ExecutionResult::from_process(&items, metadata));
+    if let Some(result) = result {
+        if let Err(error) = record_result(db, id, &result).await {
+            log::warn!("run batch {id}: could not record adopted execution result: {error}");
+        }
+    }
+}
+
+async fn record_result(db: &LocalDb, id: &str, result: &ExecutionResult) -> Result<(), String> {
+    db.execute(
+        "UPDATE run_batch_requests SET result_outcome=?2, ran_commit=?3, result_ms=?4 \
+         WHERE request_id=?1 AND result_outcome IS NULL AND (?2='failed' OR item_count=?5)",
+        params![
+            id,
+            result.outcome,
+            result.ran_commit.as_deref(),
+            result.result_ms,
+            result.item_count,
+        ],
+    )
+    .await
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 async fn end(
     db: &LocalDb,
     id: &str,
@@ -1304,6 +1390,87 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(started_ms, 150);
+    }
+
+    #[tokio::test]
+    async fn inline_process_result_is_durable_without_a_detached_record() {
+        use cairn_common::executor_protocol::{CellExecutionMeta, ProcessBatchItemOutcome};
+
+        let orch = crate::runs::batches::testing::env().await;
+        let db = orch.db.local.clone();
+        let commit = "b313e89820c1bcd0b3cfa35cca3e4522feefda43";
+        let result_ms = 1_798_262_900_123_i64;
+        let metadata: CellExecutionMeta = serde_json::from_value(serde_json::json!({
+            "slotId": "cell", "cellEpoch": 1, "startedAtUnixMs": 100,
+            "finishedAtUnixMs": result_ms, "checkoutCommit": commit
+        }))
+        .unwrap();
+        let ok: ProcessBatchItemOutcome = serde_json::from_value(serde_json::json!({
+            "header": "shell", "body": "failed", "succeeded": true, "suspended": false,
+            "exitCode": 0, "startedAtUnixMs": 100, "finishedAtUnixMs": 101, "durationMs": 1
+        }))
+        .unwrap();
+        let failed = ProcessBatchItemOutcome {
+            body: "succeeded".into(),
+            succeeded: false,
+            exit_code: Some(1),
+            ..ok.clone()
+        };
+        let suspended = ProcessBatchItemOutcome {
+            suspended: true,
+            ..ok.clone()
+        };
+
+        for (id, items, count, expected) in [
+            ("ok", vec![ok.clone()], 1, Some("succeeded")),
+            ("failed", vec![failed], 2, Some("failed")),
+            ("partial", vec![ok], 2, None),
+            ("suspended", vec![suspended], 1, None),
+            ("missing", vec![], 1, None),
+        ] {
+            testing::seed(&db, id, id, "job-1", "run-1", "p", 100).await;
+            let ledger = Ledger::default();
+            let (tx, rx) = mpsc::unbounded_channel();
+            assert!(ledger.tx.set(tx).is_ok());
+            let mut metadata = metadata.clone();
+            if id == "failed" {
+                metadata.checkout_commit = None;
+            }
+            db.execute(
+                "UPDATE run_batch_requests SET item_count=?2 WHERE request_id=?1",
+                params![id, count],
+            )
+            .await
+            .unwrap();
+            ledger.record_process_result(&items, &metadata);
+            ledger.end(End::Answered, None, None);
+            drop(ledger);
+            write_ledger(orch.clone(), db.clone(), id.into(), rx).await;
+            let row = db
+                .query_one(
+                    "SELECT result_outcome, ran_commit, result_ms, \"end\" FROM run_batch_requests WHERE request_id=?1",
+                    params![id],
+                    |row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_i64(2)?, row.text(3)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                row,
+                (
+                    expected.map(str::to_owned),
+                    (id == "ok").then(|| commit.to_owned()),
+                    expected.map(|_| result_ms),
+                    "answered".to_owned()
+                ),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM run_batch_detached", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
     }
 
     #[tokio::test]

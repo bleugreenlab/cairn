@@ -242,6 +242,69 @@ fn decode(row: &turso::Row) -> DbResult<ToolCall> {
     })
 }
 
+pub struct CallReceipt {
+    pub id: String,
+    pub owner: String,
+    pub verb: String,
+    pub received_ms: i64,
+    pub target: Option<String>,
+}
+
+pub async fn receipt_rows(
+    conn: &super::TrackedConnection,
+    ids: Vec<String>,
+) -> DbResult<Vec<CallReceipt>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds = crate::sql::placeholders(ids.len());
+    let mut rows = conn.query(&format!(
+        "SELECT c.id, substr(COALESCE(t.name, j.uri_segment, c.job_id),1,100), c.verb, c.received_ms,
+                CASE WHEN c.withheld=0 THEN substr(c.source_uri, 1, 512) END,
+                c.batch_request_id IS NOT NULL,
+                CASE WHEN c.withheld=0 AND json_valid(c.payload_json) THEN substr(
+                    CASE c.verb WHEN 'read' THEN json_extract(c.payload_json, '$.paths[0]')
+                                WHEN 'write' THEN json_extract(c.payload_json, '$.changes[0].target')
+                                WHEN 'run' THEN json_extract(c.payload_json, '$.commands[0].target')
+                    END, 1, 512)
+                END
+           FROM tool_calls c LEFT JOIN jobs j ON j.id=c.job_id
+           LEFT JOIN threads t ON t.id=j.thread_id AND t.session_job_id=j.id
+          WHERE c.id IN ({binds})"
+    ), ids).await?;
+    let quarantined = quarantine().snapshot();
+    let kind = |address: String| {
+        let identity = address.split('?').next()?;
+        cairn_uri::parse_uri(identity).map(|resource| resource.kind().slug())
+    };
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let id = row.text(0)?;
+        let target = if row.i64(5)? != 0 {
+            Some("run batch".into())
+        } else if quarantined
+            .withheld_by(TOOL_CALL_PAYLOAD_SINK, &id)
+            .is_some()
+        {
+            None
+        } else if let Some(target) = row.opt_text(6)?.and_then(kind) {
+            Some(format!("target {target}"))
+        } else {
+            row.opt_text(4)?
+                .and_then(kind)
+                .map(|kind| format!("replay of {kind}"))
+        };
+        out.push(CallReceipt {
+            id,
+            owner: row.text(1)?,
+            verb: row.text(2)?,
+            received_ms: row.i64(3)?,
+            target,
+        });
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opened {
     New(i64),

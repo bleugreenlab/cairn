@@ -461,6 +461,7 @@ pub async fn settle_routed_run_batch(
     grant_without_result: Option<cairn_fleet::execution_lifetime::GrantWithoutResult>,
     ceiling: Option<String>,
     mut notes: PlacementNotes,
+    ledger: Option<&super::ledger::Ledger>,
 ) -> SettledRunBatch {
     if let CellOutcome::Unavailable { reason, diagnostic } = &outcome {
         debug_assert!(
@@ -516,6 +517,9 @@ pub async fn settle_routed_run_batch(
             &output,
         ) {
             Ok(mut items) => {
+                if let Some(ledger) = ledger {
+                    ledger.record_process_result(&items, &metadata);
+                }
                 let attribution = compile_footer(
                     orch,
                     settlement.compile_coordinates.as_ref(),
@@ -770,6 +774,7 @@ pub async fn settle_adopted_result(
         None,
         cancelled,
         notes,
+        None,
     )
     .await;
     let verdict = settled.verdict.clone();
@@ -816,6 +821,7 @@ pub mod testing {
             None,
             None,
             PlacementNotes::default(),
+            None,
         )
         .await
     }

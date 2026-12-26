@@ -4646,7 +4646,8 @@ async fn settle_bound_joined_batch(
         }
     }
     let handle = control.handle();
-    off_frame(|| settle_joined_batch(orch, &handle, settlement, joined, ceiling_detail)).await
+    off_frame(|| settle_joined_batch(orch, &handle, settlement, control, joined, ceiling_detail))
+        .await
 }
 
 fn routed_cancel_detail(control: &BatchControl, hit_ceiling: bool) -> Option<String> {
@@ -7098,6 +7099,7 @@ async fn settle_joined_batch(
     orch: &Orchestrator,
     handle: &str,
     settlement: &RunBatchSettlement,
+    control: &BatchControl,
     joined: Result<BatchAttempts, tokio::task::JoinError>,
     ceiling: Option<String>,
 ) -> SettledRunBatch {
@@ -7140,6 +7142,7 @@ async fn settle_joined_batch(
                     grant_without_result.clone(),
                     ceiling,
                     notes,
+                    Some(&control.ledger),
                 )
             })
             .await

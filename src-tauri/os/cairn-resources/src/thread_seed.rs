@@ -1546,7 +1546,9 @@ fn record_pointers(record: &ThreadRecord, shown: &[&JournalRow]) -> RecordPointe
     found.collect(&record.intent.current_intent, None);
     found.collect(&record.intent.working, None);
     let tracked = found.spellings.len();
-    for row in shown {
+    let mut newest_first = shown.to_vec();
+    newest_first.sort_unstable_by_key(|row| std::cmp::Reverse(row.id));
+    for row in newest_first {
         found.collect_refs(&row.refs);
         let (note, clipped) = visible_note(row);
         let whole = if clipped {
@@ -4370,19 +4372,29 @@ mod tests {
                 "INSERT INTO journal(kind, note, refs) VALUES ('watch', ?1, ?2)",
                 params![
                     clipped.as_str(),
-                    r#"["cairn://p/prj/998","cairn://p/prj/20","cairn://p/prj/messages/7","cairn://p/prj/platform"]"#
+                    r#"["cairn://p/prj/998","cairn://p/prj/20","cairn://p/prj/platform"]"#
                 ],
             )
             .await
             .unwrap();
 
+        append_journal(&db, "lesson", "Newer journal row: cairn://p/prj/997.").await;
+
         let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+        let (authored, _) = seed
+            .content
+            .split_once("## Pointers in this record")
+            .unwrap();
+        assert!(
+            authored.find("cairn://p/prj/998").unwrap()
+                < authored.find("cairn://p/prj/997").unwrap()
+        );
         let section = pointer_section(&seed.content).expect("the record names addresses");
         let lines: Vec<&str> = section
             .lines()
             .filter(|line| line.starts_with("- "))
             .collect();
-        assert_eq!(lines.len(), 4, "{section}");
+        assert_eq!(lines.len(), 5, "{section}");
         assert!(
             lines[0].starts_with(
                 "- `cairn:~/db/intent/1` · “Posture: `cairn:~/db/intent/1`; via cairn://mcp/consult/ask.” · written "
@@ -4399,6 +4411,10 @@ mod tests {
         );
         assert_eq!(
             lines[3],
+            "- `cairn://p/prj/997` · No record at this address."
+        );
+        assert_eq!(
+            lines[4],
             "- `cairn://p/prj/998` · No record at this address."
         );
         assert!(
@@ -4412,19 +4428,37 @@ mod tests {
     async fn the_pointer_section_keeps_its_own_ceiling_and_leaves_the_record_alone() {
         let db = thread_fixture("thread-seed-pointer-ceiling.db").await;
         append_journal(&db, "watch", "Lease renewal.").await;
-        let mut working = format!("cairn://p/prj/tenets/{} ", "測".repeat(2_000));
+        let mut working = format!("cairn://p/prj/metrics/{} ", "abcdef".repeat(2_000));
         for number in 900..990 {
             working.push_str(&format!("cairn://p/prj/{number} "));
         }
+        working.push_str(&"x".repeat(POINTER_SCAN_BYTES));
+        working.push_str(" cairn://p/prj/12345");
         write_working(&db, &working).await;
 
         let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
         let section = pointer_section(&seed.content).unwrap();
-        assert!(seed_tokens(section) <= super::super::status::SEED_POINTER_BUDGET_TOKENS as usize);
-        assert!(!section.contains('測'), "{section}");
-        assert!(section.contains("- `cairn://p/prj/900` · "), "{section}");
         assert!(
-            section.ends_with("- More pointers omitted by scan or output limits."),
+            cairn_tokenize::count(section, Family::V5)
+                <= super::super::status::SEED_POINTER_BUDGET_TOKENS
+        );
+        assert!(!section.contains("metrics/"), "{section}");
+        assert!(section.contains("- `cairn://p/prj/900` · "), "{section}");
+        let displayed = section
+            .lines()
+            .filter(|line| line.starts_with("- `"))
+            .count();
+        assert!((1..48).contains(&displayed), "{section}");
+        assert!(
+            section.contains(&format!(
+                "Pointers omitted by lookup or output limits: {}.",
+                91 - displayed
+            )),
+            "{section}"
+        );
+        assert!(
+            section
+                .ends_with("Pointer scan clipped by the byte limit; additional omissions unknown."),
             "{section}"
         );
         let record = render_record(&db, THREAD_JOB, NOW).await;
@@ -4501,7 +4535,7 @@ mod tests {
         assert!(seed_tokens(section) <= super::super::status::SEED_POINTER_BUDGET_TOKENS as usize);
         assert!(section.contains("/db/journal/5` · “5 lease"), "{section}");
         assert!(
-            section.ends_with("- More pointers omitted by scan or output limits."),
+            section.contains("- Pointers omitted by lookup or output limits: "),
             "{section}"
         );
     }

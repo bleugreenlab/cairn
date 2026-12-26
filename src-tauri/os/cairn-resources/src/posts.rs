@@ -181,6 +181,54 @@ pub(super) async fn posts_page(
     })
 }
 
+pub(super) async fn dated_post_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    ids: Vec<i64>,
+    comment: bool,
+) -> cairn_db::storage::DbResult<Vec<(i64, String)>> {
+    use crate::status::{dated_fact, label};
+    use cairn_db::storage::RowExt;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (table, noun) = if comment {
+        ("post_comments", "Comment")
+    } else {
+        ("posts", "Post")
+    };
+    let binds = cairn_db::sql::placeholders(ids.len());
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT id, substr(author_principal_json, 1, 8192), created_at
+           FROM {table} WHERE id IN ({binds})"
+            ),
+            ids.into_iter()
+                .map(cairn_db::turso::Value::Integer)
+                .collect::<Vec<_>>(),
+        )
+        .await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let author = serde_json::from_str::<cairn_common::identity::PrincipalRef>(&row.text(1)?)
+            .map(|principal| {
+                let alias = cairn_common::identity::display::PrincipalAliases::default();
+                let display = alias.display(Some(&principal), None);
+                label(&display.label)
+            })
+            .unwrap_or_else(|_| "unavailable".into());
+        out.push((
+            row.i64(0)?,
+            dated_fact(
+                format!("{noun} · author {author}"),
+                "written",
+                row.opt_i64(2)?,
+            ),
+        ));
+    }
+    Ok(out)
+}
+
 pub async fn read_post(
     db: &LocalDb,
     orch: Option<&Orchestrator>,
