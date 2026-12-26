@@ -58,6 +58,26 @@ pub fn backup_jj_key(prefix: &str, name: &str) -> Result<String, KeyError> {
     namespaced(prefix, "backups/jj/", name)
 }
 
+pub fn validate_backup_secrets_prefix(prefix: &str) -> Result<(), KeyError> {
+    normalize_prefix(prefix)?;
+    if prefix.split('/').any(|segment| segment.starts_with('.')) {
+        return Err(KeyError);
+    }
+    Ok(())
+}
+
+pub fn backup_secrets_key(prefix: &str, name: &str) -> Result<String, KeyError> {
+    validate_backup_secrets_prefix(prefix)?;
+    if name.split('/').any(|segment| {
+        segment.is_empty()
+            || segment.starts_with('.')
+            || segment.chars().any(|ch| ch == '\\' || ch.is_control())
+    }) {
+        return Err(KeyError);
+    }
+    namespaced(prefix, "backups/secrets/", name)
+}
+
 pub fn sccache_key(prefix: &str, name: &str) -> Result<String, KeyError> {
     namespaced(prefix, "sccache/", name)
 }
@@ -133,6 +153,29 @@ mod tests {
             sccache_key("team/ci", "a/b/c").unwrap(),
             "team/ci/sccache/a/b/c"
         );
+        assert_eq!(
+            backup_secrets_key("team/", "instance/index.json").unwrap(),
+            "team/backups/secrets/instance/index.json"
+        );
+        for invalid in [
+            "",
+            "../index.json",
+            ".private/index.json",
+            "a//b",
+            "a\\b",
+            "a\nb",
+        ] {
+            assert!(backup_secrets_key("", invalid).is_err(), "{invalid:?}");
+        }
+        assert!(validate_backup_secrets_prefix("").is_ok());
+        assert!(validate_backup_secrets_prefix("team/snapshots/").is_ok());
+        for invalid in [".private", "team/.private/", "team//nested", "/", "team/.."] {
+            assert!(
+                validate_backup_secrets_prefix(invalid).is_err(),
+                "{invalid:?}"
+            );
+            assert!(backup_secrets_key(invalid, "instance/index.json").is_err());
+        }
         assert!(backup_db_key("/team", "x").is_err());
         assert!(backup_db_key("/", "x").is_err());
         assert!(backup_db_key("", "").is_err());

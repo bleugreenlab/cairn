@@ -83,6 +83,7 @@ pub mod runtime;
 pub mod scratch;
 pub mod search_call;
 pub mod secret_slot;
+pub mod secret_store_backup_index;
 pub mod security;
 pub mod security_key;
 pub mod service;

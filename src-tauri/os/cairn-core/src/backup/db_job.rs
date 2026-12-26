@@ -617,9 +617,10 @@ impl BackupJob for DbJob {
         &self,
         ctx: &JobContext,
         _subject: &str,
-        snapshot: &SnapshotId,
+        snapshot: &str,
     ) -> Result<String, String> {
-        let manifest = read_manifest(ctx, snapshot).await?;
+        let snapshot = SnapshotId::parse(snapshot)?;
+        let manifest = read_manifest(ctx, &snapshot).await?;
         let (_, report) = pipeline::download_decompressed(
             ctx.backend.as_ref(),
             &manifest.object_key,

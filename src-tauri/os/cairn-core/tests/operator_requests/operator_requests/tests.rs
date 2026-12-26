@@ -11717,6 +11717,7 @@ mod keyed_secret_store_acts {
             backup: backup.to_vec(),
             code: Zeroizing::new(code.to_string()),
             file_name: Some("store.cairnbackup".into()),
+            index_evidence: Default::default(),
             allow_older: false,
             replace_existing: false,
         }
@@ -11811,6 +11812,169 @@ mod keyed_secret_store_acts {
             .await
             .unwrap()
             .map(|claim| (claim.outcome, claim.act.to_string()))
+    }
+
+    #[tokio::test]
+    async fn restore_index_requires_a_fresh_key_tap_for_changed_evidence_and_override() {
+        use base64::Engine;
+        use cairn_common::secret_store_backup_index::{object_key, BackupIndex, BackupIndexEntry};
+
+        let orch = fixture().await;
+        let [authenticator, _] = Authenticator::both();
+        enroll(&orch, &authenticator).await;
+        let (principal, appearance) = desktop();
+        let source = ready();
+        let code = source
+            .issue_recovery_code(
+                &IssuedBy {
+                    principal,
+                    appearance,
+                },
+                None,
+            )
+            .unwrap();
+        let backup = source.snapshot_bytes().unwrap();
+        let status = source.escrow_status().unwrap();
+        let instance = "235ee729-b70a-404d-ac3d-5c305c77b7ad";
+        let epoch = status.epoch + 1;
+        let entry = BackupIndexEntry {
+            key: object_key(instance, &status.key_id, epoch, "20261226T010000Z").unwrap(),
+            key_id: status.key_id.clone(),
+            epoch,
+            written_at: status.written_at.unwrap(),
+            sha256: "a".repeat(64),
+            size: 100,
+            recovery_code_id: status.recovery_code.unwrap().code_id,
+        };
+        let code = code.display().to_string();
+        let encode = |entry: BackupIndexEntry| {
+            base64::engine::general_purpose::STANDARD.encode(
+                serde_json::to_vec(&BackupIndex {
+                    entries: vec![entry],
+                })
+                .unwrap(),
+            )
+        };
+        let encoded = encode(entry.clone());
+        let malformed = encode(BackupIndexEntry {
+            key: "../private.sealed".into(),
+            ..entry.clone()
+        });
+        let request = |index, allow_older| {
+            let mut request = restore_request(&backup, &code);
+            request.file_name = Some("exported.sealed".into());
+            request.allow_older = allow_older;
+            if let Some(encoded) = index {
+                request.index_evidence =
+                    serde_json::from_value(serde_json::json!({ "sibling": encoded })).unwrap();
+            }
+            request
+        };
+
+        let target = ready();
+        let before = on_disk(&target);
+        let scope = key_scope(&orch);
+        let (_, template) = desktop();
+        let valid = Some(encoded.as_str());
+        let forged = Some(malformed.as_str());
+        let cases = [
+            (valid, false, None, false, Some("securityKey")),
+            (valid, false, valid, true, Some("securityKey")),
+            (valid, false, valid, false, Some("stale")),
+            (forged, true, forged, true, Some("invalid_backup_index")),
+            (valid, true, valid, true, None),
+        ];
+        for (
+            offset,
+            (prepared_index, prepared_override, applied_index, applied_override, expected),
+        ) in cases.into_iter().enumerate()
+        {
+            let prepare = request(prepared_index, prepared_override);
+            let challenge = super::security_key_acceptance::fido(
+                escrow::prepare_with_key(
+                    &orch,
+                    &scope,
+                    Signer::SecurityKey,
+                    KeyedAct::Restore(&prepare),
+                )
+                .await
+                .unwrap(),
+            );
+            let presented =
+                PresentedProof::SecurityKey(authenticator.tap(&challenge, (offset + 1) as u32));
+            let result = escrow::restore_with_key_on(
+                &orch,
+                target.clone(),
+                request(applied_index, applied_override),
+                KeyApproval {
+                    scope: &scope,
+                    presented: &presented,
+                    template: &template,
+                },
+            )
+            .await;
+            assert_eq!(
+                result.as_ref().err().map(|refusal| refusal.reason),
+                expected,
+                "{result:?}"
+            );
+            if let Err(refusal) = result {
+                assert_eq!(on_disk(&target), before);
+                match refusal.reason {
+                    "stale" => {
+                        assert_eq!(refusal.needs, Some("allowOlder"));
+                        assert!(refusal.message.contains(&entry.key));
+                    }
+                    "securityKey" => assert!(claim_of(&orch, &challenge).await.is_none()),
+                    _ => assert!(!refusal.message.contains("../private.sealed")),
+                }
+            }
+        }
+
+        let (principal, appearance) = desktop();
+        source
+            .issue_recovery_code(
+                &IssuedBy {
+                    principal,
+                    appearance,
+                },
+                Some(&entry.recovery_code_id),
+            )
+            .unwrap();
+        let local_before = on_disk(&source);
+        let no_index = request(None, false);
+        let challenge = super::security_key_acceptance::fido(
+            escrow::prepare_with_key(
+                &orch,
+                &scope,
+                Signer::SecurityKey,
+                KeyedAct::Restore(&no_index),
+            )
+            .await
+            .unwrap(),
+        );
+        let presented =
+            PresentedProof::SecurityKey(authenticator.tap(&challenge, cases.len() as u32 + 1));
+        let refusal = escrow::restore_with_key_on(
+            &orch,
+            source.clone(),
+            no_index,
+            KeyApproval {
+                scope: &scope,
+                presented: &presented,
+                template: &template,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refusal.reason, "stale");
+        assert!(refusal.message.contains("the secret store on this machine"));
+        assert_eq!(on_disk(&source), local_before);
+
+        let events = secret_store_events::list(&orch.db.local, 20).await.unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.detail["allowOlder"] == true));
     }
 
     #[tokio::test]

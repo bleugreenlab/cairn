@@ -810,6 +810,7 @@ pub enum SecretActPurpose {
     Slot,
     Issue,
     Reset,
+    ConfigureBackup,
     Restore,
 }
 
@@ -1970,6 +1971,7 @@ mod tests {
             (SecretActPurpose::Slot, "slot"),
             (SecretActPurpose::Issue, "issue"),
             (SecretActPurpose::Reset, "reset"),
+            (SecretActPurpose::ConfigureBackup, "configure_backup"),
             (SecretActPurpose::Restore, "restore"),
         ] {
             let secret = VerificationRecord::security_key_user_presence(

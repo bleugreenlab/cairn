@@ -105,6 +105,7 @@ pub enum SecretStoreAct {
         replacing_code_id: Option<String>,
     },
     Reset,
+    ConfigureBackup,
     Restore {
         allow_older: bool,
         replace_existing: bool,
@@ -116,6 +117,7 @@ impl SecretStoreAct {
         match self {
             Self::IssueRecoveryCode { .. } => "issue_recovery_code",
             Self::Reset => "reset",
+            Self::ConfigureBackup => "configure_backup",
             Self::Restore { .. } => "restore",
         }
     }

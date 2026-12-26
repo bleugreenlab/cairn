@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::backup::Envelope;
 use crate::escrow::{EscrowKind, EscrowRecord, IssuedBy};
 use crate::format::{self, ParseError, StoreFile};
 use crate::recovery::{self, CodeError, RecoveryKey};
@@ -108,6 +109,7 @@ pub enum RestoreRefusal {
         expected: String,
         issued_at: i64,
     },
+    InvalidBackupIndex(String),
     Stale {
         this_epoch: u64,
         newer_epoch: u64,
@@ -131,6 +133,7 @@ impl RestoreRefusal {
             Self::Code(_) => "not_a_code",
             Self::NoEscrow { .. } => "no_escrow",
             Self::CodeNotForThisBackup { .. } => "code_not_for_this_backup",
+            Self::InvalidBackupIndex(_) => "invalid_backup_index",
             Self::Stale { .. } => "stale",
             Self::WouldReplace { .. } => "would_replace",
             Self::CountersExhausted => "counters_exhausted",
@@ -173,6 +176,10 @@ impl fmt::Display for RestoreRefusal {
                 "This code ({entered}) isn't the one this backup was sealed with ({expected}, issued {}). If you issued a new code after this backup, use the older code or a newer backup.",
                 day(*issued_at)
             ),
+            Self::InvalidBackupIndex(error) => write!(
+                f,
+                "The backup index cannot be used: {error}. Nothing was changed. If the index is unrelated, move the backup file into a folder of its own and choose it there."
+            ),
             Self::Stale {
                 this_epoch,
                 newer_epoch,
@@ -201,21 +208,59 @@ impl fmt::Display for RestoreRefusal {
 impl std::error::Error for RestoreRefusal {}
 
 pub fn open_backup(bytes: &[u8], unlock: &Unlock) -> Result<VerifiedBackup, RestoreRefusal> {
+    let (mut file, keys) = if let Some(envelope) = Envelope::parse(bytes)? {
+        let keys = unlock_keys(unlock, &envelope.header.key_id, &envelope.header.escrow)?;
+        let inner = envelope.open(&keys)?;
+        let file = parse_store(&inner)?;
+        envelope.check_inner(&file)?;
+        (file, keys)
+    } else {
+        let file = parse_store(bytes)?;
+        let keys = unlock_keys(unlock, &file.key_id, &file.escrow)?;
+        (file, keys)
+    };
+    verify(&keys, &file).map_err(RestoreRefusal::Corrupt)?;
+    let kind = unlock.kind();
+    let record = escrow_for(&file.escrow, kind)?;
+    let recorded = keys
+        .open_issuer(kind, record.issued_by_sealed())
+        .ok_or_else(altered_escrow)?;
+    format::upgrade(&mut file);
+    Ok(VerifiedBackup {
+        file,
+        keys,
+        recorded,
+        unlocked_by: kind,
+    })
+}
+
+fn parse_store(bytes: &[u8]) -> Result<StoreFile, RestoreRefusal> {
     let text = std::str::from_utf8(bytes).map_err(|_| RestoreRefusal::NotAStore)?;
-    let mut file = format::parse_typed(text).map_err(|error| match error {
+    format::parse_typed(text).map_err(|error| match error {
         ParseError::NotAStore | ParseError::NoVersion => RestoreRefusal::NotAStore,
         ParseError::UnknownVersion(version) => RestoreRefusal::UnknownVersion { version },
         ParseError::Layout(_) => RestoreRefusal::Corrupt("it does not parse".into()),
-    })?;
-    let kind = unlock.kind();
-    let record = file
-        .escrow
+    })
+}
+
+fn escrow_for(escrow: &[EscrowRecord], kind: EscrowKind) -> Result<&EscrowRecord, RestoreRefusal> {
+    escrow
         .iter()
         .find(|record| record.kind() == kind)
-        .cloned()
-        .ok_or(RestoreRefusal::NoEscrow { kind })?;
-    let altered = || RestoreRefusal::Corrupt("its escrow record was altered".into());
-    let dek = match (unlock, &record) {
+        .ok_or(RestoreRefusal::NoEscrow { kind })
+}
+
+fn altered_escrow() -> RestoreRefusal {
+    RestoreRefusal::Corrupt("its escrow record was altered".into())
+}
+
+fn unlock_keys(
+    unlock: &Unlock,
+    key_id: &str,
+    escrow: &[EscrowRecord],
+) -> Result<Keys, RestoreRefusal> {
+    let record = escrow_for(escrow, unlock.kind())?;
+    let dek = match (unlock, record) {
         (Unlock::RecoveryCode(key), EscrowRecord::RecoveryCode(record)) => {
             let entered = key.code_id();
             if entered != record.code_id {
@@ -225,23 +270,12 @@ pub fn open_backup(bytes: &[u8], unlock: &Unlock) -> Result<VerifiedBackup, Rest
                     issued_at: record.issued_at,
                 });
             }
-            key.unwrap(&record.wrapped, &file.key_id)
-                .ok_or_else(altered)?
+            key.unwrap(&record.wrapped, key_id)
+                .ok_or_else(altered_escrow)?
         }
-        _ => return Err(altered()),
+        _ => return Err(altered_escrow()),
     };
-    let keys = Keys::derive(&dek);
-    verify(&keys, &file).map_err(RestoreRefusal::Corrupt)?;
-    let recorded = keys
-        .open_issuer(kind, record.issued_by_sealed())
-        .ok_or_else(altered)?;
-    format::upgrade(&mut file);
-    Ok(VerifiedBackup {
-        file,
-        keys,
-        recorded,
-        unlocked_by: kind,
-    })
+    Ok(Keys::derive(&dek))
 }
 
 pub(crate) fn verify(keys: &Keys, file: &StoreFile) -> Result<(), String> {

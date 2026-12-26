@@ -113,7 +113,10 @@ fn open(bytes: &[u8], text: &str) -> Result<VerifiedBackup, RestoreRefusal> {
     open_backup(bytes, &code(text))
 }
 
-fn source(home: &Path, custody: Arc<dyn KeyCustody>) -> (SealedFileStore, String, Vec<u8>) {
+pub(super) fn source(
+    home: &Path,
+    custody: Arc<dyn KeyCustody>,
+) -> (SealedFileStore, String, Vec<u8>) {
     let store = ready(home, custody);
     put(&store, "linear", VALUE);
     put(&store, "github", "ghp_source_value_4Xk9");

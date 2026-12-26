@@ -4,6 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use crate::backend::{BrokerKey, SecretBackend, Unsealed};
+use crate::backup::BackupSnapshot;
 use crate::custody::{KeyCustody, KeyRead};
 use crate::escrow::{
     EscrowKind, EscrowRecord, EscrowStatus, IssuedBy, RecoveryCodeRecord, RecoveryCodeStatus,
@@ -179,24 +180,17 @@ impl SealedFileStore {
     }
 
     pub fn snapshot_bytes(&self) -> Result<Vec<u8>, Unavailable> {
-        self.shared.snapshot_bytes()
+        self.shared.capture_snapshot().map(|(bytes, _, _)| bytes)
+    }
+
+    pub fn snapshot_for_backup(&self) -> Result<(BackupSnapshot, EscrowStatus), Unavailable> {
+        let (bytes, file, keys) = self.shared.capture_snapshot()?;
+        let status = escrow_status_of(&file);
+        Ok((BackupSnapshot::new(bytes, &file, keys), status))
     }
 
     pub fn escrow_status(&self) -> Result<EscrowStatus, Unavailable> {
-        let file = self.shared.snapshot()?;
-        Ok(EscrowStatus {
-            key_id: file.key_id.clone(),
-            epoch: file.epoch,
-            written_at: file.written_at,
-            slots: file.slots.len(),
-            recovery_code: file.escrow.iter().find_map(|record| match record {
-                EscrowRecord::RecoveryCode(record) => Some(RecoveryCodeStatus {
-                    code_id: record.code_id.clone(),
-                    issued_at: record.issued_at,
-                }),
-                _ => None,
-            }),
-        })
+        self.shared.snapshot().map(|file| escrow_status_of(&file))
     }
 
     pub fn restore(
@@ -556,7 +550,7 @@ impl Shared {
         Ok(out)
     }
 
-    fn snapshot_bytes(self: &Arc<Self>) -> Result<Vec<u8>, Unavailable> {
+    fn capture_snapshot(self: &Arc<Self>) -> Result<(Vec<u8>, StoreFile, Arc<Keys>), Unavailable> {
         let keys = self.keys()?;
         let _lease = acquire_credential_lease(&self.home, LEASE_SCOPE, DEFAULT_LEASE_WAIT)
             .map_err(|error| Unavailable::new(error.to_string()))?;
@@ -573,7 +567,7 @@ impl Shared {
         let text = std::str::from_utf8(&bytes).map_err(|_| self.corrupt("it is not text"))?;
         let file = format::parse(text).map_err(|detail| self.corrupt(&detail))?;
         restore::verify(&keys, &file).map_err(|detail| self.corrupt(&detail))?;
-        Ok(bytes)
+        Ok((bytes, file, keys))
     }
 
     fn restore(
@@ -1102,5 +1096,21 @@ impl SealedFileStore {
         edit(&mut file);
         file.manifest = keys.manifest_tag(&format::manifest_aad(&file));
         self.shared.publish(&file).unwrap();
+    }
+}
+
+fn escrow_status_of(file: &StoreFile) -> EscrowStatus {
+    EscrowStatus {
+        key_id: file.key_id.clone(),
+        epoch: file.epoch,
+        written_at: file.written_at,
+        slots: file.slots.len(),
+        recovery_code: file.escrow.iter().find_map(|record| match record {
+            EscrowRecord::RecoveryCode(record) => Some(RecoveryCodeStatus {
+                code_id: record.code_id.clone(),
+                issued_at: record.issued_at,
+            }),
+            _ => None,
+        }),
     }
 }

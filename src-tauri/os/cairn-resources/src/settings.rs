@@ -543,7 +543,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
     out.push('\n');
 
     out.push_str(&secret_store_section(
-        &cairn_core::security::secret_store_escrow::summary(),
+        &cairn_core::security::secret_store_escrow::summary(orch).await,
     ));
 
     out.push_str("\n## Backups (read-only)\n\n");
@@ -598,7 +598,20 @@ fn secret_store_section(
             "not configured".into()
         }
     ));
-    out.push_str("- escrow and restore are desktop-only, behind Touch ID\n\n");
+    for destination in &summary.backup.destinations {
+        out.push_str(&format!(
+            "  - {} ({}): {}, last success {}, last failure {}\n",
+            destination.label,
+            destination.target,
+            destination.state,
+            when(destination.last_success_at),
+            when(destination.last_failure_at),
+        ));
+    }
+    if let Some(error) = &summary.backup.error {
+        out.push_str(&format!("  - backup status unavailable: {error}\n"));
+    }
+    out.push_str("- escrow, backup approval and restore require desktop verification\n\n");
     out
 }
 
@@ -810,6 +823,8 @@ mod tests {
                 configured: false,
                 last_success_at: None,
                 last_failure_at: None,
+                destinations: Vec::new(),
+                error: None,
             },
         });
         assert!(

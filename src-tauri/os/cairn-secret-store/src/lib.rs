@@ -4,6 +4,7 @@ pub mod recovery;
 pub mod restore;
 
 mod backend;
+mod backup;
 mod escrow;
 mod format;
 mod model;
@@ -11,6 +12,7 @@ mod seal;
 mod store;
 
 pub use backend::{BrokerKey, SecretBackend, Unsealed};
+pub use backup::BackupSnapshot;
 pub use escrow::{EscrowKind, EscrowStatus, IssuedBy, RecoveryCodeStatus};
 pub use model::{
     Family, Locator, MigrationState, Presence, Provenance, Scope, SecretRef, SlotKind, SlotMeta,

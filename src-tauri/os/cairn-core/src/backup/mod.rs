@@ -4,6 +4,8 @@ pub mod jj_job;
 mod restore;
 #[doc(hidden)]
 pub mod scheduler;
+mod secrets_job;
+mod secrets_payload;
 mod summary;
 
 use std::collections::BTreeMap;
@@ -283,11 +285,14 @@ pub trait BackupJob: Send + Sync {
         last_ok: Option<&BackupRun>,
     ) -> RunFinish;
     async fn list(&self, ctx: &JobContext, subject: &str) -> Result<Vec<SnapshotSummary>, String>;
+    fn validate_snapshot(&self, _ctx: &JobContext, snapshot: &str) -> Result<(), String> {
+        SnapshotId::parse(snapshot).map(|_| ())
+    }
     async fn verify(
         &self,
         ctx: &JobContext,
         subject: &str,
-        snapshot: &SnapshotId,
+        snapshot: &str,
     ) -> Result<String, String>;
     async fn restore(
         &self,
@@ -342,7 +347,8 @@ impl InForce {
 }
 
 pub fn parse_stream(name: &str) -> Result<BackupStream, String> {
-    BackupStream::parse(name).ok_or_else(|| format!("unknown backup stream {name:?}: use db or jj"))
+    BackupStream::parse(name)
+        .ok_or_else(|| format!("unknown backup stream {name:?}: use db, jj, or secrets"))
 }
 
 pub(crate) async fn read_context(
@@ -367,6 +373,17 @@ pub(crate) async fn read_context(
     .map(Arc::new)
 }
 
+#[derive(Debug, Serialize)]
+pub struct BackupList {
+    pub snapshots: Vec<SnapshotSummary>,
+    pub warnings: Vec<String>,
+}
+
+#[cfg(test)]
+pub(crate) async fn authorize_secrets_mutation_for_test(ctx: &JobContext) -> anyhow::Result<()> {
+    secrets_job::authorize_mutation(ctx, 0).await
+}
+
 pub async fn list(
     orch: &Orchestrator,
     destination: Option<&str>,
@@ -374,7 +391,7 @@ pub async fn list(
     project: Option<String>,
     instance: Option<String>,
     cause: StorageCause,
-) -> Result<Vec<SnapshotSummary>, String> {
+) -> Result<BackupList, String> {
     let ctx = read_context(
         orch,
         destination,
@@ -393,13 +410,17 @@ pub async fn list_with(
     ctx: &JobContext,
     stream: Option<BackupStream>,
     project: Option<String>,
-) -> Result<Vec<SnapshotSummary>, String> {
-    let mut out = Vec::new();
+) -> Result<BackupList, String> {
+    if stream == Some(BackupStream::Secrets) && project.is_some() {
+        return Err("Sealed secret store backups do not belong to a project.".into());
+    }
+    let mut snapshots = Vec::new();
+    let mut warnings = Vec::new();
     if stream.is_none_or(|stream| stream == BackupStream::Db) {
-        out.extend(db_job::DbJob.list(ctx, DB_SUBJECT).await?);
+        snapshots.extend(db_job::DbJob.list(ctx, DB_SUBJECT).await?);
     }
     if stream.is_none_or(|stream| stream == BackupStream::Jj) {
-        let found = discover(ctx).await.map_err(backup_error)?;
+        let found = discover_with(ctx, false).await.map_err(backup_error)?;
         let projects = found
             .into_iter()
             .find(|instance| instance.instance_id == ctx.source_instance)
@@ -410,10 +431,25 @@ pub async fn list_with(
             None => projects,
         };
         for project in wanted {
-            out.extend(jj_job::JjJob.list(ctx, &project).await?);
+            snapshots.extend(jj_job::JjJob.list(ctx, &project).await?);
         }
     }
-    Ok(out)
+    if project.is_none() && stream.is_none_or(|stream| stream == BackupStream::Secrets) {
+        match secrets_job::SecretsJob
+            .list(ctx, secrets_job::SUBJECT_ID)
+            .await
+        {
+            Ok(sealed) => snapshots.extend(sealed),
+            Err(error) if stream.is_some() => return Err(error),
+            Err(error) => warnings.push(format!(
+                "Could not list sealed secret store backups: {error}"
+            )),
+        }
+    }
+    Ok(BackupList {
+        snapshots,
+        warnings,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -428,6 +464,13 @@ pub struct InstanceSummary {
 
 #[doc(hidden)]
 pub async fn discover(ctx: &JobContext) -> Result<Vec<InstanceSummary>, BackupError> {
+    discover_with(ctx, true).await
+}
+
+async fn discover_with(
+    ctx: &JobContext,
+    include_secrets: bool,
+) -> Result<Vec<InstanceSummary>, BackupError> {
     fn entry<'a>(
         found: &'a mut BTreeMap<String, InstanceSummary>,
         instance: &str,
@@ -477,6 +520,20 @@ pub async fn discover(ctx: &JobContext) -> Result<Vec<InstanceSummary>, BackupEr
             }
         }
     }
+    if include_secrets {
+        let secrets_root = format!("{}backups/secrets/", ctx.prefix);
+        for key in cairn_storage::backup::list_all(ctx.backend.as_ref(), &secrets_root).await? {
+            if let Some((instance, "index.json")) = key
+                .key
+                .strip_prefix(&secrets_root)
+                .and_then(|rest| rest.split_once('/'))
+            {
+                if cairn_common::secret_store_backup_index::index_key(instance).is_ok() {
+                    entry(&mut found, instance, &ctx.instance_id);
+                }
+            }
+        }
+    }
     Ok(found.into_values().collect())
 }
 
@@ -505,7 +562,11 @@ pub async fn runs(orch: &Orchestrator, ids: &[i64]) -> Result<Vec<RunSummary>, S
 }
 
 pub fn jobs() -> Vec<Arc<dyn BackupJob>> {
-    vec![Arc::new(db_job::DbJob), Arc::new(jj_job::JjJob)]
+    vec![
+        Arc::new(db_job::DbJob),
+        Arc::new(jj_job::JjJob),
+        Arc::new(secrets_job::SecretsJob),
+    ]
 }
 
 pub fn job_for(stream: BackupStream) -> Option<Arc<dyn BackupJob>> {
@@ -515,6 +576,8 @@ pub fn job_for(stream: BackupStream) -> Option<Arc<dyn BackupJob>> {
 pub struct BackupService {
     destination_permits: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
     capture: tokio::sync::Semaphore,
+    secrets_nudge: tokio::sync::Notify,
+    secrets_holds: Arc<scheduler::SecretsHolds>,
     pub allowed: OnceLock<bool>,
     shutdown: OnceLock<watch::Receiver<bool>>,
     restores: Mutex<BTreeMap<String, RestoreStatus>>,
@@ -533,12 +596,18 @@ impl BackupService {
         Self {
             destination_permits: Mutex::new(BTreeMap::new()),
             capture: tokio::sync::Semaphore::new(1),
+            secrets_nudge: tokio::sync::Notify::new(),
+            secrets_holds: Arc::default(),
             allowed: OnceLock::new(),
             shutdown: OnceLock::new(),
             restores: Mutex::new(BTreeMap::new()),
             own_writes: std::sync::atomic::AtomicU64::new(0),
             db_baseline: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn nudge_secrets(&self) {
+        self.secrets_nudge.notify_one();
     }
 
     #[doc(hidden)]

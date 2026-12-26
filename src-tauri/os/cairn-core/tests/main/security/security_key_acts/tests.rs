@@ -138,6 +138,8 @@ fn encodings_are_domain_separated_and_commit_to_secrets_only_salted() {
         backup: &backup,
         code: "CAIRN1-7KQ2M-ABCDE",
         file_name: Some("store.cairnbackup"),
+        sibling_index: None,
+        canonical_index: None,
         allow_older: false,
         replace_existing: false,
     };

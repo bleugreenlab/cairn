@@ -34,7 +34,7 @@ pub struct IssuedBy {
     pub appearance: AppearanceSnapshot,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum EscrowRecord {
     RecoveryCode(RecoveryCodeRecord),
@@ -42,7 +42,7 @@ pub(crate) enum EscrowRecord {
     OpenbaoKv(OpenbaoKvRecord),
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RecoveryCodeRecord {
     pub code_id: String,
@@ -51,7 +51,7 @@ pub(crate) struct RecoveryCodeRecord {
     pub issued_by_sealed: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OpenbaoTransitRecord {
     pub address: String,
@@ -69,7 +69,7 @@ pub(crate) struct OpenbaoTransitRecord {
     pub issued_by_sealed: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OpenbaoKvRecord {
     pub address: String,

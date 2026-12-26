@@ -416,10 +416,25 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
         .reading_from(Some(ctx.instance_id.clone()))
         .unwrap(),
     );
-    let listed = cairn_core::backup::list_with(&reading, Some(BackupStream::Db), None)
+    let index =
+        cairn_common::secret_store_backup_index::index_key(&reading.source_instance).unwrap();
+    s3.insert(
+        &format!("{}{index}", reading.prefix),
+        b"{".to_vec(),
+        chrono::DateTime::UNIX_EPOCH,
+    );
+    let listed = list_with(&reading, None, None).await.unwrap();
+    assert_eq!(listed.snapshots.len(), 2);
+    assert!(listed
+        .snapshots
+        .iter()
+        .all(|row| row.stream == BackupStream::Db.as_str()));
+    assert_eq!(listed.warnings.len(), 1);
+    assert!(listed.warnings[0].contains("parse sealed backup index"));
+    assert!(list_with(&reading, Some(BackupStream::Secrets), None)
         .await
-        .unwrap();
-    assert_eq!(listed.len(), 2);
+        .unwrap_err()
+        .contains("parse sealed backup index"));
     let recovered = parent.join("recovered");
     let id = fresh
         .start_restore_with(
@@ -849,7 +864,10 @@ async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
             assert_eq!(scans.load(std::sync::atomic::Ordering::Relaxed), 2);
             assert_ne!(incremental.generation, result.generation);
             let latest = SnapshotId::parse(incremental.snapshot_id.as_deref().unwrap()).unwrap();
-            JjJob.verify(&ctx, &subject.id, &latest).await.unwrap();
+            JjJob
+                .verify(&ctx, &subject.id, latest.as_str())
+                .await
+                .unwrap();
 
             let op_file = store
                 .join(".jj/repo/op_store/operations")
@@ -1188,12 +1206,25 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
         .reading_from(Some(ctx.instance_id.clone()))
         .unwrap(),
     );
-    let listed = cairn_core::backup::list_with(&reading, Some(BackupStream::Jj), None)
-        .await
-        .unwrap();
+    let index =
+        cairn_common::secret_store_backup_index::index_key(&reading.source_instance).unwrap();
+    s3.insert(
+        &format!("{}{index}", reading.prefix),
+        b"{".to_vec(),
+        chrono::DateTime::UNIX_EPOCH,
+    );
+    let listed = list_with(&reading, None, None).await.unwrap();
     assert!(listed
+        .snapshots
         .iter()
         .any(|snapshot| snapshot.snapshot_id == manifest.snapshot_id.as_str()));
+    assert_eq!(listed.warnings.len(), 1);
+    let project = list_with(&reading, None, Some("p1".into())).await.unwrap();
+    assert!(project
+        .snapshots
+        .iter()
+        .any(|snapshot| snapshot.snapshot_id == manifest.snapshot_id.as_str()));
+    assert!(project.warnings.is_empty());
     let recovered = tempfile::tempdir().unwrap().keep().join("recovered");
     let id = fresh
         .start_restore_with(
@@ -1411,7 +1442,7 @@ async fn each_folder_destination_backs_up_on_its_own_and_a_missing_one_fails_alo
         .destination_permit("a")
         .try_acquire_owned()
         .unwrap();
-    for started in scheduler::tick(&orch, &shutdown).await {
+    for started in scheduler::tick(&orch, &shutdown, false).await {
         started.await.unwrap();
     }
     assert_eq!(db_runs(&orch, "b").await, [("ok".to_string(), None)]);
@@ -1420,7 +1451,7 @@ async fn each_folder_destination_backs_up_on_its_own_and_a_missing_one_fails_alo
         "a stalled destination is skipped and delays nothing else"
     );
     drop(held);
-    for started in scheduler::tick(&orch, &shutdown).await {
+    for started in scheduler::tick(&orch, &shutdown, false).await {
         started.await.unwrap();
     }
     assert_eq!(
@@ -1449,6 +1480,8 @@ async fn each_folder_destination_backs_up_on_its_own_and_a_missing_one_fails_alo
     )
     .await
     .unwrap();
+    let listed_a = listed_a.snapshots;
+    let listed_b = listed_b.snapshots;
     assert_eq!((listed_a.len(), listed_b.len()), (1, 1));
     assert_ne!(listed_a[0].snapshot_id, listed_b[0].snapshot_id);
     let unnamed = list(&orch, None, None, None, None, test_cause())
@@ -1678,11 +1711,41 @@ async fn a_folder_that_stalls_while_opening_holds_up_no_other_destination() {
 #[tokio::test]
 async fn an_unreachable_named_destination_records_only_the_requested_subjects() {
     let (orch, root) = booted_orchestrator().await;
-    let gone = folder_destination(
+    let mut gone = folder_destination(
         "gone",
         &tempfile::tempdir().unwrap().keep().join("never-mounted"),
     );
+    gone.schedule.enabled = false;
     save_destinations(&root, vec![gone]);
+
+    let repo = root.join("repo");
+    let store = cairn_core_base::jj::project_store_dir(&root, &repo);
+    std::fs::create_dir_all(store.join(".jj")).unwrap();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p1', 'default', 'Project', 'proj', ?1, 1, 1)",
+            (repo.to_string_lossy().into_owned(),),
+        )
+        .await
+        .unwrap();
+
+    let (_stop, shutdown) = watch::channel(false);
+    for running in scheduler::tick(&orch, &shutdown, false).await {
+        running.await.unwrap();
+    }
+    assert!(cairn_db::storage::backups::subjects(&orch.db.local)
+        .await
+        .unwrap()
+        .is_empty());
+    let refused = trigger_manual(&orch, ManualRequest::default(), test_cause())
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("No matching backup stream is enabled"),
+        "{refused}"
+    );
     let ids = trigger_manual(
         &orch,
         ManualRequest {
@@ -1719,6 +1782,34 @@ async fn an_unreachable_named_destination_records_only_the_requested_subjects() 
         1,
         "nothing else recorded"
     );
+
+    for (stream, expected) in [
+        (Some(BackupStream::Jj), vec![BackupStream::Jj]),
+        (None, vec![BackupStream::Db, BackupStream::Jj]),
+    ] {
+        let ids = trigger_manual(
+            &orch,
+            ManualRequest {
+                destination: Some("gone".into()),
+                stream,
+                project: None,
+            },
+            test_cause(),
+        )
+        .await
+        .unwrap();
+        let mut actual = Vec::new();
+        for id in ids {
+            let run = cairn_db::storage::backups::get_run(&orch.db.local, id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.destination, "gone");
+            assert_eq!(run.outcome, BackupOutcome::Failed);
+            actual.push(run.stream);
+        }
+        assert_eq!(actual, expected);
+    }
 }
 
 #[tokio::test]
@@ -2020,4 +2111,322 @@ async fn a_healthy_destination_queues_while_another_is_still_probing() {
     assert!(started.elapsed() < destination::PROBE_TIMEOUT);
     let ids = running.await.unwrap().unwrap();
     assert_eq!(ids.len(), 2);
+}
+
+async fn approve_secrets_fixture(
+    orch: &Orchestrator,
+    destination: &cairn_config::storage::BackupDestination,
+) {
+    use cairn_common::identity::{
+        Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
+        PrincipalRef, VerificationMethod, VerificationRecord, VerificationStatus,
+        VerificationStrength, DEVICE_OWNER_AUTHENTICATION_ISSUER,
+    };
+    use cairn_db::storage::secret_store_events::{record, EscrowAct};
+
+    let principal = PrincipalRef::Machine {
+        device_id: "test-device".into(),
+    };
+    let verification = VerificationRecord::new(
+        VerificationMethod::DeviceOwnerAuthentication,
+        VerificationStatus::Verified,
+        Some(DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
+        None,
+        None,
+        Some(CredentialRef::new("desktop-operator").unwrap()),
+        VerificationStrength::new("local_shared_secret").unwrap(),
+        5,
+        vec![],
+    )
+    .unwrap();
+    let evidence = AppearanceEvidence::new(
+        AppearanceTransport::AuthenticatedDesktop,
+        Address::Desktop {
+            device_id: "test-device".into(),
+        },
+        verification,
+        5,
+        None,
+    )
+    .unwrap();
+    let appearance = AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap();
+    record(
+        &orch.db.local,
+        EscrowAct::BackupConfigured,
+        &principal,
+        &appearance,
+        &serde_json::json!({
+            "destinationId": destination.id,
+            "target": cairn_config::storage::target_descriptor(&destination.target),
+            "enabled": true,
+        }),
+        5,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn secrets_only_destination_uses_shared_schedule_and_manual_refuses_a_retarget() {
+    use cairn_core::security::secret_store_backup::SUBJECT_ID;
+    use cairn_db::storage::backups as history;
+    let (orch, root) = booted_orchestrator().await;
+    let folder = tempfile::tempdir().unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut sealed = folder_destination("sealed", folder.path());
+    let mut unapproved = folder_destination("unapproved", other.path());
+    sealed.schedule.enabled = false;
+    unapproved.schedule.enabled = false;
+    save_destinations(&root, vec![sealed.clone(), unapproved.clone()]);
+    let _ = orch.backups.allowed.set(true);
+    let (_stop, shutdown) = watch::channel(false);
+    let on_tick = || async {
+        for running in scheduler::tick(&orch, &shutdown, false).await {
+            running.await.unwrap();
+        }
+    };
+    let manual = || async {
+        trigger_manual(
+            &orch,
+            ManualRequest {
+                destination: Some(sealed.id.clone()),
+                stream: Some(BackupStream::Secrets),
+                ..ManualRequest::default()
+            },
+            test_cause(),
+        )
+        .await
+    };
+    on_tick().await;
+    assert!(manual().await.is_err());
+    assert!(history::subjects(&orch.db.local).await.unwrap().is_empty());
+
+    approve_secrets_fixture(&orch, &sealed).await;
+    let busy = orch
+        .backups
+        .destination_permit(&unapproved.id)
+        .try_acquire_owned()
+        .unwrap();
+    let nudged = scheduler::tick(&orch, &shutdown, true).await;
+    assert_eq!(
+        nudged.len(),
+        1,
+        "only the approved destination is scheduled"
+    );
+    for running in nudged {
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    drop(busy);
+
+    let busy = orch
+        .backups
+        .destination_permit(&sealed.id)
+        .try_acquire_owned()
+        .unwrap();
+    let (stop_nudge, nudge_shutdown) = watch::channel(false);
+    let nudged = scheduler::tick(&orch, &nudge_shutdown, true).await;
+    assert_eq!(nudged.len(), 1);
+    for mut running in nudged {
+        tokio::select! {
+            biased;
+            _ = &mut running => panic!("the approved destination must wait for its permit"),
+            _ = tokio::task::yield_now() => {}
+        }
+        stop_nudge.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    drop(busy);
+
+    let runs = &orch.db.local;
+    let scheduled = history::latest_run(
+        runs,
+        &sealed.id,
+        BackupStream::Secrets,
+        SUBJECT_ID,
+        &[BackupOutcome::Failed],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(scheduled.trigger, "schedule");
+    assert!(scheduled.detail.unwrap().contains(destination::MARKER));
+    assert_eq!(
+        history::subjects(runs).await.unwrap(),
+        [(sealed.id.clone(), BackupStream::Secrets, SUBJECT_ID.into())]
+    );
+
+    let unnamed = trigger_manual(&orch, ManualRequest::default(), test_cause())
+        .await
+        .unwrap();
+    assert_eq!(unnamed.len(), 1);
+    let second = history::get_run(runs, unnamed[0]).await.unwrap().unwrap();
+    assert_eq!(second.stream, BackupStream::Secrets);
+    assert_eq!(second.subject, SUBJECT_ID);
+    assert_eq!(second.outcome, BackupOutcome::Failed);
+
+    let holds = || {
+        orch.hold_sources()
+            .holds_for("test-project")
+            .into_iter()
+            .filter(|(source, _)| *source == "secret_store_backup")
+            .collect::<Vec<_>>()
+    };
+    orch.spawn_backup_scheduler(shutdown.clone());
+    assert!(holds().is_empty());
+    manual().await.unwrap();
+    assert_eq!(holds().len(), 1);
+
+    save_destinations(&root, vec![unapproved.clone()]);
+    on_tick().await;
+    assert!(
+        holds().is_empty(),
+        "an ordinary tick clears a removed destination's hold"
+    );
+    save_destinations(&root, vec![sealed.clone(), unapproved.clone()]);
+    manual().await.unwrap();
+    assert_eq!(holds().len(), 1);
+
+    let recovered = history::start_run(
+        runs,
+        &sealed.id,
+        BackupStream::Secrets,
+        SUBJECT_ID,
+        BackupTrigger::Manual,
+        now_ms(),
+    )
+    .await
+    .unwrap();
+    history::finish_run(
+        runs,
+        recovered,
+        &history::RunFinish::new(BackupOutcome::Ok),
+        now_ms(),
+    )
+    .await
+    .unwrap();
+    manual().await.unwrap();
+    assert!(
+        holds().is_empty(),
+        "a later success clears the destination's failure streak"
+    );
+
+    let mut retargeted = folder_destination(&sealed.id, replacement.path());
+    retargeted.schedule.enabled = false;
+    destination::write_marker(replacement.path(), &sealed.id).unwrap();
+    destination::write_marker(other.path(), &unapproved.id).unwrap();
+    save_destinations(&root, vec![retargeted, unapproved]);
+    let ids = manual().await.unwrap();
+    assert_eq!(ids.len(), 1);
+    let refused = history::get_run(runs, ids[0]).await.unwrap().unwrap();
+    assert_eq!(refused.destination, sealed.id);
+    assert_eq!(refused.outcome, BackupOutcome::Failed);
+    assert!(refused.detail.unwrap().contains("changed"));
+    assert!(!replacement.path().join("backups").exists());
+    assert!(!other.path().join("backups").exists());
+}
+
+#[tokio::test]
+async fn sealed_backup_catalog_and_verify_use_the_source_instance_object_id() {
+    use cairn_common::secret_store_backup_index::{
+        index_key, object_key, BackupIndex, BackupIndexEntry,
+    };
+
+    let (orch, root) = booted_orchestrator().await;
+    let folder = tempfile::tempdir().unwrap();
+    let target = folder_destination("sealed", folder.path());
+    save_destinations(&root, vec![target]);
+    let instance = "235ee729-b70a-404d-ac3d-5c305c77b7ad";
+    let key_id = "k_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let key = object_key(instance, key_id, 7, "20261226T090000Z").unwrap();
+    let snapshot = format!("{key_id}/7-20261226T090000Z.sealed");
+    let bytes = b"sealed snapshot fixture";
+    let index = BackupIndex {
+        entries: vec![BackupIndexEntry {
+            key: key.clone(),
+            key_id: key_id.into(),
+            epoch: 7,
+            written_at: 1798275600,
+            sha256: sha256_hex(bytes),
+            size: bytes.len() as u64,
+            recovery_code_id: "R-AAAA".into(),
+        }],
+    };
+    index.validate(Some(instance)).unwrap();
+    let path = folder.path().join(key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::write(
+        folder.path().join(index_key(instance).unwrap()),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+
+    let listed = list(
+        &orch,
+        Some("sealed"),
+        Some(BackupStream::Secrets),
+        None,
+        Some(instance.into()),
+        test_cause(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.snapshots.len(), 1);
+    assert_eq!(listed.snapshots[0].snapshot_id, snapshot);
+    assert!(listed.warnings.is_empty());
+    let scoped = list(
+        &orch,
+        Some("sealed"),
+        None,
+        Some("p1".into()),
+        Some(instance.into()),
+        test_cause(),
+    )
+    .await
+    .unwrap();
+    assert!(scoped.snapshots.is_empty());
+    assert!(scoped.warnings.is_empty());
+    let discovered = instances(&orch, Some("sealed"), test_cause())
+        .await
+        .unwrap();
+    assert!(discovered.iter().any(|item| item.instance_id == instance));
+
+    let verify = || {
+        orch.start_backup_verify(
+            Some("sealed".into()),
+            BackupStream::Secrets,
+            None,
+            snapshot.clone(),
+            Some(instance.into()),
+            test_cause(),
+        )
+    };
+    let id = verify().await.unwrap();
+    assert_eq!(settle(&orch, &id).await.state, RestoreState::Ok);
+    std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+    let id = verify().await.unwrap();
+    assert_eq!(settle(&orch, &id).await.state, RestoreState::Failed);
+    assert!(orch
+        .start_backup_restore(
+            RestoreRequest {
+                destination: Some("sealed".into()),
+                stream: BackupStream::Secrets,
+                snapshot: snapshot.clone(),
+                into: root.join("must-not-restore"),
+                instance: Some(instance.into()),
+                project: None,
+                options: RestoreOptions::default(),
+            },
+            test_cause()
+        )
+        .await
+        .is_err());
+    assert!(!root.join("must-not-restore").exists());
 }

@@ -8,6 +8,7 @@ pub mod mac_key_verification;
 pub mod mcp_oauth;
 pub mod remediation;
 pub mod secret_store;
+pub mod secret_store_backup;
 pub mod secret_store_escrow;
 pub mod security_key_acts;
 pub mod security_key_enrollment;

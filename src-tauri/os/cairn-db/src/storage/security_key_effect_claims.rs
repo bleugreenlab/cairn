@@ -44,6 +44,7 @@ fn act_of(context: &CeremonyContext) -> Option<&'static str> {
         CeremonyContext::SecretStore(act) => Some(match act {
             SecretStoreAct::IssueRecoveryCode { .. } => "issue_recovery_code",
             SecretStoreAct::Reset => "reset",
+            SecretStoreAct::ConfigureBackup => return None,
             SecretStoreAct::Restore { .. } => "restore",
         }),
         CeremonyContext::OperatorAct { .. }

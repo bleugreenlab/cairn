@@ -10,6 +10,7 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
+anyhow = "1.0"
 cairn-domain = { path = "../cairn-domain" }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-checks = { path = "../cairn-checks" }

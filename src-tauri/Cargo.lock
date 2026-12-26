@@ -1243,6 +1243,7 @@ dependencies = [
 name = "cairn-core"
 version = "0.14.13"
 dependencies = [
+ "anyhow",
  "async-trait",
  "axum",
  "axum-extra",

@@ -21,6 +21,7 @@ use cairn_db::storage::security_keys::SecurityKeyScope;
 use super::registry::registry;
 use super::secret::{SecretCategory, SecretId, SecretMaterial};
 use super::secret_store;
+use super::secret_store_backup::{self, Configuration};
 use super::security_key_acts::{
     self as key_acts, IssuedChallenge, PresentedProof, SecretAct, Signer,
 };
@@ -123,6 +124,10 @@ fn code_id(status: &EscrowStatus) -> Option<&str> {
         .recovery_code
         .as_ref()
         .map(|code| code.code_id.as_str())
+}
+
+pub(super) async fn lock_recovery_act() -> tokio::sync::MutexGuard<'static, ()> {
+    RECOVERY_ACT.lock().await
 }
 
 pub async fn recovery_code_confirmation(
@@ -282,6 +287,7 @@ async fn issue(
     let code = code.map_err(|error| error.to_string())?;
     cache_confirmation(code.code_id(), RecoveryCodeConfirmation::Pending);
     secret_store::announce_change();
+    orch.backups.nudge_secrets();
     let shown = Zeroizing::new(code.display().to_string());
     let issuance = SHOWN.hold(
         SHOWN_ID,
@@ -311,10 +317,158 @@ async fn issue(
     Ok(issued)
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestoreIndexEvidence {
+    sibling: Option<String>,
+    canonical: Option<CanonicalIndexEvidence>,
+}
+
+impl RestoreIndexEvidence {
+    fn check(&self, key_id: &str, epoch: u64, allow_older: bool) -> Result<(), RestoreRefusal> {
+        use base64::Engine;
+        use cairn_common::secret_store_backup_index::{BackupIndex, IndexError, MAX_INDEX_BYTES};
+
+        let parse = |encoded: &str, instance: Option<&str>| {
+            if encoded.len() as u64 > MAX_INDEX_BYTES.div_ceil(3) * 4 {
+                return Err(IndexError::TooLarge);
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| IndexError::Malformed)?;
+            let index = BackupIndex::parse(&bytes)?;
+            if instance.is_some() {
+                index.validate(instance)?;
+            }
+            Ok(index)
+        };
+        let sibling = self.sibling.as_deref().map(|encoded| parse(encoded, None));
+        let canonical = self
+            .canonical
+            .as_ref()
+            .map(|evidence| parse(&evidence.encoded, Some(&evidence.instance_id)));
+        let mut newest = None;
+        for index in [sibling, canonical].into_iter().flatten() {
+            let index =
+                index.map_err(|error| RestoreRefusal::InvalidBackupIndex(error.to_string()))?;
+            let newer = index
+                .entries
+                .into_iter()
+                .filter(|entry| entry.key_id == key_id && entry.epoch > epoch)
+                .max_by_key(|entry| entry.epoch);
+            if let Some(entry) = newer {
+                if newest
+                    .as_ref()
+                    .is_none_or(|(other, _)| entry.epoch > *other)
+                {
+                    newest = Some((entry.epoch, entry.key));
+                }
+            }
+        }
+        if let Some((newer_epoch, newer)) = newest.filter(|_| !allow_older) {
+            return Err(RestoreRefusal::Stale {
+                this_epoch: epoch,
+                newer_epoch,
+                newer,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanonicalIndexEvidence {
+    instance_id: String,
+    encoded: String,
+}
+
+#[cfg(test)]
+mod restore_index_tests {
+    use super::*;
+    use base64::Engine;
+    use cairn_common::secret_store_backup_index::{
+        object_key, BackupIndex, BackupIndexEntry, MAX_INDEX_BYTES,
+    };
+
+    const INSTANCE: &str = "235ee729-b70a-404d-ac3d-5c305c77b7ad";
+    const OTHER_INSTANCE: &str = "340d6150-0f8e-40db-b186-ddd770a8e692";
+    const KEY: &str = "k_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER_KEY: &str = "k_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn entry(key_id: &str, epoch: u64) -> BackupIndexEntry {
+        BackupIndexEntry {
+            key: object_key(INSTANCE, key_id, epoch, "20261226T010000Z").unwrap(),
+            key_id: key_id.into(),
+            epoch,
+            written_at: 1_798_246_800,
+            sha256: "a".repeat(64),
+            size: 100,
+            recovery_code_id: "R-7KQ2".into(),
+        }
+    }
+
+    fn encode(entries: Vec<BackupIndexEntry>) -> String {
+        base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&BackupIndex { entries }).unwrap())
+    }
+
+    #[test]
+    fn restore_index_only_compares_authenticated_key_epochs_across_both_sources() {
+        let evidence = RestoreIndexEvidence {
+            sibling: Some(encode(vec![entry(KEY, 4), entry(OTHER_KEY, 99)])),
+            canonical: Some(CanonicalIndexEvidence {
+                instance_id: INSTANCE.into(),
+                encoded: encode(vec![entry(KEY, 5)]),
+            }),
+        };
+        assert_eq!(
+            evidence.check(KEY, 3, false),
+            Err(RestoreRefusal::Stale {
+                this_epoch: 3,
+                newer_epoch: 5,
+                newer: entry(KEY, 5).key,
+            })
+        );
+        assert!(evidence.check(KEY, 5, false).is_ok());
+        assert!(evidence.check(KEY, 3, true).is_ok());
+        assert!(RestoreIndexEvidence::default().check(KEY, 3, false).is_ok());
+    }
+
+    #[test]
+    fn restore_index_cannot_be_overridden_when_malformed_oversized_or_in_the_wrong_instance() {
+        let mut traversal = entry(KEY, 4);
+        traversal.key = "../private.sealed".into();
+        let evidence = [
+            RestoreIndexEvidence {
+                sibling: Some(encode(vec![traversal])),
+                canonical: None,
+            },
+            RestoreIndexEvidence {
+                sibling: Some("A".repeat(MAX_INDEX_BYTES.div_ceil(3) as usize * 4 + 4)),
+                canonical: None,
+            },
+            RestoreIndexEvidence {
+                sibling: None,
+                canonical: Some(CanonicalIndexEvidence {
+                    instance_id: OTHER_INSTANCE.into(),
+                    encoded: encode(vec![entry(KEY, 4)]),
+                }),
+            },
+        ];
+        for evidence in evidence {
+            let refused = evidence.check(KEY, 3, true).unwrap_err();
+            assert_eq!(refused.reason_code(), "invalid_backup_index");
+            assert!(!refused.to_string().contains("../private.sealed"));
+        }
+    }
+}
+
 pub struct RestoreRequest {
     pub backup: Vec<u8>,
     pub code: Zeroizing<String>,
     pub file_name: Option<String>,
+    pub index_evidence: RestoreIndexEvidence,
     pub allow_older: bool,
     pub replace_existing: bool,
 }
@@ -396,6 +550,7 @@ async fn restore_claimed(
     })?;
     let _act = RECOVERY_ACT.lock().await;
     let file_name = request.file_name.clone();
+    let allow_older = request.allow_older;
     // WHY: only a typed refusal says the store was left as it was; a restore task that died
     // mid-way leaves the claim open, outcome unknown, and is not journaled as refused.
     let attempt = attempt_restore(orch, store.clone(), request)
@@ -419,6 +574,7 @@ async fn restore_claimed(
                     "kind": report.kind,
                     "slots": report.slots,
                     "backupEpoch": report.backup_epoch,
+                    "allowOlder": allow_older,
                     "epoch": report.epoch,
                     "replacedFile": report.replaced_file,
                     "recoveryCodeKept": report.recovery_code_kept,
@@ -455,6 +611,7 @@ async fn restore_claimed(
                 Ok(())
             };
             secret_store::announce_change();
+            orch.backups.nudge_secrets();
             journaled?;
             confirmed?;
             Ok(report)
@@ -466,7 +623,7 @@ async fn restore_claimed(
                 EscrowAct::RestoreRefused,
                 principal,
                 appearance,
-                json!({ "file": file_name, "reason": refused.reason }),
+                json!({ "file": file_name, "reason": refused.reason, "allowOlder": allow_older }),
             )
             .await
             {
@@ -510,20 +667,30 @@ async fn attempt_restore(
         replace_existing: request.replace_existing,
         grant_generations,
     };
-    let backup = request.backup;
     let Unlock::RecoveryCode(key) = &unlock;
     let unlocked_id = key.code_id();
-    blocking(move || apply(&store, &backup, &unlock, options).map(|report| (report, unlocked_id)))
-        .await
+    blocking(move || {
+        apply(
+            &store,
+            &request.backup,
+            &unlock,
+            &request.index_evidence,
+            options,
+        )
+        .map(|report| (report, unlocked_id))
+    })
+    .await
 }
 
 fn apply(
     store: &Arc<SealedFileStore>,
     backup: &[u8],
     unlock: &Unlock,
+    evidence: &RestoreIndexEvidence,
     options: RestoreOptions,
 ) -> Result<RestoreReport, RestoreRefusal> {
     let verified = open_backup(backup, unlock)?;
+    evidence.check(verified.key_id(), verified.epoch(), options.allow_older)?;
     let backup_written_at = verified.written_at();
     let outcome = store.restore(verified, options)?;
     Ok(RestoreReport {
@@ -583,6 +750,7 @@ async fn reset_claimed(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     secret_store::announce_change();
+    orch.backups.nudge_secrets();
     journal(
         orch,
         EscrowAct::Reset,
@@ -597,6 +765,7 @@ async fn reset_claimed(
 pub enum KeyedAct<'a> {
     IssueRecoveryCode { replacing_code_id: Option<&'a str> },
     Reset,
+    ConfigureBackup(&'a [u8]),
     Restore(&'a RestoreRequest),
 }
 
@@ -607,6 +776,7 @@ impl KeyedAct<'_> {
                 replacing_code_id: replacing_code_id.map(str::to_string),
             },
             Self::Reset => SecretStoreAct::Reset,
+            Self::ConfigureBackup(_) => SecretStoreAct::ConfigureBackup,
             Self::Restore(request) => SecretStoreAct::Restore {
                 allow_older: request.allow_older,
                 replace_existing: request.replace_existing,
@@ -620,10 +790,17 @@ impl KeyedAct<'_> {
                 replacing_code_id: *replacing_code_id,
             },
             Self::Reset => SecretAct::Reset,
+            Self::ConfigureBackup(configuration) => SecretAct::ConfigureBackup(configuration),
             Self::Restore(request) => SecretAct::Restore {
                 backup: &request.backup,
                 code: &request.code,
                 file_name: request.file_name.as_deref(),
+                sibling_index: request.index_evidence.sibling.as_deref(),
+                canonical_index: request
+                    .index_evidence
+                    .canonical
+                    .as_ref()
+                    .map(|evidence| (evidence.instance_id.as_str(), evidence.encoded.as_str())),
                 allow_older: request.allow_older,
                 replace_existing: request.replace_existing,
             },
@@ -730,6 +907,59 @@ pub async fn issue_recovery_code_with_key_on(
     .await
 }
 
+pub async fn configure_backup(
+    orch: &Orchestrator,
+    configuration: &Configuration,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<(), String> {
+    super::local_verification::admit_appearance(orch, appearance, None).await?;
+    verify_custody(
+        principal,
+        appearance,
+        SecretActPurpose::ConfigureBackup,
+        false,
+    )?;
+    secret_store_backup::record_configuration(orch, configuration, principal, appearance, None)
+        .await
+}
+
+pub async fn configure_backup_with_key(
+    orch: &Orchestrator,
+    configuration: &Configuration,
+    key: KeyApproval<'_>,
+) -> Result<(), String> {
+    let encoded = serde_json::to_vec(configuration).map_err(|error| error.to_string())?;
+    let act = KeyedAct::ConfigureBackup(&encoded);
+    let verified = key_acts::verify(
+        &orch.db.local,
+        key.scope,
+        key.presented,
+        &CeremonyContext::SecretStore(act.stored()),
+        &act.encoded(),
+        key.template,
+    )
+    .await?;
+    verify_custody(
+        &verified.principal,
+        &verified.appearance,
+        SecretActPurpose::ConfigureBackup,
+        true,
+    )?;
+    let result = secret_store_backup::record_configuration(
+        orch,
+        configuration,
+        &verified.principal,
+        &verified.appearance,
+        Some((key.scope, &verified.proof)),
+    )
+    .await;
+    if result.is_err() {
+        key_acts::abandon(&orch.db.local, key.scope, &verified.proof.ceremony_id).await;
+    }
+    result
+}
+
 pub async fn reset_with_key(orch: &Orchestrator, key: KeyApproval<'_>) -> Result<String, String> {
     reset_with_key_on(orch, secret_store::sealed()?, key).await
 }
@@ -800,6 +1030,8 @@ pub struct BackupSummary {
     pub configured: bool,
     pub last_success_at: Option<i64>,
     pub last_failure_at: Option<i64>,
+    pub destinations: Vec<secret_store_backup::DestinationSummary>,
+    pub error: Option<String>,
 }
 
 fn state_name(state: &StoreState) -> &'static str {
@@ -811,8 +1043,7 @@ fn state_name(state: &StoreState) -> &'static str {
     }
 }
 
-// WHY: OpenBao escrow and scheduled backup are not built yet, so both read as not configured.
-pub fn summary() -> EscrowSummary {
+pub async fn summary(orch: &Orchestrator) -> EscrowSummary {
     let store = secret_store::sealed().ok();
     let status = store.as_deref().and_then(ready_status);
     let confirmation = status
@@ -820,16 +1051,22 @@ pub fn summary() -> EscrowSummary {
         .map_or(RecoveryCodeConfirmation::Missing, |status| {
             cached_confirmation(status).unwrap_or(RecoveryCodeConfirmation::Pending)
         });
-    summary_from(store.as_deref(), status.as_ref(), confirmation)
+    summary_from(orch, store.as_deref(), status.as_ref(), confirmation).await
 }
 
-fn summary_from(
+async fn summary_from(
+    orch: &Orchestrator,
     store: Option<&SealedFileStore>,
     status: Option<&EscrowStatus>,
     confirmation: RecoveryCodeConfirmation,
 ) -> EscrowSummary {
     let state = store.map_or("starting", |store| state_name(&store.state()));
     let code = status.and_then(|status| status.recovery_code.as_ref());
+    let (destinations, error) =
+        match secret_store_backup::summaries(orch, state, code.is_some()).await {
+            Ok(destinations) => (destinations, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
     EscrowSummary {
         state,
         recovery_code: RecoveryCodeSummary {
@@ -842,9 +1079,19 @@ fn summary_from(
             last_verified_at: None,
         },
         backup: BackupSummary {
-            configured: false,
-            last_success_at: None,
-            last_failure_at: None,
+            configured: destinations
+                .iter()
+                .any(|row| row.policy.enabled && row.state != "needsApproval"),
+            last_success_at: destinations
+                .iter()
+                .filter_map(|row| row.last_success_at)
+                .max(),
+            last_failure_at: destinations
+                .iter()
+                .filter_map(|row| row.last_failure_at)
+                .max(),
+            destinations,
+            error,
         },
     }
 }
@@ -855,7 +1102,7 @@ pub async fn detail(orch: &Orchestrator) -> Result<Value, String> {
     let status = store.as_deref().and_then(ready_status);
     let confirmation =
         recovery_code_confirmation(&orch.db.local, status.as_ref().and_then(code_id)).await?;
-    let summary = summary_from(store.as_deref(), status.as_ref(), confirmation);
+    let summary = summary_from(orch, store.as_deref(), status.as_ref(), confirmation).await;
     let events = secret_store_events::list(&orch.db.local, 20)
         .await
         .map_err(|error| error.to_string())?;

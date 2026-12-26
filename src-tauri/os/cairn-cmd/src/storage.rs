@@ -267,6 +267,11 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
                     ]),
                 )
                 .await?;
+            for warning in answer["warnings"].as_array().into_iter().flatten() {
+                if let Some(warning) = warning.as_str() {
+                    eprintln!("Warning: {warning}");
+                }
+            }
             let snapshots = answer["snapshots"].as_array().cloned().unwrap_or_default();
             if snapshots.is_empty() {
                 println!("No committed snapshots.");

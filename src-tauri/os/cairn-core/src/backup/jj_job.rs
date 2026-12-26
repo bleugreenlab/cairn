@@ -1352,13 +1352,14 @@ impl BackupJob for JjJob {
         &self,
         ctx: &JobContext,
         subject: &str,
-        snapshot: &SnapshotId,
+        snapshot: &str,
     ) -> Result<String, String> {
+        let snapshot = SnapshotId::parse(snapshot)?;
         let scratch = ctx
             .staging_root()
             .join(format!("verify-jj-{subject}-{snapshot}"));
         remove_tree(&scratch);
-        let report = restore_into(ctx, subject, snapshot, &scratch, &scratch).await;
+        let report = restore_into(ctx, subject, &snapshot, &scratch, &scratch).await;
         remove_tree(&scratch);
         report.map(|report| format!("Verified (nothing kept): {report}"))
     }

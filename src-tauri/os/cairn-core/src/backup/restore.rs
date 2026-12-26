@@ -188,7 +188,7 @@ pub(crate) async fn subject_for(
     match stream {
         BackupStream::Db => Ok(DB_SUBJECT.into()),
         BackupStream::Jj => jj_subject(orch, project).await,
-        BackupStream::Secrets => Err("the secrets stream has no restore here yet".into()),
+        BackupStream::Secrets => Ok(super::secrets_job::SUBJECT_ID.into()),
     }
 }
 
@@ -287,6 +287,9 @@ impl Orchestrator {
         request: RestoreRequest,
         cause: StorageCause,
     ) -> Result<String, String> {
+        if request.stream == BackupStream::Secrets {
+            return Err(super::secrets_job::FILE_RESTORE_ONLY.into());
+        }
         let id = format!("restore-{}", uuid::Uuid::new_v4());
         let ctx = context(
             self,
@@ -317,6 +320,9 @@ impl Orchestrator {
         request: RestoreRequest,
         id: String,
     ) -> Result<String, String> {
+        if request.stream == BackupStream::Secrets {
+            return Err(super::secrets_job::FILE_RESTORE_ONLY.into());
+        }
         let snapshot = SnapshotId::parse(&request.snapshot)?;
         let subject = subject_for(self, request.stream, request.project.as_deref()).await?;
         let job = job_for(request.stream).ok_or("no job for that stream")?;
@@ -393,9 +399,12 @@ impl Orchestrator {
         snapshot: String,
         id: String,
     ) -> Result<String, String> {
-        let snapshot = SnapshotId::parse(&snapshot)?;
-        let subject = subject_for(self, stream, project.as_deref()).await?;
         let job = job_for(stream).ok_or("no job for that stream")?;
+        if let Err(error) = job.validate_snapshot(&ctx, &snapshot) {
+            ctx.finish().await;
+            return Err(error);
+        }
+        let subject = subject_for(self, stream, project.as_deref()).await?;
         record(
             self,
             RestoreStatus {

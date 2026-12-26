@@ -273,6 +273,24 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Releases a displayed code from the temporary scrub hold",
     ),
     fixed(
+        "secret_store_backup_describe",
+        OperatorCredential,
+        Evidence::Any,
+        "Describes the exact destination for a sealed backup approval",
+    ),
+    fixed(
+        "secret_store_configure_backup_key_prepare",
+        OperatorCredential,
+        Evidence::Any,
+        "Prepares a challenge; submitting the act still requires proof",
+    ),
+    fixed(
+        "secret_store_configure_backup",
+        LocalUserVerification,
+        Evidence::Any,
+        "Changes protection or approves an exact destination for sealed secret store backups",
+    ),
+    fixed(
         "secret_store_restore",
         LocalUserVerification,
         Evidence::Any,
@@ -1201,6 +1219,9 @@ pub fn local_verification_refusal(command: &str) -> String {
         "secret_store_issue_recovery_code" | "secret_store_issue_recovery_code_key_prepare" => {
             "Issuing a secret-store recovery code"
         }
+        "secret_store_configure_backup" | "secret_store_configure_backup_key_prepare" => {
+            "Configuring sealed secret store backups"
+        }
         "secret_store_reset" | "secret_store_reset_key_prepare" => "Resetting the secret store",
         "workspace_export" | "workspace_export_preflight" | "workspace_export_prepare" => {
             "Exporting workspace data"
@@ -1314,6 +1335,9 @@ mod tests {
             "write_channel_resource",
             "remote_client_enroll",
             "secret_store_restore",
+            "secret_store_configure_backup",
+            "secret_store_configure_backup_key_prepare",
+            "secret_store_backup_describe",
             "open_path",
             "workspace_reset",
             "workspace_reset_preflight",

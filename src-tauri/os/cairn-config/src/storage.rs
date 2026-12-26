@@ -106,6 +106,7 @@ pub struct BackupSettings {
     pub enabled: bool,
     pub db: DbBackupSettings,
     pub jj: JjBackupSettings,
+    pub secrets: SecretsBackupSettings,
     pub retention: BackupRetention,
     pub min_free_bytes: u64,
 }
@@ -119,6 +120,22 @@ pub struct DbBackupSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JjBackupSettings {
     pub interval: BackupInterval,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretsBackupSettings {
+    pub interval: BackupInterval,
+    pub keep: u32,
+}
+
+impl Default for SecretsBackupSettings {
+    fn default() -> Self {
+        Self {
+            interval: BackupInterval(24 * 60 * 60),
+            keep: 30,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -146,6 +163,7 @@ impl Default for BackupSettings {
             jj: JjBackupSettings {
                 interval: BackupInterval(6 * 60 * 60),
             },
+            secrets: SecretsBackupSettings::default(),
             retention: BackupRetention {
                 hourly: 24,
                 daily: 14,
@@ -225,10 +243,13 @@ fn parse_bytes(value: &serde_yaml::Value) -> Result<u64, String> {
 
 impl BackupSettings {
     pub fn validate(&self) -> Result<(), String> {
-        for interval in [self.db.interval, self.jj.interval] {
+        for interval in [self.db.interval, self.jj.interval, self.secrets.interval] {
             if interval.as_secs() < MIN_BACKUP_INTERVAL_SECS {
                 return Err("invalid storage.backup interval (minimum 1h)".into());
             }
+        }
+        if !(1..=365).contains(&self.secrets.keep) {
+            return Err("invalid storage.backup.secrets.keep (between 1 and 365)".into());
         }
         if !self.db.compact {
             return Err("invalid storage.backup.db.compact (only true is supported)".into());
@@ -284,6 +305,7 @@ struct RawDestination {
     enabled: Option<bool>,
     db: Option<RawDbBackup>,
     jj: Option<RawJjBackup>,
+    secrets: Option<RawSecretsBackup>,
     retention: Option<RawRetention>,
     min_free_bytes: Option<serde_yaml::Value>,
 }
@@ -311,6 +333,7 @@ impl RawDestination {
             enabled: self.enabled,
             db: self.db,
             jj: self.jj,
+            secrets: self.secrets,
             retention: self.retention,
             min_free_bytes: self.min_free_bytes,
         }
@@ -352,6 +375,7 @@ struct RawBackup {
     enabled: Option<bool>,
     db: Option<RawDbBackup>,
     jj: Option<RawJjBackup>,
+    secrets: Option<RawSecretsBackup>,
     retention: Option<RawRetention>,
     min_free_bytes: Option<serde_yaml::Value>,
 }
@@ -366,6 +390,13 @@ struct RawDbBackup {
 struct RawJjBackup {
     interval: Option<String>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSecretsBackup {
+    interval: Option<String>,
+    keep: Option<u32>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRetention {
@@ -390,6 +421,14 @@ impl RawBackup {
         }
         if let Some(interval) = self.jj.and_then(|jj| jj.interval) {
             settings.jj.interval = BackupInterval::parse(&interval)?;
+        }
+        if let Some(secrets) = self.secrets {
+            if let Some(interval) = secrets.interval {
+                settings.secrets.interval = BackupInterval::parse(&interval)?;
+            }
+            if let Some(keep) = secrets.keep {
+                settings.secrets.keep = keep;
+            }
         }
         if let Some(retention) = self.retention {
             let current = settings.retention;
@@ -1023,6 +1062,7 @@ pub fn backup_wire_value(backup: &BackupSettings) -> serde_json::Value {
         "enabled": backup.enabled,
         "db": backup.db,
         "jj": backup.jj,
+        "secrets": backup.secrets,
         "retention": backup.retention,
         "minFreeBytes": backup.min_free_bytes.to_string(),
     })
@@ -1118,10 +1158,12 @@ pub fn backup_descriptor(backup: &BackupSettings) -> String {
         minimum,
     } = backup.retention;
     format!(
-        "enabled={} interval=db:{}/jj:{} retention={hourly}/{daily}/{weekly}/{minimum} minFree={}",
+        "enabled={} interval=db:{}/jj:{}/secrets:{} retention={hourly}/{daily}/{weekly}/{minimum} secretsKeep={} minFree={}",
         backup.enabled,
         backup.db.interval.as_secs(),
         backup.jj.interval.as_secs(),
+        backup.secrets.interval.as_secs(),
+        backup.secrets.keep,
         backup.min_free_bytes,
     )
 }
@@ -1191,10 +1233,21 @@ pub fn schedule_reductions(was: &BackupSettings, next: &BackupSettings) -> Vec<S
     for (name, old, new) in [
         ("database", was.db.interval, next.db.interval),
         ("jj stores", was.jj.interval, next.jj.interval),
+        (
+            "sealed secret store",
+            was.secrets.interval,
+            next.secrets.interval,
+        ),
     ] {
         if new > old {
             out.push(format!("{name} every {new}, was {old}"));
         }
+    }
+    if next.secrets.keep < was.secrets.keep {
+        out.push(format!(
+            "keep {} sealed secret store backups, was {}",
+            next.secrets.keep, was.secrets.keep
+        ));
     }
     if next.min_free_bytes > was.min_free_bytes {
         out.push(format!(
@@ -1901,6 +1954,21 @@ mod tests {
                 with(&|v| v["jj"]["interval"] = json!("7h")),
             ),
             (
+                "sealed backup interval lengthened",
+                true,
+                with(&|v| v["secrets"]["interval"] = json!("2d")),
+            ),
+            (
+                "sealed backup retention lowered",
+                true,
+                with(&|v| v["secrets"]["keep"] = json!(29)),
+            ),
+            (
+                "sealed backup retention raised",
+                false,
+                with(&|v| v["secrets"]["keep"] = json!(31)),
+            ),
+            (
                 "minFree raised",
                 true,
                 with(&|v| v["minFreeBytes"] = json!("4TiB")),
@@ -1961,7 +2029,7 @@ mod tests {
         assert!(backup_edit(&saved(Some(json!({"backend": {}}))), &base).raises);
         assert_eq!(
             backup_descriptor(&base),
-            "enabled=true interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240"
+            "enabled=true interval=db:86400/jj:21600/secrets:86400 retention=24/14/8/2 secretsKeep=30 minFree=10737418240"
         );
     }
 

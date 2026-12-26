@@ -1,17 +1,22 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cairn_config::storage::BackupDestination;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::storage::backups::{
     self as records, BackupOutcome, BackupRun, BackupStream, BackupTrigger, RunFinish,
 };
 
+use super::secrets_job::{self, CONSENT_REQUIRED};
 use super::{
     jobs, kill_switch_allows, kill_switch_refusal, now_ms, wipe_shared_state, wipe_staging,
     BackupJob, JobContext, Subject, DB_SUBJECT, KILL_SWITCH_ENV,
 };
+use crate::notifications::{ExpectedRelease, Hold, HoldSource};
 use crate::orchestrator::Orchestrator;
 use crate::security::broker::slot::storage_use::StorageCause;
+use crate::security::secret_store_backup::has_consent;
 use cairn_common::authorization::StorageUsePurpose;
 
 const FIRST_TICK: Duration = Duration::from_secs(10 * 60);
@@ -20,6 +25,118 @@ const BACKOFF_BASE: Duration = Duration::from_secs(15 * 60);
 
 const SETTLED: &[BackupOutcome] = &[BackupOutcome::Ok, BackupOutcome::Skipped];
 const FAILED: &[BackupOutcome] = &[BackupOutcome::Failed, BackupOutcome::Interrupted];
+const SECRETS_HOLD_SOURCE: &str = "secret_store_backup";
+const SECRETS_FAILURE_THRESHOLD: i64 = 3;
+
+async fn secrets_failure_streak(
+    db: &LocalDb,
+    destination: &str,
+) -> cairn_db::storage::DbResult<Option<i64>> {
+    let subject = secrets_job::SUBJECT_ID;
+    let settled =
+        records::latest_run(db, destination, BackupStream::Secrets, subject, SETTLED).await?;
+    let (since, id) = settled.map_or((i64::MIN, i64::MIN), |run| (run.started_at, run.id));
+    db.query_opt(
+        "SELECT started_at FROM backup_runs WHERE destination = ?1 AND stream = 'secrets' \
+         AND subject = ?2 AND outcome = 'failed' AND (started_at, id) > (?3, ?4) \
+         ORDER BY started_at DESC, id DESC LIMIT 1 OFFSET ?5",
+        (
+            destination.to_string(),
+            subject.to_string(),
+            since,
+            id,
+            SECRETS_FAILURE_THRESHOLD - 1,
+        ),
+        |row| row.i64(0),
+    )
+    .await
+}
+
+#[derive(Default)]
+pub(super) struct SecretsHolds {
+    refresh: tokio::sync::Mutex<()>,
+    holds: Mutex<BTreeMap<String, Hold>>,
+}
+
+impl HoldSource for SecretsHolds {
+    fn name(&self) -> &'static str {
+        SECRETS_HOLD_SOURCE
+    }
+
+    fn holds(&self, _project_id: &str) -> Vec<Hold> {
+        self.holds.lock().unwrap().values().cloned().collect()
+    }
+}
+
+impl SecretsHolds {
+    async fn refresh(&self, orch: &Orchestrator, id: &str) {
+        let _refresh = self.refresh.lock().await;
+        let Ok(config) = super::in_force(orch) else {
+            return;
+        };
+        let destination = config.resolve(Some(id)).ok();
+        let mut open = None;
+        if let Some(destination) = destination {
+            if matches!(has_consent(orch, destination).await, Ok(true)) {
+                let Ok(streak) = secrets_failure_streak(&orch.db.local, id).await else {
+                    return;
+                };
+                open = streak.map(|start| (destination, start.div_euclid(1_000)));
+            }
+        }
+        let changed = {
+            let mut holds = self.holds.lock().unwrap();
+            if let Some((destination, opened_at)) = open {
+                let opened_at = holds.get(id).map_or(opened_at, |hold| hold.opened_at);
+                let hold = Hold {
+                    id: format!("{SECRETS_HOLD_SOURCE}:{id}"),
+                    project_id: None,
+                    reason: format!("At least three sealed secret store backups to {} have failed without a successful backup in between.", destination.label),
+                    expected_release: Some(ExpectedRelease::Text(
+                        "After a sealed backup to this destination succeeds.".into(),
+                    )),
+                    override_label: None,
+                    source_uri: None,
+                    opened_at,
+                    released_at: None,
+                };
+                if holds.get(id) == Some(&hold) {
+                    false
+                } else {
+                    holds.insert(id.to_string(), hold);
+                    true
+                }
+            } else {
+                holds.remove(id).is_some()
+            }
+        };
+        if changed {
+            orch.announce_holds_changed();
+        }
+    }
+
+    async fn load(&self, orch: &Orchestrator) {
+        let Ok(config) = super::in_force(orch) else {
+            return;
+        };
+        for destination in config.destinations {
+            self.refresh(orch, &destination.id).await;
+        }
+    }
+
+    async fn refresh_open(&self, orch: &Orchestrator) {
+        let ids = self
+            .holds
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.refresh(orch, &id).await;
+        }
+    }
+}
 
 pub(crate) fn next_due_ms(
     interval: Duration,
@@ -94,13 +211,45 @@ async fn subjects_without_context(
             label: DB_SUBJECT.into(),
         }]),
         BackupStream::Jj => super::jj_job::project_subjects(&orch.db.local, &orch.config_dir).await,
-        BackupStream::Secrets => Ok(Vec::new()),
+        BackupStream::Secrets => Ok(vec![secrets_job::subject()]),
     }
 }
 
+#[derive(Clone, Copy)]
 enum Selection<'a> {
-    Due,
+    Scheduled { nudged: bool },
     Requested(&'a ManualRequest),
+}
+
+impl Selection<'_> {
+    fn wants_stream(self, stream: BackupStream) -> bool {
+        match self {
+            Self::Scheduled { nudged } => !nudged || stream == BackupStream::Secrets,
+            Self::Requested(request) => request.stream.is_none_or(|wanted| wanted == stream),
+        }
+    }
+
+    async fn wants_subject(
+        self,
+        orch: &Orchestrator,
+        destination: &BackupDestination,
+        job: &dyn BackupJob,
+        subject: &Subject,
+    ) -> bool {
+        match self {
+            Self::Scheduled { nudged } => {
+                nudged || is_due(orch, destination, job, &subject.id).await
+            }
+            Self::Requested(request) => request.wants(job.stream(), subject),
+        }
+    }
+
+    fn trigger(self) -> BackupTrigger {
+        match self {
+            Self::Scheduled { .. } => BackupTrigger::Schedule,
+            Self::Requested(_) => BackupTrigger::Manual,
+        }
+    }
 }
 
 impl ManualRequest {
@@ -114,43 +263,109 @@ impl ManualRequest {
     }
 }
 
+async fn record_failure(
+    orch: &Orchestrator,
+    destination: &BackupDestination,
+    job: &dyn BackupJob,
+    subject: &Subject,
+    trigger: BackupTrigger,
+    error: &str,
+) -> Option<i64> {
+    let id = super::records::start_run(orch, &destination.id, job.stream(), &subject.id, trigger)
+        .await
+        .ok()?;
+    let mut finish = RunFinish::new(BackupOutcome::Failed);
+    finish.detail = Some(error.to_string());
+    if let Err(error) = super::records::finish_run(orch, id, &finish).await {
+        log::warn!("backup: could not record pass {id}'s end: {error}");
+    } else if job.stream() == BackupStream::Secrets {
+        orch.backups
+            .secrets_holds
+            .refresh(orch, &destination.id)
+            .await;
+    }
+    Some(id)
+}
+
+async fn eligible_jobs(
+    orch: &Orchestrator,
+    destination: &BackupDestination,
+    selection: Selection<'_>,
+) -> (Vec<Arc<dyn BackupJob>>, Vec<i64>) {
+    let mut eligible = Vec::new();
+    let mut refused = Vec::new();
+    for job in jobs() {
+        if !selection.wants_stream(job.stream()) {
+            continue;
+        }
+        if job.stream() != BackupStream::Secrets {
+            if destination.schedule.enabled
+                || matches!(selection, Selection::Requested(request)
+                    if request.destination.as_deref() == Some(destination.id.as_str()))
+            {
+                eligible.push(job);
+            }
+            continue;
+        }
+        let consent = has_consent(orch, destination).await;
+        if matches!(consent, Ok(false)) {
+            continue;
+        }
+        let subject = secrets_job::subject();
+        if !selection
+            .wants_subject(orch, destination, job.as_ref(), &subject)
+            .await
+        {
+            continue;
+        }
+        match consent {
+            Ok(true) => eligible.push(job),
+            Ok(false) => {}
+            Err(error) => refused.extend(
+                record_failure(
+                    orch,
+                    destination,
+                    job.as_ref(),
+                    &subject,
+                    selection.trigger(),
+                    &error,
+                )
+                .await,
+            ),
+        }
+    }
+    (eligible, refused)
+}
+
 async fn record_unreachable(
     orch: &Orchestrator,
     destination: &BackupDestination,
+    jobs: &[Arc<dyn BackupJob>],
     error: &str,
-    trigger: BackupTrigger,
     selection: Selection<'_>,
 ) -> Vec<i64> {
     let mut ids = Vec::new();
-    for job in jobs() {
+    for job in jobs {
         let Ok(subjects) = subjects_without_context(orch, job.stream()).await else {
             continue;
         };
         for subject in subjects {
-            let selected = match &selection {
-                Selection::Due => is_due(orch, destination, job.as_ref(), &subject.id).await,
-                Selection::Requested(request) => request.wants(job.stream(), &subject),
-            };
-            if !selected {
-                continue;
+            if selection
+                .wants_subject(orch, destination, job.as_ref(), &subject)
+                .await
+            {
+                ids.extend(
+                    record_failure(
+                        orch,
+                        destination,
+                        job.as_ref(),
+                        &subject,
+                        selection.trigger(),
+                        error,
+                    )
+                    .await,
+                );
             }
-            let Ok(id) = super::records::start_run(
-                orch,
-                &destination.id,
-                job.stream(),
-                &subject.id,
-                trigger,
-            )
-            .await
-            else {
-                continue;
-            };
-            let mut finish = RunFinish::new(BackupOutcome::Failed);
-            finish.detail = Some(error.to_string());
-            if let Err(error) = super::records::finish_run(orch, id, &finish).await {
-                log::warn!("backup: could not record pass {id}'s end: {error}");
-            }
-            ids.push(id);
         }
     }
     log::warn!(
@@ -166,6 +381,7 @@ impl Orchestrator {
         let _ = self.backups.allowed.set(allowed);
         let _ = self.backups.shutdown.set(shutdown.clone());
         if allowed {
+            self.register_hold_source(self.backups.secrets_holds.clone());
             log::info!("backup: scheduler on, first tick in {FIRST_TICK:?}, then every {TICK:?}");
         } else {
             log::info!("backup: off ({KILL_SWITCH_ENV} in the environment); the scheduler idles");
@@ -193,41 +409,52 @@ async fn run(orch: Orchestrator, mut shutdown: tokio::sync::watch::Receiver<bool
         wipe_staging(parent);
     }
 
+    if allowed {
+        orch.backups.secrets_holds.load(&orch).await;
+    }
+
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + FIRST_TICK, TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut nudge: Option<tokio::task::JoinHandle<()>> = None;
     loop {
-        tokio::select! {
+        let nudged = tokio::select! {
             _ = shutdown.changed() => return,
-            _ = ticks.tick() => {}
-        }
+            _ = ticks.tick() => false,
+            _ = orch.backups.secrets_nudge.notified(), if nudge.is_none() => true,
+            _ = async { if let Some(running) = nudge.as_mut() { let _ = running.await; } }, if nudge.is_some() => {
+                nudge = None;
+                continue;
+            }
+        };
         if !allowed || *shutdown.borrow() {
             continue;
         }
-        gated_tick(&orch.quiesce, tick(&orch, &shutdown)).await;
+        let running = gated_tick(&orch.quiesce, tick(&orch, &shutdown, nudged)).await;
+        if nudged {
+            nudge = running;
+        }
     }
 }
 
 pub(crate) async fn gated_tick(
     gate: &std::sync::Arc<crate::teardown::QuiesceGate>,
     tick: impl std::future::Future<Output = Vec<tokio::task::JoinHandle<()>>>,
-) -> bool {
-    let Some(pass) = gate.admit() else {
-        return false;
-    };
+) -> Option<tokio::task::JoinHandle<()>> {
+    let pass = gate.admit()?;
     let passes = tick.await;
-    cairn_common::task::spawn(async move {
+    Some(cairn_common::task::spawn(async move {
         for running in passes {
             let _ = running.await;
         }
         drop(pass);
-    });
-    true
+    }))
 }
 
 #[doc(hidden)]
 pub async fn tick(
     orch: &Orchestrator,
     shutdown: &tokio::sync::watch::Receiver<bool>,
+    nudged: bool,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let in_force = match super::in_force(orch) {
         Ok(in_force) => in_force,
@@ -236,32 +463,42 @@ pub async fn tick(
             return Vec::new();
         }
     };
+    orch.backups.secrets_holds.refresh_open(orch).await;
     let mut started = Vec::new();
-    for destination in in_force
-        .destinations
-        .iter()
-        .filter(|destination| destination.schedule.enabled)
-    {
-        let Ok(permit) = orch
-            .backups
-            .destination_permit(&destination.id)
-            .try_acquire_owned()
-        else {
-            log::info!(
-                "backup: {} is still running its last tick; skipped this one",
-                destination.id
-            );
+    for destination in &in_force.destinations {
+        if nudged && matches!(has_consent(orch, destination).await, Ok(false)) {
+            continue;
+        }
+        let permit = orch.backups.destination_permit(&destination.id);
+        let acquired = if nudged {
+            None
+        } else if let Ok(acquired) = permit.clone().try_acquire_owned() {
+            Some(acquired)
+        } else {
             continue;
         };
-        let (orch, destination, others, shutdown) = (
+        let (orch, destination, others, mut shutdown) = (
             orch.clone(),
             destination.clone(),
             in_force.destinations.clone(),
             shutdown.clone(),
         );
         started.push(cairn_common::task::spawn(async move {
-            let _permit = permit;
-            run_destination(&orch, &destination, &others, &shutdown).await;
+            if *shutdown.borrow() {
+                return;
+            }
+            let _permit = match acquired {
+                Some(acquired) => acquired,
+                None => tokio::select! {
+                    _ = shutdown.changed() => return,
+                    acquired = permit.acquire_owned() => {
+                        acquired.expect("a destination permit is never closed")
+                    }
+                },
+            };
+            if !*shutdown.borrow() {
+                run_destination(&orch, &destination, &others, &shutdown, nudged).await;
+            }
         }));
     }
     started
@@ -272,7 +509,13 @@ async fn run_destination(
     destination: &BackupDestination,
     others: &[BackupDestination],
     shutdown: &tokio::sync::watch::Receiver<bool>,
+    nudged: bool,
 ) {
+    let selection = Selection::Scheduled { nudged };
+    let (jobs, _) = eligible_jobs(orch, destination, selection).await;
+    if jobs.is_empty() {
+        return;
+    }
     let cause = StorageCause::orchestrator(&orch.anon_device_manager.device_id());
     let ctx = match JobContext::for_destination(
         orch,
@@ -286,23 +529,21 @@ async fn run_destination(
     {
         Ok(ctx) => Arc::new(ctx),
         Err(error) => {
-            record_unreachable(
-                orch,
-                destination,
-                &error,
-                BackupTrigger::Schedule,
-                Selection::Due,
-            )
-            .await;
+            record_unreachable(orch, destination, &jobs, &error, selection).await;
             return;
         }
     };
-    run_due(&ctx, shutdown).await;
+    run_due(&ctx, jobs, shutdown, selection).await;
     ctx.finish().await;
 }
 
-pub(crate) async fn run_due(ctx: &Arc<JobContext>, shutdown: &tokio::sync::watch::Receiver<bool>) {
-    for job in jobs() {
+async fn run_due(
+    ctx: &Arc<JobContext>,
+    jobs: Vec<Arc<dyn BackupJob>>,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    selection: Selection<'_>,
+) {
+    for job in jobs {
         let subjects = match job.subjects(ctx).await {
             Ok(subjects) => subjects,
             Err(error) => {
@@ -314,7 +555,10 @@ pub(crate) async fn run_due(ctx: &Arc<JobContext>, shutdown: &tokio::sync::watch
             if *shutdown.borrow() {
                 return;
             }
-            if is_due(&ctx.orch, &ctx.destination, job.as_ref(), &subject.id).await {
+            if selection
+                .wants_subject(&ctx.orch, &ctx.destination, job.as_ref(), &subject)
+                .await
+            {
                 run_pass(ctx, job.clone(), subject, BackupTrigger::Schedule, None).await;
             }
         }
@@ -385,6 +629,13 @@ pub async fn run_pass(
         Ok(()) if stream == BackupStream::Db && finish.outcome == BackupOutcome::Ok => {
             ctx.orch.backups.mark_db_committed(&destination, &ctx.db);
         }
+        Ok(()) if stream == BackupStream::Secrets => {
+            ctx.orch
+                .backups
+                .secrets_holds
+                .refresh(&ctx.orch, &destination)
+                .await;
+        }
         Ok(()) => {}
         Err(error) => log::warn!("backup: could not record pass {id}'s end: {error}"),
     }
@@ -422,12 +673,7 @@ pub async fn trigger_manual(
     let in_force = super::in_force(orch)?;
     let chosen: Vec<BackupDestination> = match &request.destination {
         Some(id) => vec![in_force.resolve(Some(id))?.clone()],
-        None => in_force
-            .destinations
-            .iter()
-            .filter(|destination| destination.schedule.enabled)
-            .cloned()
-            .collect(),
+        None => in_force.destinations.clone(),
     };
     if chosen.is_empty() {
         return Err(
@@ -439,6 +685,27 @@ pub async fn trigger_manual(
     let queued = futures_util::future::join_all(chosen.iter().map(|destination| {
         let (request, cause, others) = (&request, cause.clone(), &in_force.destinations);
         async move {
+            let selection = Selection::Requested(request);
+            let (jobs, mut ids) = eligible_jobs(orch, destination, selection).await;
+            if jobs.is_empty() {
+                return if ids.is_empty() {
+                    if request.destination.is_some() {
+                        Err(format!(
+                            "{}: {}",
+                            destination.id,
+                            if request.stream == Some(BackupStream::Secrets) {
+                                CONSENT_REQUIRED
+                            } else {
+                                "No requested backup stream is enabled."
+                            }
+                        ))
+                    } else {
+                        Ok(Vec::new())
+                    }
+                } else {
+                    Ok(ids)
+                };
+            }
             let opened = JobContext::for_destination(
                 orch,
                 destination,
@@ -448,26 +715,24 @@ pub async fn trigger_manual(
                 cause,
             )
             .await;
-            match opened {
-                Ok(ctx) => trigger_with(Arc::new(ctx), request.clone())
-                    .await
-                    .map_err(|error| format!("{}: {error}", destination.id)),
+            let queued = match opened {
+                Ok(ctx) => trigger_with(Arc::new(ctx), jobs, request).await,
                 Err(error) => {
-                    let recorded = record_unreachable(
-                        orch,
-                        destination,
-                        &error,
-                        BackupTrigger::Manual,
-                        Selection::Requested(request),
-                    )
-                    .await;
+                    let recorded =
+                        record_unreachable(orch, destination, &jobs, &error, selection).await;
                     if recorded.is_empty() {
-                        Err(format!("{}: {error}", destination.id))
+                        Err(error)
                     } else {
                         Ok(recorded)
                     }
                 }
+            };
+            match queued {
+                Ok(more) => ids.extend(more),
+                Err(error) if ids.is_empty() => return Err(format!("{}: {error}", destination.id)),
+                Err(error) => log::warn!("backup: {}: {error}", destination.id),
             }
+            Ok(ids)
         }
     }))
     .await;
@@ -480,20 +745,25 @@ pub async fn trigger_manual(
         }
     }
     if ids.is_empty() {
+        if refusals.is_empty() {
+            return Err(if request.stream == Some(BackupStream::Secrets) {
+                "No destination is approved for sealed secret store backups. Approve one in Settings → Secret store."
+            } else {
+                "No matching backup stream is enabled."
+            }.into());
+        }
         return Err(refusals.join("; "));
     }
     Ok(ids)
 }
 
-pub(crate) async fn trigger_with(
+async fn trigger_with(
     ctx: Arc<JobContext>,
-    request: ManualRequest,
+    jobs: Vec<Arc<dyn BackupJob>>,
+    request: &ManualRequest,
 ) -> Result<Vec<i64>, String> {
     let mut planned = Vec::new();
-    for job in jobs() {
-        if request.stream.is_some_and(|stream| stream != job.stream()) {
-            continue;
-        }
+    for job in jobs {
         for subject in job.subjects(&ctx).await? {
             if !request.wants(job.stream(), &subject) {
                 continue;
@@ -532,6 +802,49 @@ pub(crate) async fn trigger_with(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_sealed_hold_requires_three_actual_failures_after_the_last_verified_run() {
+        let db = cairn_core_base::storage::migrated_test_db("sealed-backup-hold").await;
+        let record = |destination: &'static str, outcome| {
+            let db = &db;
+            async move {
+                let id = records::start_run(
+                    db,
+                    destination,
+                    BackupStream::Secrets,
+                    secrets_job::SUBJECT_ID,
+                    BackupTrigger::Manual,
+                    1_000,
+                )
+                .await
+                .unwrap();
+                records::finish_run(db, id, &RunFinish::new(outcome), 2_000)
+                    .await
+                    .unwrap();
+            }
+        };
+        record("sealed", BackupOutcome::Failed).await;
+        record("sealed", BackupOutcome::Failed).await;
+        record("sealed", BackupOutcome::Interrupted).await;
+        record("elsewhere", BackupOutcome::Failed).await;
+        assert_eq!(secrets_failure_streak(&db, "sealed").await.unwrap(), None);
+
+        record("sealed", BackupOutcome::Failed).await;
+        assert_eq!(
+            secrets_failure_streak(&db, "sealed").await.unwrap(),
+            Some(1_000)
+        );
+        record("sealed", BackupOutcome::Skipped).await;
+        assert_eq!(secrets_failure_streak(&db, "sealed").await.unwrap(), None);
+        record("sealed", BackupOutcome::Failed).await;
+        record("sealed", BackupOutcome::Failed).await;
+        record("sealed", BackupOutcome::Failed).await;
+        assert_eq!(
+            secrets_failure_streak(&db, "sealed").await.unwrap(),
+            Some(1_000)
+        );
+    }
+
     fn run(started_at: i64, outcome: BackupOutcome) -> BackupRun {
         BackupRun {
             id: 1,
@@ -568,12 +881,12 @@ mod tests {
         };
         let guard = gate.close().unwrap();
         let (_release, hold) = tokio::sync::oneshot::channel();
-        assert!(!gated_tick(&gate, pass(ran.clone(), hold)).await);
+        assert!(gated_tick(&gate, pass(ran.clone(), hold)).await.is_none());
         assert_eq!(ran.load(Ordering::SeqCst), 0);
         drop(guard);
 
         let (release, hold) = tokio::sync::oneshot::channel();
-        assert!(gated_tick(&gate, pass(ran.clone(), hold)).await);
+        assert!(gated_tick(&gate, pass(ran.clone(), hold)).await.is_some());
         assert_eq!(ran.load(Ordering::SeqCst), 1);
         let _closing = gate.close().unwrap();
         assert!(!gate.drain(Duration::from_millis(50)).await);

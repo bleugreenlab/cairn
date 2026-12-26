@@ -86,6 +86,32 @@ fn from_json<T: serde::de::DeserializeOwned>(what: &str, json: &str) -> DbResult
         .map_err(|e| DbError::internal(format!("unreadable escrow act {what}: {e}")))
 }
 
+const INSERT: &str = "INSERT INTO secret_store_escrow_events \
+    (id,act,outcome,principal_json,appearance_json,detail_json,at) \
+    VALUES (?1,?2,?3,?4,?5,?6,?7)";
+
+type EventParams = (
+    String,
+    &'static str,
+    &'static str,
+    String,
+    String,
+    String,
+    i64,
+);
+
+fn event_params(event: &EscrowEvent) -> DbResult<EventParams> {
+    Ok((
+        event.id.clone(),
+        event.act.as_str(),
+        event.act.outcome(),
+        to_json(&event.principal)?,
+        to_json(&event.appearance)?,
+        to_json(&event.detail)?,
+        event.at,
+    ))
+}
+
 pub async fn record(
     db: &LocalDb,
     act: EscrowAct,
@@ -103,22 +129,78 @@ pub async fn record(
         detail: detail.clone(),
         at,
     };
-    db.execute(
-        "INSERT INTO secret_store_escrow_events \
-         (id,act,outcome,principal_json,appearance_json,detail_json,at) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        (
-            event.id.clone(),
-            act.as_str(),
-            act.outcome(),
-            to_json(principal)?,
-            to_json(appearance)?,
-            to_json(detail)?,
-            at,
-        ),
-    )
-    .await?;
+    db.execute(INSERT, event_params(&event)?).await?;
     Ok(event)
+}
+
+pub async fn record_backup_configuration(
+    db: &LocalDb,
+    destination_id: &str,
+    previous_event_id: Option<&str>,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    detail: Value,
+    approval: Option<(
+        &super::security_keys::SecurityKeyScope,
+        &super::security_key_ceremonies::KeyProof,
+    )>,
+) -> DbResult<()> {
+    use super::security_key_ceremonies::{consume_for_proof_conn, CeremonyContext, SecretStoreAct};
+
+    attribution(principal, appearance)?;
+    let params = event_params(&EscrowEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        act: EscrowAct::BackupConfigured,
+        principal: principal.clone(),
+        appearance: appearance.clone(),
+        detail,
+        at: chrono::Utc::now().timestamp(),
+    })?;
+    let destination_id = destination_id.to_owned();
+    let previous_event_id = previous_event_id.map(str::to_owned);
+    let approval = approval.map(|(scope, proof)| (scope.clone(), proof.clone()));
+    db.exclusive(move |conn| {
+        let (destination_id, previous_event_id, approval, params) = (
+            destination_id.clone(),
+            previous_event_id.clone(),
+            approval.clone(),
+            params.clone(),
+        );
+        Box::pin(async move {
+            let latest = {
+                let mut rows = conn
+                    .query(
+                        "SELECT id FROM secret_store_escrow_events WHERE act = 'backup_configured' \
+                         AND json_extract(detail_json, '$.destinationId') = ?1 ORDER BY rowid DESC LIMIT 1",
+                        (destination_id,),
+                    )
+                    .await?;
+                rows.next().await?.map(|row| row.text(0)).transpose()?
+            };
+            if latest != previous_event_id {
+                return Err(DbError::internal(
+                    "Sealed backup settings changed. Refresh and try again.",
+                ));
+            }
+            if let Some((scope, proof)) = approval {
+                let expected = CeremonyContext::SecretStore(SecretStoreAct::ConfigureBackup);
+                let ceremony = consume_for_proof_conn(
+                    conn,
+                    &scope,
+                    &proof,
+                    expected.purpose(),
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .await?;
+                if ceremony.context != expected {
+                    return Err(DbError::internal("the approval was issued for another act"));
+                }
+            }
+            conn.execute(INSERT, params).await?;
+            Ok(())
+        })
+    })
+    .await
 }
 
 fn event(row: &crate::turso::Row) -> DbResult<EscrowEvent> {
@@ -184,11 +266,26 @@ pub async fn recovery_code_events(db: &LocalDb, code_id: &str) -> DbResult<Recov
     Ok(recovery)
 }
 
+pub async fn latest_backup_configuration(
+    db: &LocalDb,
+    destination_id: &str,
+) -> DbResult<Option<EscrowEvent>> {
+    db.query_opt(
+        "SELECT id,act,principal_json,appearance_json,detail_json,at \
+             FROM secret_store_escrow_events WHERE act = 'backup_configured' \
+             AND json_extract(detail_json, '$.destinationId') = ?1 ORDER BY rowid DESC LIMIT 1",
+        (destination_id.to_string(),),
+        event,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use cairn_common::identity::{
-        Address, AppearanceEvidence, AppearanceTransport, ProofAlgorithm, VerificationMethod,
-        VerificationRecord, VerificationStatus, VerificationStrength,
+        Address, AppearanceEvidence, AppearanceTransport, CredentialRef, ProofAlgorithm,
+        VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
+        DEVICE_OWNER_AUTHENTICATION_ISSUER,
     };
     use serde_json::json;
 
@@ -371,6 +468,96 @@ mod tests {
         assert_eq!(
             recovery_code_events(&db, "missing").await.unwrap(),
             RecoveryCodeEvents::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_consent_is_destination_scoped_and_uses_the_last_act() {
+        let db = crate::storage::migrated_test_db("backup-enrollment").await;
+        let principal = PrincipalRef::Machine {
+            device_id: "test-device".into(),
+        };
+        let verification = VerificationRecord::new(
+            VerificationMethod::DeviceOwnerAuthentication,
+            VerificationStatus::Verified,
+            Some(DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
+            None,
+            None,
+            Some(CredentialRef::new("desktop_operator_credential").unwrap()),
+            VerificationStrength::new("local_shared_secret").unwrap(),
+            1_000,
+            Vec::new(),
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::AuthenticatedDesktop,
+            Address::Desktop {
+                device_id: "test-device".into(),
+            },
+            verification,
+            1_000,
+            None,
+        )
+        .unwrap();
+        let appearance =
+            AppearanceSnapshot::new(principal.clone(), evidence, Vec::new(), None).unwrap();
+
+        let set = async |id: &str, enabled: bool| {
+            record(
+                &db,
+                EscrowAct::BackupConfigured,
+                &principal,
+                &appearance,
+                &serde_json::json!({
+                    "destinationId": id,
+                    "target": "directory path=%2Fbackup",
+                    "enabled": enabled
+                }),
+                1,
+            )
+            .await
+            .unwrap()
+        };
+        let approved = set("nas", true).await;
+        let off = serde_json::json!({
+            "destinationId": "nas",
+            "target": "directory path=%2Fbackup",
+            "enabled": false,
+        });
+        let revoke = || {
+            record_backup_configuration(
+                &db,
+                "nas",
+                Some(&approved.id),
+                &principal,
+                &appearance,
+                off.clone(),
+                None,
+            )
+        };
+        let (left, right) = tokio::join!(revoke(), revoke());
+        let err = match (left, right) {
+            (Ok(()), Err(err)) | (Err(err), Ok(())) => err,
+            other => panic!("only one update may consume the predecessor: {other:?}"),
+        };
+        assert!(err.to_string().contains("settings changed"));
+        let revoked = latest_backup_configuration(&db, "nas")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(revoked.detail, off);
+        let offsite = set("offsite", true).await;
+        assert_eq!(
+            latest_backup_configuration(&db, "nas").await.unwrap(),
+            Some(revoked)
+        );
+        assert_eq!(
+            latest_backup_configuration(&db, "offsite").await.unwrap(),
+            Some(offsite)
+        );
+        assert_eq!(
+            latest_backup_configuration(&db, "unknown").await.unwrap(),
+            None
         );
     }
 }

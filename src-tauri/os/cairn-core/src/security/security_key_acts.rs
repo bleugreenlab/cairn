@@ -73,7 +73,9 @@ pub const SECRET_ACT_ENCODING_VERSION: u32 = 1;
 const SLOT_SUPPLY_DOMAIN_V1: &[u8] = b"cairn.secret_slot.supply.security_key.v1\0";
 const RECOVERY_CODE_DOMAIN_V1: &[u8] = b"cairn.secret_store.issue_recovery_code.security_key.v1\0";
 const RESET_DOMAIN_V1: &[u8] = b"cairn.secret_store.reset.security_key.v1\0";
-const RESTORE_DOMAIN_V1: &[u8] = b"cairn.secret_store.restore.security_key.v1\0";
+const BACKUP_CONFIGURATION_DOMAIN_V1: &[u8] =
+    b"cairn.secret_store.configure_backup.security_key.v1\0";
+const RESTORE_DOMAIN_V2: &[u8] = b"cairn.secret_store.restore.security_key.v2\0";
 const COMMITMENT_DOMAIN_V1: &[u8] = b"cairn.security_key.secret_commitment.v1\0";
 
 #[doc(hidden)]
@@ -94,10 +96,13 @@ pub enum SecretAct<'a> {
         replacing_code_id: Option<&'a str>,
     },
     Reset,
+    ConfigureBackup(&'a [u8]),
     Restore {
         backup: &'a [u8],
         code: &'a str,
         file_name: Option<&'a str>,
+        sibling_index: Option<&'a str>,
+        canonical_index: Option<(&'a str, &'a str)>,
         allow_older: bool,
         replace_existing: bool,
     },
@@ -140,7 +145,8 @@ impl SecretAct<'_> {
             Self::SlotSupply { .. } => SLOT_SUPPLY_DOMAIN_V1,
             Self::IssueRecoveryCode { .. } => RECOVERY_CODE_DOMAIN_V1,
             Self::Reset => RESET_DOMAIN_V1,
-            Self::Restore { .. } => RESTORE_DOMAIN_V1,
+            Self::ConfigureBackup(_) => BACKUP_CONFIGURATION_DOMAIN_V1,
+            Self::Restore { .. } => RESTORE_DOMAIN_V2,
         });
         put(&mut out, ceremony.as_str().as_bytes());
         put(&mut out, scope.installation_id().as_bytes());
@@ -178,15 +184,33 @@ impl SecretAct<'_> {
                 put_optional(&mut out, *replacing_code_id);
             }
             Self::Reset => {}
+            Self::ConfigureBackup(configuration) => put(&mut out, configuration),
             Self::Restore {
                 backup,
                 code,
                 file_name,
+                sibling_index,
+                canonical_index,
                 allow_older,
                 replace_existing,
             } => {
                 out.extend_from_slice(&Sha256::digest(backup));
                 put_optional(&mut out, *file_name);
+                match sibling_index {
+                    None => out.push(0),
+                    Some(encoded) => {
+                        out.push(1);
+                        out.extend_from_slice(&Sha256::digest(encoded.as_bytes()));
+                    }
+                }
+                match canonical_index {
+                    None => out.push(0),
+                    Some((instance, encoded)) => {
+                        out.push(1);
+                        put(&mut out, instance.as_bytes());
+                        out.extend_from_slice(&Sha256::digest(encoded.as_bytes()));
+                    }
+                }
                 out.push(u8::from(*allow_older));
                 out.push(u8::from(*replace_existing));
                 out.extend_from_slice(&commitment(salt, |bytes| {
@@ -756,6 +780,7 @@ fn coverage(context: &CeremonyContext) -> Option<SignedCoverage> {
             purpose: match act {
                 ceremonies::SecretStoreAct::IssueRecoveryCode { .. } => SecretActPurpose::Issue,
                 ceremonies::SecretStoreAct::Reset => SecretActPurpose::Reset,
+                ceremonies::SecretStoreAct::ConfigureBackup => SecretActPurpose::ConfigureBackup,
                 ceremonies::SecretStoreAct::Restore { .. } => SecretActPurpose::Restore,
             },
             version: SECRET_ACT_ENCODING_VERSION,
