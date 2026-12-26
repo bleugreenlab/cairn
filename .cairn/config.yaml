@@ -1844,6 +1844,38 @@ checks:
       platforms:
       - linux
       notify: testing
+  # The MQTT snapshot daemon runs against an in-process broker and Cairn host.
+  cairn-mqtt:
+    command: bun run scripts/bun-suite.ts bun test tools/cairn-mqtt/unit.test.ts tools/cairn-mqtt/agents.test.ts tools/cairn-mqtt/daemon.test.ts
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    policy: advisory
+    when: write
+    timeout: 120
+    impact:
+    - tools/cairn-mqtt/**
+    # The daemon reads Cairn through the SDK's source.
+    - packages/sdk/src/**
+    - scripts/bun-suite.ts
+    - scripts/lib/bun-runtime-pin.ts
+    - scripts/lib/bun-suite-result.ts
+    - scripts/lib/check-base.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/structured-test-result.ts
+    - scripts/lib/vitest-failures.ts
+    - package.json
+    - bunfig.toml
+    - tsconfig.json
+    - scripts/tsconfig.json
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
   # Service packages keep bun:test suites beside their code: the project's own
   # (.cairn/services/<id>/*.test.ts) and the documented examples
   # (docs/examples/services/<id>/*.test.ts). No vitest glob reaches either, so
@@ -1925,6 +1957,7 @@ extraInputs:
   - src-tauri/os/cairn-codec/**
   ts:scripts:
   - bench/cairn-sim/**/*.ts
+  - tools/cairn-mqtt/**/*.ts
   # The rustfmt regression test plans both scopes against the real workspace.
   - src-tauri/**/Cargo.toml
   - src-tauri/cairn-sim-helper/src/**/*.rs
