@@ -12083,6 +12083,11 @@ pub struct LearnedResourceEstimate {
 /// executor-local. Residency requests and results have the same fields and
 /// meaning, so a runner talking to an older executor sends and reads the same
 /// frames; it only waits longer if a publication is reading the residency.
+///
+/// An executor uses its sampled command peak to calculate an unmeasured
+/// command's existing memory charge and owed bytes. Older executors may
+/// announce less owed memory between peaks, but both peers still send and
+/// interpret those fields in the same way.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]
