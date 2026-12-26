@@ -2,10 +2,9 @@ pub mod db_job;
 pub mod destination;
 pub mod jj_job;
 mod restore;
-mod scheduler;
+#[doc(hidden)]
+pub mod scheduler;
 mod summary;
-#[cfg(test)]
-mod tests;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,7 +51,8 @@ pub fn kill_switch_refusal() -> String {
     )
 }
 
-pub(crate) fn now_ms() -> i64 {
+#[doc(hidden)]
+pub fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
@@ -300,11 +300,13 @@ pub trait BackupJob: Send + Sync {
     ) -> Result<String, String>;
 }
 
-pub(crate) struct InForce {
+#[doc(hidden)]
+pub struct InForce {
     pub destinations: Vec<BackupDestination>,
 }
 
-pub(crate) fn in_force(orch: &Orchestrator) -> Result<InForce, String> {
+#[doc(hidden)]
+pub fn in_force(orch: &Orchestrator) -> Result<InForce, String> {
     let booted = orch.db.booted_storage().clone()?.backend;
     let saved = cairn_config::storage::load_storage_settings(&orch.config_dir)?;
     Ok(InForce {
@@ -386,7 +388,8 @@ pub async fn list(
     listed
 }
 
-pub(crate) async fn list_with(
+#[doc(hidden)]
+pub async fn list_with(
     ctx: &JobContext,
     stream: Option<BackupStream>,
     project: Option<String>,
@@ -423,7 +426,8 @@ pub struct InstanceSummary {
     pub jj_projects: Vec<String>,
 }
 
-pub(crate) async fn discover(ctx: &JobContext) -> Result<Vec<InstanceSummary>, BackupError> {
+#[doc(hidden)]
+pub async fn discover(ctx: &JobContext) -> Result<Vec<InstanceSummary>, BackupError> {
     fn entry<'a>(
         found: &'a mut BTreeMap<String, InstanceSummary>,
         instance: &str,
@@ -511,7 +515,7 @@ pub fn job_for(stream: BackupStream) -> Option<Arc<dyn BackupJob>> {
 pub struct BackupService {
     destination_permits: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
     capture: tokio::sync::Semaphore,
-    allowed: OnceLock<bool>,
+    pub allowed: OnceLock<bool>,
     shutdown: OnceLock<watch::Receiver<bool>>,
     restores: Mutex<BTreeMap<String, RestoreStatus>>,
     own_writes: std::sync::atomic::AtomicU64,
@@ -537,7 +541,8 @@ impl BackupService {
         }
     }
 
-    pub(crate) fn destination_permit(&self, id: &str) -> Arc<tokio::sync::Semaphore> {
+    #[doc(hidden)]
+    pub fn destination_permit(&self, id: &str) -> Arc<tokio::sync::Semaphore> {
         self.destination_permits
             .lock()
             .unwrap()
@@ -558,7 +563,8 @@ impl BackupService {
         (db.instance(), db.mutation_generation().saturating_sub(own))
     }
 
-    pub(crate) fn mark_db_committed(&self, destination: &str, db: &LocalDb) {
+    #[doc(hidden)]
+    pub fn mark_db_committed(&self, destination: &str, db: &LocalDb) {
         let generation = self.foreign_generation(db);
         self.db_baseline
             .lock()
@@ -566,7 +572,8 @@ impl BackupService {
             .insert(destination.to_string(), generation);
     }
 
-    pub(crate) fn db_unchanged(&self, destination: &str, db: &LocalDb) -> bool {
+    #[doc(hidden)]
+    pub fn db_unchanged(&self, destination: &str, db: &LocalDb) -> bool {
         self.db_baseline.lock().unwrap().get(destination).copied()
             == Some(self.foreign_generation(db))
     }
@@ -578,7 +585,8 @@ impl BackupService {
             .unwrap_or_else(kill_switch_allows)
     }
 
-    pub(crate) fn cancel(&self) -> watch::Receiver<bool> {
+    #[doc(hidden)]
+    pub fn cancel(&self) -> watch::Receiver<bool> {
         self.shutdown
             .get()
             .cloned()
@@ -661,7 +669,8 @@ pub(crate) fn backup_error(error: BackupError) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ListedSnapshot {
+#[doc(hidden)]
+pub struct ListedSnapshot {
     pub id: SnapshotId,
     pub keys: Vec<String>,
     pub committed: bool,
@@ -675,7 +684,8 @@ impl ListedSnapshot {
     }
 }
 
-pub(crate) async fn list_snapshots(
+#[doc(hidden)]
+pub async fn list_snapshots(
     backend: &dyn BlobBackend,
     prefix: &str,
 ) -> Result<Vec<ListedSnapshot>, BackupError> {
@@ -707,7 +717,8 @@ pub(crate) async fn list_snapshots(
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Pruned {
+#[doc(hidden)]
+pub struct Pruned {
     pub snapshots: Vec<SnapshotId>,
     pub orphans: Vec<SnapshotId>,
     pub kept: Vec<SnapshotId>,
@@ -780,6 +791,18 @@ pub(crate) async fn apply_retention(
     }
     pruned.kept = plan.keep.iter().map(|id| by_id[id].id.clone()).collect();
     Ok(pruned)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn apply_retention_for_test(
+    backend: &dyn BlobBackend,
+    snapshots: &[ListedSnapshot],
+    policy: RetentionPolicy,
+    now: DateTime<Utc>,
+    pinned: Option<&SnapshotId>,
+) -> Result<Pruned, BackupError> {
+    apply_retention(backend, snapshots, policy, now, pinned).await
 }
 
 pub(crate) fn remove_tree(path: &Path) {

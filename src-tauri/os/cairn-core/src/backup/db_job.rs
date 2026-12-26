@@ -107,9 +107,9 @@ async fn migration_head(db: &LocalDb) -> Result<Option<String>, String> {
 }
 
 async fn open_store(path: &Path) -> Result<LocalDb, String> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     let opened = LocalDb::open_unsynced_for_test(path).await;
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-utils")))]
     let opened = LocalDb::open(path).await;
     opened.map_err(|error| format!("open {}: {error}", path.display()))
 }
@@ -190,7 +190,8 @@ fn compacted_estimate(out: &Path) -> u64 {
 
 // WHY: the unchanged baseline is per destination id, which a retarget keeps;
 // only a snapshot still committed at the current target makes a skip safe.
-pub(crate) async fn last_snapshot_present(ctx: &JobContext, last_ok: Option<&BackupRun>) -> bool {
+#[doc(hidden)]
+pub async fn last_snapshot_present(ctx: &JobContext, last_ok: Option<&BackupRun>) -> bool {
     let Some(snapshot) = last_ok
         .and_then(|run| run.snapshot_id.as_deref())
         .and_then(|id| SnapshotId::parse(id).ok())
@@ -203,7 +204,8 @@ pub(crate) async fn last_snapshot_present(ctx: &JobContext, last_ok: Option<&Bac
     matches!(ctx.backend.head(&key).await, Ok(Some(_)))
 }
 
-pub(crate) async fn unchanged_here(ctx: &JobContext, last_ok: Option<&BackupRun>) -> bool {
+#[doc(hidden)]
+pub async fn unchanged_here(ctx: &JobContext, last_ok: Option<&BackupRun>) -> bool {
     ctx.orch.backups.db_unchanged(&ctx.destination.id, &ctx.db)
         && last_snapshot_present(ctx, last_ok).await
 }
@@ -435,6 +437,16 @@ pub(crate) async fn prune(
     .await
     .map_err(backup_error)?;
     Ok(pruned.count())
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn prune_for_test(
+    ctx: &JobContext,
+    now: chrono::DateTime<Utc>,
+    pinned: Option<&SnapshotId>,
+) -> Result<i64, String> {
+    prune(ctx, now, pinned).await
 }
 
 async fn read_manifest(ctx: &JobContext, snapshot: &SnapshotId) -> Result<DbManifest, String> {

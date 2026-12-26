@@ -11,7 +11,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 #[derive(Default)]
-pub(crate) struct ExportScrubSeed {
+#[doc(hidden)]
+pub struct ExportScrubSeed {
     seed: ExportMatchSeed,
     lenient: bool,
 }
@@ -42,13 +43,15 @@ impl ExportScrubSeed {
             })
     }
 
-    pub(crate) fn add_sensitive(&mut self, value: &[u8]) -> Result<(), ExportError> {
+    #[doc(hidden)]
+    pub fn add_sensitive(&mut self, value: &[u8]) -> Result<(), ExportError> {
         self.seed
             .add_sensitive(value)
             .map_err(|_| ExportError::scrub())
     }
 
-    pub(crate) fn finish(self) -> Result<ExportScrub, ExportError> {
+    #[doc(hidden)]
+    pub fn finish(self) -> Result<ExportScrub, ExportError> {
         Ok(ExportScrub {
             matcher: self.seed.finish().map_err(|_| ExportError::scrub())?,
             replacements: AtomicU64::new(0),
@@ -74,7 +77,8 @@ impl ExportScrub {
         observed.into_inner()
     }
 
-    pub(crate) fn is_unchanged(&self, value: &str) -> bool {
+    #[doc(hidden)]
+    pub fn is_unchanged(&self, value: &str) -> bool {
         self.matcher
             .observe(value.to_owned())
             .detections()

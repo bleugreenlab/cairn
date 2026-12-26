@@ -465,6 +465,3 @@ pub fn pointer_affordance_block(affordance: &Affordance) -> Option<String> {
     }
     Some(format!("\u{2014} ref: {}", affordance.full_ref))
 }
-
-#[cfg(test)]
-mod tests;

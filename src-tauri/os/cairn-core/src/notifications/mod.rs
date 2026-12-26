@@ -1,13 +1,8 @@
-mod derive;
+#[doc(hidden)]
+pub mod derive;
 pub mod holds;
-#[cfg(test)]
-mod oracle;
 #[doc(hidden)]
 pub mod parent_wakes;
-#[cfg(test)]
-mod stored_tests;
-#[cfg(test)]
-mod tests;
 pub(crate) mod upgrade;
 
 pub use holds::{ExpectedRelease, Hold, HoldRegistry, HoldSource};
@@ -189,9 +184,10 @@ impl NotificationView {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ProjectRef {
-    pub(crate) id: String,
-    pub(crate) key: String,
+#[doc(hidden)]
+pub struct ProjectRef {
+    pub id: String,
+    pub key: String,
 }
 
 pub async fn read_project(
@@ -241,7 +237,8 @@ async fn read_project_entries(
     Ok(entries)
 }
 
-pub(crate) fn finish(
+#[doc(hidden)]
+pub fn finish(
     mut entries: Vec<OperatorNotification>,
     dismissals: &HashMap<String, i64>,
     since: i64,
@@ -354,7 +351,8 @@ async fn read_upgrade_notices(
     }
 }
 
-pub(crate) fn select_view(
+#[doc(hidden)]
+pub fn select_view(
     entries: &[OperatorNotification],
     view: NotificationView,
     since: i64,

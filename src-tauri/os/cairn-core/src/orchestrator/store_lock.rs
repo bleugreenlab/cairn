@@ -636,8 +636,9 @@ impl JjStoreGuard {
         *self.trace.store == *store_dir.to_string_lossy()
     }
 
-    #[cfg(test)]
-    pub(crate) fn phase_names(&self) -> Vec<String> {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn phase_names(&self) -> Vec<String> {
         let hold = self.trace.hold.lock().unwrap();
         hold.phases
             .iter()

@@ -13,7 +13,8 @@ use cairn_core_base::jj::{
 };
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-const DAY: u64 = 24 * 60 * 60;
+#[doc(hidden)]
+pub const DAY: u64 = 24 * 60 * 60;
 
 pub const RETENTION: Duration = Duration::from_secs(30 * DAY);
 
@@ -63,7 +64,8 @@ pub const PACK_LIMIT: u64 = 50;
 // WHY: `gc.auto`'s default, past which `git gc --auto` runs.
 pub const LOOSE_OBJECT_LIMIT: u64 = 6_700;
 pub const RECLAIM_INTERVAL: Duration = RETENTION;
-pub(crate) const RECLAIM_SETTLE: Duration = Duration::from_secs(5 * 60);
+#[doc(hidden)]
+pub const RECLAIM_SETTLE: Duration = Duration::from_secs(5 * 60);
 const STALE_LOCK: Duration = Duration::from_secs(600);
 // WHY: git's own rule: a `gc.pid` older than twelve hours belongs to a gc that died.
 const STALE_GC_PID: Duration = Duration::from_secs(12 * 60 * 60);
@@ -81,10 +83,11 @@ const STRANDED_PREFIX: &str = "refs/cairn/stranded/";
 const RESCUED_PREFIX: &str = "refs/cairn/rescued/";
 
 #[derive(Debug, Clone)]
-pub(crate) struct ProjectStore {
-    pub(crate) project_id: String,
-    pub(crate) store: PathBuf,
-    pub(crate) base_branches: Vec<String>,
+#[doc(hidden)]
+pub struct ProjectStore {
+    pub project_id: String,
+    pub store: PathBuf,
+    pub base_branches: Vec<String>,
 }
 
 pub(crate) async fn run_pass(orch: &Orchestrator) {
@@ -164,16 +167,25 @@ pub(crate) async fn run_pass_with_settle(orch: &Orchestrator, settle: Duration) 
     }
 }
 
-pub(crate) fn compaction_allowed(gate: PruneGate) -> bool {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn run_pass_with_settle_for_test(orch: &Orchestrator, settle: Duration) {
+    run_pass_with_settle(orch, settle).await
+}
+
+#[doc(hidden)]
+pub fn compaction_allowed(gate: PruneGate) -> bool {
     gate != PruneGate::OptedOut
 }
 
-pub(crate) fn compaction_due(census: &ObjectStoreCensus) -> bool {
+#[doc(hidden)]
+pub fn compaction_due(census: &ObjectStoreCensus) -> bool {
     census.packs.saturating_sub(census.kept_packs) > PACK_LIMIT
         || census.loose_objects > LOOSE_OBJECT_LIMIT
 }
 
-pub(crate) fn reclaim_is_due(last_reclaim: Option<i64>, now: i64) -> bool {
+#[doc(hidden)]
+pub fn reclaim_is_due(last_reclaim: Option<i64>, now: i64) -> bool {
     last_reclaim.is_none_or(|last| now - last >= RECLAIM_INTERVAL.as_secs() as i64)
 }
 
@@ -224,7 +236,8 @@ pub(crate) async fn compact(
     record_compaction(db, project, started, &result, &before).await;
 }
 
-pub(crate) fn object_store_busy(git_dir: &Path, now: SystemTime) -> Option<String> {
+#[doc(hidden)]
+pub fn object_store_busy(git_dir: &Path, now: SystemTime) -> Option<String> {
     let age = |lock: &str| {
         let meta = git_dir.join(lock).metadata().ok()?;
         Some(
@@ -285,7 +298,8 @@ pub enum PrunePolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PruneGate {
+#[doc(hidden)]
+pub enum PruneGate {
     Open,
     AwaitingConfirmation,
     OptedOut,
@@ -293,11 +307,8 @@ pub(crate) enum PruneGate {
 
 pub(crate) const AWAITING_CONFIRMATION: &str = "skipped:awaiting-first-prune-confirmation";
 
-pub(crate) fn prune_gate(
-    policy: PrunePolicy,
-    ever_pruned: bool,
-    census: &RefStoreCensus,
-) -> PruneGate {
+#[doc(hidden)]
+pub fn prune_gate(policy: PrunePolicy, ever_pruned: bool, census: &RefStoreCensus) -> PruneGate {
     match policy {
         PrunePolicy::OptedOut => PruneGate::OptedOut,
         PrunePolicy::Confirmed => PruneGate::Open,
@@ -393,7 +404,8 @@ async fn census_store(
     .map_err(|error| format!("census task failed: {error}"))?
 }
 
-fn store_key(store: &Path) -> String {
+#[doc(hidden)]
+pub fn store_key(store: &Path) -> String {
     store.to_string_lossy().into_owned()
 }
 
@@ -562,7 +574,8 @@ async fn last_truncation(db: &LocalDb, store: &Path) -> Option<i64> {
     .flatten()
 }
 
-pub(crate) async fn last_successful_reclaim(db: &LocalDb, store: &Path) -> Option<i64> {
+#[doc(hidden)]
+pub async fn last_successful_reclaim(db: &LocalDb, store: &Path) -> Option<i64> {
     db.query_opt(
         "SELECT MAX(started_at) FROM ref_store_samples
          WHERE store_path = ?1 AND kind = 'prune' AND reclaimed_bytes IS NOT NULL
@@ -576,7 +589,8 @@ pub(crate) async fn last_successful_reclaim(db: &LocalDb, store: &Path) -> Optio
     .flatten()
 }
 
-pub(crate) fn prune_is_due(census: &RefStoreCensus, last_ok_prune: Option<i64>, now: i64) -> bool {
+#[doc(hidden)]
+pub fn prune_is_due(census: &RefStoreCensus, last_ok_prune: Option<i64>, now: i64) -> bool {
     over_threshold(census)
         || last_ok_prune.is_none_or(|last| now - last >= PRUNE_INTERVAL.as_secs() as i64)
 }
@@ -636,6 +650,12 @@ pub(crate) async fn prune(orch: &Orchestrator, project: &ProjectStore, settle: D
         log::warn!("ref-store prune of {}: {outcome}", project.store.display());
     }
     record_prune(&orch.db.local, project, started, &outcome, &report).await;
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn prune_for_test(orch: &Orchestrator, project: &ProjectStore, settle: Duration) {
+    prune(orch, project, settle).await
 }
 
 async fn run_prune(
@@ -903,6 +923,16 @@ pub(crate) fn truncate_under_lock(
     prepared.finish(deadline, guard)
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn truncate_under_lock_for_test(
+    guard: &crate::orchestrator::JjStoreGuard,
+    prepared: &mut cairn_core_base::jj::PreparedTruncation,
+    deadline: Instant,
+) -> Result<OperationLogTruncation, String> {
+    truncate_under_lock(guard, prepared, deadline)
+}
+
 impl cairn_core_base::jj::TruncationPhases for crate::orchestrator::JjStoreGuard {
     fn phase<T>(&self, name: &'static str, work: impl FnOnce() -> T) -> T {
         self.blocking_phase(name, work)
@@ -985,13 +1015,14 @@ fn prune_summary(store: &Path, report: &PruneReport) -> String {
 }
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct BookmarkRetirements {
-    pub(crate) candidates: u64,
-    pub(crate) retired: Vec<String>,
+#[doc(hidden)]
+pub struct BookmarkRetirements {
+    pub candidates: u64,
+    pub retired: Vec<String>,
     pub(crate) partial: u64,
-    pub(crate) kept: BTreeMap<String, u64>,
-    pub(crate) remaining: u64,
-    pub(crate) holds: u64,
+    pub kept: BTreeMap<String, u64>,
+    pub remaining: u64,
+    pub holds: u64,
     pub(crate) longest_hold: Duration,
     pub(crate) duration: Duration,
 }
@@ -1135,6 +1166,15 @@ async fn retire_finished_bookmarks(
     Ok(report)
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn retire_finished_bookmarks_for_test(
+    orch: &Orchestrator,
+    project: &ProjectStore,
+) -> Result<BookmarkRetirements, String> {
+    retire_finished_bookmarks(orch, project).await
+}
+
 fn requeue(
     queue: &mut VecDeque<(String, Option<BranchOwner>)>,
     slice: Vec<(String, BranchOwner, crate::orchestrator::BranchReservation)>,
@@ -1199,20 +1239,23 @@ async fn sweep_view(
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BranchLifecycle {
+#[doc(hidden)]
+pub struct BranchLifecycle {
     pub(crate) finished_at: Option<i64>,
     pub(crate) held: bool,
 }
 
 impl BranchLifecycle {
-    pub(crate) fn job(&mut self, status: &str, issue: Option<(&str, i64)>) {
+    #[doc(hidden)]
+    pub fn job(&mut self, status: &str, issue: Option<(&str, i64)>) {
         if !matches!(status, "complete" | "failed" | "cancelled") {
             self.held = true;
         }
         self.issue(issue);
     }
 
-    pub(crate) fn pull_request(
+    #[doc(hidden)]
+    pub fn pull_request(
         &mut self,
         status: &str,
         github_state: Option<&str>,
@@ -1244,7 +1287,8 @@ impl BranchLifecycle {
         self.finished_at = Some(self.finished_at.map_or(at, |known| known.max(at)));
     }
 
-    pub(crate) fn finished_by(&self, cutoff: i64) -> bool {
+    #[doc(hidden)]
+    pub fn finished_by(&self, cutoff: i64) -> bool {
         !self.held && self.finished_at.is_some_and(|at| at <= cutoff)
     }
 }
@@ -1638,7 +1682,8 @@ async fn stranded_ref_resolution(orch: &Orchestrator, name: &str) -> StrandedOwn
     StrandedOwner::Unattributed
 }
 
-pub(crate) fn rescued_ref_millis(name: &str) -> Option<i64> {
+#[doc(hidden)]
+pub fn rescued_ref_millis(name: &str) -> Option<i64> {
     name.strip_prefix(RESCUED_PREFIX)?
         .rsplit('/')
         .next()?
@@ -2128,9 +2173,7 @@ fn unix_of(time: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
-fn unix_now() -> i64 {
+#[doc(hidden)]
+pub fn unix_now() -> i64 {
     unix_of(SystemTime::now())
 }
-
-#[cfg(test)]
-mod tests;

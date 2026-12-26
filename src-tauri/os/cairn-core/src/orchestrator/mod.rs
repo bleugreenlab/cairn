@@ -1423,7 +1423,7 @@ pub struct Orchestrator {
     pub project_services: Arc<crate::project_services::ProjectServices>,
     pub warm_gc: Option<Arc<crate::agent_process::gc::WarmProcessGC>>,
     pub pty_state: Arc<PtyState>,
-    pub(crate) bucket_store: Option<Arc<crate::buckets::BucketBlobStore>>,
+    pub bucket_store: Option<Arc<crate::buckets::BucketBlobStore>>,
     pub(crate) execution_output_writers: Arc<cairn_core_base::execution_outputs::WriterBook>,
     pub repl_state: Arc<crate::execution::repl::state::ReplState>,
     project_overlays: Arc<cairn_core_base::git::overlay::ProjectOverlayRegistry>,
@@ -1632,7 +1632,7 @@ pub struct Orchestrator {
     // WHY: keyed by store path, not execution, because concurrent jj ops on one
     // store from forked operation logs mint divergent conflicted changes.
     jj_store_locks: Arc<Mutex<HashMap<String, Arc<store_lock::PriorityLock>>>>,
-    pub(crate) backups: Arc<crate::backup::BackupService>,
+    pub backups: Arc<crate::backup::BackupService>,
     #[doc(hidden)]
     pub jj_store_lock_metrics: Arc<Mutex<HashMap<String, JjStoreLockMetrics>>>,
     jj_store_lock_queued: Arc<tokio::sync::Notify>,

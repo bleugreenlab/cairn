@@ -249,7 +249,7 @@ fn job_wait_readers_share_the_permission_predicate() {
             "{JOB_PENDING_PERMISSION_SQL}",
         ),
         (
-            include_str!("../../../src/notifications/oracle.rs"),
+            include_str!("../../domains/notifications/oracle.rs"),
             "FROM permission_requests pr",
             "cairn_db::pending_permission_card_sql!()",
         ),

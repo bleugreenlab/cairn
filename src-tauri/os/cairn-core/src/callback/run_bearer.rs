@@ -342,7 +342,7 @@ pub struct RunBearerBook {
     #[cfg(unix)]
     lineage: cairn_common::lineage::LineageRoots<BearerScope>,
     callback_socket_live: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     clock_ahead: std::sync::atomic::AtomicI64,
 }
 
@@ -362,14 +362,15 @@ impl RootRegistration {
 
 impl RunBearerBook {
     fn now(&self) -> i64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         return now() + self.clock_ahead.load(Ordering::Relaxed);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-utils")))]
         now()
     }
 
-    #[cfg(test)]
-    pub(crate) fn advance_clock(&self, by: std::time::Duration) {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn advance_clock(&self, by: std::time::Duration) {
         self.clock_ahead
             .fetch_add(by.as_secs() as i64, Ordering::Relaxed);
     }

@@ -476,7 +476,8 @@ fn scan(
     Ok(journals)
 }
 
-pub(crate) fn actor_runtime_path(root: &Path) -> PathBuf {
+#[doc(hidden)]
+pub fn actor_runtime_path(root: &Path) -> PathBuf {
     root.join(ACTOR_RUNTIME_DIR).join(ACTOR_RUNTIME)
 }
 

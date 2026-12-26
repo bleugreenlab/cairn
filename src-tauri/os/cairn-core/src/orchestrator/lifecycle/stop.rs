@@ -1734,7 +1734,8 @@ fn cancel_provider_holds(orch: &Orchestrator, job_id: &str) -> Result<(), String
     })
 }
 
-pub(crate) fn cancel_open_input_and_live_turns_for_job(
+#[doc(hidden)]
+pub fn cancel_open_input_and_live_turns_for_job(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<(), String> {

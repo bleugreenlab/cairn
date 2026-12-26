@@ -1,12 +1,12 @@
 mod destination;
-mod layout;
+#[doc(hidden)]
+pub mod layout;
 mod live_secrets;
 mod readable;
 mod schema;
-pub(crate) mod scrub;
+#[doc(hidden)]
+pub mod scrub;
 mod sqlite;
-#[cfg(all(test, unix))]
-mod tests;
 
 use std::path::{Path, PathBuf};
 

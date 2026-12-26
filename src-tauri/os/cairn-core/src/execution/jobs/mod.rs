@@ -176,13 +176,15 @@ pub use workflow::restart_workflow;
 
 pub use workflow::{launch_standalone_workflow, LaunchedWorkflow};
 
-#[cfg(test)]
-pub(crate) use turns::create_followup_turn;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use turns::create_followup_turn;
 #[doc(hidden)]
 pub use turns::start_turn;
 pub(crate) use turns::TURN_AWAITS_LAUNCH_SQL;
+#[doc(hidden)]
+pub use turns::{abandon_pending_retry_if_head_matches, claim_retry_successor_if_head_matches};
 pub(crate) use turns::{
-    abandon_pending_retry_if_head_matches, claim_retry_successor_if_head_matches,
     claim_retry_turn_start, consecutive_retry_turn_count, consecutive_retry_turn_count_conn,
 };
 

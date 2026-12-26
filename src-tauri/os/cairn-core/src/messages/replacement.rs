@@ -224,7 +224,8 @@ pub fn dismiss_operator_replacement(
 static FENCED_JOBS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-pub(crate) fn launch_fenced(job_id: &str) -> bool {
+#[doc(hidden)]
+pub fn launch_fenced(job_id: &str) -> bool {
     FENCED_JOBS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

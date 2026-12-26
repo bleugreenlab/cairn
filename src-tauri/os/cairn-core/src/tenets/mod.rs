@@ -10,9 +10,6 @@ mod tree;
 mod verdict;
 mod write;
 
-#[cfg(test)]
-mod retire_tests;
-
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;

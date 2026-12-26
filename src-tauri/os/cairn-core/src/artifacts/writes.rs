@@ -543,7 +543,8 @@ pub async fn append_restored_artifact_versions(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn insert_next_artifact_version(
+#[doc(hidden)]
+pub async fn insert_next_artifact_version(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
     artifact_type: &str,

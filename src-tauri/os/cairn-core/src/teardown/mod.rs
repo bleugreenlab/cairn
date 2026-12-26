@@ -1,5 +1,7 @@
-mod engine;
-mod export;
+#[doc(hidden)]
+pub mod engine;
+#[doc(hidden)]
+pub mod export;
 pub mod fence;
 mod fleet;
 pub mod helper_plan;

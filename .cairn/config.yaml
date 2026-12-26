@@ -1393,7 +1393,7 @@ checks:
   # coalesced merges. One verdict on a branch, by hand:
   #  - invoke admission: bun run test:rust -p cairn-core -p cairn-transport --lib -- routes::invoke::admission:: routes::invoke::tests::
   #  - check-input graph: bun run test:rust -p cairn-core --lib -- execution::inputs::tests::
-  #  - pack skills: bun run test:rust -p cairn-core --lib -- config::skills::tests::bundled_skills_load_and_include_workflows
+  #  - pack skills: bun run test:rust -p cairn-core --test domains -- config::skills::tests::bundled_skills_load_and_include_workflows
   #  - plan audit: bun run test:rust -p cairn-db --lib -- storage::plan_audit::
   #
   # An explicit related run selects tests for its changed files. Main uses

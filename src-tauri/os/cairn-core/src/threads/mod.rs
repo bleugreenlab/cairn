@@ -339,7 +339,8 @@ pub(crate) async fn commit_refusal_for_job(db: &LocalDb, job_id: &str) -> Option
 pub(crate) use cairn_db::lineage::inherited_thread_id_conn;
 
 #[cfg(test)]
-mod tests {
+#[doc(hidden)]
+pub mod tests {
     use super::*;
 
     async fn seed(name: &str) -> LocalDb {

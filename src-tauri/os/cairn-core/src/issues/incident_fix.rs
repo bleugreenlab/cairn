@@ -172,7 +172,3 @@ fn reply(label: &str, by: &str, change: &FixLinkChange) -> String {
     }
     lines.join(" ")
 }
-
-#[cfg(test)]
-#[path = "incident_fix_tests.rs"]
-mod tests;

@@ -34,7 +34,8 @@ pub struct HoldRegistry {
 }
 
 impl HoldRegistry {
-    pub(crate) fn register(&self, source: Arc<dyn HoldSource>) {
+    #[doc(hidden)]
+    pub fn register(&self, source: Arc<dyn HoldSource>) {
         if let Ok(mut sources) = self.sources.write() {
             sources.retain(|existing| existing.name() != source.name());
             sources.push(source);
@@ -60,6 +61,12 @@ impl HoldRegistry {
                     .map(move |hold| (name, hold))
             })
             .collect()
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn override_hold_for_test(&self, source: &str, hold_id: &str) -> Result<(), String> {
+        self.override_hold(source, hold_id)
     }
 
     pub(crate) fn override_hold(&self, source: &str, hold_id: &str) -> Result<(), String> {

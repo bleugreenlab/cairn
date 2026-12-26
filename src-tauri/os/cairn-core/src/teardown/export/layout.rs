@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-pub(super) const MAIN_DB: &str = "sqlite/cairn.db";
+#[doc(hidden)]
+pub const MAIN_DB: &str = "sqlite/cairn.db";
 
 #[derive(Default)]
 pub(super) struct ThreadLayout {

@@ -127,10 +127,8 @@ impl MachineServiceSnapshot {
         })
     }
 
-    pub(crate) fn host_launch(
-        &self,
-        key: &MachineServiceKey,
-    ) -> Option<(&InstanceView, &NativeLaunch)> {
+    #[doc(hidden)]
+    pub fn host_launch(&self, key: &MachineServiceKey) -> Option<(&InstanceView, &NativeLaunch)> {
         self.views(key)
             .iter()
             .filter(|view| view.state == InstanceState::Ready && view.serves_mcp)
@@ -138,7 +136,8 @@ impl MachineServiceSnapshot {
     }
 }
 
-pub(crate) fn machine_service_entry(
+#[doc(hidden)]
+pub fn machine_service_entry(
     config_dir: &Path,
     pack_id: &str,
     config: &McpServerConfig,

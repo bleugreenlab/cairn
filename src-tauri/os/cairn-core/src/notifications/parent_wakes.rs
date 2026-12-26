@@ -27,7 +27,14 @@ pub(crate) fn operator_stopped(orch: &Orchestrator, job_id: &str) {
     }
 }
 
-pub(crate) async fn deliver_due(orch: &Orchestrator, now: i64) {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn operator_stopped_for_test(orch: &Orchestrator, job_id: &str) {
+    operator_stopped(orch, job_id)
+}
+
+#[doc(hidden)]
+pub async fn deliver_due(orch: &Orchestrator, now: i64) {
     for db in orch.db.all_dbs().await {
         deliver_due_in(orch, &db, now).await;
     }
@@ -255,7 +262,8 @@ async fn message(db: &LocalDb, wake: &DueWake) -> Result<Option<Message>, String
     }
 }
 
-pub(super) async fn launch_failure_urgency(
+#[doc(hidden)]
+pub async fn launch_failure_urgency(
     db: &LocalDb,
     wake: &DueWake,
     node_uri: &str,

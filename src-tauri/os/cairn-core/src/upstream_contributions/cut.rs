@@ -324,7 +324,8 @@ pub async fn resolve(
     })
 }
 
-pub(super) async fn refuse_upstreamed(
+#[doc(hidden)]
+pub async fn refuse_upstreamed(
     db: &LocalDb,
     project_id: &str,
     project_key: &str,

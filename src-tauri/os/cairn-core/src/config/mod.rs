@@ -284,8 +284,9 @@ pub fn project_definitions(roots: &library::LibraryRoots) -> Vec<ProjectDefiniti
     all
 }
 
-#[cfg(test)]
-pub(crate) fn trusted_roots(config_dir: &Path, project: &Path) -> library::LibraryRoots {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn trusted_roots(config_dir: &Path, project: &Path) -> library::LibraryRoots {
     library::LibraryRoots::workspace(config_dir).with_project(library::test_support::project(
         project,
         "demo",
@@ -297,9 +298,6 @@ pub(crate) fn trusted_roots(config_dir: &Path, project: &Path) -> library::Libra
 pub fn trust_for_test(project: &Path, key: &str) {
     library::trust::set(project, key, library::ProjectTrust::Trusted);
 }
-
-#[cfg(test)]
-mod authority_tests;
 
 #[cfg(test)]
 mod tests {

@@ -3,7 +3,8 @@ use cairn_db::storage::rebuilds::{RebuildRecord, RebuildStall};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-const BUILD_LOG: &str = "build.log";
+#[doc(hidden)]
+pub const BUILD_LOG: &str = "build.log";
 const TAIL_BYTES: u64 = 64 * 1024;
 const MAX_TAIL_LINES: usize = 50;
 const MAX_LISTED: usize = 50;
@@ -140,7 +141,8 @@ pub async fn build_log_tail(
         .map(Some)
 }
 
-fn read_tail(path: &PathBuf, lines: usize) -> Result<Vec<String>, String> {
+#[doc(hidden)]
+pub fn read_tail(path: &PathBuf, lines: usize) -> Result<Vec<String>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -185,7 +187,8 @@ fn last_lines<'a>(rows: impl Iterator<Item = &'a str>, lines: usize) -> Vec<Stri
     shown
 }
 
-fn terminal_line(raw: &str) -> String {
+#[doc(hidden)]
+pub fn terminal_line(raw: &str) -> String {
     let raw = raw.trim_end_matches('\r');
     let frame = raw.rsplit('\r').next().unwrap_or(raw);
     let mut out = String::with_capacity(frame.len());
@@ -220,6 +223,3 @@ fn terminal_line(raw: &str) -> String {
     }
     out.trim_end().to_string()
 }
-
-#[cfg(test)]
-mod tests;

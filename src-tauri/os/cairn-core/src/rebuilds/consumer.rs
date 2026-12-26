@@ -33,18 +33,24 @@ use crate::runs::branch::CommitRefusal;
 use crate::updates::UpdateInstall;
 use cairn_core_base::storage::RowExt;
 
-pub(crate) const ACTOR_LABEL: &str = "computer.cairn.rebuild";
+#[doc(hidden)]
+pub const ACTOR_LABEL: &str = "computer.cairn.rebuild";
 // WHY: The script argument identifies the attempt in launchd; every attempt shares the same Bun path.
-const ACTOR_SCRIPT: &str = "rebuild.js";
-const KIND: &str = "rebuild";
+#[doc(hidden)]
+pub const ACTOR_SCRIPT: &str = "rebuild.js";
+#[doc(hidden)]
+pub const KIND: &str = "rebuild";
 const ACTOR: &str = "devops.rebuild";
-const COMPILE_CHECK: &str = "rust-tests";
+#[doc(hidden)]
+pub const COMPILE_CHECK: &str = "rust-tests";
 const VERIFY_TIMEOUT_SECONDS: u64 = 600;
 // WHY: polling rather than a filesystem watch: a watch would follow an unchecked pathname, and
 // actor death leaves no final filesystem event.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
-pub(crate) const INCOMING: &str = "incoming";
-const UPDATE_PAYLOAD: &str = "update.app.tar.gz";
+#[doc(hidden)]
+pub const INCOMING: &str = "incoming";
+#[doc(hidden)]
+pub const UPDATE_PAYLOAD: &str = "update.app.tar.gz";
 
 static INSTALLED: std::sync::OnceLock<Arc<RebuildConsumer>> = std::sync::OnceLock::new();
 
@@ -53,7 +59,8 @@ pub(crate) fn installed() -> Option<Arc<RebuildConsumer>> {
 }
 
 // WHY: Dispatch depends on live proof that nested Seatbelt protects the rebuild write floor.
-pub(crate) const MACOS_FLOOR_PROVEN: bool = true;
+#[doc(hidden)]
+pub const MACOS_FLOOR_PROVEN: bool = true;
 pub(crate) const FLOOR_REFUSAL: &str = "rebuild dispatch is held: the protected ~/.cairn/rebuilds write floor (cairn/6384) has no live proof yet. `rebuild_floor_refuses_child_writes_even_after_an_approved_crossing_live` and `rebuild_floor_protects_relocated_roots_and_their_ancestors_live` must pass from an unconfined macOS terminal, with the summary posted on cairn/6384, before a request can launch the rebuild actor";
 
 fn now() -> i64 {
@@ -76,7 +83,8 @@ fn full_commit(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(crate) trait Launchd: Send + Sync {
+#[doc(hidden)]
+pub trait Launchd: Send + Sync {
     fn state<'a>(&'a self) -> BoxFuture<'a, ActorJob>;
     fn bootstrap<'a>(&'a self, plist: &'a Path) -> BoxFuture<'a, Result<(), String>>;
     fn bootout<'a>(&'a self) -> BoxFuture<'a, Result<(), String>>;
@@ -129,7 +137,8 @@ impl Launchd for GuiDomain {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Source {
+#[doc(hidden)]
+pub struct Source {
     pub project_id: String,
     pub project_key: String,
     pub checkout: PathBuf,
@@ -137,13 +146,15 @@ pub(crate) struct Source {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct CommitsSince {
+#[doc(hidden)]
+pub struct CommitsSince {
     pub count: usize,
     pub capped: bool,
     pub recent: Vec<(String, String)>,
 }
 
-pub(crate) trait SourceStore: Send + Sync {
+#[doc(hidden)]
+pub trait SourceStore: Send + Sync {
     fn resolve<'a>(&'a self, orch: &'a Orchestrator) -> BoxFuture<'a, Result<Source, String>>;
     fn resolve_commit<'a>(
         &'a self,
@@ -179,10 +190,8 @@ pub(crate) trait SourceStore: Send + Sync {
 
 struct ProjectStores;
 
-pub(crate) fn signing_identity_at(
-    object_repository: &Path,
-    commit: &str,
-) -> Result<String, String> {
+#[doc(hidden)]
+pub fn signing_identity_at(object_repository: &Path, commit: &str) -> Result<String, String> {
     const TAURI_CONF: &str = "src-tauri/tauri.conf.json";
     let bytes = cairn_core_base::git::file_at_commit(
         object_repository.to_path_buf(),
@@ -195,7 +204,8 @@ pub(crate) fn signing_identity_at(
     signing_identity_of(&text)
 }
 
-pub(crate) fn signing_identity_of(tauri_conf: &str) -> Result<String, String> {
+#[doc(hidden)]
+pub fn signing_identity_of(tauri_conf: &str) -> Result<String, String> {
     let value: Value = serde_json::from_str(tauri_conf)
         .map_err(|error| format!("tauri.conf.json is unreadable: {error}"))?;
     match value["bundle"]["macOS"]["signingIdentity"].as_str() {
@@ -206,7 +216,8 @@ pub(crate) fn signing_identity_of(tauri_conf: &str) -> Result<String, String> {
 
 pub(crate) const CAIRN_BUNDLE_IDENTIFIER: &str = "com.cairn.desktop";
 
-pub(crate) fn builds_cairn(tauri_conf: &str) -> bool {
+#[doc(hidden)]
+pub fn builds_cairn(tauri_conf: &str) -> bool {
     serde_json::from_str::<Value>(tauri_conf)
         .is_ok_and(|value| value["identifier"].as_str() == Some(CAIRN_BUNDLE_IDENTIFIER))
 }
@@ -389,7 +400,8 @@ impl RebuildHost {
     }
 }
 
-pub(crate) fn installed_bundle(exe: &Path) -> Option<PathBuf> {
+#[doc(hidden)]
+pub fn installed_bundle(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
     let bundle = contents.parent()?;
@@ -400,7 +412,8 @@ pub(crate) fn installed_bundle(exe: &Path) -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct FactsInputs {
+#[doc(hidden)]
+pub struct FactsInputs {
     pub source: Source,
     pub running_version: String,
     pub running_build_id: Option<String>,
@@ -413,7 +426,8 @@ pub(crate) struct FactsInputs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CheckResult {
+#[doc(hidden)]
+pub struct CheckResult {
     pub check: String,
     pub platform: Option<String>,
     pub verdict: String,
@@ -434,7 +448,8 @@ fn median(values: &[i64]) -> Option<i64> {
     }
 }
 
-pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
+#[doc(hidden)]
+pub fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
     let checks: Vec<Value> = inputs
         .checks
         .iter()
@@ -513,7 +528,8 @@ pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
     }
 }
 
-pub(crate) fn decide_report(
+#[doc(hidden)]
+pub fn decide_report(
     row: &RebuildRecord,
     launch: &LaunchIntent,
     actor: ActorState,
@@ -611,7 +627,8 @@ fn escape_xml(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub(crate) fn actor_plist(argv: &[String], env: &[(String, String)], log: &Path) -> String {
+#[doc(hidden)]
+pub fn actor_plist(argv: &[String], env: &[(String, String)], log: &Path) -> String {
     let strings = argv
         .iter()
         .map(|value| format!("<string>{}</string>", escape_xml(value)))
@@ -657,14 +674,16 @@ fn actor_env(home: &Path) -> Vec<(String, String)> {
     env
 }
 
-fn create_private_dir(path: &Path) -> Result<(), String> {
+#[doc(hidden)]
+pub fn create_private_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path)
         .map_err(|error| format!("could not create {}: {error}", path.display()))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("could not restrict {}: {error}", path.display()))
 }
 
-fn write_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+#[doc(hidden)]
+pub fn write_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -693,7 +712,8 @@ fn journal_refusal(root: &Path, id: &str, summary: &str) -> Result<(), String> {
         .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
-const CARGO_PHASES: [(&str, &str); 2] = [
+#[doc(hidden)]
+pub const CARGO_PHASES: [(&str, &str); 2] = [
     ("build", "bun run tauri build --bundles app"),
     (
         "voice-engine",
@@ -706,14 +726,16 @@ fn is_cargo_phase(phase: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RebuildPhase {
+#[doc(hidden)]
+pub struct RebuildPhase {
     pub name: String,
     pub command: String,
     pub cargo: bool,
 }
 
 impl RebuildPhase {
-    fn named(name: &str) -> Self {
+    #[doc(hidden)]
+    pub fn named(name: &str) -> Self {
         match CARGO_PHASES.iter().find(|(cargo, _)| *cargo == name) {
             Some((_, command)) => Self {
                 name: name.into(),
@@ -728,7 +750,8 @@ impl RebuildPhase {
         }
     }
 
-    pub(crate) fn class(&self) -> CellCommandClass {
+    #[doc(hidden)]
+    pub fn class(&self) -> CellCommandClass {
         if self.cargo {
             CellCommandClass::ReleaseBuild
         } else {
@@ -738,7 +761,8 @@ impl RebuildPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DesiredAdoption {
+#[doc(hidden)]
+pub struct DesiredAdoption {
     pub key: String,
     pub rebuild_id: String,
     pub attempt_id: String,
@@ -754,7 +778,8 @@ fn open_phase(row: &RebuildRecord) -> Option<RebuildPhase> {
         .map(|open| RebuildPhase::named(&open.name))
 }
 
-pub(crate) fn desired_adoption(job: &ActorJob, rows: &[RebuildRecord]) -> Option<DesiredAdoption> {
+#[doc(hidden)]
+pub fn desired_adoption(job: &ActorJob, rows: &[RebuildRecord]) -> Option<DesiredAdoption> {
     if job.state != ActorState::Running {
         return None;
     }
@@ -795,7 +820,8 @@ fn phase_succeeded(rows: &[RebuildRecord], rebuild_id: &str, phase: &str) -> boo
         .is_some_and(|ended| ended.outcome.as_deref() == Some("ok"))
 }
 
-fn release_build_identity() -> CommandResourceIdentity {
+#[doc(hidden)]
+pub fn release_build_identity() -> CommandResourceIdentity {
     CommandResourceIdentity {
         version: COMMAND_RESOURCE_IDENTITY_VERSION,
         key: format!("{ACTOR_LABEL}:release-build"),
@@ -803,7 +829,8 @@ fn release_build_identity() -> CommandResourceIdentity {
     }
 }
 
-pub(crate) trait TreeAdopter: Send + Sync {
+#[doc(hidden)]
+pub trait TreeAdopter: Send + Sync {
     fn generation(&self, orch: &Orchestrator) -> Option<u64>;
     fn adopted_keys(&self, orch: &Orchestrator) -> Vec<String>;
     fn reservation<'a>(
@@ -879,7 +906,8 @@ struct AdoptionAsks {
     last_ask: Option<(u64, i64, u32)>,
 }
 
-const ADOPT_RETRY_MS: i64 = 30_000;
+#[doc(hidden)]
+pub const ADOPT_RETRY_MS: i64 = 30_000;
 const ADOPT_RETRY_MAX_MS: i64 = 600_000;
 
 fn adoption_key_parts(key: &str) -> Option<(&str, &str)> {
@@ -888,12 +916,12 @@ fn adoption_key_parts(key: &str) -> Option<(&str, &str)> {
 
 #[doc(hidden)]
 pub struct RebuildConsumer {
-    host: RebuildHost,
-    ingest: RebuildIngest,
+    pub host: RebuildHost,
+    pub ingest: RebuildIngest,
     concluded: tokio::sync::Mutex<std::collections::HashSet<String>>,
     launchd: Arc<dyn Launchd>,
     source: Arc<dyn SourceStore>,
-    adopter: Arc<dyn TreeAdopter>,
+    pub adopter: Arc<dyn TreeAdopter>,
     dispatch_enabled: bool,
     // WHY: Dispatch and reconciliation share this lock across the claim so a rowless in-flight claim is not recovered as abandoned.
     serial: Arc<tokio::sync::Mutex<()>>,
@@ -902,6 +930,16 @@ pub struct RebuildConsumer {
 }
 
 impl RebuildConsumer {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn for_test(
+        host: RebuildHost,
+        launchd: Arc<dyn Launchd>,
+        source: Arc<dyn SourceStore>,
+    ) -> Self {
+        Self::new(host, launchd, source)
+    }
+
     pub(crate) fn new(
         host: RebuildHost,
         launchd: Arc<dyn Launchd>,
@@ -921,15 +959,17 @@ impl RebuildConsumer {
         }
     }
 
-    #[cfg(test)]
-    fn with_adopter(mut self, adopter: Arc<dyn TreeAdopter>, adopt_retry_ms: i64) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn with_adopter(mut self, adopter: Arc<dyn TreeAdopter>, adopt_retry_ms: i64) -> Self {
         self.adopter = adopter;
         self.adopt_retry_ms = adopt_retry_ms;
         self
     }
 
-    #[cfg(test)]
-    fn with_gate_closed_for_test(mut self) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn with_gate_closed_for_test(mut self) -> Self {
         self.dispatch_enabled = false;
         self
     }
@@ -990,7 +1030,8 @@ impl RebuildConsumer {
         })
     }
 
-    async fn launch(
+    #[doc(hidden)]
+    pub async fn launch(
         &self,
         orch: &Orchestrator,
         context: &AcceptedRequestContext,
@@ -1039,7 +1080,8 @@ impl RebuildConsumer {
     }
 
     // WHY: An unreadable label cannot prove the actor absent; settle an exited attempt before unloading its surviving one-shot definition.
-    async fn fence(&self, orch: &Orchestrator, id: &str) -> Result<(), String> {
+    #[doc(hidden)]
+    pub async fn fence(&self, orch: &Orchestrator, id: &str) -> Result<(), String> {
         let job = self.launchd.state().await;
         match job.state {
             ActorState::Absent => Ok(()),
@@ -1249,7 +1291,8 @@ impl RebuildConsumer {
         Ok(plist)
     }
 
-    pub(crate) async fn launch_update(
+    #[doc(hidden)]
+    pub async fn launch_update(
         &self,
         orch: &Orchestrator,
         request: UpdateInstall,
@@ -1806,7 +1849,8 @@ pub(crate) fn unshown_migrations(
         .collect()
 }
 
-fn intent(acceptance: &RequestAcceptance, authorization_event_id: &str) -> LaunchIntent {
+#[doc(hidden)]
+pub fn intent(acceptance: &RequestAcceptance, authorization_event_id: &str) -> LaunchIntent {
     LaunchIntent {
         request_ids: acceptance.request_ids.clone(),
         attempt_id: acceptance.attempt_id.clone(),
@@ -2361,6 +2405,3 @@ pub mod testing {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

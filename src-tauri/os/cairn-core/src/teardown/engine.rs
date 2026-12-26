@@ -635,6 +635,3 @@ pub fn is_canonical_home(cairn_home: &Path, default_home: &Path) -> bool {
     let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     resolve(cairn_home) == resolve(default_home)
 }
-
-#[cfg(test)]
-mod tests;

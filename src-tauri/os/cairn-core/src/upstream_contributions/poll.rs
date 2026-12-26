@@ -57,7 +57,8 @@ pub fn spawn_poller(orch: &Orchestrator) {
 }
 
 #[track_caller]
-pub(super) fn every<F, Fut>(period: Duration, mut pass: F) -> JoinHandle<()>
+#[doc(hidden)]
+pub fn every<F, Fut>(period: Duration, mut pass: F) -> JoinHandle<()>
 where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,

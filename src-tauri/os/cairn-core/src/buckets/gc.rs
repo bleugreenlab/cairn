@@ -78,27 +78,8 @@ pub(crate) async fn bucket_blob_references_conn(
     })
 }
 
-#[cfg(test)]
-pub(crate) async fn pin_projection(
-    db: &LocalDb,
-    projection_id: &str,
-    hashes: &std::collections::BTreeMap<String, u64>,
-    expires_at: i64,
-) -> Result<bool, super::BucketError> {
-    let projection_id = projection_id.to_owned();
-    let hashes = hashes.clone();
-    Ok(db
-        .exclusive(move |conn| {
-            let projection_id = projection_id.clone();
-            let hashes = hashes.clone();
-            Box::pin(async move {
-                pin_projection_conn(conn, &projection_id, "test", &hashes, expires_at).await
-            })
-        })
-        .await?)
-}
-
-pub(super) async fn pin_projection_conn(
+#[doc(hidden)]
+pub async fn pin_projection_conn(
     conn: &TrackedConnection,
     projection_id: &str,
     request_id: &str,
@@ -127,7 +108,8 @@ pub(super) async fn pin_projection_conn(
     Ok(pinned == hashes.len() as u64)
 }
 
-pub(crate) async fn release_projection(db: &LocalDb, projection_id: &str) -> Result<(), DbError> {
+#[doc(hidden)]
+pub async fn release_projection(db: &LocalDb, projection_id: &str) -> Result<(), DbError> {
     db.execute(
         "DELETE FROM bucket_projection_pins WHERE projection_id = ?1",
         vec![text(projection_id)],

@@ -330,8 +330,8 @@ async fn copy(
         insert_starter(conn, *starter, thread_id, rows).await?;
     }
     let restored = restore_objects(conn, &source.objects).await?;
-    #[cfg(test)]
-    tests::corrupt(conn, thread_id).await?;
+    #[cfg(any(test, feature = "test-utils"))]
+    corrupt(conn, thread_id).await?;
 
     let mut receipts = BTreeMap::new();
     for (starter, before) in &source.starters {
@@ -484,5 +484,19 @@ fn set_aside(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub static CORRUPT: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+#[cfg(any(test, feature = "test-utils"))]
+async fn corrupt(conn: &TrackedConnection, thread_id: &str) -> DbResult<()> {
+    if CORRUPT.lock().unwrap().contains(thread_id) {
+        conn.execute(
+            "UPDATE thread_journal SET note = note || '!' WHERE thread_id = ?1 AND id = 1",
+            params![thread_id],
+        )
+        .await?;
+    }
+    Ok(())
+}

@@ -52,8 +52,9 @@ pub use child_unhanded::render_unhanded_push_body;
 pub(crate) use child_unresumed::{
     render_unresumed_push_body, sweep_unresumed_children, tell_cut_resume_given_up,
 };
-#[cfg(test)]
-pub(crate) use common::interrupt_turn;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use common::interrupt_turn;
 pub(crate) use common::live_turn_id_for_run;
 pub(crate) use common::set_exit_reason;
 pub(crate) use common::FailureOwner;
@@ -79,8 +80,9 @@ pub use review_push::{
     create_review_push_for_pr_open, evaluate_review_readiness, rearm_one_bounded_failed_review,
     rearm_review_checks_on_startup,
 };
-#[cfg(test)]
-pub(crate) use stop::cancel_open_input_and_live_turns_for_job;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use stop::cancel_open_input_and_live_turns_for_job;
 pub(crate) use stop::displace_at_tool_boundary;
 pub use stop::displace_execution;
 pub use stop::finish_resolution_response;
@@ -126,10 +128,12 @@ pub(crate) use unanswered_calls::{
     HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ENDED_REASON,
     USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
 };
-#[cfg(test)]
-pub(crate) use unowned_running::sweep_unowned_running_in;
-#[cfg(test)]
-pub(crate) use unowned_running::UNOWNED_OWED_SECS;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use unowned_running::sweep_unowned_running_in;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use unowned_running::UNOWNED_OWED_SECS;
 pub(crate) use unowned_running::{render_unowned_push_body, sweep_unowned_running};
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]

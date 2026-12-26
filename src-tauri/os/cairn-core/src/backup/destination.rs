@@ -13,16 +13,18 @@ pub const MARKER: &str = ".cairn-backup-destination";
 // WHY: a hard-mounted share that stops answering blocks filesystem calls
 // indefinitely; a probe that has not answered by then is treated as an
 // unreachable folder so nothing waiting on it waits forever.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-#[cfg(test)]
-pub(crate) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-#[cfg(test)]
-pub(crate) static STALL: std::sync::Mutex<Vec<(PathBuf, std::time::Duration)>> =
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub static STALL: std::sync::Mutex<Vec<(PathBuf, std::time::Duration)>> =
     std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 fn stall_if_asked(path: &str) {
     let stall = STALL
         .lock()
@@ -40,7 +42,7 @@ pub(crate) async fn off_the_runtime<T: Send + 'static>(
     label: Option<&str>,
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     let work = {
         let path = path.to_string();
         move || {

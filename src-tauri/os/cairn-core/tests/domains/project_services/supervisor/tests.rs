@@ -1,0 +1,3154 @@
+use cairn_common::protocol::CallbackRequest;
+use cairn_core::internal::fleet::TestsFleetInternal as _;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::project_services::authority;
+pub use cairn_core::internal::project_services::supervisor::testing::*;
+use cairn_core::internal::project_services::supervisor::*;
+use cairn_fleet::project_services::boot::{crashed, restart, start, stop};
+use cairn_fleet::project_services::calls::settle_answer;
+use cairn_fleet::project_services::declaration::ServiceSource;
+use cairn_fleet::project_services::machine;
+use cairn_fleet::project_services::protocol::{CallerFrame, CallerKind, Instrument};
+use cairn_fleet::project_services::runs::DelegatedScope;
+use cairn_fleet::project_services::runs::ServiceRunRole;
+use cairn_fleet::project_services::schedule::{self, ScheduleRow};
+use cairn_fleet::project_services::sources::{
+    deploy, start_at_boot, start_project_launch_services,
+};
+use cairn_fleet::project_services::state::{Cell, ServiceRef, CRASH_LIMIT};
+use cairn_fleet::project_services::types::{
+    CallError, CallRequest, LaunchError, MachineView, ServiceStatus,
+};
+use cairn_fleet::project_services::types::{
+    ServiceState, PLACEMENT_RETRIES, PLACEMENT_UNAVAILABLE,
+};
+use cairn_fleet::project_services::ServiceOwner;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+// WHY: the served lineage socket is set once per process, so a test that needs it runs in a
+// process of its own.
+#[cfg(unix)]
+fn name_callback_socket() {
+    cairn_exec::callback_roots::set_socket(std::path::PathBuf::from(format!(
+        "/tmp/cairn-test-cb-{}.sock",
+        std::process::id()
+    )));
+    cairn_exec::callback_roots::socket().expect("the socket is named");
+}
+
+async fn harness() -> Harness {
+    let (orch, config) = crate::attached_executor::attached_orchestrator().await;
+    harness_on(orch, config).await
+}
+
+async fn machine_harness(transport: &str, machines: &[&str]) -> MachineHarness {
+    machine_harness_on(harness().await, transport, machines)
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+// WHY: a loaded runner stretches a whole generation replacement past `ECHO`'s 5 s, and these tests
+// are about the replacement, not the deadline.
+const ECHO_THROUGH_REPLACEMENT: &str = "name: Echo\nlimits:\n  callTimeoutSeconds: 300\n";
+
+fn agent() -> CallerFrame {
+    CallerFrame {
+        kind: CallerKind::Agent,
+        acting_for: "cairn://p/cairn/12/1/builder".into(),
+        agent: Some(cairn_common::identity::PrincipalRef::Agent {
+            node: "cairn://p/cairn/12/1/builder".into(),
+            run_id: Some("caller-run".into()),
+        }),
+        viewer: None,
+        instrument: None,
+    }
+}
+fn page() -> CallerFrame {
+    CallerFrame {
+        kind: CallerKind::Page,
+        acting_for: "cairn://p/cairn/prep".into(),
+        agent: None,
+        viewer: Some(json!({"kind": "desktop_operator"})),
+        instrument: Some(Instrument {
+            page: "cairn://p/cairn/prep/pages/ide".into(),
+            version: 3,
+        }),
+    }
+}
+fn request(service: &str, method: &str, caller: CallerFrame) -> CallRequest {
+    CallRequest {
+        project_id: "p".into(),
+        project_key: "cairn".into(),
+        owner: ServiceOwner::Project,
+        service: service.into(),
+        method: method.into(),
+        params: json!({"hi": 1}),
+        caller,
+        timeout: None,
+    }
+}
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+async fn log_texts(h: &Harness, service: &str) -> Vec<String> {
+    cairn_fleet::project_services::log::list(
+        &h.orch.db.local,
+        "p",
+        "",
+        service,
+        None,
+        None,
+        Some(200),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| row.text)
+    .collect()
+}
+
+fn authority_of(frame: &Value) -> (String, String) {
+    (
+        frame["authority"]["runId"].as_str().unwrap().to_string(),
+        frame["authority"]["token"].as_str().unwrap().to_string(),
+    )
+}
+#[tokio::test]
+async fn overlapping_first_calls_recover_one_resident_without_replaying_old_calls() {
+    let h = harness().await;
+    h.host.recovering_generation.store(41, Ordering::Release);
+    let (first, second, ()) = tokio::join!(
+        call(&h.orch, request("echo", "echo", agent())),
+        call(&h.orch, request("echo", "echo", agent())),
+        async {
+            eventually("the first caller to observe the old generation", || {
+                supervisor(&h.orch)
+                    .status("p", &ServiceOwner::Project, "echo")
+                    .is_some_and(|status| status.state == ServiceState::Recovering)
+            })
+            .await;
+            let recovering = status(&h, "echo");
+            assert_eq!(recovering.generation, Some(41));
+            assert!(recovering
+                .last_error
+                .unwrap()
+                .contains("calls remain active"));
+            assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
+            assert!(h.host.frames_of("call").is_empty());
+            h.host.recovering_generation.store(0, Ordering::Release);
+        }
+    );
+    assert_eq!(first.unwrap()["generation"], 42);
+    assert_eq!(second.unwrap()["generation"], 42);
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 1);
+    assert_eq!(h.host.frames_of("call").len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fresh_supervisor_drains_the_executor_resident_before_its_first_direct_call() {
+    if cairn_sandbox::skip_without_nested_sandbox(
+        "a_fresh_supervisor_drains_the_executor_resident_before_its_first_direct_call",
+    ) {
+        return;
+    }
+    recover_live_executor_resident(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fresh_supervisor_drains_the_executor_resident_on_its_first_due_tick() {
+    if cairn_sandbox::skip_without_nested_sandbox(
+        "a_fresh_supervisor_drains_the_executor_resident_on_its_first_due_tick",
+    ) {
+        return;
+    }
+    recover_live_executor_resident(true).await;
+}
+
+#[cfg(unix)]
+async fn recover_live_executor_resident(scheduled_first: bool) {
+    use cairn_common::executor_protocol::ResidencyHolder;
+    use cairn_fleet::project_services::{host::LeaseHost, protocol::RunnerFrame};
+
+    name_callback_socket();
+    let h = harness().await;
+    let supervisor = supervisor(&h.orch);
+    let install_fresh_host = || {
+        supervisor.install_for_test(
+            Arc::new(LeaseHost::default()),
+            Arc::new(FakeProvider(h.source.clone())),
+        );
+    };
+    install_fresh_host();
+    let source = r#"
+        import { createInterface } from "node:readline";
+        let held;
+        let draining = false;
+        const send = (frame) => console.log(JSON.stringify(frame));
+        for await (const line of createInterface({ input: process.stdin })) {
+            const frame = JSON.parse(line);
+            if (frame.type === "hello") send({type: "ready", methods: ["hold", "echo", "barrier"]});
+            if (frame.type === "call") {
+                if (frame.method === "hold") {
+                    held = frame.id;
+                    console.error("old handler entered");
+                } else send({type: "result", id: frame.id, ok: true, value: held ?? "successor"});
+            }
+            if (frame.type === "cancel" && held === frame.id) {
+                send({type: "result", id: held, ok: true, value: "old call finished"});
+                held = undefined;
+            }
+            if (frame.type === "drain") draining = true;
+            if (draining && !held) {
+                send({type: "drained"});
+                break;
+            }
+        }
+    "#;
+    h.source.put("echo", ECHO_THROUGH_REPLACEMENT, source);
+    match call(&h.orch, request("echo", "echo", agent())).await {
+        Ok(value) => assert_eq!(value, json!("successor")),
+        Err(error) => panic!(
+            "could not boot the old service: {error:?}; log: {:?}",
+            log_texts(&h, "echo").await
+        ),
+    }
+    let target = ServiceRef::project("p", "cairn", "echo");
+    restart(&h.orch, &target, "test").await.unwrap();
+    assert_eq!(target.status(supervisor).unwrap().generation, Some(2));
+    let old_call = call(&h.orch, request("echo", "hold", agent()));
+    let observe_and_restart = async {
+        let cell = target.cell(supervisor);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !log_texts(&h, "echo")
+                .await
+                .iter()
+                .any(|line| line.contains("old handler entered"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the old service began handling its call");
+        let old = cell.serving().unwrap();
+        let id = old.pending.lock().unwrap().keys().next().unwrap().clone();
+        let old_run = old.run_id.clone();
+        let holder = ResidencyHolder::Service {
+            service_id: "project:p:echo".into(),
+        };
+        let old_relay = h
+            .orch
+            .fleet
+            .resident_relays()
+            .relay_of_process(&holder, "svc-2")
+            .unwrap();
+        h.orch.fleet.resident_relays().revoke(&old_relay);
+        old.retiring.store(true, Ordering::Release);
+        supervisor.cells.lock().unwrap().clear();
+        install_fresh_host();
+
+        if !scheduled_first {
+            let mut impatient = request("echo", "echo", agent());
+            impatient.timeout = Some(Duration::from_millis(100));
+            let refused = tokio::time::timeout(Duration::from_secs(2), call(&h.orch, impatient))
+                .await
+                .expect("recovery does not strand a caller")
+                .unwrap_err();
+            assert_eq!(refused.code, "service_recovering");
+            assert_eq!(old.pending_len(), 1);
+            h.source.put(
+                "echo",
+                ECHO_THROUGH_REPLACEMENT,
+                &source.replace(
+                    "if (frame.type === \"hello\") send",
+                    "if (frame.type === \"hello\") await Bun.sleep(6000); if (frame.type === \"hello\") send",
+                ),
+            );
+        }
+        let first_entry = async {
+            if scheduled_first {
+                let owner = ServiceOwner::Project;
+                let entries = cairn_fleet::project_services::declaration::thread_package(
+                    "echo",
+                    TUTOR,
+                    &scheduled("echo"),
+                )
+                .unwrap()
+                .declaration
+                .schedule;
+                recorded_earlier(&h, &owner, "echo", &entries).await;
+                supervisor.projects_current.store(true, Ordering::Release);
+                let rows = schedule::list(&h.orch.db.local, "p", &owner, "echo")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    schedule::fire_due(&h.orch, &target.cell(supervisor), &rows, now_secs()).await,
+                    1
+                );
+                let row = settled(&h, &owner, "echo").await;
+                assert_eq!(
+                    row.last_status.as_deref(),
+                    Some("ok"),
+                    "{:?}",
+                    row.last_error
+                );
+            } else {
+                let mut impatient = request("echo", "echo", agent());
+                impatient.timeout = Some(Duration::from_secs(4));
+                let error = call(&h.orch, impatient).await.unwrap_err();
+                assert_eq!(error.code, "service_recovering");
+                assert_eq!(
+                    target.status(supervisor).unwrap().state,
+                    ServiceState::Starting
+                );
+                assert!(h
+                    .orch
+                    .fleet
+                    .resident_relays()
+                    .relay_of_process(&holder, "svc-3")
+                    .is_some());
+                assert_eq!(
+                    call(&h.orch, request("echo", "echo", agent()))
+                        .await
+                        .unwrap(),
+                    json!("successor")
+                );
+            }
+        };
+        tokio::join!(first_entry, async {
+            eventually("the rebuilt supervisor to observe its resident", || {
+                target
+                    .status(supervisor)
+                    .is_some_and(|status| status.state == ServiceState::Recovering)
+            })
+            .await;
+            assert_eq!(old.pending_len(), 1);
+            assert_eq!(
+                old.phase(),
+                cairn_fleet::project_services::state::Phase::Ready
+            );
+            old.send(&RunnerFrame::Cancel { id }).await.unwrap();
+        });
+        let status = target.status(supervisor).unwrap();
+        assert_eq!(status.state, ServiceState::Running);
+        assert_ne!(old_run, status.run_id);
+        assert_eq!(status.generation, Some(3));
+        let new_relay = h
+            .orch
+            .fleet
+            .resident_relays()
+            .relay_of_process(&holder, "svc-3")
+            .unwrap();
+        assert_ne!(old_relay, new_relay);
+        stop(&h.orch, &target, "test").await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(old_call, observe_and_restart);
+    assert_eq!(answer.unwrap(), json!("old call finished"));
+}
+
+#[tokio::test]
+async fn a_call_starts_the_service_answers_and_revokes_its_bearer() {
+    let h = harness().await;
+    let value = call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    assert_eq!(value, json!({"params": {"hi": 1}, "generation": 1}));
+    let status = status(&h, "echo");
+    assert_eq!(status.state, ServiceState::Running);
+    assert_eq!(status.generation, Some(1));
+    assert_eq!(status.recent_calls.len(), 1);
+
+    let hello = &h.host.frames_of("hello")[0];
+    assert_eq!(hello["protocol"], 1);
+    assert_eq!(hello["service"], "echo");
+    let call_frame = &h.host.frames_of("call")[0];
+    assert_eq!(call_frame["caller"]["agent"]["run_id"], "caller-run");
+    let (run_id, token) = authority_of(call_frame);
+    assert!(
+        matches!(
+            h.orch.run_bearers.verify(&token, &local()),
+            Err(cairn_core::internal::callback::run_bearer::BearerRefusal::Revoked { .. })
+        ),
+        "a call's bearer must be revoked when the call returns"
+    );
+    assert!(h.orch.project_services.runs.get(&run_id).is_none());
+}
+#[tokio::test]
+async fn a_service_holds_a_bearer_for_its_own_run_never_the_machine_secret() {
+    let h = harness().await;
+    call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    let env = h.host.envs.lock().unwrap()[0].clone();
+    let var = |key: &str| {
+        env.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    };
+    let credential = var("CAIRN_MCP_SECRET").expect("the SDK's credential variable is set");
+    if let Ok(machine) = h.orch.mcp_auth.get_secret_for_mcp() {
+        assert_ne!(credential, machine);
+    }
+    let standing = status(&h, "echo").run_id.unwrap();
+    assert_eq!(var("CAIRN_RUN_ID"), Some(standing.clone()));
+    assert_eq!(
+        h.orch
+            .run_bearers
+            .verify(&credential, &local())
+            .unwrap()
+            .run_id(),
+        Some(standing.as_str())
+    );
+    assert_eq!(var("CAIRN_SERVICE").as_deref(), Some("echo"));
+    assert!(
+        var("CAIRN_HOME").is_none(),
+        "no pointer to the machine secret's directory"
+    );
+
+    stop(
+        &h.orch,
+        &ServiceRef::project("p", "cairn", "echo"),
+        "operator",
+    )
+    .await
+    .unwrap();
+    eventually("the standing run to end", || {
+        h.orch.project_services.runs.get(&standing).is_none()
+    })
+    .await;
+    assert!(h.orch.run_bearers.verify(&credential, &local()).is_err());
+}
+#[tokio::test]
+async fn a_dropped_caller_still_ends_its_call_and_revokes_its_bearer() {
+    let h = harness().await;
+    let orch = h.orch.clone();
+    let caller =
+        cairn_common::task::spawn(
+            async move { call(&orch, request("echo", "slow", agent())).await },
+        );
+    eventually("the slow call", || h.host.frames_of("call").len() == 1).await;
+    let (run_id, token) = authority_of(&h.host.frames_of("call")[0]);
+    caller.abort();
+    let _ = caller.await;
+    assert!(h.orch.project_services.runs.get(&run_id).is_some());
+    h.host.release_slow();
+    eventually("the call to end", || {
+        h.orch.project_services.runs.get(&run_id).is_none()
+    })
+    .await;
+    assert!(matches!(
+        h.orch.run_bearers.verify(&token, &local()),
+        Err(cairn_core::internal::callback::run_bearer::BearerRefusal::Revoked { .. })
+    ));
+    assert_eq!(status(&h, "echo").pending_calls, 0);
+}
+const DEADLINE_BEFORE_SEND: &str = "the call's deadline passed before it was sent";
+const DEADLINE_AFTER_SEND: &str = "did not finish within";
+fn calls_of(h: &Harness, method: &str) -> Vec<Value> {
+    h.host
+        .frames_of("call")
+        .into_iter()
+        .filter(|frame| frame["method"] == method)
+        .collect()
+}
+async fn dispatched(
+    h: &Harness,
+    method: &str,
+    caller: &mut tokio::task::JoinHandle<Result<Value, CallError>>,
+) -> Value {
+    let began = Instant::now();
+    loop {
+        if let Some(frame) = calls_of(h, method).into_iter().next() {
+            return frame;
+        }
+        if caller.is_finished() {
+            tokio::task::yield_now().await;
+            if let Some(frame) = calls_of(h, method).into_iter().next() {
+                return frame;
+            }
+            let outcome = caller.await.unwrap();
+            panic!(
+                "the `{method}` call ended after {:?} without reaching the service \
+                 (phase: {}): {outcome:?}; frames seen: {:?}",
+                began.elapsed(),
+                match &outcome {
+                    Err(error) if error.message == DEADLINE_BEFORE_SEND =>
+                        "deadline before dispatch",
+                    Err(error) if error.message.contains(DEADLINE_AFTER_SEND) =>
+                        "deadline after dispatch",
+                    _ => "not a deadline",
+                },
+                h.host.frames.lock().unwrap(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+async fn flush(h: &Harness, service: &str) {
+    call(&h.orch, request(service, "echo", agent()))
+        .await
+        .unwrap();
+}
+#[tokio::test]
+async fn a_deadline_after_dispatch_cancels_the_call_and_revokes_its_bearer() {
+    let h = harness().await;
+    h.source.put(
+        "patient",
+        "name: Patient\nlimits:\n  callTimeoutSeconds: 30\n",
+        "serve({})",
+    );
+    let method = "linger";
+    let mut linger = request("patient", method, agent());
+    linger.timeout = Some(Duration::from_secs(30));
+    let orch = h.orch.clone();
+    let mut caller = cairn_common::task::spawn(async move { call(&orch, linger).await });
+    let call_frame = dispatched(&h, method, &mut caller).await;
+    let (run_id, token) = authority_of(&call_frame);
+    assert!(
+        h.orch.run_bearers.verify(&token, &local()).is_ok(),
+        "the dispatched call's bearer is live while it runs"
+    );
+
+    tokio::time::pause();
+    let outcome = caller.await.unwrap();
+    tokio::time::resume();
+    let error = outcome.unwrap_err();
+    assert_eq!(error.code, "deadline", "{error:?}");
+
+    flush(&h, "patient").await;
+    let cancels = h.host.frames_of("cancel");
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    assert_eq!(cancels[0]["id"], call_frame["id"]);
+    assert_eq!(
+        calls_of(&h, method).len(),
+        1,
+        "a timed-out call is not resent"
+    );
+    assert!(matches!(
+        h.orch.run_bearers.verify(&token, &local()),
+        Err(cairn_core::internal::callback::run_bearer::BearerRefusal::Revoked { .. })
+    ));
+    assert!(h.orch.project_services.runs.get(&run_id).is_none());
+    assert_eq!(
+        count(
+            &h,
+            &format!("SELECT COUNT(*) FROM runs WHERE id = '{run_id}' AND status = 'exited'")
+        )
+        .await,
+        1
+    );
+}
+#[tokio::test]
+async fn a_live_call_s_bearer_holds_past_its_deadline_until_its_run_ends() {
+    let h = harness().await;
+    let orch = h.orch.clone();
+    let mut caller =
+        cairn_common::task::spawn(
+            async move { call(&orch, request("echo", "slow", agent())).await },
+        );
+    let frame = dispatched(&h, "slow", &mut caller).await;
+    let (run_id, token) = authority_of(&frame);
+
+    h.orch
+        .run_bearers
+        .advance_clock(Duration::from_secs(5 + 120));
+    let verified = h
+        .orch
+        .run_bearers
+        .verify(&token, &local())
+        .expect("a live call's bearer is good past its deadline");
+    assert_eq!(verified.run_id(), Some(run_id.as_str()));
+
+    h.host.release_slow();
+    caller.await.unwrap().unwrap();
+    assert!(matches!(
+        h.orch.run_bearers.verify(&token, &local()),
+        Err(cairn_core::internal::callback::run_bearer::BearerRefusal::Revoked { .. })
+    ));
+}
+#[tokio::test]
+async fn a_call_bearer_past_its_backstop_is_refused_though_its_run_never_ended() {
+    let h = harness().await;
+    let orch = h.orch.clone();
+    let mut caller =
+        cairn_common::task::spawn(
+            async move { call(&orch, request("echo", "slow", agent())).await },
+        );
+    let frame = dispatched(&h, "slow", &mut caller).await;
+    let (run_id, token) = authority_of(&frame);
+
+    h.orch
+        .run_bearers
+        .advance_clock(Duration::from_secs(5) + BEARER_BACKSTOP + Duration::from_secs(1));
+    assert!(!h.orch.run_bearers.run_is_revoked(&run_id));
+    let refusal = h.orch.run_bearers.verify(&token, &local()).unwrap_err();
+    assert!(
+        matches!(
+            &refusal,
+            cairn_core::internal::callback::run_bearer::BearerRefusal::Expired { .. }
+        ),
+        "{refusal:?}"
+    );
+
+    h.host.release_slow();
+    let _ = caller.await;
+}
+#[tokio::test]
+async fn an_answer_taken_after_the_deadline_is_recorded_as_the_deadline() {
+    let h = harness().await;
+    let method = "slow";
+    let mut brief = request("echo", method, agent());
+    brief.timeout = Some(Duration::from_secs(1));
+    let orch = h.orch.clone();
+    let mut caller = cairn_common::task::spawn(async move { call(&orch, brief).await });
+    let frame = dispatched(&h, method, &mut caller).await;
+    let (_, token) = authority_of(&frame);
+
+    h.host.release_slow();
+    std::thread::sleep(Duration::from_millis(1_300));
+    h.orch.run_bearers.advance_clock(Duration::from_secs(60));
+    assert!(h.orch.run_bearers.verify(&token, &local()).is_ok());
+
+    let error = caller.await.unwrap().unwrap_err();
+    assert_eq!(error.code, "deadline", "{error:?}");
+    let recent = status(&h, "echo").recent_calls;
+    let last = recent.last().unwrap();
+    assert_eq!(last.outcome, "deadline");
+    assert!(last.ran_ms >= 1_000, "{last:?}");
+}
+#[test]
+fn an_answer_is_the_outcome_only_when_taken_by_the_deadline() {
+    let deadline = Instant::now();
+    let late = deadline + Duration::from_millis(41_000);
+    assert_eq!(
+        settle_answer(Ok(json!(1)), deadline, deadline).unwrap(),
+        json!(1)
+    );
+    let failed = Err(CallError::new("store", "Cairn write failed (HTTP 403)"));
+    assert_eq!(
+        settle_answer(failed.clone(), deadline, deadline)
+            .unwrap_err()
+            .code,
+        "store"
+    );
+    let overran = settle_answer(failed, deadline, late).unwrap_err();
+    assert_eq!(overran.code, "deadline");
+    assert!(
+        overran.message.contains("by 41000 ms")
+            && overran
+                .message
+                .contains("failed `store`: Cairn write failed (HTTP 403)"),
+        "{overran:?}"
+    );
+}
+#[tokio::test]
+async fn a_call_row_carries_its_wait_and_its_run_apart() {
+    let h = harness().await;
+    let orch = h.orch.clone();
+    let began = Instant::now();
+    let mut caller =
+        cairn_common::task::spawn(
+            async move { call(&orch, request("echo", "slow", agent())).await },
+        );
+    dispatched(&h, "slow", &mut caller).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.host.release_slow();
+    caller.await.unwrap().unwrap();
+    let total = began.elapsed().as_millis() as u64;
+
+    let recent = status(&h, "echo").recent_calls;
+    let row = recent.last().unwrap();
+    assert!(row.ran_ms >= 300, "{row:?}");
+    assert!(
+        row.waited_ms + row.ran_ms <= total,
+        "{row:?} within {total} ms"
+    );
+}
+#[tokio::test]
+async fn a_crash_fails_pending_calls_then_restarts_at_the_next_generation() {
+    let h = harness().await;
+    call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    let orch = h.orch.clone();
+    let pending =
+        cairn_common::task::spawn(
+            async move { call(&orch, request("echo", "slow", agent())).await },
+        );
+    eventually("the slow call", || h.host.frames_of("call").len() == 2).await;
+
+    let crash = call(&h.orch, request("echo", "crash", agent()))
+        .await
+        .unwrap_err();
+    assert_eq!(crash.code, "service_crashed");
+    assert_eq!(pending.await.unwrap().unwrap_err().code, "service_crashed");
+    assert_eq!(status(&h, "echo").state, ServiceState::Backoff);
+
+    eventually("the restart", || {
+        status(&h, "echo").state == ServiceState::Running
+    })
+    .await;
+    assert_eq!(status(&h, "echo").generation, Some(2));
+    assert_eq!(status(&h, "echo").restarts, 1);
+    let value = call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    assert_eq!(value["generation"], 2);
+    let log = log_texts(&h, "echo").await;
+    assert!(
+        log.iter().any(|text| text == "panic: on purpose"),
+        "{log:?}"
+    );
+}
+#[tokio::test]
+async fn five_crashes_inside_the_window_fail_the_service() {
+    let h = harness().await;
+    let cell =
+        h.orch
+            .project_services
+            .supervisor
+            .cell("p", "cairn", &ServiceOwner::Project, "echo");
+    for crash in 0..CRASH_LIMIT {
+        crashed(&h.orch, &cell, crash as u64, "crashed on purpose").await;
+    }
+    assert_eq!(status(&h, "echo").state, ServiceState::Failed);
+    let error = call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "service_failed");
+
+    h.source.put("echo", ECHO, "serve({ fixed: true })");
+    apply_source(&h.orch, "p", &ServiceOwner::Project, "base advance", None).await;
+    assert_eq!(status(&h, "echo").state, ServiceState::Stopped);
+    call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+}
+#[tokio::test]
+async fn entering_failed_wakes_the_owning_thread() {
+    let h = thread_harness().await;
+    h.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
+             VALUES ('spanish-run', 'p', 'spanish-session', 'completed', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+    let cell = h
+        .orch
+        .project_services
+        .supervisor
+        .cell("p", "cairn", &spanish(), "tutor");
+    const FAILED_NOTICES: &str =
+        "SELECT COUNT(*) FROM messages WHERE content LIKE 'Service `tutor` is failed%'";
+    for crash in 0..CRASH_LIMIT {
+        assert_eq!(count(&h, FAILED_NOTICES).await, 0, "not before it fails");
+        crashed(&h.orch, &cell, crash as u64, "crashed on purpose").await;
+    }
+    assert_eq!(
+        tutor().status(supervisor(&h.orch)).unwrap().state,
+        ServiceState::Failed
+    );
+    assert_eq!(count(&h, FAILED_NOTICES).await, 1);
+    let notice = h
+        .orch
+        .db
+        .local
+        .query_text("SELECT content FROM messages", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(notice.contains("crashed on purpose"), "{notice}");
+}
+#[tokio::test]
+async fn a_source_change_replaces_without_dropping_an_in_flight_call() {
+    let h = harness().await;
+    h.source.put("echo", ECHO_THROUGH_REPLACEMENT, "serve({})");
+    call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    let first_hash = status(&h, "echo").source_hash.unwrap();
+    let orch = h.orch.clone();
+    let in_flight =
+        cairn_common::task::spawn(
+            async move { call(&orch, request("echo", "slow", agent())).await },
+        );
+    eventually("the slow call", || h.host.frames_of("call").len() == 2).await;
+
+    h.source
+        .put("echo", ECHO_THROUGH_REPLACEMENT, "serve({ v: 2 })");
+    apply_source(&h.orch, "p", &ServiceOwner::Project, "base advance", None).await;
+    let status_now = status(&h, "echo");
+    assert_eq!(status_now.generation, Some(2));
+    assert_ne!(status_now.source_hash.unwrap(), first_hash);
+    eventually("generation 1 to drain", || {
+        h.host.frames_of("drain").len() == 1
+    })
+    .await;
+
+    let value = call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    assert_eq!(value["generation"], 2);
+    h.host.release_slow();
+    let slow = in_flight.await.unwrap().unwrap();
+    assert_eq!(slow, json!({"slow": true, "generation": 1}));
+
+    apply_source(&h.orch, "p", &ServiceOwner::Project, "base advance", None).await;
+    assert_eq!(status(&h, "echo").generation, Some(2));
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 2);
+}
+#[tokio::test]
+async fn a_call_that_reaches_a_draining_generation_is_answered_by_the_new_one() {
+    let h = harness().await;
+    h.source.put("echo", ECHO_THROUGH_REPLACEMENT, "serve({})");
+    call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    let cell =
+        h.orch
+            .project_services
+            .supervisor
+            .cell("p", "cairn", &ServiceOwner::Project, "echo");
+    let first = cell.serving().unwrap();
+    let orch = h.orch.clone();
+    let in_flight =
+        cairn_common::task::spawn(
+            async move { call(&orch, request("echo", "slow", agent())).await },
+        );
+    eventually("the slow call", || h.host.frames_of("call").len() == 2).await;
+    h.source
+        .put("echo", ECHO_THROUGH_REPLACEMENT, "serve({ v: 2 })");
+    apply_source(&h.orch, "p", &ServiceOwner::Project, "base advance", None).await;
+    eventually("generation 1 to drain", || {
+        h.host.frames_of("drain").len() == 1
+    })
+    .await;
+
+    *cell.force_first_pick.lock().unwrap() = Some(first);
+    let value = call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    assert_eq!(
+        value["generation"], 2,
+        "re-routed to the serving generation"
+    );
+    let echoes: Vec<Value> = h
+        .host
+        .frames_of("call")
+        .into_iter()
+        .filter(|frame| frame["method"] == "echo")
+        .collect();
+    assert_eq!(
+        echoes.len(),
+        3,
+        "once to generation 1 (refused), once to generation 2"
+    );
+    assert_eq!(
+        echoes[1]["authority"]["runId"], echoes[2]["authority"]["runId"],
+        "one delegated run for the whole call"
+    );
+    h.host.release_slow();
+    assert!(in_flight.await.unwrap().is_ok());
+}
+#[tokio::test]
+async fn a_replacement_that_never_becomes_ready_keeps_the_old_generation() {
+    let h = harness().await;
+    call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    *h.host.next_boot.lock().unwrap() = Some(Boot::Exit);
+    h.source.put("echo", ECHO, "serve({ broken");
+    apply_source(&h.orch, "p", &ServiceOwner::Project, "base advance", None).await;
+
+    let status = status(&h, "echo");
+    assert_eq!(status.state, ServiceState::UpdateFailed);
+    assert!(status.last_error.unwrap().contains("failed to start"));
+    let value = call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    assert_eq!(value["generation"], 1, "generation 1 keeps serving");
+}
+#[tokio::test]
+async fn outside_a_call_a_service_reaches_only_its_home_and_the_refusal_is_logged() {
+    let h = harness().await;
+    call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    let standing = status(&h, "echo").run_id.unwrap();
+    let read = |paths: Value| CallbackRequest {
+        tool: "read_batch".into(),
+        payload: json!({ "paths": paths }),
+        run_id: Some(standing.clone()),
+        ..Default::default()
+    };
+    assert!(authority::refuse(&h.orch, &read(json!(["cairn:~/status"])))
+        .await
+        .is_none());
+    authority::refuse(&h.orch, &read(json!(["cairn:@/issues"])))
+        .await
+        .expect("a standing read outside the home is refused");
+}
+#[tokio::test]
+async fn a_page_call_reaches_only_its_threads_database_and_its_refusals_are_logged() {
+    let h = harness().await;
+    let orch = h.orch.clone();
+    let in_flight =
+        cairn_common::task::spawn(
+            async move { call(&orch, request("echo", "slow", page())).await },
+        );
+    eventually("the page call", || h.host.frames_of("call").len() == 1).await;
+    let frame = &h.host.frames_of("call")[0];
+    assert_eq!(frame["caller"]["kind"], "page");
+    assert_eq!(frame["caller"]["instrument"]["version"], 3);
+    let (run_id, _) = authority_of(frame);
+    let delegated = h.orch.project_services.runs.get(&run_id).unwrap();
+    assert!(matches!(
+        delegated.role,
+        ServiceRunRole::Delegated {
+            scope: DelegatedScope::PageCall { .. },
+            ..
+        }
+    ));
+    let attempt = |tool: &str, payload: Value| CallbackRequest {
+        tool: tool.into(),
+        payload,
+        run_id: Some(run_id.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        authority::refuse(
+            &h.orch,
+            &attempt(
+                "run",
+                json!({"commands": [{"code": "print(1)", "interpreter": "python"}]})
+            )
+        )
+        .await,
+        None
+    );
+    authority::refuse(
+        &h.orch,
+        &attempt("read_batch", json!({"paths": ["file:src/lib.rs"]})),
+    )
+    .await
+    .unwrap();
+    authority::refuse(
+        &h.orch,
+        &attempt(
+            "run",
+            json!({"commands": [{"command": "true"}], "commit_msg": "x"}),
+        ),
+    )
+    .await
+    .unwrap();
+    h.host.release_slow();
+    assert!(in_flight.await.unwrap().is_ok());
+}
+#[tokio::test]
+async fn an_undeclared_service_and_oversized_params_are_refused() {
+    let h = harness().await;
+    assert_eq!(
+        call(&h.orch, request("absent", "echo", agent()))
+            .await
+            .unwrap_err()
+            .code,
+        "unknown_service"
+    );
+    let mut big = request("echo", "echo", agent());
+    big.params = json!("x".repeat(cairn_fleet::project_services::protocol::MAX_PARAMS_BYTES + 1));
+    assert_eq!(
+        call(&h.orch, big).await.unwrap_err().code,
+        "params_too_large"
+    );
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
+}
+#[tokio::test]
+async fn a_launch_service_starts_with_its_declaration_and_stops_with_its_removal() {
+    let h = harness().await;
+    h.source
+        .put("watcher", "name: Watcher\nstart: launch\n", "serve({})");
+    apply_source(&h.orch, "p", &ServiceOwner::Project, "runner start", None).await;
+    assert_eq!(status(&h, "watcher").state, ServiceState::Running);
+    assert!(
+        h.orch
+            .project_services
+            .supervisor
+            .status("p", &ServiceOwner::Project, "echo")
+            .is_none(),
+        "on_demand waits for a call"
+    );
+
+    h.source.packages.write().unwrap().remove("watcher");
+    apply_source(&h.orch, "p", &ServiceOwner::Project, "base advance", None).await;
+    assert_eq!(status(&h, "watcher").state, ServiceState::Stopped);
+    assert_eq!(h.host.frames_of("drain").len(), 1);
+}
+const TUTOR: &str = "cairn://p/cairn/spanish/services/tutor";
+fn spanish() -> ServiceOwner {
+    ServiceOwner::Thread {
+        id: "t-1".into(),
+        home: cairn_uri::ThreadHome::top("spanish"),
+    }
+}
+fn tutor() -> ServiceRef {
+    ServiceRef {
+        project_id: "p".into(),
+        project_key: "cairn".into(),
+        owner: spanish(),
+        service: "tutor".into(),
+    }
+}
+async fn thread_harness() -> Harness {
+    let h = harness().await;
+    h.orch
+        .db
+        .local
+        .execute_script(
+            "INSERT INTO threads (id, project_id, name, created_at, updated_at)
+               VALUES ('t-1', 'p', 'spanish', 1, 1);
+             INSERT INTO threads (id, project_id, name, created_at, updated_at)
+               VALUES ('t-2', 'p', 'french', 1, 1);
+             INSERT INTO jobs (id, thread_id, project_id, node_name, agent_config_id, status,
+                               created_at, updated_at, uri_segment)
+               VALUES ('spanish-session', 't-1', 'p', 'thread', 'thread', 'running', 1, 1, 'thread');
+             INSERT INTO jobs (id, thread_id, project_id, node_name, agent_config_id, status,
+                               created_at, updated_at, uri_segment)
+               VALUES ('french-session', 't-2', 'p', 'thread', 'thread', 'running', 1, 1, 'thread');",
+        )
+        .await
+        .unwrap();
+    h
+}
+async fn write_tutor(
+    h: &Harness,
+    writer_job: &str,
+    payload: Value,
+    is_patch: bool,
+) -> Result<Option<ServiceStatus>, String> {
+    cairn_core::internal::project_services::thread_store::write(
+        &h.orch.db.local,
+        "p",
+        &spanish(),
+        "tutor",
+        TUTOR,
+        &cairn_core::internal::project_services::thread_store::ServiceWriter {
+            job_id: writer_job.into(),
+        },
+        &payload,
+        is_patch,
+        false,
+    )
+    .await?;
+    Ok(deploy(&h.orch, &tutor(), "cairn://p/cairn/spanish").await)
+}
+fn main_ts(body: &str) -> Value {
+    json!({"title": "Spanish tutor", "files": {"main.ts": body}})
+}
+fn thread_agent(acting_for: &str) -> CallerFrame {
+    CallerFrame {
+        kind: CallerKind::Agent,
+        acting_for: acting_for.into(),
+        agent: Some(cairn_common::identity::PrincipalRef::Agent {
+            node: acting_for.into(),
+            run_id: Some("caller-run".into()),
+        }),
+        viewer: None,
+        instrument: None,
+    }
+}
+fn thread_page() -> CallerFrame {
+    CallerFrame {
+        kind: CallerKind::Page,
+        acting_for: "cairn://p/cairn/spanish".into(),
+        agent: None,
+        viewer: Some(json!({"kind": "desktop_operator"})),
+        instrument: Some(Instrument {
+            page: "cairn://p/cairn/spanish/pages/lesson".into(),
+            version: 1,
+        }),
+    }
+}
+fn tutor_request(method: &str, caller: CallerFrame) -> CallRequest {
+    CallRequest {
+        owner: spanish(),
+        ..request("tutor", method, caller)
+    }
+}
+async fn tutor_log(h: &Harness) -> Vec<String> {
+    cairn_fleet::project_services::log::list(
+        &h.orch.db.local,
+        "p",
+        "t-1",
+        "tutor",
+        None,
+        None,
+        Some(200),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| row.text)
+    .collect()
+}
+#[tokio::test]
+async fn a_thread_writes_a_service_and_the_write_starts_it() {
+    let h = thread_harness().await;
+    let status = write_tutor(&h, "spanish-session", main_ts("serve({})"), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, ServiceState::Running);
+    assert_eq!(status.generation, Some(1));
+    assert!(h
+        .orch
+        .project_services
+        .supervisor
+        .status("p", &ServiceOwner::Project, "tutor")
+        .is_none());
+
+    let standing = status.run_id.unwrap();
+    assert_eq!(
+        h.orch.project_services.runs.get(&standing).unwrap().home(),
+        TUTOR
+    );
+    let agent = cairn_core_base::run_context::authenticated_agent_for_run(&h.orch.db, &standing)
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.home, TUTOR,
+        "the run's lineage resolves to the thread's service"
+    );
+
+    let value = call(
+        &h.orch,
+        tutor_request("echo", thread_agent("cairn://p/cairn/spanish")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["generation"], 1);
+}
+#[tokio::test]
+async fn a_boot_error_keeps_the_previous_generation_serving() {
+    let h = thread_harness().await;
+    write_tutor(&h, "spanish-session", main_ts("serve({})"), false)
+        .await
+        .unwrap();
+    *h.host.next_boot.lock().unwrap() = Some(Boot::Exit);
+    let status = write_tutor(
+        &h,
+        "spanish-session",
+        json!({"files": {"main.ts": "serve({ broken"}}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status.state, ServiceState::UpdateFailed);
+    assert_eq!(status.generation, Some(1), "generation 1 keeps serving");
+    assert!(status.last_error.unwrap().contains("failed to start"));
+    let value = call(
+        &h.orch,
+        tutor_request("echo", thread_agent("cairn://p/cairn/spanish")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["generation"], 1);
+
+    let fixed = write_tutor(
+        &h,
+        "spanish-session",
+        json!({"files": {"main.ts": "serve({ v: 3 })"}}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(fixed.state, ServiceState::Running);
+    assert_eq!(fixed.generation, Some(3));
+}
+#[tokio::test]
+async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
+    let h = thread_harness().await;
+    write_tutor(&h, "french-session", main_ts("serve({})"), false)
+        .await
+        .unwrap_err();
+    cairn_core::internal::project_services::thread_store::write(
+        &h.orch.db.local,
+        "p",
+        &spanish(),
+        "tutor",
+        TUTOR,
+        &cairn_core::internal::project_services::thread_store::ServiceWriter {
+            job_id: "spanish-session".into(),
+        },
+        &main_ts("serve({})"),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    for outsider in ["cairn://p/cairn/french", "cairn://p/cairn/12/1/builder"] {
+        let refused = call(&h.orch, tutor_request("echo", thread_agent(outsider)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "not_owner", "{outsider}");
+    }
+    assert_eq!(
+        h.host.launches.load(Ordering::Acquire),
+        0,
+        "a refused caller never starts the service"
+    );
+
+    let orch = h.orch.clone();
+    let in_flight = cairn_common::task::spawn(async move {
+        call(&orch, tutor_request("slow", thread_page())).await
+    });
+    eventually("the page call", || h.host.frames_of("call").len() == 1).await;
+    let (run_id, _) = authority_of(&h.host.frames_of("call")[0]);
+    let delegated = h.orch.project_services.runs.get(&run_id).unwrap();
+    assert_eq!(delegated.home(), TUTOR);
+    assert!(matches!(
+        &delegated.role,
+        ServiceRunRole::Delegated {
+            scope: DelegatedScope::PageCall { thread },
+            ..
+        } if *thread == cairn_uri::ThreadHome::top("spanish")
+    ));
+    let attempt = |tool: &str, payload: Value| CallbackRequest {
+        tool: tool.into(),
+        payload,
+        run_id: Some(run_id.clone()),
+        ..Default::default()
+    };
+    authority::refuse(
+        &h.orch,
+        &attempt(
+            "run",
+            json!({"commands": [{"code": "print(1)", "interpreter": "python"}], "executor": {"name": "local"}}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(authority::refuse(
+        &h.orch,
+        &attempt(
+            "write",
+            json!({"changes": [{"target": "cairn://p/cairn/french/db/notes", "mode": "create"}]})
+        )
+    )
+    .await
+    .is_some());
+    assert!(authority::refuse(
+        &h.orch,
+        &attempt(
+            "write",
+            json!({"changes": [{"target": "cairn://p/cairn/spanish/db/notes", "mode": "create"}]})
+        )
+    )
+    .await
+    .is_none());
+    h.host.release_slow();
+    assert!(in_flight.await.unwrap().is_ok());
+
+    let orch = h.orch.clone();
+    let in_flight = cairn_common::task::spawn(async move {
+        call(
+            &orch,
+            tutor_request("slow", thread_agent("cairn://p/cairn/spanish/task/drill")),
+        )
+        .await
+    });
+    eventually("the task call", || h.host.frames_of("call").len() == 2).await;
+    let (run_id, _) = authority_of(&h.host.frames_of("call")[1]);
+    assert!(matches!(
+        &h.orch.project_services.runs.get(&run_id).unwrap().role,
+        ServiceRunRole::Delegated {
+            scope: DelegatedScope::Owner { thread },
+            ..
+        } if *thread == cairn_uri::ThreadHome::top("spanish")
+    ));
+    h.host.release_slow();
+    assert!(in_flight.await.unwrap().is_ok());
+}
+#[tokio::test]
+async fn a_write_does_not_undo_an_explicit_stop() {
+    let h = thread_harness().await;
+    write_tutor(&h, "spanish-session", main_ts("serve({})"), false)
+        .await
+        .unwrap();
+    stop(&h.orch, &tutor(), "cairn://p/cairn/spanish")
+        .await
+        .unwrap();
+    let status = write_tutor(
+        &h,
+        "spanish-session",
+        json!({"files": {"main.ts": "serve({ v: 2 })"}}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(status.sticky_stop);
+    assert_eq!(status.state, ServiceState::Stopped);
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 1);
+    start(&h.orch, &tutor(), "cairn://p/cairn/spanish")
+        .await
+        .unwrap();
+    let value = call(
+        &h.orch,
+        tutor_request("echo", thread_agent("cairn://p/cairn/spanish")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["generation"], 2);
+}
+fn scheduled(method: &str) -> Value {
+    json!({
+        "files": {"main.ts": "serve({})"},
+        "manifest": {"schedule": [{"every": "5m", "method": method}]}
+    })
+}
+async fn count(h: &Harness, sql: &str) -> i64 {
+    h.orch
+        .db
+        .local
+        .query_text(format!("SELECT CAST(({sql}) AS TEXT)"), ())
+        .await
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+#[tokio::test]
+async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
+    let h = thread_harness().await;
+    write_tutor(&h, "spanish-session", scheduled("slow"), false)
+        .await
+        .unwrap();
+    let rows = schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "the write records the schedule");
+    let due = rows[0].anchor_at;
+    assert_eq!(rows[0].method, "slow");
+    assert_eq!(rows[0].every_ms, 5 * 60_000);
+    assert_eq!(
+        rows[0].next_due_at(due - 1),
+        Some(due),
+        "the next due time is one interval after the write"
+    );
+    assert_eq!(run_due(&h.orch, &tutor(), due - 1).await, 0);
+
+    let orch = h.orch.clone();
+    let tick = cairn_common::task::spawn(async move { run_due(&orch, &tutor(), due).await });
+    eventually("the scheduled call", || h.host.frames_of("call").len() == 1).await;
+    let frame = h.host.frames_of("call")[0].clone();
+    assert_eq!(frame["method"], "slow");
+    assert_eq!(frame["caller"]["kind"], "schedule");
+    assert_eq!(frame["caller"]["actingFor"], "cairn://p/cairn/spanish");
+
+    let (run_id, _) = authority_of(&frame);
+    assert!(matches!(
+        &h.orch.project_services.runs.get(&run_id).unwrap().role,
+        ServiceRunRole::Delegated {
+            scope: DelegatedScope::Owner { thread },
+            ..
+        } if *thread == cairn_uri::ThreadHome::top("spanish")
+    ));
+    let write_to = |target: &str| CallbackRequest {
+        tool: "write".into(),
+        payload: json!({"changes": [{"target": target, "mode": "create"}]}),
+        run_id: Some(run_id.clone()),
+        ..Default::default()
+    };
+    assert!(
+        authority::refuse(&h.orch, &write_to("cairn://p/cairn/spanish/db/releases"))
+            .await
+            .is_none(),
+        "a scheduled method writes its owner's table"
+    );
+    assert!(
+        authority::refuse(&h.orch, &write_to("cairn://p/cairn/french/db/releases"))
+            .await
+            .is_some(),
+        "and not another thread's"
+    );
+    authority::refuse(&h.orch, &write_to("cairn:~/db/releases"))
+        .await
+        .expect("a home-relative database write from a service is refused");
+    let run_of = |item: Value| CallbackRequest {
+        tool: "run".into(),
+        payload: json!({"commands": [item]}),
+        run_id: Some(run_id.clone()),
+        ..Default::default()
+    };
+    assert!(authority::refuse(
+        &h.orch,
+        &run_of(json!({"code": "console.log(1)", "interpreter": "typescript"}))
+    )
+    .await
+    .is_none());
+    for target in [
+        "cairn://mcp/axon/look",
+        "cairn://mcp/cairn-bugs/list_reports",
+    ] {
+        assert!(
+            authority::refuse(&h.orch, &run_of(json!({"target": target})))
+                .await
+                .is_none(),
+            "the owning thread's scheduled method invokes {target}"
+        );
+    }
+    authority::refuse(
+        &h.orch,
+        &run_of(json!({"target": "cairn://workflows/release"})),
+    )
+    .await
+    .expect("a workflow is not a tool target");
+    h.host.release_slow();
+    assert_eq!(tick.await.unwrap(), 1);
+
+    assert_eq!(run_due(&h.orch, &tutor(), due).await, 0);
+    assert_eq!(h.host.frames_of("call").len(), 1);
+    let row = &schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
+        .await
+        .unwrap()[0];
+    assert_eq!(row.last_status.as_deref(), Some("ok"));
+    assert_eq!(row.last_fired_occurrence_at, Some(due));
+    assert_eq!(row.next_due_at(due), Some(due + 300));
+
+    assert_eq!(count(&h, "SELECT COUNT(*) FROM messages").await, 0);
+    assert_eq!(count(&h, "SELECT COUNT(*) FROM attention_pushes").await, 0);
+    assert_eq!(
+        count(
+            &h,
+            "SELECT COUNT(*) FROM runs WHERE job_id = 'spanish-session'"
+        )
+        .await,
+        0
+    );
+}
+#[tokio::test]
+async fn the_first_failure_of_a_streak_wakes_the_thread_and_the_next_does_not() {
+    let h = thread_harness().await;
+    h.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
+             VALUES ('spanish-run', 'p', 'spanish-session', 'completed', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+    write_tutor(&h, "spanish-session", scheduled("missing"), false)
+        .await
+        .unwrap();
+    let due = schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
+        .await
+        .unwrap()[0]
+        .anchor_at;
+    let notices = "SELECT COUNT(*) FROM messages WHERE content LIKE '%started failing%'";
+
+    assert_eq!(run_due(&h.orch, &tutor(), due).await, 1);
+    assert_eq!(count(&h, notices).await, 1, "the first failure is news");
+
+    assert_eq!(run_due(&h.orch, &tutor(), due + 300).await, 1);
+    assert_eq!(count(&h, notices).await, 1, "the second failure only logs");
+    let row = &schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
+        .await
+        .unwrap()[0];
+    assert_eq!(row.consecutive_failures, 2);
+    assert_eq!(row.last_status.as_deref(), Some("failed"));
+    assert!(row
+        .last_error
+        .as_deref()
+        .is_some_and(|error| error.contains("unknown_method")));
+}
+async fn scripted_tutor(h: &Harness, outcomes: &[Option<&'static str>]) -> i64 {
+    h.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
+             VALUES ('spanish-run', 'p', 'spanish-session', 'completed', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+    h.host.scripted.lock().unwrap().extend(outcomes);
+    write_tutor(h, "spanish-session", scheduled("scripted"), false)
+        .await
+        .unwrap();
+    tutor_row(h).await.anchor_at
+}
+async fn run_occurrences(h: &Harness, first: i64, from: usize, to: usize) {
+    for n in from..to {
+        assert_eq!(run_due(&h.orch, &tutor(), first + 300 * n as i64).await, 1);
+    }
+}
+async fn streak_notices(h: &Harness) -> Vec<String> {
+    use cairn_core_base::storage::RowExt as _;
+    h.orch
+        .db
+        .local
+        .query_all(
+            "SELECT content FROM messages WHERE content LIKE '%started failing%' ORDER BY rowid",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+#[tokio::test]
+async fn streaks_of_a_reported_kind_are_quiet_and_a_new_kind_is_news() {
+    let h = thread_harness().await;
+    let first = scripted_tutor(
+        &h,
+        &[
+            Some("deadline"),
+            None,
+            Some("deadline"),
+            Some("deadline"),
+            None,
+            Some("store"),
+        ],
+    )
+    .await;
+
+    run_occurrences(&h, first, 0, 4).await;
+    assert_eq!(
+        streak_notices(&h).await.len(),
+        1,
+        "fail, succeed, fail with the same kind is one notice"
+    );
+
+    run_occurrences(&h, first, 4, 6).await;
+    let notices = streak_notices(&h).await;
+    assert_eq!(notices.len(), 2, "a new kind is news: {notices:?}");
+
+    let row = tutor_row(&h).await;
+    assert_eq!(row.consecutive_failures, 1);
+    let window = row.notice_window.unwrap();
+    assert_eq!((window.streaks, window.failures), (3, 4));
+    assert_eq!(
+        tutor_log(&h)
+            .await
+            .iter()
+            .filter(|text| text.contains("scripted"))
+            .count(),
+        6,
+        "every occurrence is still logged"
+    );
+}
+#[tokio::test]
+async fn an_owner_restart_or_rewrite_makes_the_next_streak_news() {
+    let h = thread_harness().await;
+    let first = scripted_tutor(
+        &h,
+        &[
+            Some("deadline"),
+            None,
+            Some("deadline"),
+            None,
+            Some("deadline"),
+            None,
+            Some("deadline"),
+        ],
+    )
+    .await;
+
+    run_occurrences(&h, first, 0, 2).await;
+    assert_eq!(streak_notices(&h).await.len(), 1);
+    restart(&h.orch, &tutor(), "cairn://p/cairn/spanish")
+        .await
+        .unwrap();
+    run_occurrences(&h, first, 2, 4).await;
+    let notices = streak_notices(&h).await;
+    assert_eq!(notices.len(), 2, "after a restart: {notices:?}");
+
+    let mut rewritten = scheduled("scripted");
+    rewritten["description"] = json!("a longer call timeout");
+    write_tutor(&h, "spanish-session", rewritten, false)
+        .await
+        .unwrap();
+    run_occurrences(&h, first, 4, 5).await;
+    assert_eq!(streak_notices(&h).await.len(), 3, "after a manifest write");
+
+    run_occurrences(&h, first, 5, 7).await;
+    assert_eq!(streak_notices(&h).await.len(), 3);
+}
+#[tokio::test]
+async fn a_stopped_service_skips_its_schedule() {
+    let h = thread_harness().await;
+    write_tutor(&h, "spanish-session", scheduled("echo"), false)
+        .await
+        .unwrap();
+    stop(&h.orch, &tutor(), "cairn://p/cairn/spanish")
+        .await
+        .unwrap();
+    let due = schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
+        .await
+        .unwrap()[0]
+        .anchor_at;
+    assert_eq!(run_due(&h.orch, &tutor(), due).await, 1);
+    assert!(h.host.frames_of("call").is_empty());
+    let row = &schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
+        .await
+        .unwrap()[0];
+    assert_eq!(row.last_status.as_deref(), Some("skipped"));
+    assert_eq!(row.consecutive_failures, 0);
+    assert_eq!(count(&h, "SELECT COUNT(*) FROM messages").await, 0);
+}
+#[tokio::test]
+async fn a_rewrite_without_the_schedule_drops_it() {
+    let h = thread_harness().await;
+    write_tutor(&h, "spanish-session", scheduled("echo"), false)
+        .await
+        .unwrap();
+    write_tutor(&h, "spanish-session", main_ts("serve({})"), false)
+        .await
+        .unwrap();
+    assert!(schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
+        .await
+        .unwrap()
+        .is_empty());
+}
+const STREAK_NOTICES: &str = "SELECT COUNT(*) FROM messages WHERE content LIKE '%started failing%'";
+fn unroutable() -> LaunchError {
+    LaunchError::Unplaced(
+        "service process could not be routed to its executor: no connected executor reports \
+         this execution environment"
+            .into(),
+    )
+}
+async fn scheduled_tutor_with_no_process(h: &Harness) -> i64 {
+    h.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
+             VALUES ('spanish-run', 'p', 'spanish-session', 'completed', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+    let payload = scheduled("echo");
+    cairn_core::internal::project_services::thread_store::write(
+        &h.orch.db.local,
+        "p",
+        &spanish(),
+        "tutor",
+        TUTOR,
+        &cairn_core::internal::project_services::thread_store::ServiceWriter {
+            job_id: "spanish-session".into(),
+        },
+        &payload,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let entries =
+        cairn_fleet::project_services::declaration::thread_package("tutor", TUTOR, &payload)
+            .unwrap()
+            .declaration
+            .schedule;
+    schedule::sync(
+        &h.orch.db.local,
+        "p",
+        &spanish(),
+        "tutor",
+        &entries,
+        1_000_000,
+    )
+    .await
+    .unwrap();
+    tutor_row(h).await.anchor_at
+}
+async fn tutor_row(h: &Harness) -> ScheduleRow {
+    schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
+        .await
+        .unwrap()
+        .remove(0)
+}
+#[tokio::test]
+async fn a_placement_refusal_is_retried_and_wakes_no_one() {
+    let h = thread_harness().await;
+    let due = scheduled_tutor_with_no_process(&h).await;
+    h.host.refuse.lock().unwrap().push_back(unroutable());
+
+    assert_eq!(
+        run_due(&h.orch, &tutor(), due).await,
+        0,
+        "a refused occurrence is left due, as a deferred one is"
+    );
+    let row = tutor_row(&h).await;
+    assert_eq!(row.due_at(due), Some(due), "its claim was given back");
+    assert_eq!(row.last_status, None, "and nothing was settled");
+    assert_eq!(row.consecutive_failures, 0);
+    let retry = tutor()
+        .status(supervisor(&h.orch))
+        .unwrap()
+        .placement_retries[&row.entry_key]
+        .clone();
+    assert_eq!((retry.due, retry.refusals), (due, 1));
+    assert!(retry.refusal.contains("no connected executor"), "{retry:?}");
+
+    assert_eq!(run_due(&h.orch, &tutor(), due + 60).await, 1);
+    assert_eq!(h.host.frames_of("call").len(), 1, "the retry made the call");
+    let row = tutor_row(&h).await;
+    assert_eq!(row.last_status.as_deref(), Some("ok"));
+    assert_eq!(row.last_fired_occurrence_at, Some(due));
+    assert_eq!(row.consecutive_failures, 0);
+    assert!(tutor()
+        .status(supervisor(&h.orch))
+        .unwrap()
+        .placement_retries
+        .is_empty());
+    assert_eq!(count(&h, "SELECT COUNT(*) FROM messages").await, 0);
+    assert_eq!(count(&h, "SELECT COUNT(*) FROM attention_pushes").await, 0);
+}
+#[tokio::test]
+async fn a_placement_refused_through_every_retry_fails_once_and_wakes_the_thread_once() {
+    let h = thread_harness().await;
+    let due = scheduled_tutor_with_no_process(&h).await;
+    for _ in 0..=PLACEMENT_RETRIES {
+        h.host.refuse.lock().unwrap().push_back(unroutable());
+    }
+
+    for retry in 0..PLACEMENT_RETRIES as i64 {
+        assert_eq!(run_due(&h.orch, &tutor(), due + 60 * retry).await, 0);
+        assert_eq!(tutor_row(&h).await.last_status, None);
+        assert_eq!(count(&h, STREAK_NOTICES).await, 0, "a retry wakes no one");
+    }
+    assert_eq!(
+        run_due(&h.orch, &tutor(), due + 60 * PLACEMENT_RETRIES as i64).await,
+        1
+    );
+    let row = tutor_row(&h).await;
+    assert_eq!(row.last_status.as_deref(), Some("failed"));
+    assert_eq!(row.consecutive_failures, 1, "exactly one failed outcome");
+    assert_eq!(row.last_fired_occurrence_at, Some(due));
+    assert!(
+        row.last_error
+            .as_deref()
+            .is_some_and(|error| error.contains(PLACEMENT_UNAVAILABLE)),
+        "{row:?}"
+    );
+    assert_eq!(count(&h, STREAK_NOTICES).await, 1, "and one notice");
+    let notice = h
+        .orch
+        .db
+        .local
+        .query_text("SELECT content FROM messages", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(notice.contains("no connected executor"), "{notice}");
+    assert!(tutor()
+        .status(supervisor(&h.orch))
+        .unwrap()
+        .placement_retries
+        .is_empty());
+    assert!(h.host.frames_of("call").is_empty());
+}
+#[tokio::test]
+async fn a_placement_still_refused_at_the_next_occurrence_fails_it() {
+    let h = thread_harness().await;
+    let due = scheduled_tutor_with_no_process(&h).await;
+    for _ in 0..2 {
+        h.host.refuse.lock().unwrap().push_back(unroutable());
+    }
+    assert_eq!(run_due(&h.orch, &tutor(), due).await, 0);
+    let next = due + 300;
+    assert_eq!(run_due(&h.orch, &tutor(), next).await, 1);
+    let row = tutor_row(&h).await;
+    assert_eq!(row.last_status.as_deref(), Some("failed"));
+    assert_eq!(row.consecutive_failures, 1);
+    assert_eq!(row.last_fired_occurrence_at, Some(next));
+    assert_eq!(count(&h, STREAK_NOTICES).await, 1);
+}
+#[tokio::test]
+async fn a_launch_failure_of_the_service_fails_its_occurrence_at_once() {
+    let h = thread_harness().await;
+    let due = scheduled_tutor_with_no_process(&h).await;
+    h.host.refuse.lock().unwrap().push_back(LaunchError::Failed(
+        "service package and runtime rejected".into(),
+    ));
+    assert_eq!(run_due(&h.orch, &tutor(), due).await, 1);
+    let row = tutor_row(&h).await;
+    assert_eq!(row.last_status.as_deref(), Some("failed"));
+    assert_eq!(row.consecutive_failures, 1);
+    assert!(
+        row.last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("start_failed")),
+        "{row:?}"
+    );
+    assert_eq!(count(&h, STREAK_NOTICES).await, 1);
+    assert!(tutor()
+        .status(supervisor(&h.orch))
+        .unwrap()
+        .placement_retries
+        .is_empty());
+}
+fn ungranted() -> LaunchError {
+    LaunchError::Unplaced(
+        "service residency was not granted: select execution environment executor: no live \
+         enrolled executor satisfies executor local for project p. Known executors: no \
+         executor is currently attached."
+            .into(),
+    )
+}
+#[tokio::test]
+async fn an_ungranted_residency_is_retried_and_wakes_no_one() {
+    let h = thread_harness().await;
+    let due = scheduled_tutor_with_no_process(&h).await;
+    h.host
+        .refuse_placement
+        .lock()
+        .unwrap()
+        .push_back(ungranted());
+
+    assert_eq!(run_due(&h.orch, &tutor(), due).await, 0);
+    let row = tutor_row(&h).await;
+    assert_eq!(row.due_at(due), Some(due), "its claim was given back");
+    assert_eq!(row.last_status, None);
+    assert_eq!(row.consecutive_failures, 0);
+    let retry = tutor()
+        .status(supervisor(&h.orch))
+        .unwrap()
+        .placement_retries[&row.entry_key]
+        .clone();
+    assert_eq!((retry.due, retry.refusals), (due, 1));
+    assert!(
+        retry.refusal.contains("no executor is currently attached"),
+        "{retry:?}"
+    );
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
+
+    assert_eq!(run_due(&h.orch, &tutor(), due + 60).await, 1);
+    assert_eq!(h.host.frames_of("call").len(), 1, "the retry made the call");
+    let row = tutor_row(&h).await;
+    assert_eq!(row.last_status.as_deref(), Some("ok"));
+    assert_eq!(row.last_fired_occurrence_at, Some(due));
+    assert_eq!(row.consecutive_failures, 0);
+    assert_eq!(count(&h, STREAK_NOTICES).await, 0);
+    assert_eq!(count(&h, "SELECT COUNT(*) FROM messages").await, 0);
+    assert_eq!(count(&h, "SELECT COUNT(*) FROM attention_pushes").await, 0);
+}
+#[tokio::test]
+async fn a_placement_refusing_the_declaration_fails_its_occurrence_at_once() {
+    let h = thread_harness().await;
+    let due = scheduled_tutor_with_no_process(&h).await;
+    h.host
+        .refuse_placement
+        .lock()
+        .unwrap()
+        .push_back(LaunchError::Failed(
+            "service residency is unavailable: conflicting residency declaration".into(),
+        ));
+    assert_eq!(run_due(&h.orch, &tutor(), due).await, 1);
+    let row = tutor_row(&h).await;
+    assert_eq!(row.last_status.as_deref(), Some("failed"));
+    assert_eq!(row.consecutive_failures, 1);
+    assert!(
+        row.last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("start_failed")),
+        "{row:?}"
+    );
+    assert_eq!(count(&h, STREAK_NOTICES).await, 1);
+    assert!(tutor()
+        .status(supervisor(&h.orch))
+        .unwrap()
+        .placement_retries
+        .is_empty());
+}
+async fn settled(h: &Harness, owner: &ServiceOwner, service: &str) -> ScheduleRow {
+    for _ in 0..500 {
+        let row = schedule::list(&h.orch.db.local, "p", owner, service)
+            .await
+            .unwrap()
+            .remove(0);
+        if row.last_status.is_some() {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {service}'s occurrence to settle");
+}
+async fn recorded_earlier(
+    h: &Harness,
+    owner: &ServiceOwner,
+    service: &str,
+    entries: &[cairn_fleet::project_services::declaration::ScheduleEntry],
+) {
+    schedule::sync(
+        &h.orch.db.local,
+        "p",
+        owner,
+        service,
+        entries,
+        now_secs() - 600,
+    )
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn a_thread_schedule_recovers_a_resident_at_boot_without_the_catch_up() {
+    let h = thread_harness().await;
+    let payload = scheduled("echo");
+    cairn_core::internal::project_services::thread_store::write(
+        &h.orch.db.local,
+        "p",
+        &spanish(),
+        "tutor",
+        TUTOR,
+        &cairn_core::internal::project_services::thread_store::ServiceWriter {
+            job_id: "spanish-session".into(),
+        },
+        &payload,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let entries =
+        cairn_fleet::project_services::declaration::thread_package("tutor", TUTOR, &payload)
+            .unwrap()
+            .declaration
+            .schedule;
+    recorded_earlier(&h, &spanish(), "tutor", &entries).await;
+    assert!(
+        tutor().status(supervisor(&h.orch)).is_none(),
+        "nothing runs before boot"
+    );
+
+    h.host.recovering_generation.store(41, Ordering::Release);
+    start_at_boot(&h.orch).await;
+    assert!(
+        !h.orch
+            .project_services
+            .supervisor
+            .projects_current
+            .load(Ordering::Acquire),
+        "boot does not wait for, or stand in for, the catch-up"
+    );
+    eventually("the due tick to observe the old generation", || {
+        tutor().status(supervisor(&h.orch)).is_some_and(|status| {
+            status.state == ServiceState::Recovering && status.generation == Some(41)
+        })
+    })
+    .await;
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
+    assert!(h.host.frames_of("call").is_empty());
+    h.host.recovering_generation.store(0, Ordering::Release);
+    eventually("the boot-time scheduled call", || {
+        h.host.frames_of("call").len() == 1
+    })
+    .await;
+    let frame = h.host.frames_of("call").remove(0);
+    assert_eq!(frame["method"], "echo");
+    assert_eq!(frame["caller"]["kind"], "schedule");
+    let row = settled(&h, &spanish(), "tutor").await;
+    assert_eq!(row.last_status.as_deref(), Some("ok"));
+
+    let run_id = tutor().status(supervisor(&h.orch)).unwrap().run_id.unwrap();
+    start_project_launch_services(&h.orch).await;
+    assert_eq!(
+        tutor().status(supervisor(&h.orch)).unwrap().state,
+        ServiceState::Running
+    );
+    assert_eq!(
+        count(
+            &h,
+            &format!("SELECT COUNT(*) FROM runs WHERE id = '{run_id}' AND status = 'exited'")
+        )
+        .await,
+        0
+    );
+}
+#[tokio::test]
+async fn a_held_owner_at_boot_holds_neither_another_owners_schedule_nor_its_services() {
+    let h = thread_harness().await;
+    let french = ServiceOwner::Thread {
+        id: "t-2".into(),
+        home: cairn_uri::ThreadHome::top("french"),
+    };
+    let write =
+        |owner: ServiceOwner, service: &'static str, writer: &'static str, payload: Value| {
+            let db = h.orch.db.local.clone();
+            async move {
+                let uri = owner.home("cairn", service);
+                cairn_core::internal::project_services::thread_store::write(
+                    &db,
+                    "p",
+                    &owner,
+                    service,
+                    &uri,
+                    &cairn_core::internal::project_services::thread_store::ServiceWriter {
+                        job_id: writer.into(),
+                    },
+                    &payload,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+        };
+    write(
+        french.clone(),
+        "clock",
+        "french-session",
+        json!({"files": {"main.ts": "serve({})"}, "manifest": {"start": "launch"}}),
+    )
+    .await;
+    let payload = scheduled("echo");
+    write(spanish(), "tutor", "spanish-session", payload.clone()).await;
+    let entries =
+        cairn_fleet::project_services::declaration::thread_package("tutor", TUTOR, &payload)
+            .unwrap()
+            .declaration
+            .schedule;
+    recorded_earlier(&h, &spanish(), "tutor", &entries).await;
+    assert_eq!(
+        cairn_core::internal::project_services::thread_store::owners(&h.orch.db.local)
+            .await
+            .unwrap()
+            .first()
+            .and_then(|(_, owner)| owner.thread_id().map(str::to_string))
+            .as_deref(),
+        Some("t-2"),
+        "the held owner is first in boot order"
+    );
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *h.source.held.lock().unwrap() = Some(("t-2".into(), gate.clone()));
+    let orch = h.orch.clone();
+    let boot = cairn_common::task::spawn(async move { start_at_boot(&orch).await });
+
+    eventually("spanish's due occurrence while french is held", || {
+        h.host.frames_of("call").len() == 1
+    })
+    .await;
+    let frame = h.host.frames_of("call").remove(0);
+    assert_eq!(frame["caller"]["kind"], "schedule");
+    assert_eq!(frame["caller"]["actingFor"], "cairn://p/cairn/spanish");
+    assert_eq!(
+        settled(&h, &spanish(), "tutor")
+            .await
+            .last_status
+            .as_deref(),
+        Some("ok")
+    );
+    assert!(!boot.is_finished(), "french's pass is still held");
+    assert_eq!(
+        h.host.launches.load(Ordering::Acquire),
+        1,
+        "only tutor runs"
+    );
+
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), boot)
+        .await
+        .expect("boot ends once the held read answers")
+        .unwrap();
+    assert_eq!(
+        h.orch
+            .project_services
+            .supervisor
+            .status("p", &french, "clock")
+            .expect("french's launch service has a cell")
+            .state,
+        ServiceState::Running
+    );
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 2);
+}
+const SCHEDULED_WATCHER: &str =
+    "name: Watcher\nstart: launch\nschedule:\n  - every: 5m\n    method: echo\n";
+#[tokio::test]
+async fn a_project_schedule_defers_until_the_project_pass_which_runs_once() {
+    let h = harness().await;
+    let repo = h._config.path().to_string_lossy().to_string();
+    h.orch
+        .db
+        .local
+        .execute("UPDATE projects SET repo_path = ?1 WHERE id = 'p'", (repo,))
+        .await
+        .unwrap();
+    h.source.put("watcher", SCHEDULED_WATCHER, "serve({})");
+    let entries = h
+        .source
+        .package("watcher")
+        .unwrap()
+        .unwrap()
+        .declaration
+        .schedule;
+    recorded_earlier(&h, &ServiceOwner::Project, "watcher", &entries).await;
+
+    start_at_boot(&h.orch).await;
+    let deferrals = || async {
+        log_texts(&h, "watcher")
+            .await
+            .iter()
+            .filter(|text| text.starts_with("scheduled `echo` due ") && text.contains("deferred"))
+            .count()
+    };
+    for _ in 0..500 {
+        if deferrals().await > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        deferrals().await,
+        1,
+        "boot's schedule task defers the occurrence"
+    );
+    let watcher = ServiceRef::project("p", "cairn", "watcher");
+    assert_eq!(run_due(&h.orch, &watcher, now_secs()).await, 0);
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
+    assert!(h.host.frames_of("call").is_empty());
+    let row = schedule::list(&h.orch.db.local, "p", &ServiceOwner::Project, "watcher")
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        row.last_fired_occurrence_at, None,
+        "a deferral claims nothing"
+    );
+    assert_eq!(
+        row.last_status, None,
+        "a deferral is neither run nor skipped"
+    );
+    assert_eq!(row.consecutive_failures, 0);
+
+    start_project_launch_services(&h.orch).await;
+    assert_eq!(status(&h, "watcher").state, ServiceState::Running);
+    eventually("the deferred occurrence", || {
+        h.host.frames_of("call").len() == 1
+    })
+    .await;
+    assert_eq!(h.host.frames_of("call")[0]["caller"]["kind"], "schedule");
+    let row = settled(&h, &ServiceOwner::Project, "watcher").await;
+    assert_eq!(row.last_status.as_deref(), Some("ok"));
+
+    start_project_launch_services(&h.orch).await;
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 1);
+}
+#[tokio::test]
+async fn a_missing_repository_is_named_and_its_project_skipped() {
+    let h = harness().await;
+    let missing = h._config.path().join("moved-away");
+    let missing_text = missing.to_string_lossy().to_string();
+    h.orch
+        .db
+        .local
+        .execute(
+            "UPDATE projects SET repo_path = ?1 WHERE id = 'p'",
+            (missing_text.clone(),),
+        )
+        .await
+        .unwrap();
+    cairn_core::internal::project_services::resolve_base_tip(&h.orch, "p")
+        .await
+        .err()
+        .expect("a missing repository has no base tip");
+
+    h.source
+        .put("watcher", "name: Watcher\nstart: launch\n", "serve({})");
+    start_project_launch_services(&h.orch).await;
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
+    assert!(h
+        .orch
+        .project_services
+        .supervisor
+        .status("p", &ServiceOwner::Project, "watcher")
+        .is_none());
+}
+#[tokio::test]
+async fn a_launch_service_never_idle_stops() {
+    let h = harness().await;
+    *h.source.idle.lock().unwrap() = Some(Duration::from_millis(100));
+    h.source
+        .put("watcher", "name: Watcher\nstart: launch\n", "serve({})");
+    apply_source(&h.orch, "p", &ServiceOwner::Project, "test", None).await;
+    assert_eq!(status(&h, "watcher").state, ServiceState::Running);
+    assert_eq!(status(&h, "watcher").idle_stop_after, None);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(status(&h, "watcher").state, ServiceState::Running);
+    assert!(h.host.frames_of("drain").is_empty());
+}
+#[tokio::test]
+async fn a_page_of_the_thread_gets_no_tool_targets() {
+    let h = thread_harness().await;
+    write_tutor(&h, "spanish-session", main_ts("serve({})"), false)
+        .await
+        .unwrap();
+    let orch = h.orch.clone();
+    let in_flight = cairn_common::task::spawn(async move {
+        call(&orch, tutor_request("slow", thread_page())).await
+    });
+    eventually("the page call", || h.host.frames_of("call").len() == 1).await;
+    let (run_id, _) = authority_of(&h.host.frames_of("call")[0]);
+    let refused = authority::refuse(
+        &h.orch,
+        &CallbackRequest {
+            tool: "run".into(),
+            payload: json!({"commands": [{"target": "cairn://mcp/cairn-bugs/list_reports"}]}),
+            run_id: Some(run_id),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(refused.is_some(), "a page's call invokes no tool target");
+    h.host.release_slow();
+    assert!(in_flight.await.unwrap().is_ok());
+}
+#[tokio::test]
+async fn a_prompt_from_a_scheduled_call_fails_closed_and_wakes_the_thread_once() {
+    let h = thread_harness().await;
+    h.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
+             VALUES ('spanish-run', 'p', 'spanish-session', 'completed', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+    write_tutor(&h, "spanish-session", scheduled("slow"), false)
+        .await
+        .unwrap();
+    let due = schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
+        .await
+        .unwrap()[0]
+        .anchor_at;
+    let notices = "SELECT COUNT(*) FROM messages WHERE content LIKE '%started failing%'";
+
+    for (occurrence, expected_notices) in [(due, 1), (due + 300, 1)] {
+        let calls_before = h.host.frames_of("call").len();
+        let orch = h.orch.clone();
+        let tick =
+            cairn_common::task::spawn(async move { run_due(&orch, &tutor(), occurrence).await });
+        eventually("the scheduled call", || {
+            h.host.frames_of("call").len() == calls_before + 1
+        })
+        .await;
+        let (run_id, _) = authority_of(&h.host.frames_of("call")[calls_before]);
+        let wait = cairn_core::authorization::permission::await_permission_decision(
+            &h.orch,
+            &run_id,
+            "tool-1",
+            "run",
+            &json!({"command": "touch /etc/x"}),
+            cairn_core::authorization::handoff::Handoff::Unwatched,
+        )
+        .await;
+        assert!(
+            matches!(&wait, cairn_core::authorization::permission::PermissionWait::Unavailable(why) if why.contains("cannot raise a permission prompt")),
+            "a service call never prompts"
+        );
+        assert_eq!(
+            count(&h, "SELECT COUNT(*) FROM permission_requests").await,
+            0,
+            "no prompt was persisted"
+        );
+        h.host.release_slow();
+        assert_eq!(tick.await.unwrap(), 1);
+        let row = &schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
+            .await
+            .unwrap()[0];
+        assert_eq!(row.last_status.as_deref(), Some("failed"));
+        assert!(row
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("prompt_refused")));
+        assert_eq!(count(&h, notices).await, expected_notices);
+    }
+}
+
+const LINUX: &str = "x86_64-unknown-linux-gnu";
+fn fleet_manifest() -> String {
+    let probed = native_manifest("mcp-stdio");
+    probed[..probed.find("probe:\n").unwrap()].replace("placement: per-machine", "placement: fleet")
+}
+async fn fleet_harness(machines: Vec<MachineView>) -> MachineHarness {
+    let h = harness().await;
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path().join("services/probe");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("service.yaml"), fleet_manifest()).unwrap();
+    h.source.packs.lock().unwrap().push((
+        "kit".to_string(),
+        Arc::new(
+            cairn_fleet::project_services::pack_source::PackServiceSource::at_root(
+                "kit",
+                pack.path().to_path_buf(),
+            ),
+        ),
+    ));
+    *h.host.machines.lock().unwrap() = Some(machines);
+    MachineHarness { h, _pack: pack }
+}
+fn reporting(
+    name: &str,
+    target: &str,
+    outcome: cairn_common::executor_protocol::MachineServiceInstallOutcome,
+) -> MachineView {
+    MachineView {
+        floors_service_residents: true,
+        name: name.to_string(),
+        target: Some(target.to_string()),
+        installed: vec![cairn_common::executor_protocol::InstalledMachineService {
+            pack: "kit".to_string(),
+            service: "probe".to_string(),
+            sha256: PROBE_SHA.to_string(),
+            version: "1.0.0".to_string(),
+            outcome,
+        }],
+    }
+}
+#[tokio::test]
+async fn a_machine_view_follows_what_the_machine_advertises() {
+    use cairn_common::executor_protocol::MachineServiceInstallOutcome::{Installed, Installing};
+    let h = harness().await;
+    let _machine = h.orch.fleet.attach_unreported_machine_for_test("fedora");
+    for outcome in [Installing, Installed] {
+        let expected = reporting("fedora", LINUX, outcome);
+        h.orch
+            .fleet
+            .advertise_capabilities_for_test("fedora", |capabilities| {
+                capabilities.arch = "x86_64".into();
+                capabilities.machine_services = expected.installed.clone();
+                capabilities.credential_floor_service_residents = true;
+            });
+        let views =
+            cairn_core::internal::project_services::supervisor::machine::attached_machines(&h.orch);
+        assert_eq!(
+            views.iter().find(|view| view.name == "fedora"),
+            Some(&expected)
+        );
+    }
+}
+fn install_on_host(h: &Harness) -> std::path::PathBuf {
+    let program = cairn_common::executor_protocol::ManagedProgram {
+        pack: "kit".to_string(),
+        service: "probe".to_string(),
+        sha256: PROBE_SHA.to_string(),
+        executable: "probe".to_string(),
+    };
+    let dir = h
+        .orch
+        .config_dir
+        .join(cairn_common::executor_protocol::MACHINE_SERVICE_TOOLS_DIR)
+        .join(program.install_dir_name());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("probe"), b"#!/bin/sh\n").unwrap();
+    std::fs::write(
+        dir.join(cairn_common::executor_protocol::MACHINE_SERVICE_MARKER),
+        PROBE_SHA,
+    )
+    .unwrap();
+    dir.join("probe")
+}
+fn fleet_instance(h: &Harness, machine: &str) -> machine::MachineServiceInstance {
+    machine::instances(&h.orch, &probe_key())
+        .into_iter()
+        .find(|instance| instance.machine == machine)
+        .unwrap_or_else(|| panic!("{machine} has a fleet instance"))
+}
+#[tokio::test]
+async fn a_fleet_service_starts_no_resident() {
+    use cairn_common::executor_protocol::MachineServiceInstallOutcome::Installed;
+    let m = fleet_harness(vec![
+        reporting("local", LINUX, Installed),
+        reporting("fedora", LINUX, Installed),
+    ])
+    .await;
+    install_on_host(&m.h);
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    assert!(launched_on(&m.h).is_empty());
+    assert!(machine_cell(&m.h, "local").is_none());
+    assert!(machine_cell(&m.h, "fedora").is_none());
+}
+#[tokio::test]
+async fn a_fleet_services_state_on_each_machine_is_its_install_report() {
+    use cairn_common::executor_protocol::MachineServiceInstallOutcome as Outcome;
+    let m = fleet_harness(vec![
+        reporting("local", LINUX, Outcome::Installed),
+        reporting("fedora", LINUX, Outcome::Installing),
+        reporting(
+            "bgsrv-ub",
+            LINUX,
+            Outcome::NotInstalled {
+                reason: "artifact unavailable".to_string(),
+            },
+        ),
+        MachineView {
+            floors_service_residents: true,
+            name: "bginf-sp1".to_string(),
+            target: Some("aarch64-unknown-linux-gnu".to_string()),
+            installed: Vec::new(),
+        },
+        view("quiet"),
+    ])
+    .await;
+    let program = install_on_host(&m.h);
+
+    let local = fleet_instance(&m.h, "local");
+    assert_eq!(local.state, machine::InstanceState::Ready);
+    assert!(local.fleet && local.serves_mcp);
+    let launch = local.launch.expect("the host launches what it holds");
+    assert_eq!(launch.program, program.to_string_lossy());
+    assert_eq!(launch.args, ["serve"]);
+
+    let fedora = fleet_instance(&m.h, "fedora");
+    assert_eq!(fedora.state, machine::InstanceState::Installing);
+    assert!(!fedora.serves_mcp && fedora.launch.is_none());
+    assert_eq!(
+        fleet_instance(&m.h, "bgsrv-ub").state,
+        machine::InstanceState::NotInstalled {
+            reason: "artifact unavailable".to_string()
+        }
+    );
+    assert_eq!(
+        fleet_instance(&m.h, "bginf-sp1").state,
+        machine::InstanceState::NotInstalled {
+            reason: "the pack ships no artifact for this machine".to_string()
+        }
+    );
+    assert_eq!(
+        fleet_instance(&m.h, "quiet").state,
+        machine::InstanceState::NotInstalled {
+            reason: "the machine has not reported it yet".to_string()
+        }
+    );
+    assert!(machine::instances_on(&m.h.orch, "fedora")
+        .iter()
+        .any(|instance| instance.key == probe_key() && instance.fleet));
+    assert!(machine::selected_keys(&m.h.orch).contains(&probe_key()));
+
+    let snapshot = cairn_core::config::machine_services::MachineServiceSnapshot::capture(&m.h.orch);
+    assert_eq!(snapshot.ready_on(&probe_key()), ["local"]);
+    assert_eq!(
+        snapshot
+            .host_launch(&probe_key())
+            .map(|(_, launch)| launch.program.clone()),
+        Some(program.to_string_lossy().into_owned())
+    );
+}
+#[tokio::test]
+async fn the_host_is_ready_only_with_a_marked_install_or_an_override() {
+    use cairn_common::executor_protocol::MachineServiceInstallOutcome::Installed;
+    let m = fleet_harness(vec![reporting("fedora", LINUX, Installed)]).await;
+    assert_eq!(
+        fleet_instance(&m.h, "local").state,
+        machine::InstanceState::MachineAbsent
+    );
+
+    *m.h.host.machines.lock().unwrap() = Some(vec![
+        reporting("local", LINUX, Installed),
+        reporting("fedora", LINUX, Installed),
+    ]);
+    let unmarked = fleet_instance(&m.h, "local");
+    let machine::InstanceState::NotInstalled { .. } = &unmarked.state else {
+        panic!("an unmarked install is not one: {:?}", unmarked.state);
+    };
+    assert!(unmarked.launch.is_none());
+
+    select(&m.h, "local");
+    let overridden = fleet_instance(&m.h, "local");
+    assert_eq!(overridden.state, machine::InstanceState::Ready);
+    assert_eq!(
+        overridden.launch.map(|launch| launch.program),
+        Some("/opt/probe/bin/probe".to_string()),
+        "the host's override wins over the managed path"
+    );
+}
+#[tokio::test]
+async fn a_fleet_service_is_served_to_every_machine_it_ships_for() {
+    let m = fleet_harness(vec![view("fedora")]).await;
+    let wanted =
+        cairn_core::internal::fleet::machine_services::wanted_artifacts(&m.h.orch, "fedora", LINUX);
+    assert_eq!(wanted.len(), 1);
+    assert_eq!(
+        (wanted[0].pack.as_str(), wanted[0].service.as_str()),
+        ("kit", "probe")
+    );
+    assert_eq!(wanted[0].sha256, PROBE_SHA);
+    assert_eq!(wanted[0].archive, None);
+    assert_eq!(wanted[0].prove_args, ["--version"]);
+    assert!(
+        cairn_core::internal::fleet::machine_services::wanted_artifacts(
+            &m.h.orch,
+            "bginf-sp1",
+            "aarch64-unknown-linux-gnu"
+        )
+        .is_empty()
+    );
+
+    select(&m.h, "fedora");
+    assert!(
+        cairn_core::internal::fleet::machine_services::wanted_artifacts(&m.h.orch, "fedora", LINUX)
+            .is_empty(),
+        "an overridden machine runs its own binary and is served nothing"
+    );
+    assert_eq!(
+        cairn_core::internal::fleet::machine_services::wanted_artifacts(&m.h.orch, "other", LINUX)
+            .len(),
+        1
+    );
+}
+fn unselect(h: &Harness, machine: &str) {
+    cairn_core::config::settings::mutate_fleet(
+        &h.orch.config_dir,
+        |config| Ok(config.machine_services.unselect(&probe_key(), machine)),
+        |_| {},
+    )
+    .unwrap();
+}
+fn machine_cell(h: &Harness, machine: &str) -> Option<Arc<Cell>> {
+    h.orch
+        .project_services
+        .supervisor
+        .existing("", &ServiceOwner::pack("kit", machine), "probe")
+}
+fn launched_on(h: &Harness) -> Vec<String> {
+    let mut machines: Vec<String> = h
+        .host
+        .native_launches
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|launch| launch.machine.clone())
+        .collect();
+    machines.sort();
+    machines
+}
+
+#[tokio::test]
+async fn a_selection_of_two_machines_starts_one_resident_on_each() {
+    let m = machine_harness("none", &["alpha", "beta", "gamma"]).await;
+    select(&m.h, "alpha");
+    select(&m.h, "beta");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    assert_eq!(launched_on(&m.h), ["alpha", "beta"]);
+    assert!(machine_cell(&m.h, "gamma").is_none());
+
+    for launch in m.h.host.native_launches.lock().unwrap().iter() {
+        assert_eq!(launch.program, "/opt/probe/bin/probe");
+        assert_eq!(launch.args, ["serve"]);
+        assert!(
+            launch.env.iter().all(|(key, _)| !key.starts_with("CAIRN_")),
+            "no CAIRN_* variable reaches a native resident: {:?}",
+            launch.env
+        );
+    }
+    assert_eq!(instance_state(&m.h, "alpha"), machine::InstanceState::Ready);
+
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    assert_eq!(launched_on(&m.h).len(), 2);
+}
+#[tokio::test]
+async fn removing_a_selection_drains_and_forgets_the_cell() {
+    let m = machine_harness("none", &["alpha", "beta"]).await;
+    select(&m.h, "alpha");
+    select(&m.h, "beta");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    unselect(&m.h, "beta");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    eventually("beta's resident to end", || {
+        m.h.host
+            .native_ended
+            .lock()
+            .unwrap()
+            .contains(&"beta".to_string())
+    })
+    .await;
+    assert!(machine_cell(&m.h, "beta").is_none(), "its cell is gone");
+    assert!(machine_cell(&m.h, "alpha").is_some());
+    let left: Vec<String> = machine::instances(&m.h.orch, &probe_key())
+        .into_iter()
+        .map(|instance| instance.machine)
+        .collect();
+    assert_eq!(left, ["alpha"]);
+}
+#[tokio::test]
+async fn a_renamed_machine_drains_its_old_cell_and_serves_under_its_new_name() {
+    let m = machine_harness("none", &["alpha"]).await;
+    select(&m.h, "alpha");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    cairn_core::config::settings::mutate_fleet(
+        &m.h.orch.config_dir,
+        |config| {
+            config.machine_services.rename_machine("alpha", "delta");
+            Ok(())
+        },
+        |_| {},
+    )
+    .unwrap();
+    *m.h.host.machines.lock().unwrap() = Some(vec![view("delta")]);
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch,
+        "machine renamed",
+    )
+    .await;
+    eventually("the old name's resident to end", || {
+        m.h.host
+            .native_ended
+            .lock()
+            .unwrap()
+            .contains(&"alpha".to_string())
+    })
+    .await;
+    assert!(
+        machine_cell(&m.h, "alpha").is_none(),
+        "the old name's cell is drained"
+    );
+    let delta = machine_cell(&m.h, "delta").expect("the new name has a cell");
+    assert!(delta.serving().is_some(), "and it serves");
+    assert_eq!(launched_on(&m.h), ["alpha", "delta"]);
+    assert_eq!(instance_state(&m.h, "delta"), machine::InstanceState::Ready);
+}
+#[tokio::test]
+async fn a_selected_machine_that_is_away_starts_when_it_attaches() {
+    let m = machine_harness("none", &["alpha"]).await;
+    select(&m.h, "gamma");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    assert!(launched_on(&m.h).is_empty());
+    assert_eq!(
+        instance_state(&m.h, "gamma"),
+        machine::InstanceState::MachineAbsent
+    );
+
+    m.h.host
+        .machines
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .push(view("gamma"));
+    eventually("the resident to start on attach", || {
+        launched_on(&m.h) == ["gamma"]
+    })
+    .await;
+
+    let exit = m.h.host.native_exits.lock().unwrap()["gamma"].clone();
+    m.h.host.machines.lock().unwrap().as_mut().unwrap().clear();
+    exit.send((None, true)).unwrap();
+    let cell = machine_cell(&m.h, "gamma").unwrap();
+    eventually("the cell to stop", || {
+        cell.state.lock().unwrap().status == ServiceState::Stopped
+    })
+    .await;
+    assert!(cell.state.lock().unwrap().crashes.is_empty());
+    assert_eq!(
+        instance_state(&m.h, "gamma"),
+        machine::InstanceState::MachineAbsent
+    );
+}
+#[tokio::test]
+async fn a_machine_service_backs_off_and_fails_like_any_service() {
+    let m = machine_harness("none", &["alpha"]).await;
+    select(&m.h, "alpha");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    let cell = machine_cell(&m.h, "alpha").unwrap();
+    let exit = m.h.host.native_exits.lock().unwrap()["alpha"].clone();
+    exit.send((Some(3), false)).unwrap();
+    eventually("the crash to back off", || {
+        cell.state.lock().unwrap().status == ServiceState::Backoff
+    })
+    .await;
+    assert!(matches!(
+        instance_state(&m.h, "alpha"),
+        machine::InstanceState::Degraded { .. }
+    ));
+    for crash in 1..CRASH_LIMIT {
+        crashed(&m.h.orch, &cell, crash as u64 + 10, "crashed on purpose").await;
+    }
+    assert_eq!(cell.state.lock().unwrap().status, ServiceState::Failed);
+    assert!(matches!(
+        instance_state(&m.h, "alpha"),
+        machine::InstanceState::Failed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_machine_service_its_executor_will_not_admit_backs_off_without_failing() {
+    let m = machine_harness("none", &["alpha"]).await;
+    for _ in 0..=CRASH_LIMIT {
+        m.h.host
+            .refuse
+            .lock()
+            .unwrap()
+            .push_back(LaunchError::Unplaced(
+                "service process was not admitted by its executor: resident storage guard refused \
+             preparation: GuardEvidence { reason: AccountingUnavailable }"
+                    .into(),
+            ));
+    }
+    select(&m.h, "alpha");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    let cell = machine_cell(&m.h, "alpha").unwrap();
+    assert_eq!(cell.state.lock().unwrap().status, ServiceState::Backoff);
+    assert!(launched_on(&m.h).is_empty());
+
+    eventually("the resident to start once admitted", || {
+        launched_on(&m.h) == ["alpha"]
+    })
+    .await;
+    eventually("the service to run", || {
+        cell.state.lock().unwrap().status == ServiceState::Running
+    })
+    .await;
+    let state = cell.state.lock().unwrap();
+    assert!(state.crashes.is_empty(), "no refusal counted as a crash");
+    assert_eq!(state.placement_refusals, 0, "the placement reset the count");
+}
+
+#[tokio::test]
+async fn a_probe_that_does_not_answer_degrades_without_a_crash() {
+    let m = machine_harness("none", &["alpha"]).await;
+    select(&m.h, "alpha");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    let cell = machine_cell(&m.h, "alpha").unwrap();
+    let incarnation = cell.serving().expect("it booted through its probe");
+    assert!(m.h.host.probes.load(Ordering::Acquire) >= 1);
+
+    *m.h.host.probe_answer.lock().unwrap() = Some(Err("timed out".to_string()));
+    let report = machine::probe_once(&m.h.orch, &cell, &incarnation).await;
+    *cell.machine.as_ref().unwrap().probe.lock().unwrap() = Some(report);
+    assert_eq!(
+        instance_state(&m.h, "alpha"),
+        machine::InstanceState::Degraded {
+            reason: "timed out".to_string()
+        }
+    );
+    assert!(cell.state.lock().unwrap().crashes.is_empty());
+    assert_eq!(cell.state.lock().unwrap().status, ServiceState::Running);
+
+    *m.h.host.probe_answer.lock().unwrap() = Some(Ok(
+        r#"{"ready": false, "reason": "permission-denied"}"#.to_string(),
+    ));
+    let report = machine::probe_once(&m.h.orch, &cell, &incarnation).await;
+    *cell.machine.as_ref().unwrap().probe.lock().unwrap() = Some(report);
+    let waiting = instance_state(&m.h, "alpha");
+    assert!(
+        matches!(waiting, machine::InstanceState::WaitingForOperator { .. }),
+        "{waiting:?}"
+    );
+}
+#[tokio::test]
+async fn a_state_change_is_announced_once_and_an_unchanged_probe_not_at_all() {
+    let m = machine_harness("none", &["alpha"]).await;
+    select(&m.h, "alpha");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    let cell = machine_cell(&m.h, "alpha").unwrap();
+    let incarnation = cell.serving().unwrap();
+    eventually("the first pass", || {
+        m.h.host.probes.load(Ordering::Acquire) >= 2
+    })
+    .await;
+    let settle = |orch: &Orchestrator, cell: &Arc<Cell>| machine::announce_state(orch, cell);
+    settle(&m.h.orch, &cell);
+    assert!(
+        !settle(&m.h.orch, &cell),
+        "nothing moved since the last announcement"
+    );
+
+    let probe =
+        |answer: &str| *m.h.host.probe_answer.lock().unwrap() = Some(Ok(answer.to_string()));
+    probe(r#"{"ready": true}"#);
+    let report = machine::probe_once(&m.h.orch, &cell, &incarnation).await;
+    *cell.machine.as_ref().unwrap().probe.lock().unwrap() = Some(report);
+    assert!(
+        !settle(&m.h.orch, &cell),
+        "a probe that says the same thing stays silent"
+    );
+
+    probe(r#"{"ready": false, "reason": "permission-denied"}"#);
+    let report = machine::probe_once(&m.h.orch, &cell, &incarnation).await;
+    *cell.machine.as_ref().unwrap().probe.lock().unwrap() = Some(report);
+    assert!(settle(&m.h.orch, &cell), "ready to waiting is a change");
+    assert!(!settle(&m.h.orch, &cell), "and it is announced once");
+}
+#[tokio::test]
+async fn a_declaration_without_a_size_fails_naming_it() {
+    let m = machine_harness("none", &["alpha"]).await;
+    let manifest: String = native_manifest("none")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("size:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(m._pack.path().join("services/probe/service.yaml"), manifest).unwrap();
+    select(&m.h, "alpha");
+    let machine::InstanceState::Failed { .. } = instance_state(&m.h, "alpha") else {
+        panic!("{:?}", instance_state(&m.h, "alpha"));
+    };
+}
+#[tokio::test]
+async fn a_native_resident_whose_first_probe_fails_does_not_boot() {
+    let m = machine_harness("none", &["alpha"]).await;
+    *m.h.host.probe_answer.lock().unwrap() = Some(Ok("not json".to_string()));
+    select(&m.h, "alpha");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    let cell = machine_cell(&m.h, "alpha").unwrap();
+    assert!(cell.serving().is_none());
+    assert_eq!(
+        cell.state.lock().unwrap().status,
+        ServiceState::Backoff,
+        "a resident that cannot start backs off rather than retrying hot"
+    );
+}
+#[tokio::test]
+async fn a_machine_service_is_not_called_as_a_service() {
+    let m = machine_harness("none", &["alpha"]).await;
+    let error = call(
+        &m.h.orch,
+        CallRequest {
+            owner: ServiceOwner::pack("kit", "alpha"),
+            ..request("probe", "status", agent())
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "not_callable");
+}
+#[tokio::test]
+async fn an_instance_keeps_one_facade_and_each_connection_gets_a_fresh_process() {
+    let m = machine_harness("mcp-stdio", &["alpha", "beta"]).await;
+    select(&m.h, "alpha");
+    select(&m.h, "beta");
+    cairn_core::internal::project_services::supervisor::machine::apply_machine_services(
+        &m.h.orch, "test",
+    )
+    .await;
+    let alpha = machine_cell(&m.h, "alpha").unwrap();
+    let beta = machine_cell(&m.h, "beta").unwrap();
+    let probe = machine::facade_for(&m.h.orch, &alpha).unwrap();
+    let verb = machine::facade_for(&m.h.orch, &alpha).unwrap();
+    assert!(Arc::ptr_eq(&probe, &verb), "one instance, one facade");
+    assert_eq!(probe.key(), "kit/probe@alpha");
+    let elsewhere = machine::facade_for(&m.h.orch, &beta).unwrap();
+    assert!(!Arc::ptr_eq(&probe, &elsewhere));
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = probe.open().await.unwrap();
+    stream.write_all(b"{\"jsonrpc\":\"2.0\"}\n").await.unwrap();
+    let mut echoed = [0u8; 18];
+    stream.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(
+        &echoed, b"{\"jsonrpc\":\"2.0\"}\n",
+        "stdin and stdout are the resident's"
+    );
+    let first = alpha.serving().unwrap().generation;
+
+    let _second = probe.open().await.unwrap();
+    let second = alpha.serving().unwrap().generation;
+    assert_ne!(first, second, "a fresh process for a fresh connection");
+    assert!(
+        alpha.state.lock().unwrap().crashes.is_empty(),
+        "letting a resident go is not a crash"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_on_demand_service_stops_and_the_next_call_starts_it() {
+    let h = harness().await;
+    *h.source.idle.lock().unwrap() = Some(Duration::from_millis(150));
+    call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&h, "echo").idle_stop_after,
+        Some(Duration::from_millis(150))
+    );
+
+    let orch = h.orch.clone();
+    let slow =
+        cairn_common::task::spawn(
+            async move { call(&orch, request("echo", "slow", agent())).await },
+        );
+    eventually("the slow call", || h.host.frames_of("call").len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(status(&h, "echo").state, ServiceState::Running);
+    h.host.release_slow();
+    assert!(slow.await.unwrap().is_ok());
+
+    eventually("the idle stop", || {
+        status(&h, "echo").state == ServiceState::Stopped
+    })
+    .await;
+    assert!(
+        !status(&h, "echo").sticky_stop,
+        "an idle stop is not sticky"
+    );
+    eventually("the drain", || h.host.frames_of("drain").len() == 1).await;
+
+    let value = call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    assert_eq!(value["generation"], 2, "the next call boots it again");
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 2);
+}
+#[tokio::test]
+async fn a_deadline_before_dispatch_sends_nothing_and_ends_its_delegation() {
+    let h = harness().await;
+    h.source.put(
+        "narrow",
+        "name: Narrow\nlimits:\n  concurrency: 1\n  callTimeoutSeconds: 5\n",
+        "serve({})",
+    );
+    let orch = h.orch.clone();
+    let holder =
+        cairn_common::task::spawn(
+            async move { call(&orch, request("narrow", "slow", agent())).await },
+        );
+    let holder_frame = eventually_frame(&h, "slow").await;
+    let (holder_run, _) = authority_of(&holder_frame);
+    let incarnation = h
+        .orch
+        .project_services
+        .supervisor
+        .cell("p", "cairn", &ServiceOwner::Project, "narrow")
+        .serving()
+        .unwrap();
+
+    let timeout = Duration::from_millis(200);
+    let mut hang = request("narrow", "hang", agent());
+    hang.timeout = Some(timeout);
+    let orch = h.orch.clone();
+    let caller = cairn_common::task::spawn(async move { call(&orch, hang).await });
+    eventually("the call to queue behind the held place", || {
+        incarnation.waiting.load(Ordering::Acquire) == 1
+    })
+    .await;
+    let queued = Instant::now();
+    while queued.elapsed() <= timeout {
+        tokio::time::sleep(timeout.saturating_sub(queued.elapsed()) + Duration::from_millis(1))
+            .await;
+    }
+    assert!(
+        !caller.is_finished(),
+        "the call is still queued for the gate"
+    );
+
+    let standing = status(&h, "narrow").run_id.unwrap();
+    let job = cairn_fleet::project_services::rows::ensure_service_job(
+        &h.orch.db.local,
+        "p",
+        &ServiceOwner::Project,
+        "narrow",
+    )
+    .await
+    .unwrap();
+    let delegated_where = format!(
+        "FROM runs WHERE job_id = '{job}' AND status = 'live' AND id NOT IN ('{standing}', '{holder_run}')"
+    );
+    assert_eq!(
+        count(&h, &format!("SELECT COUNT(*) {delegated_where}")).await,
+        1
+    );
+    let delegated = h
+        .orch
+        .db
+        .local
+        .query_opt_text(format!("SELECT id {delegated_where}"), ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(h.orch.project_services.runs.get(&delegated).is_some());
+    assert!(!h.orch.run_bearers.run_is_revoked(&delegated));
+
+    h.host.release_slow();
+    assert!(holder.await.unwrap().is_ok());
+    let error = caller.await.unwrap().unwrap_err();
+    assert_eq!(error.code, "deadline", "{error:?}");
+
+    flush(&h, "narrow").await;
+    assert!(
+        calls_of(&h, "hang").is_empty(),
+        "{:?}",
+        calls_of(&h, "hang")
+    );
+    assert!(h.host.frames_of("cancel").is_empty());
+    assert!(h.orch.run_bearers.run_is_revoked(&delegated));
+    assert!(h.orch.project_services.runs.get(&delegated).is_none());
+    assert_eq!(
+        count(
+            &h,
+            &format!("SELECT COUNT(*) FROM runs WHERE id = '{delegated}' AND status = 'exited'")
+        )
+        .await,
+        1
+    );
+}
+#[tokio::test]
+async fn calls_past_concurrency_and_queue_are_busy() {
+    let h = harness().await;
+    h.source.put(
+        "narrow",
+        "name: Narrow\nlimits:\n  concurrency: 1\n  callTimeoutSeconds: 5\n",
+        "serve({})",
+    );
+    let mut held = Vec::new();
+    for expected in 1..=3 {
+        let orch = h.orch.clone();
+        held.push(cairn_common::task::spawn(async move {
+            call(&orch, request("narrow", "slow", agent())).await
+        }));
+        if expected == 1 {
+            eventually("the first call", || h.host.frames_of("call").len() == 1).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let busy = call(&h.orch, request("narrow", "echo", agent()))
+        .await
+        .unwrap_err();
+    assert_eq!(busy.code, "busy");
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        h.host.release_slow();
+    }
+    for call in held {
+        assert!(call.await.unwrap().is_ok());
+    }
+}
+#[tokio::test]
+async fn a_stop_is_sticky_until_a_start() {
+    let h = harness().await;
+    call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap();
+    stop(
+        &h.orch,
+        &ServiceRef::project("p", "cairn", "echo"),
+        "cairn://p/cairn/12/1/builder",
+    )
+    .await
+    .unwrap();
+    assert_eq!(status(&h, "echo").state, ServiceState::Stopped);
+    let error = call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "service_stopped");
+    h.source.put("echo", ECHO, "serve({ v: 3 })");
+    apply_source(&h.orch, "p", &ServiceOwner::Project, "base advance", None).await;
+    assert_eq!(
+        call(&h.orch, request("echo", "echo", agent()))
+            .await
+            .unwrap_err()
+            .code,
+        "service_stopped"
+    );
+    start(
+        &h.orch,
+        &ServiceRef::project("p", "cairn", "echo"),
+        "operator",
+    )
+    .await
+    .unwrap();
+    assert!(call(&h.orch, request("echo", "echo", agent()))
+        .await
+        .is_ok());
+}
+async fn eventually_frame(h: &Harness, method: &str) -> Value {
+    eventually("the call frame", || !calls_of(h, method).is_empty()).await;
+    calls_of(h, method).remove(0)
+}
+#[tokio::test]
+async fn a_service_calls_batch_is_named_by_its_project_request_address() {
+    use cairn_core::runs::batches::{detached, ledger};
+    let h = harness().await;
+    let db = &h.orch.db.local;
+    let job = cairn_fleet::project_services::rows::ensure_service_job(
+        db,
+        "p",
+        &ServiceOwner::Project,
+        "echo",
+    )
+    .await
+    .unwrap();
+    let run = cairn_core::internal::project_services::mint_service_run(db, "p", &job)
+        .await
+        .unwrap();
+    let request = "0d1a4f61-0000-4000-8000-0000000000aa";
+    ledger::testing::seed(db, request, "toolu_service", &job, &run, "p", 1_000).await;
+    let address = format!("cairn://p/cairn/requests/{request}");
+
+    assert_eq!(detached::handle_for(&h.orch, request).await, address);
+
+    let mut batch = detached::testing::batch(detached::DetachedState::Running, false, None);
+    batch.request_id = request.into();
+    batch.job_id = job.clone();
+    batch.run_id = run.clone();
+    detached::insert(db, &batch).await.unwrap();
+    let loaded = detached::load(db, request).await.unwrap().unwrap();
+    assert_eq!(loaded.handle(), address);
+    assert!(!detached::reissue_refusal_text(
+        &loaded.handle(),
+        &detached::live_state(&h.orch, &loaded)
+    )
+    .contains("cairn:~/batches/"));
+}

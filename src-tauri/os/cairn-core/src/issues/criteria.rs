@@ -45,7 +45,8 @@ fn month_day(ms: i64) -> String {
     date_of(ms).get(5..).map(str::to_string).unwrap_or_default()
 }
 
-fn within_words(seconds: i64) -> String {
+#[doc(hidden)]
+pub fn within_words(seconds: i64) -> String {
     match seconds {
         s if s % 86_400 == 0 => plural(s / 86_400, "day"),
         s if s % 3_600 == 0 => plural(s / 3_600, "hour"),
@@ -782,7 +783,8 @@ impl Drop for ResolverSlot {
     }
 }
 
-pub(crate) fn resolver_in_flight() -> bool {
+#[doc(hidden)]
+pub fn resolver_in_flight() -> bool {
     RESOLVER_IN_FLIGHT.load(Ordering::Acquire)
 }
 
@@ -1360,7 +1362,8 @@ pub async fn fire_due_criteria(orch: &Orchestrator, now: i64) -> bool {
     .await
 }
 
-pub(crate) async fn fire_due_criteria_with(
+#[doc(hidden)]
+pub async fn fire_due_criteria_with(
     orch: &Orchestrator,
     now: i64,
     source: Arc<dyn StartSource>,
@@ -1406,11 +1409,8 @@ pub(crate) async fn fire_due_criteria_with(
     ok
 }
 
-pub(crate) async fn judge_due_conn(
-    conn: &TrackedConnection,
-    id: i64,
-    now: i64,
-) -> DbResult<Vec<Nudge>> {
+#[doc(hidden)]
+pub async fn judge_due_conn(conn: &TrackedConnection, id: i64, now: i64) -> DbResult<Vec<Nudge>> {
     let Some(criterion) = store::criterion_conn(conn, id).await? else {
         return Ok(Vec::new());
     };
@@ -1881,6 +1881,3 @@ pub(crate) async fn judging_on_metric_conn(
         None => 0,
     })
 }
-
-#[cfg(test)]
-mod tests;

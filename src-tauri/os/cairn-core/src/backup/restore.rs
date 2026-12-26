@@ -300,8 +300,9 @@ impl Orchestrator {
         self.start_restore_as(ctx, request, id).await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn start_restore_with(
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn start_restore_with(
         &self,
         ctx: Arc<JobContext>,
         request: RestoreRequest,

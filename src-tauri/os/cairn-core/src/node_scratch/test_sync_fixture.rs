@@ -123,6 +123,8 @@ pub(super) async fn world_with_peers(
         super::resource_port(),
     )
     .build();
+    orch.turn_end_tails.set_inline(true);
+    orch.fleet.enter_test_admission();
     let scratch = owner::open_for_owner(
         &orch.db.local,
         &ScratchOwner {

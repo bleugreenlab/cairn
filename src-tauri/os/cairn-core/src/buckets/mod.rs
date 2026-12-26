@@ -1,4 +1,5 @@
-mod actor;
+#[doc(hidden)]
+pub mod actor;
 mod authorize;
 mod commit;
 mod delete;
@@ -11,9 +12,6 @@ mod store;
 pub mod testing;
 mod tickets;
 mod transfer;
-
-#[cfg(test)]
-pub(crate) mod tests;
 
 use std::sync::Arc;
 
@@ -270,7 +268,8 @@ pub(crate) async fn live_bytes_conn(
     }
 }
 
-pub(crate) fn now_ms() -> i64 {
+#[doc(hidden)]
+pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -283,7 +282,8 @@ pub(crate) fn opt_text(value: Option<&str>) -> Value {
     value.map_or(Value::Null, text)
 }
 
-pub(crate) fn int(value: i64) -> Value {
+#[doc(hidden)]
+pub fn int(value: i64) -> Value {
     Value::Integer(value)
 }
 

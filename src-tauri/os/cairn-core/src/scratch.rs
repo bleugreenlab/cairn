@@ -4,8 +4,10 @@ use cairn_common::scratch::scratch_root;
 use std::path::{Path, PathBuf};
 
 const SCRATCH_NAME_MAX_BYTES: usize = 220;
-const SCRATCH_MAP_DIR: &str = ".jobs";
-pub(crate) const RESPONSE_SCRATCH_DIR: &str = ".responses";
+#[doc(hidden)]
+pub const SCRATCH_MAP_DIR: &str = ".jobs";
+#[doc(hidden)]
+pub const RESPONSE_SCRATCH_DIR: &str = ".responses";
 
 fn unnamed_job_scratch_dir(job_id: &str) -> PathBuf {
     scratch_root().join(encode_component(job_id))
@@ -19,7 +21,8 @@ fn is_job_dir_name(name: &str) -> bool {
         && Path::new(name).file_name().is_some_and(|file| file == name)
 }
 
-fn encode_component(value: &str) -> String {
+#[doc(hidden)]
+pub fn encode_component(value: &str) -> String {
     let mut encoded = String::new();
     for byte in value.bytes() {
         match byte {

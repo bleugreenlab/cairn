@@ -14,34 +14,37 @@ use std::collections::HashSet;
 
 const SUMMARY_CHARS: usize = 160;
 
-pub(super) const PLACE_COLUMNS: &str =
-    "j.id, j.node_name, j.uri_segment, parent.uri_segment, e.seq,
+#[doc(hidden)]
+pub const PLACE_COLUMNS: &str = "j.id, j.node_name, j.uri_segment, parent.uri_segment, e.seq,
     i.number, i.status, i.updated_at, th.name,
     (parent.parent_job_id IS NOT NULL AND COALESCE(parent.agent_config_id, '') <> 'workflow'),
     (SELECT thp.name FROM threads thp WHERE thp.id = th.parent_thread_id)";
-pub(super) const PLACE_JOINS: &str = "LEFT JOIN jobs parent ON parent.id = j.parent_job_id
+#[doc(hidden)]
+pub const PLACE_JOINS: &str = "LEFT JOIN jobs parent ON parent.id = j.parent_job_id
     LEFT JOIN executions e ON e.id = j.execution_id
     LEFT JOIN issues i ON i.id = j.issue_id
     LEFT JOIN threads th ON th.id = COALESCE(j.thread_id, parent.thread_id)";
 
-pub(super) struct JobPlace {
-    pub(super) job_id: Option<String>,
+#[doc(hidden)]
+pub struct JobPlace {
+    pub job_id: Option<String>,
     node_name: Option<String>,
     segment: Option<String>,
     parent_segment: Option<String>,
     exec_seq: Option<i64>,
     issue_number: Option<i64>,
-    #[cfg(test)]
-    issue_status: Option<String>,
-    #[cfg(test)]
-    issue_updated_at: Option<i64>,
+    #[cfg(any(test, feature = "test-utils"))]
+    pub issue_status: Option<String>,
+    #[cfg(any(test, feature = "test-utils"))]
+    pub issue_updated_at: Option<i64>,
     thread_home: Option<cairn_uri::ThreadHome>,
     nested: bool,
     home: Option<String>,
 }
 
 impl JobPlace {
-    pub(super) fn read(row: &Row, at: usize) -> Result<Self, DbError> {
+    #[doc(hidden)]
+    pub fn read(row: &Row, at: usize) -> Result<Self, DbError> {
         Ok(Self {
             job_id: row.opt_text(at)?,
             node_name: row.opt_text(at + 1)?,
@@ -49,9 +52,9 @@ impl JobPlace {
             parent_segment: row.opt_text(at + 3)?,
             exec_seq: row.opt_i64(at + 4)?,
             issue_number: row.opt_i64(at + 5)?,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             issue_status: row.opt_text(at + 6)?,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             issue_updated_at: row.opt_i64(at + 7)?,
             thread_home: row
                 .opt_text(at + 8)?
@@ -62,11 +65,6 @@ impl JobPlace {
             nested: row.opt_i64(at + 9)?.unwrap_or(0) != 0,
             home: None,
         })
-    }
-
-    #[cfg(test)]
-    pub(super) fn issue_resolved_at(&self) -> Option<i64> {
-        issue_resolved_at(self.issue_status.as_deref(), self.issue_updated_at)
     }
 
     fn node_address(&self) -> Option<(i32, i32, &str)> {
@@ -143,14 +141,6 @@ impl JobPlace {
     }
 }
 
-#[cfg(test)]
-pub(super) fn issue_resolved_at(status: Option<&str>, updated_at: Option<i64>) -> Option<i64> {
-    match status {
-        Some("merged" | "closed" | "done") => updated_at,
-        _ => None,
-    }
-}
-
 fn truncate(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= SUMMARY_CHARS {
@@ -162,7 +152,8 @@ fn truncate(text: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn entry(
+#[doc(hidden)]
+pub fn entry(
     project: &ProjectRef,
     key: String,
     kind: NotificationKind,
@@ -198,7 +189,8 @@ pub(super) fn entry(
     }
 }
 
-pub(super) async fn attach_headlines(
+#[doc(hidden)]
+pub async fn attach_headlines(
     db: &LocalDb,
     project: &ProjectRef,
     entries: &mut [OperatorNotification],
@@ -235,16 +227,18 @@ pub(super) fn first_question(questions: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(super) struct QuestionRow {
-    pub(super) id: String,
-    pub(super) run_id: String,
-    pub(super) questions: String,
-    pub(super) created_at: i64,
-    pub(super) segment: Option<String>,
-    pub(super) context: Option<String>,
+#[doc(hidden)]
+pub struct QuestionRow {
+    pub id: String,
+    pub run_id: String,
+    pub questions: String,
+    pub created_at: i64,
+    pub segment: Option<String>,
+    pub context: Option<String>,
 }
 
-pub(super) fn question_entry(
+#[doc(hidden)]
+pub fn question_entry(
     project: &ProjectRef,
     place: &JobPlace,
     row: QuestionRow,
@@ -276,7 +270,8 @@ pub(super) fn question_entry(
     )
 }
 
-pub(super) fn permission_entry(
+#[doc(hidden)]
+pub fn permission_entry(
     project: &ProjectRef,
     place: &JobPlace,
     request: PermissionActionRequest,
@@ -298,7 +293,8 @@ pub(super) fn permission_entry(
     )
 }
 
-pub(super) fn tenet_entry(
+#[doc(hidden)]
+pub fn tenet_entry(
     project: &ProjectRef,
     number: i64,
     statement: &str,
@@ -318,7 +314,8 @@ pub(super) fn tenet_entry(
     )
 }
 
-pub(super) fn tenet_rewording_entry(
+#[doc(hidden)]
+pub fn tenet_rewording_entry(
     project: &ProjectRef,
     number: i64,
     revision: i64,
@@ -341,19 +338,21 @@ pub(super) fn tenet_rewording_entry(
     )
 }
 
-pub(super) struct PrRow {
-    pub(super) id: String,
-    pub(super) owner: String,
-    pub(super) title: String,
-    pub(super) merge_method: String,
-    pub(super) opened_at: i64,
-    pub(super) output_name: Option<String>,
-    pub(super) action_segment: Option<String>,
-    pub(super) action_seq: Option<i64>,
-    pub(super) issue_number: Option<i64>,
+#[doc(hidden)]
+pub struct PrRow {
+    pub id: String,
+    pub owner: String,
+    pub title: String,
+    pub merge_method: String,
+    pub opened_at: i64,
+    pub output_name: Option<String>,
+    pub action_segment: Option<String>,
+    pub action_seq: Option<i64>,
+    pub issue_number: Option<i64>,
 }
 
-pub(super) fn pr_entry(
+#[doc(hidden)]
+pub fn pr_entry(
     project: &ProjectRef,
     place: Option<&JobPlace>,
     row: PrRow,
@@ -387,7 +386,8 @@ pub(super) fn pr_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn failure_entry(
+#[doc(hidden)]
+pub fn failure_entry(
     project: &ProjectRef,
     place: &JobPlace,
     source_id: &str,
@@ -435,11 +435,13 @@ pub(super) fn failure_entry(
     )
 }
 
-pub(super) fn review_summary(number: i64, title: &str) -> String {
+#[doc(hidden)]
+pub fn review_summary(number: i64, title: &str) -> String {
     format!("#{number} {title}")
 }
 
-pub(super) async fn operator_review_issues(
+#[doc(hidden)]
+pub async fn operator_review_issues(
     db: &LocalDb,
     candidates: HashSet<String>,
 ) -> Result<HashSet<String>, String> {
@@ -465,10 +467,8 @@ pub(super) async fn operator_review_issues(
     .map_err(|error| error.to_string())
 }
 
-pub(super) fn review_waits(
-    vocabulary: &GateVocabulary,
-    until: &[TriggerClause],
-) -> Vec<ReviewWait> {
+#[doc(hidden)]
+pub fn review_waits(vocabulary: &GateVocabulary, until: &[TriggerClause]) -> Vec<ReviewWait> {
     let unknown = || ReviewWait::Fact {
         text: "the waiting condition is met".to_string(),
     };
@@ -812,7 +812,8 @@ async fn resolve_nested_places<'a>(db: &LocalDb, places: impl Iterator<Item = &'
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ReleaseAttempt {
+#[doc(hidden)]
+pub struct ReleaseAttempt {
     pub id: String,
     pub version: String,
     pub rehearsal: bool,
@@ -826,9 +827,8 @@ fn version_parts(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(parsed)
 }
 
-pub(super) fn release_resolutions(
-    attempts: &[ReleaseAttempt],
-) -> Vec<(&ReleaseAttempt, Option<i64>)> {
+#[doc(hidden)]
+pub fn release_resolutions(attempts: &[ReleaseAttempt]) -> Vec<(&ReleaseAttempt, Option<i64>)> {
     attempts
         .iter()
         .filter(|failed| !failed.succeeded)
@@ -915,7 +915,8 @@ pub(super) async fn release_failures(
         .collect())
 }
 
-pub(super) fn holds(registry: &HoldRegistry, project: &ProjectRef) -> Vec<OperatorNotification> {
+#[doc(hidden)]
+pub fn holds(registry: &HoldRegistry, project: &ProjectRef) -> Vec<OperatorNotification> {
     registry
         .holds_for(&project.id)
         .into_iter()

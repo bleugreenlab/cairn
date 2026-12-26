@@ -30,13 +30,15 @@ const INDEX_NAME: &str = "index.json.zst";
 const RESTORED_GIT_TARGET: &str = "../../../../git";
 
 #[derive(Debug, Clone)]
-pub(crate) struct StoreLayout {
+#[doc(hidden)]
+pub struct StoreLayout {
     pub store: PathBuf,
     pub git: PathBuf,
 }
 
 impl StoreLayout {
-    pub(crate) fn resolve(store: &Path) -> Result<Self, String> {
+    #[doc(hidden)]
+    pub fn resolve(store: &Path) -> Result<Self, String> {
         let store_dir = store.join(".jj/repo/store");
         let target = std::fs::read_to_string(store_dir.join("git_target"))
             .map_err(|error| format!("read {}/git_target: {error}", store_dir.display()))?;
@@ -167,7 +169,7 @@ fn tree_files(
     layout: &StoreLayout,
     class: FileClass,
     deadline: Option<Instant>,
-    #[cfg(test)] hook: Option<&CaptureHook>,
+    #[cfg(any(test, feature = "test-utils"))] hook: Option<&CaptureHook>,
 ) -> std::io::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     let jj = layout.store.join(".jj");
@@ -189,7 +191,7 @@ fn tree_files(
             "jj/repo" if name == "index" => false,
             _ => true,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         if let Some(hook) = hook.filter(|_| descend && class == FileClass::Mutable) {
             hook("mutable-directory", Path::new(path));
         }
@@ -208,7 +210,7 @@ fn tree_files(
         (layout.git.join("HEAD"), "git/HEAD"),
     ] {
         walk_filtered(&root, prefix, &mut out, deadline, &include)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         if let Some(hook) = hook.filter(|_| class == FileClass::Immutable && prefix == "jj/repo") {
             hook("immutable-walk", &layout.store);
         }
@@ -255,7 +257,8 @@ fn generation(jj: &Path, git: &Path) -> std::io::Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-pub(crate) fn ref_lines(git: &Path) -> Vec<String> {
+#[doc(hidden)]
+pub fn ref_lines(git: &Path) -> Vec<String> {
     let mut refs: BTreeMap<String, String> = BTreeMap::new();
     if let Ok(packed) = std::fs::read_to_string(git.join("packed-refs")) {
         for line in packed.lines() {
@@ -290,12 +293,14 @@ fn refs_digest(lines: &[String]) -> String {
 
 const CUT_BUDGET: Duration = Duration::from_secs(2);
 
-#[cfg(test)]
-pub(super) type CaptureHook = std::sync::Arc<dyn Fn(&str, &Path) + Send + Sync>;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub type CaptureHook = std::sync::Arc<dyn Fn(&str, &Path) + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 tokio::task_local! {
-    pub(super) static CAPTURE_HOOK: CaptureHook;
+    #[doc(hidden)]
+    pub static CAPTURE_HOOK: CaptureHook;
 }
 
 struct Capture {
@@ -312,13 +317,13 @@ type MutableCut = Vec<(String, Vec<u8>)>;
 fn capture_state(
     layout: &StoreLayout,
     deadline: Instant,
-    #[cfg(test)] hook: Option<&CaptureHook>,
+    #[cfg(any(test, feature = "test-utils"))] hook: Option<&CaptureHook>,
 ) -> Result<MutableCut, BackupError> {
     let files = tree_files(
         layout,
         FileClass::Mutable,
         Some(deadline),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         hook,
     )
     .map_err(walk_error)?;
@@ -414,13 +419,13 @@ fn walk_error(error: std::io::Error) -> BackupError {
 
 fn scan_immutable(
     layout: &StoreLayout,
-    #[cfg(test)] hook: Option<&CaptureHook>,
+    #[cfg(any(test, feature = "test-utils"))] hook: Option<&CaptureHook>,
 ) -> Result<Vec<ListedFile>, BackupError> {
     let files = tree_files(
         layout,
         FileClass::Immutable,
         None,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         hook,
     )
     .map_err(walk_error)?;
@@ -449,9 +454,9 @@ async fn capture(
     state_dir: &Path,
     lock_held: &mut Option<i64>,
 ) -> Result<Capture, BackupError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     let hook = CAPTURE_HOOK.try_with(Clone::clone).ok();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     let cut_hook = hook.clone();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (cut_tx, cut_rx) = tokio::sync::oneshot::channel();
@@ -474,14 +479,14 @@ async fn capture(
         let deadline = cut_rx
             .blocking_recv()
             .map_err(|_| BackupError::Interrupted)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         if let Some(hook) = &cut_hook {
             hook("cut", &state_for);
         }
         let state = capture_state(
             &layout_for,
             deadline,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             cut_hook.as_ref(),
         )?;
         Ok::<_, BackupError>((state, reader, initial_packs))
@@ -545,13 +550,13 @@ async fn capture(
         let state = stage_state(&state_dir, state)?;
         check_scan(&initial_packs)?;
         let packs_before = pack_inventory(&layout_for)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         if let Some(hook) = &hook {
             hook("scan", &layout_for.store);
         }
         let files = scan_immutable(
             &layout_for,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             hook.as_ref(),
         )?;
         let packs_after = pack_inventory(&layout_for)?;
@@ -715,7 +720,8 @@ fn still_to_upload(captured: &Capture, previous: Option<&Index>) -> u64 {
     state.saturating_add(fresh)
 }
 
-pub(crate) async fn project_subjects(
+#[doc(hidden)]
+pub async fn project_subjects(
     db: &cairn_core_base::storage::LocalDb,
     home: &Path,
 ) -> Result<Vec<Subject>, String> {
@@ -862,10 +868,10 @@ impl JjJob {
                 let previous = previous.clone();
                 let cancel = ctx.cancel.clone();
                 let segments = segments.clone();
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-utils"))]
                 let layout = layout.clone();
                 let reader = captured.reader.clone();
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-utils"))]
                 let hook = CAPTURE_HOOK.try_with(Clone::clone).ok();
                 // WHY: dropping the caller's future must not release the reader while
                 // upload_tree's blocking workers can still be reading live objects.
@@ -882,7 +888,7 @@ impl JjJob {
                     .await;
                     tokio::task::spawn_blocking(move || {
                         let _reader = reader;
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-utils"))]
                         if let Some(hook) = hook {
                             hook("uploaded", &layout.store);
                         }

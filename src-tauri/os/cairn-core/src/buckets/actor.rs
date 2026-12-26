@@ -148,7 +148,8 @@ impl BucketActor {
         })
     }
 
-    pub(crate) fn authority(&self) -> Option<&AuthorityActor> {
+    #[doc(hidden)]
+    pub fn authority(&self) -> Option<&AuthorityActor> {
         self.authority.as_ref()
     }
 
@@ -180,7 +181,8 @@ impl BucketActor {
         self.operator
     }
 
-    pub(crate) fn is_same_caller(&self, other: &Self) -> bool {
+    #[doc(hidden)]
+    pub fn is_same_caller(&self, other: &Self) -> bool {
         match (&self.run, &other.run) {
             (Some(mine), Some(theirs)) => {
                 !mine.run_id.is_empty()
@@ -196,8 +198,9 @@ impl BucketActor {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_run_ids(mut self, run_id: &str, job_id: &str) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn with_run_ids(mut self, run_id: &str, job_id: &str) -> Self {
         if let Some(run) = self.run.as_mut() {
             run.run_id = run_id.to_string();
             run.job_id = job_id.to_string();
@@ -205,7 +208,8 @@ impl BucketActor {
         self
     }
 
-    pub(crate) fn principal_json(&self) -> String {
+    #[doc(hidden)]
+    pub fn principal_json(&self) -> String {
         serde_json::to_string(&self.principal).unwrap_or_default()
     }
 

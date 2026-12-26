@@ -1126,7 +1126,8 @@ async fn criteria_evidence(
         .await
 }
 
-fn criterion_outcome(
+#[doc(hidden)]
+pub fn criterion_outcome(
     outcome: &str,
     states: &[cairn_db::storage::criteria::CriterionState],
     resolved: bool,
@@ -1185,16 +1186,6 @@ fn criterion_outcome(
             }
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn criterion_outcome_for_tests(
-    outcome: &str,
-    states: &[cairn_db::storage::criteria::CriterionState],
-    resolved: bool,
-) -> (GateOutcome, bool) {
-    let (gate, why) = criterion_outcome(outcome, states, resolved);
-    (gate, why.is_some())
 }
 
 impl GateFact for CriterionFact {

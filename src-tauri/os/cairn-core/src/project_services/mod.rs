@@ -190,7 +190,8 @@ pub(crate) async fn note_target(
 
 use std::path::PathBuf;
 
-pub(crate) async fn resolve_base_tip(
+#[doc(hidden)]
+pub async fn resolve_base_tip(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<cairn_fleet::project_services::declaration::BaseTipSource, String> {

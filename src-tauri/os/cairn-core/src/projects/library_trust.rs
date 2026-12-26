@@ -211,9 +211,11 @@ fn current_path(project_id: &str, local: &BTreeMap<String, (String, String)>) ->
     local.get(project_id).map(|(_, path)| path.clone())
 }
 
-static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[doc(hidden)]
+pub static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn registry_source(db: &LocalDb) -> String {
+#[doc(hidden)]
+pub fn registry_source(db: &LocalDb) -> String {
     format!("{:p}", db as *const LocalDb)
 }
 
@@ -223,7 +225,7 @@ pub async fn refresh(dbs: &DbState, cause: Option<&PrincipalRef>) -> Result<(), 
 
 async fn refresh_local(db: &LocalDb, cause: Option<&PrincipalRef>) -> Result<(), String> {
     let source = registry_source(db);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     refresh_pause::arrive(&source);
     // WHY: Serialize from the first read through registry replacement so a stale refresh cannot overwrite a revocation.
     let _serialized = REFRESH.lock().await;
@@ -270,7 +272,7 @@ async fn refresh_local(db: &LocalDb, cause: Option<&PrincipalRef>) -> Result<(),
             (record.project_key, ProjectTrust::Trusted),
         );
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     refresh_pause::after_reads(&source).await;
     library::trust::replace_all(
         &source,
@@ -496,8 +498,9 @@ pub async fn trust_for_test(db: &LocalDb, project_id: &str) {
     Box::pin(refresh_local(db, None)).await.unwrap();
 }
 
-#[cfg(test)]
-mod refresh_pause {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod refresh_pause {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use tokio::sync::oneshot;
@@ -512,7 +515,7 @@ mod refresh_pause {
         PAUSES.get_or_init(Default::default)
     }
 
-    pub(super) fn install(source: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub fn install(source: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (read_tx, read_rx) = oneshot::channel();
         let (go_tx, go_rx) = oneshot::channel();
         pauses().lock().unwrap().insert(
@@ -530,7 +533,7 @@ mod refresh_pause {
         ARRIVALS.get_or_init(Default::default)
     }
 
-    pub(super) fn arrival(source: &str) -> oneshot::Receiver<()> {
+    pub fn arrival(source: &str) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         arrivals().lock().unwrap().insert(source.to_string(), tx);
         rx
@@ -550,6 +553,3 @@ mod refresh_pause {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

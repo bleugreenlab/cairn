@@ -11,11 +11,13 @@ use crate::db_records::DbProject;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-#[cfg(not(test))]
-const CHUNK_SIZE: usize = 2000;
+#[cfg(not(any(test, feature = "test-utils")))]
+#[doc(hidden)]
+pub const CHUNK_SIZE: usize = 2000;
 // WHY: small enough that every fixture comparison crosses a chunk boundary.
-#[cfg(test)]
-const CHUNK_SIZE: usize = 2;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub const CHUNK_SIZE: usize = 2;
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -86,17 +88,18 @@ impl ProjectRefs {
     }
 }
 
-struct History {
-    git: StoreGit,
-    upstream: String,
-    commits: Vec<String>,
-    #[cfg(test)]
-    after_chunk: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+#[doc(hidden)]
+pub struct History {
+    pub git: StoreGit,
+    pub upstream: String,
+    pub commits: Vec<String>,
+    #[cfg(any(test, feature = "test-utils"))]
+    pub after_chunk: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl History {
     fn chunk_done(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         if let Some(hook) = &self.after_chunk {
             hook();
         }
@@ -104,7 +107,8 @@ impl History {
 }
 
 impl History {
-    fn read(git: StoreGit, fork: &str, upstream: String) -> Result<Self, String> {
+    #[doc(hidden)]
+    pub fn read(git: StoreGit, fork: &str, upstream: String) -> Result<Self, String> {
         let commits = git
             .output(&[
                 "rev-list",
@@ -121,12 +125,13 @@ impl History {
             git,
             upstream,
             commits,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             after_chunk: None,
         })
     }
 
-    fn validate_manual(
+    #[doc(hidden)]
+    pub fn validate_manual(
         &self,
         branch: &str,
         commit: &str,
@@ -493,7 +498,8 @@ async fn scan(orch: &Orchestrator, db: &LocalDb, project: &DbProject) -> Result<
     scan_history(db, &project.id, upstream, branch, h).await
 }
 
-async fn scan_history(
+#[doc(hidden)]
+pub async fn scan_history(
     db: &LocalDb,
     project_id: &str,
     upstream: &str,
@@ -810,6 +816,3 @@ fn compare(
     }
     Ok(Some(Comparison { matches, covered }))
 }
-
-#[cfg(test)]
-mod tests;

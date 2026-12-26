@@ -28,7 +28,7 @@ use cairn_fleet::project_services::schedule;
 use cairn_fleet::project_services::sources::ServiceSourceHost;
 #[cfg(any(test, feature = "test-utils"))]
 use cairn_fleet::project_services::sources::{OwnerSources, SourceProvider};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 use cairn_fleet::project_services::state::ServiceRef;
 use cairn_fleet::project_services::state::{Cell, Incarnation, Phase, ServiceSupervisor};
 use cairn_fleet::project_services::state::{CRASH_LIMIT, CRASH_WINDOW};
@@ -41,7 +41,7 @@ use cairn_fleet::project_services::types::{HostEvent, HostInput, HostProcess, Pr
 use cairn_fleet::project_services::types::{LaunchError, ServiceStatus};
 use cairn_fleet::project_services::ServiceOwner;
 
-const PLACEMENT_RETRY_BASE: Duration = if cfg!(test) {
+const PLACEMENT_RETRY_BASE: Duration = if cfg!(any(test, feature = "test-utils")) {
     Duration::from_millis(20)
 } else {
     Duration::from_secs(1)
@@ -49,7 +49,8 @@ const PLACEMENT_RETRY_BASE: Duration = if cfg!(test) {
 // WHY: the deadline runs on this runtime's timers, which a starved orchestrator fires late, while
 // the bearer's expiry is judged by the wall clock; an expiry any nearer refuses a live call's
 // writes before `end_run` revokes its bearer.
-pub(crate) const BEARER_BACKSTOP: Duration = Duration::from_secs(10 * 60);
+#[doc(hidden)]
+pub const BEARER_BACKSTOP: Duration = Duration::from_secs(10 * 60);
 const MAX_ERROR_BYTES: usize = 4 * 1024;
 #[async_trait]
 impl ServiceSourceHost for Orchestrator {
@@ -108,7 +109,8 @@ impl ServiceSourceHost for Orchestrator {
     }
 }
 
-fn supervisor(orch: &Orchestrator) -> &ServiceSupervisor {
+#[doc(hidden)]
+pub fn supervisor(orch: &Orchestrator) -> &ServiceSupervisor {
     &orch.project_services.supervisor
 }
 
@@ -541,7 +543,8 @@ impl cairn_fleet::project_services::sources::ApplySourceHost for Orchestrator {
     }
 }
 
-pub(crate) async fn apply_source(
+#[doc(hidden)]
+pub async fn apply_source(
     orch: &Orchestrator,
     project_id: &str,
     owner: &ServiceOwner,
@@ -593,8 +596,9 @@ impl schedule::ScheduleHost for Orchestrator {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn run_due(orch: &Orchestrator, target: &ServiceRef, now: i64) -> usize {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn run_due(orch: &Orchestrator, target: &ServiceRef, now: i64) -> usize {
     let cell = target.cell(supervisor(orch));
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &cell.project_id)
         .await
@@ -813,7 +817,7 @@ impl ServiceCallHost for Orchestrator {
         (prompt, touched)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn forced_first_pick(&self, cell: &Cell) -> Option<Arc<Incarnation>> {
         cell.force_first_pick.lock().unwrap().take()
     }
@@ -876,10 +880,6 @@ async fn delegate(
         audience: audience.clone(),
     })
 }
-
-#[cfg(test)]
-#[path = "supervisor_tests.rs"]
-pub(crate) mod tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
@@ -1279,7 +1279,7 @@ pub mod testing {
         }
     }
 
-    pub struct FakeProvider(pub(crate) Arc<FakeSource>);
+    pub struct FakeProvider(pub Arc<FakeSource>);
 
     #[async_trait]
     impl SourceProvider for FakeProvider {
@@ -1353,13 +1353,6 @@ pub mod testing {
         .unwrap();
     }
 
-    #[cfg(test)]
-    pub async fn harness() -> Harness {
-        let (orch, config) =
-            crate::fleet::service_placement_testing::tests::attached_orchestrator().await;
-        harness_on(orch, config).await
-    }
-
     pub async fn harness_on(orch: Orchestrator, config: tempfile::TempDir) -> Harness {
         cairn_fleet::project_services::testing::seed_project(&orch.db.local).await;
         let host = Arc::new(FakeHost::default());
@@ -1409,11 +1402,6 @@ pub mod testing {
             target: Some("x86_64-unknown-linux-gnu".to_string()),
             installed: Vec::new(),
         }
-    }
-
-    #[cfg(test)]
-    pub async fn machine_harness(transport: &str, machines: &[&str]) -> MachineHarness {
-        machine_harness_on(harness().await, transport, machines)
     }
 
     pub fn machine_harness_on(h: Harness, transport: &str, machines: &[&str]) -> MachineHarness {

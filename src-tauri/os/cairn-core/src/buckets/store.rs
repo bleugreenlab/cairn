@@ -152,7 +152,8 @@ impl BucketBlobStore {
         format!("{}{SNAPSHOT_SUFFIX}", self.staging_key(upload_id))
     }
 
-    pub(crate) fn lease_keys(&self, upload_id: &str) -> [String; 2] {
+    #[doc(hidden)]
+    pub fn lease_keys(&self, upload_id: &str) -> [String; 2] {
         [self.staging_key(upload_id), self.snapshot_key(upload_id)]
     }
 

@@ -1,4 +1,5 @@
-mod cas;
+#[doc(hidden)]
+pub mod cas;
 mod cas_http;
 pub mod holders;
 mod legacy;
@@ -11,10 +12,7 @@ pub mod report;
 pub mod snapshot;
 
 #[cfg(test)]
-mod content_tests;
-#[cfg(test)]
-mod sync_tests;
-#[cfg(test)]
+#[allow(dead_code)]
 mod test_sync_fixture;
 
 #[cfg(test)]

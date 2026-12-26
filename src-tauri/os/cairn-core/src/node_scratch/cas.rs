@@ -20,11 +20,13 @@ use super::owner::NodeScratch;
 use crate::fleet::CoreFleetInternal2 as _;
 use crate::orchestrator::Orchestrator;
 
-pub(super) fn digest(bytes: &[u8]) -> String {
+#[doc(hidden)]
+pub fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub(super) fn entries(tree: &Tree) -> Vec<ScratchCasEntry> {
+#[doc(hidden)]
+pub fn entries(tree: &Tree) -> Vec<ScratchCasEntry> {
     tree.iter()
         .map(|(path, blob)| ScratchCasEntry {
             path: ScratchPath(path.clone()),
@@ -42,7 +44,8 @@ struct StoredManifest {
     inline: Option<String>,
 }
 
-pub(super) async fn load(orch: &Orchestrator, scratch: &NodeScratch) -> Result<Arc<Tree>, String> {
+#[doc(hidden)]
+pub async fn load(orch: &Orchestrator, scratch: &NodeScratch) -> Result<Arc<Tree>, String> {
     let missing = || format!("scratch {} has no manifest", scratch.id);
     let manifest_digest = scratch.manifest_digest.clone().ok_or_else(missing)?;
     let state = &orch.object_plane.scratch;
@@ -233,7 +236,8 @@ pub(super) async fn register_batch(
     }
 }
 
-pub(super) async fn put_bytes(orch: &Orchestrator, sha: &str, bytes: Bytes) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn put_bytes(orch: &Orchestrator, sha: &str, bytes: Bytes) -> Result<(), String> {
     let size = bytes.len() as u64;
     if digest(&bytes) != sha {
         return Err("scratch blob digest does not match its bytes".into());
@@ -252,7 +256,8 @@ pub(super) async fn put_bytes(orch: &Orchestrator, sha: &str, bytes: Bytes) -> R
     Ok(())
 }
 
-pub(super) async fn get_bytes(orch: &Orchestrator, sha: &str, size: u64) -> Result<Bytes, String> {
+#[doc(hidden)]
+pub async fn get_bytes(orch: &Orchestrator, sha: &str, size: u64) -> Result<Bytes, String> {
     let buckets = orch.buckets().map_err(|error| error.to_string())?;
     let store = buckets.store();
     let key = store.blob_key(sha).map_err(|error| error.to_string())?;
@@ -280,7 +285,8 @@ pub(super) async fn get_stream(orch: &Orchestrator, sha: &str) -> Result<ByteStr
         .ok_or_else(|| format!("scratch blob {sha} is missing"))
 }
 
-pub(super) async fn publish(
+#[doc(hidden)]
+pub async fn publish(
     orch: &Orchestrator,
     scratch: &NodeScratch,
     head: &Tree,

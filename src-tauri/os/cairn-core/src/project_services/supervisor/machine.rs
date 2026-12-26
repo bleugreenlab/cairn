@@ -3,7 +3,8 @@ use cairn_common::executor_protocol::RemotePlatform;
 use cairn_config::fleet::MachineServicesConfig;
 use cairn_fleet::project_services::machine::{facade_for, MachineSource, McpToolDef};
 
-pub(crate) fn attached_machines(orch: &Orchestrator) -> Vec<MachineView> {
+#[doc(hidden)]
+pub fn attached_machines(orch: &Orchestrator) -> Vec<MachineView> {
     orch.fleet
         .attached_machines(cairn_fleet::unix_time_ms())
         .into_iter()
@@ -48,7 +49,8 @@ pub(super) fn open_source(
     }))
 }
 
-pub(crate) async fn apply_machine_services(orch: &Orchestrator, reason: &str) {
+#[doc(hidden)]
+pub async fn apply_machine_services(orch: &Orchestrator, reason: &str) {
     cairn_fleet::project_services::machine::apply(orch, reason).await;
 }
 

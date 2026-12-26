@@ -10,9 +10,6 @@ mod service;
 pub mod store;
 mod write;
 
-#[cfg(test)]
-pub(crate) mod tests;
-
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
 

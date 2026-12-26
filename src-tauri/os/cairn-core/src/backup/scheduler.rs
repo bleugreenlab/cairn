@@ -224,7 +224,8 @@ pub(crate) async fn gated_tick(
     true
 }
 
-pub(crate) async fn tick(
+#[doc(hidden)]
+pub async fn tick(
     orch: &Orchestrator,
     shutdown: &tokio::sync::watch::Receiver<bool>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
@@ -320,7 +321,8 @@ pub(crate) async fn run_due(ctx: &Arc<JobContext>, shutdown: &tokio::sync::watch
     }
 }
 
-pub(crate) async fn run_pass(
+#[doc(hidden)]
+pub async fn run_pass(
     ctx: &Arc<JobContext>,
     job: Arc<dyn BackupJob>,
     subject: Subject,

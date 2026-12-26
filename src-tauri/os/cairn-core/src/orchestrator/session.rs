@@ -1220,7 +1220,8 @@ pub struct SessionDbContext {
 
 const PROJECT_ROOTS_SHOWN: usize = 30;
 
-pub(crate) const PROJECT_ROOTS_SQL: &str = "SELECT number, statement FROM tenets
+#[doc(hidden)]
+pub const PROJECT_ROOTS_SQL: &str = "SELECT number, statement FROM tenets
       WHERE project_id = ?1 AND is_root = 1 AND status = 'approved'
       ORDER BY number LIMIT ?2";
 

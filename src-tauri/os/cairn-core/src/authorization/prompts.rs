@@ -945,6 +945,18 @@ pub(crate) async fn withdraw_prompt_conn(
     Ok((true, forwards))
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn withdraw_prompt_conn_for_test(
+    conn: &cairn_db::storage::TrackedConnection,
+    prompt_id: &str,
+    cause: WithdrawalCause,
+    now: i64,
+    process_state: &crate::agent_process::process::AgentProcessState,
+) -> DbResult<(bool, MootedForwards)> {
+    withdraw_prompt_conn(conn, prompt_id, cause, now, process_state).await
+}
+
 pub async fn withdraw_job_prompts_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,

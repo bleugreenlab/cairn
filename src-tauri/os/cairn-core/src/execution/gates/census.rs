@@ -542,8 +542,9 @@ pub async fn held_executions_for_project_conn(
     Ok(out)
 }
 
-#[cfg(test)]
-pub(crate) mod oracle {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod oracle {
     use super::*;
 
     fn gated_unreleased_rows_sql(filter: &str) -> String {
@@ -558,7 +559,7 @@ pub(crate) mod oracle {
         gated_unreleased_rows_sql(&format!("+e.issue_id IN ({})", placeholders(n)))
     }
 
-    pub(crate) async fn gated_executions_for_issues_conn(
+    pub async fn gated_executions_for_issues_conn(
         conn: &cairn_core_base::storage::TrackedConnection,
         issue_ids: &[String],
     ) -> DbResult<HashMap<String, IssueGatedExecutions>> {
@@ -619,6 +620,23 @@ pub mod test_support {
         )
         .await;
     }
+}
+
+fn withdrawal_reason(record: &str) -> String {
+    withdrawn_reason(&serde_json::from_str::<Withdrawal>(record).unwrap_or_default())
+}
+
+fn withdrawn_reason(withdrawal: &Withdrawal) -> String {
+    let kind = withdrawal.kind.as_deref().unwrap_or("unknown actor");
+    let actor = match withdrawal.reference.as_deref() {
+        Some(reference) => format!("{kind} {reference}"),
+        None => kind.to_string(),
+    };
+    let at = withdrawal
+        .at
+        .map(|at| crate::clock::stamp(at).unwrap_or_else(|| at.to_string()))
+        .unwrap_or_else(|| "unknown time".into());
+    format!("withdrawn by {actor} at {at}; never started")
 }
 
 #[cfg(test)]
@@ -980,21 +998,4 @@ mod tests {
         let entry = render_gate(vocabulary(), &gate("not json"));
         assert_eq!(entry.predicate, "not json");
     }
-}
-
-fn withdrawal_reason(record: &str) -> String {
-    withdrawn_reason(&serde_json::from_str::<Withdrawal>(record).unwrap_or_default())
-}
-
-fn withdrawn_reason(withdrawal: &Withdrawal) -> String {
-    let kind = withdrawal.kind.as_deref().unwrap_or("unknown actor");
-    let actor = match withdrawal.reference.as_deref() {
-        Some(reference) => format!("{kind} {reference}"),
-        None => kind.to_string(),
-    };
-    let at = withdrawal
-        .at
-        .map(|at| crate::clock::stamp(at).unwrap_or_else(|| at.to_string()))
-        .unwrap_or_else(|| "unknown time".into());
-    format!("withdrawn by {actor} at {at}; never started")
 }

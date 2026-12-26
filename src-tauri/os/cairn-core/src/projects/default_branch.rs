@@ -92,7 +92,8 @@ pub async fn write_project_settings<T>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_project_settings_within<T>(
+#[doc(hidden)]
+pub async fn write_project_settings_within<T>(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
@@ -293,10 +294,6 @@ pub async fn write_workspace_settings_document<T>(
     }
     Ok(output)
 }
-
-#[cfg(test)]
-#[path = "default_branch_tests.rs"]
-mod tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {

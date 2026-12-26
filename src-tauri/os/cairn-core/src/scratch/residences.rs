@@ -22,7 +22,8 @@ const UNOWNED_QUIET_UNDER_PRESSURE: Duration = Duration::from_secs(24 * 60 * 60)
 const UNOWNED_QUIET_WHEN_CRITICAL: Duration = Duration::from_secs(60 * 60);
 pub const UNOWNED_QUIET_OUTSIDE_PRESSURE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const UNOWNED_SIZE_FLOOR: u64 = 1024 * 1024;
-const RECLAIMING_PREFIX: &str = ".reclaiming-";
+#[doc(hidden)]
+pub const RECLAIMING_PREFIX: &str = ".reclaiming-";
 const REMOVALS_KEPT: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,15 +153,17 @@ impl ResidenceState {
     }
 }
 
-struct Candidate {
-    name: String,
-    path: PathBuf,
-    registered: Vec<String>,
-    unregistered_job: Option<String>,
+#[doc(hidden)]
+pub struct Candidate {
+    pub name: String,
+    pub path: PathBuf,
+    pub registered: Vec<String>,
+    pub unregistered_job: Option<String>,
 }
 
-struct Scan {
-    candidates: Vec<Candidate>,
+#[doc(hidden)]
+pub struct Scan {
+    pub candidates: Vec<Candidate>,
     registrations: Vec<(String, String)>,
     staged: Vec<PathBuf>,
 }
@@ -200,7 +203,8 @@ fn same_entry(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn scan(root: &Path) -> Scan {
+#[doc(hidden)]
+pub fn scan(root: &Path) -> Scan {
     let registrations = registrations(root);
     let mut by_name: HashMap<&str, Vec<String>> = HashMap::new();
     for (job, name) in &registrations {
@@ -257,7 +261,8 @@ fn scan(root: &Path) -> Scan {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum JobFate {
+#[doc(hidden)]
+pub enum JobFate {
     Owner(OwnerFate),
     Missing,
 }
@@ -304,7 +309,8 @@ fn held_jobs(orch: &Orchestrator) -> HashSet<String> {
     held
 }
 
-fn classify(
+#[doc(hidden)]
+pub fn classify(
     candidate: &Candidate,
     fates: &HashMap<String, JobFate>,
     held: &HashSet<String>,
@@ -383,6 +389,12 @@ fn remove(root: &Path, path: &Path) -> io::Result<()> {
     ));
     std::fs::rename(path, &staged)?;
     remove_staged(&staged)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn remove_for_test(root: &Path, path: &Path) -> io::Result<()> {
+    remove(root, path)
 }
 
 fn remove_ended(root: &Path, entries: &mut Vec<Entry>, now_unix_ms: u64) -> Vec<Removal> {
@@ -580,6 +592,18 @@ fn pressure_pass(
     })
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn pressure_pass_for_test(
+    root: &Path,
+    entries: &mut Vec<Entry>,
+    lines: Lines,
+    now_unix_ms: u64,
+    free: &dyn Fn() -> Option<u64>,
+) -> Option<PressurePass> {
+    pressure_pass(root, entries, lines, now_unix_ms, free)
+}
+
 pub async fn maintain(orch: &Orchestrator) {
     let lines = orch.fleet.colocated_storage_lines().map_or_else(
         Lines::default,
@@ -740,6 +764,20 @@ pub(crate) async fn tick<F>(
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn tick_for_test<F>(
+    orch: &Orchestrator,
+    root: PathBuf,
+    lines: Lines,
+    now_unix_ms: u64,
+    free: F,
+) where
+    F: Fn() -> Option<u64> + Send + Sync + 'static,
+{
+    tick(orch, root, lines, now_unix_ms, free).await
+}
+
 pub async fn end_thread(orch: &Orchestrator, db: &LocalDb, thread_id: &str) {
     let jobs = match db
         .query_all(
@@ -771,6 +809,3 @@ pub async fn end_thread(orch: &Orchestrator, db: &LocalDb, thread_id: &str) {
     })
     .await;
 }
-
-#[cfg(test)]
-mod tests;

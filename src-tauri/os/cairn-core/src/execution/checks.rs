@@ -52,8 +52,6 @@ pub mod write_wave;
 use board::{check_phase_status, wave_status_notify, WaveProgress, WaveStage};
 pub(crate) use board::{BatchProgress, CheckPhaseStatus, CheckStatusBoard, WriteWaveBoards};
 use cairn_checks::check_placement::unmet_placement;
-#[cfg(test)]
-pub(crate) use failure::main_compile_evidence;
 pub use failure::CheckFailureKind;
 use failure::{
     active_build_service_failure, append_sandbox_denial_evidence,

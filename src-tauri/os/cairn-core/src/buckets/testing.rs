@@ -204,6 +204,8 @@ pub async fn fixture_with(store: BucketBlobStore) -> Orchestrator {
     )
     .bucket_store(Some(Arc::new(store)))
     .build();
+    orch.turn_end_tails.set_inline(true);
+    orch.fleet.enter_test_admission();
     for statement in [
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('workspace','W',1,1)",
         "INSERT INTO projects(id,workspace_id,name,key,repo_path,next_issue_number,created_at,updated_at) VALUES('project','workspace','P','project','/tmp/buckets',2,1,1)",

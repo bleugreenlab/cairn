@@ -173,7 +173,8 @@ async fn list_latest_with_identity(
     .map_err(|error| format!("Failed to list the thread's services: {error}"))
 }
 
-pub(crate) async fn owners(db: &LocalDb) -> Result<Vec<(String, ServiceOwner)>, String> {
+#[doc(hidden)]
+pub async fn owners(db: &LocalDb) -> Result<Vec<(String, ServiceOwner)>, String> {
     db.read(move |conn| {
         Box::pin(async move {
             let mut rows = conn

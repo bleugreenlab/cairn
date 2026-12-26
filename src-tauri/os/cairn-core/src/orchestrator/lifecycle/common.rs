@@ -179,7 +179,8 @@ pub fn settle_turn_outcome(
     Ok(change)
 }
 
-pub(crate) fn interrupt_turn(
+#[doc(hidden)]
+pub fn interrupt_turn(
     orch: &Orchestrator,
     turn_id: &str,
     end_reason: Option<TurnEndReason>,

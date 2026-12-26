@@ -12067,6 +12067,11 @@ pub struct LearnedResourceEstimate {
 /// and run-batch declarations with wider Rust visibility, and their fixture hooks
 /// are compiled only for tests or the test-utils feature. No frame, field or
 /// default a runner sends or reads differs, so an older executor sees nothing new.
+///
+/// The domains test binary reaches runner-side thread, bucket, backup and service
+/// declarations through wider Rust visibility, and their fixture hooks and shortened
+/// retry and probe times are compiled only for tests or the test-utils feature. A
+/// release runner sends an executor of any age the same frames.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

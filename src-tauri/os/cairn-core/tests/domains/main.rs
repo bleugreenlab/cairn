@@ -1,0 +1,42 @@
+#[cfg(not(feature = "test-utils"))]
+compile_error!(
+    "cairn-core's tests need `--features test-utils`; `bun run test:rust -p cairn-core` adds it"
+);
+
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn seal_test_process() {
+        // WHY: the embedded executor relaunches this binary as its helper, which must
+        // dispatch before the seal changes the workload's environment.
+        #[cfg(unix)]
+        if let Some(exit) = cairn_exec::launch_broker::dispatch_helper() {
+            std::process::exit(if exit == std::process::ExitCode::SUCCESS { 0 } else { 1 });
+        }
+        cairn_common::test_seal::seal_process();
+        cairn_checkenv::install_test_identity();
+    }
+}
+
+mod attached_executor;
+mod backup;
+mod buckets;
+mod build_center;
+mod common;
+mod config;
+mod issues;
+mod messages;
+mod node_scratch;
+mod notifications;
+mod pages;
+mod project_services;
+mod projects;
+#[cfg(target_os = "macos")]
+mod rebuilds;
+mod resource_support;
+mod routes;
+mod scratch;
+mod teardown;
+mod tenets;
+mod threads;
+mod upstream_contributions;
+mod vcs_maintenance;
