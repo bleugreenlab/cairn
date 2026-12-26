@@ -240,6 +240,32 @@ fn age(created_ms: i64) -> String {
     }
 }
 
+async fn kept_by_id(db: &LocalDb, id: i64) -> Result<Option<Kept>, String> {
+    db.query_all(
+        format!("SELECT {KEPT_COLUMNS} FROM search_reads WHERE id = ?1"),
+        vec![Value::Integer(id)],
+        kept_row,
+    )
+    .await
+    .map(|rows| rows.into_iter().next())
+    .map_err(|error| format!("Failed to read {}: {error}", build_stored_search_uri(id)))
+}
+
+pub(crate) async fn snapshot(
+    orch: &Orchestrator,
+    id: i64,
+) -> Result<Option<crate::address_read::SearchSnapshot>, String> {
+    Ok(kept_by_id(&orch.db.local, id).await?.and_then(|kept| {
+        if kept.scope_kind != "files" {
+            return None;
+        }
+        Some(crate::address_read::SearchSnapshot {
+            project_id: kept.project_id?,
+            revision: kept.revision?,
+        })
+    }))
+}
+
 async fn stored(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -252,17 +278,7 @@ async fn stored(
     let around = parse_around(params)?;
     let offset = parse_offset(params, None, "")?;
     orch.search_records().settled(id).await;
-    let kept = db
-        .query_all(
-            format!("SELECT {KEPT_COLUMNS} FROM search_reads WHERE id = ?1"),
-            vec![Value::Integer(id)],
-            kept_row,
-        )
-        .await
-        .map_err(|error| format!("Failed to read {address}: {error}"))?
-        .into_iter()
-        .next();
-    let Some(kept) = kept else {
+    let Some(kept) = kept_by_id(db, id).await? else {
         return Err(missing(db, orch, id).await);
     };
     let default_page = kept.default_page();
@@ -1678,6 +1694,10 @@ mod tests {
             crate::surface_testing::surface_ports(),
         )
         .build();
+        let snapshot = snapshot(&orch, 2).await.unwrap().unwrap();
+        assert_eq!(snapshot.project_id, "pa");
+        assert_eq!(snapshot.revision, commit);
+
         let mut operator = request("unused");
         operator.run_id = None;
         let read = |id: i64, query: &'static str| {
