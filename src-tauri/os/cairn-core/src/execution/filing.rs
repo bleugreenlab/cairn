@@ -798,6 +798,8 @@ pub async fn patch_execution_gates(
                 &clauses,
                 "payload.after",
             )?;
+            crate::execution::gates::authoring::validate_query_gates(orch, &gates, "payload.after")
+                .await?;
             match gate_edit(&state, &label, &gates)? {
                 GateEdit::Held => {
                     if dry_run {

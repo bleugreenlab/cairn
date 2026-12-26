@@ -164,6 +164,38 @@ pub fn canonical_predicates(clauses: &[TriggerClause], key: &str) -> Result<Vec<
     Ok(predicates)
 }
 
+pub(super) fn is_query_clause(clause: &TriggerClause) -> bool {
+    clause.get("fact").and_then(Value::as_str) == Some("query")
+}
+
+pub async fn preflight_after(
+    orch: &crate::orchestrator::Orchestrator,
+    clauses: &[TriggerClause],
+    key: &str,
+) -> Result<(), String> {
+    let predicates = canonical_predicates(clauses, key)?;
+    validate_query_gates(orch, &predicates, key).await
+}
+
+pub(crate) async fn validate_query_gates(
+    orch: &crate::orchestrator::Orchestrator,
+    predicates: &[String],
+    key: &str,
+) -> Result<(), String> {
+    for (index, predicate) in predicates.iter().enumerate() {
+        let clause: TriggerClause =
+            serde_json::from_str(predicate).map_err(|error| format!("{key}[{index}]: {error}"))?;
+        if is_query_clause(&clause) {
+            let spec = super::query::QuerySpec::parse(&clause)
+                .map_err(|error| format!("{key}[{index}]: {error}"))?;
+            spec.read(&orch.db.local)
+                .await
+                .map_err(|error| format!("{key}[{index}]: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn waited_issue(predicate_json: &str) -> Option<String> {
     waited_edge(predicate_json).map(|(_, issue)| issue)
 }
@@ -337,7 +369,7 @@ async fn waiting_edges_conn(
 ) -> DbResult<HashMap<String, Vec<String>>> {
     let mut issue_uris: HashMap<String, Option<String>> = HashMap::new();
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
-    for (waiting_issue_id, predicate_json) in
+    for (waiting_issue_id, predicate_json, _) in
         cairn_workflow::gates::store::list_waiting_gate_predicates_conn(conn, excluding).await?
     {
         let Some(target) = waited_issue(&predicate_json) else {

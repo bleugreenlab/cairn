@@ -955,6 +955,15 @@ impl LocalDb {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
+    pub async fn with_closed_connection_gate_for_test<T>(
+        &self,
+        body: impl Future<Output = T>,
+    ) -> T {
+        let (_hold, _) = self.gate.close(DrainBudget::fixed(Duration::ZERO)).await;
+        body.await
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn limit_pooled_writes_for_test(&self, ceiling: usize) {
         let ceiling = ceiling.clamp(1, MAX_IN_FLIGHT_POOLED_WRITES);
         self.gate

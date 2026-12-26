@@ -136,6 +136,7 @@ impl Default for GateVocabulary {
                 Arc::new(TenetVerdictFact),
                 Arc::new(RequestFact),
                 Arc::new(CriterionFact),
+                Arc::new(QueryFact),
             ],
         }
     }
@@ -398,6 +399,72 @@ pub fn validate_fields(source: &dyn GateFact, clause: &TriggerClause) -> Result<
         }
     }
     Ok(())
+}
+
+#[derive(Debug)]
+struct QueryFact;
+
+impl GateFact for QueryFact {
+    fn fact(&self) -> &'static str {
+        "query"
+    }
+
+    fn fields(&self) -> &'static [(&'static str, FieldKind)] {
+        &[
+            ("sql", FieldKind::Scalar),
+            ("comparison", FieldKind::Scalar),
+            ("threshold", FieldKind::Scalar),
+        ]
+    }
+
+    fn example(&self) -> TriggerClause {
+        BTreeMap::from([
+            ("fact".into(), Value::from(self.fact())),
+            ("sql".into(), Value::from("SELECT count(*) FROM executions")),
+            ("comparison".into(), Value::from("=")),
+            ("threshold".into(), Value::from(0)),
+        ])
+    }
+
+    fn validate(&self, clause: &TriggerClause) -> Result<(), String> {
+        super::query::QuerySpec::parse(clause).map(|_| ())
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+        Box::pin(async move {
+            let spec = super::query::QuerySpec::parse(clause).map_err(DbError::Row)?;
+            let value = spec
+                .read(&ctx.orch().db.local)
+                .await
+                .map_err(|error| DbError::Row(error.to_string()))?;
+            Ok(if spec.matches(value) {
+                GateOutcome::Satisfied
+            } else {
+                GateOutcome::Refuted
+            })
+        })
+    }
+
+    fn foreclosed<'a>(
+        &'a self,
+        _ctx: &'a GateContext<'a>,
+        _clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn render(&self, clause: &TriggerClause) -> String {
+        format!(
+            "SQL query `{}` (wants {} {})",
+            clause_str(clause, "sql").unwrap_or("?"),
+            clause_str(clause, "comparison").unwrap_or("?"),
+            field_phrase(clause, "threshold", "?")
+        )
+    }
 }
 
 fn render_clause(clause: &TriggerClause) -> String {

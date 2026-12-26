@@ -5,17 +5,21 @@ use cairn_db::turso::params;
 use cairn_workflow::gates::store::{
     latch_foreclosure_conn, list_gates_conn, list_gates_for_executions_conn,
     list_held_executions_conn, list_waiting_gate_predicates_conn, record_outcome_conn,
-    release_execution_conn, HeldExecution,
+    record_query_observation_conn, release_execution_conn, HeldExecution,
 };
 use tokio::sync::mpsc;
 
-use super::authoring::gate_vocabulary;
+use super::authoring::{gate_vocabulary, is_query_clause};
+use super::query::{QueryReadError, QuerySpec};
 use super::vocabulary::{GateContext, GateOutcome, GateVocabulary};
 use crate::messages::queued::DeliveryUrgency;
 use crate::models::ExecutionGate;
 use crate::orchestrator::Orchestrator;
 use crate::routes::TriggerClause;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+
+const QUERY_CADENCE_SECS: i64 = 30;
+const QUERY_READS_PER_PASS: usize = 4;
 
 static NOTIFY: OnceLock<Mutex<Option<mpsc::UnboundedSender<()>>>> = OnceLock::new();
 
@@ -128,9 +132,10 @@ pub async fn sweep_with(
         .iter()
         .map(|(_, _, execution, _)| execution.execution_id.clone())
         .collect();
+    let query_reads = due_query_reads(held.iter().flat_map(|(_, _, _, gates)| gates), now);
     let mut candidates = Vec::new();
     for (_, db, execution, gates) in held {
-        match resolve_gates(orch, &db, vocabulary, &execution, &gates, now).await {
+        match resolve_gates(orch, &db, vocabulary, &execution, &gates, &query_reads, now).await {
             Ok(resolved) => {
                 orch.sweep_pulse
                     .note_evaluated(&execution.execution_id, now);
@@ -275,12 +280,13 @@ pub async fn evaluate_gates(
     gates: &[ExecutionGate],
     now: i64,
 ) -> Result<Evaluation, String> {
+    let query_reads = due_query_reads(gates.iter(), now);
     let Resolved {
         mut evaluation,
         all_satisfied,
         gates_moved,
         ..
-    } = resolve_gates(orch, db, vocabulary, execution, gates, now).await?;
+    } = resolve_gates(orch, db, vocabulary, execution, gates, &query_reads, now).await?;
     if all_satisfied {
         match release_in(
             orch,
@@ -314,12 +320,45 @@ async fn announce_gates_moved(orch: &Orchestrator, db: &LocalDb, execution_id: &
     let _ = orch.services.emitter.emit("db-change", change);
 }
 
+fn query_due_at(checked_at: Option<i64>, now: i64) -> i64 {
+    checked_at.map_or(now, |at| at.saturating_add(QUERY_CADENCE_SECS))
+}
+
+fn due_query_reads<'a>(
+    gates: impl Iterator<Item = &'a ExecutionGate>,
+    now: i64,
+) -> HashSet<String> {
+    let mut due: Vec<_> = gates
+        .filter(|gate| {
+            !gate.is_satisfied()
+                && query_due_at(gate.query_checked_at, now) <= now
+                && serde_json::from_str(&gate.predicate_json)
+                    .as_ref()
+                    .is_ok_and(is_query_clause)
+        })
+        .map(|gate| (gate.query_checked_at, gate.id.as_str()))
+        .collect();
+    due.sort_unstable();
+    due.into_iter()
+        .take(QUERY_READS_PER_PASS)
+        .map(|(_, id)| id.to_owned())
+        .collect()
+}
+
+fn query_reading_matches(gate: &ExecutionGate, now: i64, after: Option<i64>) -> bool {
+    gate.last_outcome.as_deref() == Some("satisfied")
+        && gate.query_checked_at.is_some_and(|at| {
+            query_due_at(Some(at), now) > now && after.is_none_or(|after| at >= after)
+        })
+}
+
 async fn resolve_gates(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     vocabulary: &GateVocabulary,
     execution: &HeldExecution,
     gates: &[ExecutionGate],
+    query_reads: &HashSet<String>,
     now: i64,
 ) -> Result<Resolved, String> {
     let ctx = GateContext::new(orch, now);
@@ -339,6 +378,84 @@ async fn resolve_gates(
                 continue;
             }
         };
+        if is_query_clause(&clause) {
+            let mut current = gate.clone();
+            if query_reads.contains(gate.id.as_str()) {
+                let reading = match QuerySpec::parse(&clause) {
+                    Ok(spec) => spec
+                        .read(&orch.db.local)
+                        .await
+                        .map(|value| (value, spec.matches(value))),
+                    Err(error) => Err(QueryReadError::Query(error)),
+                };
+                let reading = match reading {
+                    Ok(reading) => Ok(reading),
+                    Err(QueryReadError::Query(error)) => Err(error),
+                    Err(QueryReadError::Deferred) => {
+                        all_satisfied = false;
+                        outcomes.push(("query".into(), "deferred"));
+                        evaluation.waiting.push(format!(
+                            "{} (database unavailable for a reading; will retry)",
+                            vocabulary.render(&clause)
+                        ));
+                        continue;
+                    }
+                };
+                db.write(|conn| {
+                    let reading = reading.clone();
+                    let id = gate.id.clone();
+                    Box::pin(async move {
+                        record_query_observation_conn(
+                            conn,
+                            &id,
+                            now,
+                            reading.as_ref().copied().map_err(String::as_str),
+                        )
+                        .await
+                    })
+                })
+                .await
+                .map_err(|error| format!("could not record query gate {}: {error}", gate.id))?;
+                current.query_checked_at = Some(now);
+                match reading {
+                    Ok((value, matched)) => {
+                        current.last_outcome =
+                            Some(if matched { "satisfied" } else { "refuted" }.into());
+                        current.last_reading = Some(value);
+                        current.last_reading_at = Some(now);
+                        current.query_error = None;
+                    }
+                    Err(error) => {
+                        current.last_outcome = Some("errored".into());
+                        current.query_error = Some(error);
+                    }
+                }
+                gates_moved = true;
+            }
+            let matched = query_reading_matches(&current, now, None);
+            let outcome = match current.last_outcome.as_deref() {
+                Some("errored") => "errored",
+                Some("refuted") => "refuted",
+                _ if matched => "satisfied",
+                _ => "no_evidence",
+            };
+            outcomes.push(("query".into(), outcome));
+            if current.query_error.is_some() && query_reads.contains(gate.id.as_str()) {
+                if let Err(error) =
+                    deliver_query_error(orch, db, execution, &current, &clause).await
+                {
+                    log::warn!("could not deliver query gate {} error: {error}", gate.id);
+                }
+            }
+            if !matched {
+                all_satisfied = false;
+                let entry = super::census::render_gate(vocabulary, &current);
+                evaluation
+                    .waiting
+                    .push(format!("{} ({})", entry.predicate, entry.evidence));
+            }
+            continue;
+        }
         let outcome = match vocabulary.resolve(&ctx, &clause).await {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -568,10 +685,22 @@ pub(crate) async fn release_conn(
     if !store::release_eligible_conn(conn, execution_id).await? {
         return Ok(ConnRelease::NotHeld);
     }
-    let (authored, unsatisfied) = store::gate_counts_conn(conn, execution_id).await?;
+    let (authored, _) = store::gate_counts_conn(conn, execution_id).await?;
     let existing = list_gates_conn(conn, execution_id).await?;
+    let ordinary_satisfied_at = existing
+        .iter()
+        .filter(|gate| gate.query_checked_at.is_none())
+        .filter_map(|gate| gate.satisfied_at)
+        .max();
+    let live_queries = || existing.iter().filter(|gate| !gate.is_satisfied());
     let authorized = match cause {
-        ReleaseCause::Satisfied => !existing.is_empty() && unsatisfied == 0,
+        ReleaseCause::Satisfied => {
+            !existing.is_empty()
+                && live_queries()
+                    .all(|gate| query_reading_matches(gate, now, ordinary_satisfied_at))
+                && (live_queries().next().is_none()
+                    || live_queries().any(|gate| gate.query_checked_at == Some(now)))
+        }
         ReleaseCause::GatesRemoved => authored == 0,
         ReleaseCause::Override { .. } => true,
     };
@@ -586,6 +715,11 @@ pub(crate) async fn release_conn(
     };
     if release_execution_conn(conn, execution_id, now, override_json.as_deref()).await? == 0 {
         return Ok(ConnRelease::NotHeld);
+    }
+    if matches!(cause, ReleaseCause::Satisfied) {
+        for gate in existing.iter().filter(|gate| !gate.is_satisfied()) {
+            record_outcome_conn(conn, &gate.id, "satisfied", Some(now)).await?;
+        }
     }
     let mut rows = conn
         .query(
@@ -743,6 +877,67 @@ pub(crate) fn nudge_woken(orch: &Orchestrator, recipient: &str, what: &str) {
     {
         log::warn!("{what} wake for {recipient} is queued but the nudge failed: {error}");
     }
+}
+
+async fn deliver_query_error(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    execution: &HeldExecution,
+    gate: &ExecutionGate,
+    clause: &TriggerClause,
+) -> Result<(), String> {
+    let Some(issue_id) = execution.issue_id.as_deref() else {
+        return Ok(());
+    };
+    let rendered = gate_vocabulary().render(clause);
+    let seq = execution.seq;
+    let delivered = db
+        .write(|conn| {
+            let gate_id = gate.id.clone();
+            let issue_id = issue_id.to_owned();
+            let rendered = rendered.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT query_error, query_error_since FROM execution_gates
+                          WHERE id = ?1 AND last_outcome = 'errored'",
+                        params![gate_id.as_str()],
+                    )
+                    .await?;
+                let Some(row) = rows.next().await? else {
+                    return Ok(None);
+                };
+                let error = row.text(0)?;
+                let since = row.i64(1)?;
+                drop(rows);
+                let episode = format!("{gate_id}:{since}:{error}");
+                let message_id = wake_message_id("gate-query-error", &episode);
+                if wake_already_sent_conn(conn, &message_id).await? {
+                    return Ok(None);
+                }
+                let Some(recipient) =
+                    crate::orchestrator::wakes::coordinating_job_for_child(conn, &issue_id).await?
+                else {
+                    return Ok(None);
+                };
+                let Some(run) = recipient_run_conn(conn, &recipient).await? else {
+                    return Ok(None);
+                };
+                let issue = crate::issues::relations::issue_uri_for_id(conn, &issue_id).await?;
+                let target = seq.map_or_else(|| issue.clone(), |seq| format!("{issue}/executions/{seq}"));
+                let content = format!(
+                    "{target} is still held: {rendered} errored.\n\n{error}\n\nReview the query against the current schema or replace the execution's after gates."
+                );
+                send_wake_conn(conn, &recipient, &run, &content, &message_id, &message_id).await?;
+                Ok(Some(recipient))
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(recipient) = delivered {
+        nudge_woken(orch, &recipient, "SQL execution gate error");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -948,11 +1143,16 @@ pub async fn next_gate_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
                 log::error!("failed to read waiting gates for the sweep loop's bound: {error}");
                 Vec::new()
             });
-        for (_, predicate_json) in predicates {
+        for (_, predicate_json, checked_at) in predicates {
             let Ok(clause) = serde_json::from_str::<TriggerClause>(&predicate_json) else {
                 continue;
             };
-            if let Some(due) = vocabulary.next_due_at(&clause).filter(|due| *due > now) {
+            let due = if is_query_clause(&clause) {
+                Some(query_due_at(checked_at, now).max(now.saturating_add(1)))
+            } else {
+                vocabulary.next_due_at(&clause).filter(|due| *due > now)
+            };
+            if let Some(due) = due {
                 soonest = Some(soonest.map_or(due, |current| current.min(due)));
             }
         }

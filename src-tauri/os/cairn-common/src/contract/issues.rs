@@ -539,7 +539,7 @@ pub(crate) const ISSUE_EXECUTION_CONTRACT: ResourceContract =
             required: &[KeySpec::new(
                 "after",
                 KeyType::Array(&KeyType::Object),
-                "full replacement list of a HELD execution's gate clauses; a kept clause keeps its evidence, and [] starts it now. On a queued execution none of whose nodes has launched, a non-empty list holds it again on those gates: it leaves the run queue, keeps its execution number, and the acting principal is recorded (only its filing node/thread, its issue's actual parent thread, or the verified operator may do this). Refused once any node has launched",
+                "full replacement list of a HELD execution's gate clauses, using the launch after vocabulary (see cairn://help?kind=issue-executions); a kept clause keeps its evidence, and [] starts it now. On a queued execution none of whose nodes has launched, a non-empty list holds it again on those gates: it leaves the run queue, keeps its execution number, and the acting principal is recorded (only its filing node/thread, its issue's actual parent thread, or the verified operator may do this). Refused once any node has launched",
             )],
             optional: &[],
             authority: Authority::Anyone,

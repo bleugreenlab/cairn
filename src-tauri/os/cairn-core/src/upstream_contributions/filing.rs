@@ -489,6 +489,7 @@ pub async fn check_round_after(
     use crate::execution::gates::authoring;
 
     let predicates = authoring::canonical_predicates(after, "after")?;
+    authoring::validate_query_gates(orch, &predicates, "after").await?;
     if predicates.is_empty() {
         return Ok(());
     }

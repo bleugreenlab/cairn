@@ -43,6 +43,11 @@ pub(crate) async fn assess_until(
 ) -> Result<Option<AssessedUntil>, String> {
     let mut adjustments = Vec::new();
     let mut clauses = parse_authored_after(until, key, &mut adjustments)?;
+    if clauses.iter().any(super::authoring::is_query_clause) {
+        return Err(format!(
+            "{key}: the query fact is only available on execution after gates"
+        ));
+    }
     if clauses.is_empty() {
         return Ok(None);
     }

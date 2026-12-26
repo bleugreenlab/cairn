@@ -323,6 +323,14 @@ pub async fn create_issue_in_project_with(
 ) -> Result<CreatedIssueOutcome, String> {
     let owning_db = orch.db.for_project(project_key).await;
     let ctx = lookup_project_by_key(&owning_db, project_key).await?;
+    if let Some(spec) = execution.as_ref() {
+        crate::execution::gates::authoring::preflight_after(
+            orch,
+            &spec.after,
+            "payload.execution.after",
+        )
+        .await?;
+    }
     let issue_id = cairn_common::ids::mint_child(&ctx.project_id);
     let mut attached = Vec::new();
     let mut delegations = Vec::new();
@@ -621,6 +629,12 @@ pub async fn preview_create_recipe(
 ) -> Result<crate::execution::recipe_resolution::RecipeResolution, String> {
     let owning_db = orch.db.for_project(project_key).await;
     let ctx = lookup_project_by_key(&owning_db, project_key).await?;
+    crate::execution::gates::authoring::preflight_after(
+        orch,
+        &spec.after,
+        "payload.execution.after",
+    )
+    .await?;
     let resolution = if spec
         .contract
         .as_ref()

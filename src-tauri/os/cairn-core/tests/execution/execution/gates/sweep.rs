@@ -318,6 +318,389 @@ mod tests {
         assert_eq!(execution(&env, 2).await.3, jobs, "no second set of jobs");
         assert!(advanced(&mut env).is_empty());
     }
+    fn sql_gate(sql: &str, comparison: &str, threshold: f64) -> Value {
+        json!({"fact": "query", "sql": sql, "comparison": comparison, "threshold": threshold})
+    }
+
+    #[tokio::test]
+    async fn sql_gate_filing_and_patch_refuse_invalid_queries_before_changing_the_hold() {
+        let env = env("sql-gate-invalid.db").await;
+        file(&env, 3, merged_after(1)).await.unwrap();
+        for gate in [
+            sql_gate("UPDATE issues SET title = 'changed' RETURNING 0", "=", 0.0),
+            sql_gate("SELECT 0; SELECT 0", "=", 0.0),
+            sql_gate("SELECT 0", "==", 0.0),
+            sql_gate("SELECT FROM issues", "=", 0.0),
+            sql_gate("SELECT 0 WHERE 1 = 0", "=", 0.0),
+            sql_gate("SELECT 0 UNION ALL SELECT 1", "=", 0.0),
+            sql_gate("SELECT 0, 1", "=", 0.0),
+            sql_gate("SELECT '0'", "=", 0.0),
+            sql_gate("SELECT NULL", "=", 0.0),
+            sql_gate("SELECT 1e999", "=", 0.0),
+            json!({"fact": "query", "sql": "SELECT 0", "comparison": "=", "threshold": "0"}),
+        ] {
+            let after = json!([gate]);
+            assert!(file(&env, 2, after.clone()).await.is_err(), "{after}");
+            assert!(replace(&env, 3, after.clone()).await.is_err(), "{after}");
+        }
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM executions WHERE issue_id = 'i2'"
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count(&env, "SELECT COUNT(*) FROM issues WHERE title = 'changed'").await,
+            0
+        );
+        resolve_issue(&env, 1, "merged").await;
+        let original_id = execution(&env, 3).await.0;
+        assert_eq!(
+            sweep_at(&env.orch, now()).await.unwrap().released,
+            vec![original_id]
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_gate_comparisons_distinguish_matching_and_nonmatching_readings_at_filing() {
+        for (comparison, passing, failing) in [
+            ("<", 0, 1),
+            ("<=", 1, 2),
+            (">", 2, 1),
+            (">=", 1, 0),
+            ("=", 1, 2),
+            ("!=", 2, 1),
+        ] {
+            let env = env("sql-gate-comparisons.db").await;
+            for (number, reading, matches) in [(2, passing, true), (3, failing, false)] {
+                let sql = format!("SELECT {reading}");
+                file(&env, number, json!([sql_gate(&sql, comparison, 1.0)]))
+                    .await
+                    .unwrap();
+                let (_, status, released_at, jobs) = execution(&env, number).await;
+                assert_eq!(released_at.is_some(), matches, "{reading} {comparison} 1");
+                assert_eq!(
+                    (status.as_str(), jobs > 0),
+                    (if matches { "running" } else { "held" }, matches),
+                    "{reading} {comparison} 1"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sql_gate_persists_its_reading_on_cadence_and_releases_on_a_fresh_match() {
+        let mut env = env("sql-gate-cadence.db").await;
+        env.db
+            .execute_script(
+                "CREATE TABLE gate_sample (reading); INSERT INTO gate_sample VALUES (42.5);",
+            )
+            .await
+            .unwrap();
+        file(
+            &env,
+            2,
+            json!([sql_gate(
+                "WITH sample AS (SELECT reading FROM gate_sample) SELECT reading FROM sample",
+                "=",
+                0.0
+            )]),
+        )
+        .await
+        .unwrap();
+        let (id, status, released_at, jobs) = execution(&env, 2).await;
+        assert_eq!((status.as_str(), released_at, jobs), ("held", None, 0));
+        assert!(advanced(&mut env).is_empty());
+
+        let sampled_at = now() + 60;
+        assert!(sweep_at(&env.orch, sampled_at)
+            .await
+            .unwrap()
+            .released
+            .is_empty());
+        let observation = format!(
+            "SELECT COUNT(*) FROM execution_gates WHERE last_reading = 42.5
+               AND last_reading_at = {sampled_at} AND query_checked_at = {sampled_at}
+               AND query_error IS NULL"
+        );
+        assert_eq!(count(&env, &observation).await, 1);
+        let due = next_gate_due_after(&env.orch, sampled_at).await.unwrap();
+        assert!(due > sampled_at + 1 && due <= sampled_at + 60, "{due}");
+
+        env.db
+            .execute("UPDATE gate_sample SET reading = 0", ())
+            .await
+            .unwrap();
+        assert!(sweep_at(&env.orch, sampled_at + 1)
+            .await
+            .unwrap()
+            .released
+            .is_empty());
+        assert_eq!(
+            count(&env, &observation).await,
+            1,
+            "the early sweep did not sample"
+        );
+        let report = sweep_at(&env.orch, due).await.unwrap();
+        assert_eq!(report.released, vec![id.clone()]);
+        let (released_id, status, released_at, jobs) = execution(&env, 2).await;
+        assert_eq!(released_id, id);
+        assert_eq!((status.as_str(), released_at), ("running", Some(due)));
+        assert!(jobs > 0);
+        assert_eq!(advanced(&mut env), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn sql_gate_errors_invalidate_a_prior_match_and_wake_the_filer_once_across_restart() {
+        for (breaking_sql, repair_sql, diagnostic) in [
+            (
+                "ALTER TABLE gate_sample RENAME COLUMN reading TO renamed",
+                "ALTER TABLE gate_sample RENAME COLUMN renamed TO reading",
+                "reading",
+            ),
+            (
+                "UPDATE gate_sample SET reading = 'not numeric'",
+                "UPDATE gate_sample SET reading = 0",
+                "numeric",
+            ),
+        ] {
+            let env = env("sql-gate-live-error.db").await;
+            env.db
+                .execute_script(
+                    "CREATE TABLE gate_sample (reading); INSERT INTO gate_sample VALUES (1);",
+                )
+                .await
+                .unwrap();
+            let sql = sql_gate("SELECT reading FROM gate_sample", "=", 0.0);
+            file(&env, 2, json!([sql, merged_after(1)[0]]))
+                .await
+                .unwrap();
+            env.db
+                .execute("UPDATE gate_sample SET reading = 0", ())
+                .await
+                .unwrap();
+            let matched_at = now() + 60;
+            assert!(sweep_at(&env.orch, matched_at)
+                .await
+                .unwrap()
+                .released
+                .is_empty());
+            assert_eq!(
+                count(
+                    &env,
+                    &format!(
+                        "SELECT COUNT(*) FROM execution_gates WHERE last_reading = 0
+                       AND last_reading_at = {matched_at}"
+                    )
+                )
+                .await,
+                1
+            );
+
+            resolve_issue(&env, 1, "merged").await;
+            env.db.execute(breaking_sql, ()).await.unwrap();
+            let checked_at = matched_at + 60;
+            assert!(sweep_at(&env.orch, checked_at)
+                .await
+                .unwrap()
+                .released
+                .is_empty());
+            let (id, status, released_at, jobs) = execution(&env, 2).await;
+            assert_eq!((status.as_str(), released_at, jobs), ("held", None, 0));
+            let error = env
+                .db
+                .query_opt_text(
+                    "SELECT query_error FROM execution_gates WHERE last_outcome = 'errored'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .expect("the clause has a persisted SQL diagnostic");
+            assert!(error.to_lowercase().contains(diagnostic), "{error}");
+            assert_eq!(
+                count(
+                    &env,
+                    &format!(
+                        "SELECT COUNT(*) FROM execution_gates WHERE last_outcome = 'errored'
+                       AND last_reading = 0 AND last_reading_at = {matched_at}
+                       AND query_checked_at = {checked_at}"
+                    )
+                )
+                .await,
+                1,
+                "the error advances the check time without replacing the good sample"
+            );
+            let filer_messages = "SELECT content FROM messages WHERE id IN (
+                SELECT message_id FROM message_recipients WHERE recipient_run_id = 'run-coord'
+            )";
+            let messages = env
+                .db
+                .query_all(filer_messages, (), |row| row.text(0))
+                .await
+                .unwrap();
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            assert!(messages[0].contains(&error), "{messages:?}");
+
+            let env = restarted(env);
+            assert!(sweep_at(&env.orch, checked_at + 60)
+                .await
+                .unwrap()
+                .released
+                .is_empty());
+            assert_eq!(
+                env.db
+                    .query_all(filer_messages, (), |row| row.text(0))
+                    .await
+                    .unwrap(),
+                messages
+            );
+            assert_eq!(
+                count(
+                    &env,
+                    "SELECT COUNT(*) FROM attention_pushes WHERE recipient = 'coord'"
+                )
+                .await,
+                1
+            );
+
+            env.db.execute(repair_sql, ()).await.unwrap();
+            assert_eq!(
+                sweep_at(&env.orch, checked_at + 120)
+                    .await
+                    .unwrap()
+                    .released,
+                vec![id]
+            );
+            assert_eq!(
+                count(
+                    &env,
+                    "SELECT COUNT(*) FROM execution_gates
+                   WHERE query_error IS NOT NULL OR last_outcome = 'errored'"
+                )
+                .await,
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sql_gate_defers_without_a_wake_while_connection_admission_is_closed() {
+        let env = env("sql-gate-maintenance.db").await;
+        env.db
+            .execute_script(
+                "CREATE TABLE gate_sample (reading); INSERT INTO gate_sample VALUES (1);",
+            )
+            .await
+            .unwrap();
+        let sql = sql_gate("SELECT reading FROM gate_sample", "=", 0.0);
+        file(&env, 2, json!([sql])).await.unwrap();
+        env.db
+            .execute("UPDATE gate_sample SET reading = 0", ())
+            .await
+            .unwrap();
+        let (held, gates) = snapshot(&env, 2).await;
+        let blocked_at = now() + 60;
+        let evaluation = env
+            .db
+            .with_closed_connection_gate_for_test(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    evaluate_gates(
+                        &env.orch,
+                        &env.db,
+                        &gate_vocabulary(),
+                        &held,
+                        &gates,
+                        blocked_at,
+                    ),
+                )
+                .await
+                .expect("a closed connection gate stalled evaluation")
+                .unwrap()
+            })
+            .await;
+        assert!(!evaluation.released);
+        assert!(evaluation
+            .waiting
+            .iter()
+            .any(|entry| entry.contains("will retry")));
+        let (_, after) = snapshot(&env, 2).await;
+        assert_eq!(after, gates, "a deferred sample must not alter evidence");
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM attention_pushes WHERE recipient = 'coord'"
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            sweep_at(&env.orch, blocked_at + 1).await.unwrap().released,
+            vec![held.execution_id]
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_gate_timeout_does_not_stop_the_following_execution() {
+        let mut env = env("sql-gate-timeout.db").await;
+        env.db
+            .execute_script(
+                "CREATE TABLE gate_sample (steps INTEGER); INSERT INTO gate_sample VALUES (1);",
+            )
+            .await
+            .unwrap();
+        file(
+            &env,
+            2,
+            json!([sql_gate(
+                "WITH RECURSIVE work(n) AS (
+                    SELECT 0 UNION ALL SELECT n + 1 FROM work
+                    WHERE n < (SELECT steps FROM gate_sample)
+                 ) SELECT sum(n) FROM work",
+                "=",
+                0.0
+            )]),
+        )
+        .await
+        .unwrap();
+        file(&env, 3, merged_after(1)).await.unwrap();
+        assert!(advanced(&mut env).is_empty());
+
+        env.db
+            .execute("UPDATE gate_sample SET steps = 100000000", ())
+            .await
+            .unwrap();
+        resolve_issue(&env, 1, "merged").await;
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sweep_at(&env.orch, now() + 60),
+        )
+        .await
+        .expect("slow SQL stalled the sweep")
+        .unwrap();
+        let following = execution(&env, 3).await.0;
+        assert_eq!(report.released, vec![following.clone()]);
+        assert_eq!(advanced(&mut env), vec![following]);
+        let (_, status, released_at, jobs) = execution(&env, 2).await;
+        assert_eq!((status.as_str(), released_at, jobs), ("held", None, 0));
+        let error = env
+            .db
+            .query_opt_text(
+                "SELECT query_error FROM execution_gates WHERE last_outcome = 'errored'",
+                (),
+            )
+            .await
+            .unwrap()
+            .expect("the slow query must report an error");
+        let lower = error.to_lowercase();
+        assert!(
+            lower.contains("deadline") || lower.contains("timed out") || lower.contains("timeout"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn foreclosure_holds_the_execution_and_wakes_its_filer_exactly_once() {
         let env = env("gate-sweep-foreclose.db").await;
@@ -1185,8 +1568,7 @@ mod tests {
         (held, gates)
     }
     async fn replace(env: &Env, number: i32, after: Value) -> Result<String, String> {
-        let clauses =
-            cairn_core::execution::gates::authoring::parse_after(Some(&after), "after").unwrap();
+        let clauses = cairn_core::execution::gates::authoring::parse_after(Some(&after), "after")?;
         patch(env, number, GatePatch::Replace(clauses)).await
     }
     #[tokio::test]

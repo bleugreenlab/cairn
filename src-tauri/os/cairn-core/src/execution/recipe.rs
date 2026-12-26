@@ -434,6 +434,7 @@ async fn launch_recipe_execution(
     let owner_device = runner_device_id.unwrap_or_else(|| this_device.clone());
 
     let db = resolve_owning_db_for_project(orch, project_id).await?;
+    crate::execution::gates::authoring::validate_query_gates(orch, gates, "after").await?;
     let reservation = match &upstream {
         Some(crate::upstream_contributions::UpstreamWork::Steward(target)) => {
             Some(target.contribution_id.clone())

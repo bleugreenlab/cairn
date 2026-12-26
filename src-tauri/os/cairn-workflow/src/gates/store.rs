@@ -6,7 +6,9 @@ use crate::models::ExecutionGate;
 use crate::storage::{DbResult, RowExt};
 
 const GATE_COLUMNS: &str = "id, execution_id, seq, predicate_json, satisfied_at, \
-                            last_outcome, foreclosed_at, foreclosed_reason, created_at";
+                            last_outcome, foreclosed_at, foreclosed_reason, created_at, \
+                            last_reading, last_reading_at, query_error, query_checked_at, \
+                            query_error_since";
 
 pub const ISSUE_EDGE_FACTS: &[&str] = &[
     "issue_resolution",
@@ -37,6 +39,11 @@ fn gate_from_row(row: &cairn_db::turso::Row) -> DbResult<ExecutionGate> {
         foreclosed_at: row.opt_i64(6)?,
         foreclosed_reason: row.opt_text(7)?,
         created_at: row.i64(8)?,
+        last_reading: row.opt_f64(9)?,
+        last_reading_at: row.opt_i64(10)?,
+        query_error: row.opt_text(11)?,
+        query_checked_at: row.opt_i64(12)?,
+        query_error_since: row.opt_i64(13)?,
     })
 }
 
@@ -130,6 +137,51 @@ pub async fn record_outcome_conn(
         params![gate_id, outcome, satisfied_at],
     )
     .await?;
+    Ok(())
+}
+
+pub async fn record_query_observation_conn(
+    conn: &TrackedConnection,
+    gate_id: &str,
+    checked_at: i64,
+    observation: Result<(f64, bool), &str>,
+) -> DbResult<()> {
+    match observation {
+        Ok((reading, matched)) => {
+            let outcome = if matched { "satisfied" } else { "refuted" };
+            conn.execute(
+                "UPDATE execution_gates
+                    SET last_outcome = ?3,
+                        last_reading = ?4,
+                        last_reading_at = ?2,
+                        query_checked_at = ?2,
+                        query_error = NULL,
+                        query_error_since = NULL
+                  WHERE id = ?1 AND satisfied_at IS NULL
+                    AND (query_checked_at IS NULL OR query_checked_at <= ?2)
+                    AND EXISTS (SELECT 1 FROM executions e
+                                 WHERE e.id = execution_gates.execution_id AND e.released_at IS NULL)",
+                params![gate_id, checked_at, outcome, reading],
+            )
+            .await?;
+        }
+        Err(error) => {
+            conn.execute(
+                "UPDATE execution_gates
+                    SET last_outcome = 'errored',
+                        query_checked_at = ?2,
+                        query_error_since = CASE WHEN query_error = ?3
+                            THEN COALESCE(query_error_since, ?2) ELSE ?2 END,
+                        query_error = ?3
+                  WHERE id = ?1 AND satisfied_at IS NULL
+                    AND (query_checked_at IS NULL OR query_checked_at <= ?2)
+                    AND EXISTS (SELECT 1 FROM executions e
+                                 WHERE e.id = execution_gates.execution_id AND e.released_at IS NULL)",
+                params![gate_id, checked_at, error],
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -281,7 +333,7 @@ pub async fn list_held_executions_conn(
 // WHY: the forced index is safe only because `e` is reached by equality; the pinned
 // Turso turns a forced index under an IN list into a scan of the whole index.
 pub const WAITING_GATE_PREDICATES_SQL: &str = concat!(
-    "SELECT e.issue_id, g.predicate_json
+    "SELECT e.issue_id, g.predicate_json, g.query_checked_at
        FROM execution_gates g
        JOIN executions e INDEXED BY idx_executions_hold_facts ON e.id = g.execution_id
       WHERE g.satisfied_at IS NULL
@@ -294,13 +346,13 @@ pub const WAITING_GATE_PREDICATES_SQL: &str = concat!(
 pub async fn list_waiting_gate_predicates_conn(
     conn: &TrackedConnection,
     excluding: Option<&str>,
-) -> DbResult<Vec<(String, String)>> {
+) -> DbResult<Vec<(String, String, Option<i64>)>> {
     let mut rows = conn
         .query(WAITING_GATE_PREDICATES_SQL, params![excluding])
         .await?;
     let mut edges = Vec::new();
     while let Some(row) = rows.next().await? {
-        edges.push((row.text(0)?, row.text(1)?));
+        edges.push((row.text(0)?, row.text(1)?, row.opt_i64(2)?));
     }
     Ok(edges)
 }
@@ -461,6 +513,41 @@ mod tests {
             Some("refuted"),
             "the newest resolution is still what the census renders"
         );
+    }
+
+    #[tokio::test]
+    async fn query_observations_preserve_last_reading_and_track_error_episodes() {
+        let db = seeded_db().await;
+        let ids = insert(&db, vec![r#"{"fact":"query"}"#.into()]).await;
+
+        let observations = [
+            (10, Ok((0.25, true)), "satisfied", Some((0.25, 10)), None),
+            (20, Err("missing"), "errored", Some((0.25, 10)), Some(20)),
+            (30, Err("missing"), "errored", Some((0.25, 10)), Some(20)),
+            (40, Err("invalid"), "errored", Some((0.25, 10)), Some(40)),
+            (50, Ok((0.0, false)), "refuted", Some((0.0, 50)), None),
+            (60, Err("invalid"), "errored", Some((0.0, 50)), Some(60)),
+        ];
+        for (at, observation, outcome, reading, error_since) in observations {
+            let gate_id = ids[0].clone();
+            db.write(move |conn| {
+                let gate_id = gate_id.clone();
+                Box::pin(async move {
+                    record_query_observation_conn(conn, &gate_id, at, observation).await
+                })
+            })
+            .await
+            .unwrap();
+
+            let gates = gates(&db).await;
+            let gate = &gates[0];
+            assert_eq!(gate.satisfied_at, None);
+            assert_eq!(gate.last_outcome.as_deref(), Some(outcome));
+            assert_eq!(gate.last_reading.zip(gate.last_reading_at), reading);
+            assert_eq!(gate.query_checked_at, Some(at));
+            assert_eq!(gate.query_error.as_deref(), observation.err());
+            assert_eq!(gate.query_error_since, error_since);
+        }
     }
 
     #[tokio::test]

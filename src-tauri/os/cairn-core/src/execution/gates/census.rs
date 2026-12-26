@@ -29,7 +29,9 @@ pub fn render_gate(vocabulary: &GateVocabulary, gate: &ExecutionGate) -> GateCen
         Ok(clause) => vocabulary.render(&clause),
         Err(_) => gate.predicate_json.clone(),
     };
-    let (state, evidence) = if gate.is_satisfied() {
+    let (state, evidence) = if let Some(error) = &gate.query_error {
+        (GateEvidenceState::Errored, format!("errored: {error}"))
+    } else if gate.is_satisfied() {
         (
             GateEvidenceState::Satisfied,
             GateOutcome::Satisfied.evidence_phrase().to_string(),
@@ -42,6 +44,11 @@ pub fn render_gate(vocabulary: &GateVocabulary, gate: &ExecutionGate) -> GateCen
                 _ => FORECLOSED_PREFIX.to_string(),
             },
         )
+    } else if gate.query_checked_at.is_some() && gate.last_outcome.as_deref() == Some("satisfied") {
+        (
+            GateEvidenceState::NoEvidence,
+            "last reading met the target; rechecked while held".into(),
+        )
     } else if gate.last_outcome.as_deref() == Some(GateOutcome::Refuted.as_str()) {
         (
             GateEvidenceState::Refuted,
@@ -52,6 +59,14 @@ pub fn render_gate(vocabulary: &GateVocabulary, gate: &ExecutionGate) -> GateCen
             GateEvidenceState::NoEvidence,
             GateOutcome::NoEvidence.evidence_phrase().to_string(),
         )
+    };
+    let evidence = match gate.last_reading.zip(gate.last_reading_at) {
+        Some((reading, at)) => {
+            let at = chrono::DateTime::from_timestamp(at, 0)
+                .map_or_else(|| at.to_string(), |date| date.to_rfc3339());
+            format!("{evidence}; last reading: {reading} at {at}")
+        }
+        None => evidence,
     };
     GateCensusEntry {
         gate_id: gate.id.clone(),
@@ -915,10 +930,42 @@ mod tests {
             predicate_json: predicate.into(),
             satisfied_at: None,
             last_outcome: None,
+            last_reading: None,
+            last_reading_at: None,
+            query_error: None,
+            query_checked_at: None,
+            query_error_since: None,
             foreclosed_at: None,
             foreclosed_reason: None,
             created_at: 1,
         }
+    }
+
+    #[test]
+    fn query_census_keeps_a_good_reading_visible_when_the_query_errors() {
+        let mut query = gate(
+            r#"{"fact":"query","sql":"SELECT remaining FROM drain","comparison":"=","threshold":0}"#,
+        );
+        query.last_outcome = Some("errored".into());
+        query.last_reading = Some(42.0);
+        query.last_reading_at = Some(1);
+        query.query_error = Some("no such column: remaining".into());
+        query.query_checked_at = Some(2);
+        let census = census(&[query], None, None, None).expect("gate census");
+        assert!(census.held);
+        let entry = &census.gates[0];
+        assert_eq!(entry.state, GateEvidenceState::Errored);
+        assert!(entry.predicate.contains("wants = 0"), "{entry:?}");
+        assert!(
+            entry.evidence.contains("no such column: remaining"),
+            "{entry:?}"
+        );
+        assert!(
+            entry
+                .evidence
+                .contains("last reading: 42 at 1970-01-01T00:00:01"),
+            "{entry:?}"
+        );
     }
 
     const CHECK: &str = r#"{"fact":"check_verdict","check":"rust-tests","issue":"cairn://p/cairn/4724","verdict":"passed"}"#;

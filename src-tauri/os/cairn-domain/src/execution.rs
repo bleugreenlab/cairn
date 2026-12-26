@@ -47,7 +47,7 @@ impl std::str::FromStr for ExecutionStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionGate {
     pub id: String,
@@ -56,6 +56,16 @@ pub struct ExecutionGate {
     pub predicate_json: String,
     pub satisfied_at: Option<i64>,
     pub last_outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reading: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reading_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_checked_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_error_since: Option<i64>,
     pub foreclosed_at: Option<i64>,
     pub foreclosed_reason: Option<String>,
     pub created_at: i64,
@@ -76,6 +86,7 @@ impl ExecutionGate {
 pub enum GateEvidenceState {
     NoEvidence,
     Refuted,
+    Errored,
     Foreclosed,
     Satisfied,
 }

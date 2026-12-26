@@ -457,6 +457,13 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
             } else if dry_run || adopter.is_some() || resolved_cut.is_some() {
+                cairn_core::internal::execution::gates::authoring::preflight_after(
+                    orch,
+                    &after,
+                    "payload.after",
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
                 executions::check_filing(
                     orch,
                     project,
