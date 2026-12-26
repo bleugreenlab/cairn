@@ -14,6 +14,7 @@ use cairn_db::storage::message_replacements::{
     installed_revision, positioned_layout, retained_carrier_items, HistoryReplacement,
     JournalPosition, JournalRejected, SuffixPlacement,
 };
+use cairn_db::storage::session_rollovers::{applied_for_job, RolloverEdge};
 use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::{params, Row, Value};
 use cairn_domain::{CodexRetryTerminal, Event, Prompt, Run, RunStatus, TurnEndReason};
@@ -82,6 +83,37 @@ pub struct JobTranscriptWindow {
     pub logical_positions: std::collections::HashMap<String, LogicalPosition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_notice: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rollovers: Vec<TranscriptRollover>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptRollover {
+    pub id: String,
+    pub from: TranscriptPosition,
+    pub through: TranscriptPosition,
+    pub summary: String,
+    pub successor_session_id: Option<String>,
+}
+
+async fn live_rollovers(db: &LocalDb, job_id: &str) -> Result<Vec<TranscriptRollover>, CairnError> {
+    let position = |edge: &RolloverEdge| TranscriptPosition {
+        run_seq: edge.position.run_seq,
+        sequence: edge.position.sequence,
+    };
+    Ok(applied_for_job(db, job_id)
+        .await
+        .map_err(CairnError::from)?
+        .into_iter()
+        .map(|rollover| TranscriptRollover {
+            from: position(&rollover.from),
+            through: position(&rollover.through),
+            id: rollover.id,
+            summary: rollover.summary,
+            successor_session_id: rollover.successor_session_id,
+        })
+        .collect())
 }
 
 pub const HISTORY_FALLBACK_NOTICE: &str = "An edit to a message in this thread could not be applied, so this view shows every message as it was originally sent.";
@@ -145,6 +177,7 @@ async fn read_job_transcript_window(
             history_revision: history.revision,
             logical_positions: std::collections::HashMap::new(),
             history_notice,
+            rollovers: Vec::new(),
         });
     };
 
@@ -205,6 +238,13 @@ async fn read_job_transcript_window(
         })
         .collect();
 
+    // WHY: physical history shows every message as sent, so no block may stand in for any.
+    let rollovers = if history_notice.is_some() {
+        Vec::new()
+    } else {
+        live_rollovers(db, job_id).await?
+    };
+
     Ok(JobTranscriptWindow {
         events,
         run_ordinals,
@@ -214,6 +254,7 @@ async fn read_job_transcript_window(
         history_revision: history.revision,
         logical_positions,
         history_notice,
+        rollovers,
     })
 }
 
@@ -3463,6 +3504,71 @@ mod tests {
 
         let whole = page(&db, TranscriptWindow::Tail { limit: 5 }).await;
         assert_eq!(window_ids(&whole), vec!["e3", "e4", "e5", "e6", "e7", "e8"]);
+    }
+
+    #[tokio::test]
+    async fn every_window_carries_the_live_handoffs_and_only_those() {
+        let db = cairn_db::storage::migrated_test_db("transcript-rollovers.db").await;
+        seed_job_run(&db, "sess-1").await;
+        insert_turn(&db, "turn-a", 1).await;
+        for sequence in 1..=6 {
+            insert_turn_event(&db, &format!("e{sequence}"), sequence, "turn-a").await;
+        }
+        for (id, status, source) in [
+            ("live", "applied", "s-a"),
+            ("waiting", "ready", "s-b"),
+            ("writing", "pending", "s-c"),
+            ("edited", "retired", "s-d"),
+        ] {
+            db.execute(
+                "INSERT INTO session_rollovers (id, job_id, source_session_id, successor_session_id,
+                     status, trigger, from_run_seq, from_sequence, from_event_id, through_run_seq,
+                     through_sequence, through_event_id, through_turn_id, history_revision,
+                     summary, backend, created_at)
+                 VALUES (?1, 'job-1', ?3, 'sess-1', ?2, 'window', 1, 1, 'e1', 1, 3, 'e3', 'turn-a',
+                         0, 'the handoff', 'claude', 1)",
+                params![id, status, source],
+            )
+            .await
+            .unwrap();
+        }
+        let tail = page(&db, TranscriptWindow::Tail { limit: 2 }).await;
+        let expected = vec![TranscriptRollover {
+            id: "live".into(),
+            from: TranscriptPosition {
+                run_seq: 1,
+                sequence: 1,
+            },
+            through: TranscriptPosition {
+                run_seq: 1,
+                sequence: 3,
+            },
+            summary: "the handoff".into(),
+            successor_session_id: Some("sess-1".into()),
+        }];
+        assert_eq!(tail.rollovers, expected);
+        let before = TranscriptWindow::Before {
+            position: TranscriptPosition {
+                run_seq: 1,
+                sequence: 3,
+            },
+            limit: 2,
+        };
+        assert_eq!(page(&db, before).await.rollovers, expected);
+        let after = TranscriptWindow::After {
+            rowid: tail.last_rowid.unwrap(),
+        };
+        let delta = page(&db, after).await;
+        assert!(delta.events.is_empty());
+        assert_eq!(delta.rollovers, expected);
+
+        db.execute(
+            "UPDATE session_rollovers SET status = 'retired' WHERE id = 'live'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(page(&db, after).await.rollovers.is_empty());
     }
 
     async fn insert_row(

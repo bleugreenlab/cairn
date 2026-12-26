@@ -333,6 +333,7 @@ service_schedules project_id:0o owner_thread:0o service:0o entry_key:0o method:0
 session_positions session_id:0o embedding:0o model:0o dims:0o updated_at:0o
 session_skyline_cache session_id:0o event_count:0o event_revision:0o event_reset_revision:0o vibe_count:0o vibe_revision:0o event_positions:0o bar_count:0o generation:0o updated_at:0o
 session_skyline_cache_chunks session_id:0o chunk:0o generation:0o bars_json:0o
+session_rollovers id:0o job_id:0o source_session_id:0o successor_session_id:0o status:0o trigger:0o from_run_seq:0o from_sequence:0o from_event_id:0o through_run_seq:0o through_sequence:0o through_event_id:0o through_turn_id:0o history_revision:0o summary:0o failure:0o backend:0o model:0o account_id:0o latency_ms:0o input_tokens:0o cached_tokens:0o output_tokens:0o cost_usd:0o created_at:0o settled_at:0o applied_at:0o retired_at:0o idle_secs:0o measure_only:0o refused_calls:0o
 session_skyline_watermarks session_id:0o event_count:0o event_revision:0o event_reset_revision:0o vibe_count:0o vibe_revision:0o edge_present:0o edge_run_unknown:0o edge_run_created_at:0o edge_run_rowid:0o edge_sequence:0o edge_event_rowid:0o
 sessions id:0v job_id:0v chat_id:0v backend:0v status:0v replaced_by_id:0v terminal_reason:0v sequence:0v created_at:0v closed_at:0v updated_at:0v backend_id:0o parent_session_id:0v current_pos:0v channel_cursor_rowid:0v account_id:0v host_id:0v usage_baseline:0o last_model_request_at:0v
 skill_configs id:0v name:0v description:0v prompt:0v allowed_tools:0v model:0v workspace_id:0v project_id:0v created_at:0v updated_at:0v

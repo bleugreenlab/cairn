@@ -839,6 +839,111 @@ pub(crate) fn codex_image_transport(
     })
 }
 
+pub(crate) struct ThreadSnapshot<'a> {
+    pub(crate) settings: &'a crate::execution::jobs::replacement::RecordedSettings,
+    pub(crate) account: &'a str,
+    pub(crate) source_thread: &'a str,
+    pub(crate) through_turn: &'a str,
+    pub(crate) run_id: &'a str,
+    pub(crate) prompt: &'a str,
+    pub(crate) timeout: std::time::Duration,
+    pub(crate) refused_calls: u32,
+    pub(crate) owner: crate::execution::jobs::rollover::SnapshotOwner<'a>,
+}
+
+// WHY: the parent's own server is its thread's live writer and holds its account, so the
+// snapshot opens there or not at all.
+pub(crate) fn snapshot_pooled_thread(
+    orch: &Orchestrator,
+    snapshot: ThreadSnapshot<'_>,
+) -> Result<cairn_models::session::one_shot::OneShotTurn, String> {
+    use cairn_models::session::one_shot::{await_one_shot_with, OneShotAllow};
+    let settings = snapshot.settings;
+    let (server, ticket) = orch
+        .codex_pool
+        .reserve_slot_beside(snapshot.source_thread)
+        .ok_or("the session's thread is not on a live Codex server with room beside it")?;
+    let spec = SessionSpec {
+        start: SessionStart::Snapshot {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            source_backend_id: snapshot.source_thread.to_string(),
+            through: Some(snapshot.through_turn.to_string()),
+        },
+        model: settings.model.clone(),
+        effort: settings.reasoning_effort.clone(),
+        approval: crate::backends::approval_mode(settings.permissions.fence),
+        output_schema: None,
+        cwd: settings.working_dir.clone(),
+        env: BTreeMap::new(),
+        mcp: Some(crate::backends::cairn_servers(&settings.mcp)),
+        secrets: SecretEnv::new(),
+        account_id: Some(snapshot.account.to_string()),
+        provider: ProviderSpec::Codex(CodexSpec {
+            server: CodexServer::Shared(server.router()),
+            base_instructions: base_instructions_from_segments(&settings.segments),
+            developer_instructions: developer_instructions_from_segments(&settings.segments),
+            service_tier: settings.service_tier.clone(),
+            native_goal: NativeGoal::Leave,
+            native_tools: CodexNativeTools::None,
+            tool_scope: CodexToolScope::Ordinary,
+            resume_launch: None,
+            resume_fallback: None,
+        }),
+    };
+    let runtime = orch.models_runtime();
+    let mut launched = runtime.codex.open(runtime.host.as_ref(), spec)?;
+    let thread_id = launched
+        .facts
+        .backend_session_id
+        .clone()
+        .ok_or("Codex opened a snapshot without a thread id")?;
+    let SessionEvents::CodexAppServer {
+        client,
+        notifications: slot,
+        current_turn,
+    } = &mut launched.events
+    else {
+        return Err("a pooled Codex snapshot opened with no app-server".to_string());
+    };
+    let (_attachment, notifications) = server
+        .attach(
+            &thread_id,
+            ticket,
+            super::pool::AttachmentKind::OneShot,
+            Some(snapshot.run_id),
+            None,
+            current_turn.clone(),
+        )
+        .map_err(|refused| refused.to_string())?;
+    *slot = Some(notifications);
+    let stop = interrupt_thread(client.clone(), thread_id.clone(), current_turn.clone());
+    launched.control.open_turn(
+        &cairn_models::wire::MessageContent::text(snapshot.prompt),
+        cairn_models::interface::session::InputAuthor::Cairn,
+    )?;
+    let _watch = snapshot.owner.watch(stop);
+    Ok(await_one_shot_with(
+        launched,
+        snapshot.timeout,
+        OneShotAllow::RefusedCalls(snapshot.refused_calls),
+    ))
+}
+
+pub(crate) fn interrupt_thread(
+    client: Arc<AppServerClient>,
+    thread_id: String,
+    current_turn: Arc<Mutex<Option<String>>>,
+) -> impl Fn() + Send + 'static {
+    move || {
+        let turn = current_turn.lock().ok().and_then(|turn| turn.clone());
+        let Some(turn) = turn else { return };
+        let cause = cairn_models::interface::session::InterruptCause::OneShotStop;
+        if let Err(error) = client.interrupt_turn(&thread_id, &turn, cause, None) {
+            log::debug!("Could not interrupt the snapshot on Codex thread {thread_id}: {error}");
+        }
+    }
+}
+
 pub(crate) const POOL_KEY_DRIFT: &str = "Codex pool placement changed before launch";
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -1350,7 +1455,9 @@ pub fn start_pooled_thread(
     let known_thread = match &start {
         SessionStart::Resume { backend_id, .. } => Some(backend_id.clone()),
         SessionStart::Rewind { rewind, .. } => Some(rewind.conversation_id().to_string()),
-        SessionStart::Fork { .. } | SessionStart::New { .. } => None,
+        SessionStart::Fork { .. } | SessionStart::Snapshot { .. } | SessionStart::New { .. } => {
+            None
+        }
     };
     let deadline = server.router().client().request_deadline();
     let (mut reservation, mut ticket) = match known_thread.as_deref() {

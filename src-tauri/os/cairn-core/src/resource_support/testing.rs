@@ -187,6 +187,7 @@ impl ResourcePort for ResourceTripwire {
         &'a self,
         _: &'a LocalDb,
         _: &'a DbJob,
+        _: &'a str,
         _: usize,
     ) -> BoxFuture<'a, Result<Option<NodeSeed>, String>> {
         tripped("compose_node_seed")
@@ -412,6 +413,7 @@ impl ResourcePort for EventSeedResourcePort {
         &'a self,
         db: &'a LocalDb,
         job: &'a DbJob,
+        _source_session_id: &'a str,
         _budget_tokens: usize,
     ) -> BoxFuture<'a, Result<Option<NodeSeed>, String>> {
         let job_id = job.id.clone();
@@ -450,6 +452,7 @@ impl ResourcePort for EventSeedResourcePort {
                     kept: vec![0],
                     total: 1,
                 },
+                handoff: None,
             }))
         })
     }

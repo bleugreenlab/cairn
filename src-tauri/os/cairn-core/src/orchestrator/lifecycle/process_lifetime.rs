@@ -222,6 +222,16 @@ pub fn sweep_process_lifetimes(orch: &Orchestrator) {
         let Some(facts) = facts.get(&process.run_id) else {
             continue;
         };
+        if !facts.work_in_process
+            && facts.session_status == "open"
+            && crate::execution::jobs::rollover::nears_cache_expiry(
+                &facts.backend,
+                facts.last_provider_request_at,
+                now,
+            )
+        {
+            crate::execution::jobs::rollover::before_expiry(orch, &facts.job_id);
+        }
         if lifetime_verdict(facts, process.seconds_since_activity, now).is_none() {
             continue;
         }

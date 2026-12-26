@@ -49,6 +49,8 @@ pub(crate) mod refusal_failover;
 pub(crate) use refusal_failover::handle_provider_refusal;
 #[doc(hidden)]
 pub mod replacement;
+#[doc(hidden)]
+pub mod rollover;
 pub use private_lane::{
     boot_ramp_active, call_lane_budgets, describe_call_lane, describe_job_launch, describe_lane,
     describe_shortfall, private_lane_budgets, private_lane_budgets_from,
@@ -653,6 +655,7 @@ fn run_start_mode(session_start: &crate::backends::SessionStart) -> &'static str
         crate::backends::SessionStart::Resume { .. } => "resume",
         crate::backends::SessionStart::Rewind { .. } => "rewind",
         crate::backends::SessionStart::Fork { .. } => "fork",
+        crate::backends::SessionStart::Snapshot { .. } => "snapshot",
     }
 }
 

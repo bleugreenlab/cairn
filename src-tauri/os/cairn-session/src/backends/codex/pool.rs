@@ -1625,6 +1625,38 @@ impl CodexAppServerPool {
         Ok(owner_ticket.unwrap_or_else(|| self.reserve_slot_locked(key, &mut pools)))
     }
 
+    pub fn reserve_slot_beside(
+        self: &Arc<Self>,
+        thread_id: &str,
+    ) -> Option<(Arc<PooledAppServer>, SlotTicket)> {
+        let pools = lock(&self.pools);
+        for server in Self::live_shards(&pools) {
+            let slots = lock(&server.threads);
+            if !matches!(
+                slots.get(thread_id),
+                Some(ThreadSlot::Attached { bound: true, .. })
+            ) {
+                continue;
+            }
+            if !server.has_room(&slots) {
+                return None;
+            }
+            server.tickets.fetch_add(1, Ordering::SeqCst);
+            drop(slots);
+            let ticket = SlotTicket {
+                pool: Arc::downgrade(self),
+                key: server.key.clone(),
+                server_id: server.id.clone(),
+                server: Arc::downgrade(&server),
+                new_shard: false,
+                loaded_owner: false,
+                held: true,
+            };
+            return Some((server, ticket));
+        }
+        None
+    }
+
     pub fn can_place_resume(&self, key: &str, thread_id: &str) -> bool {
         self.with_resume_owner(&lock(&self.pools), key, thread_id, false, |_| ())
             .is_ok()

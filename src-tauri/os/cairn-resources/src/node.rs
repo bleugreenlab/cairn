@@ -6502,7 +6502,7 @@ mod resumed_session_turn_tests {
             })
             .await
             .unwrap();
-        let seed = crate::compose_node_seed(&db, &job, 100_000)
+        let seed = crate::compose_node_seed(&db, &job, "no-handoff", 100_000)
             .await
             .unwrap()
             .expect("the node has a transcript")

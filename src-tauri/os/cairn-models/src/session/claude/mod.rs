@@ -320,9 +320,9 @@ impl SessionProvider for ClaudeCli {
         };
 
         let backend_session_id = match &spec.start {
-            SessionStart::New { session_id } | SessionStart::Fork { session_id, .. } => {
-                session_id.clone()
-            }
+            SessionStart::New { session_id }
+            | SessionStart::Fork { session_id, .. }
+            | SessionStart::Snapshot { session_id, .. } => session_id.clone(),
             SessionStart::Resume { backend_id, .. } => backend_id.clone(),
             SessionStart::Rewind { rewind, .. } => rewind.conversation_id().to_string(),
         };

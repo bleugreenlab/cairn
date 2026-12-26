@@ -178,6 +178,7 @@ impl SessionProvider for CodexAppServer {
             SessionStart::Resume { .. } => "resume",
             SessionStart::Rewind { .. } => "rewind",
             SessionStart::Fork { .. } => "fork",
+            SessionStart::Snapshot { .. } => "snapshot",
             SessionStart::New { .. } => "new",
         };
         let mut rebuilt = false;
@@ -332,6 +333,37 @@ impl SessionProvider for CodexAppServer {
                     }
                     Err(error) => return Err(thread_request_failed(error)),
                 }
+            }
+            SessionStart::Snapshot {
+                source_backend_id,
+                session_id,
+                through,
+            } => {
+                log::info!(
+                    "Codex session start: mode=snapshot cairn_session_id={} source_backend_id={}",
+                    session_id,
+                    source_backend_id
+                );
+                let fork = build_thread_fork_params(
+                    source_backend_id,
+                    &cwd,
+                    approval_policy,
+                    sandbox_mode,
+                    model,
+                    effort,
+                    service_tier,
+                    base,
+                    developer,
+                );
+                client
+                    .send_request(
+                        "thread/fork",
+                        scoped_thread_params(
+                            super::params::into_thread_snapshot_params(fork, through.as_deref()),
+                            tool_scope,
+                        ),
+                    )
+                    .map_err(thread_request_failed)?
             }
             SessionStart::New { session_id } => {
                 log::info!(

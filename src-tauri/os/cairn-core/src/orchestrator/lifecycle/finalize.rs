@@ -343,6 +343,12 @@ pub fn run_turn_end_tail(orch: &Orchestrator, order: &TailOrder) -> TailReport {
                 });
             }
         }
+        // WHY: before the idle flush, which can start the next turn and move the job's head.
+        if let Some(turn_id) = turn_id {
+            tail.step(orch, "session_rollover", || {
+                crate::execution::jobs::rollover::after_turn(orch, job_id, turn_id)
+            });
+        }
         tail.step(orch, "turn_end_emit", || emit_for_turn_end(orch, job_id));
         if tail_may_run(&mut tail, orch, job_id, turn_id, "idle_flush") {
             use crate::messages::delivery::TurnEndFlush;

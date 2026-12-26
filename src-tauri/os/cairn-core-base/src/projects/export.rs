@@ -62,6 +62,7 @@ const EXPORT_ONLY: &[TableCopySpec] = &[
     export_only("branch_conflict_episodes", "project_id = ?1"),
     owned("authorization_events", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
     owned("runtime_admission_requests", &[owner(OwnerSet::Jobs, "request_id IN (SELECT request_id FROM prepared_ordinary_launches WHERE job_id IN {ids})"), owner(OwnerSet::Runs, "request_id IN (SELECT request_id FROM prepared_runtime_calls WHERE run_id IN {ids})")]),
+    owned("session_rollovers", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_compaction_entries", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_compaction_marks", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_compactions", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),

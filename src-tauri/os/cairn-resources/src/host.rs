@@ -329,9 +329,15 @@ impl ResourcePort for ResourcesHost {
         &'a self,
         db: &'a LocalDb,
         job: &'a DbJob,
+        source_session_id: &'a str,
         budget_tokens: usize,
     ) -> BoxFuture<'a, Result<Option<NodeSeed>, String>> {
-        Box::pin(crate::compose_node_seed(db, job, budget_tokens))
+        Box::pin(crate::compose_node_seed(
+            db,
+            job,
+            source_session_id,
+            budget_tokens,
+        ))
     }
 
     fn compose_thread_seed_with_policy<'a>(

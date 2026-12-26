@@ -1,6 +1,7 @@
 use cairn_core::internal::resource_support::values::{
     seed_tokens, NodeSeed, SeedPolicy, ThreadSeed, VerbatimTurns,
 };
+use cairn_db::storage::session_rollovers::seeding_handoff;
 use cairn_db::turso::params;
 use cairn_platform::stack::BoxFuture;
 use cairn_tokenize::Family;
@@ -3338,9 +3339,19 @@ const EARLIER_TURNS_NOTICE: &str = "_One line per stretch of conversation, each 
 
 const NODE_TOC_SHARE: usize = 25;
 
+const HANDOFF_NOTICE: &str = "_You wrote this at the end of the last turn listed below, just before this session took over. It holds what the transcript doesn't say. Every earlier turn is still readable at the addresses below, and `cairn:~/search` finds text in them._";
+
+fn covered_blocks(blocks: &[TurnBlock<'_>], through_turn_id: &str) -> Option<usize> {
+    blocks
+        .iter()
+        .rposition(|block| block.turn_id == Some(through_turn_id))
+        .map(|index| index + 1)
+}
+
 pub(crate) async fn compose_node_seed(
     db: &LocalDb,
     job: &cairn_core::db_records::DbJob,
+    source_session_id: &str,
     budget_tokens: usize,
 ) -> Result<Option<NodeSeed>, String> {
     let events = load_job_events_ordered(db, &job.id)
@@ -3393,16 +3404,35 @@ pub(crate) async fn compose_node_seed(
         ),
     };
     let chat_uri = format!("{home}/chat");
-    let documents = render_working_documents(coordinates.as_ref(), &home, &artifacts);
+    let mut documents = render_working_documents(coordinates.as_ref(), &home, &artifacts);
+    if let Some(branch) = job.branch.as_deref() {
+        documents.truncate(documents.trim_end().len());
+        documents.push_str(&format!(
+            "\n- Branch: `{branch}`, with its changes at `{home}/diff`\n\n"
+        ));
+    }
     let mut blocks = group_turn_blocks(&events);
     number_turn_blocks(&mut blocks, &turn_numbers);
-    Ok(Some(compose_node_body(
-        budget_tokens,
-        &documents,
-        &blocks,
-        &chat_uri,
-        &meta,
-    )))
+    let handoff = seeding_handoff(db, &job.id, source_session_id)
+        .await
+        .map_err(|error| format!("Cannot compose a seed: its handoff could not be read: {error}"))?
+        .and_then(|handoff| {
+            let covered = covered_blocks(&blocks, &handoff.through_turn_id)?;
+            Some((handoff.id, handoff.summary, covered))
+        });
+    let (selected, framing, covered) = match handoff {
+        Some((id, summary, covered)) => (
+            Some(id),
+            format!("## Handoff\n\n{HANDOFF_NOTICE}\n\n{summary}\n\n{documents}"),
+            covered,
+        ),
+        None => (None, documents, 0),
+    };
+    let seed = compose_node_body_after(covered, budget_tokens, &framing, &blocks, &chat_uri, &meta);
+    Ok(Some(NodeSeed {
+        handoff: selected,
+        ..seed
+    }))
 }
 
 fn compose_node_body(
@@ -3412,18 +3442,31 @@ fn compose_node_body(
     chat_uri: &str,
     meta: &DigestMeta<'_>,
 ) -> NodeSeed {
+    compose_node_body_after(0, budget, documents, blocks, chat_uri, meta)
+}
+
+fn compose_node_body_after(
+    covered: usize,
+    budget: usize,
+    documents: &str,
+    blocks: &[TurnBlock<'_>],
+    chat_uri: &str,
+    meta: &DigestMeta<'_>,
+) -> NodeSeed {
     let available = budget.saturating_sub(seed_tokens(documents));
-    let whole = bounded_recent(blocks, available, chat_uri, meta, usize::MAX);
+    let later = blocks.len() - covered;
+    let newest = |budget: usize| match later {
+        0 => BoundedRecent {
+            section: String::new(),
+            selected: Vec::new(),
+        },
+        later => bounded_recent(blocks, budget, chat_uri, meta, later),
+    };
+    let whole = newest(available);
     let (recent, toc) = if whole.selected.first() == Some(&0) {
         (whole, String::new())
     } else {
-        let recent = bounded_recent(
-            blocks,
-            available - available * NODE_TOC_SHARE / 100,
-            chat_uri,
-            meta,
-            usize::MAX,
-        );
+        let recent = newest(available - available * NODE_TOC_SHARE / 100);
         let toc = earlier_turns(
             blocks,
             recent_start(&recent, blocks.len()),
@@ -3441,6 +3484,7 @@ fn compose_node_body(
         return NodeSeed {
             content: body,
             verbatim,
+            handoff: None,
         };
     }
 
@@ -3452,6 +3496,7 @@ fn compose_node_body(
     NodeSeed {
         content: body,
         verbatim,
+        handoff: None,
     }
 }
 
@@ -6437,7 +6482,7 @@ mod tests {
     }
 
     async fn node_seed(db: &LocalDb, budget: usize) -> String {
-        compose_node_seed(db, &node_job(db).await, budget)
+        compose_node_seed(db, &node_job(db).await, "sess-n", budget)
             .await
             .unwrap()
             .expect("the node has a transcript")
@@ -6790,9 +6835,81 @@ mod tests {
     #[tokio::test]
     async fn a_node_with_no_transcript_composes_nothing() {
         let db = node_fixture("node-seed-empty.db", 0, "", true).await;
-        assert!(compose_node_seed(&db, &node_job(&db).await, 12_000)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            compose_node_seed(&db, &node_job(&db).await, "sess-n", 12_000)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    async fn hand_off(db: &LocalDb, through_turn: i64, status: &str) {
+        db.execute(
+            "INSERT INTO session_rollovers (id, job_id, source_session_id, status, trigger,
+                 from_run_seq, from_sequence, from_event_id, through_run_seq, through_sequence,
+                 through_event_id, through_turn_id, history_revision, summary, backend, created_at)
+             VALUES ('x', 'job-node', 'sess-n', ?1, 'window', 1, 10, 'ev-1-user', 1, ?2, ?3, ?4, 0,
+                     'HANDOFF_MARKER the lexer is the real cause', 'claude', 1)",
+            params![
+                status,
+                through_turn * 10 + 1,
+                format!("ev-{through_turn}-assistant"),
+                format!("turn-{through_turn}")
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_handoff_seeds_its_summary_an_index_of_covered_turns_and_every_later_turn() {
+        let db = node_fixture("node-seed-handoff.db", 6, "short", true).await;
+        db.execute(
+            "UPDATE jobs SET branch = 'agent/port' WHERE id = 'job-node'",
+            (),
+        )
+        .await
+        .unwrap();
+        hand_off(&db, 4, "ready").await;
+        let seed = node_seed(&db, 12_000).await;
+        let at = |needle: &str| {
+            seed.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}: {seed}"))
+        };
+        assert!(at("HANDOFF_MARKER") < at("## Working documents"));
+        assert!(at("## Working documents") < at("## Earlier turns"));
+        assert!(at("## Earlier turns") < at("## Recent"));
+        assert!(seed.contains("- Branch: `agent/port`"), "{seed}");
+        for later in ["Reply 5. short", "NEWEST_TURN_MARKER short"] {
+            assert!(at(later) > at("## Recent"), "{later}");
+        }
+        for covered in 1..=4 {
+            assert!(
+                !seed.contains(&format!("Reply {covered}. short")),
+                "turn {covered} is covered by the handoff: {seed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handoff_that_covers_every_turn_repeats_none_of_them() {
+        let db = node_fixture("node-seed-handoff-all.db", 3, "short", true).await;
+        hand_off(&db, 3, "ready").await;
+        let seed = node_seed(&db, 12_000).await;
+        assert!(seed.contains("HANDOFF_MARKER"), "{seed}");
+        assert!(seed.contains("## Earlier turns"), "{seed}");
+        assert!(!seed.contains("## Recent"), "{seed}");
+        assert!(!seed.contains("NEWEST_TURN_MARKER"), "{seed}");
+    }
+
+    #[tokio::test]
+    async fn a_seed_without_a_ready_handoff_is_the_transcript_digest() {
+        let plain = node_fixture("node-seed-plain.db", 6, "short", true).await;
+        let expected = node_seed(&plain, 12_000).await;
+        for status in ["pending", "retired"] {
+            let db = node_fixture(&format!("node-seed-{status}.db"), 6, "short", true).await;
+            hand_off(&db, 4, status).await;
+            assert_eq!(node_seed(&db, 12_000).await, expected, "{status}");
+        }
     }
 }

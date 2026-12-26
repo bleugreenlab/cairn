@@ -22,6 +22,7 @@ pub struct OneShotReply {
 pub struct OneShotTurn {
     pub reply: Result<OneShotReply, OneShotError>,
     pub images: Vec<ImageGenerationItem>,
+    pub refused_calls: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -29,6 +30,7 @@ pub enum OneShotAllow {
     #[default]
     Nothing,
     ImageGeneration,
+    RefusedCalls(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,8 +95,13 @@ pub fn await_one_shot_with(
     allow: OneShotAllow,
 ) -> OneShotTurn {
     let mut images = Vec::new();
-    let reply = fold(launched, timeout, allow, &mut images);
-    OneShotTurn { reply, images }
+    let mut refused_calls = 0;
+    let reply = fold(launched, timeout, allow, &mut images, &mut refused_calls);
+    OneShotTurn {
+        reply,
+        images,
+        refused_calls,
+    }
 }
 
 fn fold(
@@ -102,8 +109,13 @@ fn fold(
     timeout: Duration,
     allow: OneShotAllow,
     images: &mut Vec<ImageGenerationItem>,
+    refused_calls: &mut u32,
 ) -> Result<OneShotReply, OneShotError> {
     let images_allowed = allow == OneShotAllow::ImageGeneration;
+    let refused_calls_allowed = match allow {
+        OneShotAllow::RefusedCalls(limit) => limit,
+        OneShotAllow::Nothing | OneShotAllow::ImageGeneration => 0,
+    };
     let deadline = Instant::now() + timeout;
     let LaunchedSession {
         control,
@@ -158,6 +170,18 @@ fn fold(
             SessionEvent::ImageGenerated { image } if images_allowed => {
                 images.push(image);
                 return ControlFlow::Continue(());
+            }
+            SessionEvent::ToolCall { name, .. }
+                if matches!(allow, OneShotAllow::RefusedCalls(_)) =>
+            {
+                *refused_calls += 1;
+                if *refused_calls <= refused_calls_allowed {
+                    return ControlFlow::Continue(());
+                }
+                (
+                    Err(OneShotError::Failed(format!("{TOOL_ATTEMPT} ({name})"))),
+                    true,
+                )
             }
             SessionEvent::ToolCall { name, .. } if !claude => (
                 Err(OneShotError::Failed(format!("{TOOL_ATTEMPT} ({name})"))),

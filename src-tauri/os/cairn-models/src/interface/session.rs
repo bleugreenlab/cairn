@@ -31,6 +31,11 @@ pub enum SessionStart {
         session_id: String,
         source_backend_id: String,
     },
+    Snapshot {
+        session_id: String,
+        source_backend_id: String,
+        through: Option<String>,
+    },
 }
 
 impl SessionStart {
@@ -39,7 +44,8 @@ impl SessionStart {
             SessionStart::New { session_id }
             | SessionStart::Resume { session_id, .. }
             | SessionStart::Rewind { session_id, .. }
-            | SessionStart::Fork { session_id, .. } => session_id,
+            | SessionStart::Fork { session_id, .. }
+            | SessionStart::Snapshot { session_id, .. } => session_id,
         }
     }
 
@@ -53,6 +59,8 @@ impl SessionStart {
 
     pub fn source_backend_id(&self) -> Option<&str> {
         match self {
+            // WHY: callers repair or claim the conversation this names, and a snapshot's source
+            // still belongs to a live process.
             SessionStart::Fork {
                 source_backend_id, ..
             } => Some(source_backend_id),

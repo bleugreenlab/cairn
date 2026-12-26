@@ -1299,6 +1299,75 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seed_and_the_handoff_it_was_built_from_are_stored_together_or_not_at_all() {
+        let (orch, changes) = orch_with_recorder().await;
+        let db = orch.db.local.clone();
+        seed_run(&db, "run-1").await;
+        db.execute(
+            "INSERT INTO session_rollovers (id, job_id, source_session_id, status, trigger,
+                 from_run_seq, from_sequence, from_event_id, through_run_seq, through_sequence,
+                 through_event_id, through_turn_id, history_revision, summary, backend, created_at)
+             VALUES ('x', 'job-1', 'old', 'ready', 'window', 1, 0, 'a', 1, 1, 'b', 't', 0,
+                     'the lexer is the cause', 'claude', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        let store = |handoff: Option<&'static str>| {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::execution::jobs::store_seed_event_with_turn(
+                    &orch,
+                    "run-1",
+                    "session-1",
+                    "a digest quoting: the lexer is the cause",
+                    handoff,
+                    1,
+                    None,
+                )
+            })
+        };
+        let state = || {
+            db.query_opt_text(
+                "SELECT status || ':' || COALESCE(successor_session_id, '') FROM session_rollovers",
+                (),
+            )
+        };
+        let seeds = || {
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE event_type = 'user:seed'",
+                (),
+            )
+        };
+
+        assert!(store(None).await.unwrap().unwrap());
+        assert_eq!(state().await.unwrap().as_deref(), Some("ready:"));
+        changes.lock().unwrap().clear();
+        assert!(store(Some("x")).await.unwrap().unwrap());
+        assert_eq!(state().await.unwrap().as_deref(), Some("applied:session-1"));
+        assert_eq!(events_changes(&changes).len(), 1);
+        assert_eq!(seeds().await.unwrap(), Some(2));
+
+        db.execute("UPDATE session_rollovers SET status = 'retired'", ())
+            .await
+            .unwrap();
+        changes.lock().unwrap().clear();
+        assert!(!store(Some("x")).await.unwrap().unwrap(), "withdrawn");
+        assert_eq!(events_changes(&changes).len(), 0);
+        assert_eq!(seeds().await.unwrap(), Some(2), "nothing was stored");
+
+        db.execute_script("DROP TABLE session_rollovers")
+            .await
+            .unwrap();
+        assert!(store(Some("x")).await.unwrap().is_err());
+        assert_eq!(
+            seeds().await.unwrap(),
+            Some(2),
+            "the seed went back with it"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_opening_boundary_keeps_the_runs_stamp_and_sorts_before_its_seed() {
         use crate::transcripts::history::{load_job_history, HistoryMode};
         use cairn_core_base::storage::events::history::HistoryReader;
@@ -1323,6 +1392,7 @@ mod tests {
                     "run-1",
                     "session-1",
                     "the seed",
+                    None,
                     opened_at,
                     None,
                 )?;

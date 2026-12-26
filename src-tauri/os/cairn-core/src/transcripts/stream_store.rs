@@ -137,6 +137,38 @@ pub fn insert_event_recording_thread_input(
     })
 }
 
+pub fn insert_seed_applying_handoff(
+    db: Arc<LocalDb>,
+    event: EventInsert,
+    rollover_id: String,
+) -> Result<bool, String> {
+    let successor = event
+        .session_id
+        .clone()
+        .ok_or("a seed event names the session it opens")?;
+    block_on_stream_db(async move {
+        db.write(|conn| {
+            let (event, rollover_id, successor) =
+                (event.clone(), rollover_id.clone(), successor.clone());
+            Box::pin(async move {
+                let applied = cairn_db::storage::session_rollovers::apply_conn(
+                    conn,
+                    &rollover_id,
+                    &successor,
+                    i64::from(event.created_at),
+                )
+                .await?;
+                if applied {
+                    insert_event_conn(conn, &event).await?;
+                }
+                Ok(applied)
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())
+    })
+}
+
 pub fn process_post_commit_outbox(orch: &Orchestrator, entries: &[OutboxEntry]) {
     for entry in entries {
         let result = match entry.kind.as_str() {

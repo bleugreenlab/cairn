@@ -2083,7 +2083,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         now,
     ))?;
     log::info!("[prepare_job] job {job_id}: session {session_id} prepared");
-    let (session_start, reseed_boundary, reseed_outcome) =
+    let (session_start, reseed_boundary, mut reseed_outcome) =
         first_launch_fork_fallback(orch, &owning_db, &job, session_start)?;
     let run_start_mode = run_start_mode(&session_start).to_string();
     if !had_current_session {
@@ -2175,12 +2175,16 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
 
     record_reseed_markers(
         orch,
-        &run_id,
-        &session_id,
-        &turn_id,
-        now,
+        &owning_db,
+        &job,
+        OpeningTurn {
+            run_id: &run_id,
+            session_id: &session_id,
+            turn_id: &turn_id,
+            now,
+        },
         reseed_boundary.as_ref(),
-        reseed_outcome.as_ref(),
+        &mut reseed_outcome,
     )?;
     store_launch_event_with_turn(orch, &run_id, &session_id, &prompt, now, Some(&turn_id))?;
     let prompt = apply_reseed_seed(prompt, reseed_outcome.as_ref());
@@ -4098,6 +4102,7 @@ fn continue_job_launch_locked_inner(
             reseed_outcome = Some(ReseedOutcome {
                 new_session_id: new_id.clone(),
                 seed_content: seed,
+                handoff: None,
             });
             let start = crate::backends::SessionStart::New {
                 session_id: new_id.clone(),
@@ -4135,6 +4140,7 @@ fn continue_job_launch_locked_inner(
             reseed_outcome = Some(ReseedOutcome {
                 new_session_id: new_id.clone(),
                 seed_content: seed,
+                handoff: None,
             });
             let session_start = crate::backends::SessionStart::New {
                 session_id: new_id.clone(),
@@ -4171,6 +4177,7 @@ fn continue_job_launch_locked_inner(
                 reseed_outcome = Some(ReseedOutcome {
                     new_session_id: session.id.clone(),
                     seed_content: seed,
+                    handoff: None,
                 });
             }
             let run_start_mode = run_start_mode(&session_start).to_string();
@@ -4230,6 +4237,7 @@ fn continue_job_launch_locked_inner(
             reseed_outcome = Some(ReseedOutcome {
                 new_session_id: new_id.clone(),
                 seed_content: seed,
+                handoff: None,
             });
             let session_start = crate::backends::SessionStart::New {
                 session_id: new_id.clone(),
@@ -4364,7 +4372,7 @@ fn continue_job_launch_locked_inner(
                                     boundary: None,
                                 },
                             )?;
-                            let new_id = rotation.new_session_id;
+                            let new_id = rotation.new_session_id.clone();
                             let session_start = crate::backends::SessionStart::New {
                                 session_id: new_id.clone(),
                             };
@@ -4373,12 +4381,9 @@ fn continue_job_launch_locked_inner(
                                 session.backend.clone(),
                                 want,
                                 job.model.as_deref(),
-                                rotation.seed.as_ref().map_or(0, String::len),
+                                rotation.seed_bytes(),
                             ));
-                            reseed_outcome = rotation.seed.map(|seed_content| ReseedOutcome {
-                                new_session_id: new_id.clone(),
-                                seed_content,
-                            });
+                            reseed_outcome = rotation.seed;
                             (new_id, session_start, run_start_mode)
                         }
                         ContinueAction::RotateUnconfirmedStart => {
@@ -4404,7 +4409,7 @@ fn continue_job_launch_locked_inner(
                                     session.id
                                 )
                             })?;
-                            let new_id = rotation.new_session_id;
+                            let new_id = rotation.new_session_id.clone();
                             let session_start = crate::backends::SessionStart::New {
                                 session_id: new_id.clone(),
                             };
@@ -4412,14 +4417,11 @@ fn continue_job_launch_locked_inner(
                             session_boundary = Some(
                                 SessionBoundary::digest_reseed(
                                     session.backend.clone(),
-                                    rotation.seed.as_ref().map_or(0, String::len),
+                                    rotation.seed_bytes(),
                                 )
                                 .with_reason(UNCONFIRMED_FIRST_LAUNCH_BOUNDARY_REASON),
                             );
-                            reseed_outcome = rotation.seed.map(|seed_content| ReseedOutcome {
-                                new_session_id: new_id.clone(),
-                                seed_content,
-                            });
+                            reseed_outcome = rotation.seed;
                             (new_id, session_start, run_start_mode)
                         }
                         ContinueAction::RetryStart => {
@@ -4769,7 +4771,8 @@ fn continue_job_launch_locked_inner(
             match &session_start {
                 crate::backends::SessionStart::Resume { .. }
                 | crate::backends::SessionStart::Rewind { .. }
-                | crate::backends::SessionStart::Fork { .. } => {
+                | crate::backends::SessionStart::Fork { .. }
+                | crate::backends::SessionStart::Snapshot { .. } => {
                     SessionBoundary::native_resume(job.model.as_deref(), desired_backend.as_deref())
                 }
                 crate::backends::SessionStart::New { .. } => {
@@ -5023,6 +5026,21 @@ fn continue_job_launch_locked_inner(
     if spoken.is_empty() {
         spoken.relayed(SYNTHETIC_CONTINUATION_PROMPT);
     }
+    // WHY: before the prompt takes the seed, because storing can replace it. A fresh timestamp could
+    // sort the boundary after its opening events in (created_at, rowid) order.
+    record_reseed_markers(
+        orch,
+        &owning_db,
+        &job,
+        OpeningTurn {
+            run_id: &run_id,
+            session_id: &session_id,
+            turn_id: &turn_id,
+            now,
+        },
+        session_boundary.as_ref(),
+        &mut reseed_outcome,
+    )?;
     if let Some(outcome) = &reseed_outcome {
         let mut seeded = SpokenPrompt::default();
         seeded.relayed(&outcome.seed_content);
@@ -5048,16 +5066,6 @@ fn continue_job_launch_locked_inner(
 
     let job_model = job.model.as_ref().map(Model::new);
 
-    // WHY: A fresh timestamp can sort the boundary after its opening events in (created_at, rowid) order.
-    record_reseed_markers(
-        orch,
-        &run_id,
-        &session_id,
-        &turn_id,
-        now,
-        session_boundary.as_ref(),
-        reseed_outcome.as_ref(),
-    )?;
     if let Some(text) = &push_summary {
         let receipts: Vec<crate::orchestrator::attention_push::PushReceipt> =
             drained_pushes.iter().map(Into::into).collect();
@@ -5835,7 +5843,7 @@ pub const THREAD_SEED_HEADER: &str = "This thread's session was rebuilt so it st
 
 const RESEED_SEED_HEADER: &str = "Your underlying agent session was rebuilt, so your prior context is reconstructed below rather than carried whole: pointers to your working documents, a table of contents of earlier turns with the address that reads each in full, and your most recent turns verbatim (tool-result bodies elided). Re-read your working documents (todos/plan/board) for the current plan state before acting, re-read any file whose content still matters, and read an earlier range only when it bears on what you are doing now.";
 
-fn verbatim_prefix_bytes(
+pub(super) fn verbatim_prefix_bytes(
     resources: &Arc<dyn crate::resource_support::port::ResourcePort>,
     owning_db: &Arc<LocalDb>,
     job_id: &str,
@@ -5863,6 +5871,10 @@ pub enum RebuildCause {
         used: i64,
         window: i64,
         threshold: f64,
+    },
+    HandoffReady {
+        used: i64,
+        window: i64,
     },
     PromptChanged,
 }
@@ -5925,6 +5937,14 @@ pub fn rebuild_cause_line(cause: RebuildCause, seed: &str, verbatim: &VerbatimTu
             used * 100 / window.max(1),
             approx_tokens(window),
             threshold * 100.0,
+            approx_tokens(used),
+            approx_tokens(crate::resource_support::values::seed_tokens(seed) as i64),
+        ),
+        RebuildCause::HandoffReady { used, window } => format!(
+            "the last request filled {}% of the {}-token context window and a handoff was ready, \
+             so the {}-token conversation was replaced by this seed of about {} tokens",
+            used * 100 / window.max(1),
+            approx_tokens(window),
             approx_tokens(used),
             approx_tokens(crate::resource_support::values::seed_tokens(seed) as i64),
         ),
@@ -6007,6 +6027,7 @@ pub fn apply_reseed_seed(prompt: String, reseed: Option<&ReseedOutcome>) -> Stri
 pub struct ReseedOutcome {
     pub new_session_id: String,
     pub seed_content: String,
+    pub handoff: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6101,17 +6122,25 @@ pub fn attempt_session_reseed(
     }
 
     let threshold = orch.get_settings().thread_compact_threshold;
-    match reseed_step(occupancy, threshold, prefix_cache) {
-        ReseedStep::Resume => return ReseedDecision::NativeResume(None),
+    let step = reseed_step(occupancy, threshold, prefix_cache);
+    let cuts_over_early = step == ReseedStep::Resume
+        && super::rollover::cutover_ready(owning_db, &job.id, &session.id);
+    match step {
+        ReseedStep::Resume if !cuts_over_early => return ReseedDecision::NativeResume(None),
         ReseedStep::PriceColdRebuild => {}
-        ReseedStep::RebuildForWindow => {
+        ReseedStep::Resume | ReseedStep::RebuildForWindow => {
             let (used, window) = occupancy.unwrap_or_default();
-            let composed = match compose_forced_reseed(orch, owning_db, job, session) {
-                Ok(composed) => composed.with_cause(RebuildCause::Window {
+            let cause = if cuts_over_early {
+                RebuildCause::HandoffReady { used, window }
+            } else {
+                RebuildCause::Window {
                     used,
                     window,
                     threshold,
-                }),
+                }
+            };
+            let composed = match compose_forced_reseed(orch, owning_db, job, session) {
+                Ok(composed) => composed.with_cause(cause),
                 Err(error) => {
                     log::warn!(
                         "Window-pressure seed composition failed for job {}; resuming natively: {error}",
@@ -6181,8 +6210,8 @@ pub fn attempt_session_reseed(
     };
 
     let cause = cold_rebuild_cause(orch, owning_db, session, prefix.cold_cause, prefix_bytes);
-    let framed = match compose_forced_reseed(orch, owning_db, job, session) {
-        Ok(composed) => composed.with_cause(cause).framed().to_string(),
+    let composed = match compose_forced_reseed(orch, owning_db, job, session) {
+        Ok(composed) => composed.with_cause(cause),
         Err(error) => {
             log::warn!(
                 "Cold-cache seed composition failed for job {}; resuming natively: {error}",
@@ -6191,7 +6220,7 @@ pub fn attempt_session_reseed(
             return ReseedDecision::NativeResume(None);
         }
     };
-    let seed_bytes = framed.len() as i64;
+    let seed_bytes = composed.framed().len() as i64;
 
     let decision = match price_cold_rebuild(seed_bytes, prefix_bytes) {
         ColdRebuild::Pays(decision) => decision,
@@ -6211,7 +6240,8 @@ pub fn attempt_session_reseed(
         owning_db,
         job,
         session,
-        framed,
+        composed.framed().to_string(),
+        composed.handoff(),
         Rotation {
             reason: RotationReason::CacheExpiry,
             target_backend,
@@ -6444,6 +6474,13 @@ impl ComposedReseed {
         }
     }
 
+    fn handoff(&self) -> Option<String> {
+        match self {
+            ComposedReseed::Thread { .. } => None,
+            ComposedReseed::Node { seed, .. } => seed.handoff.clone(),
+        }
+    }
+
     fn with_cause(self, cause: RebuildCause) -> Self {
         match self {
             ComposedReseed::Thread {
@@ -6545,6 +6582,7 @@ fn compose_successor_seed(
         Ok(composed) => Ok(Some(ReseedOutcome {
             new_session_id: successor_id.to_string(),
             seed_content: composed.framed().to_string(),
+            handoff: composed.handoff(),
         })),
         Err(ComposeRefusal::NoTranscript) => Ok(None),
         Err(refusal) => Err(refusal.into()),
@@ -6570,36 +6608,87 @@ pub fn closed_work_boundary(
     }
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct OpeningTurn<'a> {
+    pub run_id: &'a str,
+    pub session_id: &'a str,
+    pub turn_id: &'a str,
+    pub now: i32,
+}
+
 fn record_reseed_markers(
     orch: &Orchestrator,
-    run_id: &str,
-    session_id: &str,
-    turn_id: &str,
-    now: i32,
+    owning_db: &Arc<LocalDb>,
+    job: &DbJob,
+    opening: OpeningTurn<'_>,
     boundary: Option<&SessionBoundary>,
-    outcome: Option<&ReseedOutcome>,
+    outcome: &mut Option<ReseedOutcome>,
 ) -> Result<(), String> {
     if let Some(boundary) = boundary {
         crate::messages::transcript::insert_session_boundary_sync(
             orch,
-            run_id,
-            Some(session_id),
-            Some(turn_id),
-            now,
+            opening.run_id,
+            Some(opening.session_id),
+            Some(opening.turn_id),
+            opening.now,
             boundary.raw(),
         )?;
     }
-    if let Some(outcome) = outcome {
-        store_seed_event_with_turn(
-            orch,
-            run_id,
-            session_id,
-            &outcome.seed_content,
-            now,
-            Some(turn_id),
-        )?;
+    if let Some(seed) = outcome.take() {
+        *outcome = store_seed(orch, owning_db, job, opening, seed)?;
     }
     Ok(())
+}
+
+const SEED_ATTEMPTS: usize = 3;
+
+// WHY: the session was already replaced, and a launch refused here can retry with no seed at all,
+// so a handoff withdrawn since the seed was composed is dropped and the seed composed again.
+#[doc(hidden)]
+pub fn store_seed(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    job: &DbJob,
+    opening: OpeningTurn<'_>,
+    seed: ReseedOutcome,
+) -> Result<Option<ReseedOutcome>, String> {
+    let mut composed = Some(seed);
+    for _ in 0..SEED_ATTEMPTS {
+        let Some(seed) = composed else {
+            return Ok(None);
+        };
+        if store_seed_event_with_turn(
+            orch,
+            opening.run_id,
+            opening.session_id,
+            &seed.seed_content,
+            seed.handoff.as_deref(),
+            opening.now,
+            Some(opening.turn_id),
+        )? {
+            return Ok(Some(seed));
+        }
+        log::warn!(
+            "The handoff chosen for session {} was withdrawn; composing its seed again",
+            opening.session_id
+        );
+        let predecessor = run_db({
+            let (db, session_id) = (owning_db.clone(), opening.session_id.to_string());
+            async move {
+                let session = crate::sessions::queries::get(&db, &session_id).await?;
+                let predecessor = session
+                    .parent_session_id
+                    .ok_or("a reseeded session has no predecessor")?;
+                crate::sessions::queries::get(&db, &predecessor).await
+            }
+        })?;
+        composed = compose_successor_seed(orch, owning_db, job, &predecessor, opening.session_id)?;
+    }
+    Err(format!(
+        "the seed of session {} was withdrawn {SEED_ATTEMPTS} times while being stored",
+        opening.session_id
+    ))
 }
 
 fn first_launch_fork_fallback(
@@ -6680,10 +6769,14 @@ fn compose_forced_reseed(
     let budget = seed_policy_for_job(orch, owning_db, job).budget_tokens;
     let composed = {
         let db = owning_db.clone();
-        let job = job.clone();
+        let (job, source) = (job.clone(), session.id.clone());
         let resources = orch.resources().clone();
-        run_db(async move { resources.compose_node_seed(&db, &job, budget).await })
-            .map_err(ComposeRefusal::Failed)?
+        run_db(async move {
+            resources
+                .compose_node_seed(&db, &job, &source, budget)
+                .await
+        })
+        .map_err(ComposeRefusal::Failed)?
     };
     let Some(seed) = composed.filter(|seed| !seed.content.trim().is_empty()) else {
         return Err(empty_digest_refusal(job_event_rows_exist(
@@ -6786,9 +6879,15 @@ fn apply_composed_reseed(
             },
             rotation,
         ),
-        ComposedReseed::Node { framed, .. } => {
-            rotate_with_seed(orch, owning_db, job, session, framed, rotation)
-        }
+        ComposedReseed::Node { framed, seed } => rotate_with_seed(
+            orch,
+            owning_db,
+            job,
+            session,
+            framed,
+            seed.handoff,
+            rotation,
+        ),
     }
 }
 
@@ -6798,6 +6897,7 @@ fn rotate_with_seed(
     job: &DbJob,
     session: &Session,
     seed_content: String,
+    handoff: Option<String>,
     rotation: Rotation<'_>,
 ) -> Result<ReseedOutcome, String> {
     let new_session_id =
@@ -6805,12 +6905,21 @@ fn rotate_with_seed(
     Ok(ReseedOutcome {
         new_session_id,
         seed_content,
+        handoff,
     })
 }
 
 struct OptionallySeededRotation {
     new_session_id: String,
-    seed: Option<String>,
+    seed: Option<ReseedOutcome>,
+}
+
+impl OptionallySeededRotation {
+    fn seed_bytes(&self) -> usize {
+        self.seed
+            .as_ref()
+            .map_or(0, |outcome| outcome.seed_content.len())
+    }
 }
 
 fn rotate_seeding_any_transcript(
@@ -6824,8 +6933,8 @@ fn rotate_seeding_any_transcript(
         Ok(composed) => {
             let outcome = apply_composed_reseed(orch, owning_db, job, session, composed, rotation)?;
             Ok(OptionallySeededRotation {
-                new_session_id: outcome.new_session_id,
-                seed: Some(outcome.seed_content),
+                new_session_id: outcome.new_session_id.clone(),
+                seed: Some(outcome),
             })
         }
         Err(ComposeRefusal::NoTranscript) if session.backend_id.is_none() => {
@@ -7298,7 +7407,7 @@ fn apply_thread_compaction(
         orch.enqueue_thread_era_summary(&job.id, (first_minted_seq + offset as i64) as i32);
     }
 
-    let outcome = rotate_with_seed(orch, owning_db, job, session, framed, rotation)?;
+    let outcome = rotate_with_seed(orch, owning_db, job, session, framed, None, rotation)?;
 
     let occupancy = match occupancy {
         Some((used, window)) if window > 0 => {

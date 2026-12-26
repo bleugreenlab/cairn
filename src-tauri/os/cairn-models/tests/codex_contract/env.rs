@@ -514,6 +514,15 @@ impl Open {
         self
     }
 
+    pub fn snapshot(mut self, source_backend_id: &str, through: Option<&str>) -> Self {
+        self.start = SessionStart::Snapshot {
+            source_backend_id: source_backend_id.to_string(),
+            session_id: uuid::Uuid::new_v4().to_string(),
+            through: through.map(str::to_string),
+        };
+        self
+    }
+
     pub fn scope(mut self, scope: CodexToolScope) -> Self {
         self.scope = scope;
         self

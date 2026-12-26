@@ -1603,6 +1603,18 @@ pub async fn install_conn(
     if changed != 1 {
         return Err(DbError::Row("replacement installation raced".into()));
     }
+    let mut rows = conn
+        .query(
+            "SELECT COALESCE(context_cut_event_id, cut_event_id) FROM message_replacements WHERE id = ?1",
+            params![record.operation_id.as_str()],
+        )
+        .await?;
+    let cut = match rows.next().await? {
+        Some(row) => row.text(0)?,
+        None => return Err(DbError::Row("installed replacement vanished".into())),
+    };
+    drop(rows);
+    super::session_rollovers::retire_rolled_back_conn(conn, &operation.job_id, &cut).await?;
     operation_conn(conn, &record.operation_id)
         .await?
         .map(Ok)

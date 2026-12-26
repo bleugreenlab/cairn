@@ -1748,6 +1748,194 @@ async fn a_failover_resume_reseeds_from_the_digest_when_it_pays() {
     assert!(seed.contains("check:held-turn-marker"), "{seed}");
 }
 
+const HANDOFF: &str = "HANDOFF_MARKER the lexer is the real cause";
+
+async fn hand_off(
+    db: &cairn_core_base::storage::LocalDb,
+    id: &str,
+    status: &str,
+    trigger: &str,
+    summary: Option<&str>,
+) {
+    let written = db
+        .execute(
+            "INSERT INTO session_rollovers (id, job_id, source_session_id, status, trigger,
+                 from_run_seq, from_sequence, from_event_id, through_run_seq, through_sequence,
+                 through_event_id, through_turn_id, history_revision, summary, backend, created_at)
+             SELECT ?1, 'j', 's1', ?2, ?3, 1, 0, e.id, 1, e.sequence, e.id, e.turn_id, 0, ?4, 'claude', 1
+             FROM events e WHERE e.session_id = 's1' ORDER BY e.sequence DESC LIMIT 1",
+            params![id, status, trigger, summary],
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, 1, "the session has an event to hand off through");
+}
+
+async fn handoff_state(db: &cairn_core_base::storage::LocalDb, id: &str) -> String {
+    db.query_opt_text(
+        "SELECT status || ':' || COALESCE(successor_session_id, '') FROM session_rollovers WHERE id = ?1",
+        params![id],
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_rebuild_inherits_a_ready_handoff_and_marks_it_live_with_its_seed() {
+    let (orch, db) = failed_over_node("failover-inherits-handoff", true).await;
+    hand_off(&db, "x", "ready", "idle", Some(HANDOFF)).await;
+    cairn_core::internal::execution::jobs::lifecycle::continue_job_impl(
+        cairn_core::internal::execution::jobs::WakeCause::Addressed,
+        &orch,
+        "j",
+        None,
+        None,
+        Some(hold_resolution(false)),
+    )
+    .expect("the hold's resolution launches");
+
+    let successor = current_session(&db).await;
+    assert_ne!(successor, "s1");
+    let seed = db
+        .query_opt_text(
+            "SELECT data FROM events WHERE session_id = ?1 AND event_type = 'user:seed'",
+            params![successor.clone()],
+        )
+        .await
+        .unwrap()
+        .expect("the rebuilt session is seeded");
+    assert!(seed.contains(HANDOFF), "{seed}");
+    assert_eq!(
+        handoff_state(&db, "x").await,
+        format!("applied:{successor}")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_ready_window_handoff_cuts_a_warm_session_over_below_the_threshold() {
+    use cairn_core_base::storage::RowExt as _;
+
+    let (orch, db) = node_with_a_rebuildable_prefix("handoff-early-cutover").await;
+    db.execute_script(
+        "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+           VALUES('t1','s1','r1','j',1,'complete','initial',1,1);
+         UPDATE events SET turn_id = 't1' WHERE session_id = 's1';",
+    )
+    .await
+    .unwrap();
+    orch.store_context_token_snapshot(cairn_core::models::ContextTokenState {
+        run_id: "r1".to_string(),
+        session_id: Some("s1".to_string()),
+        backend: "claude".to_string(),
+        model: Some("opus".to_string()),
+        used_tokens: 144_000,
+        context_window: Some(200_000),
+        auto_compact_limit: None,
+        reasoning_tokens: None,
+        last_output_tokens: None,
+        captured_at: 1,
+        estimate: false,
+    });
+    let session = cairn_core::sessions::queries::get(&db, "s1").await.unwrap();
+    let job = cairn_core::internal::execution::jobs::persistence::load_job(
+        db.clone(),
+        "j".into(),
+        "early cutover",
+    )
+    .await
+    .unwrap();
+    let continues = || {
+        cairn_core::internal::execution::jobs::lifecycle::attempt_session_reseed(
+            &orch,
+            &db,
+            &job,
+            &session,
+            10,
+            Some("claude"),
+            PrefixCacheState::Warm.into(),
+        )
+    };
+    assert!(matches!(continues(), ReseedDecision::NativeResume(None)));
+    hand_off(&db, "pending", "pending", "window", None).await;
+    assert!(matches!(continues(), ReseedDecision::NativeResume(None)));
+    hand_off(&db, "idle", "ready", "idle", Some("written while idle")).await;
+    assert!(matches!(continues(), ReseedDecision::NativeResume(None)));
+
+    db.execute(
+        "UPDATE session_rollovers SET status = 'ready', summary = ?1 WHERE id = 'pending'",
+        params![HANDOFF],
+    )
+    .await
+    .unwrap();
+    db.execute("DELETE FROM session_rollovers WHERE id = 'idle'", ())
+        .await
+        .unwrap();
+    let ReseedDecision::Rebuilt(outcome, None) = continues() else {
+        panic!("a ready window handoff cuts over at the next turn boundary");
+    };
+    assert_ne!(outcome.new_session_id, "s1");
+    assert!(
+        outcome.seed_content.contains(HANDOFF),
+        "{}",
+        outcome.seed_content
+    );
+    assert!(
+        outcome
+            .seed_content
+            .contains("filled 72% of the 200k-token context window and a handoff was ready"),
+        "{}",
+        outcome.seed_content
+    );
+    assert_eq!(
+        handoff_state(&db, "pending").await,
+        "ready:",
+        "a handoff is live only once its seed is stored"
+    );
+
+    let successor = outcome.new_session_id.clone();
+    db.execute_script(format!(
+        "UPDATE session_rollovers SET status = 'retired';
+         INSERT INTO runs(id, job_id, session_id, project_id, status, run_seq, created_at, updated_at)
+           SELECT 'r2', job_id, '{successor}', project_id, 'live', 99, 2, 2 FROM runs WHERE id = 'r1';
+         INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+           VALUES('t2','{successor}','r2','j',1,'running','follow_up',2,2);"
+    ))
+    .await
+    .unwrap();
+    let stored = cairn_core::internal::execution::jobs::lifecycle::store_seed(
+        &orch,
+        &db,
+        &job,
+        cairn_core::internal::execution::jobs::lifecycle::OpeningTurn {
+            run_id: "r2",
+            session_id: &successor,
+            turn_id: "t2",
+            now: 2,
+        },
+        outcome,
+    )
+    .unwrap()
+    .expect("the session is still seeded");
+    assert_eq!(stored.handoff, None);
+    assert!(
+        !stored.seed_content.contains(HANDOFF),
+        "{}",
+        stored.seed_content
+    );
+    let seeds = db
+        .query_all(
+            "SELECT data FROM events WHERE event_type = 'user:seed'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seeds.len(), 1, "the withdrawn seed was not stored");
+    assert!(!seeds[0].contains(HANDOFF));
+    assert_eq!(handoff_state(&db, "pending").await, "retired:");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failover_resume_keeps_native_when_the_seed_would_not_pay() {
     let (orch, db) = failed_over_node("failover-keeps-native", false).await;

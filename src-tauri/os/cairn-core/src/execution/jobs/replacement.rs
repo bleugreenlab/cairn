@@ -898,14 +898,120 @@ pub(crate) fn held_open_config(
     ),
     String,
 > {
-    let captured_run = operation
-        .captured_run_id
-        .clone()
-        .ok_or("the replaced response has no launch to keep")?;
+    recorded_open_config(
+        orch,
+        db,
+        RecordedLaunch {
+            job_id: &operation.job_id,
+            recorded_run: operation
+                .captured_run_id
+                .as_deref()
+                .ok_or("the replaced response has no launch to keep")?,
+            account: predecessor
+                .account_id
+                .as_deref()
+                .ok_or("the session has no pinned Claude account")?,
+            run_id,
+            session_start: crate::backends::SessionStart::Rewind {
+                session_id: predecessor.id.clone(),
+                rewind: rewind.clone(),
+            },
+            one_shot_prompt: None,
+        },
+    )
+}
+
+pub(crate) struct RecordedLaunch<'a> {
+    pub(crate) job_id: &'a str,
+    pub(crate) recorded_run: &'a str,
+    pub(crate) account: &'a str,
+    pub(crate) run_id: &'a str,
+    pub(crate) session_start: crate::backends::SessionStart,
+    pub(crate) one_shot_prompt: Option<String>,
+}
+
+pub(crate) fn recorded_open_config(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    launch: RecordedLaunch<'_>,
+) -> Result<
+    (
+        crate::backends::claude::ClaudeOpenConfig,
+        Vec<crate::orchestrator::session::PromptSegment>,
+    ),
+    String,
+> {
+    let RecordedLaunch {
+        job_id,
+        recorded_run,
+        account,
+        run_id,
+        session_start,
+        one_shot_prompt,
+    } = launch;
+    let settings = recorded_settings(
+        orch,
+        db,
+        job_id,
+        recorded_run,
+        crate::credentials::RoutedProvider::Claude,
+        account,
+    )?;
+    let bearer = crate::callback::run_bearer::bearer_for_attachment(
+        orch,
+        &settings.mcp,
+        run_id,
+        &settings.home_uri,
+    )?;
+    Ok((
+        crate::backends::claude::ClaudeOpenConfig {
+            run_id: run_id.to_string(),
+            working_dir: settings.working_dir,
+            session_start,
+            model: settings.model.as_deref().map(crate::models::Model::from),
+            reasoning_effort: settings.reasoning_effort,
+            max_thinking_tokens: settings.max_thinking_tokens,
+            permissions: settings.permissions,
+            output_schema: None,
+            mcp: settings.mcp,
+            mcp_bearer: Some(bearer),
+            identity: Some(settings.identity),
+            one_shot_prompt,
+            prompt_profile: Default::default(),
+            system_prompt_content: None,
+            system_prompt_dynamic_tail: None,
+            project_instructions: None,
+        },
+        settings.segments,
+    ))
+}
+
+pub(crate) struct RecordedSettings {
+    pub(crate) segments: Vec<crate::orchestrator::session::PromptSegment>,
+    pub(crate) working_dir: String,
+    pub(crate) model: Option<String>,
+    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) max_thinking_tokens: Option<i32>,
+    pub(crate) service_tier: Option<String>,
+    pub(crate) permissions: crate::backends::AgentPermissions,
+    pub(crate) identity: cairn_core_base::identity::UserIdentity,
+    pub(crate) mcp: cairn_models::session::mcp::McpServer,
+    home_uri: String,
+}
+
+pub(crate) fn recorded_settings(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+    recorded_run: &str,
+    provider: crate::credentials::RoutedProvider,
+    account: &str,
+) -> Result<RecordedSettings, String> {
+    let captured_run = recorded_run.to_string();
     let mut job = run_db(load_job(
         db.clone(),
-        operation.job_id.clone(),
-        "Job not found for a held replacement",
+        job_id.to_string(),
+        "Job not found for a recorded launch",
     ))?;
     let (home_uri, recorded) = {
         let db = db.clone();
@@ -937,7 +1043,7 @@ pub(crate) fn held_open_config(
     let segments = recorded
         .as_deref()
         .and_then(crate::orchestrator::session::recorded_prompt_segments)
-        .ok_or("the replaced response's launch prompt is not recorded exactly")?;
+        .ok_or("the launch prompt is not recorded exactly")?;
     let agent_config = super::config_loading::load_launch_agent_config(orch, &mut job)?;
     let extras = agent_config
         .as_ref()
@@ -948,47 +1054,30 @@ pub(crate) fn held_open_config(
         .and_then(|config| config.fence)
         .unwrap_or_default();
     let settings = crate::config::settings::load_settings(&orch.config_dir);
-    let account = predecessor
-        .account_id
-        .as_deref()
-        .ok_or("the session has no pinned Claude account")?;
     let identity = orch
         .resolve_available_routed_account(
-            crate::credentials::RoutedProvider::Claude,
+            provider,
             Some(job.project_id.as_str()),
             account,
             job.model.as_deref(),
         )
-        .ok_or_else(|| format!("Claude account {account} is not available"))?;
+        .ok_or_else(|| format!("{} account {account} is not available", provider.backend()))?;
     let mcp = crate::config::mcp_setup::runner_stdio_attachment(orch, Some(&home_uri));
-    let bearer = crate::callback::run_bearer::bearer_for_attachment(orch, &mcp, run_id, &home_uri)?;
     let working_dir = crate::scratch::ensure_job_scratch_dir(&job.id, Some(&home_uri))
         .to_string_lossy()
         .into_owned();
-    Ok((
-        crate::backends::claude::ClaudeOpenConfig {
-            run_id: run_id.to_string(),
-            working_dir,
-            session_start: crate::backends::SessionStart::Rewind {
-                session_id: predecessor.id.clone(),
-                rewind: rewind.clone(),
-            },
-            model: job.model.as_deref().map(crate::models::Model::from),
-            reasoning_effort: extras.reasoning_effort.clone(),
-            max_thinking_tokens: extras.max_thinking_tokens.or(settings.max_thinking_tokens),
-            permissions: crate::backends::AgentPermissions::new(fence),
-            output_schema: None,
-            mcp,
-            mcp_bearer: Some(bearer),
-            identity: Some(identity),
-            one_shot_prompt: None,
-            prompt_profile: Default::default(),
-            system_prompt_content: None,
-            system_prompt_dynamic_tail: None,
-            project_instructions: None,
-        },
+    Ok(RecordedSettings {
         segments,
-    ))
+        working_dir,
+        model: job.model.clone(),
+        reasoning_effort: extras.reasoning_effort.clone(),
+        max_thinking_tokens: extras.max_thinking_tokens.or(settings.max_thinking_tokens),
+        service_tier: extras.service_tier.clone(),
+        permissions: crate::backends::AgentPermissions::new(fence),
+        identity,
+        mcp,
+        home_uri,
+    })
 }
 
 pub(crate) fn unproven_replacement_context(

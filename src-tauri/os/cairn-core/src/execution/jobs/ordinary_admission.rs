@@ -520,6 +520,12 @@ pub fn enqueue_or_start(
             session_id: session_id.clone(),
             source_backend_id: source_backend_id.clone(),
         },
+        crate::backends::SessionStart::Snapshot { .. } => {
+            return Err(
+                "a session snapshot is started only by the rollover runner, never by ordinary admission"
+                    .to_string(),
+            )
+        }
         // WHY: Recovery can replay this intent; native rewind is not idempotent.
         crate::backends::SessionStart::Rewind { .. } => return Err(
             "a native rewind is started only by message replacement, never by ordinary admission"

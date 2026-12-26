@@ -1254,6 +1254,7 @@ mod tests {
             Some(&crate::execution::jobs::lifecycle::ReseedOutcome {
                 new_session_id: "sess-successor".to_string(),
                 seed_content: seed.clone(),
+                handoff: None,
             }),
         );
 

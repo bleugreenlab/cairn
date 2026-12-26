@@ -321,6 +321,7 @@ pub async fn delete_owned_jobs(
     )
     .await?;
     for table in [
+        "session_rollovers",
         "thread_compaction_entries",
         "thread_compactions",
         "thread_compaction_marks",

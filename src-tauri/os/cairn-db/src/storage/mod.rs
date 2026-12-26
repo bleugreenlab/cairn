@@ -83,6 +83,7 @@ pub mod security_key_ceremonies;
 pub mod security_key_effect_claims;
 pub mod security_keys;
 pub mod served_api;
+pub mod session_rollovers;
 pub mod skill_prompts;
 pub mod skyline_watermarks;
 pub mod snapshot;

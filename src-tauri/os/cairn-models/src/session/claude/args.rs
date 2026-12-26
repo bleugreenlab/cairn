@@ -117,11 +117,26 @@ pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
             args.push(session_id.clone());
             args.push("--fork-session".to_string());
         }
+        SessionStart::Snapshot {
+            session_id,
+            source_backend_id,
+            through,
+        } => {
+            args.push(RESUME_FLAG.to_string());
+            args.push(source_backend_id.clone());
+            if let Some(through) = through {
+                args.push(RESUME_AT_FLAG.to_string());
+                args.push(through.clone());
+            }
+            args.push(SESSION_ID_FLAG.to_string());
+            args.push(session_id.clone());
+            args.push("--fork-session".to_string());
+        }
     }
 
     args.push("--print".to_string());
     args.push("--verbose".to_string());
-    if config.tool_free {
+    if config.tool_free || matches!(config.session_start, SessionStart::Snapshot { .. }) {
         args.push("--no-session-persistence".to_string());
     }
     args.push("--tools".to_string());

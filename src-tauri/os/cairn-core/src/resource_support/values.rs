@@ -373,6 +373,7 @@ impl VerbatimTurns {
 pub struct NodeSeed {
     pub content: String,
     pub verbatim: VerbatimTurns,
+    pub handoff: Option<String>,
 }
 
 pub struct ThreadSeed {

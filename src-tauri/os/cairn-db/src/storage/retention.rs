@@ -511,6 +511,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("turn_end_check_attempts", "jobs"),
     owned("check_compile_holds", "jobs"),
     owned("wake_subscriptions", "jobs"),
+    owned("session_rollovers", "jobs"),
     owned("thread_compaction_entries", "jobs"),
     owned("thread_compaction_marks", "jobs"),
     owned("thread_compactions", "jobs"),

@@ -207,6 +207,20 @@ pub fn build_thread_fork_params(
     params
 }
 
+// WHY: Codex refuses deferGoalContinuation on an ephemeral fork, and refuses an ephemeral
+// fork of a paginated thread unless its turns are excluded from the response.
+pub fn into_thread_snapshot_params(mut fork_params: Value, through: Option<&str>) -> Value {
+    if let Some(params) = fork_params.as_object_mut() {
+        params.remove("deferGoalContinuation");
+    }
+    fork_params["ephemeral"] = serde_json::json!(true);
+    fork_params["excludeTurns"] = serde_json::json!(true);
+    if let Some(turn) = through {
+        fork_params["lastTurnId"] = serde_json::json!(turn);
+    }
+    fork_params
+}
+
 pub fn codex_strict_output_schema(schema: &serde_json::Value) -> serde_json::Value {
     let mut schema = schema.clone();
     normalize_codex_strict_schema_node(&mut schema);

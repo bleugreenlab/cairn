@@ -237,6 +237,24 @@ fn interrupt_context_mixed_siblings() {
 }
 
 #[test]
+fn snapshot_beside_a_running_turn() {
+    pass(cases::snapshot_beside_a_running_turn(&env()));
+}
+
+#[test]
+fn snapshot_at_an_earlier_turn() {
+    pass(cases::snapshot_at_an_earlier_turn(&env(), true));
+}
+
+#[test]
+fn negative_snapshot_without_its_pin() {
+    red(
+        "snapshot_at_an_earlier_turn",
+        cases::snapshot_at_an_earlier_turn(&env(), false),
+    );
+}
+
+#[test]
 fn replacement_exclusion() {
     pass(cases::replacement_exclusion(&env(), false));
 }

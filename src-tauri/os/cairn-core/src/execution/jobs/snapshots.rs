@@ -953,10 +953,13 @@ async fn write_execution_snapshot(
     .map_err(|e| db_error("Failed to persist host execution snapshot", e))
 }
 
+const HANDOFF_WITHDRAWN: &str = "the handoff this seed was built from was withdrawn";
+
 pub(super) enum Carries<'a> {
     Nothing,
     Pushes(&'a [crate::orchestrator::attention_push::PushReceipt]),
     ThreadMessage(&'a str),
+    Handoff(&'a str),
     Reporter(&'a str),
     Relayed {
         speaker: super::speech::Speaker,
@@ -1020,6 +1023,16 @@ pub(super) fn store_transcript_event_with_turn(
                 event,
                 message_id.to_string(),
             )?;
+            &[]
+        }
+        Carries::Handoff(rollover_id) => {
+            if !crate::transcripts::stream_store::insert_seed_applying_handoff(
+                owning,
+                event,
+                rollover_id.to_string(),
+            )? {
+                return Err(HANDOFF_WITHDRAWN.to_string());
+            }
             &[]
         }
         Carries::Nothing | Carries::Reporter(_) | Carries::Pushes(_) | Carries::Relayed { .. } => {
@@ -1147,10 +1160,11 @@ pub(crate) fn store_seed_event_with_turn(
     run_id: &str,
     session_id: &str,
     content: &str,
+    handoff: Option<&str>,
     now: i32,
     turn_id: Option<&str>,
-) -> Result<(), String> {
-    store_user_like_event_with_turn(
+) -> Result<bool, String> {
+    let stored = store_user_like_event_with_turn(
         orch,
         run_id,
         session_id,
@@ -1158,8 +1172,12 @@ pub(crate) fn store_seed_event_with_turn(
         now,
         turn_id,
         "user:seed",
-        Carries::Nothing,
-    )
+        handoff.map_or(Carries::Nothing, Carries::Handoff),
+    );
+    match stored {
+        Err(error) if error == HANDOFF_WITHDRAWN => Ok(false),
+        stored => stored.map(|()| true),
+    }
 }
 
 pub fn store_launch_event_with_turn(

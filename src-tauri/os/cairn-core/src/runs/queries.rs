@@ -298,6 +298,9 @@ fn recover_message_replacements(
         cairn_db::storage::message_replacements::invalidate_native_starts_on_start(&db, boot_at)
             .await
             .map_err(|error| CairnError::Internal(error.to_string()))?;
+        cairn_db::storage::session_rollovers::fail_interrupted(&db, boot_at)
+            .await
+            .map_err(|error| CairnError::Internal(error.to_string()))?;
         db.query_all(
             "SELECT id, job_id FROM message_replacements WHERE stage = 'reserved'",
             (),

@@ -438,6 +438,20 @@ impl Launch {
         self
     }
 
+    pub fn snapshot(
+        mut self,
+        source_backend_id: &str,
+        session_id: &str,
+        through: Option<&str>,
+    ) -> Self {
+        self.start = SessionStart::Snapshot {
+            session_id: session_id.to_string(),
+            source_backend_id: source_backend_id.to_string(),
+            through: through.map(str::to_string),
+        };
+        self
+    }
+
     pub fn credential(mut self, credential: Credential) -> Self {
         self.credential = credential;
         self

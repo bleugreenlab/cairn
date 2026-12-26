@@ -40,6 +40,20 @@ impl AgyStart {
                 "An Antigravity session can fork only from a recorded conversation id, and none was recorded"
                     .to_string(),
             )),
+            SessionStart::Snapshot {
+                through: Some(_), ..
+            } => Err(SessionError::Setup(
+                "Antigravity cannot fork a conversation at a chosen turn".to_string(),
+            )),
+            SessionStart::Snapshot {
+                source_backend_id, ..
+            } if !source_backend_id.trim().is_empty() => Ok(Self::Fork {
+                source_conversation_id: source_backend_id.clone(),
+            }),
+            SessionStart::Snapshot { .. } => Err(SessionError::Setup(
+                "An Antigravity session can fork only from a recorded conversation id, and none was recorded"
+                    .to_string(),
+            )),
             SessionStart::Rewind { .. } => Err(SessionError::Setup(
                 "Antigravity has no verified native rewind; replace the message with a new seeded conversation"
                     .to_string(),

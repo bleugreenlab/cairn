@@ -554,6 +554,7 @@ async fn a_newer_head_turn_skips_the_run_facing_steps_but_not_the_recompute() {
             "turn_end_checks",
             "recompute",
             "reduce_nodeless_child",
+            "session_rollover",
             "turn_end_emit",
             "parent_resume",
             "completion_broadcast",

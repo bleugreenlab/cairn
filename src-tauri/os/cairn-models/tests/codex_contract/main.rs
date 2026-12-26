@@ -274,6 +274,28 @@ fn negative_project_config_shared_thread_trust() {
 }
 
 #[test]
+fn snapshot_of_an_idle_thread() {
+    pass(cases::snapshot_of_an_idle_thread(&env()));
+}
+
+#[test]
+fn snapshot_beside_a_running_turn() {
+    pass(cases::snapshot_beside_a_running_turn(&env(), true));
+}
+
+#[test]
+fn negative_snapshot_without_its_pin() {
+    let result = cases::snapshot_beside_a_running_turn(&env(), false);
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|failure| failure.detail.starts_with("the snapshot carries turn B")),
+        "the unpinned snapshot must fail by carrying turn B: {result:?}"
+    );
+    red("snapshot_beside_a_running_turn", result);
+}
+
+#[test]
 fn replacement_exclusion() {
     pass(cases::replacement_exclusion(&env(), false));
 }

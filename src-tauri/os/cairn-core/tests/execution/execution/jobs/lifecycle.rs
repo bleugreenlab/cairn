@@ -321,6 +321,7 @@ mod tests {
         let outcome = super::ReseedOutcome {
             new_session_id: "successor".into(),
             seed_content: "seed".into(),
+            handoff: None,
         };
         let missing = super::closed_work_boundary("claude".into(), &outcome, true).raw();
         assert_eq!(missing["kind"], "digest_reseed");
@@ -4041,6 +4042,7 @@ mod tests {
         let outcome = ReseedOutcome {
             new_session_id: "sess-new".to_string(),
             seed_content: seed_content.clone(),
+            handoff: None,
         };
         let delivered = apply_reseed_seed("TRIGGER".to_string(), Some(&outcome));
         assert_eq!(delivered, format!("{seed_content}\n\nTRIGGER"));

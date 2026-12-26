@@ -1175,6 +1175,152 @@ pub fn fork_session_creates_new_id(env: &ContractEnv) -> CaseResult {
     })
 }
 
+fn without_cache_marks(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "cache_control")
+                .map(|(key, value)| (key.clone(), without_cache_marks(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_cache_marks).collect()),
+        other => other.clone(),
+    }
+}
+
+fn file_named(dir: &Path, needle: &str) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry.file_name().to_string_lossy().contains(needle)
+                || (entry.path().is_dir() && file_named(&entry.path(), needle))
+        })
+}
+
+fn last_assistant_uuid(c: Check, session: &Session) -> Result<String, CaseFailure> {
+    c.some(
+        session
+            .frames
+            .iter()
+            .rev()
+            .find(|frame| frame.kind() == "assistant")
+            .and_then(|frame| frame.raw["uuid"].as_str())
+            .map(str::to_owned),
+        "the turn's last assistant uuid",
+    )
+}
+
+pub fn snapshot_at_an_earlier_turn(env: &ContractEnv, pinned: bool) -> CaseResult {
+    let c = Check("snapshot_at_an_earlier_turn");
+    env.fake.queue([
+        Mode::CoreTools,
+        Mode::Reply("ANSWER_A"),
+        Mode::Reply("ANSWER_B"),
+        Mode::Reply("HANDOFF_REPLY"),
+    ]);
+    let mut parent = launch(c, env, Launch::new())?;
+    let id = parent.session_id.clone();
+    parent.ok_turn(c, "TURN_A_CANARY")?;
+    let checkpoint = last_assistant_uuid(c, &parent)?;
+    parent.ok_turn(c, "TURN_B_CANARY")?;
+    let snapshot_id = uuid::Uuid::new_v4().to_string();
+    let mut one_shot =
+        Launch::new().snapshot(&id, &snapshot_id, pinned.then_some(checkpoint.as_str()));
+    one_shot.mode = cairn_models::interface::session::ClaudeMode::OneShot {
+        prompt: "HANDOFF_REQUEST".to_string(),
+    };
+    let mut snapshot = launch(c, env, one_shot)?;
+    snapshot.result(c)?;
+    c.that(
+        last_request_holds(env, "ANSWER_A") && last_request_holds(env, "HANDOFF_REQUEST"),
+        || "the snapshot lost turn A".to_string(),
+    )?;
+    c.that(
+        !last_request_holds(env, "TURN_B_CANARY") && !last_request_holds(env, "ANSWER_B"),
+        || "the snapshot carries turn B".to_string(),
+    )
+}
+
+pub fn snapshot_beside_a_running_turn(env: &ContractEnv) -> CaseResult {
+    let c = Check("snapshot_beside_a_running_turn");
+    env.fake.queue([
+        Mode::CoreTools,
+        Mode::Reply("ANSWER_A"),
+        Mode::SiblingTools,
+        Mode::Reply("HANDOFF_REPLY"),
+        Mode::Reply("ANSWER_B"),
+    ]);
+    let mut parent = launch(c, env, Launch::new())?;
+    let id = parent.session_id.clone();
+    parent.ok_turn(c, "TURN_A_CANARY")?;
+    let checkpoint = last_assistant_uuid(c, &parent)?;
+    let gate = env.mcp.hold_next_response("TURN_B_TOOL_RESULT");
+    c.ok(parent.turn("TURN_B_CANARY"), "starting turn B")?;
+    c.setup(gate.wait(), "holding turn B inside a tool call")?;
+
+    let snapshot_id = uuid::Uuid::new_v4().to_string();
+    let mut snapshot = launch(
+        c,
+        env,
+        Launch::new().snapshot(&id, &snapshot_id, Some(&checkpoint)),
+    )?;
+    let reply = snapshot.ok_turn(c, "HANDOFF_REQUEST")?;
+    c.that(reply.raw.to_string().contains("HANDOFF_REPLY"), || {
+        format!("the snapshot answered {}", reply.raw)
+    })?;
+    snapshot.close();
+    gate.release();
+    let finished = parent.result(c)?;
+    c.that(finished.raw.to_string().contains("ANSWER_B"), || {
+        format!("turn B ended {}", finished.raw)
+    })?;
+
+    let requests = env.fake.inference();
+    c.that(requests.len() == 5, || {
+        format!("expected 5 Messages requests, got {}", requests.len())
+    })?;
+    let (before, forked, after) = (&requests[1].body, &requests[3].body, &requests[4].body);
+    let sent = forked.to_string();
+    c.that(
+        ["TURN_A_CANARY", "ANSWER_A", "HANDOFF_REQUEST"]
+            .iter()
+            .all(|text| sent.contains(text)),
+        || format!("the snapshot lost turn A: {sent}"),
+    )?;
+    c.that(
+        !sent.contains("TURN_B_CANARY") && !sent.contains("toolu_sibling_read"),
+        || format!("the snapshot carries turn B: {sent}"),
+    )?;
+    let resumed = after.to_string();
+    c.that(
+        resumed.contains("TURN_B_TOOL_RESULT") && !resumed.contains("HANDOFF"),
+        || format!("the snapshot reached its parent: {resumed}"),
+    )?;
+    for field in ["model", "tools", "system", "thinking", "tool_choice"] {
+        c.that(
+            without_cache_marks(&before[field]) == without_cache_marks(&forked[field]),
+            || {
+                format!(
+                    "{field} differs\nparent: {}\nsnapshot: {}",
+                    before[field], forked[field]
+                )
+            },
+        )?;
+    }
+    let shared = without_cache_marks(&before["messages"]);
+    let carried = without_cache_marks(&forked["messages"]);
+    let shared = shared.as_array().cloned().unwrap_or_default();
+    let carried = carried.as_array().cloned().unwrap_or_default();
+    c.that(!shared.is_empty() && carried.starts_with(&shared), || {
+        format!("shared messages differ\nparent: {shared:?}\nsnapshot: {carried:?}")
+    })?;
+    c.that(!file_named(&env.config, &snapshot_id), || {
+        "the snapshot left a transcript behind".to_string()
+    })
+}
+
 const OLDER_TRANSCRIPT: &str = "claude_session-2.1.302.jsonl";
 const OLDER_USER_CANARY: &str = "OLDER-CLI-CANARY-user-turn";
 const OLDER_ASSISTANT_CANARY: &str = "OLDER-CLI-CANARY-assistant-turn";

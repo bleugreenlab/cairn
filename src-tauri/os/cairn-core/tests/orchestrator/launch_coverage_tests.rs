@@ -267,9 +267,13 @@ struct HeldOutput {
 }
 
 impl Read for HeldOutput {
-    fn read(&mut self, _out: &mut [u8]) -> std::io::Result<usize> {
-        let _ = self.rx.recv();
-        Ok(0)
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let Ok(bytes) = self.rx.recv() else {
+            return Ok(0);
+        };
+        assert!(bytes.len() <= out.len(), "one scripted chunk per read");
+        out[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
     }
 }
 
@@ -2788,6 +2792,199 @@ async fn start_claude_run(orch: &Orchestrator, run: &str, session: &str, first_i
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_turn_ending_past_the_soft_threshold_gets_its_handoff_from_a_pinned_snapshot() {
+    use cairn_core_base::storage::RowExt;
+
+    let recorder = Arc::new(Recorder::default());
+    let (mut orch, _) = orchestrator(&recorder).await;
+    let host = Arc::new(PipedHost::default());
+    let homes = tempfile::tempdir().unwrap();
+    orch.subscriptions = Arc::new(cairn_models::subscription::testing::TempHomes::new(
+        homes.path(),
+    ));
+    orch.models_runtime.claude = Arc::new(cairn_models::session::claude::ClaudeCli);
+    orch.models_runtime.host = host.clone();
+    let account = orch
+        .add_account(
+            ApiProvider::Anthropic,
+            "Snapshot account".to_string(),
+            ProviderAuth::ClaudeProfile {
+                oauth: Some(
+                    json!({"accessToken": "at-snapshot", "expiresAt": 4_102_444_800_000i64})
+                        .to_string(),
+                ),
+            },
+            None,
+        )
+        .unwrap()
+        .id;
+    orch.db
+        .local
+        .execute_script(format!(
+            r#"INSERT OR IGNORE INTO workspaces(id, name, created_at, updated_at)
+                 VALUES ('ws-roll', 'Workspace', 1, 1);
+               INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+                 VALUES ('p-roll', 'ws-roll', 'Project', 'proll', '/tmp/proll', 1, 1);
+               INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+                 VALUES ('i-roll', 'p-roll', 7, 'Port', 'active', 1, 1);
+               INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+                 VALUES ('e-roll', 'recipe', 'i-roll', 'p-roll', 'running', 1, 1);
+               INSERT INTO jobs(id, execution_id, issue_id, project_id, status, uri_segment, node_name, model, created_at, updated_at)
+                 VALUES ('j-roll', 'e-roll', 'i-roll', 'p-roll', 'running', 'builder', 'builder', 'opus', 1, 1);
+               INSERT INTO sessions(id, job_id, backend, backend_id, account_id, status, sequence, created_at, updated_at)
+                 VALUES ('s-roll', 'j-roll', 'claude', 'native-roll', '{account}', 'open', 1, 1, 1);
+               UPDATE jobs SET current_session_id = 's-roll' WHERE id = 'j-roll';
+               INSERT INTO runs(id, job_id, session_id, project_id, status, run_seq, created_at, updated_at)
+                 VALUES ('r-roll', 'j-roll', 's-roll', 'p-roll', 'live', 1, 1, 1);
+               INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+                 VALUES ('t-roll', 's-roll', 'r-roll', 'j-roll', 1, 'complete', 'initial', 1, 1);
+               INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp, event_type, data, created_at)
+                 VALUES ('u-roll', 'r-roll', 's-roll', 't-roll', 1, 1, 'user',
+                         '{{"eventType":"user","content":"Port the lexer"}}', 1),
+                        ('a-roll', 'r-roll', 's-roll', 't-roll', 2, 1, 'assistant',
+                         '{{"eventType":"assistant","content":"Ported.","isError":false,"raw":{{"uuid":"anchor-roll"}}}}', 1);"#
+        ))
+        .await
+        .unwrap();
+    let occupancy = |used: i64| cairn_core::models::ContextTokenState {
+        run_id: "r-roll".to_string(),
+        session_id: Some("s-roll".to_string()),
+        backend: "claude".to_string(),
+        model: Some("opus".to_string()),
+        used_tokens: used,
+        context_window: Some(200_000),
+        auto_compact_limit: None,
+        reasoning_tokens: None,
+        last_output_tokens: None,
+        captured_at: 1,
+        estimate: false,
+    };
+    let end_turn = || {
+        let orch = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            cairn_core::execution::jobs::rollover::after_turn(&orch, "j-roll", "t-roll")
+        })
+    };
+    {
+        let orch = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            cairn_core::internal::orchestrator::session::persist_system_prompt_event(
+                &orch,
+                "r-roll",
+                Some("s-roll"),
+                "claude",
+                &[
+                    cairn_core::internal::orchestrator::session::PromptSegment::new(
+                        cairn_core::internal::orchestrator::session::SEGMENT_KIND_CAIRN,
+                        "PARENT SYSTEM PROMPT",
+                    ),
+                ],
+            )
+        })
+        .await
+        .unwrap();
+    }
+    orch.store_context_token_snapshot(occupancy(139_000));
+    end_turn().await.unwrap();
+    assert_eq!(host.count(), 0, "below 70% nothing is copied");
+    orch.store_context_token_snapshot(occupancy(141_000));
+    end_turn().await.unwrap();
+
+    let rollover = || async {
+        orch.db
+            .local
+            .query_opt(
+                "SELECT status, COALESCE(summary, failure, ''), through_event_id,
+                        COALESCE(input_tokens, 0), COALESCE(cached_tokens, 0), refused_calls
+                 FROM session_rollovers WHERE job_id = 'j-roll'",
+                (),
+                |row| {
+                    Ok((
+                        row.text(0)?,
+                        row.text(1)?,
+                        row.text(2)?,
+                        row.i64(3)?,
+                        row.i64(4)?,
+                        row.i64(5)?,
+                    ))
+                },
+            )
+            .await
+            .unwrap()
+    };
+    let deadline = Instant::now() + WAIT;
+    while host.count() == 0 {
+        let state = rollover().await;
+        assert!(
+            Instant::now() < deadline && state.as_ref().is_none_or(|row| row.0 != "failed"),
+            "the snapshot never launched: {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rollover().await.unwrap().0, "pending");
+    host.get(0, |snapshot| {
+        assert_eq!(snapshot.flag("--resume"), Some("native-roll"));
+        assert_eq!(snapshot.flag("--resume-session-at"), Some("anchor-roll"));
+        for flag in ["--fork-session", "--no-session-persistence"] {
+            assert!(snapshot.args.iter().any(|arg| arg == flag), "{flag}");
+        }
+        assert!(snapshot.flag("--mcp-config").unwrap().contains("cairn"));
+    });
+    end_turn().await.unwrap();
+    assert_eq!(host.count(), 1, "one snapshot per covered turn");
+
+    let tool = json!({"type": "assistant", "uuid": "tool-line", "message": {"id": "m1", "type": "message", "role": "assistant",
+        "model": "opus", "content": [{"type": "tool_use", "id": "t1", "name": "mcp__cairn__read", "input": {}}],
+        "usage": {"input_tokens": 1, "output_tokens": 1}}, "session_id": "snap"});
+    let result = json!({"type": "result", "subtype": "success", "is_error": false, "duration_ms": 1,
+        "duration_api_ms": 1, "num_turns": 1, "result": "The lexer is the real cause.", "session_id": "snap",
+        "total_cost_usd": 0.01, "usage": {"input_tokens": 10, "output_tokens": 5,
+        "cache_read_input_tokens": 85, "cache_creation_input_tokens": 5}});
+    for line in [tool, result] {
+        host.outputs.lock().unwrap()[0]
+            .send(format!("{line}\n").into_bytes())
+            .unwrap();
+    }
+    let deadline = Instant::now() + WAIT;
+    while rollover().await.unwrap().0 == "pending" {
+        assert!(Instant::now() < deadline, "the snapshot never settled");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        rollover().await.unwrap(),
+        (
+            "ready".to_string(),
+            "The lexer is the real cause.".to_string(),
+            "a-roll".to_string(),
+            100,
+            85,
+            1
+        )
+    );
+    let request = host.get(0, |snapshot| {
+        String::from_utf8(snapshot.stdin.lock().unwrap().clone()).unwrap()
+    });
+    assert!(
+        request.contains("`cairn:~/chat/turn/1`: Port the lexer"),
+        "{request}"
+    );
+    let parent = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT s.status || ':' || j.current_session_id || ':' || COUNT(e.id)
+             FROM jobs j JOIN sessions s ON s.id = 's-roll' JOIN events e ON e.session_id = s.id
+             WHERE j.id = 'j-roll' AND e.event_type <> 'system:prompt'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent.as_deref(), Some("open:s-roll:2"));
+    assert!(!orch.process_state.has_process("r-roll").unwrap_or(false));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actual_start() {
     let recorder = Arc::new(Recorder::default());
     let (mut orch, _) = orchestrator(&recorder).await;
@@ -2947,6 +3144,7 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
         Some(&cairn_core::execution::jobs::lifecycle::ReseedOutcome {
             new_session_id: "sess-other".to_string(),
             seed_content: seed.expect("a launch on another run is seeded"),
+            handoff: None,
         }),
     );
     start_claude_run(&orch, "run-other", "sess-other", &seeded).await;

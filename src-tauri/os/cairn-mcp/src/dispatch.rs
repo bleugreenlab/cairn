@@ -250,6 +250,15 @@ async fn admit_call<'a>(
     };
 
     if let Some(refusal) =
+        cairn_core::internal::execution::jobs::rollover::refuse_tool_call(request)
+    {
+        return Err(DispatchOutput::refused(
+            refusal.to_string(),
+            cairn_common::protocol::RefusalClass::OutOfScope,
+        ));
+    }
+
+    if let Some(refusal) =
         cairn_core::internal::project_services::authority::refuse(orch, request).await
     {
         return Err(DispatchOutput::refused(

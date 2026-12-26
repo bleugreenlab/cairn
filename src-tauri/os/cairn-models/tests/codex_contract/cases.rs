@@ -26,7 +26,7 @@ use crate::env::{
     api_key_login, expired_chatgpt_login, fixture_mcp, method_of, thread_of, CaseResult, Check,
     ContractEnv, Open, Session, Stream, FAKE_MODEL, MCP_ELICITATION,
 };
-use crate::fake_responses::{Mode, FAKE_TEXT};
+use crate::fake_responses::{Gate, Mode, FAKE_TEXT};
 use crate::surface::{sent_requests, Fixture, KnownDead, Schema};
 
 pub(crate) const TURN: Duration = Duration::from_secs(60);
@@ -1715,6 +1715,167 @@ pub fn project_config_shared_cwds(env: &ContractEnv) -> CaseResult {
                 },
             )?;
         }
+    }
+    env.no_egress(c)
+}
+
+pub fn snapshot_of_an_idle_thread(env: &ContractEnv) -> CaseResult {
+    let c = Check("snapshot_of_an_idle_thread");
+    let mcp = fixture_mcp();
+    env.fake.queue([
+        Mode::Reply("ANSWER_A".into()),
+        Mode::Reply("HANDOFF_REPLY".into()),
+        Mode::Reply("ANSWER_B".into()),
+    ]);
+    let client = c.setup(env.launch(Some(&mcp), None), "starting app-server")?;
+    let mut parent = c.ok(
+        env.open(&client, Open::new().mcp(mcp.clone())),
+        "opening the parent thread",
+    )?;
+    let source = parent.thread_id.clone();
+    let mut stream = env.stream(&client);
+    let (turn_a, _) = run_turn(c, &mut stream, &mut parent, "TURN_A_CANARY")?;
+    stream.drain(Duration::from_secs(3));
+    let mut snapshot = c.ok(
+        env.open(
+            &client,
+            Open::new().mcp(mcp).snapshot(&source, Some(&turn_a)),
+        ),
+        "snapshotting an idle parent",
+    )?;
+    run_turn(c, &mut stream, &mut snapshot, "HANDOFF_REQUEST")?;
+    run_turn(c, &mut stream, &mut parent, "TURN_B_CANARY")?;
+    let served = env.fake.served();
+    c.that(served.len() == 3, || {
+        format!("expected 3 Responses requests, got {}", served.len())
+    })?;
+    let (forked, after) = (served[1].body.to_string(), served[2].body.to_string());
+    c.that(
+        forked.contains("TURN_A_CANARY") && forked.contains("ANSWER_A"),
+        || format!("the snapshot lost turn A: {forked}"),
+    )?;
+    c.that(
+        after.contains("ANSWER_A") && !after.contains("HANDOFF"),
+        || format!("the snapshot reached its parent: {after}"),
+    )?;
+    env.no_egress(c)
+}
+
+pub fn snapshot_beside_a_running_turn(env: &ContractEnv, pinned: bool) -> CaseResult {
+    let c = Check("snapshot_beside_a_running_turn");
+    let mcp = fixture_mcp();
+    let gate = Gate::default();
+    env.fake.queue([
+        Mode::Tool {
+            needle: "echo",
+            arguments: r#"{"text":"TURN_A_TOOL"}"#,
+        },
+        Mode::Reply("ANSWER_A".into()),
+        Mode::Held(gate.clone(), Box::new(Mode::Reply("ANSWER_B".into()))),
+        Mode::Reply("HANDOFF_REPLY".into()),
+    ]);
+    let client = c.setup(env.launch(Some(&mcp), None), "starting app-server")?;
+    let mut parent = c.ok(
+        env.open(&client, Open::new().mcp(mcp.clone())),
+        "opening the parent thread",
+    )?;
+    let source = parent.thread_id.clone();
+    let mut stream = env.stream(&client);
+    let (turn_a, _) = run_turn(c, &mut stream, &mut parent, "TURN_A_CANARY")?;
+    let turn_b = c.ok(parent.turn("TURN_B_CANARY"), "starting turn B")?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while env.fake.served().len() < 3 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    c.that(env.fake.served().len() == 3, || {
+        "turn B never reached the model".to_string()
+    })?;
+
+    let mut snapshot = c.ok(
+        env.open(
+            &client,
+            Open::new()
+                .mcp(mcp)
+                .snapshot(&source, pinned.then_some(turn_a.as_str())),
+        ),
+        "snapshotting the parent beside its running turn",
+    )?;
+    c.that(snapshot.thread_id != source, || {
+        "the snapshot kept its parent's thread id".to_string()
+    })?;
+    let (_, messages) = run_turn(c, &mut stream, &mut snapshot, "HANDOFF_REQUEST")?;
+    c.that(
+        messages
+            .iter()
+            .any(|message| message.to_string().contains("HANDOFF_REPLY")),
+        || "the snapshot never answered".to_string(),
+    )?;
+    gate.open();
+    let finished = c.some(
+        stream.until(TURN, turn_completed(&turn_b)),
+        "turn B completing after the snapshot",
+    )?;
+    c.that(
+        completed_status(&finished) == Some(ProviderTurnStatus::Completed),
+        || format!("turn B ended {finished}"),
+    )?;
+
+    let served = env.fake.served();
+    c.that(served.len() == 4, || {
+        format!("expected 4 Responses requests, got {}", served.len())
+    })?;
+    let (before, forked) = (&served[1].body, &served[3].body);
+    let sent = forked.to_string();
+    c.that(
+        [
+            "TURN_A_CANARY",
+            "TURN_A_TOOL",
+            "ANSWER_A",
+            "HANDOFF_REQUEST",
+        ]
+        .iter()
+        .all(|text| sent.contains(text)),
+        || format!("the snapshot lost turn A: {sent}"),
+    )?;
+    c.that(!sent.contains("TURN_B_CANARY"), || {
+        format!("the snapshot carries turn B: {sent}")
+    })?;
+    c.that(before["prompt_cache_key"].is_string(), || {
+        "the parent sent no prompt_cache_key".to_string()
+    })?;
+    for field in [
+        "model",
+        "instructions",
+        "tools",
+        "tool_choice",
+        "reasoning",
+        "prompt_cache_key",
+    ] {
+        c.that(before[field] == forked[field], || {
+            format!(
+                "{field} differs\nparent: {}\nsnapshot: {}",
+                before[field], forked[field]
+            )
+        })?;
+    }
+    // WHY: Codex mints a new item id for the instructions message on a fork; the text is the same.
+    let without_ids = |input: &Value| -> Vec<Value> {
+        let mut items = input.as_array().cloned().unwrap_or_default();
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            item.remove("id");
+        }
+        items
+    };
+    let shared = without_ids(&before["input"]);
+    let carried = without_ids(&forked["input"]);
+    c.that(!shared.is_empty(), || {
+        "the parent sent no input".to_string()
+    })?;
+    for (index, item) in shared.iter().enumerate() {
+        let other = carried.get(index).cloned().unwrap_or_default();
+        c.that(*item == other, || {
+            format!("SHARED_INPUT_DIFFERS at {index}\nparent: {item}\nsnapshot: {other}")
+        })?;
     }
     env.no_egress(c)
 }

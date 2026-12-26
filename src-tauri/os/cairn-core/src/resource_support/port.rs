@@ -163,6 +163,7 @@ pub trait ResourcePort: Send + Sync {
         &'a self,
         db: &'a LocalDb,
         job: &'a DbJob,
+        source_session_id: &'a str,
         budget_tokens: usize,
     ) -> BoxFuture<'a, Result<Option<NodeSeed>, String>>;
     fn compose_thread_seed_with_policy<'a>(
