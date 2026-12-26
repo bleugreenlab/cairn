@@ -12072,6 +12072,11 @@ pub struct LearnedResourceEstimate {
 /// declarations through wider Rust visibility, and their fixture hooks and shortened
 /// retry and probe times are compiled only for tests or the test-utils feature. A
 /// release runner sends an executor of any age the same frames.
+///
+/// Dependency catalog cancellation, cell-fence lifetime and phase timings are
+/// executor-local. Residency requests and results have the same fields and
+/// meaning, so a runner talking to an older executor sends and reads the same
+/// frames; it only waits longer if a publication is reading the residency.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

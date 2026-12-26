@@ -279,6 +279,20 @@ pub fn clone_tree_until(
     })
 }
 
+// WHY: the owner of a private staging tree can release its source fence before
+// discarding a partial clone. The destination must not be visible to readers.
+pub fn clone_tree_into_private_staging_until(
+    src: &Path,
+    dst: &Path,
+    options: &CloneOptions,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<(), CloneError> {
+    if dst.symlink_metadata().is_ok() {
+        return Err(CloneError::DestinationExists(dst.to_path_buf()));
+    }
+    native_clone_into(src, dst, options, stopped).map(|_| ())
+}
+
 pub fn copy_tree_until(
     src: &Path,
     dst: &Path,
