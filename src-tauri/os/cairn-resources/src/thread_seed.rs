@@ -2717,6 +2717,7 @@ struct ChildStatus {
     uri: String,
     title: String,
     status: String,
+    child_progress: Option<String>,
     nodes: Vec<(String, String)>,
     failures: Vec<String>,
     pr: Option<(i64, String)>,
@@ -2834,8 +2835,13 @@ impl ChildStatus {
             .as_deref()
             .map(|title| format!(" · report: {}", one_line(title)))
             .unwrap_or_default();
+        let progress = self
+            .child_progress
+            .as_deref()
+            .map(|progress| format!(" · children: {progress}"))
+            .unwrap_or_default();
         format!(
-            "- `{}` **{}**{held}{approval_marker}{blocked} · {}{report}{failure}\n",
+            "- `{}` **{}**{held}{approval_marker}{blocked} · {}{progress}{report}{failure}\n",
             self.uri,
             self.status,
             one_line(&self.title)
@@ -3107,7 +3113,22 @@ async fn load_children(
         )))
     })
     .await?;
+    let parent_ids = enumerated
+        .iter()
+        .map(|row| row.0.clone())
+        .collect::<Vec<_>>();
+    let nested = read_resource(db, move |conn| {
+        Box::pin(async move {
+            cairn_core_base::issues::queries::direct_children_conn(conn, &parent_ids)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    })
+    .await?;
     for (id, uri, title, status, approver, resolved_at, done_report) in enumerated {
+        let child_progress = nested
+            .get(&id)
+            .and_then(|children| super::issue::child_progress(children));
         if let Some(approver) = approver {
             approvers.insert(id.clone(), approver);
         }
@@ -3117,6 +3138,7 @@ async fn load_children(
             uri,
             title,
             status,
+            child_progress,
             nodes: Vec::new(),
             failures: Vec::new(),
             pr: None,
@@ -4957,6 +4979,7 @@ mod tests {
             uri: "cairn://p/prj/23".into(),
             title: "Lint the port".into(),
             status: "active".into(),
+            child_progress: None,
             nodes: vec![],
             failures: vec![],
             pr: None,
@@ -5001,6 +5024,7 @@ mod tests {
             uri: "cairn://p/prj/23".into(),
             title: "Plan the backoff".into(),
             status: "active".into(),
+            child_progress: None,
             nodes: vec![],
             failures: vec![],
             pr: None,

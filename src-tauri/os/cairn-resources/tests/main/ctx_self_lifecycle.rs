@@ -167,22 +167,98 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     .await;
     assert_eq!(job_status(&db).await, "blocked");
 
+    db.execute(
+        "INSERT INTO issues (id, project_id, number, title, status, attention, parent_issue_id, created_at, updated_at)
+         VALUES ('i-2','p-1',2,'Open slice','active','none','i-1',1,1)",
+        (),
+    )
+    .await
+    .unwrap();
+    let child_uri = "cairn://p/csl/2";
     crate::callback_fixtures::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
-    crate::callback_fixtures::change_resource_as_run(
+    let pending_status = issue_status(&db).await;
+    assert_eq!(pending_status, "waiting");
+    for preview in [true, false] {
+        let request = cairn_core::internal::callback::types::McpCallbackRequest {
+            run_id: Some("run-lead".into()),
+            tool: "write".into(),
+            payload: json!({
+                "changes": write_to("cairn://p/csl/1", "patch", json!({"status": "done"})),
+                "preview": preview,
+            }),
+            ..Default::default()
+        };
+        let refused = cairn_mcp::handlers::write::handle_write(&orch, &request).await;
+        assert!(
+            refused.contains(child_uri) && refused.contains("Open slice"),
+            "preview={preview}: {refused}"
+        );
+        assert!(!refused.contains("Would confirm report"), "{refused}");
+        assert_eq!(
+            summary_confirmation_state(&db).await,
+            (false, None, None, None)
+        );
+        assert_eq!(issue_status(&db).await, pending_status);
+    }
+
+    let confirmed = crate::callback_fixtures::change_resource_as_run(
         &orch,
         write_to(summary_uri, "patch", json!({"confirmed": true})),
         Some("run-lead"),
     )
     .await;
+    assert!(
+        confirmed.contains(child_uri) && confirmed.contains("Open slice"),
+        "{confirmed}"
+    );
     assert_eq!(job_status(&db).await, "complete");
 
     assert_eq!(versions(&db, "working_notes").await, vec![1, 2, 3]);
     assert_eq!(versions(&db, "summary").await, vec![1]);
 
+    cairn_core::internal::execution::report_resolution::drain_all(&orch).await;
+    let (confirmed, intent_matches, via, recorded_at) = summary_confirmation_state(&db).await;
+    assert!(confirmed);
+    assert_eq!(intent_matches, Some(true));
+    assert_eq!(via.as_deref(), Some("confirmation"));
+    assert!(recorded_at.is_some());
+    assert_ne!(issue_status(&db).await, "done");
+
+    db.execute("UPDATE issues SET status = 'done' WHERE id = 'i-2'", ())
+        .await
+        .unwrap();
+    cairn_core::internal::execution::report_resolution::drain_all(&orch).await;
     let (status, via, uri) = resolution_after_drain(&db).await;
     assert_eq!(status, "done");
     assert_eq!(via.as_deref(), Some("confirmation"));
     assert_eq!(uri.as_deref(), Some(summary_uri));
+}
+
+async fn summary_confirmation_state(
+    db: &LocalDb,
+) -> (bool, Option<bool>, Option<String>, Option<i64>) {
+    db.read(|conn| {
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT a.confirmed, e.report_resolution_artifact_id = a.id,
+                            e.report_resolution_via, e.report_resolution_at
+                     FROM artifacts a JOIN executions e ON e.id = 'exec-1'
+                     WHERE a.job_id = 'job-worker' AND a.output_name = 'summary'",
+                    (),
+                )
+                .await?;
+            let row = rows.next().await?.expect("summary artifact");
+            Ok::<_, DbError>((
+                row.i64(0)? != 0,
+                row.opt_i64(1)?.map(|matches| matches != 0),
+                row.opt_text(2)?,
+                row.opt_i64(3)?,
+            ))
+        })
+    })
+    .await
+    .unwrap()
 }
 
 async fn resolution_after_drain(db: &LocalDb) -> (String, Option<String>, Option<String>) {

@@ -2,6 +2,7 @@ use crate::issues::crud;
 use crate::merge_requests::lane_snapshot::LaneSnapshot;
 use crate::orchestrator::Orchestrator;
 use crate::transitions::Resolution;
+use cairn_core_base::issues::queries::direct_children_conn;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
@@ -96,12 +97,18 @@ impl StatusUpdate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolutionRefusal {
     Rejected(String),
+    UnresolvedChildren(Vec<String>),
 }
 
 impl std::fmt::Display for ResolutionRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rejected(message) => write!(f, "{message}"),
+            Self::UnresolvedChildren(children) => write!(
+                f,
+                "Refusing to mark this issue done: these direct child issues are unresolved:\n  {}",
+                children.join("\n  ")
+            ),
         }
     }
 }
@@ -109,6 +116,45 @@ impl std::fmt::Display for ResolutionRefusal {
 impl From<String> for ResolutionRefusal {
     fn from(message: String) -> Self {
         Self::Rejected(message)
+    }
+}
+
+pub(crate) async fn unresolved_direct_children(
+    db: &LocalDb,
+    issue_id: &str,
+) -> Result<Vec<String>, String> {
+    let id = issue_id.to_owned();
+    db.read(move |conn| {
+        let id = id.clone();
+        Box::pin(async move {
+            let mut children = direct_children_conn(conn, std::slice::from_ref(&id)).await?;
+            Ok(children
+                .remove(&id)
+                .into_iter()
+                .flatten()
+                .filter(|child| !child.status.is_finished())
+                .map(|child| {
+                    format!(
+                        "cairn://p/{}/{}: {} ({})",
+                        child.project_key, child.number, child.title, child.status
+                    )
+                })
+                .collect())
+        })
+    })
+    .await
+    .map_err(|error| format!("Failed to check direct child issues: {error}"))
+}
+
+pub(crate) async fn check_done_children(
+    db: &LocalDb,
+    issue_id: &str,
+) -> Result<(), ResolutionRefusal> {
+    let children = unresolved_direct_children(db, issue_id).await?;
+    if children.is_empty() {
+        Ok(())
+    } else {
+        Err(ResolutionRefusal::UnresolvedChildren(children))
     }
 }
 
@@ -159,6 +205,7 @@ pub async fn check_resolution(
         let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, id)
             .await
             .map_err(|error| error.to_string())?;
+        check_done_children(&db, id).await?;
         if let Some(report) = crate::execution::report_resolution::pending_report(&db, id).await? {
             return Err(ResolutionRefusal::Rejected(format!(
                 "Refusing to mark this issue done: its report {} ({}) is waiting for confirmation. Confirm the artifact instead, and the confirmation resolves the issue done:\n  write({{changes:[{{target:\"{}\",mode:\"patch\",payload:{{confirmed:true}}}}]}})",

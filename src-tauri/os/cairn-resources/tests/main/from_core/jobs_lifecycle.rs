@@ -741,12 +741,110 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
     db.execute_script(
         "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at, closed_at)
            VALUES('tracked','p',77,'Tracked work','closed','none',1,1,1704067200);
+         UPDATE issues SET parent_thread_id = (SELECT thread_id FROM jobs WHERE id = 'j')
+           WHERE id = 'tracked';
+         INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at, parent_issue_id)
+           VALUES ('slice-merged','p',78,'Shipped slice','merged',1,1,'tracked'),
+                  ('slice-active','p',79,'Current slice','active',1,1,'tracked'),
+                  ('slice-backlog','p',80,'Planned slice','backlog',1,1,'tracked'),
+                  ('nested','p',81,'Nested work','closed',1,1,'slice-active');
+         INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at, closed_at, parent_thread_id)
+           VALUES('leaf','p',82,'Standalone leaf','closed',1,1,1704067200,(SELECT thread_id FROM jobs WHERE id = 'j'));
          UPDATE runs SET status = 'exited' WHERE id = 'r1';
          UPDATE events SET created_at = -7200 WHERE id = 'e-request';
          UPDATE sessions SET last_model_request_at = -7200 WHERE id = 's1';",
     )
     .await
     .unwrap();
+
+    let assert_summary = |text: &str, resolved: &str, statuses: &[&str]| {
+        let line = text
+            .lines()
+            .find(|line| line.contains(resolved))
+            .unwrap_or_else(|| panic!("missing {resolved} in {text}"));
+        let summary = line.split_once(resolved).unwrap().1;
+        for status in statuses {
+            assert!(summary.split(" · ").any(|part| part == *status), "{line}");
+        }
+    };
+    let assert_census = |seed: &str, resolved, statuses: &[&str]| {
+        let census = seed
+            .split_once("## Children\n")
+            .unwrap_or_else(|| panic!("{seed}"))
+            .1
+            .split("\n## ")
+            .next()
+            .unwrap();
+        let parent = census
+            .lines()
+            .find(|line| line.contains("`cairn://p/p/77`") && line.contains("Tracked work"))
+            .unwrap_or_else(|| panic!("{census}"));
+        assert_summary(parent, resolved, statuses);
+        let leaf = census
+            .lines()
+            .find(|line| line.contains("`cairn://p/p/82`") && line.contains("Standalone leaf"))
+            .unwrap_or_else(|| panic!("{census}"));
+        assert!(
+            leaf.contains("closed") && !leaf.contains("resolved"),
+            "{leaf}"
+        );
+        for number in 78..=81 {
+            assert!(
+                !census.contains(&format!("`cairn://p/p/{number}`")),
+                "{census}"
+            );
+        }
+    };
+    let read = |uri: &'static str| {
+        let orch = &orch;
+        async move {
+            cairn_mcp::handlers::read::batch::testing::read_batch_envelope(
+                orch,
+                serde_json::json!([uri]),
+            )
+            .await
+            .text
+        }
+    };
+    let issue = read("cairn://p/p/77").await;
+    let family = issue
+        .split_once("## family\n")
+        .unwrap_or_else(|| panic!("{issue}"))
+        .1
+        .split("\n## ")
+        .next()
+        .unwrap();
+    let header = family
+        .lines()
+        .find(|line| line.starts_with("Children: "))
+        .unwrap_or_else(|| panic!("{family}"));
+    let initial = ["1 merged", "1 active", "1 backlog"];
+    assert_summary(header, "1/3 resolved", &initial);
+    for child in [
+        "- [p-78](cairn://p/p/78) Shipped slice — merged",
+        "- [p-79](cairn://p/p/79) Current slice — active",
+        "- [p-80](cairn://p/p/80) Planned slice — backlog",
+    ] {
+        assert!(family.lines().any(|line| line == child), "{family}");
+    }
+    assert!(
+        !family.contains("Nested work") && !family.contains("Standalone leaf"),
+        "{family}"
+    );
+    let status = read("cairn://p/p/77?status").await;
+    assert_summary(&status, "1/3 resolved", &initial);
+    let leaf = read("cairn://p/p/82").await;
+    assert!(
+        leaf.contains("Standalone leaf") && !leaf.contains("Children:"),
+        "{leaf}"
+    );
+    let leaf_status = read("cairn://p/p/82?status").await;
+    assert!(
+        leaf_status.contains("Standalone leaf")
+            && leaf_status.contains("closed")
+            && !leaf_status.contains("resolved"),
+        "{leaf_status}"
+    );
 
     let sent = Arc::new(Mutex::new(Vec::new()));
     let _backend = {
@@ -781,11 +879,18 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
     let session = current_session(&db).await;
     assert_ne!(session, "s1", "the cold thread was rebuilt");
     let prefix = sent.lock().unwrap().clone();
-    let opening = String::from_utf8(prefix.clone()).unwrap();
+    let wire: serde_json::Value = serde_json::from_slice(&prefix).unwrap();
+    let opening = wire["message"]["content"].as_str().unwrap();
     assert!(
         opening.contains(HEADING) && opening.contains("`cairn://p/p/77` · Tracked work · closed"),
         "{opening}"
     );
+    let pointer = opening
+        .lines()
+        .find(|line| line.contains("`cairn://p/p/77` · Tracked work · closed"))
+        .unwrap_or_else(|| panic!("{opening}"));
+    assert_summary(pointer, "1/3 resolved", &initial);
+    assert_census(opening, "1/3 resolved", &initial);
     let recorded = session_events(&db, &session).await;
     assert!(recorded
         .iter()
@@ -799,6 +904,7 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
     let now = orch.services.clock.now();
     db.execute_script(format!(
         "UPDATE issues SET status = 'merged', merged_at = 1735689600 WHERE id = 'tracked';
+         UPDATE issues SET status = 'done', done_at = 1735689600 WHERE id = 'slice-active';
          UPDATE sessions SET backend_id = 'native-2' WHERE id = '{session}';
          UPDATE turns SET state = 'complete' WHERE session_id = '{session}';
          INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at, input_tokens, output_tokens)
@@ -834,8 +940,23 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
         "every stored event a replay reads is unchanged"
     );
 
-    let status = crate::callback_fixtures::read_resource(&orch, "cairn://p/p/77?status").await;
-    assert!(status.contains("merged"), "{status}");
+    let updated = ["1 merged", "1 done", "1 backlog"];
+    let status = read("cairn://p/p/77?status").await;
+    assert!(
+        status.contains("merged") && !status.contains("1/3 resolved"),
+        "{status}"
+    );
+    assert_summary(&status, "2/3 resolved", &updated);
+    let issue = read("cairn://p/p/77").await;
+    let header = issue
+        .lines()
+        .find(|line| line.starts_with("Children: "))
+        .unwrap_or_else(|| panic!("{issue}"));
+    assert_summary(header, "2/3 resolved", &updated);
+    assert!(
+        issue.contains("Current slice — done") && !issue.contains("Current slice — active"),
+        "{issue}"
+    );
     let job = cairn_core::internal::execution::jobs::persistence::load_job(
         db.clone(),
         "j".into(),
@@ -856,6 +977,7 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
         "{}",
         rebuilt.content
     );
+    assert_census(&rebuilt.content, "2/3 resolved", &updated);
 }
 
 #[tokio::test(flavor = "current_thread")]

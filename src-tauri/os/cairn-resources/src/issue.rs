@@ -7,9 +7,31 @@ use super::common::{
 };
 
 use cairn_core::issues::relations;
-use cairn_core::models::{ExecutionSnapshot, RecipeNodeType};
+use cairn_core::models::{ExecutionSnapshot, IssueStatus, RecipeNodeType};
+use cairn_core_base::issues::queries::{direct_children_conn, DirectChildIssue};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_uri::{build_issue_comment_uri, build_issue_uri, build_node_uri};
+
+pub(super) fn child_progress(children: &[DirectChildIssue]) -> Option<String> {
+    if children.is_empty() {
+        return None;
+    }
+    let resolved = children
+        .iter()
+        .filter(|child| child.status.is_finished())
+        .count();
+    let mut parts = vec![format!("{resolved}/{} resolved", children.len())];
+    for status in IssueStatus::ALL.into_iter().rev() {
+        let count = children
+            .iter()
+            .filter(|child| child.status == status)
+            .count();
+        if count != 0 {
+            parts.push(format!("{count} {status}"));
+        }
+    }
+    Some(parts.join(" · "))
+}
 
 pub(super) async fn dated_lifecycle_rows(
     conn: &cairn_db::storage::TrackedConnection,
@@ -17,7 +39,6 @@ pub(super) async fn dated_lifecycle_rows(
 ) -> DbResult<Vec<(String, String)>> {
     use cairn_core::internal::clock::stamp;
     use cairn_core::internal::execution::approvals::{pending_approvals_conn, ApprovalScope};
-    use cairn_core::models::IssueStatus;
     use std::collections::BTreeMap;
 
     if ids.is_empty() {
@@ -35,6 +56,7 @@ pub(super) async fn dated_lifecycle_rows(
            LEFT JOIN merge_requests m ON m.id = e.current_pr_id
           WHERE i.id IN ({binds})"
     );
+    let children = direct_children_conn(conn, &ids).await?;
     let mut rows = conn.query(&sql, ids).await?;
     let mut stored = Vec::new();
     let mut waiting = Vec::new();
@@ -135,13 +157,22 @@ pub(super) async fn dated_lifecycle_rows(
             }
             None => None,
         };
-        let fact = match evidence {
+        let progress = children
+            .get(&id)
+            .and_then(|children| child_progress(children));
+        let mut fact = match evidence {
             Some(evidence) => format!("{} · {evidence}", crate::status::label(&row.text(1)?)),
+            None if progress.is_some() => {
+                format!("{} · {status}", crate::status::label(&row.text(1)?))
+            }
             None if !status.is_terminal() => {
                 format!("Status unavailable: no dated summary for this {status} issue.")
             }
             None => "Status unavailable: no persisted date for the current issue state.".into(),
         };
+        if let Some(progress) = progress {
+            fact.push_str(&format!(" · children: {progress}"));
+        }
         out.push((id, fact));
     }
     Ok(out)
@@ -197,38 +228,22 @@ async fn render_family_block(
         }
     }
 
-    let mut rows = match conn
-        .query(
-            "
-            SELECT p.key, i.number, i.title
-            FROM issues i
-            JOIN projects p ON p.id = i.project_id
-            WHERE i.parent_issue_id = ?1
-            ORDER BY i.number DESC
-            ",
-            params![issue_id],
-        )
-        .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return String::new(),
-    };
-    let mut children = Vec::new();
-    while let Ok(Some(row)) = rows.next().await {
-        let (Ok(project_key), Ok(number), Ok(title)) = (row.text(0), row.i64(1), row.text(2))
-        else {
-            continue;
-        };
-        children.push(format!(
-            "- [{}-{}]({}) {}",
-            project_key,
-            number,
-            build_issue_uri(&project_key, number as i32),
-            title
-        ));
-    }
-    if !children.is_empty() {
-        lines.push(format!("Children:\n{}", children.join("\n")));
+    if let Ok(children) = direct_children_conn(conn, &[issue_id.to_string()]).await {
+        if let Some(children) = children.get(issue_id) {
+            if let Some(progress) = child_progress(children) {
+                lines.push(format!("Children: {progress}"));
+                lines.extend(children.iter().map(|child| {
+                    format!(
+                        "- [{}-{}]({}) {} — {}",
+                        child.project_key,
+                        child.number,
+                        build_issue_uri(&child.project_key, child.number),
+                        child.title,
+                        child.status
+                    )
+                }));
+            }
+        }
     }
 
     if lines.is_empty() {

@@ -209,9 +209,26 @@ pub async fn confirm_gated_artifact_as(
     orch.notifier.artifact(&db, &artifact).await;
     crate::execution::gates::resume_gate::gate_changed(job_id);
     crate::execution::advancement::recompute_job(orch, job_id).map_err(ConfirmError::Failed)?;
-    Ok(Confirmed::Now {
-        version: artifact.version.into(),
-    })
+    let version = artifact.version.into();
+    match crate::execution::report_resolution::confirmed_report_waiting_on(
+        &db,
+        job_id,
+        &artifact.id,
+    )
+    .await
+    {
+        Ok(children) if !children.is_empty() => {
+            Ok(Confirmed::NowWaitingForChildren { version, children })
+        }
+        Ok(_) => Ok(Confirmed::Now { version }),
+        Err(error) => {
+            log::warn!(
+                "Could not read issue resolution waits after confirming {}: {error}",
+                artifact.id
+            );
+            Ok(Confirmed::Now { version })
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -410,6 +427,7 @@ pub(crate) async fn confirm_artifact(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirmed {
     Now { version: i64 },
+    NowWaitingForChildren { version: i64, children: Vec<String> },
     Already { at: i64 },
     Ungated,
 }

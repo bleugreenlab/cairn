@@ -398,6 +398,9 @@ pub async fn confirm_pending_report(
     let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id)
         .await
         .map_err(|error| failed(error.to_string()))?;
+    crate::issues::status::check_done_children(&db, issue_id)
+        .await
+        .map_err(|refusal| failed(refusal.to_string()))?;
     let Some(report) = pending_report(&db, issue_id).await.map_err(failed)? else {
         return Ok(None);
     };
@@ -520,6 +523,26 @@ async fn disposition(db: &LocalDb, execution_id: &str) -> Result<Disposition, St
     .map_err(|error| error.to_string())
 }
 
+pub(crate) async fn confirmed_report_waiting_on(
+    db: &LocalDb,
+    job_id: &str,
+    artifact_id: &str,
+) -> Result<Vec<String>, String> {
+    let issue_id = db
+        .query_opt_text(
+            "SELECT e.issue_id
+             FROM jobs j JOIN executions e ON e.id = j.execution_id
+             WHERE j.id = ?1 AND e.report_resolution_artifact_id = ?2",
+            params![job_id, artifact_id],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    match issue_id {
+        Some(issue_id) => crate::issues::status::unresolved_direct_children(db, &issue_id).await,
+        None => Ok(Vec::new()),
+    }
+}
+
 pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
     let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
@@ -539,17 +562,22 @@ pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String
         Disposition::Nothing | Disposition::Wait => Ok(()),
         Disposition::Clear => clear_intent(&db, execution_id).await,
         Disposition::Resolve(issue_id, confirmed_at_ms) => {
-            crate::issues::status::resolve_status_held_requested_at(
+            use crate::issues::status::{
+                resolve_status_held_requested_at, ResolutionActor, ResolutionRefusal,
+            };
+            match resolve_status_held_requested_at(
                 orch,
                 &issue_id,
                 "done",
-                crate::issues::status::ResolutionActor::System,
+                ResolutionActor::System,
                 &guard,
                 confirmed_at_ms,
             )
             .await
-            .map(|_| ())
-            .map_err(|refusal| refusal.to_string())
+            {
+                Ok(_) | Err(ResolutionRefusal::UnresolvedChildren(_)) => Ok(()),
+                Err(refusal) => Err(refusal.to_string()),
+            }
         }
     }
 }

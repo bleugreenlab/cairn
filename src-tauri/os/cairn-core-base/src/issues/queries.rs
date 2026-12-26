@@ -2,6 +2,7 @@ use super::authorship::decode_issue_authorship;
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::{error::CairnError, turso::params};
 use cairn_domain::{Issue, IssueAttention, IssueProgress, IssueStatus};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub const ISSUE_COLUMNS: &str = "id, project_id, number, title, description, status, progress,
@@ -19,6 +20,50 @@ pub fn ids_list_sql(n: usize) -> String {
         "SELECT {LIST_COLUMNS} FROM issues WHERE +project_id = ? AND id IN ({})",
         cairn_db::sql::placeholders(n)
     )
+}
+
+pub struct DirectChildIssue {
+    pub project_key: String,
+    pub number: i32,
+    pub title: String,
+    pub status: IssueStatus,
+}
+
+pub async fn direct_children_conn(
+    conn: &crate::storage::TrackedConnection,
+    parent_ids: &[String],
+) -> DbResult<BTreeMap<String, Vec<DirectChildIssue>>> {
+    let mut children = BTreeMap::<String, Vec<DirectChildIssue>>::new();
+    if parent_ids.is_empty() {
+        return Ok(children);
+    }
+    let ids = serde_json::to_string(parent_ids)
+        .map_err(|error| cairn_db::storage::DbError::Row(error.to_string()))?;
+    let mut rows = conn
+        .query(
+            "SELECT i.parent_issue_id, p.key, i.number, i.title, i.status
+             FROM json_each(?1) ids
+             CROSS JOIN issues i INDEXED BY idx_issues_parent_id ON i.parent_issue_id = ids.value
+             CROSS JOIN projects p ON p.id = i.project_id
+             ORDER BY i.number DESC, p.key",
+            params![ids],
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        children
+            .entry(row.text(0)?)
+            .or_default()
+            .push(DirectChildIssue {
+                project_key: row.text(1)?,
+                number: row.i64(2)? as i32,
+                title: row.text(3)?,
+                status: row
+                    .text(4)?
+                    .parse()
+                    .map_err(cairn_db::storage::DbError::Row)?,
+            });
+    }
+    Ok(children)
 }
 
 pub async fn issue_project_conn(

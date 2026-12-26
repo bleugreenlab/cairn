@@ -526,6 +526,10 @@ pub(super) async fn dispatch(
                         cairn_core::internal::execution::checkpoints::Confirmed::Now { version } => {
                             format!("Confirmed {node_id}/{artifact_label} v{version}; gate resolved")
                         }
+                        cairn_core::internal::execution::checkpoints::Confirmed::NowWaitingForChildren { version, children } => format!(
+                            "Confirmed {node_id}/{artifact_label} v{version}; the issue is waiting for these direct child issues to resolve:\n  {}",
+                            children.join("\n  ")
+                        ),
                         cairn_core::internal::execution::checkpoints::Confirmed::Already { at } => format!(
                             "Artifact {node_id}/{artifact_label} was already confirmed{}; nothing changed",
                             chrono::DateTime::from_timestamp(at, 0)

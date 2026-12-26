@@ -4,6 +4,71 @@ use cairn_core::issues::status::*;
 use cairn_core::transitions::Resolution;
 use cairn_core_base::storage::RowExt;
 
+#[tokio::test]
+async fn done_requires_finished_direct_children_but_closed_does_not() {
+    let orch = orch_with_queued_job().await;
+    let db = &orch.db.local;
+    db.execute_script(
+        "INSERT INTO issues(id, project_id, number, title, status, progress, attention, parent_issue_id, created_at, updated_at)
+         VALUES('child-1', 'p-1', 2, 'Queued slice', 'backlog', 'backlog', 'none', 'issue-1', 1, 1),
+               ('child-2', 'p-1', 3, 'Failed slice', 'failed', 'failed', 'none', 'issue-1', 1, 1),
+               ('child-3', 'p-1', 4, 'Merged slice', 'merged', 'merged', 'none', 'issue-1', 1, 1),
+               ('grandchild', 'p-1', 5, 'Open grandchild', 'backlog', 'backlog', 'none', 'child-3', 1, 1);",
+    )
+    .await
+    .unwrap();
+    let status = |id: &'static str| async move {
+        db.query_opt_text("SELECT status FROM issues WHERE id = ?1", (id,))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let refusal = update_status(&orch, "issue-1", "done", ResolutionActor::Agent)
+        .await
+        .expect_err("open direct children must block done")
+        .to_string();
+    for expected in [
+        "cairn://p/proj/2",
+        "Queued slice",
+        "cairn://p/proj/3",
+        "Failed slice",
+    ] {
+        assert!(refusal.contains(expected), "{refusal}");
+    }
+    for excluded in ["Merged slice", "Open grandchild"] {
+        assert!(!refusal.contains(excluded), "{refusal}");
+    }
+    assert_eq!(status("issue-1").await, "active");
+    assert_eq!(
+        db.query_opt_text("SELECT status FROM jobs WHERE id = 'job-queued'", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("pending")
+    );
+
+    update_status(&orch, "issue-1", "closed", ResolutionActor::Agent)
+        .await
+        .unwrap();
+    assert_eq!(status("issue-1").await, "closed");
+    assert_eq!(status("child-1").await, "backlog");
+    update_status(&orch, "issue-1", "backlog", ResolutionActor::Agent)
+        .await
+        .unwrap();
+
+    for (id, resolution) in [("child-1", "closed"), ("child-2", "done")] {
+        update_status(&orch, id, resolution, ResolutionActor::Agent)
+            .await
+            .unwrap();
+    }
+    update_status(&orch, "issue-1", "done", ResolutionActor::Agent)
+        .await
+        .expect("all direct children are finished, regardless of grandchildren");
+    assert_eq!(status("issue-1").await, "done");
+    assert_eq!(status("grandchild").await, "backlog");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn racing_duplicate_closures_refuse_the_loser_before_stopping_its_work() {
     let orch = orch_with_queued_job().await;
