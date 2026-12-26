@@ -721,6 +721,36 @@ impl PlacementPolicy for ObserveHolds {
     }
 }
 #[test]
+fn replay_installs_an_aged_interactive_headroom_hold() {
+    let mut corpus = fixture();
+    let machine = &mut corpus.machines[0];
+    machine.cores = 16;
+    machine.concurrency_limit = 16;
+    machine.compile_slots = 2;
+
+    let trace = &mut corpus.traces[0];
+    let mut blocker = trace.arrivals.remove(0);
+    blocker.reservation.memory_bytes = 20 << 30;
+    trace.initial_running.push(InitialRunning {
+        machine: machine.id.clone(),
+        arrival: blocker,
+        remaining_ms: 1_000_000,
+    });
+    let waiting = &mut trace.arrivals[0];
+    waiting.priority = CellPriority::AgentInteractive;
+    waiting.work_class = PlacementWorkClass::AgentSessions;
+    waiting.reservation.memory_bytes = 20 << 30;
+    waiting.horizon_ms = 6 * 60 * 60_000;
+    waiting.reserve_from_ms = 15 * 60_000;
+
+    let model = ServiceModel::build(&corpus);
+    let run = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.0).unwrap();
+    assert!(run.violations.is_empty(), "{:?}", run.violations);
+    assert_eq!(run.headroom_holds_installed, 1);
+    assert!(run.entries.iter().all(|entry| entry.completed));
+}
+
+#[test]
 fn executor_hold_is_installed_after_delivery_and_survives_refusal_until_reoffer() {
     let mut corpus = fixture();
     for entry in &mut corpus.traces[0].arrivals {

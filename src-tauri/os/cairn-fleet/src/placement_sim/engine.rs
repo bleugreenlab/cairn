@@ -1143,8 +1143,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
                 }
                 // WHY: mirrors the runner's placement_for, which attaches headroom only for
                 // authorized offers.
-                if (!pending.need.interactive || (pending.need.compile && room.slots.slots == 1))
-                    && self.now < self.entries[&id].horizon_ms
+                if self.now < self.entries[&id].horizon_ms
                     && pending
                         .assignment
                         .authorized_from_unix_ms

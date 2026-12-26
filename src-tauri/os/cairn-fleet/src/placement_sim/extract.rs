@@ -1032,9 +1032,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             ),
             waiting_since_ms: waiting_since,
             horizon_ms: first.horizon,
-            reserve_from_ms: if score.priority == CellPriority::AgentInteractive {
-                first.horizon
-            } else if first_v3_journal_at_ms.is_none() && score.standing {
+            reserve_from_ms: if first_v3_journal_at_ms.is_none() && score.standing {
                 first.at
             } else {
                 super::super::queue::HeadroomPlan::new(waiting_since).reserve_from_unix_ms
@@ -2381,11 +2379,17 @@ mod tests {
                       score: Json| {
             let constraints = constraints.to_string();
             let db = &db;
+            let horizon = at
+                + if entry == "heldout" {
+                    6 * 60 * 60_000
+                } else {
+                    60_000
+                };
             async move {
                 db.execute(
                     "INSERT INTO execution_queue(event_id,entry_id,sequence,runner_incarnation,request_id,attempt_id,project_id,state,executor_id,generation,constraints_json,scoring_json,horizon_unix_ms,created_at)
                      VALUES(?1,?2,?3,'inc',?2,'attempt','p',?4,'secret-host',7,?5,?6,?7,?8)",
-                    cairn_db::turso::params![format!("{entry}-{sequence}"),entry,sequence,state,constraints,score.to_string(),(at + 60_000) as i64,at as i64],
+                    cairn_db::turso::params![format!("{entry}-{sequence}"),entry,sequence,state,constraints,score.to_string(),horizon as i64,at as i64],
                 ).await.unwrap();
             }
         };
@@ -2400,6 +2404,9 @@ mod tests {
         }
         for (entry, start) in [("tuning", epoch), ("heldout", epoch + 9_000_000)] {
             let mut score = original.clone();
+            if entry == "heldout" {
+                score["priority"] = json!("agentInteractive");
+            }
             score["placement_replay_schema_version"] = json!(3);
             score["peer_protocol_basis"] = json!(EXECUTOR_PROTOCOL_VERSION);
             score["waitingSinceUnixMs"] = json!(if entry == "tuning" {
@@ -2495,6 +2502,11 @@ mod tests {
             };
             assert!(arrival.queued_at_unix_ms >= epoch);
             assert_eq!(arrival.waiting_since_ms, 0);
+            if corpus.header.split == Split::Heldout {
+                assert_eq!(arrival.priority, CellPriority::AgentInteractive);
+                assert_eq!(arrival.horizon_ms - arrival.at_ms, 6 * 60 * 60_000);
+                assert_eq!(arrival.reserve_from_ms, 15 * 60_000);
+            }
             assert_eq!(
                 arrival.at_ms,
                 if corpus.header.split == Split::Heldout {

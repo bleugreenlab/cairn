@@ -258,7 +258,16 @@ impl<H> FleetRuntime<H> {
         placing: &mut PlacementState<H>,
         act: impl FnOnce(&mut Dispatcher, Admit<'_>, u64) -> Effects,
     ) -> Vec<String> {
-        let now = unix_time_ms();
+        self.dispatch_locked_at(connections, placing, unix_time_ms(), act)
+    }
+
+    fn dispatch_locked_at(
+        &self,
+        connections: &HashMap<String, ExecutorConnectionState>,
+        placing: &mut PlacementState<H>,
+        now: u64,
+        act: impl FnOnce(&mut Dispatcher, Admit<'_>, u64) -> Effects,
+    ) -> Vec<String> {
         self.refresh_shared_host_budgets(connections, &mut placing.core, now);
         let mut room_refusals = Vec::new();
         let mut refused_on = Vec::new();
@@ -1292,6 +1301,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
         self.supervise("placement deadline", move |fleet| async move {
             fleet
                 .run_placing_deadlines(
+                    unix_time_ms,
                     || fleet.shared_memory_history_tick(after_snapshot),
                     |rooms| fleet.note_dispatch_room_refusals(rooms),
                 )
@@ -1531,7 +1541,12 @@ impl<H: Send + 'static> FleetRuntime<H> {
 }
 
 impl<H> FleetRuntime<H> {
-    async fn run_placing_deadlines(&self, tick: impl Fn(), refused: impl Fn(Vec<String>)) {
+    async fn run_placing_deadlines(
+        &self,
+        clock: impl Fn() -> u64,
+        tick: impl Fn(),
+        refused: impl Fn(Vec<String>),
+    ) {
         use std::time::Duration;
         let mut shared_history = tokio::time::interval(Duration::from_secs(5));
         shared_history.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1540,8 +1555,7 @@ impl<H> FleetRuntime<H> {
             let deadline = async {
                 match next {
                     Some(at) => {
-                        tokio::time::sleep(Duration::from_millis(at.saturating_sub(unix_time_ms())))
-                            .await
+                        tokio::time::sleep(Duration::from_millis(at.saturating_sub(clock()))).await
                     }
                     None => std::future::pending().await,
                 }
@@ -1555,7 +1569,7 @@ impl<H> FleetRuntime<H> {
                     if self.test_admission_open.load(std::sync::atomic::Ordering::Relaxed) && std::mem::take(&mut self.lock_placing().panic_at_deadline) {
                         panic!("injected into the placement deadline task");
                     }
-                    self.expire_placing(unix_time_ms(), &refused);
+                    self.expire_placing(clock(), &refused);
                 }
             }
         }
@@ -1608,11 +1622,12 @@ impl<H> FleetRuntime<H> {
                 .collect();
                 placing.expiring.insert(entry_id, rejected);
             }
-            refused(
-                self.dispatch_locked(&connections, &mut placing, |core, mut admit, _| {
-                    core.deadline_reached(now, &mut admit)
-                }),
-            );
+            refused(self.dispatch_locked_at(
+                &connections,
+                &mut placing,
+                now,
+                |core, mut admit, now| core.deadline_reached(now, &mut admit),
+            ));
             placing.expiring.clear();
             return;
         }
@@ -1783,7 +1798,6 @@ struct PlacementJoin<'a> {
     pub hosted_work: Option<crate::candidate::HostedWork>,
     pub queued_at: u64,
     pub sequence: u64,
-    pub planned_reserve_from: u64,
     pub now: u64,
 }
 
@@ -1819,10 +1833,13 @@ impl<H> FleetRuntime<H> {
             hosted_work,
             queued_at,
             sequence,
-            planned_reserve_from,
             now,
         } = join;
         let horizon = request.wait_horizon_unix_ms;
+        let planned_reserve_from = self
+            .queue
+            .headroom_plan(entry_id, now)
+            .map_or(horizon, |plan| plan.reserve_from_unix_ms);
         let pinned_interactive_compile =
             pinned_interactive_compile(request, |name| self.executor_ids_named(name));
         let connections = self.connections.lock();
@@ -3605,7 +3622,6 @@ impl<H> FleetRuntime<H> {
         host: &impl PlacementJoinHost,
     ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Delivery>, CellOutcome> {
         host.ensure_placing_task();
-        let now = unix_time_ms();
         let cancelled = || CellOutcome::Cancelled {
             request_id: request.request_id.clone(),
             attempt_id: request.attempt_id.clone(),
@@ -3622,14 +3638,6 @@ impl<H> FleetRuntime<H> {
                 )
             })
             .ok_or_else(cancelled)?;
-        let horizon = request.wait_horizon_unix_ms;
-        let planned_reserve_from = if interactive {
-            horizon
-        } else {
-            self.queue
-                .headroom_plan(entry_id, now)
-                .map_or(horizon, |plan| plan.reserve_from_unix_ms)
-        };
         let identity = (request.request_id.clone(), request.attempt_id.clone());
         loop {
             let figured = self
@@ -3670,7 +3678,6 @@ impl<H> FleetRuntime<H> {
                     hosted_work: hosted_work.clone(),
                     queued_at,
                     sequence,
-                    planned_reserve_from,
                     now,
                 },
                 || host.seat_snapshot(&identity),
@@ -3683,7 +3690,7 @@ impl<H> FleetRuntime<H> {
                     ) {
                         return Err(cancelled());
                     }
-                    if unix_time_ms() >= horizon {
+                    if unix_time_ms() >= request.wait_horizon_unix_ms {
                         return Err(self.refuse_at_horizon(
                             request,
                             Some(entry_id),
@@ -4306,6 +4313,204 @@ mod tests {
         assert_eq!(note.describe(), sentence);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_pinned_interactive_batch_requests_headroom_on_its_deadline_without_a_room_update() {
+        use crate::dispatcher::tests::{need, room};
+        use cairn_common::executor_protocol::{HeadroomRoomHold, StatedReservation};
+        use cairn_common::pipe_health::PipeFloorWork;
+        use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::time::{sleep, timeout, Instant};
+
+        const GIB: u64 = 1 << 30;
+        const WAIT_MS: u64 = 15 * 60_000;
+        let start = Instant::now();
+        let now = unix_time_ms();
+        let pool = Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
+        let machine = "memory-host";
+        pool.connections
+            .lock()
+            .extend([crate::testing::fleet_entry_at(
+                machine,
+                "linux",
+                0,
+                &[],
+                now,
+            )]);
+        let mut busy = room(16, 128);
+        assert_eq!(busy.slots.slots, 2);
+        busy.memory.as_mut().unwrap().owed_bytes = 65 * GIB;
+        let mut yes = |_: &str, _: &str| true;
+        {
+            let mut placing = pool.lock_placing();
+            placing.core.attach(machine, 1);
+            placing
+                .core
+                .set_room(machine, 1, 1, busy.clone(), now, &mut yes);
+        }
+
+        let mut request = targeted_request("linux");
+        request.pinned_executor_id = Some(machine.into());
+        request.priority = CellPriority::AgentInteractive;
+        request.waiting_since_unix_ms = now;
+        request.timeout_ms = 6 * 60 * 60_000;
+        request.wait_horizon_unix_ms = now + request.timeout_ms;
+        request.resource_reservation.memory_bytes = 78 * GIB;
+        request.resource_reservation.stated = Some(StatedReservation {
+            floor_bytes: Some(78 * GIB),
+            exclusive: false,
+        });
+        let (entry_id, _outcome) = pool
+            .queue
+            .enqueue(
+                queue::NewEntry {
+                    request: request.clone(),
+                    admission_kind: CellAdmissionKind::Command,
+                    interactive: true,
+                    execution_residency: None,
+                    hosted_work: None,
+                    seat: crate::seat::Seat::Ordinary,
+                },
+                now,
+            )
+            .unwrap();
+        let senior = Need::of(
+            &request.resource_reservation,
+            request.command_class,
+            CellAdmissionKind::Command,
+            true,
+            PipeFloorWork::Process,
+            false,
+            None,
+            busy.slots,
+        );
+        let candidate = |need| Candidate {
+            need,
+            warm: false,
+            preference: Default::default(),
+            key: Default::default(),
+            away: false,
+            idle_fallback: Default::default(),
+            hosted: None,
+        };
+        let seen = {
+            let connections = pool.connections.lock();
+            let placing = pool.lock_placing();
+            epoch(&connections, &placing.facts, machine).unwrap()
+        };
+        let JoinedPlacement::Joined(mut deliveries) = pool.join_figured(
+            PlacementJoin {
+                entry_id: &entry_id,
+                request: &request,
+                plan: None,
+                figured: Figured {
+                    memory_charges: Default::default(),
+                    restart_dependent: false,
+                    restart: None,
+                    candidates: [(machine.into(), candidate(senior.clone()))].into(),
+                    resolved: HashMap::new(),
+                    excluded: Vec::new(),
+                    away: Vec::new(),
+                    seen: [(machine.into(), seen)].into(),
+                },
+                refusal: None,
+                stamp: None,
+                interactive: true,
+                execution_residency: None,
+                hosted_work: None,
+                queued_at: now,
+                sequence: 0,
+                now,
+            },
+            || crate::seat::Seat::Ordinary.into(),
+            |_| {},
+        ) else {
+            panic!("the interactive batch should join");
+        };
+        assert!(deliveries.try_recv().is_err());
+
+        let actor = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move {
+                let clock = || now + start.elapsed().as_millis() as u64;
+                pool.run_placing_deadlines(
+                    clock,
+                    || {
+                        pool.connections
+                            .lock()
+                            .get_mut(machine)
+                            .unwrap()
+                            .last_progress_unix_ms = clock();
+                    },
+                    |_| {},
+                )
+                .await;
+            })
+        };
+        sleep(Duration::from_millis(WAIT_MS - 1)).await;
+        assert!(deliveries.try_recv().is_err(), "must not hold room early");
+        assert_eq!(
+            pool.lock_placing().core.next_deadline(),
+            Some(now + WAIT_MS)
+        );
+        let Some(Delivery::Assigned(assignment)) =
+            timeout(Duration::from_millis(20), deliveries.recv())
+                .await
+                .expect("reservation deadline must wake placement")
+        else {
+            panic!("expected a headroom assignment");
+        };
+        assert!(assignment.reserve);
+        assert_eq!(assignment.executor_id, machine);
+        assert_eq!(assignment.authorized_from_unix_ms, Some(now + WAIT_MS));
+        actor.abort();
+
+        let mut placing = pool.lock_placing();
+        let core = &mut placing.core;
+        let at = now + WAIT_MS;
+        core.decline(&entry_id, machine, 1, at, &mut yes);
+        let junior = need(1, 4);
+        assert!(cairn_common::executor_protocol::fits(&busy, &junior).is_ok());
+        busy.charge(&senior);
+        busy.holds.push(HeadroomRoomHold {
+            entry_id: entry_id.clone(),
+            request_id: request.request_id,
+            memory_bytes: senior.memory_bytes,
+            cores: senior.cores,
+            disk_bytes: senior.disk_bytes,
+            protected: true,
+        });
+        core.set_room(machine, 1, 2, busy.clone(), at, &mut yes);
+        assert_eq!(core.reserved_on(&entry_id), Some(machine));
+        let latecomer = core.enqueue(
+            crate::dispatcher::Waiting {
+                entry_id: "late-check".into(),
+                seat: crate::seat::Seat::Ordinary,
+                priority: CellPriority::ReviewCheck,
+                queued_at_unix_ms: at + 1,
+                sequence: 1,
+                horizon_unix_ms: at + 60_000,
+                reserve_from_unix_ms: at + 60_000,
+                pinned_interactive_compile: None,
+                candidates: [(machine.into(), candidate(junior))].into(),
+                warm_home: None,
+                may_spill: false,
+            },
+            at + 1,
+            &mut yes,
+        );
+        assert!(
+            latecomer.assigned.is_empty(),
+            "the protected hold blocks backfill that would consume it"
+        );
+        busy.memory.as_mut().unwrap().owed_bytes = 48 * GIB + senior.memory_bytes;
+        let opening = core.set_room(machine, 1, 3, busy, at + 2, &mut yes);
+        assert_eq!(opening.assigned.len(), 1);
+        assert_eq!(opening.assigned[0].entry_id, entry_id);
+        assert!(!opening.assigned[0].reserve);
+    }
+
     #[test]
     fn preview_shaped_request_requires_a_binding_compile_pin() {
         let request: CellRequest = serde_json::from_value(serde_json::json!({
@@ -4371,7 +4576,6 @@ mod tests {
                     hosted_work: None,
                     queued_at: now,
                     sequence: 0,
-                    planned_reserve_from: request.wait_horizon_unix_ms,
                     now,
                 },
                 || crate::seat::Seat::Ordinary.into(),

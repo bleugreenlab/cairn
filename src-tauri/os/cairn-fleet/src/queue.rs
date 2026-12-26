@@ -870,8 +870,7 @@ impl ExecutionQueue {
 
     pub fn headroom_plan(&self, id: &str, now_unix_ms: u64) -> Option<HeadroomPlan> {
         self.with_entry(id, |entry| {
-            (!entry.interactive
-                && !matches!(entry.state, EntryState::Claimed { .. })
+            (!matches!(entry.state, EntryState::Claimed { .. })
                 && now_unix_ms < entry.horizon_unix_ms
                 && entry
                     .waiter
@@ -2767,7 +2766,7 @@ pub mod tests {
     }
 
     #[test]
-    fn aging_entitlement_excludes_interactive_expired_and_withdrawn_requests() {
+    fn headroom_plans_include_interactive_but_exclude_expired_and_withdrawn_requests() {
         let queue = ExecutionQueue::default();
         let (id, waiter) = enqueue(&queue, "senior", PlacementMobility::SpillEligible);
         assert!(queue.headroom_plan(&id, 2).is_some());
@@ -2784,7 +2783,13 @@ pub mod tests {
             .get_mut(&interactive)
             .unwrap()
             .interactive = true;
-        assert!(queue.headroom_plan(&interactive, 2).is_none());
+        assert_eq!(
+            queue
+                .headroom_plan(&interactive, 2)
+                .unwrap()
+                .reserve_from_unix_ms,
+            1 + 15 * 60_000
+        );
     }
 
     pub fn request(request_id: &str, mobility: PlacementMobility) -> CellRequest {

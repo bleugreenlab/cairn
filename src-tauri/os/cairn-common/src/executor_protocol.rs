@@ -12058,6 +12058,12 @@ pub struct LearnedResourceEstimate {
 /// only for tests or the test-utils feature. Every request and result is built by
 /// the same code, so an older executor receives the frames it always did.
 ///
+/// Aged interactive offers can carry the existing headroom authorization. Older
+/// executors still evaluate the offer for immediate admission, but may decline
+/// without reporting a hold. The runner treats authorization as permission, not
+/// as evidence that a hold exists. New executors still require authorization, so
+/// offers without it from older runners do not install new holds.
+///
 /// An executor keeps a scratch file's hash only once the file's timestamps can no
 /// longer be repeated. The rule and its cache file stay on that machine, and the
 /// manifests, digests and uploads it sends keep their form. An older executor may
