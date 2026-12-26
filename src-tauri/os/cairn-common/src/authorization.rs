@@ -69,6 +69,11 @@ pub enum AuthorityPlace {
     Resource {
         canonical_uri: String,
     },
+    ThreadDbRows {
+        project_id: String,
+        thread_id: String,
+        table: String,
+    },
     ExecutionQueue {
         workspace_id: String,
     },
@@ -128,6 +133,17 @@ impl AuthorityScope {
         Self { place, action }
     }
 
+    pub fn thread_db_rows(project_id: &str, thread_id: &str, table: &str) -> Self {
+        Self::new(
+            AuthorityPlace::ThreadDbRows {
+                project_id: project_id.to_string(),
+                thread_id: thread_id.to_string(),
+                table: table.to_ascii_lowercase(),
+            },
+            AuthorityAction::Write,
+        )
+    }
+
     pub fn shorthand(&self) -> String {
         let place = match &self.place {
             AuthorityPlace::Workspace { workspace_id } => {
@@ -178,6 +194,16 @@ impl AuthorityScope {
             AuthorityPlace::Resource { canonical_uri } => {
                 format!("resource/{}", shorthand_segment(canonical_uri))
             }
+            AuthorityPlace::ThreadDbRows {
+                project_id,
+                thread_id,
+                table,
+            } => format!(
+                "project/{}/thread/{}/db/{}/rows",
+                shorthand_segment(project_id),
+                shorthand_segment(thread_id),
+                shorthand_segment(table)
+            ),
             AuthorityPlace::ExecutionQueue { workspace_id } => {
                 format!("workspace/{}/queue", shorthand_segment(workspace_id))
             }
@@ -251,6 +277,7 @@ impl AuthorityScope {
             AuthorityPlace::ExternalAccount { .. } => "external_account",
             AuthorityPlace::HostPath { .. } => "host_path",
             AuthorityPlace::Resource { .. } => "resource",
+            AuthorityPlace::ThreadDbRows { .. } => "thread_db_rows",
             AuthorityPlace::ExecutionQueue { .. } => "execution_queue",
             AuthorityPlace::BranchCatchUp { .. } => "branch_catch_up",
             AuthorityPlace::Messages { .. } => "messages",
@@ -860,6 +887,7 @@ impl AuthorityRequest {
         matches!(
             (&self.scope.place, self.scope.action),
             (AuthorityPlace::Executor { .. }, AuthorityAction::Lease)
+                | (AuthorityPlace::ThreadDbRows { .. }, AuthorityAction::Write)
         ) || self.bucket_place().is_some()
     }
 
@@ -1292,6 +1320,26 @@ impl AuthorityConstraintSet {
             })
         {
             return false;
+        }
+        if let AuthorityPlace::ThreadDbRows {
+            project_id,
+            thread_id,
+            ..
+        } = &request.scope.place
+        {
+            if request.scope.action != AuthorityAction::Write
+                || request.mutation.is_none()
+                || !matches!(
+                    self.holder(),
+                    Some(crate::standing_grant::GrantHolder::Issue {
+                        project_id: holder_project,
+                        under_thread: Some(holder_thread),
+                        ..
+                    }) if holder_project == project_id && holder_thread == thread_id
+                )
+            {
+                return false;
+            }
         }
         if let Some(place) = request.bucket_place() {
             let asker_in_project = request

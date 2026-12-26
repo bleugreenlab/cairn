@@ -114,6 +114,10 @@ pub fn classify(scope: &AuthorityScope, owned_by_actor: bool) -> AuthorityPolicy
             AuthorityPolicy::Forbidden(AuthorityReason::SecretSlotUse)
         }
 
+        (AuthorityPlace::ThreadDbRows { .. }, _) => {
+            AuthorityPolicy::Forbidden(AuthorityReason::StructurallyInvalid)
+        }
+
         _ => AuthorityPolicy::Direct,
     }
 }

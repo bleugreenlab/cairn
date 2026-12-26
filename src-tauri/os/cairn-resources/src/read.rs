@@ -884,9 +884,18 @@ async fn thread_db_grant_overview(
     let thread_id = super::threads::resolve_thread_id(&routed, project, home)
         .await?
         .ok_or_else(|| format!("Thread '{}' not found in {project}", home.path()))?;
-    let grants = cairn_core::threads::db_grants::live_on_thread(&routed, &thread_id)
+    let project_id = routed
+        .query_one(
+            "SELECT project_id FROM threads WHERE id = ?1",
+            (thread_id.clone(),),
+            |row| Ok(row.get::<String>(0)?),
+        )
         .await
         .map_err(|error| error.to_string())?;
+    let grants =
+        cairn_core::threads::db_grants::live_on_thread(&orch.db.local, &project_id, &thread_id)
+            .await
+            .map_err(|error| error.to_string())?;
     thread_db_grant_documents(store, grants)
         .await
         .map_err(|error| error.to_string())
@@ -915,10 +924,11 @@ async fn thread_db_grant_documents(
                 let missing = rows.next().await?.is_none();
                 tables.push(serde_json::json!({"name": table, "missing": missing}));
             }
+            let ids = serde_json::json!(grant.table_grant_ids.values().collect::<Vec<_>>()).to_string();
             let mut rows = scope.query(
                 conn,
-                "SELECT count(*), (SELECT node FROM _cairn_grant_writes WHERE grant_id = ?1 ORDER BY id DESC LIMIT 1) FROM _cairn_grant_writes WHERE grant_id = ?1",
-                (grant.id.clone(),),
+                "SELECT count(*) OVER (), node FROM _cairn_grant_writes WHERE grant_id IN (SELECT value FROM json_each(?1)) ORDER BY id DESC LIMIT 1",
+                (ids,),
             ).await?;
             let (count, last_writer) = match rows.next().await? {
                 Some(row) => (row.get::<i64>(0)?, row.get::<Option<String>>(1)?),
@@ -5893,6 +5903,11 @@ mod tests {
             issue_id: "issue".into(),
             issue_uri: "cairn://p/test/42".into(),
             tables: vec!["NOTES".into(), "dropped".into()],
+            table_grant_ids: [
+                ("notes".into(), "g".into()),
+                ("dropped".into(), "g2".into()),
+            ]
+            .into(),
             granted_by: "operator".into(),
             granted_at: 1_700_000_000,
         };

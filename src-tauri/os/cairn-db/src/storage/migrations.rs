@@ -5758,6 +5758,70 @@ mod rebuild_migration_tests {
     }
 
     #[tokio::test]
+    async fn drop_thread_db_grants_discards_legacy_rows_without_changing_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("thread-db-grants.turso.db"))
+            .await
+            .unwrap();
+        let mut migrations = TURSO_MIGRATIONS.iter().copied();
+        let mut before = Vec::new();
+        let target = loop {
+            let migration = migrations
+                .next()
+                .expect("drop_thread_db_grants is in the lineage");
+            if migration.name() == "drop_thread_db_grants" {
+                break migration;
+            }
+            before.push(migration);
+        };
+        MigrationRunner::new(before).run(&db).await.unwrap();
+        db.execute_script(
+            r#"INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+                 VALUES('p','default','P','p','/tmp/p',1,1);
+               INSERT INTO threads(id, project_id, name, created_at, updated_at)
+                 VALUES('t','p','owner',1,1);
+               INSERT INTO issues(id, project_id, number, title, parent_thread_id, created_at, updated_at)
+                 VALUES('i','p',1,'Child','t',1,1);
+               INSERT INTO thread_db_grants(id, project_id, thread_id, issue_id, tables_json, granted_by, granted_at, revoked_at)
+                 VALUES('legacy-live','p','t','i','["journal"]','t',1,NULL),
+                       ('legacy-revoked','p','t','i','["journal"]','t',1,2);
+               INSERT INTO authority_grants(id, scope_key, place_kind, action, scope_json,
+                   constraints_json, principal_json, audience_json, workspace_id, lifetime_kind,
+                   provenance_json, created_at, label)
+                 VALUES('existing','k','settings','write','{}','{}','{}','{}','default','standing','{}',1,'Existing grant');"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM thread_db_grants").await, 2);
+        let authority = "SELECT COUNT(*) FROM authority_grants
+                          WHERE id = 'existing' AND scope_key = 'k' AND place_kind = 'settings'
+                            AND action = 'write' AND scope_json = '{}' AND constraints_json = '{}'
+                            AND principal_json = '{}' AND audience_json = '{}'
+                            AND workspace_id = 'default' AND lifetime_kind = 'standing'
+                            AND lifetime_anchor IS NULL AND provenance_json = '{}' AND created_at = 1
+                            AND expires_at IS NULL AND consumed_at IS NULL AND revoked_at IS NULL
+                            AND revoked_by IS NULL AND label = 'Existing grant'
+                            AND actor_principal_json IS NULL AND appearance_snapshot_json IS NULL
+                            AND holder_key IS NULL AND widening_json IS NULL AND issuer_thread_id IS NULL
+                            AND lapsed_at IS NULL AND ended_reason IS NULL
+                            AND ended_by_principal_json IS NULL AND ended_by_appearance_json IS NULL";
+        assert_eq!(count(&db, authority).await, 1);
+
+        MigrationRunner::new(vec![target]).run(&db).await.unwrap();
+
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM sqlite_schema WHERE tbl_name = 'thread_db_grants'"
+            )
+            .await,
+            0
+        );
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM authority_grants").await, 1);
+        assert_eq!(count(&db, authority).await, 1);
+    }
+
+    #[tokio::test]
     async fn child_threads_rebuild_keeps_threads_and_their_referencing_rows() {
         let temp = tempfile::tempdir().unwrap();
         let db = LocalDb::open_unsynced_for_test(temp.path().join("child-threads.turso.db"))

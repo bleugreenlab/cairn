@@ -1,7 +1,20 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use cairn_common::authorization::{
+    AuthorityGrant, AuthorityMutation, AuthorityPlace, AuthorityRequest, AuthorityScope,
+};
+use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
+use cairn_common::standing_grant::{issue_holder_key, GrantHolder, HolderFacts};
+use cairn_db::storage::authority::{self as store, GrantEndReason, GrantEnding, GrantSelector};
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 use serde::Serialize;
 
+use crate::authorization::holder::{holder_facts_conn, issue_facts_conn};
+use crate::authorization::revoke::describe_principal;
+use crate::authorization::thread_delegation::{
+    holder_context, matches_standing, prepare_thread_db_grant, validate_child_conn,
+};
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -11,226 +24,430 @@ pub struct DbGrant {
     pub issue_id: String,
     pub issue_uri: String,
     pub tables: Vec<String>,
+    pub table_grant_ids: BTreeMap<String, String>,
     pub granted_by: String,
     pub granted_at: i64,
 }
 
-const LIVE: &str = concat!(
-    "SELECT g.id, g.thread_id, g.issue_id, p.key, i.number,
-    g.tables_json, g.granted_by, g.granted_at
-    FROM thread_db_grants g JOIN issues i ON i.id = g.issue_id
-    JOIN projects p ON p.id = g.project_id
-    WHERE g.revoked_at IS NULL AND g.lapsed_at IS NULL
-      AND i.status NOT IN (",
-    cairn_db::resolved_issue_statuses_sql!(),
-    ")"
-);
-
-fn from_row(row: &cairn_db::turso::Row) -> DbResult<DbGrant> {
-    Ok(DbGrant {
-        id: row.text(0)?,
-        thread_id: row.text(1)?,
-        issue_id: row.text(2)?,
-        issue_uri: cairn_uri::build_issue_uri(&row.text(3)?, row.get::<i32>(4)?),
-        tables: serde_json::from_str(&row.text(5)?)
-            .map_err(|error| DbError::Row(error.to_string()))?,
-        granted_by: row.text(6)?,
-        granted_at: row.i64(7)?,
-    })
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
 }
 
-pub async fn live_for(db: &LocalDb, thread_id: &str, issue_id: &str) -> DbResult<Option<DbGrant>> {
-    let thread_id = thread_id.to_string();
-    let issue_id = issue_id.to_string();
-    db.read(move |conn| {
-        let thread_id = thread_id.clone();
-        let issue_id = issue_id.clone();
-        Box::pin(async move { live_for_conn(conn, &thread_id, &issue_id).await })
-    })
-    .await
+fn granted_by(grant: &AuthorityGrant) -> String {
+    grant
+        .provenance
+        .decision_actor
+        .as_ref()
+        .map(describe_principal)
+        .unwrap_or_else(|| grant.provenance.issuer.clone())
 }
 
-async fn live_for_conn(
+fn matches_table(
+    grant: &AuthorityGrant,
+    scope: AuthorityScope,
+    facts: &HolderFacts,
+    mutation: AuthorityMutation,
+    at: i64,
+) -> bool {
+    let request = AuthorityRequest::new(scope, mutation, "write thread DB rows".into())
+        .with_holder(facts.clone());
+    grant.provenance.delegated_from.is_empty()
+        && matches_standing(grant, &request, &holder_context(facts), at)
+}
+
+async fn issue_uri(
     conn: &TrackedConnection,
+    project_id: &str,
+    issue_id: &str,
+) -> DbResult<Option<String>> {
+    let mut rows = conn
+        .query(
+            "SELECT p.key, i.number FROM issues i JOIN projects p ON p.id = i.project_id
+             WHERE i.project_id = ?1 AND i.id = ?2",
+            params![project_id, issue_id],
+        )
+        .await?;
+    rows.next()
+        .await?
+        .map(|row| {
+            Ok(cairn_uri::build_issue_uri(
+                &row.text(0)?,
+                row.get::<i32>(1)?,
+            ))
+        })
+        .transpose()
+}
+
+fn issue_selector(project_id: &str, issue_id: &str) -> GrantSelector {
+    GrantSelector::HolderKey(issue_holder_key(project_id, issue_id))
+}
+
+async fn table_grants(
+    conn: &TrackedConnection,
+    project_id: &str,
+    thread_id: &str,
+    selector: &GrantSelector,
+) -> DbResult<BTreeMap<String, Vec<(String, AuthorityGrant)>>> {
+    let mut grouped: BTreeMap<String, Vec<(String, AuthorityGrant)>> = BTreeMap::new();
+    for row in store::live_grants_conn(conn, selector).await? {
+        let AuthorityPlace::ThreadDbRows {
+            project_id: project,
+            thread_id: owner,
+            table,
+        } = &row.grant.scope.place
+        else {
+            continue;
+        };
+        let Some(GrantHolder::Issue {
+            project_id: holder_project,
+            issue_id,
+            under_thread: Some(holder_owner),
+        }) = row.grant.constraints.holder()
+        else {
+            continue;
+        };
+        if project == project_id
+            && holder_project == project_id
+            && owner == thread_id
+            && holder_owner == thread_id
+            && row.issuer_thread_id.as_deref() == Some(thread_id)
+        {
+            grouped
+                .entry(issue_id.clone())
+                .or_default()
+                .push((table.clone(), row.grant));
+        }
+    }
+    Ok(grouped)
+}
+
+async fn project_group(
+    conn: &TrackedConnection,
+    thread_id: &str,
+    facts: &HolderFacts,
+    grants: Vec<(String, AuthorityGrant)>,
+    at: i64,
+) -> DbResult<Option<DbGrant>> {
+    let Some(issue) = &facts.issue else {
+        return Ok(None);
+    };
+    let mut grants: Vec<_> = grants
+        .into_iter()
+        .filter(|(table, grant)| {
+            [
+                AuthorityMutation::Create,
+                AuthorityMutation::Update,
+                AuthorityMutation::Delete,
+            ]
+            .into_iter()
+            .all(|mutation| {
+                matches_table(
+                    grant,
+                    AuthorityScope::thread_db_rows(&facts.project_id, thread_id, table),
+                    facts,
+                    mutation,
+                    at,
+                )
+            })
+        })
+        .collect();
+    grants.sort_by(|(_, a), (_, b)| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    let Some((_, oldest)) = grants.first() else {
+        return Ok(None);
+    };
+    let Some(uri) = issue_uri(conn, &facts.project_id, &issue.issue_id).await? else {
+        return Ok(None);
+    };
+    let mut table_grant_ids = BTreeMap::new();
+    for (table, grant) in &grants {
+        table_grant_ids
+            .entry(table.clone())
+            .or_insert_with(|| grant.id.clone());
+    }
+    Ok(Some(DbGrant {
+        id: oldest.id.clone(),
+        thread_id: thread_id.to_string(),
+        issue_id: issue.issue_id.clone(),
+        issue_uri: uri,
+        tables: table_grant_ids.keys().cloned().collect(),
+        table_grant_ids,
+        granted_by: granted_by(oldest),
+        granted_at: oldest.created_at,
+    }))
+}
+
+async fn issue_facts(
+    conn: &TrackedConnection,
+    project_id: &str,
+    issue_id: &str,
+) -> DbResult<HolderFacts> {
+    Ok(HolderFacts {
+        project_id: project_id.to_string(),
+        run_id: String::new(),
+        thread_id: None,
+        issue: Some(issue_facts_conn(conn, issue_id).await?),
+    })
+}
+
+async fn grants_for_facts(
+    conn: &TrackedConnection,
+    thread_id: &str,
+    facts: &HolderFacts,
+    at: i64,
+) -> DbResult<Option<DbGrant>> {
+    let Some(issue) = &facts.issue else {
+        return Ok(None);
+    };
+    let grants = table_grants(
+        conn,
+        &facts.project_id,
+        thread_id,
+        &issue_selector(&facts.project_id, &issue.issue_id),
+    )
+    .await?
+    .remove(&issue.issue_id)
+    .unwrap_or_default();
+    project_group(conn, thread_id, facts, grants, at).await
+}
+
+pub async fn live_for(
+    db: &LocalDb,
+    project_id: &str,
     thread_id: &str,
     issue_id: &str,
 ) -> DbResult<Option<DbGrant>> {
-    let mut rows = conn
-        .query(
-            &format!("{LIVE} AND g.thread_id = ?1 AND g.issue_id = ?2"),
-            params![thread_id, issue_id],
-        )
-        .await?;
-    rows.next().await?.map(|row| from_row(&row)).transpose()
-}
-
-pub async fn live_on_thread(db: &LocalDb, thread_id: &str) -> DbResult<Vec<DbGrant>> {
-    let thread_id = thread_id.to_string();
+    let (project_id, thread_id, issue_id) = (
+        project_id.to_string(),
+        thread_id.to_string(),
+        issue_id.to_string(),
+    );
     db.read(move |conn| {
-        let thread_id = thread_id.clone();
+        let (project_id, thread_id, issue_id) =
+            (project_id.clone(), thread_id.clone(), issue_id.clone());
         Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    &format!("{LIVE} AND g.thread_id = ?1 ORDER BY g.granted_at, g.id"),
-                    params![thread_id],
-                )
-                .await?;
-            let mut grants = Vec::new();
-            while let Some(row) = rows.next().await? {
-                grants.push(from_row(&row)?);
-            }
-            Ok(grants)
+            let facts = issue_facts(conn, &project_id, &issue_id).await?;
+            grants_for_facts(conn, &thread_id, &facts, now()).await
         })
     })
     .await
 }
 
-fn normalize_tables(tables: &[String]) -> DbResult<Vec<String>> {
-    let mut normalized: Vec<String> = Vec::new();
-    for table in tables {
-        if table.trim().is_empty() {
-            return Err(DbError::Internal("grant tables must not be empty".into()));
-        }
-        if !normalized
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(table))
-        {
-            normalized.push(table.clone());
-        }
-    }
-    if normalized.is_empty() {
+pub async fn live_for_run(
+    db: &LocalDb,
+    project_id: &str,
+    thread_id: &str,
+    run_id: &str,
+) -> DbResult<Option<DbGrant>> {
+    let (project_id, thread_id, run_id) = (
+        project_id.to_string(),
+        thread_id.to_string(),
+        run_id.to_string(),
+    );
+    db.read(move |conn| {
+        let (project_id, thread_id, run_id) =
+            (project_id.clone(), thread_id.clone(), run_id.clone());
+        Box::pin(async move {
+            match holder_facts_conn(conn, &run_id).await? {
+                Some(facts) if facts.project_id == project_id => {
+                    grants_for_facts(conn, &thread_id, &facts, now()).await
+                }
+                _ => Ok(None),
+            }
+        })
+    })
+    .await
+}
+
+pub async fn live_on_thread(
+    db: &LocalDb,
+    project_id: &str,
+    thread_id: &str,
+) -> DbResult<Vec<DbGrant>> {
+    let (project_id, thread_id) = (project_id.to_string(), thread_id.to_string());
+    db.read(move |conn| {
+        let (project_id, thread_id) = (project_id.clone(), thread_id.clone());
+        Box::pin(async move {
+            let at = now();
+            let mut live = Vec::new();
+            for (issue_id, grants) in table_grants(
+                conn,
+                &project_id,
+                &thread_id,
+                &GrantSelector::IssuerThread(thread_id.clone()),
+            )
+            .await?
+            {
+                let facts = issue_facts(conn, &project_id, &issue_id).await?;
+                if let Some(group) = project_group(conn, &thread_id, &facts, grants, at).await? {
+                    live.push(group);
+                }
+            }
+            live.sort_by(|a, b| (a.granted_at, &a.id).cmp(&(b.granted_at, &b.id)));
+            Ok(live)
+        })
+    })
+    .await
+}
+
+fn normalize_tables(tables: &[String]) -> DbResult<BTreeSet<String>> {
+    if tables.is_empty() {
         return Err(DbError::Internal(
             "a grant requires at least one table".into(),
         ));
     }
-    Ok(normalized)
+    if tables.iter().any(|table| table.trim().is_empty()) {
+        return Err(DbError::Internal("grant tables must not be empty".into()));
+    }
+    Ok(tables
+        .iter()
+        .map(|table| table.to_ascii_lowercase())
+        .collect())
 }
 
 pub async fn grant(
-    conn: &TrackedConnection,
+    db: &LocalDb,
+    project_id: &str,
     thread_id: &str,
     issue_id: &str,
     tables: &[String],
-    by: &str,
+    by: (PrincipalRef, AppearanceSnapshot),
 ) -> DbResult<DbGrant> {
     let tables = normalize_tables(tables)?;
-    let mut rows = conn
-        .query(
-            concat!(
-                "SELECT t.project_id FROM threads t JOIN issues i ON i.project_id = t.project_id
-         WHERE t.id = ?1 AND i.id = ?2 AND i.status NOT IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                ")"
-            ),
-            params![thread_id, issue_id],
-        )
-        .await?;
-    let project_id = rows
-        .next()
-        .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()?
-        .ok_or_else(|| {
-            DbError::Internal("a grant requires an unresolved issue in the thread's project".into())
-        })?;
-    drop(rows);
-    if let Some(existing) = live_for_conn(conn, thread_id, issue_id).await? {
-        let mut combined = existing.tables;
-        combined.extend(tables);
-        let combined = normalize_tables(&combined)?;
-        let json = serde_json::to_string(&combined)
-            .map_err(|error| DbError::Internal(error.to_string()))?;
-        conn.execute(
-            "UPDATE thread_db_grants SET tables_json = ?1 WHERE id = ?2",
-            params![json, existing.id],
-        )
-        .await?;
-    } else {
-        let id = cairn_common::ids::mint_child(thread_id);
-        let now = chrono::Utc::now().timestamp();
-        let json =
-            serde_json::to_string(&tables).map_err(|error| DbError::Internal(error.to_string()))?;
-        conn.execute(
-            "INSERT INTO thread_db_grants (id, project_id, thread_id, issue_id, tables_json, granted_by, granted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, project_id, thread_id, issue_id, json, by, now],
-        ).await?;
-    }
-    live_for_conn(conn, thread_id, issue_id)
-        .await?
-        .ok_or_else(|| DbError::Internal("grant disappeared in its transaction".into()))
+    let (project_id, thread_id, issue_id) = (
+        project_id.to_string(),
+        thread_id.to_string(),
+        issue_id.to_string(),
+    );
+    db.write(move |conn| {
+        let (project_id, thread_id, issue_id) =
+            (project_id.clone(), thread_id.clone(), issue_id.clone());
+        let (tables, by) = (tables.clone(), by.clone());
+        Box::pin(async move {
+            validate_child_conn(conn, &project_id, &thread_id, &issue_id).await?;
+            let at = now();
+            let facts = issue_facts(conn, &project_id, &issue_id).await?;
+            let existing = grants_for_facts(conn, &thread_id, &facts, at).await?;
+            for table in tables.iter().filter(|table| {
+                existing
+                    .as_ref()
+                    .is_none_or(|grant| !grant.table_grant_ids.contains_key(*table))
+            }) {
+                let scope = AuthorityScope::thread_db_rows(&project_id, &thread_id, table);
+                let place = scope.place.clone();
+                let (grant, event) = prepare_thread_db_grant(scope, &issue_id, by.clone(), at)
+                    .map_err(DbError::Internal)?;
+                store::delegate_grants_conn(
+                    conn,
+                    &store::Delegation {
+                        holder_key: issue_holder_key(&project_id, &issue_id),
+                        issuer_thread_id: thread_id.clone(),
+                        place,
+                        sources: Vec::new(),
+                        grants: vec![grant],
+                        events: vec![event],
+                        replaced_by: GrantEnding {
+                            reason: GrantEndReason::Revoked,
+                            by: Some(by.clone()),
+                        },
+                    },
+                    at,
+                )
+                .await?;
+            }
+            grants_for_facts(conn, &thread_id, &facts, at)
+                .await?
+                .ok_or_else(|| DbError::Internal("grant disappeared in its transaction".into()))
+        })
+    })
+    .await
 }
 
 pub async fn revoke(
-    conn: &TrackedConnection,
+    db: &LocalDb,
+    project_id: &str,
     thread_id: &str,
     issue_id: &str,
     tables: Option<&[String]>,
-    by: &str,
+    by: (PrincipalRef, AppearanceSnapshot),
 ) -> DbResult<()> {
-    let Some(existing) = live_for_conn(conn, thread_id, issue_id).await? else {
-        return Err(DbError::Internal(
-            "there is no live grant to revoke for this issue".into(),
-        ));
-    };
-    let remaining: Vec<String> = match tables {
-        Some(tables) => {
-            let tables = normalize_tables(tables)?;
-            for table in &tables {
-                if !existing
-                    .tables
-                    .iter()
-                    .any(|held| held.eq_ignore_ascii_case(table))
-                {
-                    return Err(DbError::Internal(format!(
-                        "`{table}` is not on {}'s grant; nothing revoked",
-                        existing.issue_uri
-                    )));
-                }
-            }
-            existing
-                .tables
-                .into_iter()
-                .filter(|table| {
-                    !tables
-                        .iter()
-                        .any(|remove| remove.eq_ignore_ascii_case(table))
-                })
-                .collect()
-        }
-        None => Vec::new(),
-    };
-    if remaining.is_empty() {
-        conn.execute(
-            "UPDATE thread_db_grants SET revoked_at = ?1, revoked_by = ?2 WHERE id = ?3",
-            params![chrono::Utc::now().timestamp(), by, existing.id],
-        )
-        .await?;
-    } else {
-        let json = serde_json::to_string(&remaining)
-            .map_err(|error| DbError::Internal(error.to_string()))?;
-        conn.execute(
-            "UPDATE thread_db_grants SET tables_json = ?1 WHERE id = ?2",
-            params![json, existing.id],
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-pub async fn lapse_for_issue(conn: &TrackedConnection, issue_id: &str, now: i64) -> DbResult<()> {
-    conn.execute(
-        "UPDATE thread_db_grants SET lapsed_at = ?1
-         WHERE issue_id = ?2 AND revoked_at IS NULL AND lapsed_at IS NULL",
-        params![now, issue_id],
-    )
-    .await?;
-    Ok(())
+    let tables = tables.map(normalize_tables).transpose()?;
+    let (project_id, thread_id, issue_id) = (
+        project_id.to_string(),
+        thread_id.to_string(),
+        issue_id.to_string(),
+    );
+    db.write(move |conn| {
+        let (project_id, thread_id, issue_id) =
+            (project_id.clone(), thread_id.clone(), issue_id.clone());
+        let (tables, by) = (tables.clone(), by.clone());
+        Box::pin(async move {
+            let at = now();
+            let facts = issue_facts(conn, &project_id, &issue_id).await?;
+            let existing = grants_for_facts(conn, &thread_id, &facts, at)
+                .await?
+                .ok_or_else(|| {
+                    DbError::Internal("there is no live grant to revoke for this issue".into())
+                })?;
+            let ids = match tables {
+                None => existing.table_grant_ids.into_values().collect(),
+                Some(tables) => tables
+                    .into_iter()
+                    .map(|table| {
+                        existing
+                            .table_grant_ids
+                            .get(&table)
+                            .cloned()
+                            .ok_or_else(|| {
+                                DbError::Internal(format!(
+                                    "`{table}` is not on {}'s grant; nothing revoked",
+                                    existing.issue_uri
+                                ))
+                            })
+                    })
+                    .collect::<DbResult<Vec<_>>>()?,
+            };
+            store::end_grants_conn(
+                conn,
+                &GrantSelector::Ids(ids),
+                &GrantEnding {
+                    reason: GrantEndReason::Revoked,
+                    by: Some(by),
+                },
+                at,
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_core_base::run_context::AuthenticatedAgent;
+    use cairn_core_base::services::RealClock;
+
+    const PROJECT: &str = "p-grant";
+    const THREAD: &str = "t-grant";
+    const ISSUE: &str = "i-grant";
+
+    fn owner() -> (PrincipalRef, AppearanceSnapshot) {
+        AuthenticatedAgent {
+            home: "cairn://p/grant/owner".into(),
+            run_id: "r-owner".into(),
+            job_id: "j-owner".into(),
+        }
+        .appearance(chrono::Utc::now().timestamp_millis())
+        .unwrap()
+    }
+
+    async fn delegate(db: &LocalDb, tables: &[&str]) -> DbGrant {
+        let tables: Vec<_> = tables.iter().map(|table| table.to_string()).collect();
+        grant(db, PROJECT, THREAD, ISSUE, &tables, owner())
+            .await
+            .unwrap()
+    }
 
     #[tokio::test]
     async fn persisted_grants_union_revoke_and_never_revive_on_reopen() {
@@ -240,87 +457,124 @@ mod tests {
              VALUES ('p-grant', 'default', 'Grant', 'grant', '/tmp/grant', 1, 1);
              INSERT INTO threads(id, project_id, name, created_at, updated_at)
              VALUES ('t-grant', 'p-grant', 'owner', 1, 1);
-             INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
-             VALUES ('i-grant', 'p-grant', 1, 'Grantee', 'backlog', 'backlog', 'none', 1, 1);"
-        ).await.unwrap();
-        let original = db
-            .write(|conn| {
-                Box::pin(async move {
-                    let first =
-                        grant(conn, "t-grant", "i-grant", &["board".into()], "operator").await?;
-                    let extended = grant(
-                        conn,
-                        "t-grant",
-                        "i-grant",
-                        &["BOARD".into(), "notes".into()],
-                        "operator",
-                    )
-                    .await?;
-                    assert_eq!(first.id, extended.id);
-                    assert_eq!(extended.tables, ["board", "notes"]);
-                    assert!(revoke(
-                        conn,
-                        "t-grant",
-                        "i-grant",
-                        Some(&["absent".into()]),
-                        "operator"
-                    )
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("not on"));
-                    revoke(
-                        conn,
-                        "t-grant",
-                        "i-grant",
-                        Some(&["BOARD".into()]),
-                        "operator",
-                    )
-                    .await?;
-                    Ok(first.id)
-                })
-            })
+             INSERT INTO issues(id, project_id, number, title, status, progress, attention, parent_thread_id, created_at, updated_at)
+             VALUES ('i-grant', 'p-grant', 1, 'Grantee', 'backlog', 'backlog', 'none', 't-grant', 1, 1);
+             INSERT INTO jobs(id, project_id, issue_id, status, created_at, updated_at)
+             VALUES ('j-grantee', 'p-grant', 'i-grant', 'running', 1, 1);
+             INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
+             VALUES ('r-grantee', 'p-grant', 'j-grantee', 'exited', 1, 1);",
+        )
+        .await
+        .unwrap();
+
+        let first = delegate(&db, &["board"]).await;
+        let extended = delegate(&db, &["BOARD", "notes"]).await;
+        assert_eq!(extended.tables, ["board", "notes"]);
+        assert_eq!(
+            first.table_grant_ids["board"],
+            extended.table_grant_ids["board"]
+        );
+        assert_ne!(
+            extended.table_grant_ids["board"],
+            extended.table_grant_ids["notes"]
+        );
+        let run_grant = live_for_run(&db, PROJECT, THREAD, "r-grantee")
             .await
+            .unwrap()
             .unwrap();
-        let current = live_for(&db, "t-grant", "i-grant").await.unwrap().unwrap();
-        assert_eq!(current.tables, ["notes"]);
-        assert_eq!(current.issue_uri, "cairn://p/grant/1");
-        assert_eq!(live_on_thread(&db, "t-grant").await.unwrap().len(), 1);
+        assert_eq!(
+            run_grant.table_grant_ids["board"],
+            first.table_grant_ids["board"]
+        );
+        assert_eq!(run_grant, extended);
+        let error = revoke(
+            &db,
+            PROJECT,
+            THREAD,
+            ISSUE,
+            Some(&["board".into(), "absent".into()]),
+            owner(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("not on"));
+        assert_eq!(
+            live_for(&db, PROJECT, THREAD, ISSUE).await.unwrap(),
+            Some(extended.clone())
+        );
+
+        revoke(
+            &db,
+            PROJECT,
+            THREAD,
+            ISSUE,
+            Some(&["BOARD".into()]),
+            owner(),
+        )
+        .await
+        .unwrap();
+        let remaining = live_for(&db, PROJECT, THREAD, ISSUE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(remaining.tables, ["notes"]);
+        assert_eq!(remaining.issue_uri, "cairn://p/grant/1");
+        assert_eq!(
+            remaining.table_grant_ids["notes"],
+            extended.table_grant_ids["notes"]
+        );
+        assert_eq!(
+            live_on_thread(&db, PROJECT, THREAD).await.unwrap(),
+            std::slice::from_ref(&remaining)
+        );
+
         crate::issues::crud::resolve(
             &db,
-            &cairn_core_base::services::RealClock,
-            "i-grant",
+            &RealClock,
+            ISSUE,
             crate::transitions::Resolution::Closed,
             "test-device",
         )
         .await
         .unwrap();
-        assert!(live_for(&db, "t-grant", "i-grant").await.unwrap().is_none());
-        crate::issues::crud::unresolve(&db, &cairn_core_base::services::RealClock, "i-grant")
+        assert!(live_for(&db, PROJECT, THREAD, ISSUE)
+            .await
+            .unwrap()
+            .is_none());
+        let events = store::events_citing_grant(&db, &remaining.table_grant_ids["notes"])
             .await
             .unwrap();
-        assert!(live_on_thread(&db, "t-grant").await.unwrap().is_empty());
-        let fresh = db
-            .write(|conn| {
-                Box::pin(async move {
-                    grant(conn, "t-grant", "i-grant", &["board".into()], "operator").await
-                })
-            })
+        assert!(events.iter().any(|event| {
+            event.outcome == "grant_lapsed"
+                && event.reason == "issue_resolved"
+                && event.scope == AuthorityScope::thread_db_rows(PROJECT, THREAD, "notes")
+        }));
+
+        crate::issues::crud::unresolve(&db, &RealClock, ISSUE)
             .await
             .unwrap();
-        assert_ne!(fresh.id, original);
-        db.write(|conn| {
-            Box::pin(async move { revoke(conn, "t-grant", "i-grant", None, "operator").await })
-        })
-        .await
-        .unwrap();
-        assert!(live_for(&db, "t-grant", "i-grant").await.unwrap().is_none());
-        let error = db
-            .write(|conn| {
-                Box::pin(async move { revoke(conn, "t-grant", "i-grant", None, "operator").await })
-            })
+        assert!(live_on_thread(&db, PROJECT, THREAD)
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("no live grant"));
+            .unwrap()
+            .is_empty());
+        let fresh = delegate(&db, &["board", "notes"]).await;
+        for table in &fresh.tables {
+            assert_ne!(
+                fresh.table_grant_ids[table],
+                extended.table_grant_ids[table]
+            );
+        }
+        revoke(&db, PROJECT, THREAD, ISSUE, None, owner())
+            .await
+            .unwrap();
+        assert!(live_for(&db, PROJECT, THREAD, ISSUE)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(revoke(&db, PROJECT, THREAD, ISSUE, None, owner())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("no live grant"));
     }
 }

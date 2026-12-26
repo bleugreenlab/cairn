@@ -211,7 +211,6 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("issues", "project_id = ?1"),
     spec("issue_edit_provenance", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     spec("issue_criteria", "project_id = ?1"),
-    owned("thread_db_grants", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     spec("main_incident_budget", "project_id = ?1"),
     spec("main_incidents", "project_id = ?1"),
     spec("main_incident_fixes", "project_id = ?1"),

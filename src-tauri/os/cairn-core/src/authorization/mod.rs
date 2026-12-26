@@ -14,6 +14,7 @@ pub mod prepare;
 pub mod prompts;
 pub mod protected;
 pub mod revoke;
+pub mod thread_delegation;
 
 use std::sync::Arc;
 

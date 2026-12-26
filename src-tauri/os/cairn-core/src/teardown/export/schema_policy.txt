@@ -361,7 +361,6 @@ thread_address_aliases id:0v project_id:0v parent_thread_id:0v name:0v thread_id
 thread_compaction_entries job_id:0v generation:0v position:0v source_kind:0v overview:0v content_uri:0v child_issue_id:0v start_block:0v end_block:0v start_turn_id:0v end_turn_id:0v
 thread_compaction_marks job_id:0v child_issue_id:0v child_issue_uri:0v child_title:0v final_status:0v marked_at:0v consumed_generation:0v
 thread_compactions job_id:0o generation:0o source_session_id:0o compacted_through_block:0o recency_start_block:0o seed_bytes:0o source_bytes:0o candidate_bytes:0o trigger:0o created_at:0o arc_bytes:0o eras_through_seq:0o prefix_bytes:0o record_sections_json:0o history_revision:0o
-thread_db_grants id:0v project_id:0v thread_id:0v issue_id:0v tables_json:0j granted_by:0v granted_at:0v revoked_at:0v revoked_by:0v lapsed_at:0v
 thread_era_children job_id:0v era_seq:0v child_issue_id:0v child_issue_uri:0v child_title:0v final_status:0v
 thread_eras job_id:0v seq:0v start_block:0v end_block:0v started_at:0v ended_at:0v summary:0v summary_status:0v summary_model:0v minted_generation:0v created_at:0v summarized_at:0v history_revision:0v
 thread_grant_writes thread_id:0o id:0o ts:0o grant_id:0o issue:0o node:0o run_id:0o table_name:0o action:0o row_key:0o changed:0o

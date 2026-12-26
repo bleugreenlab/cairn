@@ -214,7 +214,7 @@ pub(crate) const THREAD_DB_CONTRACT: ResourceContract = ResourceContract {
         example: r#"write({changes:[{target:"cairn:~/db",mode:"patch",payload:{sql:"CREATE TABLE notes(body TEXT); INSERT INTO notes(body) VALUES(?)",params:[[],["durable context"]]}}]})"#,
     }, MutationSpec {
         mode: ChangeMode::Patch,
-        required: &[KeySpec::new("grant", KeyType::Object, "{tables: array of existing agent-owned table names (strings), to: issue URI in this project}; owner only; adds tables to an existing live grant; do not combine with sql or revoke")],
+        required: &[KeySpec::new("grant", KeyType::Object, "{tables: array of existing agent-owned table names (strings), to: unresolved child issue URI (make it a child of this thread first)}; owner only; local to this install; adds tables to existing live grants; do not combine with sql or revoke")],
         optional: &[],
         authority: Authority::Anyone,
         label: "grant an issue row writes on named tables",

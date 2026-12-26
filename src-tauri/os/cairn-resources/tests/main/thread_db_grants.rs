@@ -28,7 +28,10 @@ const SEED: &str = "
     INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at)
       VALUES ('i-1', 'project-grants', 1, 'Mission', 'active', 'none', 1, 1),
              ('i-2', 'project-grants', 2, 'Done', 'closed', 'none', 1, 1),
+             ('i-3', 'project-grants', 3, 'Outside', 'active', 'none', 1, 1),
+
              ('i-x', 'project-elsewhere', 1, 'Foreign', 'active', 'none', 1, 1);
+    UPDATE issues SET parent_thread_id = (SELECT id FROM threads WHERE project_id = 'project-grants') WHERE id = 'i-1';
     INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
       VALUES ('exec-1', 'coordinator', 'i-1', 'project-grants', 'running', 1, 1);
     INSERT INTO jobs(id, execution_id, issue_id, project_id, parent_job_id, node_name, status, uri_segment, created_at, updated_at)
@@ -408,6 +411,9 @@ async fn a_grant_names_existing_agent_tables_and_an_open_issue_of_this_project()
     let resolved = refused(&grant(&fixture, &["coord_children"], &issue(2)).await);
     assert!(resolved.contains(&issue(2)), "{resolved}");
 
+    let unrelated = refused(&grant(&fixture, &["coord_children"], &issue(3)).await);
+    assert!(unrelated.contains("child of this thread"), "{unrelated}");
+
     let refusal = refused(&append(&fixture, "run-builder", &table("coord_children")).await);
     assert!(refusal.contains("own store"), "{refusal}");
     assert_eq!(grants_section(&fixture).await, None);
@@ -423,6 +429,14 @@ async fn revocation_and_resolution_end_a_grant_and_reopening_does_not_revive_it(
     applied(&grant(&fixture, &["coord_children"], &issue(1)).await);
     applied(&grant(&fixture, &["coord_journal"], &issue(1)).await);
     assert_eq!(grants(&fixture).await.len(), 1);
+    let mixed = refused(
+        &owner_patch(
+            &fixture,
+            json!({ "revoke": { "to": issue(1), "tables": ["coord_journal", "other"] } }),
+        )
+        .await,
+    );
+    assert!(mixed.contains("not on"), "{mixed}");
     applied(&append(&fixture, "run-builder", &journal).await);
     applied(&append(&fixture, "run-builder", &children).await);
 
@@ -447,9 +461,11 @@ async fn revocation_and_resolution_end_a_grant_and_reopening_does_not_revive_it(
 
     applied(&grant(&fixture, &["coord_children"], &issue(1)).await);
     applied(&append(&fixture, "run-reviewer", &children).await);
+    let id = live_grant_id(&fixture).await;
     update_status(&fixture.orch, "i-1", "closed", ResolutionActor::User)
         .await
         .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_grant_lapsed(&fixture, &id, "issue_resolved").await;
     assert_eq!(grants_section(&fixture).await, None);
     assert!(grants(&fixture).await.is_empty());
 
@@ -518,4 +534,78 @@ async fn a_granted_table_the_owner_drops_is_shown_missing_and_refused_plainly() 
         .await,
     );
     applied(&append(&fixture, "run-builder", &table("coord_children")).await);
+}
+
+async fn live_grant_id(fixture: &Fixture) -> String {
+    fixture
+        .db
+        .query_opt_text(
+            "SELECT id FROM authority_grants
+             WHERE issuer_thread_id IS NOT NULL AND revoked_at IS NULL AND lapsed_at IS NULL",
+            (),
+        )
+        .await
+        .unwrap()
+        .expect("a live delegated authority grant")
+}
+
+async fn assert_grant_lapsed(fixture: &Fixture, id: &str, reason: &str) {
+    let events = cairn_db::storage::authority::events_citing_grant(&fixture.db, id)
+        .await
+        .unwrap();
+    let lapse = events
+        .iter()
+        .find(|event| event.outcome == "grant_lapsed")
+        .expect("a shared lapse event for this grant");
+    assert_eq!(lapse.reason, reason);
+    assert_eq!(lapse.grant_id.as_deref(), Some(id));
+    assert_eq!(lapse.decision_actor, None);
+    assert!(!events.iter().any(|event| event.outcome == "grant_revoked"));
+}
+
+#[tokio::test]
+async fn moving_back_or_reopening_the_owner_does_not_revive_a_lapsed_table_grant() {
+    let fixture = fixture().await;
+    let children = table("coord_children");
+    let owner = format!("cairn://p/{PROJECT}/{THREAD}");
+
+    for (target, transition, undo, reason) in [
+        (
+            issue(1),
+            json!({ "parent": null }),
+            json!({ "parent": owner }),
+            "reparented",
+        ),
+        (
+            owner.clone(),
+            json!({ "status": "closed" }),
+            json!({ "status": "active" }),
+            "thread_closed",
+        ),
+    ] {
+        applied(&grant(&fixture, &["coord_children"], &issue(1)).await);
+        let id = live_grant_id(&fixture).await;
+        applied(&append(&fixture, "run-builder", &children).await);
+
+        applied(
+            &crate::callback_fixtures::change_resource(
+                &fixture.orch,
+                json!([{ "target": target, "mode": "patch", "payload": transition }]),
+            )
+            .await,
+        );
+        assert_grant_lapsed(&fixture, &id, reason).await;
+        refused(&append(&fixture, "run-builder", &children).await);
+        assert!(grants(&fixture).await.is_empty());
+
+        applied(
+            &crate::callback_fixtures::change_resource(
+                &fixture.orch,
+                json!([{ "target": target, "mode": "patch", "payload": undo }]),
+            )
+            .await,
+        );
+        refused(&append(&fixture, "run-builder", &children).await);
+        assert!(grants(&fixture).await.is_empty());
+    }
 }

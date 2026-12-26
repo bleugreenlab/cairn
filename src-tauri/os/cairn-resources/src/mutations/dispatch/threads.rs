@@ -55,7 +55,7 @@ fn thread_db_refusal(project: &str, home: &cairn_uri::ThreadHome, issue: Option<
     let name = home.path();
     let to = issue.map(|n| n.to_string()).unwrap_or_else(|| "N".into());
     format!(
-        "cairn://p/{project}/{name}/db is thread '{name}'s own store. Only that thread, the tasks it spawns, and the operator (through a page it owns or the app's database browser) may write it, and anyone may read it with `?sql=`. A node of an issue can be granted row writes on named tables: ask {name} (cairn://p/{project}/{name}) to patch its db with {{grant:{{tables:[...], to:\"cairn://p/{project}/{to}\"}}}}."
+        "cairn://p/{project}/{name}/db is thread '{name}'s own store. Only that thread, the tasks it spawns, and the operator (through a page it owns or the app's database browser) may write it, and anyone may read it with `?sql=`. A node of an unresolved child issue can be granted row writes on named tables. If needed, make the issue a child of this thread first. Then ask {name} (cairn://p/{project}/{name}) to patch its db with {{grant:{{tables:[...], to:\"cairn://p/{project}/{to}\"}}}}."
     )
 }
 
@@ -65,18 +65,20 @@ enum Writer {
 }
 
 impl Writer {
-    fn require_table(&self, scope: &WriteScope, table: &str) -> Result<(), String> {
+    fn require_table(&self, scope: &mut WriteScope, table: &str) -> Result<(), String> {
         let Self::Grantee(grant) = self else {
             return Ok(());
         };
-        if !cairn_core::internal::resource_support::sql_schema::is_cairn_owned(
-            &table.to_ascii_lowercase(),
-        ) && grant
-            .tables
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(table))
-        {
-            return Ok(());
+        let key = table.to_ascii_lowercase();
+        if !cairn_core::internal::resource_support::sql_schema::is_cairn_owned(&key) {
+            if let Some(id) = grant.table_grant_ids.get(&key) {
+                scope
+                    .attribution
+                    .as_mut()
+                    .expect("grantee attribution")
+                    .grant_id = id.clone();
+                return Ok(());
+            }
         }
         Err(format!(
             "{} holds a grant on {} for {}; `{table}` is not among them. Ask {} to extend it.",
@@ -202,35 +204,26 @@ async fn thread_write_scope(
             .as_deref()
             .is_some_and(|id| orch.project_services.runs.get(id).is_none())
     {
-        if let Ok((context, context_db)) = lookup_run_routed(&orch.db, request).await {
+        if let Ok((context, _)) = lookup_run_routed(&orch.db, request).await {
             if cairn_uri::canonical_project(&context.project_key) == scope.project {
                 issue_number = context.issue_number;
-                let issue_id = match context.issue_id {
-                    Some(id) => Some(id),
-                    None => context_db.query_one(
-                        "SELECT COALESCE(j.issue_id, parent.issue_id) FROM jobs j LEFT JOIN jobs parent ON parent.id = j.parent_job_id WHERE j.id = ?1",
-                        (context.job_id,),
-                        |row| {
-                            use cairn_core_base::storage::RowExt;
-                            row.opt_text(0)
-                        },
-                    ).await.map_err(|e| e.to_string())?,
-                };
-                if let Some(issue_id) = issue_id {
-                    if let Some(grant) =
-                        cairn_core::threads::db_grants::live_for(&db, &scope.thread_id, &issue_id)
-                            .await
-                            .map_err(|e| e.to_string())?
-                    {
-                        let node = lookup_home_uri_routed(&orch.db, request).await?;
-                        scope.attribution = Some(cairn_core::threads::db_store::GrantAttribution {
-                            grant_id: grant.id.clone(),
-                            issue: grant.issue_uri.clone(),
-                            node,
-                            run_id: request.run_id.clone(),
-                        });
-                        return Ok((scope, Writer::Grantee(grant)));
-                    }
+                if let Some(grant) = cairn_core::threads::db_grants::live_for_run(
+                    &orch.db.local,
+                    &scope.project_id,
+                    &scope.thread_id,
+                    request.run_id.as_deref().expect("run checked above"),
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                {
+                    let node = lookup_home_uri_routed(&orch.db, request).await?;
+                    scope.attribution = Some(cairn_core::threads::db_store::GrantAttribution {
+                        grant_id: grant.id.clone(),
+                        issue: grant.issue_uri.clone(),
+                        node,
+                        run_id: request.run_id.clone(),
+                    });
+                    return Ok((scope, Writer::Grantee(grant)));
                 }
             }
         }
@@ -664,13 +657,6 @@ async fn mutate_db_grant(
         None if granting => return Err(build_failure(index, item, "grant.tables is required")),
         None => None,
     };
-    let by = if request.row_write_origin().is_some() {
-        "operator".to_string()
-    } else {
-        cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
-            .await
-            .map_err(|e| build_failure(index, item, e))?
-    };
     let table_names = tables
         .as_ref()
         .map(|t| t.join(", "))
@@ -681,31 +667,37 @@ async fn mutate_db_grant(
             "Would {operation} {to} row writes on {table_names} of {uri}"
         ));
     }
-    let thread_id = scope.thread_id.clone();
-    let issue_id = issue.id;
-    db.write(move |conn| {
-        let thread_id = thread_id.clone();
-        let issue_id = issue_id.clone();
-        let tables = tables.clone();
-        let by = by.clone();
-        Box::pin(async move {
-            if granting {
-                db_grants::grant(
-                    conn,
-                    &thread_id,
-                    &issue_id,
-                    tables.as_deref().expect("grant tables"),
-                    &by,
-                )
-                .await?;
-            } else {
-                db_grants::revoke(conn, &thread_id, &issue_id, tables.as_deref(), &by).await?;
-            }
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|e| build_failure(index, item, e.to_string()))?;
+    let by = if let Some(origin) = request.row_write_origin() {
+        (origin.actor.clone(), origin.appearance.clone())
+    } else {
+        cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+            .await
+            .and_then(|agent| agent.appearance(chrono::Utc::now().timestamp_millis()))
+            .map_err(|error| build_failure(index, item, error))?
+    };
+    let result = if granting {
+        db_grants::grant(
+            &orch.db.local,
+            &scope.project_id,
+            &scope.thread_id,
+            &issue.id,
+            tables.as_deref().expect("grant tables"),
+            by,
+        )
+        .await
+        .map(|_| ())
+    } else {
+        db_grants::revoke(
+            &orch.db.local,
+            &scope.project_id,
+            &scope.thread_id,
+            &issue.id,
+            tables.as_deref(),
+            by,
+        )
+        .await
+    };
+    result.map_err(|e| build_failure(index, item, e.to_string()))?;
     let _ = orch.services.emitter.emit(
         "db-change",
         serde_json::json!({
@@ -820,11 +812,11 @@ pub(super) async fn dispatch(
             refuse_target_query(item, "An append")
                 .map_err(|error| build_failure(index, item, error))?;
             let payload = row_payload(item).map_err(|error| build_failure(index, item, error))?;
-            let (scope, writer) = thread_write_scope(orch, request, project, home)
+            let (mut scope, writer) = thread_write_scope(orch, request, project, home)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             writer
-                .require_table(&scope, table)
+                .require_table(&mut scope, table)
                 .map_err(|error| build_failure(index, item, error))?;
             let shape = write_target_shape(orch, &scope, table)
                 .await
@@ -952,7 +944,7 @@ pub(super) async fn dispatch(
                     .map(Some)
                     .map_err(|error| build_failure(index, item, error));
             }
-            let (scope, writer) = thread_write_scope(orch, request, project, home)
+            let (mut scope, writer) = thread_write_scope(orch, request, project, home)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             let collection = cairn_uri::build_db_table_uri(&scope.db_root(), table);
@@ -974,7 +966,7 @@ pub(super) async fn dispatch(
                 return Err(build_failure(index, item, "delete takes no payload"));
             }
             writer
-                .require_table(&scope, table)
+                .require_table(&mut scope, table)
                 .map_err(|error| build_failure(index, item, error))?;
             let shape = write_target_shape(orch, &scope, table)
                 .await
@@ -1081,13 +1073,13 @@ pub(super) async fn dispatch(
             } else {
                 None
             };
-            let (scope, writer) = thread_write_scope(orch, request, project, home)
+            let (mut scope, writer) = thread_write_scope(orch, request, project, home)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             let root = scope.db_root();
             let row_uri = cairn_uri::build_db_row_uri(&root, table, pk);
             writer
-                .require_table(&scope, table)
+                .require_table(&mut scope, table)
                 .map_err(|error| build_failure(index, item, error))?;
             let shape = write_target_shape(orch, &scope, table)
                 .await

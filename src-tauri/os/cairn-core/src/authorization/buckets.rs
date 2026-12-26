@@ -1,50 +1,20 @@
-use cairn_common::authorization::{
-    AuthorityAudience, AuthorityConstraint, AuthorityConstraintSet, AuthorityContext,
-    AuthorityGrant, AuthorityLifetime, AuthorityPrincipal, AuthorityProvenance, AuthorityRequest,
-};
+use cairn_common::authorization::{AuthorityConstraint, AuthorityGrant, AuthorityRequest};
 use cairn_common::bucket_place::{BucketAccessSet, BucketAct, BucketMode, BucketPlace};
 use cairn_common::standing_grant::{issue_holder_key, GrantHolder, HolderFacts};
-use cairn_db::storage::authority::{
-    self as store, GrantEndReason, GrantEnding, GrantSelector, NewAuthorizationEvent,
-};
+use cairn_db::storage::authority::{self as store, GrantEndReason, GrantEnding, GrantSelector};
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 
 use super::holder::{holder_facts_conn, issue_facts_conn, thread_is_active_conn};
+use super::thread_delegation::{
+    holder_context, honored, validate_child_conn, DelegationIssuer, NOT_A_CHILD,
+};
 use super::WORKSPACE_ID;
 use cairn_core_base::run_context::AuthenticatedAgent;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-pub const DELEGATION_ISSUER: &str = "thread_delegation";
-
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
-}
-
-pub async fn honored(
-    grants_db: &LocalDb,
-    grant: &AuthorityGrant,
-    request: &AuthorityRequest,
-    context: &AuthorityContext,
-    at: i64,
-) -> Result<bool, String> {
-    if !(matches!(grant.lifetime, AuthorityLifetime::Standing)
-        && grant.principal.actor.is_none()
-        && grant.matches(request, context, at))
-    {
-        return Ok(false);
-    }
-    store::sources_live(grants_db, grant, at)
-        .await
-        .map_err(|error| format!("could not read authority grants: {error}"))
-}
-
-fn holder_context(facts: &HolderFacts) -> AuthorityContext {
-    AuthorityContext {
-        audience: Some(AuthorityAudience::workspace(WORKSPACE_ID)),
-        run_id: Some(facts.run_id.clone()),
-        ..Default::default()
-    }
 }
 
 pub async fn reads_inside(
@@ -327,9 +297,6 @@ const NO_THREAD: &str =
      An issue's runs use a grant they hold but cannot hand it on.";
 const OTHER_PROJECT: &str = "Refused: a bucket is delegated only within its own project; cross-project access waits on cairn/9186.";
 const CLOSED_THREAD: &str = "Refused: a closed thread delegates nothing; reopen it first.";
-const NOT_A_CHILD: &str = "Refused: a thread delegates only to its own child issues (an issue whose nearest thread ancestor is this thread). \
-     Access for any other holder is the operator's to grant.";
-
 async fn granting_thread(
     run_db: &LocalDb,
     granter: &AuthenticatedAgent,
@@ -404,71 +371,27 @@ fn build_delegation(
     sources: Vec<String>,
 ) -> Result<PreparedDelegation, String> {
     let at = now();
-    let (principal, appearance) = granter.appearance(at)?;
-    let holder = GrantHolder::Issue {
-        project_id: place.project_id.clone(),
-        issue_id: issue_id.to_string(),
-        under_thread: Some(thread_id.to_string()),
+    let issuer = DelegationIssuer {
+        holder: GrantHolder::Issue {
+            project_id: place.project_id.clone(),
+            issue_id: issue_id.to_string(),
+            under_thread: Some(thread_id.to_string()),
+        },
+        by: granter.appearance(at)?,
+        at,
     };
-    let audience = AuthorityAudience::workspace(WORKSPACE_ID);
-    let grants: Vec<AuthorityGrant> = mode
+    let (grants, events): (Vec<_>, Vec<_>) = mode
         .grants()
         .into_iter()
         .map(|(action, modes)| {
-            let mut constraints = vec![AuthorityConstraint::Holder {
-                holder: holder.clone(),
-            }];
-            if let Some(modes) = modes {
-                constraints.push(AuthorityConstraint::MutationModes { modes });
-            }
-            AuthorityGrant {
-                id: uuid::Uuid::new_v4().to_string(),
-                scope: place.scope(action),
-                principal: AuthorityPrincipal::default(),
-                audience: audience.clone(),
-                lifetime: AuthorityLifetime::Standing,
-                constraints: AuthorityConstraintSet::new(constraints),
-                provenance: AuthorityProvenance {
-                    issuer: DELEGATION_ISSUER.to_string(),
-                    decision_actor: Some(principal.clone()),
-                    appearance_snapshot: Some(appearance.clone()),
-                    node_uri: Some(granter.home.clone()),
-                    delegated_from: sources.clone(),
-                    ..Default::default()
-                },
-                created_at: at,
-                expires_at: None,
-                consumed_at: None,
-                revoked_at: None,
-                lapsed_at: None,
-            }
+            issuer.prepare(
+                place.scope(action),
+                modes,
+                &sources,
+                format!("delegate {} to issue {issue_id}", mode.as_str()),
+            )
         })
-        .collect();
-    let events = grants
-        .iter()
-        .map(|grant| NewAuthorizationEvent {
-            scope: grant.scope.clone(),
-            mutation: None,
-            summary: format!("delegate {} to issue {issue_id}", mode.as_str()),
-            outcome: "grant_delegated".to_string(),
-            reason: DELEGATION_ISSUER.to_string(),
-            principal: AuthorityPrincipal {
-                node_uri: Some(granter.home.clone()),
-                run_id: Some(granter.run_id.clone()),
-                actor: Some(principal.clone()),
-                ..Default::default()
-            },
-            audience: audience.clone(),
-            run_id: Some(granter.run_id.clone()),
-            request_uri: None,
-            grant_id: Some(grant.id.clone()),
-            decision_actor: Some(principal.clone()),
-            appearance_snapshot: Some(appearance.clone()),
-            request_acceptance: None,
-            slot_use: None,
-            decided_at: at,
-        })
-        .collect();
+        .unzip();
     Ok(PreparedDelegation {
         delegation: store::Delegation {
             holder_key: issue_holder_key(&place.project_id, issue_id),
@@ -479,7 +402,7 @@ fn build_delegation(
             events,
             replaced_by: GrantEnding {
                 reason: GrantEndReason::Revoked,
-                by: Some((principal, appearance)),
+                by: Some(issuer.by),
             },
         },
         grants,
@@ -498,46 +421,22 @@ pub async fn delegate(
     if facts.project_id != place.project_id {
         return Err(OTHER_PROJECT.into());
     }
-    let (issue_project, issue) = {
-        let issue_id = issue_id.to_string();
-        run_db
-            .read(move |conn| {
-                let issue_id = issue_id.clone();
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            "SELECT project_id FROM issues WHERE id = ?1",
-                            params![issue_id.as_str()],
-                        )
-                        .await?;
-                    let project = match rows.next().await? {
-                        Some(row) => row.opt_text(0)?,
-                        None => None,
-                    };
-                    drop(rows);
-                    let issue = match project {
-                        Some(_) => Some(issue_facts_conn(conn, &issue_id).await?),
-                        None => None,
-                    };
-                    Ok((project, issue))
-                })
-            })
-            .await
-            .map_err(|error| error.to_string())?
-    };
-    let issue = issue.ok_or("Refused: no such issue.")?;
-    if issue_project.as_deref() != Some(place.project_id.as_str()) {
-        return Err(
-            "Refused: the issue is in another project; cross-project access waits on cairn/9186."
-                .into(),
-        );
-    }
-    if issue.resolved {
-        return Err("Refused: the issue is resolved, so nothing can be granted to it.".into());
-    }
-    if issue.parent_thread.as_ref().map(|parent| &parent.thread_id) != Some(&thread_id) {
-        return Err(NOT_A_CHILD.into());
-    }
+    let project_id = place.project_id.clone();
+    let child_thread_id = thread_id.clone();
+    let child_issue_id = issue_id.to_string();
+    run_db
+        .read(move |conn| {
+            let (project_id, thread_id, issue_id) = (
+                project_id.clone(),
+                child_thread_id.clone(),
+                child_issue_id.clone(),
+            );
+            Box::pin(
+                async move { validate_child_conn(conn, &project_id, &thread_id, &issue_id).await },
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
     let sources = within_cap(grants_db, &facts, place, mode).await?;
     let prepared = build_delegation(granter, &thread_id, place, issue_id, mode, sources)?;
     store::delegate_grants(grants_db, prepared.delegation, now())
@@ -724,7 +623,10 @@ pub async fn lapse_for_closed_thread_conn(
 mod tests {
     use super::*;
     use crate::authorization::{authorize, AuthorityActor};
-    use cairn_common::authorization::{AuthorityDecision, AuthorityReason};
+    use cairn_common::authorization::{
+        AuthorityAudience, AuthorityConstraintSet, AuthorityContext, AuthorityDecision,
+        AuthorityLifetime, AuthorityPrincipal, AuthorityProvenance, AuthorityReason,
+    };
     use std::sync::Arc;
 
     const OWNER_HOME: &str = "cairn://p/pk/owner";
@@ -825,6 +727,88 @@ mod tests {
             .into_iter()
             .map(|event| event.outcome)
             .collect()
+    }
+
+    #[test]
+    fn table_delegation_matches_only_exact_rows_with_current_child_facts() {
+        use super::super::thread_delegation::{matches_standing, prepare_thread_db_grant};
+        use cairn_common::authorization::{AuthorityAction, AuthorityMutation, AuthorityScope};
+        use cairn_common::standing_grant::{HolderIssue, ParentThread};
+
+        let scope = AuthorityScope::thread_db_rows("p", "t-owner", "Notes");
+        let (grant, event) = prepare_thread_db_grant(
+            scope.clone(),
+            "i-child",
+            agent("r-owner").appearance(2).unwrap(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(grant.scope, scope);
+        assert_eq!(event.grant_id.as_deref(), Some(grant.id.as_str()));
+        assert_eq!(event.decision_actor, grant.provenance.decision_actor);
+        assert!(event.appearance_snapshot.is_some());
+        assert!(grant.provenance.delegated_from.is_empty());
+        assert_eq!(scope.candidate_keys(), vec![scope.shorthand()]);
+        let facts = HolderFacts {
+            project_id: "p".into(),
+            run_id: "r-child".into(),
+            thread_id: None,
+            issue: Some(HolderIssue {
+                issue_id: "i-child".into(),
+                resolved: false,
+                parent_thread: Some(ParentThread {
+                    thread_id: "t-owner".into(),
+                    active: true,
+                }),
+            }),
+        };
+        let covers = |scope, facts: HolderFacts| {
+            let context = holder_context(&facts);
+            let request = AuthorityRequest::new(scope, AuthorityMutation::Update, String::new())
+                .with_holder(facts);
+            matches_standing(&grant, &request, &context, 2)
+        };
+        assert!(covers(
+            AuthorityScope::thread_db_rows("p", "t-owner", "NOTES"),
+            facts.clone(),
+        ));
+        for (project, thread, table) in [
+            ("q", "t-owner", "notes"),
+            ("p", "t-other", "notes"),
+            ("p", "t-owner", "other"),
+        ] {
+            assert!(!covers(
+                AuthorityScope::thread_db_rows(project, thread, table),
+                facts.clone(),
+            ));
+        }
+        assert!(!covers(
+            AuthorityScope::new(scope.place.clone(), AuthorityAction::Read),
+            facts.clone(),
+        ));
+        let mut changed = facts.clone();
+        changed.issue.as_mut().unwrap().resolved = true;
+        assert!(!covers(scope.clone(), changed));
+        let mut changed = facts.clone();
+        let parent = changed
+            .issue
+            .as_mut()
+            .unwrap()
+            .parent_thread
+            .as_mut()
+            .unwrap();
+        parent.thread_id = "t-other".into();
+        assert!(!covers(scope.clone(), changed));
+        let mut changed = facts;
+        changed
+            .issue
+            .as_mut()
+            .unwrap()
+            .parent_thread
+            .as_mut()
+            .unwrap()
+            .active = false;
+        assert!(!covers(scope, changed));
     }
 
     #[tokio::test]
