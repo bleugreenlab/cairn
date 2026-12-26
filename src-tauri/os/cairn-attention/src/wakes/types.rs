@@ -227,6 +227,8 @@ pub enum WakeDelivery {
         #[serde(default)]
         input_message_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored_message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reporter_uri: Option<String>,
     },
     Broadcast {

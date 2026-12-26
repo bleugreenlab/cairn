@@ -335,7 +335,7 @@ pub async fn settle_direct_for_job_conn(
 
     let now = chrono::Utc::now().timestamp();
     let wake = direct_wake_for_urgency(urgency);
-    insert_direct_message_conn(
+    let inserted = insert_direct_message_conn(
         conn,
         &NewDirect::system_to_one(
             message_id,
@@ -351,6 +351,14 @@ pub async fn settle_direct_for_job_conn(
         OnExisting::Ignore,
     )
     .await?;
+    if !inserted {
+        conn.execute(
+            "UPDATE messages SET urgency = ?2, wake_cause = ?3
+              WHERE id = ?1 AND channel_type = 'thread' AND urgency IS NULL",
+            params![message_id, urgency.as_str(), stored_wake_cause(cause)],
+        )
+        .await?;
+    }
     let key = crate::push::direct_push_key(message_id, trigger);
     let mut rows = conn
         .query(

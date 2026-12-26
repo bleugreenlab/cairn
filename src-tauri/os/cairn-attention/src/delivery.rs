@@ -1514,12 +1514,24 @@ async fn pushed_direct_message_with_source(
 ) -> (Option<cairn_domain::Message>, Option<String>) {
     let routed_db = runtime.host.database_for_job(&push.recipient).await;
     let db = routed_db.as_ref().unwrap_or(&runtime.private_db).as_ref();
-    let message = direct_push_message(
-        db,
-        push,
-        |id| async move { runtime.host.message(db, &id).await },
-    )
-    .await;
+    let mut message =
+        direct_push_message(
+            db,
+            push,
+            |id| async move { runtime.host.message(db, &id).await },
+        )
+        .await;
+    // WHY: a thread row names its thread, not a job; only the push says who reads it.
+    if let Some(carrier) = message.as_mut().filter(|carrier| {
+        carrier.channel_type == crate::models::ChannelType::Thread && carrier.recipients.is_empty()
+    }) {
+        carrier.recipients.push(cairn_domain::MessageRecipient {
+            job_id: Some(push.recipient.clone()),
+            address: Some(push.content_ref.clone()),
+            run_id_at_send: None,
+            wake: None,
+        });
+    }
     let operator_id = match message.as_ref() {
         Some(carrier) if routed_db.is_ok() => {
             exact_operator_message_id(runtime, db, push, carrier).await
@@ -1539,7 +1551,7 @@ async fn exact_operator_message_id(
 
     let id = crate::push::operator_message_id_from_key(&push.key)?;
     if crate::push::direct_message_id_from_key(&push.key)? != carrier.id
-        || carrier.channel_type != ChannelType::Direct
+        || (carrier.channel_type != ChannelType::Direct && carrier.id != id)
         || !carrier
             .recipients
             .iter()

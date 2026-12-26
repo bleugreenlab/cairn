@@ -1880,6 +1880,14 @@ mod tests {
             "{outcome:?}"
         );
         assert!(opened_turns(&stdin).is_empty());
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT COUNT(*) FROM messages", ())
+                .await
+                .unwrap(),
+            Some(1)
+        );
 
         name_agent("thread").await;
         let outcome = deliver_first(&orch, "and then this", None).await;
@@ -1898,6 +1906,129 @@ mod tests {
             opened.text
         );
         assert!(opened.text.contains("and then this"), "{}", opened.text);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stored_thread_message_whose_launch_failed_is_owed_through_its_own_row() {
+        use cairn_core::messages::delivery::{append_thread_message, ThreadSender};
+        use cairn_db::storage::RowExt;
+        let principal = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "fixture".into(),
+        };
+        let senders = [
+            (
+                "operator",
+                ThreadSender::AuthenticatedOperator {
+                    name: "operator",
+                    principal: &principal,
+                    source: None,
+                },
+                true,
+            ),
+            ("unverified", ThreadSender::Unverified, false),
+            (
+                "route",
+                ThreadSender::Route {
+                    route_id: "ambient",
+                    uri: "cairn://p/p/routes/ambient",
+                },
+                false,
+            ),
+            (
+                "system",
+                ThreadSender::System {
+                    name: "main cadence",
+                    uri: "cairn://reporters/main-cadence",
+                },
+                false,
+            ),
+        ];
+        for (case, sender, his) in senders {
+            let (orch, stdin) = never_run_thread(&format!("stored-failed-launch-{case}")).await;
+            let db = orch.db.local.clone();
+            let output = stdin.clone();
+            let _backend =
+                cairn_core::internal::orchestrator::session::install_orchestrator_test_session_backend(
+                    &orch,
+                    move || Box::new(RegisteringBackend(output.clone())),
+                );
+            db.execute("UPDATE jobs SET agent_config_id='absent' WHERE id='j'", ())
+                .await
+                .unwrap();
+            let id = append_thread_message(
+                &orch,
+                &db,
+                "t",
+                sender,
+                "please look",
+                cairn_core::messages::queued::DeliveryUrgency::Steer,
+            )
+            .await
+            .unwrap();
+
+            let rows = db
+                .query_all(
+                    "SELECT id || ' ' || channel_type || ' ' || urgency || ' ' || wake_cause
+                       FROM messages",
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows, [format!("{id} thread steer addressed")], "{case}");
+            let owed = cairn_attention::push::list_pending_live(&db, "j")
+                .await
+                .unwrap();
+            assert_eq!(owed.len(), 1, "{case}");
+            assert_eq!(
+                cairn_attention::push::direct_message_id_from_key(&owed[0].key),
+                Some(id.as_str()),
+                "{case}"
+            );
+
+            db.execute("UPDATE jobs SET agent_config_id='thread' WHERE id='j'", ())
+                .await
+                .unwrap();
+            let outcome = deliver_first(&orch, "and then this", None).await;
+            assert!(
+                matches!(
+                    outcome,
+                    cairn_attention::runtime::DeliveryOutcome::Launched { .. }
+                ),
+                "{case}: {outcome:?}"
+            );
+            let opened = await_opened(&stdin).await;
+            assert_eq!(
+                opened.text.matches("please look").count(),
+                1,
+                "{case}: {}",
+                opened.text
+            );
+            assert!(cairn_attention::push::list_pending_live(&db, "j")
+                .await
+                .unwrap()
+                .is_empty());
+
+            let data = db
+                .query_opt_text(
+                    "SELECT e.data FROM events e
+                       JOIN attention_pushes p ON p.delivered_event_id=e.id
+                      WHERE p.recipient='j'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .expect("the push names the event that carried it");
+            let event: serde_json::Value = serde_json::from_str(&data).unwrap();
+            let item = &event["raw"]["delivery_items"][0];
+            assert_eq!(item["operator_message_id"] == id.as_str(), his, "{case}");
+            if his {
+                let bound =
+                    |edge: &str| item["operator_content_range"][edge].as_u64().unwrap() as usize;
+                let words = &item["content"].as_str().unwrap()[bound("start")..bound("end")];
+                assert_eq!(words, "please look");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

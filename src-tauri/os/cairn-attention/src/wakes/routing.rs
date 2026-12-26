@@ -230,8 +230,14 @@ async fn route_targeted(
     request.sender = sender;
     request.operator_message_id = operator_message_id(event);
     request.input_message_id = input_message_id(event);
-    if let WakeDelivery::Targeted { reporter_uri, .. } = &event.delivery {
+    if let WakeDelivery::Targeted {
+        reporter_uri,
+        stored_message_id,
+        ..
+    } = &event.delivery
+    {
         request.reporter_uri = reporter_uri.as_deref();
+        request.stored_message_id = stored_message_id.as_deref();
     }
     match runtime.host.deliver(request).await {
         DeliveryOutcome::Persisted { .. } | DeliveryOutcome::Launched { .. } => {}

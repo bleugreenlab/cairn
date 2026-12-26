@@ -67,6 +67,7 @@ pub async fn deliver_direct(orch: &Orchestrator, request: DeliveryRequest<'_>) -
         Err(error) => return DeliveryOutcome::Failed(error),
     };
     let mut nudges = true;
+    let mut carrier = request.message_id;
     let receipts = request.receipts.to_vec();
     if run.is_none() && !request.request_settlement {
         if request.urgency == crate::messages::queued::DeliveryUrgency::Passive {
@@ -150,12 +151,12 @@ pub async fn deliver_direct(orch: &Orchestrator, request: DeliveryRequest<'_>) -
                     Err(error) => return DeliveryOutcome::Failed(format!("{failure}; {error}")),
                 };
                 nudges = run.is_some();
+                carrier = carrier.or(request.stored_message_id).or(carried);
                 log::warn!("{failure}; its message waits for the next turn");
             }
         }
     }
-    let message_id = request
-        .message_id
+    let message_id = carrier
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let settle_here = !receipts.is_empty() && std::sync::Arc::ptr_eq(&owning, &orch.db.local);
