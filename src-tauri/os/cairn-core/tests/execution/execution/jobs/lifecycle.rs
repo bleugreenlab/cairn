@@ -1717,6 +1717,274 @@ mod tests {
         assert_eq!(events_carrying(&orch, "user", "please look").await, 1);
     }
 
+    async fn never_run_thread(name: &str) -> (Orchestrator, Arc<Mutex<Vec<u8>>>) {
+        let orch = idle_cold_job(name).await;
+        let agents = orch.config_dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("thread.md"),
+            "---\nname: Thread\ndescription: Thread test agent\nmodels: [lg]\n---\nRespond.\n",
+        )
+        .unwrap();
+        orch.db
+            .local
+            .execute_script(
+                "DELETE FROM events; DELETE FROM turns; DELETE FROM runs;
+                 INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+                   VALUES('t','p','general','active','none',1,1);
+                 UPDATE jobs SET issue_id=NULL, thread_id='t', uri_segment='thread',
+                                 node_name='thread', agent_config_id='thread', status='idle',
+                                 current_turn_id=NULL WHERE id='j';",
+            )
+            .await
+            .unwrap();
+        (orch, Arc::default())
+    }
+
+    async fn deliver_first(
+        orch: &Orchestrator,
+        text: &str,
+        operator_message_id: Option<&str>,
+    ) -> cairn_attention::runtime::DeliveryOutcome {
+        let mut request = cairn_attention::runtime::DeliveryRequest::new(
+            "j",
+            text,
+            cairn_core::messages::queued::DeliveryUrgency::Steer,
+            super::WakeCause::Operator,
+        );
+        request.operator_message_id = operator_message_id;
+        cairn_core::internal::orchestrator::parent_wake::deliver_direct(orch, request).await
+    }
+
+    async fn current_session_backend(orch: &Orchestrator) -> Option<String> {
+        orch.db
+            .local
+            .query_opt_text(
+                "SELECT s.backend FROM jobs j JOIN sessions s ON s.id=j.current_session_id
+                  WHERE j.id='j'",
+                (),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_thread_opens_on_the_ollama_model_its_pool_selected() {
+        let (orch, stdin) = never_run_thread("first-thread-ollama").await;
+        orch.db
+            .local
+            .execute("UPDATE jobs SET model=NULL WHERE id='j'", ())
+            .await
+            .unwrap();
+        crate::execution::jobs::node_selection::tests::serve_only_ollama(&orch);
+        thread_original(&orch, VERIFIED).await;
+        let output = stdin.clone();
+        let _backend =
+            cairn_core::internal::orchestrator::session::install_orchestrator_test_session_backend(
+                &orch,
+                move || Box::new(RegisteringBackend(output.clone())),
+            );
+
+        let outcome = deliver_first(&orch, "please look", Some("thread-original")).await;
+        assert!(
+            matches!(
+                outcome,
+                cairn_attention::runtime::DeliveryOutcome::Launched { .. }
+            ),
+            "{outcome:?}"
+        );
+        let opened = await_opened(&stdin).await;
+        assert!(opened.text.contains("please look"), "{}", opened.text);
+        assert_eq!(
+            current_session_backend(&orch).await.as_deref(),
+            Some("ollama")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_opening_whose_launch_failed_arrives_with_the_next_one() {
+        let (orch, stdin) = never_run_thread("first-thread-failed-launch").await;
+        thread_original(&orch, VERIFIED).await;
+        let output = stdin.clone();
+        let _backend =
+            cairn_core::internal::orchestrator::session::install_orchestrator_test_session_backend(
+                &orch,
+                move || Box::new(RegisteringBackend(output.clone())),
+            );
+        let name_agent = |id: &'static str| {
+            let db = orch.db.local.clone();
+            async move {
+                db.execute("UPDATE jobs SET agent_config_id=?1 WHERE id='j'", (id,))
+                    .await
+                    .unwrap();
+            }
+        };
+
+        name_agent("absent").await;
+        let outcome = deliver_first(&orch, "please look", Some("thread-original")).await;
+        assert!(
+            matches!(
+                outcome,
+                cairn_attention::runtime::DeliveryOutcome::Persisted { .. }
+            ),
+            "{outcome:?}"
+        );
+        assert!(opened_turns(&stdin).is_empty());
+
+        name_agent("thread").await;
+        let outcome = deliver_first(&orch, "and then this", None).await;
+        assert!(
+            matches!(
+                outcome,
+                cairn_attention::runtime::DeliveryOutcome::Launched { .. }
+            ),
+            "{outcome:?}"
+        );
+        let opened = await_opened(&stdin).await;
+        assert_eq!(
+            opened.text.matches("please look").count(),
+            1,
+            "{}",
+            opened.text
+        );
+        assert!(opened.text.contains("and then this"), "{}", opened.text);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_beaten_to_the_first_launch_reaches_the_next_turn_once() {
+        let (orch, stdin) = never_run_thread("first-thread-raced-launch").await;
+        let launch_lock = orch.job_launch_lock("j");
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let launch_lock = launch_lock.clone();
+            move || {
+                let _guard = launch_lock.lock().unwrap();
+                held.send(()).unwrap();
+                let _ = released.recv();
+            }
+        });
+        is_held.recv().unwrap();
+        let unclaimed = Arc::strong_count(&launch_lock);
+        let losing = cairn_common::task::spawn({
+            let orch = orch.clone();
+            async move { deliver_first(&orch, "please look", None).await }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while Arc::strong_count(&launch_lock) == unclaimed {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the delivery never reached the launch lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "UPDATE sessions SET backend_id='native-w' WHERE id='sess-a';
+             INSERT INTO runs(id,job_id,session_id,status,started_at,start_mode,created_at,updated_at)
+               VALUES('run-w','j','sess-a','live',2,'fresh',2,2);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
+               VALUES('turn-w','sess-a','run-w','j',1,'running','initial',2,2,2);
+             UPDATE jobs SET status='running', current_turn_id='turn-w' WHERE id='j';",
+        )
+        .await
+        .unwrap();
+        let mut handle = RunHandle::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Some(
+                cairn_models::session::claude::ClaudeControl::boxed(Box::new(CapturedStdin(
+                    stdin.clone(),
+                ))),
+            ))),
+            Some("sess-a".to_string()),
+            Some("j".to_string()),
+        );
+        handle.transition_to_warm();
+        handle.model = Some("opus".to_string());
+        handle.backend = Some("claude".to_string());
+        orch.process_state
+            .register_process("run-w".into(), handle)
+            .unwrap();
+        let identity = orch
+            .process_state
+            .capture_process_identity("run-w")
+            .unwrap();
+        let owner = orch
+            .process_state
+            .begin_turn_if_identity(&identity, "turn-w")
+            .unwrap();
+        release.send(()).unwrap();
+        holder.join().unwrap();
+
+        let outcome = losing.await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                cairn_attention::runtime::DeliveryOutcome::Persisted { .. }
+            ),
+            "{outcome:?}"
+        );
+        assert!(opened_turns(&stdin).is_empty());
+
+        db.execute(
+            "UPDATE turns SET state='complete', ended_at=3 WHERE id='turn-w'",
+            (),
+        )
+        .await
+        .unwrap();
+        orch.process_state.transition_to_warm_if_owned(&owner);
+        for _ in 0..2 {
+            let flusher = orch.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                cairn_core::messages::delivery::flush_pending_directs_on_idle(&flusher, "run-w")
+            })
+            .await
+            .unwrap();
+        }
+        let opened = await_opened(&stdin).await;
+        assert_eq!(
+            opened.text.matches("please look").count(),
+            1,
+            "{}",
+            opened.text
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_messages_hold_does_not_stand_in_for_a_failed_opening() {
+        let (orch, _) = never_run_thread("first-thread-other-hold").await;
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "UPDATE jobs SET agent_config_id='absent' WHERE id='j';
+             INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES('turn-h','sess-a','j',1,'cancelled','follow_up',1,1);
+             INSERT INTO provider_limit_holds
+               (id,job_id,turn_id,backend,boundary_source,observed_text,created_at,updated_at,kind,resume_json)
+               VALUES('h','j','turn-h','claude','queue','Queued',1,1,'resume','{}');",
+        )
+        .await
+        .unwrap();
+
+        let outcome = deliver_first(&orch, "please look", None).await;
+        assert!(
+            matches!(
+                outcome,
+                cairn_attention::runtime::DeliveryOutcome::Persisted { .. }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM attention_pushes WHERE recipient='j'",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(1)
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_first_launch_takes_the_operators_name_only_with_a_principal() {
         for (case, provenance, his, sender, hint) in [

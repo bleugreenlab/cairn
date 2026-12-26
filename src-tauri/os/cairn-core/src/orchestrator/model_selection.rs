@@ -841,27 +841,32 @@ impl Orchestrator {
 
     #[doc(hidden)]
     pub fn job_selection(&self, job_id: &str) -> Result<Option<SelectionRecord>, String> {
-        let dbs = self.db.clone();
+        let orch = self.clone();
         let job_id = job_id.to_string();
-        let stored = run_db_blocking(move || async move {
-            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            db.read(move |conn| {
-                let job_id = job_id.clone();
-                Box::pin(async move {
-                    cairn_db::db_records::load_job_selection_conn(conn, &job_id).await
-                })
-            })
+        run_db_blocking(move || async move { orch.load_job_selection(&job_id).await })
+    }
+
+    pub(crate) async fn load_job_selection(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<SelectionRecord>, String> {
+        let db = cairn_core_base::routing::owning_db_for_job(&self.db, job_id)
             .await
-            .map_err(|error| error.to_string())
-        })?;
-        stored
-            .map(|json| {
-                serde_json::from_str(&json)
-                    .map_err(|error| format!("a stored selection does not parse: {error}"))
-            })
-            .transpose()
+            .map_err(|error| error.to_string())?;
+        let job_id = job_id.to_string();
+        db.read(move |conn| {
+            let job_id = job_id.clone();
+            Box::pin(
+                async move { cairn_db::db_records::load_job_selection_conn(conn, &job_id).await },
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|json| {
+            serde_json::from_str(&json)
+                .map_err(|error| format!("a stored selection does not parse: {error}"))
+        })
+        .transpose()
     }
 
     pub fn select_sub_model(

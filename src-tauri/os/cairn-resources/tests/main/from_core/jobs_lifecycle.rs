@@ -99,6 +99,44 @@ async fn cold_opening_line(orch: &Orchestrator) -> serde_json::Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_that_never_ran_changes_provider_without_a_transcript() {
+    let orch = idle_cold_job("never-run-provider-change").await;
+    let db = orch.db.local.clone();
+    db.execute_script(
+        "DELETE FROM events; DELETE FROM turns; DELETE FROM runs;
+         UPDATE jobs SET current_turn_id=NULL, model='gpt-5.6-sol' WHERE id='j';",
+    )
+    .await
+    .unwrap();
+    cairn_core::messages::queued::enqueue_idempotent_attributed(
+        &db,
+        "j",
+        "ship it",
+        cairn_core::messages::queued::Delivery::Queue,
+        "operator-send",
+        &cairn_common::identity::PrincipalRef::Machine {
+            device_id: "fixture".into(),
+        },
+        None,
+    )
+    .unwrap();
+
+    let line = cold_opening_line(&orch).await;
+    assert!(line.to_string().contains("ship it"), "{line}");
+    assert_eq!(
+        db.query_opt_text(
+            "SELECT s.backend FROM jobs j JOIN sessions s ON s.id=j.current_session_id
+              WHERE j.id='j'",
+            (),
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("codex")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_start_is_sent_synthetic_unless_it_serves_the_operator() {
     const BATCH_NOTICE: &str = "Your run batch finished.";
     for (case, carried, synthetic) in [

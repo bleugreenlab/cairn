@@ -2734,6 +2734,19 @@ pub fn continue_job_or_enqueue_with_before_resume_for_test(
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct MessageCustody(Arc<std::sync::atomic::AtomicBool>);
+
+impl MessageCustody {
+    fn take(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_taken(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ResumeContext {
     pub resolving_hold_id: Option<String>,
     pub suppress_user_event: bool,
@@ -2750,6 +2763,7 @@ pub struct ResumeContext {
     pub reporter_uri: Option<String>,
     pub expected_head_turn_id: Option<String>,
     pub remote_action: Option<(&'static str, cairn_db::remote_lifecycle::RemoteActor)>,
+    pub message_custody: MessageCustody,
 }
 
 #[doc(hidden)]
@@ -3568,6 +3582,10 @@ fn continue_job_launch_locked_inner(
     if let Some(refusal) = run_db_borrowed(super::unstarted_node_refusal(&owning_db, job_id))? {
         return Err(refusal);
     }
+    let message_custody = prompt_resume
+        .as_ref()
+        .map(|context| context.message_custody.clone())
+        .unwrap_or_default();
 
     if let Some((action, actor)) = prompt_resume
         .as_ref()
@@ -3593,6 +3611,7 @@ fn continue_job_launch_locked_inner(
             Some(subject),
             orch.services.clock.now(),
         ))?;
+        message_custody.take();
         return Err(reason);
     }
     let paced_continuation =
@@ -3613,6 +3632,7 @@ fn continue_job_launch_locked_inner(
                     Some(subject),
                     orch.services.clock.now(),
                 ))?;
+                message_custody.take();
                 return Err(reason);
             }
         };
@@ -3889,6 +3909,7 @@ fn continue_job_launch_locked_inner(
                         capacity,
                         Some(&json),
                     )?;
+                    message_custody.take();
                     pending_launch_turn.turn_id = None;
                     pending_launch_turn.wrote_running_job_id = None;
                 }
@@ -4025,6 +4046,7 @@ fn continue_job_launch_locked_inner(
                                 &refusal,
                                 Some(&json),
                             )?;
+                            message_custody.take();
                             pending_launch_turn.turn_id = None;
                             pending_launch_turn.wrote_running_job_id = None;
                         }
@@ -4326,33 +4348,37 @@ fn continue_job_launch_locked_inner(
                     ) {
                         ContinueAction::RotateToBackend(want) => {
                             log::info!(
-                                "Backend change {} -> {} for job {}; rotating with transcript seed",
+                                "Backend change {} -> {} for job {}; rotating onto a fresh session",
                                 session.backend,
                                 want,
                                 job_id
                             );
-                            let from_backend = session.backend.clone();
-                            let outcome = force_session_reseed(
+                            let rotation = rotate_seeding_any_transcript(
                                 orch,
                                 &owning_db,
                                 &job,
                                 &session,
-                                Some(&want),
-                                RotationReason::BackendChange,
-                                None,
+                                Rotation {
+                                    reason: RotationReason::BackendChange,
+                                    target_backend: Some(&want),
+                                    boundary: None,
+                                },
                             )?;
+                            let new_id = rotation.new_session_id;
                             let session_start = crate::backends::SessionStart::New {
-                                session_id: outcome.new_session_id.clone(),
+                                session_id: new_id.clone(),
                             };
                             let run_start_mode = run_start_mode(&session_start).to_string();
-                            let new_id = outcome.new_session_id.clone();
                             session_boundary = Some(SessionBoundary::provider_change(
-                                from_backend,
+                                session.backend.clone(),
                                 want,
                                 job.model.as_deref(),
-                                outcome.seed_content.len(),
+                                rotation.seed.as_ref().map_or(0, String::len),
                             ));
-                            reseed_outcome = Some(outcome);
+                            reseed_outcome = rotation.seed.map(|seed_content| ReseedOutcome {
+                                new_session_id: new_id.clone(),
+                                seed_content,
+                            });
                             (new_id, session_start, run_start_mode)
                         }
                         ContinueAction::RotateUnconfirmedStart => {
@@ -4361,13 +4387,23 @@ fn continue_job_launch_locked_inner(
                                 &session.id[..session.id.len().min(8)],
                                 job_id
                             );
-                            let rotation = rotate_unconfirmed_start(
+                            let rotation = rotate_seeding_any_transcript(
                                 orch,
                                 &owning_db,
                                 &job,
                                 &session,
-                                desired_backend.as_deref(),
-                            )?;
+                                Rotation {
+                                    reason: RotationReason::UnconfirmedStart,
+                                    target_backend: desired_backend.as_deref(),
+                                    boundary: None,
+                                },
+                            )
+                            .map_err(|error| {
+                                format!(
+                                    "Could not replace session {}, whose first launch never confirmed: {error}",
+                                    session.id
+                                )
+                            })?;
                             let new_id = rotation.new_session_id;
                             let session_start = crate::backends::SessionStart::New {
                                 session_id: new_id.clone(),
@@ -5093,6 +5129,7 @@ fn continue_job_launch_locked_inner(
                 now,
             )?;
         }
+        message_custody.take();
         if !trigger.synthetic {
             let mut event = crate::resume_timing::ResumeTimingEvent::new("user_message_persisted")
                 .elapsed(resume_started);
@@ -6766,53 +6803,35 @@ fn rotate_with_seed(
     })
 }
 
-struct UnconfirmedStartRotation {
+struct OptionallySeededRotation {
     new_session_id: String,
     seed: Option<String>,
 }
 
-fn rotate_unconfirmed_start(
+fn rotate_seeding_any_transcript(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
     session: &Session,
-    target_backend: Option<&str>,
-) -> Result<UnconfirmedStartRotation, String> {
-    let rotation = Rotation {
-        reason: RotationReason::UnconfirmedStart,
-        target_backend,
-        boundary: None,
-    };
+    rotation: Rotation<'_>,
+) -> Result<OptionallySeededRotation, String> {
     match compose_forced_reseed(orch, owning_db, job, session) {
         Ok(composed) => {
-            let outcome = apply_composed_reseed(
-                orch,
-                owning_db,
-                job,
-                session,
-                composed,
-                rotation,
-            )?;
-            Ok(UnconfirmedStartRotation {
+            let outcome = apply_composed_reseed(orch, owning_db, job, session, composed, rotation)?;
+            Ok(OptionallySeededRotation {
                 new_session_id: outcome.new_session_id,
                 seed: Some(outcome.seed_content),
             })
         }
-        Err(ComposeRefusal::NoTranscript) => Ok(UnconfirmedStartRotation {
-            new_session_id: rotate_job_onto_successor(
-                orch,
-                owning_db,
-                job,
-                session,
-                rotation,
-                0,
-            )?,
-            seed: None,
-        }),
-        Err(ComposeRefusal::Failed(error)) => Err(format!(
-            "Could not compose a seed to replace session {}, whose first launch never confirmed: {error}",
-            session.id
-        )),
+        Err(ComposeRefusal::NoTranscript) if session.backend_id.is_none() => {
+            Ok(OptionallySeededRotation {
+                new_session_id: rotate_job_onto_successor(
+                    orch, owning_db, job, session, rotation, 0,
+                )?,
+                seed: None,
+            })
+        }
+        Err(refusal) => Err(refusal.into()),
     }
 }
 

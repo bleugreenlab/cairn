@@ -122,7 +122,8 @@ pub use lifecycle::GoalReactivation;
 pub use lifecycle::{
     compose_launch_inputs, continue_job_impl, continue_job_or_enqueue,
     continue_job_or_enqueue_as_operator, continue_job_or_enqueue_as_remote, on_job_complete_impl,
-    prepare_job, preview_job_digest, resume_job_from_digest, DigestPreview, ResumeContext,
+    prepare_job, preview_job_digest, resume_job_from_digest, DigestPreview, MessageCustody,
+    ResumeContext,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use lifecycle::{

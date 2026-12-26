@@ -440,6 +440,43 @@ mod host_snapshot_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_keeps_the_provider_its_selection_chose_for_a_bare_tag() {
+        use crate::execution::jobs::node_selection::tests as selection;
+        use cairn_config::allotment::model_ref;
+        use cairn_core::execution::jobs::config_loading::load_agent_config;
+        use cairn_core::execution::jobs::node_selection::select_job_model;
+
+        let fx = fixture("host-select-ollama.db").await;
+        seed_thread_session(&fx, None).await;
+        selection::serve_only_ollama(&fx.orch);
+        select_job_model(&fx.orch, &fx.db, &fx.job("j").await).unwrap();
+        assert_eq!(
+            fx.job("j").await.model.as_deref(),
+            Some(selection::OLLAMA_TAG)
+        );
+
+        for pass in ["created", "refreshed"] {
+            fx.ensure("j", SnapshotFreshness::Tracking).await;
+            let job = fx.job("j").await;
+            let agent = load_agent_config(&fx.orch, &job).unwrap().unwrap();
+            assert_eq!(
+                agent.selection.as_ref().map(model_ref),
+                Some(format!("ollama/{}", selection::OLLAMA_TAG)),
+                "{pass}"
+            );
+            assert_eq!(
+                cairn_core::internal::backends::effective_backend_name(
+                    agent.selection.as_ref(),
+                    job.model.as_deref()
+                )
+                .as_deref(),
+                Some("ollama"),
+                "{pass}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_thread_that_already_ran_is_not_reselected() {
         use crate::execution::jobs::node_selection::tests as selection;
         use cairn_core::execution::jobs::node_selection::select_job_model;

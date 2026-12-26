@@ -62,10 +62,11 @@ pub async fn deliver_direct(orch: &Orchestrator, request: DeliveryRequest<'_>) -
         log::debug!("skipped attention for job {short}: its thread is closed");
         return DeliveryOutcome::Refused("its thread is closed".to_string());
     }
-    let run = match crate::messages::delivery::latest_run_for_job_async(&owning, job_id).await {
+    let mut run = match crate::messages::delivery::latest_run_for_job_async(&owning, job_id).await {
         Ok(run) => run,
         Err(error) => return DeliveryOutcome::Failed(error),
     };
+    let mut nudges = true;
     let receipts = request.receipts.to_vec();
     if run.is_none() && !request.request_settlement {
         if request.urgency == crate::messages::queued::DeliveryUrgency::Passive {
@@ -75,16 +76,16 @@ pub async fn deliver_direct(orch: &Orchestrator, request: DeliveryRequest<'_>) -
             );
         }
         let carried = request.operator_message_id.or(request.input_message_id);
-        let resume = (carried.is_some() || request.reporter_uri.is_some()).then(|| {
-            crate::execution::jobs::ResumeContext {
-                goal_reactivation: request
-                    .operator_message_id
-                    .map(crate::execution::jobs::GoalReactivation::operator_message),
-                carried_thread_message_id: carried.map(str::to_owned),
-                reporter_uri: request.reporter_uri.map(str::to_owned),
-                ..Default::default()
-            }
-        });
+        let custody = crate::execution::jobs::MessageCustody::default();
+        let resume = crate::execution::jobs::ResumeContext {
+            goal_reactivation: request
+                .operator_message_id
+                .map(crate::execution::jobs::GoalReactivation::operator_message),
+            carried_thread_message_id: carried.map(str::to_owned),
+            reporter_uri: request.reporter_uri.map(str::to_owned),
+            message_custody: custody.clone(),
+            ..Default::default()
+        };
         let verified = match request.operator_message_id {
             Some(id) => cairn_db::operator_deliveries::message_names_operator(&owning, id)
                 .await
@@ -108,13 +109,13 @@ pub async fn deliver_direct(orch: &Orchestrator, request: DeliveryRequest<'_>) -
             Some(hint) => message.framed(format!("({hint})")),
             None => message,
         };
-        return match crate::execution::jobs::continue_job_impl(
+        match crate::execution::jobs::continue_job_impl(
             request.cause,
             orch,
             job_id,
             Some(message),
             None,
-            resume,
+            Some(resume),
         ) {
             Ok(_) => {
                 log::info!("launched job {short} for an attention delivery");
@@ -131,12 +132,27 @@ pub async fn deliver_direct(orch: &Orchestrator, request: DeliveryRequest<'_>) -
                         log::warn!("settling receipts for launched job {short}: {error}");
                     }
                 }
-                DeliveryOutcome::Launched {
+                return DeliveryOutcome::Launched {
                     job_id: job_id.to_string(),
-                }
+                };
             }
-            Err(error) => DeliveryOutcome::Failed(format!("could not launch job {short}: {error}")),
-        };
+            Err(error) => {
+                let failure = format!("could not launch job {short}: {error}");
+                // WHY: a sender with receipts retries a failed delivery itself, and a hold or the
+                // transcript already keeps these words; storing them again would deliver them twice.
+                if !receipts.is_empty() || custody.is_taken() {
+                    return DeliveryOutcome::Failed(failure);
+                }
+                run = match crate::messages::delivery::latest_run_for_job_async(&owning, job_id)
+                    .await
+                {
+                    Ok(run) => run,
+                    Err(error) => return DeliveryOutcome::Failed(format!("{failure}; {error}")),
+                };
+                nudges = run.is_some();
+                log::warn!("{failure}; its message waits for the next turn");
+            }
+        }
     }
     let message_id = request
         .message_id
@@ -218,12 +234,14 @@ pub async fn deliver_direct(orch: &Orchestrator, request: DeliveryRequest<'_>) -
         serde_json::json!({"table": "messages", "action": "insert"}),
     );
     orch.notifier.emit_change("attention_pushes");
-    match crate::messages::delivery::nudge_job_for_urgency(orch, job_id, request.urgency) {
-        Ok(_) => log::info!(
-            "queued attention direct {message_id} for job {short} with {} urgency",
-            request.urgency.as_str()
-        ),
-        Err(error) => log::warn!("failed to nudge job {short} for attention: {error}"),
+    if nudges {
+        match crate::messages::delivery::nudge_job_for_urgency(orch, job_id, request.urgency) {
+            Ok(_) => log::info!(
+                "queued attention direct {message_id} for job {short} with {} urgency",
+                request.urgency.as_str()
+            ),
+            Err(error) => log::warn!("failed to nudge job {short} for attention: {error}"),
+        }
     }
     DeliveryOutcome::Persisted {
         message_id,

@@ -370,8 +370,12 @@ pub async fn ensure_host_agent_snapshot(
     job: &DbJob,
     freshness: SnapshotFreshness,
 ) -> Result<Option<String>, String> {
+    let recorded = orch
+        .load_job_selection(&job.id)
+        .await?
+        .map(|record| record.chosen);
     let Some(execution_id) = job.execution_id.clone() else {
-        return create_host_execution(orch, job, job.agent_config_id.as_deref(), None)
+        return create_host_execution(orch, job, job.agent_config_id.as_deref(), recorded.as_ref())
             .await
             .map(Some);
     };
@@ -383,6 +387,7 @@ pub async fn ensure_host_agent_snapshot(
         &execution_id,
         agent_config_id,
         job.model.as_deref(),
+        recorded.as_ref(),
         &job.project_id,
         freshness,
     )
@@ -395,6 +400,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     execution_id: &str,
     agent_config_id: &str,
     job_model: Option<&str>,
+    recorded: Option<&crate::models::ModelSelection>,
     project_id: &str,
     freshness: SnapshotFreshness,
 ) -> Result<(), String> {
@@ -438,18 +444,19 @@ pub(crate) async fn ensure_execution_agent_snapshot(
         None
     };
     let job_model = current_model.as_deref().or(job_model);
+    // WHY: A model edit rewrites the snapshot's selection but not the job's recorded one, so the snapshot speaks first.
+    let carried = stored
+        .as_ref()
+        .and_then(|agent| agent.selection.as_ref())
+        .filter(|selection| Some(selection.model.as_str()) == job_model)
+        .or(recorded);
 
     // WHY: An existing snapshot can survive a temporary config read failure; a missing snapshot cannot supply launch policy.
     let resolution = orch
         .library_roots_async(Some(project_id))
         .await
         .and_then(|roots| {
-            let agent = resolve_host_agent(
-                &roots,
-                agent_config_id,
-                job_model,
-                stored.as_ref().and_then(|agent| agent.selection.as_ref()),
-            )?;
+            let agent = resolve_host_agent(&roots, agent_config_id, job_model, carried)?;
             Ok((roots, agent))
         });
     let (roots, mut resolved) = match resolution {
@@ -519,6 +526,7 @@ pub async fn seat_job_selection(
         &execution_id,
         agent_id,
         job.model.as_deref(),
+        Some(selection),
         &job.project_id,
         SnapshotFreshness::for_job(&job),
     )

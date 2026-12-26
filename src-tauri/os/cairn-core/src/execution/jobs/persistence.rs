@@ -919,6 +919,7 @@ pub async fn insert_child_with_agent_snapshot(
         &execution_id,
         &input.agent_config_id,
         input.model.as_deref(),
+        input.selection.as_ref(),
         &input.project_id,
         SnapshotFreshness::Frozen,
     )

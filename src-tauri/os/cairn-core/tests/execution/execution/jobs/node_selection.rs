@@ -125,6 +125,30 @@ pub(super) mod tests {
         }
     }
 
+    pub(in crate::execution::jobs) const OLLAMA_TAG: &str = "qwen3.8:27b-mlx";
+
+    pub(in crate::execution::jobs) fn serve_only_ollama(orch: &Orchestrator) {
+        let member = format!("ollama/{OLLAMA_TAG}");
+        orch.update_settings(UpdateSettings {
+            enabled_providers: Some(vec!["claude".into(), "ollama".into()]),
+            models: Some(ladder(&[(member.as_str(), "lg")])),
+            ..Default::default()
+        })
+        .unwrap();
+        for (backend, models) in [
+            ("claude", claude_models()),
+            ("ollama", vec![chat(OLLAMA_TAG)]),
+        ] {
+            orch.seed_model_catalog_for_test(ProviderModelCatalog {
+                backend: backend.into(),
+                models,
+                options: Vec::new(),
+                refreshed_at: Some(1),
+                error: None,
+            });
+        }
+    }
+
     #[tokio::test]
     async fn spawned_tasks_select_independently_of_the_shared_agent_snapshot() {
         use cairn_core::execution::delegation::{
