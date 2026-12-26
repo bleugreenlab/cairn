@@ -1472,6 +1472,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clears_only_proven_stale_job_selections() {
+        let temp = tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("job-selections.db"))
+            .await
+            .unwrap();
+        db.execute_batch(
+            r#"
+            CREATE TABLE executions (id TEXT PRIMARY KEY, snapshot TEXT);
+            CREATE TABLE jobs (
+                id TEXT PRIMARY KEY, model TEXT, selection TEXT, execution_id TEXT,
+                agent_config_id TEXT, thread_id TEXT, parent_job_id TEXT
+            );
+            INSERT INTO executions VALUES
+                ('host', '{"agents":{"agent.v1":{"selection":{"model":"same","backend":"custom"}},"other":{"selection":{"model":"same","backend":"claude"}}}}'),
+                ('unpinned', '{"agents":{"agent.v1":{}}}'),
+                ('old_pin', '{"agents":{"agent.v1":{"selection":{"model":"old","backend":"claude"}}}}'),
+                ('bad_snapshot', '{bad');
+            "#,
+        )
+        .await
+        .unwrap();
+
+        let cases = [
+            (
+                "model_edit",
+                Some("old"),
+                "host",
+                "agent.v1",
+                true,
+                false,
+                true,
+            ),
+            (
+                "recipe_model_edit",
+                Some("old"),
+                "host",
+                "agent.v1",
+                false,
+                false,
+                true,
+            ),
+            (
+                "provider_edit",
+                Some("same"),
+                "host",
+                "agent.v1",
+                true,
+                false,
+                true,
+            ),
+            (
+                "matching",
+                Some("same"),
+                "host",
+                "other",
+                true,
+                false,
+                false,
+            ),
+            (
+                "different_agent",
+                Some("same"),
+                "host",
+                "absent",
+                true,
+                false,
+                false,
+            ),
+            (
+                "recipe_provider",
+                Some("same"),
+                "host",
+                "agent.v1",
+                false,
+                false,
+                false,
+            ),
+            (
+                "child_provider",
+                Some("same"),
+                "host",
+                "agent.v1",
+                true,
+                true,
+                false,
+            ),
+            (
+                "unpinned",
+                Some("same"),
+                "unpinned",
+                "agent.v1",
+                true,
+                false,
+                false,
+            ),
+            (
+                "old_pin",
+                Some("same"),
+                "old_pin",
+                "agent.v1",
+                true,
+                false,
+                false,
+            ),
+            ("no_job_model", None, "host", "agent.v1", true, false, false),
+            (
+                "bad_snapshot",
+                Some("same"),
+                "bad_snapshot",
+                "agent.v1",
+                true,
+                false,
+                false,
+            ),
+        ];
+        let selection = r#"{"chosen":{"model":"same","backend":"claude"},"extras":{"reasoningEffort":"medium"}}"#;
+        for (id, model, execution, agent, thread, child, _) in cases {
+            db.execute(
+                "INSERT INTO jobs VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                (
+                    id,
+                    model,
+                    selection,
+                    execution,
+                    agent,
+                    thread.then_some("thread"),
+                    child.then_some("parent"),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+
+        let migration = &TURSO_MIGRATIONS[migration_position("clear_stale_job_selections")];
+        db.execute_batch(migration.sql()).await.unwrap();
+        for (id, model, _, _, _, _, cleared) in cases {
+            let actual = db
+                .query_one(
+                    "SELECT model, selection FROM jobs WHERE id = ?1",
+                    (id,),
+                    |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                actual,
+                (
+                    model.map(str::to_owned),
+                    (!cleared).then(|| selection.to_owned())
+                ),
+                "{id}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn preview_failure_log_backfills_legacy_output() {
         let temp = tempdir().unwrap();
         let db = LocalDb::open_unsynced_for_test(temp.path().join("preview-log.db"))

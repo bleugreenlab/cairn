@@ -242,9 +242,20 @@ pub(super) mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            if edited {
+                db.execute(
+                    "UPDATE jobs SET selection = '{\"chosen\":{\"backend\":\"codex\",\"model\":\"gpt-5.6-sol\"}}' WHERE id = ?1",
+                    params![child.as_str()],
+                )
+                .await
+                .unwrap();
+            }
             cairn_core::execution::snapshot_edit::sync_pending_recipe_models(db, "e", &snapshot)
                 .await
                 .unwrap();
+            if edited {
+                assert!(orch.job_selection(child).unwrap().is_none());
+            }
             if expected == "claude/opus" {
                 cairn_core::execution::snapshot_edit::update_execution_agent(
                     &orch,
@@ -316,6 +327,10 @@ pub(super) mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(
+            model_ref(&launch(&orch, &db, "build-1").unwrap().chosen),
+            "claude/opus"
+        );
         cairn_core::execution::snapshot_edit::update_execution_agent(
             &orch,
             "x",
@@ -332,6 +347,10 @@ pub(super) mod tests {
         let edited = job(&db, "build-1");
         assert_eq!(edited.current_session_id.as_deref(), Some("s"));
         assert_eq!(edited.model.as_deref(), Some("gpt-5.6-terra"));
+        assert!(orch.job_selection("build-1").unwrap().is_none());
+        let probe =
+            cairn_core::execution::jobs::node_selection::probe_launch(&orch, "build-1").unwrap();
+        assert_eq!(probe.backend.as_deref(), Some("codex"));
         assert_eq!(
             model_ref(&launch(&orch, &db, "build-1").unwrap().chosen),
             "codex/gpt-5.6-terra"

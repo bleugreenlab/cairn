@@ -85,7 +85,7 @@ pub async fn update_with_lifecycle(
             db,
             &session_job_id,
             &selection.backend,
-            Some(selection.model.as_str()),
+            None,
         )
         .await
         .map_err(CairnError::Internal)?;

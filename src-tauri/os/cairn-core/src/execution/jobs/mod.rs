@@ -161,7 +161,7 @@ pub(crate) use turns::{goal_admission_reads_job_status, goal_start_superseded_by
 
 pub(crate) use snapshots::{
     ensure_host_agent_snapshot, install_prepared_host_conn, prepare_thread_host,
-    seat_job_selection, seat_job_selection_conn, PreparedHost, SnapshotFreshness,
+    seat_job_selection, PreparedHost, SnapshotFreshness,
 };
 
 pub(crate) use snapshots::store_blocking_write_result_with_resolution;

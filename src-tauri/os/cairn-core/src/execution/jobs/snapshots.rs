@@ -434,17 +434,32 @@ pub(crate) async fn ensure_execution_agent_snapshot(
         return Ok(());
     }
 
-    // WHY: Reload the job model under the lock rather than replacing a newer pin with the pre-lock value.
-    let current_model = if freshness == SnapshotFreshness::Tracking {
-        db.query_opt_text(
-            "SELECT model FROM jobs WHERE execution_id = ?1 AND agent_config_id = ?2 AND thread_id IS NOT NULL AND parent_job_id IS NULL LIMIT 1",
+    // WHY: Reload both fields under the lock rather than replacing a newer pin with pre-lock state.
+    let current = if freshness == SnapshotFreshness::Tracking {
+        use cairn_core_base::storage::RowExt;
+        db.query_opt(
+            "SELECT model, selection FROM jobs WHERE execution_id = ?1 AND agent_config_id = ?2 AND thread_id IS NOT NULL AND parent_job_id IS NULL LIMIT 1",
             (execution_id.to_string(), agent_config_id.to_string()),
-        ).await.map_err(|error| db_error("Failed to read tracking host model", error))?
+            |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .map_err(|error| db_error("Failed to read tracking host model", error))?
     } else {
         None
     };
-    let job_model = current_model.as_deref().or(job_model);
-    // WHY: A model edit rewrites the snapshot's selection but not the job's recorded one, so the snapshot speaks first.
+    let current_record = current
+        .as_ref()
+        .and_then(|(_, selection)| selection.as_deref())
+        .map(serde_json::from_str::<crate::execution::model_selection::SelectionRecord>)
+        .transpose()
+        .map_err(|error| format!("a stored selection does not parse: {error}"))?;
+    let (job_model, recorded) = match &current {
+        Some((model, _)) => (
+            model.as_deref(),
+            current_record.as_ref().map(|record| &record.chosen),
+        ),
+        None => (job_model, recorded),
+    };
     let carried = stored
         .as_ref()
         .and_then(|agent| agent.selection.as_ref())
@@ -565,6 +580,24 @@ pub(crate) async fn seat_job_selection_conn(
     let agent = snapshot.agents.get_mut(agent_id).ok_or_else(|| {
         cairn_core_base::storage::DbError::Row("the host has no job agent".into())
     })?;
+    if agent.selection.as_ref() == Some(selection) {
+        use cairn_core_base::storage::RowExt;
+        let mut rows = conn
+            .query("SELECT model, selection FROM jobs WHERE id = ?1", (job_id,))
+            .await?;
+        if let Some(row) = rows.next().await? {
+            let model = row.opt_text(0)?;
+            let recorded = row.opt_text(1)?;
+            if model.as_deref() == Some(selection.model.as_str())
+                && recorded.as_deref().is_none_or(|json| {
+                    serde_json::from_str::<crate::execution::model_selection::SelectionRecord>(json)
+                        .is_ok_and(|record| record.chosen == *selection)
+                })
+            {
+                return Ok(());
+            }
+        }
+    }
     agent.selection = Some(selection.clone());
     let json = snapshot
         .to_json()
@@ -574,16 +607,13 @@ pub(crate) async fn seat_job_selection_conn(
         (json, execution_id),
     )
     .await?;
-    conn.execute(
-        "UPDATE jobs SET model = ?1, updated_at = ?2 WHERE id = ?3",
-        (
-            selection.model.to_string(),
-            chrono::Utc::now().timestamp(),
-            job_id,
-        ),
+    cairn_db::db_records::edit_job_model_conn(
+        conn,
+        job_id,
+        selection.model.as_str(),
+        chrono::Utc::now().timestamp(),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 #[derive(Debug, Clone)]

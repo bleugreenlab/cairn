@@ -409,9 +409,58 @@ mod host_snapshot_tests {
         select_job_model(&fx.orch, &fx.db, &fx.job("j").await).unwrap();
         assert_eq!(fx.orch.job_selection("j").unwrap().as_ref(), Some(&stored));
 
+        let mut pool_record = stored;
+        pool_record.extras.reasoning_effort = Some("medium".into());
+        let record_json = serde_json::to_string(&pool_record).unwrap();
+        fx.db
+            .execute(
+                "UPDATE jobs SET selection = ?1 WHERE id = 'j'",
+                params![record_json.as_str()],
+            )
+            .await
+            .unwrap();
+        let execution_id = fx.ensure("j", SnapshotFreshness::Tracking).await;
+        cairn_core::execution::snapshot_edit::update_execution_agent(
+            &fx.orch,
+            &execution_id,
+            "thread",
+            serde_json::json!({ "prompt": "Revised thread prompt." }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fx.orch.job_selection("j").unwrap().as_ref(),
+            Some(&pool_record)
+        );
+        seat_job_selection(&fx.orch, "j", &pool_record.chosen)
+            .await
+            .unwrap();
+        assert_eq!(
+            fx.orch.job_selection("j").unwrap().as_ref(),
+            Some(&pool_record)
+        );
+
+        select_job_model(&fx.orch, &fx.db, &fx.job("j").await).unwrap();
+        fx.ensure("j", SnapshotFreshness::Tracking).await;
+        let agent = load_agent_config(&fx.orch, &fx.job("j").await)
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent.prompt, "Revised thread prompt.");
+        assert_eq!(
+            agent.extras.unwrap().reasoning_effort.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            fx.orch.job_selection("j").unwrap().as_ref(),
+            Some(&pool_record)
+        );
+
         let mut stale_job = fx.job("j").await;
         let custom = cairn_core::models::ModelSelection::new("custom", Model::new("gpt-5.6-sol"));
         seat_job_selection(&fx.orch, "j", &custom).await.unwrap();
+        assert!(fx.orch.job_selection("j").unwrap().is_none());
         let agent = cairn_core::execution::jobs::config_loading::load_launch_agent_config(
             &fx.orch,
             &mut stale_job,
@@ -421,6 +470,35 @@ mod host_snapshot_tests {
         assert_eq!(agent.selection.as_ref(), Some(&custom));
 
         let neon = cairn_core::models::ModelSelection::new("agy", Model::new("gemini-4-neon-high"));
+        for pin in [&custom, &neon] {
+            seat_job_selection(&fx.orch, "j", pin).await.unwrap();
+            let mut snapshot = serde_json::to_value(fx.snapshot(&execution_id).await).unwrap();
+            snapshot["agents"]["thread"]
+                .as_object_mut()
+                .unwrap()
+                .remove("editedKeys");
+            fx.db
+                .execute(
+                    "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
+                    params![snapshot.to_string(), execution_id.as_str()],
+                )
+                .await
+                .unwrap();
+            fx.db
+                .execute(
+                    "UPDATE jobs SET selection = ?1 WHERE id = 'j'",
+                    params![record_json.as_str()],
+                )
+                .await
+                .unwrap();
+            fx.ensure("j", SnapshotFreshness::Tracking).await;
+            let snapshot = fx.snapshot(&execution_id).await;
+            assert_eq!(snapshot.agents["thread"].selection.as_ref(), Some(pin));
+            let agent = load_agent_config(&fx.orch, &fx.job("j").await)
+                .unwrap()
+                .unwrap();
+            assert_eq!(agent.selection.as_ref(), Some(pin));
+        }
         seat_job_selection(&fx.orch, "j", &neon).await.unwrap();
         let agent = cairn_core::execution::jobs::config_loading::load_launch_agent_config(
             &fx.orch,

@@ -339,11 +339,7 @@ pub(crate) async fn rotate_session_conn(
             session.account_id = Some(account.to_string());
         }
         if let Some(model) = commit.model.as_deref() {
-            conn.execute(
-                "UPDATE jobs SET model = ?1, updated_at = ?2 WHERE id = ?3",
-                params![model, now, job_id],
-            )
-            .await?;
+            cairn_db::db_records::edit_job_model_conn(conn, job_id, model, now).await?;
         }
         if let Some(boundary) = commit.boundary.as_ref() {
             crate::messages::transcript::insert_session_boundary_conn(
@@ -379,8 +375,8 @@ mod tests {
               VALUES ('ws-pc', 'Workspace', 1, 1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
               VALUES ('proj-pc', 'ws-pc', 'Project', 'PC', '/tmp/pc', 1, 1);
-             INSERT INTO jobs(id, project_id, status, model, current_session_id, created_at, updated_at)
-              VALUES ('job-pc', 'proj-pc', 'running', 'claude-opus-4', 'sess-pc-1', 1, 1);
+             INSERT INTO jobs(id, project_id, status, model, selection, current_session_id, created_at, updated_at)
+              VALUES ('job-pc', 'proj-pc', 'running', 'claude-opus-4', '{}', 'sess-pc-1', 1, 1);
              INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
               VALUES ('sess-pc-1', 'job-pc', 'claude', 'open', 1, 1, 1);",
         )
@@ -393,6 +389,12 @@ mod tests {
         db.query_text("SELECT model FROM jobs WHERE id = 'job-pc'", ())
             .await
             .expect("read the job's model")
+    }
+
+    async fn job_selection(db: &LocalDb) -> Option<String> {
+        db.query_opt_text("SELECT selection FROM jobs WHERE id = 'job-pc'", ())
+            .await
+            .expect("read the job's selection")
     }
 
     async fn current_session(db: &LocalDb) -> Option<String> {
@@ -564,6 +566,7 @@ mod tests {
             Some("gpt-5-codex"),
             "the rotation must carry the model the successor will launch"
         );
+        assert_eq!(job_selection(&db).await, None);
         assert_eq!(
             current_session(&db).await.as_deref(),
             Some(successor.id.as_str()),
@@ -610,6 +613,7 @@ mod tests {
             Some("claude-opus-4"),
             "the model must not survive the transition that failed to carry it"
         );
+        assert_eq!(job_selection(&db).await.as_deref(), Some("{}"));
         assert_eq!(
             current_session(&db).await.as_deref(),
             Some("sess-pc-2"),

@@ -13,18 +13,88 @@ pub fn select_job_model(
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
 ) -> Result<(), SelectionRefusal> {
-    match choose_job_model(orch, owning_db, job)? {
-        None => {}
-        Some(Choice::Pinned(record)) => {
-            log::info!("[select] job {}: {}", job.id, record.provenance);
-            orch.store_job_selection(&job.id, &record)?;
-        }
-        Some(Choice::Selected(record)) => {
-            log::info!("[select] job {}: {}", job.id, record.provenance);
-            store_node_model(owning_db, &job.id, &record)?;
-        }
+    if job.agent_config_id.is_none() {
+        return Ok(());
+    }
+    let guard = LaunchSelectionGuard::capture(owning_db, job)?;
+    if let Some(choice) = choose_guarded_job_model(orch, owning_db, job, &guard)? {
+        store_launch_selection(owning_db, &job.id, guard, choice)?;
     }
     Ok(())
+}
+
+const STALE_LAUNCH_SELECTION: &str = "The job's model selection inputs changed; retry launch";
+
+#[derive(PartialEq, Eq)]
+struct LaunchSelectionGuard {
+    model: Option<String>,
+    current_session_id: Option<String>,
+    execution_id: Option<String>,
+    selection: Option<String>,
+    snapshot: Option<String>,
+    session_backend: Option<String>,
+    session_backend_id: Option<String>,
+    session_status: Option<String>,
+    fork_provider: Option<String>,
+}
+
+impl LaunchSelectionGuard {
+    fn capture(owning_db: &Arc<LocalDb>, job: &DbJob) -> Result<Self, String> {
+        let db = owning_db.clone();
+        let job_id = job.id.clone();
+        let guard = run_db(async move {
+            db.read(move |conn| {
+                let job_id = job_id.clone();
+                Box::pin(async move { Self::read(conn, &job_id).await })
+            })
+            .await
+            .map_err(|error| db_error("Failed to read the job's model selection inputs", error))
+        })?
+        .ok_or(STALE_LAUNCH_SELECTION)?;
+        if guard.model != job.model
+            || guard.current_session_id != job.current_session_id
+            || guard.execution_id != job.execution_id
+        {
+            return Err(STALE_LAUNCH_SELECTION.into());
+        }
+        Ok(guard)
+    }
+
+    async fn read(
+        conn: &cairn_db::storage::TrackedConnection,
+        job_id: &str,
+    ) -> DbResult<Option<Self>> {
+        let mut rows = conn
+            .query(
+                "SELECT j.model, j.current_session_id, j.execution_id, j.selection,
+                        e.snapshot, s.backend, s.backend_id, s.status,
+                        CASE WHEN s.backend_id IS NULL AND parent.id IS NOT NULL
+                                   AND parent.job_id IS NOT j.id THEN s.backend END
+                   FROM jobs j
+                   LEFT JOIN executions e ON e.id = j.execution_id
+                   LEFT JOIN sessions s ON s.id = j.current_session_id
+                   LEFT JOIN sessions parent ON parent.id = s.parent_session_id
+                  WHERE j.id = ?1",
+                (job_id,),
+            )
+            .await?;
+        rows.next()
+            .await?
+            .map(|row| {
+                Ok(Self {
+                    model: row.opt_text(0)?,
+                    current_session_id: row.opt_text(1)?,
+                    execution_id: row.opt_text(2)?,
+                    selection: row.opt_text(3)?,
+                    snapshot: row.opt_text(4)?,
+                    session_backend: row.opt_text(5)?,
+                    session_backend_id: row.opt_text(6)?,
+                    session_status: row.opt_text(7)?,
+                    fork_provider: row.opt_text(8)?,
+                })
+            })
+            .transpose()
+    }
 }
 
 #[doc(hidden)]
@@ -81,14 +151,42 @@ pub fn choose_job_model(
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
 ) -> Result<Option<Choice>, SelectionRefusal> {
+    if job.agent_config_id.is_none() {
+        return Ok(None);
+    }
+    let guard = LaunchSelectionGuard::capture(owning_db, job)?;
+    choose_guarded_job_model(orch, owning_db, job, &guard)
+}
+
+fn choose_guarded_job_model(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    job: &DbJob,
+    guard: &LaunchSelectionGuard,
+) -> Result<Option<Choice>, SelectionRefusal> {
     let Some(agent_id) = job.agent_config_id.as_deref() else {
         return Ok(None);
     };
-    if orch.job_selection(&job.id)?.is_some() {
+    if let Some(json) = &guard.selection {
+        serde_json::from_str::<SelectionRecord>(json)
+            .map_err(|error| format!("a stored selection does not parse: {error}"))?;
         return Ok(None);
     }
-    let snapshot = match job.execution_id.as_deref() {
-        Some(execution_id) => load_snapshot(owning_db, execution_id)?,
+    let snapshot = match job.execution_id.as_ref().zip(guard.snapshot.as_ref()) {
+        Some((execution_id, json)) => {
+            let db = owning_db.clone();
+            let (execution_id, json) = (execution_id.clone(), json.clone());
+            Some(run_db(async move {
+                db.read(move |conn| {
+                    let (execution_id, json) = (execution_id.clone(), json.clone());
+                    Box::pin(async move {
+                        crate::config::snapshot_migrate::load_conn(conn, &execution_id, &json).await
+                    })
+                })
+                .await
+                .map_err(|error| db_error("Failed to load execution snapshot", error))
+            })?)
+        }
         None => None,
     };
     let agent = snapshot
@@ -122,10 +220,13 @@ pub fn choose_job_model(
         _ => None,
     };
     let agent_pin = agent.and_then(|agent| agent.selection_for_node(delegated.as_ref()));
-    let session_pin = match (job.model.as_deref(), job.current_session_id.as_ref()) {
-        (Some(model), Some(id)) => run_db(load_session_optional(owning_db.clone(), id.clone()))?
-            .filter(|session| session.status == SessionStatus::Open && session.backend_id.is_some())
-            .map(|session| ModelSelection::new(session.backend, Model::new(model))),
+    let session_pin = match (job.model.as_deref(), guard.session_backend.as_deref()) {
+        (Some(model), Some(backend))
+            if guard.session_status.as_deref() == Some("open")
+                && guard.session_backend_id.is_some() =>
+        {
+            Some(ModelSelection::new(backend, Model::new(model)))
+        }
         _ => None,
     };
     if let Some(pin) = session_pin.or_else(|| pinned(job.model.as_deref(), agent_pin)) {
@@ -135,12 +236,26 @@ pub fn choose_job_model(
     }
 
     match (snapshot.as_ref(), job.recipe_node_id.as_deref()) {
-        (Some(snapshot), Some(node_id)) => {
-            select_node_model(orch, owning_db, job, snapshot, agent, node_id, subject)
-                .map(|record| Some(Choice::Selected(record)))
-        }
-        (_, None) => select_host_model(orch, owning_db, job, agent_id, agent, subject)
-            .map(|record| record.map(Choice::Selected)),
+        (Some(snapshot), Some(node_id)) => select_node_model(
+            orch,
+            job,
+            snapshot,
+            agent,
+            node_id,
+            guard.fork_provider.clone(),
+            subject,
+        )
+        .map(|record| Some(Choice::Selected(record))),
+        (_, None) => select_host_model(
+            orch,
+            owning_db,
+            job,
+            agent_id,
+            agent,
+            guard.fork_provider.clone(),
+            subject,
+        )
+        .map(|record| record.map(Choice::Selected)),
         (None, Some(_)) => match job.execution_id.as_deref() {
             Some(execution_id) => Err(format!("Execution {execution_id} has no snapshot").into()),
             None => Ok(None),
@@ -186,6 +301,7 @@ fn select_host_model(
     job: &DbJob,
     agent_id: &str,
     agent: Option<&AgentSnapshot>,
+    fork_provider: Option<String>,
     subject: SelectionSubject,
 ) -> Result<Option<SelectionRecord>, SelectionRefusal> {
     if has_run_on_a_provider(owning_db, &job.id)? {
@@ -203,7 +319,7 @@ fn select_host_model(
     let defaults = orch.effective_models(Some(&job.project_id))?.default_models;
     let allotment = effective_allotment(None, &models, &defaults);
     let constraints = ResolvedConstraints {
-        fork_provider: forked_provider(owning_db, &job.id)?,
+        fork_provider,
         ..ResolvedConstraints::default()
     };
     orch.select_models(
@@ -215,37 +331,6 @@ fn select_host_model(
     )
     .map(Some)
     .map_err(|refusal| refusal.context(format!("{agent_id} cannot launch")))
-}
-
-fn forked_provider(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<Option<String>, String> {
-    let job_id = job_id.to_string();
-    run_db({
-        let db = owning_db.clone();
-        async move {
-            db.read(move |conn| {
-                let job_id = job_id.clone();
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            "SELECT s.backend FROM jobs j
-                             JOIN sessions s ON s.id = j.current_session_id
-                             JOIN sessions parent ON parent.id = s.parent_session_id
-                             WHERE j.id = ?1
-                               AND s.backend_id IS NULL
-                               AND parent.job_id IS NOT j.id",
-                            params![job_id.as_str()],
-                        )
-                        .await?;
-                    match rows.next().await? {
-                        Some(row) => Ok(Some(row.get::<String>(0)?)),
-                        None => Ok(None),
-                    }
-                })
-            })
-            .await
-            .map_err(|e| db_error("Failed to read the job's session", e))
-        }
-    })
 }
 
 fn has_run_on_a_provider(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
@@ -274,11 +359,11 @@ fn has_run_on_a_provider(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<bool,
 
 fn select_node_model(
     orch: &Orchestrator,
-    owning_db: &Arc<LocalDb>,
     job: &DbJob,
     snapshot: &ExecutionSnapshot,
     agent: Option<&AgentSnapshot>,
     node_id: &str,
+    fork_provider: Option<String>,
     subject: SelectionSubject,
 ) -> Result<SelectionRecord, SelectionRefusal> {
     let execution_id = job.execution_id.as_deref().unwrap_or_default();
@@ -295,7 +380,7 @@ fn select_node_model(
         Some(config) => resolve_constraints(orch, execution_id, snapshot, &config.constraints)?,
         None => ResolvedConstraints::default(),
     };
-    constraints.fork_provider = forked_provider(owning_db, &job.id)?;
+    constraints.fork_provider = fork_provider;
     orch.select_models(
         Some(&job.project_id),
         &allotment,
@@ -470,23 +555,40 @@ pub fn store_job_model_selection(
     })
 }
 
-fn store_node_model(
+fn store_launch_selection(
     owning_db: &Arc<LocalDb>,
     job_id: &str,
-    record: &SelectionRecord,
+    guard: LaunchSelectionGuard,
+    choice: Choice,
 ) -> Result<(), String> {
+    let (record, selected) = match &choice {
+        Choice::Pinned(record) => (record, false),
+        Choice::Selected(record) => (record, true),
+    };
     let json = serde_json::to_string(record)
         .map_err(|error| format!("a selection does not serialize: {error}"))?;
     let model = record.chosen.model.as_str().to_string();
     let backend = record.chosen.backend.clone();
-    let job_id = job_id.to_string();
-    run_db({
+    let provenance = &record.provenance;
+    let guard = Arc::new(guard);
+    let stored = run_db({
+        let job_id = job_id.to_string();
         let db = owning_db.clone();
         async move {
-            db.write(move |conn| {
+            // WHY: The snapshot and current session can change without writing the job row.
+            db.exclusive(move |conn| {
                 let (job_id, json, model, backend) =
                     (job_id.clone(), json.clone(), model.clone(), backend.clone());
+                let guard = guard.clone();
                 Box::pin(async move {
+                    if LaunchSelectionGuard::read(conn, &job_id).await?.as_ref() != Some(&*guard) {
+                        return Ok(false);
+                    }
+                    if !selected {
+                        cairn_db::db_records::set_job_selection_conn(conn, &job_id, Some(&json))
+                            .await?;
+                        return Ok(true);
+                    }
                     conn.execute(
                         "UPDATE jobs SET model = ?1, selection = ?2, updated_at = ?3 WHERE id = ?4",
                         params![
@@ -504,11 +606,133 @@ fn store_node_model(
                         params![backend.as_str(), job_id.as_str()],
                     )
                     .await?;
-                    Ok(())
+                    Ok(true)
                 })
             })
             .await
             .map_err(|e| db_error("Failed to store the job's selection", e))
         }
-    })
+    })?;
+    if !stored {
+        return Err(STALE_LAUNCH_SELECTION.into());
+    }
+    log::info!("[select] job {job_id}: {provenance}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::model_selection::{Requirement, RequirementSource};
+
+    #[tokio::test]
+    async fn launch_selection_persistence_refuses_intervening_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            LocalDb::open_migrated_for_test(dir.path().join("launch-selection.db"))
+                .await
+                .unwrap(),
+        );
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+                VALUES ('p', 'default', 'P', 'p', '/repo', 1, 1);
+             INSERT INTO executions (id, recipe_id, project_id, status, started_at, snapshot)
+                VALUES ('x', 'build', 'p', 'running', 1,
+                    '{\"agents\":{\"build\":{\"selection\":{\"backend\":\"ollama\",\"model\":\"shared\"}}}}');
+             INSERT INTO jobs (id, project_id, execution_id, agent_config_id,
+                               status, model, created_at, updated_at)
+                VALUES ('j', 'p', 'x', 'build', 'pending', 'shared', 1, 1);
+             INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+                VALUES ('s', 'j', 'ollama', 'open', 1, 1, 1);
+             UPDATE jobs SET current_session_id = 's' WHERE id = 'j';",
+        )
+        .await
+        .unwrap();
+        let record = SelectionRecord {
+            allotment: Vec::new(),
+            requirement: Requirement {
+                effort: None,
+                source: RequirementSource::Pinned,
+                note: String::new(),
+            },
+            band: None,
+            candidates: Vec::new(),
+            chosen: ModelSelection::new("ollama", Model::new("shared")),
+            maker: None,
+            account: None,
+            extras: Default::default(),
+            relaxations: Vec::new(),
+            provenance: String::new(),
+            subject: SelectionSubject::default(),
+        };
+        let read_guard = || async {
+            db.read(|conn| Box::pin(LaunchSelectionGuard::read(conn, "j")))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let edits = [
+            (
+                "UPDATE executions SET snapshot = json_set(snapshot,
+                    '$.agents.build.selection.backend', 'claude') WHERE id = 'x'",
+                "UPDATE executions SET snapshot = json_set(snapshot,
+                    '$.agents.build.selection.backend', 'ollama') WHERE id = 'x'",
+            ),
+            (
+                "UPDATE sessions SET backend = 'claude' WHERE id = 's'",
+                "UPDATE sessions SET backend = 'ollama' WHERE id = 's'",
+            ),
+            (
+                "UPDATE jobs SET model = 'edited' WHERE id = 'j'",
+                "UPDATE jobs SET model = 'shared' WHERE id = 'j'",
+            ),
+            (
+                "UPDATE jobs SET current_session_id = NULL WHERE id = 'j'",
+                "UPDATE jobs SET current_session_id = 's' WHERE id = 'j'",
+            ),
+            (
+                "UPDATE jobs SET selection = '{}' WHERE id = 'j'",
+                "UPDATE jobs SET selection = NULL WHERE id = 'j'",
+            ),
+        ];
+        for (edit, restore) in edits {
+            for choice in [
+                Choice::Pinned(record.clone()),
+                Choice::Selected(record.clone()),
+            ] {
+                let job = load_job(db.clone(), "j".into(), "missing fixture job")
+                    .await
+                    .unwrap();
+                let guard = LaunchSelectionGuard::capture(&db, &job).unwrap();
+                db.execute(edit, ()).await.unwrap();
+                let edited = read_guard().await;
+                assert!(
+                    store_launch_selection(&db, "j", guard, choice).is_err(),
+                    "{edit}"
+                );
+                assert!(read_guard().await == edited, "{edit}");
+                db.execute(restore, ()).await.unwrap();
+            }
+        }
+        let guard = read_guard().await;
+        store_launch_selection(&db, "j", guard, Choice::Pinned(record.clone())).unwrap();
+        let pinned = read_guard().await;
+        let stored: SelectionRecord = serde_json::from_str(&pinned.selection.unwrap()).unwrap();
+        assert_eq!(stored, record);
+        assert_eq!(pinned.model.as_deref(), Some("shared"));
+        assert_eq!(pinned.session_backend.as_deref(), Some("ollama"));
+
+        db.execute("UPDATE jobs SET selection = NULL WHERE id = 'j'", ())
+            .await
+            .unwrap();
+        let guard = read_guard().await;
+        let mut record = record;
+        record.chosen = ModelSelection::new("claude", Model::new("sonnet"));
+        store_launch_selection(&db, "j", guard, Choice::Selected(record.clone())).unwrap();
+        let selected = read_guard().await;
+        let stored: SelectionRecord = serde_json::from_str(&selected.selection.unwrap()).unwrap();
+        assert_eq!(stored, record);
+        assert_eq!(selected.model.as_deref(), Some("sonnet"));
+        assert_eq!(selected.session_backend.as_deref(), Some("claude"));
+    }
 }

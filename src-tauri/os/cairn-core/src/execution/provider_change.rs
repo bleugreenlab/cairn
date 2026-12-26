@@ -137,16 +137,13 @@ async fn set_job_model(db: &LocalDb, job_id: &str, model: Option<&str>) -> Resul
         let job_id = job_id.clone();
         let model = model.clone();
         Box::pin(async move {
-            conn.execute(
-                "UPDATE jobs SET model = ?1, updated_at = ?2 WHERE id = ?3",
-                cairn_db::turso::params![
-                    model.as_str(),
-                    chrono::Utc::now().timestamp(),
-                    job_id.as_str()
-                ],
+            cairn_db::db_records::edit_job_model_conn(
+                conn,
+                &job_id,
+                &model,
+                chrono::Utc::now().timestamp(),
             )
-            .await?;
-            Ok(())
+            .await
         })
     })
     .await

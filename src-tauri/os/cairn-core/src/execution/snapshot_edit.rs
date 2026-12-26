@@ -52,6 +52,10 @@ pub async fn update_execution_agent(
         normalized_snapshot.selection = Some(resolved);
     }
 
+    let model_edit = normalized_snapshot
+        .selection
+        .clone()
+        .filter(|selection| stored_selection != Some(selection));
     let changed = changed_keys(snapshot.agents.get(agent_id), &normalized_snapshot);
     normalized_snapshot.edited_keys.extend(changed);
 
@@ -66,15 +70,14 @@ pub async fn update_execution_agent(
         .agents
         .insert(agent_id.to_string(), normalized_snapshot.clone());
     let updated_json = snapshot.to_json()?;
-    let model = normalized_snapshot
-        .selection
-        .as_ref()
-        .map(|s| s.model.to_string());
-
-    let job_ids = load_agent_job_ids(db, execution_id, agent_id, &normalized_snapshot).await?;
+    let job_ids = if model_edit.is_some() {
+        load_agent_job_ids(db, execution_id, agent_id, &normalized_snapshot).await?
+    } else {
+        Vec::new()
+    };
 
     let mut thread_pins = Vec::new();
-    if let Some(selection) = normalized_snapshot.selection.as_ref() {
+    if let Some(selection) = model_edit.as_ref() {
         for job_id in &job_ids {
             let is_thread_session = db
                 .query_text(
@@ -88,21 +91,23 @@ pub async fn update_execution_agent(
                 .map_err(|error| error.to_string())?
                 .is_some();
             if is_thread_session {
-                thread_pins.push((job_id.clone(), agent_id.to_string(), selection.clone()));
+                thread_pins.push((job_id.clone(), selection.model.to_string()));
             }
         }
     }
     update_agent_snapshot(db, execution_id, &updated_json, edit, &thread_pins).await?;
     drop(snapshot_guard);
 
-    if let Some(selection) = normalized_snapshot.selection.as_ref() {
+    if let Some(selection) = model_edit.as_ref() {
         for job_id in &job_ids {
+            let unseated_model = (!thread_pins.iter().any(|(id, _)| id == job_id))
+                .then_some(selection.model.as_str());
             crate::execution::provider_change::apply_for_job(
                 orch,
                 db,
                 job_id,
                 &selection.backend,
-                model.as_deref(),
+                unseated_model,
             )
             .await?;
         }
@@ -362,9 +367,11 @@ pub async fn sync_pending_recipe_models(
                     None => None,
                 };
                 if let Some(selection) = agent.selection_for_node(packet.as_ref()) {
-                    conn.execute(
-                        "UPDATE jobs SET model = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'pending'",
-                        params![selection.model.as_str(), chrono::Utc::now().timestamp(), job_id.as_str()],
+                    cairn_db::db_records::edit_job_model_conn(
+                        conn,
+                        &job_id,
+                        selection.model.as_str(),
+                        chrono::Utc::now().timestamp(),
                     )
                     .await?;
                 }
@@ -472,7 +479,7 @@ async fn update_agent_snapshot(
     execution_id: &str,
     snapshot_json: &str,
     edit: Option<AgentEdit>,
-    thread_pins: &[(String, String, crate::models::ModelSelection)],
+    thread_pins: &[(String, String)],
 ) -> Result<(), String> {
     let thread_pins = thread_pins.to_vec();
     let execution_id = execution_id.to_string();
@@ -488,13 +495,12 @@ async fn update_agent_snapshot(
                 params![snapshot_json.as_str(), execution_id.as_str()],
             )
             .await?;
-            for (job_id, agent_id, selection) in thread_pins {
-                crate::execution::jobs::seat_job_selection_conn(
+            for (job_id, model) in thread_pins {
+                cairn_db::db_records::edit_job_model_conn(
                     conn,
-                    &execution_id,
                     &job_id,
-                    &agent_id,
-                    &selection,
+                    &model,
+                    chrono::Utc::now().timestamp(),
                 )
                 .await?;
             }

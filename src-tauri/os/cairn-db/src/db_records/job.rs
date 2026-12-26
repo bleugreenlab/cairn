@@ -175,6 +175,20 @@ pub async fn load_job_selection_conn(
     }
 }
 
+pub async fn edit_job_model_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    model: &str,
+    now: i64,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE jobs SET model = ?1, selection = NULL, updated_at = ?2 WHERE id = ?3",
+        (model, now, job_id),
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn set_job_selection_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
