@@ -1539,15 +1539,19 @@ mod envelope_tests {
                 .get_mut(&m1)
                 .unwrap()
                 .slot_tree = Some(SlotTree {
-                jobs: engine::compile_slots(&exposed.machines[0]).width,
+                jobs: 6,
                 tree_bytes: 32 * GIB,
             });
+            let replayed = engine::replayed_reservation(&stamped, &exposed.machines[0]).unwrap();
             assert_eq!(
-                engine::replayed_reservation(&stamped, &exposed.machines[0])
-                    .unwrap()
-                    .memory_charge_bytes(),
-                32 * GIB
+                replayed.cargo_jobs(
+                    engine::compile_slots(&exposed.machines[0]).width,
+                    Some(64 * GIB),
+                    None
+                ),
+                6
             );
+            assert_eq!(replayed.memory_charge_bytes(), 32 * GIB);
             assert_eq!(stamped.reservation.memory_charge_bytes(), GIB);
             exposed.traces.truncate(1);
             exposed.traces[0].arrivals = vec![

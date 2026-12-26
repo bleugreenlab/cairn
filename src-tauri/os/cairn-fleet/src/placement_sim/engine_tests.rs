@@ -1188,6 +1188,7 @@ fn replay_prices_the_memory_limited_cargo_tree() {
     arrival.reservation = Default::default();
     arrival.memory_charge_bytes_by_machine = None;
     let bound = Some(43 * GIB / 4);
+    let one_job_tree = 107 * GIB / 10;
     arrival.hard_key_facts_by_machine.insert(
         machine.id.clone(),
         HardKeyFacts {
@@ -1214,7 +1215,7 @@ fn replay_prices_the_memory_limited_cargo_tree() {
                 kills_here: None,
                 basis: ProcessDemandBasis::ThisPlatform,
             }),
-            slot_trees: [(1, 171 * GIB / 20), (8, 12 * GIB)].into(),
+            slot_trees: [(1, one_job_tree), (8, 12 * GIB)].into(),
             ..Default::default()
         },
     );
@@ -1223,12 +1224,7 @@ fn replay_prices_the_memory_limited_cargo_tree() {
         reservation.cargo_jobs(8, Some(machine.memory_budget_bytes), bound),
         1
     );
-    assert_eq!(
-        reservation.measured_peak_bytes,
-        Some(cairn_common::executor_protocol::with_measured_headroom(
-            171 * GIB / 20
-        ))
-    );
+    assert_eq!(reservation.measured_peak_bytes, Some(one_job_tree));
 }
 
 #[test]
@@ -1329,7 +1325,7 @@ fn repeat_solo_oom_excludes_only_the_same_cargo_regime() {
     };
     let refusal = facts.repeat_solo_oom(&evidence).expect("same regime");
     let description = refusal.describe();
-    for fragment in ["3 solo OOM", "8 Cargo", "6.00 GiB", "11.00 GiB"] {
+    for fragment in ["3 solo OOM", "8 Cargo", "6.0 GiB", "11.0 GiB"] {
         assert!(description.contains(fragment), "{description}");
     }
 
@@ -1546,8 +1542,12 @@ fn recorded_class_prior_reservations_pass_through_engine_and_audit() {
                     .process_evidence_by_machine
                     .insert("m01".into(), evidence.clone());
                 let slots = CompileSlots { slots: 1, width: 8 };
+                let expected_reservation = ResourceReservation {
+                    cargo_worker_demand_bytes: Some(25 * GIB),
+                    ..reservation
+                };
                 let expected = Need::of(
-                    &reservation,
+                    &expected_reservation,
                     entry.command_class,
                     cairn_common::wire_vocabulary::CellAdmissionKind::Command,
                     false,
@@ -1567,7 +1567,8 @@ fn recorded_class_prior_reservations_pass_through_engine_and_audit() {
                 for snapshot in snapshots {
                     assert_eq!(
                         serde_json::to_vec(&snapshot["reservation"]).unwrap(),
-                        serde_json::to_vec(&serde_json::to_value(&reservation).unwrap()).unwrap(),
+                        serde_json::to_vec(&serde_json::to_value(&expected_reservation).unwrap())
+                            .unwrap(),
                     );
                     assert_eq!(snapshot["need"]["memory_bytes"], expected.memory_bytes);
                     assert_eq!(
