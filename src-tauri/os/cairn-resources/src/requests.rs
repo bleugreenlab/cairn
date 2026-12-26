@@ -1804,7 +1804,9 @@ mod tests {
         .unwrap();
 
         let id = request.uri.rsplit('/').next().unwrap();
-        let body = read_request(&orch, id, &[]).await.unwrap();
+        let body = read_request(&orch, Ok(InstallationReadAccess::DesktopOperator), id, &[])
+            .await
+            .unwrap();
         assert!(
             body.contains(&format!(">   \"address\": \"{origin}\"")),
             "{body}"
@@ -1835,7 +1837,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let body = read_request(&orch, id, &[]).await.unwrap();
+        let body = read_request(&orch, Ok(InstallationReadAccess::DesktopOperator), id, &[])
+            .await
+            .unwrap();
         assert!(
             body.contains(&format!(">   \"address\": \"{origin}\"")),
             "{body}"
