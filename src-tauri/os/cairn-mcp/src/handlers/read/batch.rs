@@ -1742,11 +1742,14 @@ mod tests {
             envelope.text
         );
         assert!(!envelope.text.contains("## Issue"), "{}", envelope.text);
-        for slug in ["issue", "thread"] {
+        for reference in [
+            "cairn://help?kind=issue",
+            "cairn://p/X/topic?affordance=full",
+        ] {
             assert!(
                 envelope
                     .text
-                    .contains(&format!("\u{2014} ref: cairn://help?kind={slug}")),
+                    .contains(&format!("\u{2014} ref: {reference}")),
                 "{}",
                 envelope.text
             );

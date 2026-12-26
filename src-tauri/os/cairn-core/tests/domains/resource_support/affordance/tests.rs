@@ -251,3 +251,224 @@ fn desktop_only_channel_settings_are_not_offered_to_an_agent() {
         "{full}"
     );
 }
+
+#[test]
+fn delegated_resources_advertise_addresses_under_their_own_thread() {
+    use cairn_uri::samples::{every_resource_variant, execution_output_variants};
+    use cairn_uri::{delegate_thread_descendant, owning_thread_home, parse_uri, thread_home_path};
+    use std::collections::BTreeSet;
+
+    let mut paths = BTreeSet::from([
+        "".to_string(),
+        "artifact".into(),
+        "arc".into(),
+        "tenets".into(),
+        "symbols/Widget".into(),
+        "task/probe/artifact".into(),
+        "task/probe/task/child/todos".into(),
+    ]);
+    for segment in cairn_uri::thread_name::RESERVED_THREAD_SEGMENTS {
+        paths.insert(segment.to_string());
+        paths.insert(format!("task/probe/{segment}"));
+    }
+    for sample in every_resource_variant()
+        .into_iter()
+        .chain(execution_output_variants())
+    {
+        let uri = sample.resource.to_uri();
+        if let Some((_, _, suffix)) = parse_uri(&uri).as_ref().and_then(thread_home_path) {
+            let path = suffix.join("/");
+            paths.insert(format!("task/probe/{path}"));
+            paths.insert(path);
+        } else {
+            let Some(tail) = uri.strip_prefix("cairn://p/cairn/") else {
+                continue;
+            };
+            let mut segments = tail.splitn(4, '/');
+            if !segments
+                .by_ref()
+                .take(2)
+                .all(|segment| segment.parse::<u32>().is_ok())
+            {
+                continue;
+            }
+            let Some(path) = segments.nth(1) else {
+                continue;
+            };
+            paths.insert(path.to_string());
+            if let Some(session_path) = path
+                .strip_prefix("task/")
+                .and_then(|path| path.split_once('/'))
+            {
+                paths.insert(session_path.1.to_string());
+            } else {
+                paths.insert(format!("task/probe/{path}"));
+            }
+        }
+    }
+
+    for root in [
+        "cairn://p/cairn/design-review",
+        "cairn://p/cairn/design-review/latency",
+    ] {
+        let expected_home = owning_thread_home(&parse_uri(root).unwrap()).unwrap();
+        for path in &paths {
+            let address = if path.is_empty() {
+                root.to_string()
+            } else {
+                format!("{root}/{path}")
+            };
+            let Some(resource) =
+                parse_uri(&address).and_then(|resource| delegate_thread_descendant(resource).ok())
+            else {
+                continue;
+            };
+            if owning_thread_home(&resource).as_ref() != Some(&expected_home)
+                || (matches!(&resource, cairn_uri::CairnResource::Thread { .. })
+                    && !path.is_empty())
+            {
+                continue;
+            }
+            let Some(spec) = affordance_spec_for_kind(resource.kind(), Some(&resource)) else {
+                continue;
+            };
+            let full = render_affordance(&spec);
+            let reread = full_ref_for(&spec, &full, &address);
+            assert_eq!(reread, format!("{address}?affordance=full"));
+            let short = render_affordance_short(&spec, &agent(None), &reread);
+            assert!(
+                short.contains("this address with `affordance=full`"),
+                "{address}: {short}"
+            );
+            for block in [&short, &full] {
+                assert!(
+                    !block.contains("/{number}/{exec}/{node}"),
+                    "{address}: {block}"
+                );
+            }
+            for (template, bound) in spec
+                .links
+                .iter()
+                .map(|link| (&link.uri_template, &link.uri))
+                .chain(
+                    spec.actions
+                        .iter()
+                        .map(|action| (&action.uri_template, &action.uri)),
+                )
+            {
+                let mut keys = BTreeSet::new();
+                for (key, _) in template
+                    .split('{')
+                    .skip(1)
+                    .filter_map(|part| part.split_once('}'))
+                {
+                    assert!(
+                        keys.insert(key),
+                        "{address}: repeated {{{key}}} in {template}"
+                    );
+                }
+                if !template.starts_with("cairn://p/{project}/{name}")
+                    && !template.starts_with("cairn://p/{project}/{thread}")
+                {
+                    continue;
+                }
+                if let Some(bound) = bound {
+                    let target = delegate_thread_descendant(
+                        parse_uri(bound)
+                            .unwrap_or_else(|| panic!("{address}: {bound} does not parse")),
+                    )
+                    .unwrap_or_else(|error| panic!("{address}: {bound}: {error}"));
+                    assert_eq!(
+                        owning_thread_home(&target).as_ref(),
+                        Some(&expected_home),
+                        "{bound}"
+                    );
+                }
+            }
+        }
+
+        for path in [
+            "todos",
+            "wakes",
+            "checks",
+            "messages",
+            "pages/release",
+            "task/probe/todos",
+            "task/probe/task/child/todos",
+            "task/probe/messages",
+            "task/probe/questions/q-1",
+        ] {
+            let address = format!("{root}/{path}");
+            let (_, spec) = rendered(&address);
+            assert!(
+                spec.actions
+                    .iter()
+                    .any(|action| action.uri.as_deref() == Some(&address)),
+                "{address}"
+            );
+        }
+
+        let (_, child_tasks) = rendered(&format!("{root}/task/probe/tasks"));
+        assert!(child_tasks.actions.iter().any(|action| {
+            action.uri_template == "cairn://p/{project}/{name}/task/{task}/task/{child_task}"
+                && action.uri.is_none()
+        }));
+
+        let (_, chat) = rendered(&format!("{root}/task/probe/chat"));
+        assert!(
+            chat.links
+                .iter()
+                .any(|link| link.uri.as_deref()
+                    == Some(format!("{root}/task/probe/chat/raw").as_str())),
+            "{chat:#?}"
+        );
+        let (_, messages) = rendered(&format!("{root}/messages"));
+        assert!(!messages
+            .links
+            .iter()
+            .any(|link| link.uri_template.ends_with("/{node}")));
+    }
+}
+
+#[test]
+fn issue_links_and_issue_task_templates_keep_their_coordinates() {
+    let (_, spec) = rendered("cairn://p/cairn/42/messages");
+    assert!(spec.links.iter().any(|link| {
+        link.uri_template == "cairn://p/{project}/{number}"
+            && link.uri.as_deref() == Some("cairn://p/cairn/42")
+    }));
+    let (_, spec) = rendered("cairn://p/cairn/42/2/builder/task/probe/messages");
+    assert!(spec.actions.iter().any(|action| {
+        action.uri_template == "cairn://p/{project}/{number}/{exec}/{node}/task/{name}/messages"
+            && action.uri.as_deref() == Some("cairn://p/cairn/42/2/builder/task/probe/messages")
+    }));
+}
+
+#[test]
+fn thread_contract_links_skip_refusals_but_keep_issue_targets() {
+    use cairn_common::contract::{contract_for, RelatedSpec};
+    let contract = cairn_common::contract::ResourceContract {
+        related: &[
+            RelatedSpec {
+                label: "branch diff",
+                kind: ResourceKind::NodeDiff,
+                actions: false,
+            },
+            RelatedSpec {
+                label: "an issue",
+                kind: ResourceKind::Issue,
+                actions: false,
+            },
+        ],
+        ..*contract_for(ResourceKind::NodeMessages).unwrap()
+    };
+    let thread = cairn_uri::delegate_thread_descendant(
+        cairn_uri::parse_uri("cairn://p/cairn/design-review/latency/messages").unwrap(),
+    )
+    .unwrap();
+    let links = link_specs(&contract, Some(&thread));
+    assert!(!links.iter().any(|link| link.label == "branch diff"));
+    let issue = links.iter().find(|link| link.label == "an issue").unwrap();
+    assert_eq!(issue.uri_template, "cairn://p/{project}/{number}");
+    assert_eq!(issue.uri, None);
+}

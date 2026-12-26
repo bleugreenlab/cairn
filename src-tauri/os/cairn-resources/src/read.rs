@@ -7291,6 +7291,19 @@ line2', X'0001020AFF', 2.5),
         let task =
             produce_cairn_resource(&orch, &request, "cairn://p/thr/thread-ux/task/probe").await;
         assert!(task.content.contains("probe"), "{}", task.content);
+        let affordance = task.affordance.unwrap();
+        assert_eq!(
+            affordance.full_ref,
+            "cairn://p/thr/thread-ux/task/probe?affordance=full"
+        );
+        assert!(affordance
+            .block
+            .contains("cairn://p/{project}/{name}/task/{task}/messages"));
+        assert!(affordance.spec.unwrap().links.iter().any(|link| {
+            link.uri.as_deref() == Some("cairn://p/thr/thread-ux/task/probe/messages")
+        }));
+        let full = produce_cairn_resource(&orch, &request, &affordance.full_ref).await;
+        assert_eq!(full.affordance.unwrap().block, affordance.block);
 
         let arc = produce_cairn_resource(&orch, &request, "cairn://p/thr/thread-ux/arc").await;
         assert!(

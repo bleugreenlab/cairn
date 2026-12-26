@@ -2,7 +2,10 @@ use cairn_common::contract::{contract_for, MutationSpec, ResourceContract};
 use cairn_common::read::{
     ActionSpec, Affordance, AffordanceSpec, FilterSpec, KeyInfo, LinkSpec, ReadCaller, SegmentKind,
 };
-use cairn_uri::{CairnResource, ResourceKind};
+use cairn_uri::{
+    delegate_thread_descendant, parse_uri, thread_home_path, CairnResource, ResourceKind,
+};
+use std::collections::HashMap;
 
 pub const UNIVERSAL_GREP_FILTER: &str = "- `grep=REGEX` searches rendered text with line-number-prefixed matches; long lines are windowed around matches. `head_limit` caps matches, not context lines, and reports the full total; `head_offset` skips matches. Beside grep, `offset`/`limit` choose the searched lines (or this resource's own record page). A body's `output_mode=count` counts matches.\n";
 
@@ -54,7 +57,7 @@ pub fn affordance_spec_for_kind(
                         action.label == mutation.label && action.mode == mutation.mode.as_str()
                     });
                     if !offered {
-                        actions.push(action_spec(mutation.label, target, mutation, current));
+                        actions.extend(action_spec(mutation.label, target, mutation, current));
                     }
                 }
             }
@@ -63,7 +66,9 @@ pub fn affordance_spec_for_kind(
     for cross in contract.cross_actions {
         if let Some(target) = contract_for(cross.kind) {
             if let Some(mutation) = target.mutation(cross.mode) {
-                let mut action = action_spec(cross.label, target, mutation, current);
+                let Some(mut action) = action_spec(cross.label, target, mutation, current) else {
+                    continue;
+                };
                 if let Some(presentation) = cross.presentation {
                     let uri = current
                         .map(CairnResource::to_uri)
@@ -82,16 +87,18 @@ pub fn affordance_spec_for_kind(
             }
         }
     }
-    if let Some(run) = cairn_common::contract::run_target_for(kind) {
+    if let Some((run, address)) =
+        cairn_common::contract::run_target_for(kind).zip(affordance_address(contract, current))
+    {
         actions.push(ActionSpec {
             authority: Default::default(),
             label: run.label.to_string(),
             mode: "run".to_string(),
-            uri_template: contract.uri_template.to_string(),
-            uri: current.and_then(|resource| bind_uri_template(resource, contract.uri_template)),
+            example: address.example(run.example),
+            uri_template: address.template,
+            uri: address.uri,
             required: run.required.iter().map(key_info).collect(),
             optional: run.optional.iter().map(key_info).collect(),
-            example: run.example.to_string(),
             guidance: None,
         });
     }
@@ -256,6 +263,13 @@ fn short_action_line(action: &ActionSpec) -> String {
 }
 
 pub fn full_ref_for(spec: &AffordanceSpec, block: &str, address: &str) -> String {
+    if parse_uri(address.split('?').next().unwrap_or(address))
+        .as_ref()
+        .and_then(thread_home_path)
+        .is_some()
+    {
+        return self_full_ref(address);
+    }
     let help = ResourceKind::from_slug(&spec.kind)
         .filter(|kind| affordance_for_kind(*kind) == block)
         .map(|kind| format!("cairn://help?kind={}", kind.slug()));
@@ -306,10 +320,11 @@ pub fn link_specs(contract: &ResourceContract, current: Option<&CairnResource>) 
         .iter()
         .filter_map(|related| {
             let target = contract_for(related.kind)?;
+            let address = affordance_address(target, current)?;
             Some(LinkSpec {
                 label: related.label.to_string(),
-                uri_template: target.uri_template.to_string(),
-                uri: current.and_then(|resource| bind_uri_template(resource, target.uri_template)),
+                uri_template: address.template,
+                uri: address.uri,
             })
         })
         .collect()
@@ -344,18 +359,19 @@ pub fn action_spec(
     contract: &ResourceContract,
     mutation: &MutationSpec,
     current: Option<&CairnResource>,
-) -> ActionSpec {
-    ActionSpec {
+) -> Option<ActionSpec> {
+    let address = affordance_address(contract, current)?;
+    Some(ActionSpec {
         authority: mutation.authority.action(),
         label: label.to_string(),
         mode: mutation.mode.as_str().to_string(),
-        uri_template: contract.uri_template.to_string(),
-        uri: current.and_then(|resource| bind_uri_template(resource, contract.uri_template)),
+        example: address.example(mutation.example),
+        uri_template: address.template,
+        uri: address.uri,
         required: mutation.required.iter().map(key_info).collect(),
         optional: mutation.optional.iter().map(key_info).collect(),
-        example: mutation.example.to_string(),
         guidance: None,
-    }
+    })
 }
 
 pub fn push_mutation_specs(
@@ -367,7 +383,7 @@ pub fn push_mutation_specs(
         contract
             .mutations
             .iter()
-            .map(|mutation| action_spec(mutation.label, contract, mutation, current)),
+            .filter_map(|mutation| action_spec(mutation.label, contract, mutation, current)),
     );
 }
 
@@ -414,7 +430,152 @@ pub fn action_summary_from_spec(spec: &ActionSpec) -> String {
     )
 }
 
-pub fn bind_uri_template(current: &CairnResource, target_template: &str) -> Option<String> {
+const NODE_TEMPLATE_ROOT: &str = "cairn://p/{project}/{number}/{exec}/{node}";
+const THREAD_TEMPLATE_ROOT: &str = "cairn://p/{project}/{name}";
+
+struct AffordanceAddress {
+    template: String,
+    uri: Option<String>,
+    thread_root: Option<String>,
+}
+
+impl AffordanceAddress {
+    fn example(&self, example: &str) -> String {
+        let Some((root, uri)) = self.thread_root.as_ref().zip(self.uri.as_ref()) else {
+            return example.to_string();
+        };
+        let example = example.replace("cairn://p/PROJECT/NUMBER/EXEC/NODE", root);
+        let Some((head, tail)) = example.split_once("target:\"") else {
+            return example;
+        };
+        let Some((_, tail)) = tail.split_once('"') else {
+            return example;
+        };
+        format!("{head}target:{}{tail}", serde_json::json!(uri))
+    }
+}
+
+fn affordance_address(
+    target: &ResourceContract,
+    current: Option<&CairnResource>,
+) -> Option<AffordanceAddress> {
+    let ordinary = || AffordanceAddress {
+        template: target.uri_template.to_string(),
+        uri: current.and_then(|resource| bind_uri_template(resource, target.uri_template)),
+        thread_root: None,
+    };
+    let Some(current) = current else {
+        return Some(ordinary());
+    };
+    let uri = current.to_uri();
+    let Some((project, home, path)) = parse_uri(&uri).as_ref().and_then(thread_home_path) else {
+        return Some(ordinary());
+    };
+    let Some(suffix) = target.uri_template.strip_prefix(NODE_TEMPLATE_ROOT) else {
+        let mut address = ordinary();
+        if current.kind() == target.kind {
+            address.uri = Some(uri);
+        } else {
+            address.uri = address.uri.filter(|uri| {
+                parse_uri(uri)
+                    .and_then(|resource| delegate_thread_descendant(resource).ok())
+                    .is_some_and(|resource| resource.kind() == target.kind)
+            });
+        }
+        return Some(address);
+    };
+
+    let root = cairn_uri::build_thread_uri(&project, &home);
+    let (task, path) = split_thread_task(&path);
+    let mut bindings = HashMap::new();
+    if let Some(task) = task.as_deref() {
+        bindings.insert("task", task);
+    }
+    let source = contract_for(current.kind())?.uri_template;
+    let source = source
+        .strip_prefix(NODE_TEMPLATE_ROOT)
+        .or_else(|| source.strip_prefix(THREAD_TEMPLATE_ROOT))
+        .or_else(|| source.strip_prefix("cairn://p/{project}/{thread}"))
+        .unwrap_or_default();
+    let source = thread_suffix(source);
+    let source = source.strip_prefix("/task/{task}").unwrap_or(&source);
+    for (segment, value) in source.split('/').skip(1).zip(path) {
+        if let Some(key) = placeholder(segment) {
+            bindings.insert(key, value.as_str());
+        }
+    }
+
+    let bind = |suffix: &str| substitute_template(suffix, |key| bindings.get(key).copied());
+    let accepts = |suffix: &str| {
+        // WHY: A link can expose an unbound parameter (for example, the turn
+        // number from a chat digest); probe its route without binding the link.
+        substitute_template(suffix, |key| bindings.get(key).copied().or(Some("1")))
+            .and_then(|probe| parse_uri(&format!("{root}{probe}")))
+            .and_then(|resource| delegate_thread_descendant(resource).ok())
+            .is_some_and(|resource| resource.kind() == target.kind)
+    };
+    let suffix = thread_suffix(suffix);
+    let stopping_spawned_task =
+        current.kind() == ResourceKind::NodeTasks && target.kind == ResourceKind::Task;
+    let suffix = if task.is_some() && stopping_spawned_task {
+        format!("/task/{{task}}{}", suffix.replace("{task}", "{child_task}"))
+    } else if task.is_some() && !suffix.starts_with("/task/") {
+        let candidate = format!("/task/{{task}}{suffix}");
+        if accepts(&candidate) {
+            candidate
+        } else {
+            suffix
+        }
+    } else {
+        suffix
+    };
+    accepts(&suffix).then(|| AffordanceAddress {
+        template: format!("{THREAD_TEMPLATE_ROOT}{suffix}"),
+        uri: bind(&suffix).map(|suffix| format!("{root}{suffix}")),
+        thread_root: Some(root),
+    })
+}
+
+fn thread_suffix(suffix: &str) -> String {
+    let suffix = suffix.replacen("/task/{name}", "/task/{task}", 1);
+    suffix.replace("{name}", "{resource_name}")
+}
+
+fn split_thread_task(path: &[String]) -> (Option<String>, &[String]) {
+    let mut rest = path;
+    let mut task = Vec::new();
+    while let [segment, name, tail @ ..] = rest {
+        if segment != "task" {
+            break;
+        }
+        task.push(name.as_str());
+        rest = tail;
+    }
+    let task = (!task.is_empty()).then(|| task.join("/task/"));
+    (task, rest)
+}
+
+fn placeholder(segment: &str) -> Option<&str> {
+    segment.strip_prefix('{')?.strip_suffix('}')
+}
+
+fn substitute_template<'a>(
+    template: &str,
+    value: impl Fn(&str) -> Option<&'a str>,
+) -> Option<String> {
+    let mut bound = String::new();
+    let mut rest = template;
+    while let Some((prefix, after_open)) = rest.split_once('{') {
+        let (name, tail) = after_open.split_once('}')?;
+        bound.push_str(prefix);
+        bound.push_str(value(name)?);
+        rest = tail;
+    }
+    bound.push_str(rest);
+    Some(bound)
+}
+
+fn bind_uri_template(current: &CairnResource, target_template: &str) -> Option<String> {
     let current_contract = contract_for(current.kind())?;
     let current_uri = current.to_uri();
     let template_segments: Vec<&str> = current_contract
@@ -447,16 +608,9 @@ pub fn bind_uri_template(current: &CairnResource, target_template: &str) -> Opti
         };
         bindings.insert(name, value);
     }
-    let mut bound = target_template.to_string();
-    let mut rest = target_template;
-    while let Some(open) = rest.find('{') {
-        let after_open = &rest[open + 1..];
-        let close = after_open.find('}')?;
-        let name = &after_open[..close];
-        bound = bound.replace(&format!("{{{name}}}"), bindings.get(name)?.as_str());
-        rest = &after_open[close + 1..];
-    }
-    Some(bound)
+    substitute_template(target_template, |name| {
+        bindings.get(name).map(String::as_str)
+    })
 }
 
 pub fn pointer_affordance_block(affordance: &Affordance) -> Option<String> {

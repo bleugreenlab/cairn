@@ -267,8 +267,10 @@ pub(super) fn artifact_affordance_spec_with_schema(
         }),
     }];
 
-    if let Some(patch) = contract.mutation(ChangeMode::Patch) {
-        let mut spec = action_spec(patch.label, contract, patch, current);
+    if let Some(mut spec) = contract
+        .mutation(ChangeMode::Patch)
+        .and_then(|patch| action_spec(patch.label, contract, patch, current))
+    {
         spec.uri_template = example_uri.clone();
         spec.uri = target_uri.clone();
         actions.push(spec);

@@ -333,9 +333,6 @@ pub(crate) const THREAD_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::Thread,
     uri_template: "cairn://p/{project}/{name}",
     name: "Thread",
-    // WHY: the descendants are named in prose, not as `related` links: a link
-    // renders its target's uri_template, and these node-family templates spell
-    // an issue coordinate a thread does not have.
     description: "A first-class thread overview: its live children (unresolved, most recently active first, with live detail) and a count of resolved ones (merged, closed, done) with the address that lists them, then those same children's branches' literal head/base and bounded ahead/behind counts (≥ means capped; unresolved ancestry is unknown). Reading never prepares branches or acquires a checkout. Its session owns the same job-scoped resources an execution node does, addressed beneath the thread name: /chat, /queue (this thread's slice of the run queue; reorder at cairn:@/queue), /todos, /tasks, /task/{task}, /messages, /wakes, /questions, /permissions, /terminal/{slug}, /browser, /repl/{slug}, /calls, /agent-calls, /progress, /symbols, /db, /pages, /services, /checks (the check requests it filed; append one with {suite, revision}, the revision required). The session has no branch. Branch-shaped resources (diff, changed, rebase) do not apply to the thread session itself.",
     read_projections: &[ProjectionSpec {
         key: "children",
