@@ -4225,6 +4225,24 @@ impl BatchPlacement {
         request
     }
 
+    fn attempt_with_home_exclusion(
+        &self,
+        home: Option<&HomeExecutor>,
+        fenced: bool,
+        residence: BatchResidence,
+        basis: PinBasis,
+        excluded_home: Option<&str>,
+    ) -> CellRequest {
+        let mut request = self.attempt(home, fenced, residence, basis);
+        if let Some(id) = excluded_home.filter(|id| {
+            residence == BatchResidence::Detached
+                && !request.avoided_executor_ids.iter().any(|avoid| avoid == id)
+        }) {
+            request.avoided_executor_ids.push(id.to_owned());
+        }
+        request
+    }
+
     fn go_hermetic(
         &mut self,
         occupant: &occupancy::Occupant,
@@ -4374,7 +4392,7 @@ async fn acquire_home_reporting(
 }
 
 impl BatchPlacement {
-    async fn unavailable_home(&self, orch: &Orchestrator) -> Option<(String, String, String)> {
+    async fn unavailable_home(&self, orch: &Orchestrator) -> Option<(String, String)> {
         let environment = self.environment.as_ref()?;
         let holder = cairn_common::executor_protocol::ResidencyHolder::Job {
             job_id: environment.job_id.clone(),
@@ -4382,7 +4400,7 @@ impl BatchPlacement {
         let (home, sentence) = orch
             .fleet
             .home_unavailable_for_rejoin(&holder, &environment.job_id)?;
-        let alternative = orch.fleet.update_alternative(&home, &self.template)?;
+        orch.fleet.update_alternative(&home, &self.template)?;
         let selector = self
             .template
             .executor
@@ -4404,7 +4422,7 @@ impl BatchPlacement {
             pin_basis(selector, facts.as_ref(), self.commit_present),
             PinBasis::Warmth
         )
-        .then_some((home, sentence, alternative))
+        .then_some((home, sentence))
     }
 
     async fn alternative_appears(&self, orch: &Orchestrator) {
@@ -4686,6 +4704,14 @@ impl CapacityWait {
         diagnostic: &str,
         reason: &str,
     ) -> Result<(), String> {
+        self.check_budget(handle, diagnostic, reason)?;
+        log::info!("run batch {handle} is waiting rather than refusing ({reason}): {diagnostic}");
+        tokio::time::sleep(jittered(self.backoff)).await;
+        self.backoff = (self.backoff * 2).min(CAPACITY_RETRY_MAX);
+        Ok(())
+    }
+
+    fn check_budget(&self, handle: &str, diagnostic: &str, reason: &str) -> Result<(), String> {
         if let Some(budget) = self.budget {
             let elapsed = self.started.elapsed();
             if elapsed >= budget {
@@ -4697,9 +4723,6 @@ Lifecycle: `{handle}`.",
                 ));
             }
         }
-        log::info!("run batch {handle} is waiting rather than refusing ({reason}): {diagnostic}");
-        tokio::time::sleep(jittered(self.backoff)).await;
-        self.backoff = (self.backoff * 2).min(CAPACITY_RETRY_MAX);
         Ok(())
     }
 }
@@ -4819,9 +4842,9 @@ async fn place_and_run_attempts(
             Some(unavailable) => unavailable,
             None => return cancelled_batch(placement.residence),
         };
-        if let Some((home_id, sentence, alternative)) = unavailable_home.as_ref() {
+        if let Some((home_id, sentence)) = unavailable_home.as_ref() {
             log::info!(
-                "run batch {request_id} does not rejoin its job's home: {sentence}; it is presented to {alternative}, preferring it, until it can run somewhere"
+                "run batch {request_id} does not rejoin its job's home: {sentence}; it waits to run on a fitting peer"
             );
             pending_unpin = Some((home_id.clone(), "unavailable"));
         } else if placement.environment.is_some() {
@@ -4919,8 +4942,8 @@ async fn place_and_run_attempts(
             }
         };
         let release = last_release
-            .take()
-            .map(|(_, release)| release)
+            .as_ref()
+            .map(|(_, release)| release.clone())
             .or_else(|| home_ceiling.clone());
         let drained_home = match residence {
             BatchResidence::Home if !matches!(basis, PinBasis::Warmth) => fence
@@ -4945,23 +4968,28 @@ async fn place_and_run_attempts(
                 None => return cancelled_batch(residence),
             }
         }
-        let mut request = placement.attempt(home.as_ref(), fence.is_some(), residence, basis);
+        let detached_by_release = release
+            .as_ref()
+            .filter(|_| residence == BatchResidence::Detached);
+        let home_executor_id = home_id
+            .as_deref()
+            .or(unavailable_home.as_ref().map(|(id, _)| id.as_str()));
+        let excluded_home = if detached_by_release.is_some() || unavailable_home.is_some() {
+            home_executor_id.or(pending_unpin.as_ref().map(|(id, _)| id.as_str()))
+        } else {
+            None
+        };
+        let mut request = placement.attempt_with_home_exclusion(
+            home.as_ref(),
+            fence.is_some(),
+            residence,
+            basis,
+            excluded_home,
+        );
         if let Some(by) = control.begin_attempt(&request.attempt_id) {
             control.set_cancelled_by(&by);
             control.stop(orch);
             return cancelled_batch(residence);
-        }
-        let detached_by_release = release
-            .as_ref()
-            .filter(|_| residence == BatchResidence::Detached);
-        if let Some(release) = detached_by_release {
-            request.pinned_executor_id = Some(release.alternative_executor_id.clone());
-            request.pin_basis = Some(PinBasis::Warmth);
-        } else if let Some((_, _, alternative)) = unavailable_home.as_ref() {
-            // WHY: never unpinned: an unpinned attempt could be granted on the home once it returns,
-            // outside the job's working tree.
-            request.pinned_executor_id = Some(alternative.clone());
-            request.pin_basis = Some(PinBasis::Warmth);
         }
         let detached_for_update = match &gap {
             Some(UpdateGap::LeavesFor {
@@ -4977,11 +5005,7 @@ async fn place_and_run_attempts(
             }
             _ => None,
         };
-        let home_name = home
-            .as_ref()
-            .map(|home| home.executor_id.as_str())
-            .or(unavailable_home.as_ref().map(|(id, _, _)| id.as_str()))
-            .map(|id| orch.fleet.executor_name_for_text(id));
+        let home_name = home_executor_id.map(|id| orch.fleet.executor_name_for_text(id));
         let mut attempt = batch.clone();
         attempt.execution_residency = match residence {
             BatchResidence::Home => fence,
@@ -5022,6 +5046,10 @@ async fn place_and_run_attempts(
         );
         let attempt_pin = request.pinned_executor_id.clone();
         let capture_attempt = request.attempt_id.clone();
+        let has_excluded_home = excluded_home.is_some();
+        let home_return = excluded_home
+            .filter(|_| home_ceiling.is_none() && grant_without_result.is_none())
+            .map(|home| orch.fleet.watch_home_return(&request, home));
         let executed = cairn_core::internal::fleet::submit_run_batch(
             &orch.fleet,
             orch,
@@ -5061,6 +5089,7 @@ async fn place_and_run_attempts(
         let admission_note = executed.admission_note;
         let claimed = executed.account.placement;
         if claimed.is_some() {
+            last_release = None;
             control.note_claimed();
             if let Some((from, label)) = pending_unpin.take() {
                 if residence == BatchResidence::Detached {
@@ -5095,21 +5124,48 @@ async fn place_and_run_attempts(
             }
             last_release = Some((attempt_pin.clone(), learned));
             let wait = waiting_for_room
-                .as_mut()
+                .as_ref()
                 .expect("the batch began waiting for room before its first presentation");
-            match cancelled
-                .until(wait.hold(&control.handle(), &diagnostic))
-                .await
-            {
-                Some(Ok(())) => {}
-                Some(Err(spent)) => return PlacedBatch::NoRoom(spent),
-                None => return cancelled_batch(residence),
+            // WHY: the fleet holds the released slot only briefly for this retry.
+            if let Err(spent) = wait.check_budget(
+                &control.handle(),
+                &diagnostic,
+                "the job's home could not place the batch",
+            ) {
+                return PlacedBatch::NoRoom(spent);
             }
             continue;
         }
-        if !cairn_fleet::placement::classify_cell_outcome(&outcome, orch.fleet.link_restoration())
-            .is_capacity()
+        let capacity =
+            cairn_fleet::placement::classify_cell_outcome(&outcome, orch.fleet.link_restoration())
+                .is_capacity();
+        if has_excluded_home
+            && home_ceiling.is_none()
+            && (home_return.as_ref().is_some_and(|home| home.requested())
+                || last_release
+                    .as_ref()
+                    .is_some_and(|(from, _)| from.is_some() && from == &home_id))
+            && claimed.is_none()
+            && grant_without_result.is_none()
+            && cairn_fleet::unix_time_ms() < placement.ceiling_horizon_unix_ms
+            && detached_placement_can_reconsider_home(&outcome, capacity)
         {
+            capture::release_attempt(orch, &batch.output_owners, &capture_attempt).await;
+            let wait = waiting_for_room
+                .as_ref()
+                .expect("the batch entered placement before detaching");
+            if let Err(spent) = wait.check_budget(
+                &control.handle(),
+                "the detached attempt could not take peer room",
+                "the machine had no room to run it",
+            ) {
+                return PlacedBatch::NoRoom(spent);
+            }
+            last_release = None;
+            pending_unpin = None;
+            continue;
+        }
+        if !capacity {
             if !lost_this_grant && !matches!(outcome, CellOutcome::Completed { .. }) {
                 capture::finish_interrupted(orch, &batch.output_owners, Some(&capture_attempt))
                     .await;
@@ -5136,11 +5192,28 @@ async fn place_and_run_attempts(
                     _ => None,
                 },
                 ran_elsewhere: detached_by_release
-                    .map(|release| {
-                        release.ran_elsewhere_note(home_name.as_deref().unwrap_or("its home"))
+                    .and_then(|release| {
+                        let executor_id = claimed
+                            .as_ref()
+                            .map(|placement| placement.executor_id.as_str())
+                            .or(match &outcome {
+                                CellOutcome::Completed { metadata, .. } => {
+                                    Some(metadata.executor_id.as_str())
+                                }
+                                _ => None,
+                            })
+                            .filter(|id| !id.is_empty())?;
+                        let home = home_name.as_deref().unwrap_or("its home");
+                        Some(if executor_id == release.alternative_executor_id {
+                            release.ran_elsewhere_note(home)
+                        } else {
+                            format!(
+                                "It ran away from its job's environment on **{home}**, which could not take this batch. Your execution environment there is unchanged."
+                            )
+                        })
                     })
                     .or_else(|| {
-                        unavailable_home.as_ref().map(|(_, sentence, _)| {
+                        unavailable_home.as_ref().map(|(_, sentence)| {
                             unavailable_home_note(
                                 home_name.as_deref().unwrap_or("its home"),
                                 sentence,
@@ -5185,6 +5258,18 @@ async fn place_and_run_attempts(
             None => return cancelled_batch(residence),
         }
     }
+}
+
+fn detached_placement_can_reconsider_home(outcome: &CellOutcome, capacity: bool) -> bool {
+    use cairn_common::executor_protocol::CellUnavailableReason;
+    matches!(
+        outcome,
+        CellOutcome::Unavailable {
+            reason: CellUnavailableReason::ExecutorUnavailable
+                | CellUnavailableReason::NoMatchingExecutor { .. },
+            ..
+        }
+    ) || capacity
 }
 
 fn released_away_from_home(
@@ -7761,6 +7846,80 @@ mod tests {
             ),
             Ok(BatchResidence::Detached)
         );
+    }
+
+    #[test]
+    fn detached_retry_avoids_the_home_id_and_spills_without_warmth_pinning() {
+        use cairn_common::executor_protocol::{HomeShortfall, PlacementMobility};
+
+        let release = released(HomeShortfall::Unavailable("busy".into()));
+        let home = HomeExecutor {
+            executor_id: "id-a".into(),
+        };
+        let mut placement = test_placement(false);
+        placement.template.executor = None;
+        placement.template.avoided_executor_ids = vec!["already-excluded".into()];
+        let request = placement.attempt_with_home_exclusion(
+            Some(&home),
+            true,
+            BatchResidence::Detached,
+            PinBasis::Warmth,
+            Some(&home.executor_id),
+        );
+
+        assert_eq!(request.pinned_executor_id, None);
+        assert_eq!(request.pin_basis, None);
+        assert_eq!(request.placement_mobility, PlacementMobility::SpillEligible);
+        assert_eq!(request.avoided_executor_ids, ["already-excluded", "id-a"]);
+        assert!(!request
+            .avoided_executor_ids
+            .contains(&release.alternative_executor_id));
+    }
+
+    #[test]
+    fn detached_retry_reconsiders_home_only_on_placement_refusal() {
+        use cairn_common::executor_protocol::CellUnavailableReason;
+
+        let unavailable = |reason| CellOutcome::Unavailable {
+            diagnostic: String::new(),
+            reason,
+        };
+        assert!(detached_placement_can_reconsider_home(
+            &unavailable(CellUnavailableReason::ExecutorUnavailable),
+            false,
+        ));
+        assert!(detached_placement_can_reconsider_home(
+            &unavailable(CellUnavailableReason::NoMatchingExecutor {
+                rejected: Vec::new()
+            }),
+            false,
+        ));
+        assert!(!detached_placement_can_reconsider_home(
+            &unavailable(CellUnavailableReason::Checkout),
+            false,
+        ));
+    }
+
+    #[test]
+    fn detached_retry_preserves_a_named_executor() {
+        use cairn_common::executor_protocol::PlacementMobility;
+
+        let mut placement = test_placement(false);
+        placement.template.executor = Some(named("exec-b"));
+        let request = placement.attempt_with_home_exclusion(
+            None,
+            false,
+            BatchResidence::Detached,
+            PinBasis::Warmth,
+            Some("id-a"),
+        );
+
+        assert_eq!(request.executor, Some(named("exec-b")));
+        assert_eq!(
+            request.placement_mobility,
+            PlacementMobility::PinnedOrColocated
+        );
+        assert_eq!(request.avoided_executor_ids, ["id-a"]);
     }
 
     #[test]
@@ -11357,6 +11516,222 @@ pub(crate) mod host_batch_tests {
             .unwrap();
         let PlacedBatch::Cell(_, residence, notes) = attempts.placed else {
             panic!("the batch ran");
+        };
+        assert_eq!(residence, BatchResidence::Home);
+        assert_eq!(notes.ran_elsewhere, None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(job_home_occupancy)]
+    async fn a_batch_released_from_a_busy_home_rejoins_it_when_peers_are_full() {
+        use cairn_common::executor_protocol::{
+            Allowance, AnnouncedRoom, CellUnavailableReason, CompileSlots, DeclineReason, DiskRoom,
+            ExecutorMessage, MemoryRoom, ResidencyOperation, ResidencyResult, RoomClosure,
+            RoomScope,
+        };
+        const GIB: u64 = 1 << 30;
+        let busy_room = || AnnouncedRoom {
+            standing: Default::default(),
+            slots: CompileSlots::of(64),
+            compiling: 1,
+            test_cores: 0,
+            cores: Allowance {
+                limit: 64,
+                committed: 64,
+            },
+            memory: Some(MemoryRoom {
+                available_bytes: 512 * GIB,
+                owed_bytes: 0,
+                total_bytes: 512 * GIB,
+            }),
+            memory_budget: None,
+            disk: Some(DiskRoom {
+                free_bytes: 10_000 * GIB,
+                watermark_bytes: GIB,
+                reserved_bytes: 0,
+                inodes: None,
+            }),
+            disk_budget: None,
+            reclaimable_memory_bytes: 0,
+            alone: None,
+            provisioning: Vec::new(),
+            cell_room: None,
+            holds: Vec::new(),
+            closures: vec![RoomClosure {
+                scope: RoomScope::Everything,
+                reason: DeclineReason::Capacity,
+                detail: None,
+                disk: None,
+                conditions: Vec::new(),
+            }],
+            transient_work: Some(1),
+        };
+
+        let orch = env().await;
+        route_job_home_on(&orch, "exec-a").await;
+        let mut home = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        let mut peer = orch.fleet.attach_reported_machine_for_test("exec-b", &[]);
+        orch.fleet.record_room("exec-a", 1, 2, busy_room());
+        orch.fleet.record_room("exec-b", 1, 2, busy_room());
+        let home_reopened = std::cell::Cell::new(false);
+
+        let control = BatchControl::new(true);
+        let mut placement = test_placement(true);
+        placement.environment = Some(JobEnvironment {
+            db: orch.db.local.clone(),
+            job_id: "job-1".into(),
+            base_commit: "base".into(),
+        });
+        placement.template.request_id = control.request_id.clone();
+        placement.template.project_id = "p".into();
+        placement.template.repository = RepositoryLocator::ColocatedPath {
+            project_id: "p".into(),
+            repository_id: "repo".into(),
+            absolute_path: "/repo".into(),
+        };
+        placement.template.executor = None;
+        placement.template.resource_reservation.memory_bytes = 8 << 30;
+        placement.template.wait_horizon_unix_ms = u64::MAX;
+        let (settlement, batch) = real_placement_batch(&orch).await;
+        control.set_facts(BatchFacts {
+            store_lock: settlement.store_lock.clone(),
+            host: false,
+            may_park: true,
+            verdict_only: settlement.verdict_only,
+            background: Background::Never,
+        });
+        control.set_persisted(settlement.persist(placement.residence));
+
+        let peer_loses_room = async {
+            eventually(ms(5_000), || async {
+                orch.fleet
+                    .waiting_entries_for_test(&control.request_id)
+                    .iter()
+                    .any(|entry| entry.contains("warm home Some(\"exec-a\")"))
+                    .then_some(())
+            })
+            .await
+            .expect("the attempt queues on its busy warm home");
+            orch.fleet.announce_room_for_test("exec-b", 1);
+            loop {
+                match peer.recv().await.unwrap() {
+                    ExecutorMessage::Offer { entry_id, .. } => {
+                        orch.fleet.record_room("exec-b", 1, 4, busy_room());
+                        orch.fleet.handle_executor_message(
+                            "exec-b",
+                            1,
+                            ExecutorMessage::Decline {
+                                entry_id,
+                                reason: DeclineReason::Capacity,
+                                detail: None,
+                                disk: None,
+                            },
+                        );
+                        orch.fleet.record_room("exec-b", 1, 5, busy_room());
+                        break;
+                    }
+                    ExecutorMessage::Granted { .. } => panic!("the peer must not run the batch"),
+                    _ => {}
+                }
+            }
+            assert!(
+                orch.fleet
+                    .waiting_entries_for_test(&control.request_id)
+                    .iter()
+                    .any(|entry| entry.contains(
+                        "pinned None warm home None candidates [\"exec-b\"] in core true"
+                    )),
+                "the released attempt waits detached on the full peer"
+            );
+            home_reopened.set(true);
+            orch.fleet.announce_room_for_test("exec-a", 1);
+        };
+
+        let run_on_home = async {
+            let mut repository = None;
+            let mut acquires = 0;
+            loop {
+                match home.recv().await.unwrap() {
+                    ExecutorMessage::ResidencyRequest {
+                        correlation_id,
+                        operation,
+                        ..
+                    } => {
+                        if let ResidencyOperation::Acquire { request } = operation {
+                            repository = Some(request.repository);
+                            acquires += 1;
+                        }
+                        let incarnation = format!("incarnation-{acquires}");
+                        let mut cell = cairn_core::internal::fleet::Fleet::job_home_cell_for_test(
+                            "exec-a",
+                            "job-1",
+                            &incarnation,
+                        );
+                        cell.residency.as_mut().unwrap().repository = repository
+                            .clone()
+                            .expect("home acquisition supplies the repository");
+                        orch.fleet.handle_executor_message(
+                            "exec-a",
+                            1,
+                            ExecutorMessage::ResidencyResponse {
+                                correlation_id,
+                                result: ResidencyResult::State { cell },
+                            },
+                        );
+                    }
+                    ExecutorMessage::Offer { entry_id, .. } => {
+                        orch.fleet.handle_executor_message(
+                            "exec-a",
+                            1,
+                            ExecutorMessage::Claim { entry_id },
+                        );
+                    }
+                    ExecutorMessage::Granted { request, batch, .. } => {
+                        assert!(
+                            home_reopened.get(),
+                            "no home grant before the peer loses room"
+                        );
+                        assert!(acquires >= 2, "return reacquires the home");
+                        let fence = batch
+                            .and_then(|batch| batch.execution_residency)
+                            .expect("the returned grant carries a residency fence");
+                        assert_eq!(fence.incarnation_id, format!("incarnation-{acquires}"));
+                        orch.fleet.handle_executor_message(
+                            "exec-a",
+                            1,
+                            ExecutorMessage::Result {
+                                request_id: request.request_id,
+                                attempt_id: request.attempt_id,
+                                outcome: CellOutcome::Unavailable {
+                                    reason: CellUnavailableReason::Spawn,
+                                    diagnostic: "ran on exec-a".into(),
+                                },
+                            },
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let (attempts, (), ()) = tokio::time::timeout(ms(10_000), async {
+            tokio::join!(
+                place_and_run_batch(&orch, placement, batch, control.clone()),
+                peer_loses_room,
+                run_on_home,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the batch did not run on its freed home; waiting: {:?}; entries: {:?}",
+                control.unplaced(),
+                orch.fleet.waiting_entries_for_test(&control.request_id),
+            )
+        });
+        let PlacedBatch::Cell(_, residence, notes) = attempts.placed else {
+            panic!("the batch must run on its home");
         };
         assert_eq!(residence, BatchResidence::Home);
         assert_eq!(notes.ran_elsewhere, None);

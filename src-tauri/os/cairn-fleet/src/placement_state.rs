@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 pub enum Delivery {
     Assigned(Assignment),
     Expired(Vec<PlacementRejection>),
+    PeersExhausted,
     Released {
         home: String,
         executor_id: String,
@@ -57,6 +58,16 @@ pub struct Pending {
 pub struct PlacementState<H> {
     pub core: Dispatcher,
     pub pending: HashMap<String, Pending>,
+    pub warm_handoffs: HashMap<String, String>,
+    pub detached_homes: HashMap<String, String>,
+    pub home_returns: HashMap<crate::RequestIdentity, (String, Arc<std::sync::atomic::AtomicBool>)>,
+    pub return_candidates: HashMap<
+        String,
+        (
+            crate::placement_dispatch::Epoch,
+            crate::dispatcher::Candidate,
+        ),
+    >,
     pub facts: HashMap<String, u64>,
     pub admit_refused: HashSet<String>,
     pub attached_at: HashMap<String, u64>,
@@ -67,11 +78,28 @@ pub struct PlacementState<H> {
     pub panic_at_deadline: bool,
 }
 
+impl<H> PlacementState<H> {
+    pub fn remove_pending(&mut self, entry_id: &str) -> Option<Pending> {
+        self.detached_homes.remove(entry_id);
+        self.return_candidates.remove(entry_id);
+        let pending = self.pending.remove(entry_id)?;
+        let request_id = &pending.request.request_id;
+        if self.warm_handoffs.get(request_id).map(String::as_str) == Some(entry_id) {
+            self.warm_handoffs.remove(request_id);
+        }
+        Some(pending)
+    }
+}
+
 impl<H> Default for PlacementState<H> {
     fn default() -> Self {
         Self {
             core: Dispatcher::default(),
             pending: HashMap::new(),
+            warm_handoffs: HashMap::new(),
+            detached_homes: HashMap::new(),
+            home_returns: HashMap::new(),
+            return_candidates: HashMap::new(),
             facts: HashMap::new(),
             admit_refused: HashSet::new(),
             attached_at: HashMap::new(),

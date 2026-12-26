@@ -127,13 +127,13 @@ fn carry_out<H>(
             if let Some(id) = charge_id {
                 abandon_shared_assignment(&mut placing.core, id);
             }
-            placing.pending.remove(&entry_id);
+            placing.remove_pending(&entry_id);
             gone.push(entry_id);
         }
     }
     for entry_id in effects.expired {
         let rejected = placing.expiring.remove(&entry_id).unwrap_or_default();
-        if let Some(pending) = placing.pending.remove(&entry_id) {
+        if let Some(pending) = placing.remove_pending(&entry_id) {
             let _ = pending.deliveries.send(Delivery::Expired(rejected));
         }
     }
@@ -152,14 +152,15 @@ fn carry_out<H>(
         );
     }
     for release in effects.unpinned {
-        let Some(pending) = placing.pending.remove(&release.entry_id) else {
+        let Some(pending) = placing.pending.get(&release.entry_id) else {
+            gone.push(release.entry_id);
             continue;
         };
         let home = pending.warm_home.clone().unwrap_or_default();
         let shortfall = home_shortfall(
             connections,
             &placing.core,
-            &pending,
+            pending,
             &home,
             &release,
             unix_time_ms(),
@@ -169,12 +170,19 @@ fn carry_out<H>(
                 .get(id)
                 .map_or_else(|| id.to_string(), executor_public_name)
         };
-        let _ = pending.deliveries.send(Delivery::Released {
-            home: name_of(&home),
-            executor_name: name_of(&release.executor_id),
-            executor_id: release.executor_id,
-            shortfall,
-        });
+        if pending
+            .deliveries
+            .send(Delivery::Released {
+                home: name_of(&home),
+                executor_name: name_of(&release.executor_id),
+                executor_id: release.executor_id,
+                shortfall,
+            })
+            .is_err()
+        {
+            placing.remove_pending(&release.entry_id);
+            gone.push(release.entry_id);
+        }
     }
     gone
 }
@@ -282,6 +290,9 @@ impl<H> FleetRuntime<H> {
             act,
         );
         loop {
+            if !effects.unpinned.is_empty() {
+                self.placing_deadline.notify_one();
+            }
             let gone = carry_out(connections, placing, effects, &self.runner_events, now);
             if gone.is_empty() {
                 break;
@@ -598,6 +609,7 @@ impl<H> FleetRuntime<H> {
                 core.decline(entry_id, executor_id, seq, now, &mut admit)
             }),
         );
+        self.reconsider_exhausted_peers(&connections, &mut placing, entry_id);
     }
 
     pub fn dispatcher_requeued(&self, entry_id: &str, refused: impl FnOnce(Vec<String>)) {
@@ -624,7 +636,7 @@ impl<H> FleetRuntime<H> {
     ) {
         let connections = self.connections.lock();
         let mut placing = self.lock_placing();
-        placing.pending.remove(entry_id);
+        placing.remove_pending(entry_id);
         refused(
             self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
                 core.claimed(entry_id, executor_id, now, &mut admit)
@@ -713,7 +725,12 @@ impl<H> FleetRuntime<H> {
         } else {
             Vec::new()
         };
-        let needs_refigure = !repricing.is_empty();
+        let needs_refigure = !repricing.is_empty()
+            || (slots_moved
+                && placing
+                    .detached_homes
+                    .values()
+                    .any(|home| home == executor_id));
         let turned_away = placing.admit_refused.remove(executor_id);
         refused(
             self.dispatch_locked(connections, &mut placing, |core, mut admit, now| {
@@ -731,6 +748,7 @@ impl<H> FleetRuntime<H> {
                 effects
             }),
         );
+        self.reconsider_exhausted_peers(connections, &mut placing, executor_id);
         let holds: Vec<_> = placing
             .core
             .waiting_on(executor_id)
@@ -743,6 +761,77 @@ impl<H> FleetRuntime<H> {
         drop(placing);
         self.queue.journal_room_closures(&holds, unix_time_ms());
         needs_refigure
+    }
+
+    fn reconsider_exhausted_peers(
+        &self,
+        connections: &HashMap<String, ExecutorConnectionState>,
+        placing: &mut PlacementState<H>,
+        changed: &str,
+    ) {
+        let now = unix_time_ms();
+        let exhausted: Vec<_> = placing
+            .detached_homes
+            .iter()
+            .filter_map(|(id, home)| {
+                if !placing.core.is_waiting(id) || placing.core.room(home).is_none() {
+                    return None;
+                }
+                let candidates = placing.core.candidates(id)?;
+                if changed != home && changed != id && !candidates.contains_key(changed) {
+                    return None;
+                }
+                let pending = placing.pending.get(id)?;
+                let home_ready = connections
+                    .get(home)
+                    .is_some_and(|machine| !machine.sender.is_closed())
+                    && placing
+                        .return_candidates
+                        .get(id)
+                        .is_some_and(|(priced_at, candidate)| {
+                            epoch(connections, &placing.facts, home) == Some(*priced_at)
+                                && !candidate.key.deferred
+                                && placing.core.can_take_room(id, home, candidate, now)
+                        });
+                if home_ready
+                    && !candidates.iter().any(|(peer, candidate)| {
+                        connections
+                            .get(peer)
+                            .is_some_and(|machine| !machine.sender.is_closed())
+                            && placing.core.can_take_room(id, peer, candidate, now)
+                    })
+                {
+                    return Some((id.clone(), true));
+                }
+                if pending.excluded.iter().any(|rejection| {
+                    rejection.executor_id != *home && waits_on_machine(&rejection.reason)
+                }) {
+                    return None;
+                }
+                let has_peer = candidates.iter().any(|(peer, candidate)| {
+                    connections
+                        .get(peer)
+                        .is_some_and(|machine| !machine.sender.is_closed())
+                        && (candidate.away
+                            || placing.core.room(peer).is_none_or(|(_, room, _)| {
+                                standing_shortfall(candidate, &room.capacity()).is_none()
+                            }))
+                });
+                (!has_peer).then(|| (id.clone(), false))
+            })
+            .collect();
+        for (id, home_ready) in exhausted {
+            if let Some(pending) = placing.remove_pending(&id) {
+                let identity = (
+                    pending.request.request_id.clone(),
+                    pending.request.attempt_id.clone(),
+                );
+                if let Some((_, returning)) = placing.home_returns.get(&identity) {
+                    returning.store(home_ready, std::sync::atomic::Ordering::Relaxed);
+                }
+                let _ = pending.deliveries.send(Delivery::PeersExhausted);
+            }
+        }
     }
 
     pub fn dispatcher_attached(
@@ -800,6 +889,7 @@ impl<H> FleetRuntime<H> {
                 effects
             }),
         );
+        self.reconsider_exhausted_peers(&connections, &mut placing, executor_id);
         let nesting = placing
             .pending
             .values()
@@ -1135,6 +1225,7 @@ pub struct Figured {
     pub restart_dependent: bool,
     pub restart: Option<crate::preference_inputs::RestartFigures>,
     pub candidates: HashMap<String, crate::dispatcher::Candidate>,
+    pub return_candidate: Option<(String, Epoch, Candidate)>,
     pub resolved: HashMap<String, resource_profiles::ResolvedResourceProfile>,
     pub excluded: Vec<cairn_common::executor_protocol::PlacementRejection>,
     pub away: Vec<String>,
@@ -1286,6 +1377,42 @@ impl<H> FleetRuntime<H> {
     pub fn note_dispatch_room_refusals(&self, machines: Vec<String>) {
         if !machines.is_empty() {
             self.models.note_room_refusal(machines);
+        }
+    }
+}
+
+pub struct HomeReturn<'a, H> {
+    fleet: &'a FleetRuntime<H>,
+    identity: crate::RequestIdentity,
+    returning: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<H> HomeReturn<'_, H> {
+    pub fn requested(&self) -> bool {
+        self.returning.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl<H> Drop for HomeReturn<'_, H> {
+    fn drop(&mut self) {
+        self.fleet
+            .lock_placing()
+            .home_returns
+            .remove(&self.identity);
+    }
+}
+
+impl<H> FleetRuntime<H> {
+    pub fn watch_home_return(&self, request: &CellRequest, home: &str) -> HomeReturn<'_, H> {
+        let identity = (request.request_id.clone(), request.attempt_id.clone());
+        let returning = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.lock_placing()
+            .home_returns
+            .insert(identity.clone(), (home.to_owned(), returning.clone()));
+        HomeReturn {
+            fleet: self,
+            identity,
+            returning,
         }
     }
 }
@@ -1749,6 +1876,23 @@ impl<H> FleetRuntime<H> {
             // WHY: Restart preference spans machines, so a stale epoch invalidates the whole comparison.
             return;
         }
+        if placing
+            .detached_homes
+            .get(entry_id)
+            .is_some_and(|home| fresh.contains(home))
+        {
+            placing.return_candidates.remove(entry_id);
+            if let Some((home, priced_at, candidate)) = figured
+                .return_candidate
+                .filter(|(home, _, _)| fresh.contains(home))
+            {
+                if placing.detached_homes.get(entry_id) == Some(&home) {
+                    placing
+                        .return_candidates
+                        .insert(entry_id.to_string(), (priced_at, candidate));
+                }
+            }
+        }
         let Some(pending) = placing.pending.get_mut(entry_id) else {
             return;
         };
@@ -1791,6 +1935,7 @@ impl<H> FleetRuntime<H> {
         );
         let pin_changed = placing.core.update_compile_pin(entry_id, pin);
         if next == current && !pin_changed {
+            self.reconsider_exhausted_peers(&connections, &mut placing, entry_id);
             return;
         }
         refused(
@@ -1798,6 +1943,7 @@ impl<H> FleetRuntime<H> {
                 core.set_candidates(entry_id, next, now, &mut admit)
             }),
         );
+        self.reconsider_exhausted_peers(&connections, &mut placing, entry_id);
         let holds = entry_holds(&placing.core, entry_id);
         drop(placing);
         drop(connections);
@@ -1948,12 +2094,49 @@ impl<H> FleetRuntime<H> {
             pinned_interactive_compile,
             warm_home,
         };
+        let identity = (request.request_id.clone(), request.attempt_id.clone());
+        if let Some((home, _)) = placing.home_returns.get(&identity).cloned() {
+            if let Some((_, priced_at, candidate)) =
+                figured.return_candidate.filter(|(id, _, _)| id == &home)
+            {
+                placing
+                    .return_candidates
+                    .insert(entry_id.to_string(), (priced_at, candidate));
+            }
+            placing.detached_homes.insert(entry_id.to_string(), home);
+        }
+        let unfinished = placing
+            .warm_handoffs
+            .get(&request.request_id)
+            .filter(|previous| {
+                request.pinned_executor_id.is_none()
+                    && placing.pending[entry_id].execution_residency.is_none()
+                    && placing
+                        .pending
+                        .get(*previous)
+                        .and_then(|pending| pending.warm_home.as_ref())
+                        .is_some_and(|home| request.avoided_executor_ids.contains(home))
+            })
+            .cloned();
+        if let Some(previous) = &unfinished {
+            if let Some(home) = placing
+                .remove_pending(previous)
+                .and_then(|pending| pending.warm_home)
+            {
+                placing.detached_homes.insert(entry_id.to_string(), home);
+            }
+        }
         refused(
             self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
                 self.queue.set_seat(entry_id, snapshot, seat_read, now);
-                core.enqueue(waiting, now, &mut admit)
+                if let Some(previous) = unfinished {
+                    core.resume_warm_handoff(&previous, waiting, now, &mut admit)
+                } else {
+                    core.enqueue(waiting, now, &mut admit)
+                }
             }),
         );
+        self.reconsider_exhausted_peers(&connections, &mut placing, entry_id);
         let holds = entry_holds(&placing.core, entry_id);
         drop(placing);
         drop(connections);
@@ -2467,7 +2650,15 @@ impl<H> FleetRuntime<H> {
     pub fn leave_dispatcher(&self, entry_id: &str, refused: impl FnOnce(Vec<String>)) {
         let connections = self.connections.lock();
         let mut placing = self.lock_placing();
-        placing.pending.remove(entry_id);
+        if placing
+            .pending
+            .get(entry_id)
+            .and_then(|pending| placing.warm_handoffs.get(&pending.request.request_id))
+            .is_some_and(|handoff| handoff == entry_id)
+        {
+            return;
+        }
+        placing.remove_pending(entry_id);
         // WHY: A claimed offer keeps its charge; the queue is read after locking placement.
         let claimed_by = match self.queue.state_of(entry_id) {
             Some(queue::EntryState::Claimed { executor_id, .. }) => Some(executor_id),
@@ -3498,24 +3689,74 @@ impl<H> FleetRuntime<H> {
         } else {
             crate::runner_events::RESTART_BOUND_CEILING_MS
         };
+        let returning = self
+            .lock_placing()
+            .home_returns
+            .get(&identity)
+            .map(|(home, _)| home.clone());
+        let returning = returning
+            .as_ref()
+            .filter(|home| only.is_none_or(|only| only == *home));
+        let home_request = returning.map(|home| {
+            let mut request = request.clone();
+            request.avoided_executor_ids.retain(|id| id != home);
+            request.pinned_executor_id = Some(home.clone());
+            request.pin_basis = Some(cairn_common::executor_protocol::PinBasis::Warmth);
+            request
+        });
+        let home_snapshot = home_request
+            .as_ref()
+            .zip(returning)
+            .map(|(request, home)| self.figure_snapshot(request, Some(home), now));
         let PlacementSnapshot { machines, seen } = self.figure_snapshot(request, only, now);
         if let Some(hook) = after_snapshot() {
             hook.await;
         }
-        self.price_placement_snapshot(PlacementPricing {
-            request,
-            plan,
-            interactive,
-            execution_residency,
-            hosted_work,
-            machines,
-            seen,
-            lane,
-            entry_id,
-            bound,
-            now,
-        })
-        .await
+        let mut figured = self
+            .price_placement_snapshot(PlacementPricing {
+                request,
+                plan,
+                interactive,
+                execution_residency,
+                hosted_work,
+                machines,
+                seen,
+                lane,
+                entry_id,
+                bound,
+                now,
+            })
+            .await;
+        if let Some(((request, home), snapshot)) =
+            home_request.as_ref().zip(returning).zip(home_snapshot)
+        {
+            if let Some(&priced_at) = snapshot
+                .seen
+                .get(home)
+                .filter(|at| Some(*at) == figured.seen.get(home))
+            {
+                let mut home_figures = self
+                    .price_placement_snapshot(PlacementPricing {
+                        request,
+                        plan,
+                        interactive,
+                        execution_residency,
+                        hosted_work,
+                        machines: snapshot.machines,
+                        seen: snapshot.seen,
+                        lane: None,
+                        entry_id: None,
+                        bound,
+                        now,
+                    })
+                    .await;
+                figured.return_candidate = home_figures
+                    .candidates
+                    .remove(home)
+                    .map(|candidate| (home.clone(), priced_at, candidate));
+            }
+        }
+        figured
     }
 
     pub async fn refigure(
@@ -3858,20 +4099,32 @@ impl<H> FleetRuntime<H> {
                         }),
                     );
                 }
+                Some(Delivery::PeersExhausted) => {
+                    self.leave_dispatcher(entry_id, |rooms| host.room_refused(rooms));
+                    return Err(crate::placement_record::executor_unavailable(
+                        "detached placement returned for home reconsideration".into(),
+                    ));
+                }
                 Some(Delivery::Released {
                     home,
                     executor_id,
                     executor_name,
                     shortfall,
                 }) => {
-                    self.leave_dispatcher(entry_id, |rooms| host.room_refused(rooms));
+                    let mut placing = self.lock_placing();
+                    if placing.pending.contains_key(entry_id) {
+                        placing
+                            .warm_handoffs
+                            .insert(request.request_id.clone(), entry_id.to_string());
+                    }
+                    drop(placing);
                     log::info!(
                         "placement: entry {entry_id} released from its warm home {home} to {executor_name}: {}",
                         shortfall.describe()
                     );
                     return Err(CellOutcome::Unavailable {
                         diagnostic: format!(
-                            "{home} could not take this work ({}); {executor_name} can, and nothing binds it to {home}",
+                            "{home} could not take this work ({}); {executor_name} can run it or reserve room for it, and nothing binds it to {home}",
                             shortfall.describe()
                         ),
                         reason: CellUnavailableReason::HomeCannotPlace {
@@ -4430,6 +4683,7 @@ mod tests {
                     memory_charges: Default::default(),
                     restart_dependent: false,
                     restart: None,
+                    return_candidate: None,
                     candidates: [(machine.into(), candidate(senior.clone()))].into(),
                     resolved: HashMap::new(),
                     excluded: Vec::new(),
@@ -4579,6 +4833,7 @@ mod tests {
                 memory_charges: Default::default(),
                 restart_dependent: false,
                 restart: None,
+                return_candidate: None,
                 candidates: HashMap::new(),
                 resolved: HashMap::new(),
                 excluded: Vec::new(),

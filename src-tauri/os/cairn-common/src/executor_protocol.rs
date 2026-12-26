@@ -12113,6 +12113,11 @@ pub struct LearnedResourceEstimate {
 /// acknowledgment contract. Other oversized outbound messages are withheld
 /// rather than sent as invalid frames. An older executor still sends the same
 /// wire format, with its existing risk of exceeding the receiver's limit.
+///
+/// A warmth handoff debits room in the runner's dispatcher until the detached
+/// attempt joins or the handoff expires. Executors receive no handoff message.
+/// The detached attempt uses the existing offer, headroom and grant messages;
+/// its lack of a warmth pin does not require any different executor behavior.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

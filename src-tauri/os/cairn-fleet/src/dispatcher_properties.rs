@@ -1534,6 +1534,110 @@ async fn wait_for_a_machine(
 }
 
 #[tokio::test]
+async fn a_detached_handoff_uses_another_peer_when_the_suggested_peer_loses_room() {
+    detached_handoff_after_peer_loss(true).await;
+}
+
+#[tokio::test]
+async fn a_waiting_detached_handoff_ends_when_all_peer_capacity_disappears() {
+    detached_handoff_after_peer_loss(false).await;
+}
+
+async fn detached_handoff_after_peer_loss(other_peer: bool) {
+    use cairn_common::executor_protocol::{CellUnavailableReason, PinBasis, PlacementMobility};
+
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    let (_, _home_frames) = attach_measured(&fleet, "home");
+    let (_, _peer_frames) = attach_measured(&fleet, "peer");
+    let (_, _other_frames) = attach_measured(&fleet, "other");
+    announce_and_refigure(&fleet, "home", room(0, 500));
+    announce_and_refigure(&fleet, "peer", room(8, 500));
+    announce_and_refigure(&fleet, "other", room(0, 500));
+
+    let mut request = movable("warm-handoff");
+    request.wait_horizon_unix_ms = unix_time_ms() + 5_000;
+    request.pinned_executor_id = Some("home".into());
+    request.pin_basis = Some(PinBasis::Warmth);
+    let (warm, _waiter) = fleet
+        .queue
+        .enqueue(new_entry(&request), unix_time_ms())
+        .unwrap();
+    let joined = Joined::new(&fleet, warm.clone());
+    let host = Host::default();
+    let outcome = fleet
+        .await_assignment(&warm, &request, None, &mut None, &host)
+        .await
+        .expect_err("the home is busy");
+    assert!(matches!(
+        outcome,
+        CellOutcome::Unavailable {
+            reason: CellUnavailableReason::HomeCannotPlace { alternative_executor_id, .. },
+            ..
+        } if alternative_executor_id == "peer"
+    ));
+    fleet.queue.withdraw(
+        &(request.request_id.clone(), request.attempt_id.clone()),
+        "released".into(),
+        unix_time_ms(),
+    );
+    drop(joined);
+    assert!(fleet.lock_placing().core.contains(&warm));
+
+    let mut competitor = movable("warm-handoff-competitor");
+    competitor.pinned_executor_id = Some("peer".into());
+    competitor.resource_reservation.concurrency_units = 8;
+    let (competitor, _waiter, offers) = join(&fleet, &competitor, &host).await;
+    assert!(matches!(
+        offers.unwrap().try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    drop(competitor);
+
+    announce_and_refigure(&fleet, "peer", room(0, 500));
+    announce_and_refigure(&fleet, "home", room(8, 500));
+    if other_peer {
+        announce_and_refigure(&fleet, "other", room(8, 500));
+    }
+    request.attempt_id = "detached".into();
+    request.pinned_executor_id = None;
+    request.pin_basis = None;
+    request.placement_mobility = PlacementMobility::SpillEligible;
+    request.avoided_executor_ids.push("home".into());
+    if other_peer {
+        assert_eq!(lands(&fleet, &request).await.unwrap(), "other");
+    } else {
+        let (joined, _waiter, deliveries) = join(&fleet, &request, &host).await;
+        let deliveries = deliveries.unwrap();
+        for peer in ["peer", "other"] {
+            let mut short = room(0, 500);
+            short.cores.limit = 0;
+            short.cores.committed = 0;
+            announce_and_refigure(&fleet, peer, short);
+        }
+        let outcome = fleet
+            .await_assignment(
+                &joined.entry_id,
+                &request,
+                None,
+                &mut Some(deliveries),
+                &host,
+            )
+            .await
+            .expect_err("the detached attempt has no peer left and must return to the caller");
+        assert!(matches!(
+            outcome,
+            CellOutcome::Unavailable {
+                reason: CellUnavailableReason::ExecutorUnavailable,
+                ..
+            }
+        ));
+    }
+    let placing = fleet.lock_placing();
+    assert!(!placing.core.contains(&warm));
+    assert!(placing.warm_handoffs.is_empty());
+}
+
+#[tokio::test]
 async fn a_burst_of_profile_writes_refigures_each_named_entry_once_and_no_other() {
     const EACH: usize = 3;
     let db = Arc::new(cairn_core_base::storage::migrated_test_db("dispatcher-refigure.db").await);

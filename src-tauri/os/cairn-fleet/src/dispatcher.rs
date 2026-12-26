@@ -16,6 +16,7 @@ pub type MachineId = String;
 pub type EntryId = String;
 
 const FIRST_ROOM_PREFERENCE_MS: u64 = 5_000;
+const WARM_HANDOFF_MS: u64 = 15_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -342,6 +343,7 @@ struct Entry {
     waiting: Waiting,
     prefer_until_unix_ms: u64,
     standing: Standing,
+    handoff: Option<(u64, Option<u64>)>,
     declined_at: HashMap<MachineId, u64>,
     turned_away: HashMap<MachineId, u64>,
     reserved_on: Option<Reservation>,
@@ -402,6 +404,12 @@ impl Dispatcher {
 
     pub fn contains(&self, entry_id: &str) -> bool {
         self.entries.contains_key(entry_id)
+    }
+
+    pub(crate) fn is_waiting(&self, entry_id: &str) -> bool {
+        self.entries
+            .get(entry_id)
+            .is_some_and(|entry| entry.standing == Standing::Waiting)
     }
 
     pub fn expiring(&self, now_unix_ms: u64) -> Vec<EntryId> {
@@ -604,10 +612,12 @@ impl Dispatcher {
         now_unix_ms: u64,
     ) -> Option<&'a str> {
         let waiting = &entry.waiting;
-        if !waiting.may_spill {
+        let here = waiting.candidates.get(executor_id)?;
+        if !(waiting.may_spill
+            || here.key.deferred && waiting.warm_home.as_deref() == Some(executor_id))
+        {
             return None;
         }
-        let here = waiting.candidates.get(executor_id)?;
         let disfavoured = here.key.disfavoured();
         let early = now_unix_ms < waiting.reserve_from_unix_ms;
         let fits_here = self
@@ -625,6 +635,7 @@ impl Dispatcher {
             .iter()
             .filter(|(id, better)| {
                 better.key.order() < here.key.order()
+                    && (waiting.may_spill || !better.key.deferred && self.can_release_on(entry, id))
                     && self
                         .machines
                         .get(*id)
@@ -706,42 +717,62 @@ impl Dispatcher {
             .is_some_and(|home| home != executor_id)
     }
 
-    fn release_warmth(
-        &mut self,
-        entry_id: &str,
-        executor_id: &str,
-        now_unix_ms: u64,
-        admit: &mut impl FnMut(&str, &str) -> bool,
-    ) -> Effects {
-        let entry = &self.entries[entry_id];
+    fn can_release_on(&self, entry: &Entry, executor_id: &str) -> bool {
+        let Some(home) = entry
+            .waiting
+            .warm_home
+            .as_deref()
+            .filter(|home| *home != executor_id)
+        else {
+            return true;
+        };
+        let candidate = &entry.waiting.candidates[executor_id];
+        let Some(room) = self
+            .machines
+            .get(executor_id)
+            .and_then(|machine| machine.room.as_ref())
+        else {
+            return false;
+        };
+        fits(&room.capacity, &candidate.need).is_ok()
+            && hosts(&room.capacity, candidate).is_ok()
+            && entry.waiting.candidates.get(home).is_none_or(|home| {
+                (!candidate.key.clamped || home.key.clamped)
+                    && (!candidate.key.deferred || home.key.deferred)
+            })
+    }
+
+    fn record_warm_handoff(&mut self, assignment: Assignment, now_unix_ms: u64) -> Unpinned {
+        let Assignment {
+            entry_id,
+            executor_id,
+            shared_charge_id,
+            ..
+        } = assignment;
+        let entry = &self.entries[&entry_id];
         let home = entry
             .waiting
             .warm_home
             .as_ref()
             .and_then(|home| entry.waiting.candidates.get(home).map(|c| (home, c)));
         let home_need = home.map(|(_, candidate)| candidate.need.clone());
-        let home_key = home
-            .filter(|(home, _)| {
-                self.shortfall(entry_id, home, now_unix_ms)
-                    .is_some_and(|fit| fit.is_ok())
-            })
-            .map(|(_, candidate)| candidate.key)
-            .unwrap_or_default();
+        let home_key = home.map(|(_, candidate)| candidate.key).unwrap_or_default();
         let target_key = entry
             .waiting
             .candidates
-            .get(executor_id)
+            .get(&executor_id)
             .map(|candidate| candidate.key)
             .unwrap_or_default();
-        let mut effects = self.withdraw(entry_id, now_unix_ms, admit);
-        effects.unpinned.push(Unpinned {
-            entry_id: entry_id.to_string(),
-            executor_id: executor_id.to_string(),
+        let deadline = now_unix_ms.saturating_add(WARM_HANDOFF_MS);
+        self.entries.get_mut(&entry_id).unwrap().handoff = Some((deadline, shared_charge_id));
+        self.deadlines.insert((deadline, entry_id.clone()));
+        Unpinned {
+            entry_id,
+            executor_id,
             home_need,
             home_clamped: home_key.clamped && !target_key.clamped && !target_key.deferred,
             home_deferred: home_key.deferred && !target_key.deferred,
-        });
-        effects
+        }
     }
 
     fn next_for_opening_room(&self, entry: &Entry, executor_id: &str, now: u64) -> bool {
@@ -794,6 +825,24 @@ impl Dispatcher {
             effects.absorb(self.place(&entry_id, now_unix_ms, admit));
         }
         effects
+    }
+
+    pub(crate) fn can_take_room(
+        &self,
+        entry_id: &str,
+        executor_id: &str,
+        candidate: &Candidate,
+        now: u64,
+    ) -> bool {
+        let Some(entry) = self.entries.get(entry_id) else {
+            return false;
+        };
+        self.room(executor_id).is_some_and(|(seq, room, left)| {
+            !candidate.away
+                && !entry.refused_under(executor_id, seq)
+                && hosts(&room.capacity(), candidate).is_ok()
+                && self.fits_left(entry, executor_id, left, &candidate.need, now)
+        })
     }
 
     pub fn room(&self, executor_id: &str) -> Option<(u64, &AnnouncedRoom, &AnnouncedRoom)> {
@@ -1124,12 +1173,19 @@ impl Dispatcher {
                         .any(|previous| previous.scope == closure.scope)
                 })
         });
-        if let Some(previous) = machine
-            .room
-            .as_mut()
-            .filter(|_| announced.room.cell_room.is_some())
-        {
-            announced.pending_cells = std::mem::take(&mut previous.pending_cells);
+        if let Some(previous) = machine.room.as_mut() {
+            if announced.room.cell_room.is_some() {
+                announced.pending_cells = std::mem::take(&mut previous.pending_cells);
+            }
+            for (entry_id, taken) in previous.offered.drain() {
+                if self
+                    .entries
+                    .get(&entry_id)
+                    .is_some_and(|entry| entry.handoff.is_some())
+                {
+                    announced.offered.insert(entry_id, taken);
+                }
+            }
             announced.recharge();
         }
         machine.room = Some(announced);
@@ -1308,6 +1364,7 @@ impl Dispatcher {
                 waiting,
                 prefer_until_unix_ms,
                 standing: Standing::Waiting,
+                handoff: None,
                 declined_at: HashMap::new(),
                 turned_away: HashMap::new(),
                 reserved_on: None,
@@ -1444,7 +1501,7 @@ impl Dispatcher {
                 return false;
             };
             return (other.standing == Standing::Waiting || other.reserved_here(executor_id))
-                && !Self::release_only(other, executor_id)
+                && self.can_release_on(other, executor_id)
                 && !other.refused_under(executor_id, announced.figures_seq)
                 && !other.turned_away_under(executor_id, announced.figures_seq)
                 && fits(&announced.room.drained(), &candidate.need).is_ok()
@@ -1597,6 +1654,9 @@ impl Dispatcher {
         let Some(entry) = self.entries.get_mut(entry_id) else {
             return Effects::default();
         };
+        if entry.handoff.is_some() {
+            return Effects::default();
+        }
         let mut before: Vec<MachineId> = entry.waiting.candidates.keys().cloned().collect();
         entry.waiting.candidates = candidates;
         if entry.prefer_until_unix_ms > now_unix_ms
@@ -1793,6 +1853,9 @@ impl Dispatcher {
         let Some(entry) = self.entries.get_mut(entry_id) else {
             return Effects::default();
         };
+        if entry.handoff.is_some() {
+            return Effects::default();
+        }
         let standing = std::mem::replace(&mut entry.standing, Standing::Waiting);
         if let Standing::Assigned { executor_id, .. } = &standing {
             entry.reserved_on.take_if(|reservation| {
@@ -1874,6 +1937,37 @@ impl Dispatcher {
         effects
     }
 
+    pub fn resume_warm_handoff(
+        &mut self,
+        previous: &str,
+        mut waiting: Waiting,
+        now_unix_ms: u64,
+        admit: &mut impl FnMut(&str, &str) -> bool,
+    ) -> Effects {
+        let Some(entry) = self.remove(previous) else {
+            return self.enqueue(waiting, now_unix_ms, admit);
+        };
+        waiting.sequence = entry.waiting.sequence;
+        waiting.queued_at_unix_ms = entry.waiting.queued_at_unix_ms;
+        waiting.reserve_from_unix_ms = waiting
+            .reserve_from_unix_ms
+            .min(entry.waiting.reserve_from_unix_ms);
+        let returned = self.give_back(previous, entry.standing);
+        let mut effects = self.enqueue(waiting, now_unix_ms, admit);
+        if let Some(reserved) = entry.reserved_on {
+            effects.released.push((
+                previous.to_string(),
+                reserved.executor_id,
+                reserved.generation,
+            ));
+        }
+        if let Some(executor_id) = returned {
+            effects.absorb(self.walk(&executor_id, now_unix_ms, admit));
+            effects.absorb(self.ask_for_headroom(&executor_id, now_unix_ms, admit));
+        }
+        effects
+    }
+
     pub fn withdraw(
         &mut self,
         entry_id: &str,
@@ -1893,6 +1987,9 @@ impl Dispatcher {
         let machines: Vec<MachineId> = entry.waiting.candidates.keys().cloned().collect();
         if let Some(executor_id) = self.give_back(entry_id, entry.standing) {
             effects.absorb(self.walk(&executor_id, now_unix_ms, admit));
+            if entry.handoff.is_some() {
+                effects.absorb(self.ask_for_headroom(&executor_id, now_unix_ms, admit));
+            }
         }
         effects.absorb(self.place_ungated(
             &machines,
@@ -1946,6 +2043,12 @@ impl Dispatcher {
     fn remove(&mut self, entry_id: &str) -> Option<Entry> {
         let entry = self.entries.remove(entry_id)?;
         self.entitled.remove(entry_id);
+        if let Some((deadline, charge)) = entry.handoff {
+            self.deadlines.remove(&(deadline, entry_id.to_string()));
+            if let Some(charge) = charge {
+                self.shared_memory.abandon_ungranted(charge);
+            }
+        }
         for executor_id in entry.waiting.candidates.keys() {
             if let Some(set) = self.eligible.get_mut(executor_id) {
                 set.remove(entry_id);
@@ -1977,7 +2080,11 @@ impl Dispatcher {
             let Some(entry) = self.entries.get(&entry_id) else {
                 continue;
             };
-            if now_unix_ms >= entry.waiting.horizon_unix_ms {
+            if now_unix_ms >= entry.waiting.horizon_unix_ms
+                || entry
+                    .handoff
+                    .is_some_and(|(deadline, _)| now_unix_ms >= deadline)
+            {
                 effects.absorb(self.withdraw(&entry_id, now_unix_ms, admit));
                 effects.expired.push(entry_id);
             } else {
@@ -2274,7 +2381,7 @@ impl Dispatcher {
         let Some(entry) = self.entries.get(entry_id) else {
             return Effects::default();
         };
-        if entry.standing != Standing::Waiting {
+        if entry.standing != Standing::Waiting || entry.handoff.is_some() {
             return Effects::default();
         }
         type Fitting = (
@@ -2289,6 +2396,7 @@ impl Dispatcher {
         let mut fitting: Vec<Fitting> = Vec::new();
         for (executor_id, candidate) in &entry.waiting.candidates {
             if candidate.away
+                || !self.can_release_on(entry, executor_id)
                 || !self.shared_memory.can_offer(
                     entry_id,
                     executor_id,
@@ -2361,9 +2469,6 @@ impl Dispatcher {
                 continue;
             }
             if admit(entry_id, &executor_id) {
-                if Self::release_only(&self.entries[entry_id], &executor_id) {
-                    return self.release_warmth(entry_id, &executor_id, now_unix_ms, admit);
-                }
                 return self.assign(
                     entry_id,
                     &executor_id,
@@ -2404,7 +2509,7 @@ impl Dispatcher {
             .waiting
             .candidates
             .iter()
-            .filter(|(executor_id, _)| !Self::release_only(entry, executor_id))
+            .filter(|(executor_id, _)| self.can_release_on(entry, executor_id))
             .filter_map(|(executor_id, candidate)| {
                 let need = self.idle_fallback_need(entry, executor_id, now_unix_ms)?;
                 let machine = self.machines.get(executor_id)?;
@@ -2457,6 +2562,9 @@ impl Dispatcher {
     ) -> Effects {
         let mut effects = Effects::default();
         let entry = &self.entries[entry_id];
+        if entry.handoff.is_some() {
+            return effects;
+        }
         if let Some(reserved) = entry
             .reserved_on
             .as_ref()
@@ -2483,6 +2591,7 @@ impl Dispatcher {
                 .zip(entry.waiting.candidates.get(&reserved))
                 .is_some_and(|(machine, candidate)| {
                     !candidate.away
+                        && self.can_release_on(entry, &reserved)
                         && machine.room.as_ref().is_none_or(|announced| {
                             fits(&announced.capacity, &candidate.need).is_ok()
                                 && hosts(&announced.capacity, candidate).is_ok()
@@ -2520,7 +2629,7 @@ impl Dispatcher {
         let mut choices: Vec<HoldChoice> = Vec::new();
         for (executor_id, candidate) in &entry.waiting.candidates {
             if candidate.away
-                || Self::release_only(entry, executor_id)
+                || !self.can_release_on(entry, executor_id)
                 || !self.shared_memory.can_offer(
                     entry_id,
                     executor_id,
@@ -2539,7 +2648,11 @@ impl Dispatcher {
             let Some(announced) = machine.room.as_ref() else {
                 continue;
             };
-            if entry.refused_under(executor_id, announced.figures_seq)
+            if announced.offered.keys().any(|id| {
+                self.entries
+                    .get(id)
+                    .is_some_and(|entry| entry.handoff.is_some())
+            }) || entry.refused_under(executor_id, announced.figures_seq)
                 || entry.hold_lost_under(executor_id, announced.figures_seq)
                 || self.reserve_from_on(entry, executor_id) > now_unix_ms
                 || self.hold_yields_on(entry, executor_id, now_unix_ms)
@@ -2579,7 +2692,21 @@ impl Dispatcher {
                 need: candidate.need.clone(),
             });
         }
-        choices.sort_by(|a, b| a.order().cmp(&b.order()));
+        let warm_home = entry.waiting.warm_home.as_deref();
+        choices.sort_by(|a, b| {
+            let warmth_order = |choice: &HoldChoice| {
+                warm_home.map(|home| {
+                    (
+                        choice.key.deferred,
+                        choice.key.clamped,
+                        choice.executor_id != home,
+                    )
+                })
+            };
+            warmth_order(a)
+                .cmp(&warmth_order(b))
+                .then_with(|| a.order().cmp(&b.order()))
+        });
         for choice in choices {
             if self
                 .blocker(&self.entries[entry_id], &choice.executor_id, now_unix_ms)
@@ -2619,6 +2746,7 @@ impl Dispatcher {
         now_unix_ms: u64,
     ) -> Effects {
         let mut effects = Effects::default();
+        let releases_warmth = Self::release_only(&self.entries[entry_id], executor_id);
         let Ok(shared_charge_id) = self.shared_memory.charge_offer(
             entry_id,
             executor_id,
@@ -2626,12 +2754,12 @@ impl Dispatcher {
             need.budget_memory_bytes,
             need.memory_bytes,
             need.interactive && !need.compile,
-            reserve,
+            reserve && !releases_warmth,
             now_unix_ms,
         ) else {
             return effects;
         };
-        let share = if reserve {
+        let share = if reserve && !releases_warmth {
             None
         } else {
             let entry = &self.entries[entry_id];
@@ -2690,7 +2818,7 @@ impl Dispatcher {
             executor_id: executor_id.to_string(),
             generation,
         };
-        if reserve {
+        if reserve && !releases_warmth {
             entry.reserved_on = Some(Reservation {
                 executor_id: executor_id.to_string(),
                 generation,
@@ -2710,7 +2838,7 @@ impl Dispatcher {
                 .released
                 .push((entry_id.to_string(), reserved.executor_id, generation));
         }
-        effects.assigned.push(Assignment {
+        let assignment = Assignment {
             entry_id: entry_id.to_string(),
             executor_id: executor_id.to_string(),
             generation,
@@ -2719,7 +2847,16 @@ impl Dispatcher {
             authorized_from_unix_ms,
             shared_charge_id,
             admission: need.admission,
-        });
+        };
+        // WHY: A headroom offer can become a claim if room opens in flight.
+        // The detached retry, not the fenced home attempt, makes the peer offer.
+        if releases_warmth {
+            effects
+                .unpinned
+                .push(self.record_warm_handoff(assignment, now_unix_ms));
+        } else {
+            effects.assigned.push(assignment);
+        }
         effects
     }
 
@@ -2728,7 +2865,8 @@ impl Dispatcher {
             .entries
             .iter()
             .filter(|(_, entry)| {
-                matches!(&entry.standing, Standing::Assigned { executor_id: on, .. } if on == executor_id)
+                entry.handoff.is_none()
+                    && matches!(&entry.standing, Standing::Assigned { executor_id: on, .. } if on == executor_id)
             })
             .map(|(entry_id, _)| entry_id.clone())
             .collect();
@@ -2820,6 +2958,7 @@ impl Dispatcher {
                     continue;
                 };
                 if candidate.away
+                    || !self.can_release_on(entry, executor_id)
                     || !self.shared_memory.can_offer(
                         entry_id,
                         executor_id,
@@ -2851,6 +2990,11 @@ impl Dispatcher {
                             now_unix_ms,
                         ))
                     && !held
+                    && !announced.offered.keys().any(|id| {
+                        self.entries
+                            .get(id)
+                            .is_some_and(|entry| entry.handoff.is_some())
+                    })
                     && !entry.hold_lost_under(executor_id, announced.figures_seq)
                     && !self.hold_yields_on(entry, executor_id, now_unix_ms)
                     && fits(&announced.room.drained(), &candidate.need).is_ok()
@@ -4675,7 +4819,7 @@ pub(crate) mod tests {
         assert_eq!(released_to(&effects), [("e0", "b")]);
         assert!(!effects.unpinned[0].home_clamped);
         assert!(effects.unpinned[0].home_need.is_some());
-        assert!(!d.contains("e0"));
+        assert!(d.contains("e0"));
         assert!(d.stranded(0).is_empty());
 
         let mut d = homes(room(8, 64), room(32, 256));
@@ -4723,7 +4867,7 @@ pub(crate) mod tests {
             "b",
             CLAMPED,
         );
-        assert_eq!(released_to(&d.enqueue(entry, 0, &mut yes())), [("e0", "b")]);
+        assert_eq!(assigned_to(&d.enqueue(entry, 0, &mut yes())), [("e0", "a")]);
 
         let mut d = homes(room(8, 64), room(8, 64));
         let entry = keyed(
@@ -4774,7 +4918,6 @@ pub(crate) mod tests {
         };
         assert_eq!(released(DEFERRED, DEFERRED), (false, false));
         assert_eq!(released(CLAMPED, CLAMPED), (false, false));
-        assert_eq!(released(CLAMPED, DEFERRED), (false, false));
         assert_eq!(released(both, CLAMPED), (true, false));
         assert_eq!(released(both, HardKey::default()), (true, true));
     }
@@ -4793,16 +4936,94 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn warmth_release_can_remove_the_next_ranked_entry_in_a_nested_walk() {
-        let mut d = homes(room(8, 4), room(8, 4));
-        let mut first = warm(0, &["a", "b"], &need(1, 40), "a");
-        first.pinned_interactive_compile = Some("b".into());
-        d.enqueue(first, 0, &mut yes());
-        d.enqueue(warm(1, &["a", "b"], &need(1, 40), "a"), 0, &mut yes());
-        let effects = d.set_room("b", 1, 2, room(8, 64), 1, &mut yes());
-        assert_eq!(released_to(&effects), [("e1", "b"), ("e0", "b")]);
-        assert!(effects.assigned.is_empty());
-        assert!(!d.contains("e0") && !d.contains("e1"));
+    fn one_opening_supports_only_one_warmth_handoff_even_across_room_refresh() {
+        let mut d = homes(room(1, 4), room(1, 4));
+        let demand = need(1, 40);
+        for id in 0..2 {
+            d.enqueue(warm(id, &["a", "b"], &demand, "a"), 0, &mut yes());
+        }
+        let effects = d.set_room("b", 1, 2, room(1, 64), 1, &mut yes());
+        assert_eq!(released_to(&effects), [("e0", "b")]);
+        let refresh = d.set_room("b", 1, 3, room(1, 65), 2, &mut yes());
+        assert!(refresh.unpinned.is_empty());
+        let expired = d.deadline_reached(1 + WARM_HANDOFF_MS, &mut yes());
+        assert_eq!(expired.expired, ["e0"]);
+        assert_eq!(released_to(&expired), [("e1", "b")]);
+    }
+
+    #[test]
+    fn unsafe_warm_home_competes_for_peer_headroom_before_it_opens() {
+        for deferred in [false, true] {
+            let home = if deferred { room(1, 64) } else { room(1, 4) };
+            let mut d = homes(home, busy(1, 64));
+            let demand = need(1, 40);
+            let mut batch = warm(0, &["a", "b"], &demand, "a");
+            if deferred {
+                batch = keyed(batch, "a", DEFERRED);
+            }
+            batch.reserve_from_unix_ms = 1;
+            assert!(d.enqueue(batch, 0, &mut yes()).unpinned.is_empty());
+            let release = d.deadline_reached(1, &mut yes());
+            assert_eq!(released_to(&release), [("e0", "b")]);
+            let mut newcomer = waiting(1, &["b"], &demand);
+            newcomer.reserve_from_unix_ms = 1;
+            assert!(d.enqueue(newcomer, 2, &mut yes()).assigned.is_empty());
+            let detached = waiting(2, &["b"], &demand);
+            let next = d.resume_warm_handoff("e0", detached, 3, &mut yes());
+            assert_eq!(assigned_to(&next).first(), Some(&("e2", "b")));
+            assert!(next.assigned.iter().all(|assignment| assignment.reserve));
+            assert_eq!(d.entries["e2"].waiting.sequence, 0);
+            assert!(!d.contains("e0"));
+        }
+    }
+
+    #[test]
+    fn a_clamped_peer_cannot_pull_work_from_a_busy_unclamped_home() {
+        use crate::placement_facts::{candidate_hard_key, HardKeyInputs};
+        use crate::process_evidence::{ProcessDemand, ProcessEvidence};
+        use cairn_common::executor_protocol::ProcessDemandBasis;
+
+        let evidence = ProcessEvidence {
+            demand: Some(ProcessDemand {
+                peak_bytes: 37 * GIB,
+                name: Some("rustc".into()),
+                suite: Some("class:cargoTest".into()),
+                measured_on: None,
+                kills_here: None,
+                basis: ProcessDemandBasis::ClassPrior {
+                    platform: None,
+                    compiles: Some("cairn-core".into()),
+                },
+            }),
+            ..Default::default()
+        };
+        let key = |total, budget, os| {
+            candidate_hard_key(
+                Some(&evidence),
+                HardKeyInputs {
+                    total_bytes: Some(total * GIB),
+                    standing_bytes: Some(4 * GIB),
+                    memory_budget_bytes: Some(budget * GIB),
+                    bound_bytes: None,
+                    context: os,
+                    kernel_kills: crate::connection::kernel_kills_for_memory(os),
+                    memory_fit_demand_bytes: Some(41 * GIB),
+                    memory_fit_floor_bytes: None,
+                },
+            )
+        };
+        let mac = key(24_u64, 18_u64, "macos");
+        let home = key(128_u64, 100_u64, "linux");
+        assert_eq!((home, mac), (HardKey::default(), CLAMPED));
+        let mut d = homes(busy(8, 128), room(8, 24));
+        let mut batch = keyed(warm(0, &["a", "b"], &need(1, 41), "a"), "a", home);
+        batch = keyed(batch, "b", mac);
+        batch.candidates.get_mut("b").unwrap().need = need(1, 15);
+        batch.reserve_from_unix_ms = 0;
+        let effects = d.enqueue(batch, 0, &mut yes());
+        assert!(effects.unpinned.is_empty());
+        assert_eq!(assigned_to(&effects), [("e0", "a")]);
+        assert!(effects.assigned[0].reserve);
     }
 
     #[test]
@@ -4885,12 +5106,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_warm_entry_holds_room_only_on_its_home() {
+    fn unmeasured_capacity_does_not_prevent_release_to_a_fitting_peer() {
+        let mut d = homes(busy(8, 128), room(8, 105));
+        let entry = warm(0, &["a", "b"], &need(1, 8), "a");
+        let entry = keyed(keyed(entry, "a", unmeasured(120)), "b", unmeasured(100));
+        assert_eq!(released_to(&d.enqueue(entry, 0, &mut yes())), [("e0", "b")]);
+    }
+
+    #[test]
+    fn a_warm_entry_can_hold_room_on_its_home_when_safety_is_equal() {
         let mut d = homes(busy(8, 64), busy(8, 64));
-        let mut entry = warm(0, &["a", "b"], &need(1, 8), "a");
+        let mut entry = warm(0, &["a", "b"], &need(1, 8), "b");
         entry.reserve_from_unix_ms = 0;
         let effects = d.enqueue(entry, 0, &mut yes());
-        assert_eq!(assigned_to(&effects), [("e0", "a")]);
+        assert_eq!(assigned_to(&effects), [("e0", "b")]);
         assert!(effects.assigned[0].reserve);
         assert!(effects.unpinned.is_empty());
     }
