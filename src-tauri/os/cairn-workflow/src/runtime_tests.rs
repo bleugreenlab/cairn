@@ -29,6 +29,8 @@ struct Host {
     fail_approval: AtomicBool,
     job_database_countdown: AtomicUsize,
     head: Mutex<String>,
+    snapshot_lock: Arc<tokio::sync::Mutex<()>>,
+    check_revision_lock: AtomicBool,
     condition_answer: Mutex<Option<Result<Decision, String>>>,
     condition_requests: Mutex<Vec<DecisionRequest>>,
     condition_outcomes: Mutex<Vec<models::ConditionOutcome>>,
@@ -79,11 +81,27 @@ impl WorkflowHost for Host {
     fn job_head(&self, _: &str) -> Result<String, String> {
         Ok(self.head.lock().unwrap().clone())
     }
+    fn execution_snapshot_guard<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Box<dyn std::any::Any + Send>> {
+        Box::pin(async move {
+            let guard: Box<dyn std::any::Any + Send> =
+                Box::new(self.snapshot_lock.clone().lock_owned().await);
+            guard
+        })
+    }
     fn pr_publish_input_revision<'a>(
         &'a self,
         _: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>, String>> {
         Box::pin(async move {
+            if self.check_revision_lock.load(Ordering::SeqCst) {
+                assert!(
+                    self.snapshot_lock.try_lock().is_ok(),
+                    "PR revision resolution must not hold the execution snapshot lock"
+                );
+            }
             let head = self.head.lock().unwrap().clone();
             if head == "revision-unavailable" {
                 return Err("revision lookup failed".into());
@@ -221,6 +239,8 @@ async fn fixture(_team: bool) -> (WorkflowRuntime, Arc<Host>, tempfile::TempDir)
         fail_approval: AtomicBool::new(false),
         job_database_countdown: AtomicUsize::new(0),
         head: Mutex::new("head-one".into()),
+        snapshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+        check_revision_lock: AtomicBool::new(false),
         condition_answer: Mutex::new(None),
         condition_requests: Mutex::new(vec![]),
         condition_outcomes: Mutex::new(vec![]),
@@ -790,6 +810,7 @@ async fn reduce_dag_dispatches_a_rearmed_pr_action_once() {
             .unwrap());
         advancement::mark_action_run_failed(&runtime, &id, "push rejected").unwrap();
         *host.head.lock().unwrap() = "new-revision".into();
+        host.check_revision_lock.store(true, Ordering::SeqCst);
         let (_, effects) = effects::dag::reduce_dag(&runtime, "exec").await.unwrap();
         let actions: Vec<_> = effects
             .iter()
@@ -1185,6 +1206,10 @@ async fn concurrent_pr_rearm_claims_one_attempt() {
         .unwrap());
     advancement::mark_action_run_failed(&runtime, &id, "failure").unwrap();
     *host.head.lock().unwrap() = "changed".into();
+    let stale = pr_publish_attempts::prepare_failed_pr_retries(&runtime, "exec")
+        .await
+        .unwrap();
+    assert_eq!(stale.len(), 1);
     let first = runtime.clone();
     let second = runtime.clone();
     let a = std::thread::spawn(move || advancement::rearm_failed_pr_actions(&first, "exec"));
@@ -1205,6 +1230,22 @@ async fn concurrent_pr_rearm_claims_one_attempt() {
         )
         .await,
         1
+    );
+    assert!(pr_publish_attempts::claim_dispatch(&runtime, &id)
+        .await
+        .unwrap());
+    advancement::mark_action_run_failed(&runtime, &id, "second failure").unwrap();
+    assert!(
+        pr_publish_attempts::claim_failed_pr_retries(&runtime, stale)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        pr_publish_attempts::publish_attempt_count(&host.owning, &id)
+            .await
+            .unwrap(),
+        2
     );
 }
 

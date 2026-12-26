@@ -13,6 +13,7 @@ use crate::models::{
     DelegatedStatus, DelegatedWorkPacket, ExecutionSnapshot, Job, NodePosition, RecipeEdge,
     RecipeEdgeType, RecipeNode, RecipeNodeType, SchemaConfig,
 };
+use crate::pr_publish_attempts::{self, PreparedPrRetry};
 use crate::runtime::{WorkflowOwner, WorkflowRuntime};
 use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_config::agents as config_agents;
@@ -34,26 +35,27 @@ pub async fn reduce_dag(
     runtime: &WorkflowRuntime,
     execution_id: &str,
 ) -> Result<(Vec<Job>, Vec<WorkflowEffect>), crate::advancement::AdvanceError> {
-    let (agent_jobs, effects) = {
-        let _guard = runtime.host.execution_snapshot_guard(execution_id).await;
-        reduce_dag_under_guard(runtime, execution_id)?
-    };
-    Ok((agent_jobs, effects))
+    let prepared = pr_publish_attempts::prepare_failed_pr_retries(runtime, execution_id).await?;
+    let _guard = runtime.host.execution_snapshot_guard(execution_id).await;
+    reduce_dag_under_guard(runtime, execution_id, prepared)
 }
 
 fn reduce_dag_under_guard(
     runtime: &WorkflowRuntime,
     execution_id: &str,
+    prepared: Vec<PreparedPrRetry>,
 ) -> Result<(Vec<Job>, Vec<WorkflowEffect>), crate::advancement::AdvanceError> {
     let owning_db = runtime.database(WorkflowOwner::Execution(execution_id))?;
 
     crate::advancement::rearm_blocked_checkpoints(runtime, execution_id)?;
 
-    let rearmed_pr_dispatches: Vec<WorkflowEffect> =
-        crate::advancement::rearm_failed_pr_actions(runtime, execution_id)?
-            .iter()
-            .map(|action| action.effect())
-            .collect();
+    let rearmed_pr_dispatches = run_advancement_db({
+        let runtime = runtime.clone();
+        async move { pr_publish_attempts::claim_failed_pr_retries(&runtime, prepared).await }
+    })?
+    .iter()
+    .map(|action| action.effect())
+    .collect();
 
     expand_delegated_packets(runtime, &owning_db, execution_id)?;
     let ready_jobs = advance_execution_impl(runtime, execution_id)?;

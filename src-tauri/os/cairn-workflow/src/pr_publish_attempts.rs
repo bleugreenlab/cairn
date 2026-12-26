@@ -229,11 +229,18 @@ fn new_attempt(
     }
 }
 
-async fn rearm(
+pub(crate) struct PreparedPrRetry {
+    execution: String,
+    node: String,
+    attempt: PublishAttemptRow,
+    expected_attempt_id: Option<String>,
+}
+
+async fn prepare_retry(
     runtime: &WorkflowRuntime,
     id: &str,
     manual: bool,
-) -> Result<Option<RearmedPrAction>, String> {
+) -> Result<Option<PreparedPrRetry>, String> {
     if let Err(error) = validate_pr_publish_retry(runtime, id).await {
         if manual {
             return Err(error);
@@ -254,7 +261,26 @@ async fn rearm(
     {
         return Ok(None);
     }
-    let attempt = new_attempt(id, revision, last.as_ref(), manual);
+    Ok(Some(PreparedPrRetry {
+        execution,
+        node,
+        attempt: new_attempt(id, revision, last.as_ref(), manual),
+        expected_attempt_id: last.map(|a| a.id),
+    }))
+}
+
+async fn claim_retry(
+    runtime: &WorkflowRuntime,
+    prepared: PreparedPrRetry,
+) -> Result<Option<RearmedPrAction>, String> {
+    let PreparedPrRetry {
+        execution,
+        node,
+        attempt,
+        expected_attempt_id,
+    } = prepared;
+    let id = attempt.action_run_id.as_str();
+    let db = runtime.database(WorkflowOwner::ActionRun(id))?;
     let dispatch = RearmedPrAction {
         action_run_id: id.into(),
         execution_id: execution.clone(),
@@ -264,7 +290,7 @@ async fn rearm(
     };
     persist_dispatch(runtime, &dispatch).await?;
     let claimed = db.write(|conn| {
-        let (id, execution, attempt, expected) = (id.to_owned(),execution.clone(),attempt.clone(),last.as_ref().map(|a| a.id.clone()));
+        let (id, execution, attempt, expected) = (id.to_owned(),execution.clone(),attempt.clone(),expected_attempt_id.clone());
         Box::pin(async move {
             if !is_live_conn(conn,&execution).await? { return Ok(false); }
             let affected = conn.execute(
@@ -297,6 +323,47 @@ async fn rearm(
     Ok(Some(dispatch))
 }
 
+pub(crate) async fn prepare_failed_pr_retries(
+    runtime: &WorkflowRuntime,
+    execution: &str,
+) -> Result<Vec<PreparedPrRetry>, String> {
+    let db = runtime.database(WorkflowOwner::Execution(execution))?;
+    let ids = db
+        .query_all(
+            "SELECT id FROM action_runs WHERE execution_id=?1 AND status='failed' AND action_config_id='builtin:pr'",
+            (execution.to_owned(),),
+            |r| r.text(0),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut prepared = Vec::new();
+    for id in ids {
+        if let Some(retry) = prepare_retry(runtime, &id, false).await? {
+            prepared.push(retry);
+        }
+    }
+    Ok(prepared)
+}
+
+pub(crate) async fn claim_failed_pr_retries(
+    runtime: &WorkflowRuntime,
+    prepared: Vec<PreparedPrRetry>,
+) -> Result<Vec<RearmedPrAction>, String> {
+    let mut actions = Vec::new();
+    for retry in prepared {
+        if validate_pr_publish_retry(runtime, &retry.attempt.action_run_id)
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(action) = claim_retry(runtime, retry).await? {
+            actions.push(action);
+        }
+    }
+    Ok(actions)
+}
+
 pub fn rearm_failed_pr_actions(
     runtime: &WorkflowRuntime,
     execution: &str,
@@ -304,20 +371,8 @@ pub fn rearm_failed_pr_actions(
     let runtime = runtime.clone();
     let execution = execution.to_owned();
     run_advancement_db(async move {
-        let db = runtime.database(WorkflowOwner::Execution(&execution))?;
-        let nodes = load_nodes_from_execution(db.clone(), &execution)?;
-        let ids = db.query_all("SELECT id,recipe_node_id FROM action_runs WHERE execution_id=?1 AND status='failed' AND action_config_id='builtin:pr'",
-            (execution,),|r| Ok((r.text(0)?,r.text(1)?))).await.map_err(|e|e.to_string())?;
-        let mut out = Vec::new();
-        for (id, node) in ids {
-            if !nodes.iter().any(|n| n.id == node && n.node_type == "pr") {
-                continue;
-            }
-            if let Some(action) = rearm(&runtime, &id, false).await? {
-                out.push(action);
-            }
-        }
-        Ok(out)
+        let prepared = prepare_failed_pr_retries(&runtime, &execution).await?;
+        claim_failed_pr_retries(&runtime, prepared).await
     })
 }
 
@@ -420,7 +475,10 @@ pub async fn rearm_contribution_pr_action(
 }
 
 pub async fn retry_pr_publish(runtime: &WorkflowRuntime, id: &str) -> Result<(), String> {
-    let dispatch = rearm(runtime, id, true)
+    let prepared = prepare_retry(runtime, id, true)
+        .await?
+        .ok_or("PR retry was already claimed")?;
+    let dispatch = claim_retry(runtime, prepared)
         .await?
         .ok_or("PR retry was already claimed")?;
     if let Some(tx) = &runtime.effect_tx {
