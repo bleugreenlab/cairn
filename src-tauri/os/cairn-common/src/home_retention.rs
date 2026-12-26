@@ -860,6 +860,18 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         Authored("removed when the team is left"),
     ),
     dir(
+        "clients",
+        "local MCP enrollment",
+        "identity",
+        Authored("one key per local enrollment; uninstall removes that agent's keys, including keys left after Settings revocation"),
+    ),
+    file(
+        "mcp-enrollment.lock",
+        "local MCP registration",
+        "identity",
+        Singleton("serializes local install and uninstall"),
+    ),
+    dir(
         "served-api",
         "the served API's client keys",
         "models",

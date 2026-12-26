@@ -65,6 +65,105 @@ pub async fn insert_served_api_clients(
     .await
 }
 
+pub async fn insert_local_enrollment(
+    db: &LocalDb,
+    client: &ServedApiClient,
+    agent: &str,
+    provenance: &cairn_common::authorization::AuthorityProvenance,
+) -> DbResult<()> {
+    let provenance = serde_json::to_string(provenance)
+        .map_err(|error| super::DbError::Row(error.to_string()))?;
+    db.execute(
+        format!(
+            "INSERT INTO served_api_clients ({CLIENT_COLUMNS},enrollment_agent,enrollment_provenance_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
+        ),
+        params![
+            client.id.clone(), client.workspace_id.clone(), client.name.clone(),
+            client.key_hash.clone(), client.key_hint.clone(), client.source.clone(),
+            client.created_at, client.revoked_at, client.revoked_by.clone(), agent, provenance
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn local_enrollments(
+    db: &LocalDb,
+    workspace_id: &str,
+    agent: &str,
+    live_only: bool,
+) -> DbResult<Vec<ServedApiClient>> {
+    let condition = if live_only {
+        " AND revoked_at IS NULL"
+    } else {
+        ""
+    };
+    db.query_all(
+        format!(
+            "SELECT {CLIENT_COLUMNS} FROM served_api_clients
+                 WHERE workspace_id = ?1 AND enrollment_agent = ?2{condition}"
+        ),
+        (workspace_id.to_string(), agent.to_string()),
+        client_from_row,
+    )
+    .await
+}
+
+pub async fn enrollment_provenance(
+    db: &LocalDb,
+    id: &str,
+) -> DbResult<Option<cairn_common::authorization::AuthorityProvenance>> {
+    let stored = db
+        .query_all(
+            "SELECT enrollment_provenance_json FROM served_api_clients WHERE id = ?1",
+            (id.to_string(),),
+            |row| row.opt_text(0),
+        )
+        .await?;
+    stored
+        .into_iter()
+        .next()
+        .flatten()
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|error| super::DbError::Row(error.to_string()))
+        })
+        .transpose()
+}
+
+pub async fn rename_local_enrollment(db: &LocalDb, id: &str, name: &str) -> DbResult<bool> {
+    Ok(db
+        .execute(
+            "UPDATE served_api_clients SET name = ?2
+         WHERE id = ?1 AND enrollment_agent IS NOT NULL AND revoked_at IS NULL",
+            params![id, name],
+        )
+        .await?
+        > 0)
+}
+
+pub async fn rotate_local_enrollment(
+    db: &LocalDb,
+    client: ServedApiClient,
+    old_hash: String,
+    event: super::authority::NewAuthorizationEvent,
+) -> DbResult<bool> {
+    db.write(move |conn| {
+        let (client, old_hash, event) = (client.clone(), old_hash.clone(), event.clone());
+        Box::pin(async move {
+            let changed = conn.execute(
+                "UPDATE served_api_clients SET name = ?2, key_hash = ?3, key_hint = ?4
+                 WHERE id = ?1 AND enrollment_agent IS NOT NULL AND revoked_at IS NULL AND key_hash = ?5",
+                params![client.id, client.name, client.key_hash, client.key_hint, old_hash],
+            ).await?;
+            if changed > 0 {
+                super::authority::append_event_conn(conn, &event).await?;
+            }
+            Ok(changed > 0)
+        })
+    }).await
+}
+
 pub async fn list_served_api_clients(
     db: &LocalDb,
     workspace_id: &str,
@@ -307,6 +406,58 @@ mod tests {
         insert_served_api_clients(&db, vec![client("cli_f", "dig", 'f')])
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_local_enrollment_slot_is_unique_across_different_names() {
+        let db = super::super::migrated_test_db("served-api-slot.db").await;
+        let first = client("cli_a", "first", 'a');
+        let second = client("cli_b", "second", 'b');
+        let provenance = cairn_common::authorization::AuthorityProvenance {
+            issuer: "fixture".into(),
+            decision_actor: None,
+            appearance_snapshot: None,
+            approver: None,
+            request_uri: None,
+            node_uri: None,
+            rationale: None,
+            delegated_from: Vec::new(),
+        };
+        let (first_result, second_result) = tokio::join!(
+            insert_local_enrollment(&db, &first, "claude", &provenance),
+            insert_local_enrollment(&db, &second, "claude", &provenance),
+        );
+        assert_ne!(first_result.is_ok(), second_result.is_ok());
+        let (winner, loser) = if first_result.is_ok() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(
+            local_enrollments(&db, "default", "claude", true)
+                .await
+                .unwrap(),
+            vec![winner.clone()]
+        );
+        assert!(revoke_served_api_client(&db, &winner.id, 4, "operator")
+            .await
+            .unwrap());
+        insert_local_enrollment(&db, &loser, "claude", &provenance)
+            .await
+            .unwrap();
+        assert_eq!(
+            local_enrollments(&db, "default", "claude", true)
+                .await
+                .unwrap(),
+            vec![loser]
+        );
+        assert_eq!(
+            local_enrollments(&db, "default", "claude", false)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]

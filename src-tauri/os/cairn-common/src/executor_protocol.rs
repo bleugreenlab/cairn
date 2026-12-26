@@ -12123,7 +12123,14 @@ pub struct LearnedResourceEstimate {
 /// executor's filesystem and consumes references written by those scripts. The
 /// deployment command carries the same script fields and returns the same result;
 /// an older executor can run the script and does not reclaim source checkouts.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
+///
+/// Version 224 (cairn/8044) protects outside-agent key files under the Cairn home
+/// with the executor's operator credential floor. Before this version, a refused
+/// operator credential read says nothing about those files.
+/// Older executors: gated by [`PeerFeature::EnrolledClientKeyFloor`]. They continue
+/// to execute ordinary work; the runner refuses local enrollment while one can
+/// still run agent code on its machine.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 224;
 
 #[cfg(test)]
 #[test]
@@ -12232,13 +12239,15 @@ pub enum PeerFeature {
     BucketTransfers,
     ScratchCasSync,
     BucketProjections,
+    EnrolledClientKeyFloor,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::BucketTransfers,
         Self::ScratchCasSync,
         Self::BucketProjections,
+        Self::EnrolledClientKeyFloor,
     ];
 
     pub const fn since(self) -> u32 {
@@ -12250,6 +12259,7 @@ impl PeerFeature {
             Self::BucketTransfers => "BucketTransfers",
             Self::ScratchCasSync => "ScratchCasSync",
             Self::BucketProjections => "BucketProjections",
+            Self::EnrolledClientKeyFloor => "EnrolledClientKeyFloor",
         }
     }
 
@@ -12260,6 +12270,7 @@ impl PeerFeature {
             Self::BucketProjections => {
                 "read-only bucket projections (requires executor v223 or newer)"
             }
+            Self::EnrolledClientKeyFloor => "outside-agent enrollment key isolation",
         }
     }
 }

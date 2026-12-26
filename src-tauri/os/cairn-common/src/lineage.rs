@@ -3,8 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-pub const CALLBACK_SOCKET_ENV: &str = "CAIRN_CALLBACK_SOCKET";
-
 const MAX_DEPTH: usize = 64;
 
 pub const DEFAULT_PENDING_WAIT: Duration = Duration::from_secs(5);

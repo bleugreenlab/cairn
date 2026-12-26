@@ -140,6 +140,8 @@ const PRODUCTION_HOME: &[&str] = &[
     "models",
     "node-scratch-store",
     "object-upload-staging",
+    "clients",
+    "mcp-enrollment.lock",
     "operator_auth_secret",
     "orch.err.log",
     "orch.err.log.1",

@@ -135,7 +135,11 @@ pub(crate) fn build_cli_client(callback_url: String) -> CairnMcpServer {
     fixed_server(callback_url, cwd, run_id, mcp_secret)
 }
 
-#[cfg(unix)]
+pub(crate) fn in_run_environment() -> bool {
+    env::var_os("CAIRN_RUN_ID").is_some()
+        || env::var_os(cairn_common::auth::CALLBACK_SOCKET_ENV).is_some()
+}
+
 pub(crate) fn refuse_client_key_in_a_run() {
     if client_key_file().is_some() {
         eprintln!(

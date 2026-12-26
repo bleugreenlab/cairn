@@ -786,6 +786,18 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Changes the correspondence assigned to an existing API client",
     ),
     fixed(
+        "install_local_mcp_client",
+        OperatorCredential,
+        Evidence::Any,
+        "Enrolls a local outside-agent MCP client",
+    ),
+    fixed(
+        "uninstall_local_mcp_client",
+        OperatorCredential,
+        Evidence::Any,
+        "Revokes a local outside-agent MCP client",
+    ),
+    fixed(
         "mint_served_api_client",
         OperatorCredential,
         Evidence::Any,

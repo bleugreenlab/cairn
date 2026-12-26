@@ -21,10 +21,14 @@ fn key_file(name: &str) -> PathBuf {
 // WHY: the CLI first probes reachability by connecting and hanging up, so accept until a connection
 // carries a request.
 fn capture_one(listener: TcpListener) -> Receiver<String> {
+    capture_reply(listener, r#"{"result":"{\"content\":\"ok\"}"}"#)
+}
+
+fn capture_reply(listener: TcpListener, reply: &'static str) -> Receiver<String> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || loop {
         let (stream, _) = listener.accept().unwrap();
-        if let Some(head) = answer(stream) {
+        if let Some(head) = answer(stream, reply) {
             let _ = sender.send(head);
             return;
         }
@@ -45,7 +49,7 @@ fn request_from(captured: &Receiver<String>, output: &Output, context: &str) -> 
         })
 }
 
-fn answer(stream: std::net::TcpStream) -> Option<String> {
+fn answer(stream: std::net::TcpStream, answer: &str) -> Option<String> {
     {
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
@@ -71,7 +75,6 @@ fn answer(stream: std::net::TcpStream) -> Option<String> {
         }
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
-        let answer = r#"{"result":"{\"content\":\"ok\"}"}"#;
         let mut stream = stream;
         write!(
             stream,
@@ -79,7 +82,7 @@ fn answer(stream: std::net::TcpStream) -> Option<String> {
             answer.len()
         )
         .unwrap();
-        Some(head)
+        Some(format!("{head}\n{}", String::from_utf8_lossy(&body)))
     }
 }
 
@@ -162,5 +165,86 @@ fn a_process_in_a_run_is_refused_its_client_key() {
     assert!(
         stderr.contains("a client key is never used inside a run"),
         "{stderr}"
+    );
+}
+
+#[test]
+fn stdio_mcp_refuses_a_client_key_before_connecting_to_a_run() {
+    let path = key_file("mcp-in-run");
+    for marker in ["CAIRN_RUN_ID", "CAIRN_CALLBACK_SOCKET"] {
+        let output = cairn()
+            .env(marker, "a-run-marker")
+            .args(["mcp", "--client-key-file"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{marker}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("a client key is never used inside a run"),
+            "{marker}: {:?}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
+fn enrollment_commands_refuse_both_run_markers_before_contacting_the_runner() {
+    for marker in ["CAIRN_RUN_ID", "CAIRN_CALLBACK_SOCKET"] {
+        for operation in ["install", "uninstall"] {
+            let output = cairn()
+                .env(marker, "a-run-marker")
+                .args(["mcp", operation, "codex"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{operation} with {marker}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("MCP enrollment cannot run inside a Cairn run"),
+                "{operation} with {marker}: {:?}",
+                output.stderr
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn operator_enrollment_ignores_the_callback_override() {
+    use cairn_common::auth::{OPERATOR_SECRET_FILE, OPERATOR_TOKEN_HEADER, SECRET_LEN};
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join(OPERATOR_SECRET_FILE), [0x52; SECRET_LEN]).unwrap();
+    let operator_token = cairn_common::auth::load_operator_token_from(home.path()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let runner_port = listener.local_addr().unwrap().port();
+    let captured = capture_reply(listener, "null");
+    let callback = TcpListener::bind("127.0.0.1:0").unwrap();
+
+    let output = cairn()
+        .env("CAIRN_HOME", home.path())
+        .env("HOME", home.path())
+        .env("CODEX_HOME", home.path().join("codex"))
+        .env("CAIRN_RUNNER_PORT", runner_port.to_string())
+        .env(
+            "CAIRN_CALLBACK_URL",
+            format!("http://{}/api/mcp", callback.local_addr().unwrap()),
+        )
+        .args(["mcp", "uninstall", "codex"])
+        .output()
+        .unwrap();
+    let request = request_from(&captured, &output, "operator invoke");
+    assert!(request.starts_with("POST /api/invoke "));
+    assert!(request.contains(&format!("{OPERATOR_TOKEN_HEADER}: {operator_token}")));
+    assert!(request.contains("\"command\":\"uninstall_local_mcp_client\""));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    callback.set_nonblocking(true).unwrap();
+    assert_eq!(
+        callback.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
 }

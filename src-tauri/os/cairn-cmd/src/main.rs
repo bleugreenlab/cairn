@@ -17,6 +17,8 @@ mod executor;
 mod gui;
 mod http_sink;
 mod invoke_client;
+mod mcp_enrollment;
+mod mcp_registration;
 mod shell;
 mod storage;
 
@@ -330,8 +332,11 @@ mod cli_parse_tests {
 /// and one a person stopped is named as stopped.
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Run the stdio MCP server.
-    Mcp,
+    /// Run the stdio MCP server or enroll an outside agent.
+    Mcp {
+        #[command(subcommand)]
+        command: Option<mcp_enrollment::McpCommand>,
+    },
     /// Read one or more files or Cairn resources and print them to stdout (pipeable).
     Read {
         /// One or more targets: `file:path` (worktree-relative), `file:/abs/path`, `cairn://p/PROJECT/...`,
@@ -492,6 +497,18 @@ async fn async_main() -> Result<()> {
     if let Some(path) = &args.client_key_file {
         cli::set_client_key_file(path.clone());
     }
+    if cli::in_run_environment() {
+        cli::refuse_client_key_in_a_run();
+    }
+
+    if let Some(Command::Mcp {
+        command: Some(command),
+    }) = &args.command
+    {
+        return mcp_enrollment::run(command)
+            .await
+            .map_err(anyhow::Error::msg);
+    }
 
     let keeps_stderr_clean = matches!(
         args.command,
@@ -580,7 +597,7 @@ async fn async_main() -> Result<()> {
         Some(Command::Uninstall) => std::process::exit(open_teardown(
             cairn_common::workspace_teardown::TeardownMode::FullUninstall,
         )),
-        Some(Command::Mcp) => {}
+        Some(Command::Mcp { .. }) => {}
         None => {
             if std::io::stdin().is_terminal() {
                 let ok = shell::run().await;

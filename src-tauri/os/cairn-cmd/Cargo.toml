@@ -32,6 +32,7 @@ base64 = "0.22"
 unicode-width = "0.2"
 sha2 = "0.10"
 crossterm = "0.28"
+toml = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

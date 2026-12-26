@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::fs;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cairn_common::authorization::{
@@ -10,6 +13,7 @@ use cairn_common::identity::{
     Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
     PrincipalRef, VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
 };
+use cairn_db::storage::authority::NewAuthorizationEvent;
 use cairn_db::storage::served_api::{self as store, ServedApiClient};
 use sha2::{Digest, Sha256};
 
@@ -58,16 +62,22 @@ fn new_client_id() -> String {
 }
 
 pub fn validate_name(name: &str) -> Result<String, String> {
+    validate_client_name(name, false)
+}
+
+fn validate_client_name(name: &str, allow_host_separator: bool) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err("a client name is 1 to 64 characters".into());
     }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
+    if !name.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '.')
+            || (allow_host_separator && c == '@')
+    }) {
+        let extra = if allow_host_separator { " and '@'" } else { "" };
         return Err(format!(
-            "client name {name:?} may use only letters, digits, '-', '_' and '.'"
+            "client name {name:?} may use only letters, digits, '-', '_', '.'{extra}"
         ));
     }
     Ok(name.to_string())
@@ -152,23 +162,31 @@ fn insert_error(error: impl std::fmt::Display) -> String {
 }
 
 pub async fn mint(db: &LocalDb, name: &str) -> Result<(ServedApiClient, String), String> {
-    let name = validate_name(name)?;
-    let key = format!("{KEY_PREFIX}{}", hex(&rand::random::<[u8; 24]>()));
+    let (client, key) = new_minted_client(validate_name(name)?, "minted");
+    store::insert_served_api_clients(db, vec![client.clone()])
+        .await
+        .map_err(insert_error)?;
+    Ok((client, key))
+}
+
+fn generate_key() -> String {
+    format!("{KEY_PREFIX}{}", hex(&rand::random::<[u8; 24]>()))
+}
+
+fn new_minted_client(name: String, source: &str) -> (ServedApiClient, String) {
+    let key = generate_key();
     let client = ServedApiClient {
         id: new_client_id(),
         workspace_id: WORKSPACE_ID.to_string(),
         name,
         key_hash: key_hash(&key),
         key_hint: Some(key[key.len() - 4..].to_string()),
-        source: "minted".to_string(),
+        source: source.to_string(),
         created_at: now_secs(),
         revoked_at: None,
         revoked_by: None,
     };
-    store::insert_served_api_clients(db, vec![client.clone()])
-        .await
-        .map_err(insert_error)?;
-    Ok((client, key))
+    (client, key)
 }
 
 pub fn remote_account(orch: &crate::orchestrator::Orchestrator) -> Result<String, String> {
@@ -242,26 +260,277 @@ pub async fn mint_as_operator(
 }
 
 pub fn write_key_file(
-    config_dir: &std::path::Path,
+    config_dir: &Path,
     client: &ServedApiClient,
     key: &str,
-) -> Result<std::path::PathBuf, String> {
-    use std::io::Write as _;
+) -> Result<PathBuf, String> {
     let dir = config_dir.join("served-api").join("keys");
-    std::fs::create_dir_all(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
-    let path = dir.join(format!("{}.key", client.id));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    fs::create_dir_all(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
+    let path = client_key_path(&dir, client);
+    persist_key_file(stage_key_file(&dir, key)?, &path, false)?;
+    Ok(path)
+}
+
+fn client_key_path(dir: &Path, client: &ServedApiClient) -> PathBuf {
+    dir.join(format!("{}.key", client.id))
+}
+
+fn stage_key_file(dir: &Path, key: &str) -> Result<tempfile::NamedTempFile, String> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|error| format!("create key file in {}: {error}", dir.display()))?;
+    writeln!(file, "{key}")
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|error| format!("write key file in {}: {error}", dir.display()))?;
+    Ok(file)
+}
+
+fn persist_key_file(
+    file: tempfile::NamedTempFile,
+    path: &Path,
+    replace: bool,
+) -> Result<(), String> {
+    if replace {
+        file.persist(path)
+    } else {
+        file.persist_noclobber(path)
+    }
+    .map(|_| ())
+    .map_err(|error| format!("save {}: {}", path.display(), error.error))
+}
+
+const LOCAL_ENROLLMENT_SOURCE: &str = "local-enrollment";
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalEnrollment {
+    pub client: ClientSummary,
+    pub key_file: PathBuf,
+}
+
+fn local_enroller(provenance: &AuthorityProvenance) -> Result<&PrincipalRef, String> {
+    match (&provenance.decision_actor, &provenance.appearance_snapshot) {
+        (Some(actor @ PrincipalRef::Machine { .. }), Some(appearance))
+            if appearance.principal() == actor
+                && appearance.evidence().verification.status() == VerificationStatus::Verified =>
+        {
+            Ok(actor)
+        }
+        _ => Err("local enrollment requires a verified installation principal".into()),
+    }
+}
+
+fn local_agent(agent: &str) -> Result<&str, String> {
+    match agent {
+        "claude" | "codex" | "agy" => Ok(agent),
+        _ => Err("unknown local enrollment agent".into()),
+    }
+}
+
+fn local_key_dir(home: &Path, create: bool) -> Result<PathBuf, String> {
+    let dir = home.join("clients");
+    if create {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => (),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(format!("create {}: {error}", dir.display())),
+        }
+    }
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(dir),
+        Ok(_) => Err(format!("{} is not a directory", dir.display())),
+        Err(error) if !create && error.kind() == ErrorKind::NotFound => Ok(dir),
+        Err(error) => Err(format!("inspect {}: {error}", dir.display())),
+    }
+}
+
+fn enrollment_key_matches(path: &Path, client: &ServedApiClient) -> Result<bool, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Err(format!("{} is not a regular key file", path.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("inspect {}: {error}", path.display())),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if metadata.permissions().mode() & 0o777 != 0o600 || metadata.nlink() != 1 {
+            return Ok(false);
+        }
+    }
+    if metadata.len() > 128 {
+        return Ok(false);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = options
-        .open(&path)
-        .map_err(|error| format!("create {}: {error}", path.display()))?;
-    writeln!(file, "{key}").map_err(|error| format!("write {}: {error}", path.display()))?;
-    Ok(path)
+    let mut key = Vec::new();
+    options
+        .open(path)
+        .and_then(|file| file.take(129).read_to_end(&mut key))
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    Ok(std::str::from_utf8(&key)
+        .is_ok_and(|key| constant_time_eq(key_hash(key).as_bytes(), client.key_hash.as_bytes())))
+}
+
+fn local_enrollment_event(
+    client: &ServedApiClient,
+    summary: String,
+    mutation: AuthorityMutation,
+    provenance: AuthorityProvenance,
+) -> NewAuthorizationEvent {
+    NewAuthorizationEvent {
+        scope: AuthorityScope::new(
+            AuthorityPlace::Resource {
+                canonical_uri: format!("cairn://clients/{}", client.id),
+            },
+            AuthorityAction::Write,
+        ),
+        mutation: Some(mutation.as_str().to_string()),
+        summary,
+        outcome: "direct".into(),
+        reason: "within_existing_authority".into(),
+        principal: AuthorityPrincipal {
+            actor: provenance.decision_actor.clone(),
+            ..Default::default()
+        },
+        audience: AuthorityAudience::workspace(WORKSPACE_ID),
+        run_id: None,
+        request_uri: provenance.request_uri,
+        grant_id: None,
+        decision_actor: provenance.decision_actor,
+        appearance_snapshot: provenance.appearance_snapshot,
+        request_acceptance: None,
+        slot_use: None,
+        decided_at: now_secs(),
+    }
+}
+
+pub async fn enroll_local(
+    db: &LocalDb,
+    home: &Path,
+    agent: &str,
+    default_name: &str,
+    requested_name: Option<&str>,
+    provenance: AuthorityProvenance,
+) -> Result<LocalEnrollment, String> {
+    local_enroller(&provenance)?;
+    let agent = local_agent(agent)?;
+    let live = store::local_enrollments(db, WORKSPACE_ID, agent, true)
+        .await
+        .map_err(|error| format!("could not read local enrollment: {error}"))?
+        .pop();
+    let name = match (requested_name, &live) {
+        (Some(name), _) => validate_client_name(name, true)?,
+        (None, Some(client)) => client.name.clone(),
+        (None, None) => validate_client_name(default_name, true)?,
+    };
+    let dir = local_key_dir(home, true)?;
+    let (mut client, initial_key) = match live {
+        Some(client) => (client, None),
+        None => {
+            let (client, key) = new_minted_client(name.clone(), LOCAL_ENROLLMENT_SOURCE);
+            store::insert_local_enrollment(db, &client, agent, &provenance)
+                .await
+                .map_err(insert_error)?;
+            (client, Some(key))
+        }
+    };
+    let key_file = client_key_path(&dir, &client);
+    let existing_key_valid = initial_key.is_none() && enrollment_key_matches(&key_file, &client)?;
+    if existing_key_valid && name != client.name {
+        if !store::rename_local_enrollment(db, &client.id, &name)
+            .await
+            .map_err(insert_error)?
+        {
+            return Err("local enrollment was revoked".into());
+        }
+        client.name = name.clone();
+    }
+    if let Some(key) = initial_key {
+        crate::security::broker::backend::register_injected(API_ISSUER, &client.id, &key);
+        persist_key_file(stage_key_file(&dir, &key)?, &key_file, false)?;
+    } else if !existing_key_valid {
+        let key = generate_key();
+        let file = stage_key_file(&dir, &key)?;
+        let old_hash = std::mem::replace(&mut client.key_hash, key_hash(&key));
+        client.key_hint = Some(key[key.len() - 4..].to_string());
+        client.name = name;
+        let event = local_enrollment_event(
+            &client,
+            format!("Rotated key for local {agent} enrollment {}", client.id),
+            AuthorityMutation::Update,
+            provenance.clone(),
+        );
+        if !store::rotate_local_enrollment(db, client.clone(), old_hash, event)
+            .await
+            .map_err(insert_error)?
+        {
+            return Err("local enrollment changed before key rotation; retry enrollment".into());
+        }
+        crate::security::broker::backend::register_injected(API_ISSUER, &client.id, &key);
+        persist_key_file(file, &key_file, true)?;
+    }
+    let client = find(db, &client.id)
+        .await?
+        .filter(|client| client.revoked_at.is_none())
+        .ok_or("local enrollment was revoked")?;
+    let granted = grant_correspondence(db, &client, provenance).await;
+    if let Some(revoked) = find(db, &client.id)
+        .await?
+        .filter(|client| client.revoked_at.is_some())
+    {
+        revoke_client_grants(
+            db,
+            &revoked,
+            revoked.revoked_by.as_deref().unwrap_or("operator"),
+        )
+        .await?;
+        return Err("local enrollment was revoked".into());
+    }
+    granted?;
+    Ok(LocalEnrollment {
+        client: summary(db, &client, &last_requests(db).await?).await?,
+        key_file,
+    })
+}
+
+pub async fn unenroll_local(
+    db: &LocalDb,
+    home: &Path,
+    agent: &str,
+    provenance: AuthorityProvenance,
+) -> Result<(), String> {
+    local_enroller(&provenance)?;
+    let agent = local_agent(agent)?;
+    let by = "this Cairn installation";
+    let enrollments = store::local_enrollments(db, WORKSPACE_ID, agent, false)
+        .await
+        .map_err(|error| format!("could not read local enrollment: {error}"))?;
+    for client in &enrollments {
+        if !revoke(db, client, by).await? {
+            revoke_client_grants(db, client, by).await?;
+        }
+    }
+    let dir = local_key_dir(home, false)?;
+    for client in &enrollments {
+        let path = client_key_path(&dir, client);
+        match fs::remove_file(&path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(format!("remove {}: {error}", path.display())),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,10 +592,19 @@ pub async fn revoke(db: &LocalDb, client: &ServedApiClient, by: &str) -> Result<
     if !revoked {
         return Ok(false);
     }
+    revoke_client_grants(db, client, by).await?;
+    Ok(true)
+}
+
+async fn revoke_client_grants(
+    db: &LocalDb,
+    client: &ServedApiClient,
+    by: &str,
+) -> Result<(), String> {
     for grant in standing_grants(db, client).await? {
         authorization::revoke_grant(db, &grant.id, Some(by)).await?;
     }
-    Ok(true)
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -343,6 +621,8 @@ pub struct ClientSummary {
     pub correspond: bool,
     pub grants: Vec<String>,
     pub last_request_at: Option<i64>,
+    pub enroller: Option<PrincipalRef>,
+    pub enrollment_appearance: Option<AppearanceSnapshot>,
 }
 
 async fn last_requests(db: &LocalDb) -> Result<HashMap<String, i64>, String> {
@@ -360,6 +640,13 @@ async fn summary(
     last: &HashMap<String, i64>,
 ) -> Result<ClientSummary, String> {
     let grants = standing_grants(db, client).await?;
+    let provenance = if client.source == LOCAL_ENROLLMENT_SOURCE {
+        store::enrollment_provenance(db, &client.id)
+            .await
+            .map_err(|error| format!("could not read enrollment provenance: {error}"))?
+    } else {
+        None
+    };
     Ok(ClientSummary {
         id: client.id.clone(),
         name: client.name.clone(),
@@ -376,6 +663,10 @@ async fn summary(
         correspond: holds_correspondence(&grants),
         grants: grants.iter().map(|grant| grant.scope.shorthand()).collect(),
         last_request_at: last.get(&client.id).copied(),
+        enroller: provenance
+            .as_ref()
+            .and_then(|event| event.decision_actor.clone()),
+        enrollment_appearance: provenance.and_then(|event| event.appearance_snapshot),
     })
 }
 
@@ -939,6 +1230,229 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         assert!(write_key_file(config.path(), &client, "other").is_err());
+    }
+
+    fn enrollment_provenance() -> AuthorityProvenance {
+        let machine = PrincipalRef::Machine {
+            device_id: "fixture-machine".into(),
+        };
+        let verification = VerificationRecord::new(
+            VerificationMethod::SourceCredential,
+            VerificationStatus::Verified,
+            Some("cairn".into()),
+            Some("fixture-machine".into()),
+            None,
+            Some(CredentialRef::new("installation-operator").unwrap()),
+            VerificationStrength::new("installation-secret").unwrap(),
+            1,
+            Vec::new(),
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::LocalInvoke,
+            Address::Invoke {
+                origin: Some("cairn-cli".into()),
+            },
+            verification,
+            1,
+            None,
+        )
+        .unwrap();
+        AuthorityProvenance {
+            decision_actor: Some(machine.clone()),
+            appearance_snapshot: Some(
+                AppearanceSnapshot::new(machine, evidence, Vec::new(), None).unwrap(),
+            ),
+            ..provenance()
+        }
+    }
+
+    #[tokio::test]
+    async fn local_enrollment_reuses_renames_and_rotates_one_correspondent() {
+        let db = cairn_core_base::storage::migrated_test_db("local-enrollment.db").await;
+        let home = tempfile::tempdir().unwrap();
+        let proof = enrollment_provenance();
+        assert!(
+            enroll_local(&db, home.path(), "claude", "bad", None, provenance())
+                .await
+                .is_err()
+        );
+        let first = enroll_local(
+            &db,
+            home.path(),
+            "claude",
+            "claude-code@fixture",
+            None,
+            proof.clone(),
+        )
+        .await
+        .unwrap();
+        let first_key = fs::read_to_string(&first.key_file).unwrap();
+        assert_eq!(first.client.enroller, proof.decision_actor);
+        assert_eq!(
+            first.client.enrollment_appearance,
+            proof.appearance_snapshot
+        );
+        assert!(first.key_file.starts_with(home.path().join("clients")));
+        assert!(first.client.correspond);
+        assert_eq!(first.client.grants.len(), 2);
+        assert!(first.client.remote.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&first.key_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let original = authenticate(&db, &first_key).await.unwrap().unwrap();
+        let mut grants = standing_grants(&db, &original).await.unwrap();
+        grants.sort_by(|a, b| a.id.cmp(&b.id));
+        assert!(grants.iter().any(|grant| grant.scope == read_scope()));
+        assert!(grants.iter().any(|grant| grant.scope == messages_scope()));
+
+        let repeat = enroll_local(
+            &db,
+            home.path(),
+            "claude",
+            "claude-code@fixture",
+            Some("renamed"),
+            proof.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(repeat.client.id, first.client.id);
+        assert_eq!(repeat.client.name, "renamed");
+        assert_eq!(repeat.key_file, first.key_file);
+        assert_eq!(fs::read_to_string(&repeat.key_file).unwrap(), first_key);
+        assert_eq!(repeat.client.created_at, first.client.created_at);
+        assert_eq!(list(&db).await.unwrap().len(), 1);
+        let plain_retry = enroll_local(
+            &db,
+            home.path(),
+            "claude",
+            "claude-code@fixture",
+            None,
+            proof.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain_retry.client.name, "renamed");
+        assert_eq!(plain_retry.key_file, first.key_file);
+        assert!(
+            cairn_db::storage::authority::list_events(&db, WORKSPACE_ID, 100)
+                .await
+                .unwrap()
+                .iter()
+                .all(|event| !event.summary.starts_with("Rotated key"))
+        );
+
+        fs::remove_file(&first.key_file).unwrap();
+        let recovered = enroll_local(
+            &db,
+            home.path(),
+            "claude",
+            "claude-code@fixture",
+            Some("renamed"),
+            proof.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.client.id, first.client.id);
+        assert_eq!(recovered.key_file, first.key_file);
+        assert!(authenticate(&db, &first_key).await.unwrap().is_none());
+        let recovered_key = fs::read_to_string(&recovered.key_file).unwrap();
+        let recovered_client = authenticate(&db, &recovered_key).await.unwrap().unwrap();
+        assert_eq!(recovered_client.id, original.id);
+        let mut recovered_grants = standing_grants(&db, &recovered_client).await.unwrap();
+        recovered_grants.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(recovered_grants, grants);
+        let events = cairn_db::storage::authority::list_events(&db, WORKSPACE_ID, 100)
+            .await
+            .unwrap();
+        let rotations: Vec<_> = events
+            .iter()
+            .filter(|event| event.summary.starts_with("Rotated key"))
+            .collect();
+        assert_eq!(rotations.len(), 1);
+        assert!(rotations[0].summary.contains(&original.id));
+        assert_eq!(rotations[0].decision_actor, proof.decision_actor);
+        assert_eq!(rotations[0].appearance_snapshot, proof.appearance_snapshot);
+
+        let revoked = revoke_as_operator(&db, &original.id, "Settings")
+            .await
+            .unwrap();
+        assert_eq!(revoked.enroller, proof.decision_actor);
+        assert!(authenticate(&db, &recovered_key).await.unwrap().is_none());
+        let again = enroll_local(
+            &db,
+            home.path(),
+            "claude",
+            "claude-code@fixture",
+            Some("renamed"),
+            proof.clone(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(again.client.id, original.id);
+        unenroll_local(&db, home.path(), "claude", proof)
+            .await
+            .unwrap();
+        assert!(!recovered.key_file.exists());
+        assert!(!again.key_file.exists());
+    }
+
+    #[tokio::test]
+    async fn local_uninstall_revokes_before_cleanup_and_retries_only_owned_files() {
+        let db = cairn_core_base::storage::migrated_test_db("local-uninstall.db").await;
+        let home = tempfile::tempdir().unwrap();
+        let proof = enrollment_provenance();
+        let (manual, manual_key) = mint(&db, "manual").await.unwrap();
+        let manual_file = write_key_file(home.path(), &manual, &manual_key).unwrap();
+        assert!(enroll_local(
+            &db,
+            home.path(),
+            "codex",
+            "codex",
+            Some("manual"),
+            proof.clone()
+        )
+        .await
+        .is_err());
+        let codex = enroll_local(&db, home.path(), "codex", "codex", None, proof.clone())
+            .await
+            .unwrap();
+        let claude = enroll_local(&db, home.path(), "claude", "claude", None, proof.clone())
+            .await
+            .unwrap();
+        let codex_key = fs::read_to_string(&codex.key_file).unwrap();
+        let claude_key = fs::read_to_string(&claude.key_file).unwrap();
+        fs::remove_file(&codex.key_file).unwrap();
+        fs::create_dir(&codex.key_file).unwrap();
+        assert!(unenroll_local(&db, home.path(), "codex", proof.clone())
+            .await
+            .is_err());
+        assert!(authenticate(&db, &codex_key).await.unwrap().is_none());
+        let revoked = find(&db, &codex.client.id).await.unwrap().unwrap();
+        assert!(revoked.revoked_at.is_some());
+        assert_eq!(
+            revoked.revoked_by.as_deref(),
+            Some("this Cairn installation")
+        );
+
+        fs::remove_dir(&codex.key_file).unwrap();
+        fs::write(&codex.key_file, &codex_key).unwrap();
+        unenroll_local(&db, home.path(), "codex", proof.clone())
+            .await
+            .unwrap();
+        unenroll_local(&db, home.path(), "codex", proof)
+            .await
+            .unwrap();
+        assert!(!codex.key_file.exists());
+        assert_eq!(fs::read_to_string(&manual_file).unwrap().trim(), manual_key);
+        assert!(authenticate(&db, &manual_key).await.unwrap().is_some());
+        assert_eq!(fs::read_to_string(&claude.key_file).unwrap(), claude_key);
+        assert!(authenticate(&db, &claude_key).await.unwrap().is_some());
     }
 
     #[test]

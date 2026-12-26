@@ -33,6 +33,25 @@ impl InvokeClient {
         }
     }
 
+    pub(crate) fn local_operator() -> Result<Self, String> {
+        let home = cairn_common::paths::cairn_home();
+        let operator_token = cairn_common::auth::load_operator_token_from(&home)
+            .ok_or_else(|| "The local runner's operator credential is unavailable. Start Cairn and run this command from your own terminal.".to_string())?;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            base_url: format!("http://127.0.0.1:{}", cairn_common::paths::runner_port()),
+            addressed_by_environment: false,
+            token: cairn_common::auth::load_local_mcp_token(),
+            operator_token: Some(operator_token),
+            http,
+        })
+    }
+
     pub(crate) fn with_operator_credential(mut self) -> Self {
         self.operator_token =
             cairn_common::auth::load_operator_token_from(&cairn_common::paths::cairn_home());

@@ -44,6 +44,7 @@ pub fn secret_store_key_paths() -> Vec<std::path::PathBuf> {
 }
 
 pub const OPERATOR_TOKEN_HEADER: &str = "x-cairn-operator-token";
+pub const CALLBACK_SOCKET_ENV: &str = "CAIRN_CALLBACK_SOCKET";
 
 // WHY: deliberately not `Serialize`, so state that derives it cannot carry a
 // secret out.
@@ -320,7 +321,7 @@ pub mod launch_canary {
 
     #[cfg(unix)]
     pub fn assert_names_socket(class: &str, observed: &str, socket: &str) {
-        let name = crate::lineage::CALLBACK_SOCKET_ENV;
+        let name = super::CALLBACK_SOCKET_ENV;
         let named = observed
             .lines()
             .any(|line| line == format!("{name}={socket}"))

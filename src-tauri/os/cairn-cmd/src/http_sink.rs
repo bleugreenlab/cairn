@@ -53,7 +53,7 @@ const SOCKET_CALLBACK_URL: &str = "http://localhost/api/mcp";
 pub(crate) fn callback_socket() -> Option<std::path::PathBuf> {
     #[cfg(unix)]
     {
-        std::env::var_os(cairn_common::lineage::CALLBACK_SOCKET_ENV)
+        std::env::var_os(cairn_common::auth::CALLBACK_SOCKET_ENV)
             .filter(|path| !path.is_empty())
             .map(std::path::PathBuf::from)
     }

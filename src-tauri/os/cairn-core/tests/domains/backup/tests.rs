@@ -632,7 +632,7 @@ fn git(repo: &Path, args: &[&str]) {
 
 #[tokio::test]
 async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
-    use cairn_core::backup::jj_job::{CaptureHook, CAPTURE_HOOK};
+    use cairn_core::backup::jj_job::{CaptureHook, StoreLayout, CAPTURE_HOOK};
     use cairn_core::internal::orchestrator::StoreLockClass;
     use std::time::Duration;
 
@@ -686,6 +686,7 @@ async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
         )
         .unwrap()
     };
+    git(&repo, &["repack", "-a", "-d", "-q"]);
     let cut_head = op_head();
     let snapshot_prefix = format!("backups/jj/{}/p1/snapshots/", ctx.instance_id);
     let manifests = || async {
@@ -881,10 +882,33 @@ async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
             git(&repo, &["add", "later"]);
             git(&repo, &["commit", "-q", "-m", "another commit"]);
             cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+            let pack_dir = StoreLayout::resolve(&store)
+                .unwrap()
+                .git
+                .join("objects/pack");
+            let pack_names = || {
+                std::fs::read_dir(&pack_dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let before = pack_names();
+            let object = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(["hash-object", "later"])
+                .output()
+                .unwrap();
+            assert!(object.status.success());
+            let oid = std::str::from_utf8(&object.stdout).unwrap().trim();
+            let loose = pack_dir.parent().unwrap().join(&oid[..2]).join(&oid[2..]);
+            assert!(loose.is_file());
             let repo_for_hook = repo.clone();
+            let in_flight = pack_dir.join("pack-in-flight.pack");
+            let in_flight_for_hook = in_flight.clone();
             let append_pack: CaptureHook = Arc::new(move |phase, _| {
-                if phase == "uploaded" {
-                    git(&repo_for_hook, &["repack", "-a", "-q"]);
+                if phase == "scan" {
+                    git(&repo_for_hook, &["repack", "-d", "-q"]);
+                    std::fs::write(&in_flight_for_hook, b"PACK").unwrap();
                 }
             });
             destination.schedule.retention = cairn_config::storage::BackupRetention {
@@ -906,7 +930,100 @@ async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
                 .await;
             assert_eq!(appended.outcome, BackupOutcome::Ok, "{:?}", appended.detail);
             let snapshot = SnapshotId::parse(appended.snapshot_id.as_deref().unwrap()).unwrap();
-            JjJob.verify(&ctx, &subject.id, &snapshot).await.unwrap();
+            assert!(
+                !loose.exists(),
+                "repack must prune the reachable loose object"
+            );
+            let mut after = pack_names();
+            assert!(before.is_subset(&after));
+            assert!(after.remove(in_flight.file_name().unwrap()));
+            let added: Vec<_> = after.difference(&before).map(Path::new).collect();
+            assert!(added.iter().any(|path| path.extension().unwrap() == "pack"));
+            assert!(added.iter().any(|path| path.extension().unwrap() == "idx"));
+
+            let restored = root.join("additive-pack-restored");
+            JjJob
+                .restore(
+                    &ctx,
+                    &subject.id,
+                    &snapshot,
+                    &restored,
+                    &restored,
+                    &RestoreOptions::default(),
+                )
+                .await
+                .unwrap();
+            let restored_packs = restored.join("git/objects/pack");
+            assert!(before
+                .iter()
+                .any(|name| restored_packs.join(name).is_file()));
+            for name in added {
+                if matches!(
+                    name.extension().and_then(|ext| ext.to_str()),
+                    Some("pack" | "idx")
+                ) {
+                    assert!(
+                        restored_packs.join(name).is_file(),
+                        "missing {}",
+                        name.display()
+                    );
+                }
+            }
+            assert!(!restored_packs.join(in_flight.file_name().unwrap()).exists());
+            std::fs::remove_file(in_flight).unwrap();
+            assert_eq!(manifests().await, 2);
+
+            for mutation in ["delete", "size", "mtime"] {
+                let probes = [
+                    pack_dir.join("pack-probe-a.pack"),
+                    pack_dir.join("pack-probe-b.pack"),
+                ];
+                for probe in &probes {
+                    std::fs::write(probe, b"PACK").unwrap();
+                }
+                let probes_for_hook = probes.clone();
+                let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let attempts_for_hook = attempts.clone();
+                let mutate: CaptureHook = Arc::new(move |phase, _| {
+                    if phase != "scan" {
+                        return;
+                    }
+                    let attempt =
+                        attempts_for_hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let path = &probes_for_hook[attempt];
+                    match mutation {
+                        "delete" => std::fs::remove_file(path).unwrap(),
+                        "size" => std::fs::write(path, b"truncated pack fixture").unwrap(),
+                        "mtime" => {
+                            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                            let earlier = file.metadata().unwrap().modified().unwrap()
+                                - Duration::from_secs(60);
+                            file.set_times(std::fs::FileTimes::new().set_modified(earlier))
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                });
+                let refused = CAPTURE_HOOK
+                    .scope(mutate, JjJob.run(&ctx, &subject, None))
+                    .await;
+                assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+                assert_eq!(
+                    refused.outcome,
+                    BackupOutcome::Failed,
+                    "{mutation}: {:?}",
+                    refused.detail
+                );
+                let detail = refused.detail.unwrap();
+                assert!(
+                    detail.starts_with("source-changed:"),
+                    "{mutation}: {detail}"
+                );
+                assert!(detail.contains("pack-probe-b.pack"), "{mutation}: {detail}");
+                for probe in probes.into_iter().filter(|probe| probe.exists()) {
+                    std::fs::remove_file(probe).unwrap();
+                }
+            }
             assert_eq!(manifests().await, 2);
         }
     }

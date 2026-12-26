@@ -174,6 +174,9 @@ fn tree_files(
     let mut out = Vec::new();
     let jj = layout.store.join(".jj");
     let include = |path: &str, directory: bool| {
+        if path == "git/objects/pack" {
+            return false;
+        }
         if !directory {
             return classify(path) == class;
         }
@@ -184,9 +187,7 @@ fn tree_files(
             }
             "jj/repo/store" if name == "extra" => class == FileClass::Immutable,
             "jj/repo/store/extra" if name == "heads" => class == FileClass::Mutable,
-            "git/objects" if name == "pack" || (name.len() == 2 && is_hex(name)) => {
-                class == FileClass::Immutable
-            }
+            "git/objects" if name.len() == 2 && is_hex(name) => class == FileClass::Immutable,
             "git/objects/info" if classify(path) == FileClass::Skip => false,
             "jj/repo" if name == "index" => false,
             _ => true,
@@ -548,28 +549,66 @@ async fn capture(
     let (state, immutable) = tokio::task::spawn_blocking(move || {
         let _reader = scan_reader;
         let state = stage_state(&state_dir, state)?;
-        check_scan(&initial_packs)?;
         let packs_before = pack_inventory(&layout_for)?;
+        check_scan(&initial_packs)?;
         #[cfg(any(test, feature = "test-utils"))]
         if let Some(hook) = &hook {
             hook("scan", &layout_for.store);
         }
-        let files = scan_immutable(
+        let mut files = scan_immutable(
             &layout_for,
             #[cfg(any(test, feature = "test-utils"))]
             hook.as_ref(),
         )?;
         let packs_after = pack_inventory(&layout_for)?;
-        let signature = |file: &ListedFile| (file.path.clone(), file.size, file.mtime_ns);
-        if !packs_before
-            .iter()
-            .map(signature)
-            .eq(packs_after.iter().map(signature))
-        {
-            return Err(BackupError::SourceChanged(
-                "Git packs changed during loose object enumeration".into(),
-            ));
+        for before in &packs_before {
+            let after = packs_after
+                .binary_search_by(|file| file.path.cmp(&before.path))
+                .ok()
+                .map(|index| &packs_after[index]);
+            if !after
+                .is_some_and(|file| file.size == before.size && file.mtime_ns == before.mtime_ns)
+            {
+                return Err(BackupError::SourceChanged(format!(
+                    "Git pack entry {} changed or vanished during loose object enumeration",
+                    before.path
+                )));
+            }
         }
+        let additions = packs_after.len() - packs_before.len();
+        let mut included = 0;
+        for entry in &packs_after {
+            if packs_before
+                .binary_search_by(|file| file.path.cmp(&entry.path))
+                .is_ok()
+            {
+                continue;
+            }
+            // WHY: Git can prune loose copies after publishing a pack and its index.
+            let counterpart = if let Some(stem) = entry.path.strip_suffix(".pack") {
+                format!("{stem}.idx")
+            } else if let Some(stem) = entry.path.strip_suffix(".idx") {
+                format!("{stem}.pack")
+            } else {
+                continue;
+            };
+            if packs_after
+                .binary_search_by(|file| file.path.cmp(&counterpart))
+                .is_ok()
+            {
+                files.push(entry.clone());
+                included += 1;
+            }
+        }
+        if additions > 0 {
+            log::info!(
+                "backup: jj immutable scan for {} observed {additions} new Git pack entries; included {included}, omitted {}",
+                layout_for.store.display(),
+                additions - included
+            );
+        }
+        files.extend(packs_before);
+        files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         Ok((state, files))
     })
     .await

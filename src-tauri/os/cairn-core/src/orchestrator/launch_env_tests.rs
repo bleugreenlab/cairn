@@ -200,6 +200,11 @@ async fn a_claude_session_leader_and_its_shim_carry_no_callback_credential() {
     let (bearer, start) = launch(&launched, "claude", false).await;
     let (args, env) = recorded(&launched.claude, start).await;
     assert!(args.contains("--mcp-config"), "{args}");
+    assert!(
+        args.lines().any(|arg| arg == "--strict-mcp-config"),
+        "{args}"
+    );
+    assert!(!args.contains("--client-key-file"), "{args}");
     assert_launch_clean(
         "a Claude process",
         &launched.orch,
@@ -221,6 +226,13 @@ async fn a_codex_session_and_its_shim_carry_no_callback_credential() {
     let (bearer, start) = launch(&launched, "codex", false).await;
     let (args, env) = recorded(&launched.codex, start).await;
     assert!(args.contains("mcp_servers.cairn"), "{args}");
+    let managed_home = launched._temp.path().join("codex-home");
+    assert!(
+        env.lines()
+            .any(|line| line == format!("CODEX_HOME={}", managed_home.display())),
+        "{env}"
+    );
+    assert!(!args.contains("--client-key-file"), "{args}");
     assert_launch_clean(
         "a Codex app-server",
         &launched.orch,

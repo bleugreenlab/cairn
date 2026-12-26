@@ -46,7 +46,7 @@ pub(crate) fn runner_stdio_attachment(
     #[cfg(unix)]
     if let cairn_models::session::mcp::McpTransport::Stdio { env, .. } = &mut attachment.transport {
         env.insert(
-            cairn_common::lineage::CALLBACK_SOCKET_ENV.to_string(),
+            cairn_common::auth::CALLBACK_SOCKET_ENV.to_string(),
             crate::callback::run_bearer::callback_socket_path(&orch.config_dir)
                 .to_string_lossy()
                 .into_owned(),

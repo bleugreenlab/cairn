@@ -397,6 +397,8 @@ mod tests {
             "src-tauri/src/commands/storage_backup.rs",
             "src-tauri/src/commands/storage_settings.rs",
             "src-tauri/os/cairn-cmd/src/invoke_client.rs",
+            "src-tauri/os/cairn-cmd/tests/client_key_file.rs",
+            "src-tauri/cairn-transport/src/routes/invoke/sync_commands/served_api_clients.rs",
             "src-tauri/src/commands/served_api.rs",
             "src-tauri/src/commands/remote_clients.rs",
             "src-tauri/src/commands/workspace_export.rs",

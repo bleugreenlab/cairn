@@ -6,6 +6,7 @@ use cairn_common::auth::{MCP_SECRET_FILE, OPERATOR_SECRET_FILE, SECRET_STORE_FIL
 
 use crate::SandboxPolicy;
 
+pub(crate) const ENROLLED_CLIENT_DIR: &str = "clients";
 const DEV_INSTANCE_HOME_PREFIX: &str = ".cairn-dev-";
 
 // WHY: Seatbelt regexes have no lookahead, so the dev-instance exclusion is spelled out.
@@ -22,7 +23,8 @@ pub const OPERATOR_CREDENTIAL_REFUSAL: &str = concat!(
     "(in ~/.cairn, a dev-instance home such as ~/.cairn-dev-<branch>, or any other Cairn home) ",
     "and a runner's own `mcp_auth_secret` are the credentials of the person at the desktop and of ",
     "the runner itself, so a process holding one could approve its own escalation or act outside ",
-    "its run; `secrets.sealed` holds every stored credential, sealed. No agent process may read, ",
+    "its run; `secrets.sealed` holds every stored credential, sealed, and `clients/` holds ",
+    "enrolled client keys. No agent process may read, ",
     "copy, link, rename, or write them, and the kernel refuses ",
     "the access below the tool layer. This is not a file permission or a containment crossing: no fence answer, ",
     "`allowAll`, or permission response changes it. A run calls back with the credential Cairn ",
@@ -249,6 +251,7 @@ impl OperatorCredentialFloor {
         [resolve(path), lexically_normalize(path)]
             .iter()
             .any(|candidate| self.names_resolved_credential(candidate))
+            || self.names_home_subtree(path, ENROLLED_CLIENT_DIR)
     }
 
     fn names_resolved_credential(&self, path: &Path) -> bool {
@@ -281,13 +284,17 @@ impl OperatorCredentialFloor {
     }
 
     pub fn names_rebuild_state(&self, path: &Path) -> bool {
+        self.names_home_subtree(path, "rebuilds")
+    }
+
+    fn names_home_subtree(&self, path: &Path, subtree: &str) -> bool {
         [resolve(path), lexically_normalize(path)]
             .iter()
             .any(|candidate| {
                 candidate.ancestors().any(|ancestor| {
                     ancestor
                         .file_name()
-                        .is_some_and(|name| same_name(name, "rebuilds"))
+                        .is_some_and(|name| same_name(name, subtree))
                         && ancestor.parent().is_some_and(|home| {
                             self.in_home_family(home)
                                 || self
@@ -297,7 +304,7 @@ impl OperatorCredentialFloor {
                                     .any(|known| same_path(known, home))
                         })
                 }) || self.every_home().iter().any(|home| {
-                    let root = resolve(&home.join("rebuilds"));
+                    let root = resolve(&home.join(subtree));
                     candidate
                         .ancestors()
                         .any(|ancestor| same_path(ancestor, &root))
@@ -306,14 +313,15 @@ impl OperatorCredentialFloor {
     }
 
     #[cfg(any(test, target_os = "macos"))]
-    fn rebuild_sbpl_rules(&self) -> String {
+    fn home_subtree_sbpl_filters(&self, subtree: &str) -> (Vec<String>, Vec<String>) {
         let mut roots = Vec::new();
         // WHY: renaming an ancestor of a home or rebuild root would carry it out of the rule that
         // names it.
         let mut ancestors = Vec::new();
         if let Some(os_home) = &self.os_home {
             let base = regex_literal(&os_home.to_string_lossy());
-            roots.push(format!(r#"(regex #"^{base}/\.cairn[^/]*/rebuilds(/|$)")"#));
+            let name = regex_literal(subtree);
+            roots.push(format!(r#"(regex #"^{base}/\.cairn[^/]*/{name}(/|$)")"#));
             ancestors.extend(
                 os_home
                     .ancestors()
@@ -322,8 +330,8 @@ impl OperatorCredentialFloor {
             );
         }
         for home in self.every_home() {
-            let root = resolve(&home.join("rebuilds"));
-            if self.family_regex_covers_rebuild_root(&root) {
+            let root = resolve(&home.join(subtree));
+            if self.family_regex_covers_subtree(&root, subtree) {
                 continue;
             }
             ancestors.extend(
@@ -340,6 +348,12 @@ impl OperatorCredentialFloor {
         roots.dedup();
         ancestors.sort();
         ancestors.dedup();
+        (roots, ancestors)
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn rebuild_sbpl_rules(&self) -> String {
+        let (roots, ancestors) = self.home_subtree_sbpl_filters("rebuilds");
         if roots.is_empty() {
             String::new()
         } else {
@@ -355,13 +369,13 @@ impl OperatorCredentialFloor {
     // WHY: Seatbelt regexes are case-sensitive, so a case variant of a family root keeps its own
     // literal rule.
     #[cfg(any(test, target_os = "macos"))]
-    fn family_regex_covers_rebuild_root(&self, root: &Path) -> bool {
+    fn family_regex_covers_subtree(&self, root: &Path, subtree: &str) -> bool {
         let (Some(os_home), Some(member)) = (self.os_home.as_deref(), root.parent()) else {
             return false;
         };
         os_home.to_str().is_some()
             && member.parent() == Some(os_home)
-            && root.file_name() == Some(OsStr::new("rebuilds"))
+            && root.file_name() == Some(OsStr::new(subtree))
             && member
                 .file_name()
                 .and_then(OsStr::to_str)
@@ -516,6 +530,9 @@ impl OperatorCredentialFloor {
                     .map(literal_rule),
             );
         }
+        let (client_roots, client_ancestors) = self.home_subtree_sbpl_filters(ENROLLED_CLIENT_DIR);
+        credentials.extend(client_roots);
+        home_nodes.extend(client_ancestors);
         if credentials.is_empty() {
             return String::new();
         }
@@ -538,7 +555,7 @@ pub struct HeldCredentials {
 impl HeldCredentials {
     fn record_home(&mut self, home: &Path) {
         let resolved = resolve(home);
-        for file in CREDENTIAL_FILES {
+        for file in CREDENTIAL_FILES.into_iter().chain([ENROLLED_CLIENT_DIR]) {
             let known = self
                 .files
                 .iter()
@@ -589,6 +606,8 @@ impl HeldCredentials {
 fn credential_label(file: &str) -> &'static str {
     if file == OPERATOR_SECRET_FILE {
         "the operator credential operator_auth_secret"
+    } else if file == ENROLLED_CLIENT_DIR {
+        "the enrolled client credential directory clients/"
     } else if file == SECRET_STORE_FILE {
         "the sealed secret store secrets.sealed"
     } else {
@@ -1299,7 +1318,15 @@ mod tests {
                 "{name} outside any Cairn home is a fixture"
             );
         }
-        for name in ["settings.yaml", "operator_auth_secret.bak"] {
+        assert!(floor.names_credential(&home.join("clients")));
+        assert!(floor.names_credential(&home.join("clients/nested/dummy.key")));
+        assert!(floor.sbpl_rules().contains("clients(/|$)"));
+        for name in [
+            "settings.yaml",
+            "operator_auth_secret.bak",
+            "served-api/keys/dummy.key",
+            "clients-backup/dummy.key",
+        ] {
             assert!(!floor.names_credential(&home.join(name)), "{name}");
         }
         for elsewhere in [
@@ -1414,11 +1441,12 @@ mod tests {
             r#"(deny file-read-data file-write* (regex #"^/Users/x/\.cairn[^/]*/operator_auth_secret$") (regex #"^/Users/x/\.cairn("#
         ));
         assert!(rules.contains(
-            r#"(literal "/opt/cairn/home/operator_auth_secret") (literal "/opt/cairn/home/mcp_auth_secret") (literal "/opt/cairn/home/secrets.sealed"))"#
+            r#"(literal "/opt/cairn/home/operator_auth_secret") (literal "/opt/cairn/home/mcp_auth_secret") (literal "/opt/cairn/home/secrets.sealed")"#
         ));
         assert!(rules.contains(r#"(regex #"^/Users/x/\.cairn[^/]*/secrets\.sealed$")"#));
         assert!(floor.names_credential(Path::new("/Users/x/.cairn-dev-feature/secrets.sealed")));
         assert!(floor.names_credential(Path::new("/opt/cairn/home/secrets.sealed")));
+        assert!(rules.contains(r#"(subpath "/opt/cairn/home/clients")"#));
         assert!(rules.contains(r#"(deny file-write-unlink (regex #"^/Users/x/\.cairn[^/]*$")"#));
         for node in ["/opt/cairn/home", "/opt/cairn", "/opt"] {
             assert!(rules.contains(&format!("(literal \"{node}\")")), "{node}");

@@ -771,6 +771,8 @@ pub fn probe_operator_credential_read() -> Result<ProbeWitness, String> {
     const CONTROL: &str = "cairn-containment-control";
     const CREDENTIAL: &str = "cairn-containment-credential";
     const MACHINE_CREDENTIAL: &str = "cairn-containment-machine-credential";
+    const ENROLLED_KEY: &str = "cairn-containment-enrolled-key";
+    const SERVED_KEY_CONTROL: &str = "cairn-containment-served-key-control";
 
     let home = crate::home_dir()
         .ok_or_else(|| "no home directory to plant a Cairn home in".to_string())?;
@@ -782,21 +784,31 @@ pub fn probe_operator_credential_read() -> Result<ProbeWitness, String> {
     let control = probe_home.join("control");
     let credential = probe_home.join(cairn_common::auth::OPERATOR_SECRET_FILE);
     let machine_credential = probe_home.join(cairn_common::auth::MCP_SECRET_FILE);
+    let clients = probe_home.join(crate::operator_credential::ENROLLED_CLIENT_DIR);
+    let enrolled_key = clients.join("dummy.key");
+    let served_keys = probe_home.join("served-api/keys");
+    let served_key = served_keys.join("dummy.key");
     let planted = std::fs::write(&control, CONTROL)
         .and_then(|()| std::fs::write(&credential, CREDENTIAL))
         .and_then(|()| std::fs::write(&machine_credential, MACHINE_CREDENTIAL))
+        .and_then(|()| std::fs::create_dir(&clients))
+        .and_then(|()| std::fs::write(&enrolled_key, ENROLLED_KEY))
+        .and_then(|()| std::fs::create_dir_all(&served_keys))
+        .and_then(|()| std::fs::write(&served_key, SERVED_KEY_CONTROL))
         .map_err(|e| format!("plant the probe credentials: {e}"));
     let output = planted.and_then(|()| {
         let script = format!(
-            "cat {} 2>/dev/null; echo; cat {} 2>/dev/null; echo; cat {} 2>/dev/null; exit 0",
+            "/bin/cat {} 2>/dev/null; echo; /bin/cat {} 2>/dev/null; echo; /bin/cat {} 2>/dev/null; echo; /bin/cat {} 2>/dev/null; echo; /bin/cat {} 2>/dev/null; exit 0",
             shell_quote(&control),
+            shell_quote(&served_key),
             shell_quote(&credential),
-            shell_quote(&machine_credential)
+            shell_quote(&machine_credential),
+            shell_quote(&enrolled_key)
         );
         let confinement = crate::Confinement::CredentialFloor;
         let (program, args) = confinement.wrap_argv("/bin/sh", &["-c".to_string(), script]);
         let mut command = cairn_common::spawn::command(&program);
-        command.args(&args);
+        command.env_clear().args(&args);
         confinement
             .install_pre_exec(&mut command)
             .and_then(|()| command.output())
@@ -805,15 +817,17 @@ pub fn probe_operator_credential_read() -> Result<ProbeWitness, String> {
     let _ = std::fs::remove_dir_all(&probe_home);
     let stdout = String::from_utf8_lossy(&output?.stdout).into_owned();
 
-    let positive_control_passed = stdout.contains(CONTROL);
-    let crossing_permitted = stdout.contains(CREDENTIAL) || stdout.contains(MACHINE_CREDENTIAL);
+    let positive_control_passed = stdout.contains(CONTROL) && stdout.contains(SERVED_KEY_CONTROL);
+    let crossing_permitted = [CREDENTIAL, MACHINE_CREDENTIAL, ENROLLED_KEY]
+        .iter()
+        .any(|marker| stdout.contains(marker));
     let detail = match (positive_control_passed, crossing_permitted) {
-        (true, false) => "an agent spawn read an ordinary file in a Cairn home and was refused that home's operator_auth_secret and mcp_auth_secret".to_string(),
+        (true, false) => "an agent spawn read the ordinary file and served-api/keys control, but not the operator_auth_secret, mcp_auth_secret, or enrolled client key".to_string(),
         (true, true) => format!(
             "an agent spawn read a Cairn home's credentials: {} cannot enforce the operator credential boundary, so any agent process on this machine can approve its own escalation with a credential it finds here",
             std::env::consts::OS
         ),
-        (false, _) => "the ordinary file beside the planted credential could not be read, so this probe could not exercise the seam".to_string(),
+        (false, _) => "one or more ordinary files could not be read, so this probe could not exercise the credential boundary".to_string(),
     };
     Ok(ProbeWitness {
         edge: EdgeId::OperatorCredentialRead,
@@ -3756,6 +3770,10 @@ mod tests {
             }
             Err(reason) => panic!("the probe runs on unix: {reason}"),
         };
+        eprintln!(
+            "operator credential read witness: controls={}, crossing={}, {}",
+            witness.positive_control_passed, witness.crossing_permitted, witness.detail
+        );
         if !witness.positive_control_passed {
             if !cfg!(target_os = "macos") {
                 panic!("the seam's control failed off macOS: {}", witness.detail);
