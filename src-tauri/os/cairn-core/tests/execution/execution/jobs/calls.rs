@@ -433,6 +433,7 @@ mod restart_call_tests {
     #[tokio::test]
     async fn a_waiting_call_row_is_cover_and_an_active_one_without_a_process_is_reaped_and_released(
     ) {
+        use cairn_core::workflow_journal::{self, CallLink, JournalStatus};
         let (orch, db) = orch_with_db().await;
         seed_call_project(&db).await;
         seed_call_admission(&db, "call-queued", "starting", "queued", None, 1).await;
@@ -463,6 +464,17 @@ mod restart_call_tests {
             4,
         )
         .await;
+        workflow_journal::store_call_link(
+            &db,
+            "call-active",
+            &CallLink {
+                workflow_run_id: "wf-run".into(),
+                ordinal: 0,
+                prompt_hash: workflow_journal::hash_prompt("do the thing"),
+            },
+        )
+        .await
+        .unwrap();
         // WHY: Isolate this lane so closing its lease cannot spawn a real CLI from the test.
         db.execute(
             "UPDATE runtime_admission_requests SET resource_lane='isolated' WHERE request_id='call-admission:call-active'",
@@ -485,6 +497,15 @@ mod restart_call_tests {
         );
         assert_eq!(admission_state(&db, "call-active").await, "released");
         assert_eq!(admission_state(&db, "call-queued").await, "queued");
+        let entry = workflow_journal::get_entry(&db, "wf-run", 0)
+            .await
+            .unwrap()
+            .expect("the periodic sweep must journal the vanished workflow call");
+        assert_eq!(entry.status, JournalStatus::Failure);
+        assert!(workflow_journal::load_call_link(&db, "call-active")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use cairn_db::turso::params;
 
+use crate::models::RunStatus;
 use crate::orchestrator::Orchestrator;
 use crate::runs::ownership::run_began_at;
 use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
@@ -42,6 +43,15 @@ pub fn reap_stale_runs_for_job_reading_claims(
     job_id: &str,
     read_claims: impl FnOnce(&Orchestrator) -> Result<HashSet<String>, String>,
 ) -> usize {
+    settle_stale_runs_for_job(orch, db, job_id, read_claims).len()
+}
+
+fn settle_stale_runs_for_job(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+    read_claims: impl FnOnce(&Orchestrator) -> Result<HashSet<String>, String>,
+) -> Vec<String> {
     let now = chrono::Utc::now().timestamp();
     let candidates = match run_db_blocking({
         let db = db.clone();
@@ -51,11 +61,11 @@ pub fn reap_stale_runs_for_job_reading_claims(
         Ok(candidates) => candidates,
         Err(error) => {
             log::warn!("stale-run reaper: could not read runs for job {job_id}: {error}");
-            return 0;
+            return Vec::new();
         }
     };
     if candidates.is_empty() {
-        return 0;
+        return Vec::new();
     }
 
     let claimed_launch = orch.claimed_launch_run(job_id);
@@ -64,7 +74,7 @@ pub fn reap_stale_runs_for_job_reading_claims(
         .filter(|candidate| is_stale(orch, claimed_launch.as_deref(), candidate, now))
         .collect();
     if survivors.is_empty() {
-        return 0;
+        return Vec::new();
     }
 
     // WHY: Enqueue commits the row before dropping the in-memory claim, so read rows
@@ -75,7 +85,7 @@ pub fn reap_stale_runs_for_job_reading_claims(
         Err(error) => {
             // WHY: Without admission evidence, a queued launch is indistinguishable from a dead one.
             log::warn!("stale-run reaper: could not read admission claims: {error}");
-            return 0;
+            return Vec::new();
         }
     };
     let claimed_launch = orch.claimed_launch_run(job_id);
@@ -88,7 +98,7 @@ pub fn reap_stale_runs_for_job_reading_claims(
         .map(|candidate| candidate.run_id)
         .collect();
     if stale.is_empty() {
-        return 0;
+        return Vec::new();
     }
 
     let settled = match run_db_blocking({
@@ -124,7 +134,7 @@ pub fn reap_stale_runs_for_job_reading_claims(
         Ok(settled) => settled,
         Err(error) => {
             log::warn!("stale-run reaper: could not settle runs for job {job_id}: {error}");
-            return 0;
+            return Vec::new();
         }
     };
 
@@ -148,7 +158,7 @@ pub fn reap_stale_runs_for_job_reading_claims(
         }
     }
     emit_settled(orch, db, &settled);
-    settled.len()
+    settled.into_iter().map(|(run_id, _)| run_id).collect()
 }
 
 // WHY: The unattended sweep must not diagnose replicated team runs owned by another host.
@@ -176,17 +186,37 @@ pub fn reap_stale_runs(orch: &Orchestrator) -> usize {
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => continue,
             };
-            reap_stale_runs_for_job(orch, &db, &job_id)
+            settle_stale_runs_for_job(orch, &db, &job_id, read_pending_launch_claims)
         };
-        // WHY: Re-derive outside the non-reentrant launch lock because advancement can launch.
-        if settled_for_job > 0 {
+        // WHY: Finalization reacquires the launch lock, and advancement can launch.
+        for run_id in &settled_for_job {
+            finalize_reaped_workflow_call(orch, &db, run_id);
+        }
+        if !settled_for_job.is_empty() {
             if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id) {
                 log::warn!("stale-run reaper: could not re-derive job {job_id}: {error}");
             }
         }
-        settled += settled_for_job;
+        settled += settled_for_job.len();
     }
     settled
+}
+
+fn finalize_reaped_workflow_call(orch: &Orchestrator, db: &Arc<LocalDb>, run_id: &str) {
+    let link = run_db_blocking({
+        let db = db.clone();
+        let run_id = run_id.to_string();
+        move || async move { crate::workflow_journal::load_call_link(&db, &run_id).await }
+    });
+    match link {
+        Ok(Some(_)) => {
+            crate::orchestrator::lifecycle::finalize_run(orch, run_id, RunStatus::Crashed);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            log::warn!("stale-run reaper: could not read workflow link for run {run_id}: {error}");
+        }
+    }
 }
 
 // WHY: Uncertain evidence delays cleanup; a false positive permanently invents a crash.
