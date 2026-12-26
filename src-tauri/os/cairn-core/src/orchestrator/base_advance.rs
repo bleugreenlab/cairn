@@ -524,6 +524,15 @@ impl Publisher<'_> {
         let head = state.bookmark.ok_or_else(|| {
             format!("`{branch}` was not published: the store has no bookmark of that name")
         })?;
+        if state.origin.as_deref() != Some(head.as_str())
+            && cairn_core_base::jj::declared_origin_authority(self.store).contains(branch)
+        {
+            return Err(format!(
+                "`{branch}` was not published: origin is authoritative at {}, not the local store bookmark at {head}",
+                state.origin.as_deref().unwrap_or("<absent>")
+            )
+            .into());
+        }
         crate::merge_requests::queries::synchronize_accepted_branch_head(
             self.orch,
             &self.owner.db,

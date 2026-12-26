@@ -403,7 +403,7 @@ pub async fn open_pr_for_job(
     if let Some(pr_number) = github.as_ref().map(|(_, number)| *number) {
         let reconciled = reconcile_github_pr_base(
             || merge_request_target(db, &canonical_id),
-            |base| edit_github_pr_base(orch, vcs.clone(), pr_number, base),
+            |base| edit_github_pr_base(orch, db, project_id, vcs.clone(), pr_number, base),
             &effective_base.branch,
         )
         .await;
@@ -481,7 +481,7 @@ async fn open_or_update_github_pr(
     log::info!("Creating PR for branch {}", branch_name);
     let pushed = vcs.publish(orch).await?;
     if let Some(base) = base_branch {
-        ensure_base_branch_on_origin(orch, vcs, base).await?;
+        ensure_base_branch_on_origin(orch, db, &identity.project, vcs, base).await?;
     }
     let checkout = vcs.gh_cwd.clone();
     let branch_name = branch_name.to_string();
@@ -665,11 +665,13 @@ async fn merge_request_target(db: &LocalDb, mr_id: &str) -> Result<String, Strin
 
 async fn edit_github_pr_base(
     orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
     vcs: PrVcs,
     pr_number: i32,
     base: String,
 ) -> Result<(), String> {
-    ensure_base_branch_on_origin(orch, &vcs, &base).await?;
+    ensure_base_branch_on_origin(orch, db, project_id, &vcs, &base).await?;
     tokio::task::spawn_blocking(move || {
         let output = OriginRepo::of_checkout(&vcs.gh_cwd)?
             .pr_edit_base(&vcs.gh_cwd, i64::from(pr_number), &base)
@@ -690,29 +692,23 @@ async fn edit_github_pr_base(
 
 async fn ensure_base_branch_on_origin(
     orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
     vcs: &PrVcs,
     base_branch: &str,
 ) -> Result<(), String> {
     refuse_upstream_base(base_branch)?;
-    let (probe, base) = (vcs.clone(), base_branch.to_string());
-    let needed = tokio::task::spawn_blocking(move || base_needs_publication(&probe, &base))
-        .await
-        .map_err(|error| format!("pull request base check failed: {error}"))??;
-    if !needed {
+    let default = project_default_branch(db, &vcs.config_dir, project_id).await?;
+    if base_branch == default || base_branch == "HEAD" || base_branch.starts_with("origin/") {
         return Ok(());
     }
     let store = cairn_core_base::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
-    if !cairn_core_base::jj::is_jj_dir(&store) {
-        return Ok(());
-    }
-    let unknown = |error: String| {
-        format!("could not tell whether PR base `{base_branch}` needs publishing: {error}")
-    };
-    let pinned = vcs.jj.pin_settled_read(&store).map_err(unknown)?;
-    if cairn_core_base::jj::bookmark_commit_checked(&pinned, &store, base_branch)
-        .map_err(unknown)?
-        .is_none()
-    {
+    let read_store = store.clone();
+    let base = base_branch.to_owned();
+    let needed = tokio::task::spawn_blocking(move || base_needs_publication(&read_store, &base))
+        .await
+        .map_err(|error| format!("pull request base check failed: {error}"))??;
+    if !needed {
         return Ok(());
     }
     cairn_core::internal::orchestrator::base_advance::publish_managed_branch_from_host(
@@ -734,30 +730,27 @@ fn refuse_upstream_base(base_branch: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn base_needs_publication(vcs: &PrVcs, base_branch: &str) -> Result<bool, String> {
-    refuse_upstream_base(base_branch)?;
-    let gh_cwd = vcs.gh_cwd.as_path();
-    if base_branch == "HEAD" || base_branch.starts_with("origin/") {
+fn base_needs_publication(store: &Path, branch: &str) -> Result<bool, String> {
+    if !cairn_core_base::jj::is_jj_dir(store) {
         return Ok(false);
     }
-
-    let default_branch = cairn_core::internal::env::git()
-        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .current_dir(gh_cwd)
-        .output()
-        .ok()
-        .and_then(|output| {
-            output.status.success().then(|| {
-                String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .strip_prefix("origin/")
-                    .unwrap_or("")
-                    .to_string()
-            })
-        })
-        .filter(|branch| !branch.is_empty())
-        .unwrap_or_else(|| "main".to_string());
-    Ok(base_branch != default_branch)
+    let needed = || {
+        let state = cairn_core_base::jj::read_local_branch_state(store, branch)?;
+        let Some(local) = state.bookmark else {
+            return Ok(false);
+        };
+        let Some(origin) = state.origin else {
+            return Ok(true);
+        };
+        if local == origin {
+            return Ok(false);
+        }
+        let git = cairn_core_base::jj::StoreGit::of(store)?;
+        Ok(!git.is_ancestor(&local, &origin)?)
+    };
+    needed().map_err(|error: String| {
+        format!("could not prepare PR base `{branch}` for publication: {error}")
+    })
 }
 
 pub async fn pr_publish_input_revision(
@@ -1790,16 +1783,287 @@ mod tests {
         &source[start..end]
     }
 
-    #[test]
-    fn the_pull_request_base_is_published_through_the_managed_funnel() {
-        let source = include_str!("action_node.rs");
-        let body = production_fn(source, "ensure_base_branch_on_origin");
-        assert!(body.contains("publish_managed_branch_from_host("), "{body}");
-        assert!(body.contains(".pin_settled_read(&store)"), "{body}");
-        assert!(
-            body.find("bookmark_commit_checked(&pinned")
-                < body.find("publish_managed_branch_from_host("),
-            "{body}"
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(jj)]
+    async fn github_pr_creation_and_retargeting_publish_only_bases_origin_lacks() {
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::jj::{
+            self,
+            tests::{git, git_stdout, init_project, jj_bin},
+        };
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::SearchIndex;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        let Some(bin) = jj_bin() else {
+            eprintln!("skipping PR base publication test: no jj");
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        let origin = temp.path().join("github.com/example/project.git");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "--bare", "-b", "main"]);
+        init_project(&checkout);
+        let old = git_stdout(&checkout, &["rev-parse", "HEAD"]);
+        git(&checkout, &["branch", "release/x"]);
+        git(
+            &checkout,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&checkout, &["push", "origin", "main", "release/x"]);
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let jj = jj::environment(&bin, &home);
+        let store = jj::project_store_dir(&home, &checkout);
+        jj::ensure_project_store(&jj, &store, &checkout).unwrap();
+        for branch in ["main", "release/x"] {
+            jj::declare_origin_authority(&store, branch).unwrap();
+        }
+
+        git(&checkout, &["switch", "-c", "origin-advance"]);
+        git(
+            &checkout,
+            &["commit", "--allow-empty", "-m", "advance both remote bases"],
+        );
+        let advanced = git_stdout(&checkout, &["rev-parse", "HEAD"]);
+        git(
+            &checkout,
+            &["push", "origin", "HEAD:main", "HEAD:release/x"],
+        );
+        for branch in ["main", "release/x"] {
+            jj::import_git_with_remote_authority(&jj, &store, branch).unwrap();
+            let state = jj::read_local_branch_state(&store, branch).unwrap();
+            assert_eq!(state.bookmark.as_deref(), Some(old.as_str()), "{branch}");
+            assert_eq!(state.origin.as_deref(), Some(advanced.as_str()), "{branch}");
+        }
+
+        let source = "agent/example-1-builder";
+        git(&checkout, &["switch", "-c", source, &old]);
+        git(&checkout, &["commit", "--allow-empty", "-m", "PR head"]);
+        let source_head = git_stdout(&checkout, &["rev-parse", "HEAD"]);
+        git(&checkout, &["push", "origin", source]);
+        jj::import_git(&jj, &store).unwrap();
+
+        let db = Arc::new(test_db().await);
+        let repo = checkout.to_str().unwrap().replace('\'', "''");
+        db.execute_script(format!(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+             VALUES ('p-release', 'default', 'Project', 'example', '{repo}', 'release/x', 1, 1);"
+        ))
+        .await
+        .unwrap();
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(
+                db.clone(),
+                Arc::new(SearchIndex::open_or_create(home.join("search")).unwrap()),
+            )),
+            Arc::new(TestServicesBuilder::new().build()),
+            home,
+            cairn_core::surface_testing::surface_ports(),
+        )
+        .fixture_compute_budgets()
+        .jj_binary_path(bin)
+        .build();
+        let vcs = PrVcs::resolve(&orch, checkout.to_str().unwrap(), source);
+        let identity = PublicationIdentity {
+            job: "source-job".into(),
+            project: "p-release".into(),
+            issue: None,
+            branch: source.into(),
+        };
+
+        let forge = temp.path().join("gh");
+        std::fs::write(
+            &forge,
+            r#"#!/bin/sh
+set -eu
+operation=$2
+if [ -f fail-first-create ] && [ "$operation" = create ]; then
+    rm fail-first-create
+    printf 'temporary forge failure\n' >&2
+    exit 1
+fi
+while [ "$1" != "--base" ]; do shift; done
+base=$2
+tip=$(git --git-dir="$(git remote get-url origin)" rev-parse "refs/heads/$base")
+printf '%s %s %s\n' "$operation" "$base" "$tip" >> forge.log
+printf 'https://github.com/example/project/pull/1\n'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&forge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _forge = cairn_core::github::cli::testing::serve_origin(&checkout, forge);
+
+        let open = async |base: &str| {
+            let (url, _) = open_or_update_github_pr(
+                &orch,
+                &vcs,
+                source,
+                Some(base),
+                "Example",
+                None,
+                None,
+                &db,
+                &identity,
+            )
+            .await
+            .unwrap();
+            assert_eq!(url, "https://github.com/example/project/pull/1");
+        };
+        git(
+            &checkout,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        std::fs::write(checkout.join("fail-first-create"), "").unwrap();
+        let error = open_or_update_github_pr(
+            &orch,
+            &vcs,
+            source,
+            Some("release/x"),
+            "Example",
+            None,
+            None,
+            &db,
+            &identity,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("temporary forge failure"), "{error}");
+        open("release/x").await;
+        edit_github_pr_base(&orch, &db, "p-release", vcs.clone(), 1, "release/x".into())
+            .await
+            .unwrap();
+        open("main").await;
+        git(
+            &checkout,
+            &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+        );
+        open("release/x").await;
+        edit_github_pr_base(&orch, &db, "p-release", vcs.clone(), 1, "release/x".into())
+            .await
+            .unwrap();
+
+        let error =
+            cairn_core::internal::orchestrator::base_advance::publish_managed_branch_from_host(
+                &orch,
+                &store,
+                "release/x",
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("origin is authoritative"), "{error}");
+        assert!(error.contains(&old) && error.contains(&advanced), "{error}");
+        for branch in ["main", "release/x"] {
+            assert_eq!(git_stdout(&checkout, &["rev-parse", branch]), old);
+            assert_eq!(git_stdout(&origin, &["rev-parse", branch]), advanced);
+            let state = jj::read_local_branch_state(&store, branch).unwrap();
+            assert_eq!(state.bookmark.as_deref(), Some(old.as_str()));
+            assert_eq!(state.origin.as_deref(), Some(advanced.as_str()));
+        }
+
+        let parent = "agent/example-parent";
+        let workspace = temp.path().join("parent");
+        jj::add_workspace(&jj, &store, &workspace, parent, "release/x", None).unwrap();
+        let seal_parent = |file: &str| {
+            std::fs::write(workspace.join(file), file).unwrap();
+            jj::seal(&jj, &workspace, file, None).unwrap();
+            jj::read_local_branch_state(&store, parent)
+                .unwrap()
+                .bookmark
+                .unwrap()
+        };
+        let parent_first = seal_parent("first");
+        assert!(jj::read_local_branch_state(&store, parent)
+            .unwrap()
+            .origin
+            .is_none());
+        open(parent).await;
+        let parent_second = seal_parent("second");
+        assert_ne!(parent_first, parent_second);
+        edit_github_pr_base(&orch, &db, "p-release", vcs.clone(), 1, parent.into())
+            .await
+            .unwrap();
+
+        db.execute_script(format!(
+            "INSERT INTO jobs (id, project_id, status, branch, base_branch, created_at, updated_at)
+             VALUES ('parent-job', 'p-release', 'running', '{parent}', 'release/x', 1, 1);"
+        ))
+        .await
+        .unwrap();
+        git(&checkout, &["switch", "-c", "further-advance", &advanced]);
+        git(
+            &checkout,
+            &["commit", "--allow-empty", "-m", "base advances again"],
+        );
+        let further = git_stdout(&checkout, &["rev-parse", "HEAD"]);
+        jj::import_git(&jj, &store).unwrap();
+        jj.run(
+            &store,
+            &[
+                "rebase",
+                "-s",
+                &parent_first,
+                "-d",
+                &further,
+                "--ignore-working-copy",
+            ],
+            "replay the published parent",
+        )
+        .unwrap();
+        let replayed = jj::read_local_branch_state(&store, parent).unwrap();
+        let replayed_tip = replayed.bookmark.unwrap();
+        assert_eq!(replayed.origin.as_deref(), Some(parent_second.as_str()));
+        let store_git = jj::StoreGit::of(&store).unwrap();
+        assert!(!store_git
+            .is_ancestor(&parent_second, &replayed_tip)
+            .unwrap());
+        assert!(!store_git
+            .is_ancestor(&replayed_tip, &parent_second)
+            .unwrap());
+        edit_github_pr_base(&orch, &db, "p-release", vcs.clone(), 1, parent.into())
+            .await
+            .unwrap();
+
+        jj.run(
+            &store,
+            &[
+                "bookmark",
+                "set",
+                parent,
+                "-r",
+                &source_head,
+                "--allow-backwards",
+            ],
+            "make the parent diverge",
+        )
+        .unwrap();
+        let error = edit_github_pr_base(&orch, &db, "p-release", vcs, 1, parent.into())
+            .await
+            .unwrap_err();
+        assert!(error.contains("origin has unaccounted commits"), "{error}");
+        assert_eq!(git_stdout(&origin, &["rev-parse", parent]), replayed_tip);
+
+        let calls = std::fs::read_to_string(checkout.join("forge.log")).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [
+                format!("create release/x {advanced}"),
+                format!("edit release/x {advanced}"),
+                format!("create main {advanced}"),
+                format!("create release/x {advanced}"),
+                format!("edit release/x {advanced}"),
+                format!("create {parent} {parent_first}"),
+                format!("edit {parent} {parent_second}"),
+                format!("edit {parent} {replayed_tip}"),
+            ]
         );
     }
 

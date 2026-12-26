@@ -2040,9 +2040,9 @@ fn check_preconditions(
             continue;
         };
         let expected = local_commit.map_or(new, String::as_str);
-        let targets = if matches!(local, LocalExpectation::At(_))
-            && super::env::declared_origin_authority(store).contains(&update.branch)
-        {
+        let origin_authoritative = matches!(local, LocalExpectation::At(_))
+            && super::env::declared_origin_authority(store).contains(&update.branch);
+        let targets = if origin_authoritative {
             crate::recorded_origin_bookmark(store, &update.branch)?
                 .0
                 .into_iter()
@@ -2061,11 +2061,17 @@ fn check_preconditions(
                     "the store bookmark `{}` is {found}, not the {new} to publish",
                     update.branch
                 ),
-                LocalExpectation::At(_) => format!(
-                    "the store bookmark `{}` is {found}, not the {expected} this publication was \
-                     prepared from",
-                    update.branch
-                ),
+                LocalExpectation::At(_) => {
+                    let source = if origin_authoritative {
+                        "the recorded origin bookmark"
+                    } else {
+                        "the store bookmark"
+                    };
+                    format!(
+                        "{source} `{}` is {found}, not the {expected} this publication was prepared from",
+                        update.branch
+                    )
+                }
             });
         }
         run_git(
