@@ -10,7 +10,7 @@ use serde_json::Value;
 const CONTRACT_FIXTURE: &str =
     include_str!("../../../../fixtures/approvals/phone-contract-v1.json");
 const RUNNER_ROUTES_FIXTURE: &str =
-    include_str!("../../../../fixtures/approvals/runner-routes-v1.json");
+    include_str!("../../../../fixtures/approvals/runner-routes-v2.json");
 
 fn fixture() -> Value {
     serde_json::from_str(CONTRACT_FIXTURE).expect("contract fixture is valid JSON")

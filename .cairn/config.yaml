@@ -608,6 +608,7 @@ checks:
     - api/src/lib/approvals-display-ranges.ts
     - api/src/lib/app-attest.ts
     - api/src/lib/app-attest-root.ts
+    - api/src/lib/compact-jws.ts
     - api/src/lib/jwt.ts
     - api/src/lib/jwt-issuer.ts
     - api/src/lib/org-claims.ts
@@ -1519,7 +1520,7 @@ checks:
     - .cairn/services/echo/**
     - .cairn/services/judge/**
     - fixtures/approvals/phone-contract-v1.json
-    - fixtures/approvals/runner-routes-v1.json
+    - fixtures/approvals/runner-routes-v2.json
     - fixtures/pq/**
     - fixtures/executor-protocol-ledger-cases.json
     - fixtures/executor-protocol-peers/**
@@ -2121,7 +2122,7 @@ extraInputs:
   - packages/ui/src/actions/definitions.ts
   - packages/ui/src/actions/types.ts
   # Approvals tests share the runner-route contract with the phone.
-  - fixtures/approvals/runner-routes-v1.json
+  - fixtures/approvals/runner-routes-v2.json
   # The iOS wire generator example embeds the companion protocol it renders.
   - src-tauri/os/cairn-common/src/companion_protocol.rs
   # orchestrator/build_services.rs ships and installs the cache wrapper.
@@ -2170,7 +2171,7 @@ extraInputs:
   # pq/ is held to the shared post-quantum known-answer and interop vectors.
   - fixtures/pq/**
   - fixtures/approvals/phone-contract-v1.json
-  - fixtures/approvals/runner-routes-v1.json
+  - fixtures/approvals/runner-routes-v2.json
   - fixtures/executor-protocol-ledger-cases.json
   - fixtures/executor-protocol-peers/**
   # The run grammar reads the run-admission item every SDK sends.

@@ -5,6 +5,7 @@ use cairn_common::approvals::{
     ApprovalChallenge, ApprovalOutcome, BaseMergeIntentV2, ServiceApprovalAssertion,
 };
 use cairn_common::identity::ProofAlgorithm;
+use cairn_common::pq::jws::{KeySet, Purpose};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 
@@ -242,14 +243,14 @@ fn decode<T: serde::de::DeserializeOwned>(
 }
 
 #[derive(Debug, Default)]
-pub struct ApprovalKeys(Mutex<HashMap<String, Vec<String>>>);
+pub struct ApprovalKeys(Mutex<HashMap<String, KeySet>>);
 
 impl ApprovalKeys {
-    fn get(&self, base: &str) -> Option<Vec<String>> {
+    fn get(&self, base: &str) -> Option<KeySet> {
         self.0.lock().ok().and_then(|keys| keys.get(base).cloned())
     }
 
-    fn insert(&self, base: String, keys: Vec<String>) {
+    fn insert(&self, base: String, keys: KeySet) {
         if let Ok(mut cache) = self.0.lock() {
             cache.insert(base, keys);
         }
@@ -481,7 +482,7 @@ impl<'a> ApprovalsClient<'a> {
         decode::<EnrollmentsDto>("the enrollment list", &response).map(|dto| dto.enrollments)
     }
 
-    pub async fn jwks(&self) -> Result<Vec<String>, ApprovalsError> {
+    pub async fn jwks(&self) -> Result<KeySet, ApprovalsError> {
         let response = self
             .http
             .get(&self.api.jwks_url(), HeaderMap::new())
@@ -493,29 +494,8 @@ impl<'a> ApprovalsClient<'a> {
                 response.status
             )));
         }
-        #[derive(Deserialize)]
-        struct Jwks {
-            keys: Vec<Jwk>,
-        }
-        #[derive(Deserialize)]
-        struct Jwk {
-            kty: String,
-            crv: Option<String>,
-            x: Option<String>,
-        }
-        let jwks: Jwks = decode("the key set", &response)?;
-        let keys: Vec<String> = jwks
-            .keys
-            .into_iter()
-            .filter(|key| key.kty == "OKP" && key.crv.as_deref() == Some("Ed25519"))
-            .filter_map(|key| key.x)
-            .collect();
-        if keys.is_empty() {
-            return Err(ApprovalsError::Unreachable(
-                "the key set holds no Ed25519 key".to_string(),
-            ));
-        }
-        Ok(keys)
+        KeySet::network_approval_jwks(&response.body)
+            .map_err(|error| ApprovalsError::Unreachable(format!("invalid approval JWKS: {error}")))
     }
 
     pub async fn verify_assertion(
@@ -602,37 +582,19 @@ const ASSERTION_PROOF_ALGORITHM: ProofAlgorithm = ProofAlgorithm::Ed25519;
 
 pub fn verify_service_assertion(
     token: &str,
-    keys: &[String],
+    keys: &KeySet,
     expected: &AssertionExpectation<'_>,
     now: i64,
 ) -> Result<ServiceApprovalAssertion, AssertionRejection> {
-    use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
     let invalid = |detail: &str| AssertionRejection::InvalidSignature(detail.to_string());
-    let header = decode_header(token).map_err(|_| invalid("the assertion is not a JWT"))?;
-    if header.alg != Algorithm::EdDSA {
-        return Err(invalid("the assertion is not signed with EdDSA"));
-    }
-    if header.typ.as_deref() != Some(ASSERTION_TYP) {
+    let verified = keys
+        .verify(token, Purpose::Approval)
+        .map_err(|error| AssertionRejection::InvalidSignature(error.to_string()))?;
+    if verified.typ.as_deref() != Some(ASSERTION_TYP) {
         return Err(invalid("the assertion is not a cairn-approval+jwt"));
     }
-    let mut validation = Validation::new(Algorithm::EdDSA);
-    // WHY: the assertion has no expiry: it is attribution evidence the claim spends once.
-    // Issue time, issuer and audience are judged below so each failure is named rather than
-    // folded into one.
-    validation.validate_exp = false;
-    validation.validate_nbf = false;
-    validation.validate_aud = false;
-    validation.required_spec_claims.clear();
-    // WHY: the signature first, over claims of any shape, so a strict decoding failure is
-    // never mistaken for a forgery.
-    let verified = keys
-        .iter()
-        .filter_map(|x| DecodingKey::from_ed_components(x).ok())
-        .find_map(|key| decode::<serde_json::Value>(token, &key, &validation).ok())
-        .map(|data| data.claims)
-        .ok_or_else(|| invalid("the assertion's signature does not verify"))?;
     let claims: ServiceApprovalAssertion =
-        serde_json::from_value(verified).map_err(claims_rejected)?;
+        serde_json::from_slice(&verified.payload).map_err(claims_rejected)?;
     if claims.iat > now + 60 {
         return Err(invalid("the assertion claims to be issued in the future"));
     }

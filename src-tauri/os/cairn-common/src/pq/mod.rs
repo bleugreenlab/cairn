@@ -1,4 +1,6 @@
 #[cfg(any(test, feature = "pq-sig"))]
+pub mod jws;
+#[cfg(any(test, feature = "pq-sig"))]
 pub mod keyset;
 #[cfg(any(test, feature = "pq-sig"))]
 pub mod release_keys;

@@ -5,7 +5,7 @@ use cairn_core_base::services::{HttpClient, HttpResponse};
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock, Mutex};
 
-const FIXTURE: &str = include_str!("../../../../../fixtures/approvals/runner-routes-v1.json");
+const FIXTURE: &str = include_str!("../../../../../fixtures/approvals/runner-routes-v2.json");
 const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 static ENROLLMENT: LazyLock<String> = LazyLock::new(|| {
     fixture()["assertion"]["expected"]["enrollmentId"]

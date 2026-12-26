@@ -1,14 +1,14 @@
 use cairn_common::approvals::{ApprovalOutcome, BaseMergeIntentV2, ServiceApprovalAssertion};
 use cairn_common::identity::ProofAlgorithm;
+use cairn_common::pq::jws::KeySet;
+use cairn_common::pq::sig::{SigAlg, SigningKey};
 use cairn_core::approvals_client::*;
 use cairn_core_base::api::{ApiConfig, RunnerCredential};
 use cairn_core_base::services::testing::MockHttpClient;
 use cairn_core_base::services::HttpResponse;
-use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use std::sync::Arc;
 
-const FIXTURE: &str = include_str!("../../../../../../fixtures/approvals/runner-routes-v1.json");
-
+const FIXTURE: &str = include_str!("../../../../../../fixtures/approvals/runner-routes-v2.json");
 const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 
 fn fixture() -> serde_json::Value {
@@ -32,11 +32,8 @@ fn respond(status: u16, body: &serde_json::Value) -> HttpResponse {
     HttpResponse::new(status, body.to_string().into_bytes())
 }
 
-fn keys() -> Vec<String> {
-    vec![fixture()["assertion"]["jwks"]["keys"][0]["x"]
-        .as_str()
-        .unwrap()
-        .to_string()]
+fn keys() -> KeySet {
+    KeySet::network_approval_jwks(fixture()["assertion"]["jwks"].to_string().as_bytes()).unwrap()
 }
 
 fn digest() -> [u8; 32] {
@@ -65,7 +62,7 @@ fn verify_at(fixture: &serde_json::Value) -> i64 {
         .unwrap()
 }
 
-fn resign(edit: impl FnOnce(&mut serde_json::Value), header: Header) -> String {
+fn resign(edit: impl FnOnce(&mut serde_json::Value), header: serde_json::Value) -> String {
     use base64::Engine as _;
     let jwt = fixture()["assertion"]["jwt"].as_str().unwrap().to_string();
     let payload = jwt.split('.').nth(1).unwrap();
@@ -76,9 +73,15 @@ fn resign(edit: impl FnOnce(&mut serde_json::Value), header: Header) -> String {
     )
     .unwrap();
     edit(&mut claims);
-    let mut der = hex_bytes("302e020100300506032b657004220420");
-    der.extend(hex_bytes(SEED));
-    encode(&header, &claims, &EncodingKey::from_ed_der(&der)).unwrap()
+    let key = SigningKey::from_seed(SigAlg::Ed25519, &hex_bytes(SEED)).unwrap();
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&header).unwrap());
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&claims).unwrap());
+    let input = format!("{header}.{payload}");
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(key.sign(input.as_bytes()).unwrap());
+    format!("{input}.{signature}")
 }
 
 fn hex_bytes(value: &str) -> Vec<u8> {
@@ -88,11 +91,35 @@ fn hex_bytes(value: &str) -> Vec<u8> {
         .collect()
 }
 
-fn approval_header() -> Header {
-    Header {
-        typ: Some(ASSERTION_TYP.to_string()),
-        ..Header::new(Algorithm::EdDSA)
+fn approval_header() -> serde_json::Value {
+    serde_json::json!({"alg": "EdDSA", "typ": ASSERTION_TYP})
+}
+
+#[tokio::test]
+async fn network_jwks_keeps_legacy_and_purpose_bound_approvals_working() {
+    let fixture = fixture();
+    let mut mixed = fixture["assertion"]["jwks"].clone();
+    mixed["keys"].as_array_mut().unwrap().insert(
+        0,
+        serde_json::json!({"kty": "EC", "crv": "P-256", "kid": "unrelated"}),
+    );
+    let api = api();
+    let http = MockHttpClient::new().respond_to(&api.jwks_url(), respond(200, &mixed));
+    let client = ApprovalsClient::new(&http, Arc::default(), api, credential());
+    let digest = digest();
+    let expected = expectation(&fixture, &digest);
+    let now = verify_at(&fixture);
+    for sample in ["legacyJwt", "jwt"] {
+        client
+            .verify_assertion(
+                fixture["assertion"][sample].as_str().unwrap(),
+                &expected,
+                now,
+            )
+            .await
+            .unwrap();
     }
+    assert_eq!(http.requests().len(), 1);
 }
 
 #[test]
@@ -281,19 +308,14 @@ fn every_mismatch_is_rejected_under_its_journal_state() {
     forged.push(if last == 'A' { 'B' } else { 'A' });
     check(&forged, ApprovalOutcome::InvalidSignature);
     check(
-        &resign(|_| {}, Header::new(Algorithm::EdDSA)),
+        &resign(|_| {}, serde_json::json!({"alg": "EdDSA", "typ": "JWT"})),
         ApprovalOutcome::InvalidSignature,
     );
-    let hs = encode(
-        &Header {
-            typ: Some(ASSERTION_TYP.to_string()),
-            ..Header::new(Algorithm::HS256)
-        },
-        &serde_json::json!({}),
-        &EncodingKey::from_secret(b"secret"),
-    )
-    .unwrap();
-    check(&hs, ApprovalOutcome::InvalidSignature);
+    let unsupported = resign(
+        |_| {},
+        serde_json::json!({"alg": "ML-DSA-65-Ed25519", "typ": ASSERTION_TYP}),
+    );
+    check(&unsupported, ApprovalOutcome::InvalidSignature);
     let claims_rejected = |token: String| {
         let rejection = verify_service_assertion(&token, &keys(), &expect, now).unwrap_err();
         assert_eq!(
