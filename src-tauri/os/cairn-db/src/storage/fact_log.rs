@@ -1,5 +1,5 @@
 use super::{DbError, DbResult, LocalDb, RowExt};
-use crate::turso::params;
+use crate::turso::{params, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogDedupe {
@@ -275,28 +275,81 @@ pub struct FactFilter {
     pub offset: i64,
 }
 
-pub async fn list_facts(db: &LocalDb, filter: FactFilter) -> DbResult<Vec<FactRow>> {
-    let (project, scoped) = match filter.scope {
-        FactScope::Project(project) => (Some(project), 1_i64),
-        FactScope::Workspace => (None, 0_i64),
+fn list_facts_query(filter: FactFilter, seek_time_window: bool) -> (String, Vec<Value>) {
+    let project_scoped = matches!(filter.scope, FactScope::Project(_));
+    let index = match (project_scoped, filter.source.is_some(), seek_time_window) {
+        (_, _, true) => " INDEXED BY idx_fact_log_source_expiry",
+        (true, true, false) => " INDEXED BY idx_fact_log_project_source_id",
+        (false, true, false) => " INDEXED BY idx_fact_log_source_id",
+        (true, false, false) => " INDEXED BY idx_fact_log_project",
+        (false, false, false) => "",
     };
-    db.query_all(
+    let mut predicates = Vec::new();
+    let mut values = Vec::new();
+    if let FactScope::Project(project) = filter.scope {
+        predicates.push("project_id=?");
+        values.push(project.into());
+    }
+    if let Some(source) = filter.source {
+        predicates.push("source=?");
+        values.push(source.into());
+    }
+    for (value, predicate) in [
+        (filter.since_ms, "minted_at>=?"),
+        (filter.from_id, "id>=?"),
+        (filter.to_id, "id<=?"),
+    ] {
+        if let Some(value) = value {
+            predicates.push(predicate);
+            values.push(value.into());
+        }
+    }
+    let where_clause = if predicates.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", predicates.join(" AND "))
+    };
+    values.push(filter.limit.into());
+    values.push(filter.offset.into());
+    (
         format!(
-            "SELECT {COLUMNS} FROM fact_log WHERE (?1=0 OR project_id=?2) AND (?3 IS NULL OR source=?3) AND (?4 IS NULL OR minted_at>=?4) AND (?7 IS NULL OR id>=?7) AND (?8 IS NULL OR id<=?8) ORDER BY id DESC LIMIT ?5 OFFSET ?6"
+            "SELECT {COLUMNS} FROM fact_log{index}{where_clause} ORDER BY id DESC LIMIT ? OFFSET ?"
         ),
-        params![
-            scoped,
-            project,
-            filter.source,
-            filter.since_ms,
-            filter.limit,
-            filter.offset,
-            filter.from_id,
-            filter.to_id
-        ],
-        from_row,
+        values,
     )
-    .await
+}
+
+pub async fn list_facts(db: &LocalDb, filter: FactFilter) -> DbResult<Vec<FactRow>> {
+    let seek_time_window = filter.source.is_some() && filter.since_ms.is_some();
+    if let Some(since) = filter.since_ms.filter(|_| seek_time_window) {
+        let offset = filter.offset.max(0);
+        let page_end = offset.saturating_add(filter.limit);
+        const MAX_PREFIX_SLACK: i64 = 128;
+        if filter.limit > 0 {
+            let limit = page_end.saturating_add(page_end.min(MAX_PREFIX_SLACK));
+            let (sql, values) = list_facts_query(
+                FactFilter {
+                    since_ms: None,
+                    limit,
+                    offset: 0,
+                    ..filter.clone()
+                },
+                false,
+            );
+            let mut rows = db.query_all(sql, values, from_row).await?;
+            let exhausted = rows.len() < limit as usize;
+            rows.retain(|row| row.minted_at >= since);
+            if exhausted || rows.len() >= page_end as usize {
+                return Ok(rows
+                    .into_iter()
+                    .skip(offset as usize)
+                    .take(filter.limit as usize)
+                    .collect());
+            }
+        }
+    }
+    let (sql, values) = list_facts_query(filter, seek_time_window);
+    db.query_all(sql, values, from_row).await
 }
 
 pub async fn list_facts_after(
@@ -335,23 +388,62 @@ pub async fn get_fact(db: &LocalDb, id: i64) -> DbResult<Option<FactRow>> {
     .await
 }
 
-fn scope_params(scope: &FactScope) -> (i64, Option<String>) {
+fn source_access(scope: &FactScope) -> (&'static str, &'static str, Vec<Value>) {
     match scope {
-        FactScope::Project(project) => (1, Some(project.clone())),
-        FactScope::Workspace => (0, None),
+        FactScope::Workspace => ("idx_fact_log_source_id", "", Vec::new()),
+        FactScope::Project(project) => (
+            "idx_fact_log_project_source_id",
+            "project_id=?1 AND ",
+            vec![project.clone().into()],
+        ),
     }
 }
 
-pub async fn latest_per_source(db: &LocalDb, scope: &FactScope) -> DbResult<Vec<FactRow>> {
-    let (scoped, project) = scope_params(scope);
-    db.query_all(
-        format!(
-            "SELECT {COLUMNS} FROM fact_log WHERE id IN (SELECT MAX(id) FROM fact_log WHERE route_provenance IS NULL AND (?1=0 OR project_id=?2) GROUP BY source) ORDER BY minted_at DESC, source"
-        ),
-        params![scoped, project],
-        from_row,
+fn source_walk(index: &str, scope: &str) -> String {
+    format!(
+        "WITH RECURSIVE sources(key) AS (
+            SELECT (SELECT source FROM fact_log INDEXED BY {index}
+                    WHERE {scope}source >= '' ORDER BY source LIMIT 1)
+            UNION ALL
+            SELECT (SELECT source FROM fact_log INDEXED BY {index}
+                    WHERE {scope}source > sources.key ORDER BY source LIMIT 1)
+            FROM sources WHERE sources.key IS NOT NULL
+        )"
     )
-    .await
+}
+
+fn latest_per_source_query(scope: &FactScope) -> (String, Vec<Value>) {
+    let (index, scope, values) = source_access(scope);
+    let walk = source_walk(index, scope);
+    (
+        format!(
+            "{walk}
+             SELECT {COLUMNS} FROM fact_log WHERE id IN (
+                 SELECT (SELECT id FROM fact_log INDEXED BY {index}
+                         WHERE {scope}source=sources.key AND route_provenance IS NULL
+                         ORDER BY id DESC LIMIT 1)
+                 FROM sources WHERE sources.key IS NOT NULL
+             ) ORDER BY minted_at DESC, source"
+        ),
+        values,
+    )
+}
+
+pub async fn latest_per_source(db: &LocalDb, scope: &FactScope) -> DbResult<Vec<FactRow>> {
+    let (sql, values) = latest_per_source_query(scope);
+    db.query_all(sql, values, from_row).await
+}
+
+fn latest_for_source_query(scope: &FactScope, source: &str) -> (String, Vec<Value>) {
+    let (index, scope, mut values) = source_access(scope);
+    values.push(source.to_owned().into());
+    (
+        format!(
+            "SELECT {COLUMNS} FROM fact_log INDEXED BY {index}
+             WHERE {scope}source=? AND route_provenance IS NULL ORDER BY id DESC LIMIT 1"
+        ),
+        values,
+    )
 }
 
 pub async fn latest_for_source(
@@ -359,15 +451,8 @@ pub async fn latest_for_source(
     scope: &FactScope,
     source: &str,
 ) -> DbResult<Option<FactRow>> {
-    let (scoped, project) = scope_params(scope);
-    db.query_opt(
-        format!(
-            "SELECT {COLUMNS} FROM fact_log WHERE route_provenance IS NULL AND (?1=0 OR project_id=?2) AND source=?3 ORDER BY id DESC LIMIT 1"
-        ),
-        params![scoped, project, source.to_string()],
-        from_row,
-    )
-    .await
+    let (sql, values) = latest_for_source_query(scope, source);
+    db.query_opt(sql, values, from_row).await
 }
 
 pub async fn latest_fact_for_subject(
@@ -412,9 +497,9 @@ pub enum PruneSelector {
     Except(Vec<String>),
 }
 
-fn selector_sql(selector: &PruneSelector) -> (String, Vec<String>) {
+fn selector_sql(selector: &PruneSelector, column: &str) -> (String, Vec<String>) {
     match selector {
-        PruneSelector::Source(source) => ("source=?3".to_string(), vec![source.clone()]),
+        PruneSelector::Source(source) => (format!("{column}=?3"), vec![source.clone()]),
         PruneSelector::Except(sources) if sources.is_empty() => ("1=1".to_string(), Vec::new()),
         PruneSelector::Except(sources) => {
             let quoted = sources
@@ -422,7 +507,7 @@ fn selector_sql(selector: &PruneSelector) -> (String, Vec<String>) {
                 .map(|source| format!("'{}'", source.replace('\'', "''")))
                 .collect::<Vec<_>>()
                 .join(",");
-            (format!("source NOT IN ({quoted})"), Vec::new())
+            (format!("{column} NOT IN ({quoted})"), Vec::new())
         }
     }
 }
@@ -443,16 +528,39 @@ async fn delete_batch(
     }
 }
 
+fn prune_selection(selector: &PruneSelector) -> (String, Vec<String>) {
+    let eligible = "minted_at<?1 AND route_state NOT IN ('queued','running')";
+    match selector {
+        PruneSelector::Source(source) => (
+            format!(
+                "SELECT id FROM fact_log INDEXED BY idx_fact_log_source_expiry
+                 WHERE source=?3 AND {eligible} ORDER BY id LIMIT ?2"
+            ),
+            vec![source.clone()],
+        ),
+        PruneSelector::Except(_) => {
+            let walk = source_walk("idx_fact_log_source_id", "");
+            let (filter, _) = selector_sql(selector, "sources.key");
+            (
+                format!(
+                    "{walk}
+                     SELECT id FROM sources CROSS JOIN fact_log INDEXED BY idx_fact_log_source_expiry
+                     WHERE sources.key IS NOT NULL AND {filter} AND source=sources.key AND {eligible} ORDER BY id LIMIT ?2"
+                ),
+                Vec::new(),
+            )
+        }
+    }
+}
+
 pub async fn prune(
     db: &LocalDb,
     selector: &PruneSelector,
     older_than_ms: i64,
     batch: i64,
 ) -> DbResult<u64> {
-    let (source_sql, sources) = selector_sql(selector);
-    let sql = format!(
-        "DELETE FROM fact_log WHERE id IN (SELECT id FROM fact_log WHERE {source_sql} AND minted_at<?1 AND route_state NOT IN ('queued','running') ORDER BY id LIMIT ?2)"
-    );
+    let (selection, sources) = prune_selection(selector);
+    let sql = format!("DELETE FROM fact_log WHERE id IN ({selection})");
     delete_batch(db, sql, &sources, older_than_ms, batch).await
 }
 
@@ -462,7 +570,7 @@ pub async fn prune_wakes(
     older_than_ms: i64,
     batch: i64,
 ) -> DbResult<u64> {
-    let (source_sql, sources) = selector_sql(selector);
+    let (source_sql, sources) = selector_sql(selector, "source");
     let sql = format!(
         "DELETE FROM fact_log_wakes WHERE id IN (SELECT id FROM fact_log_wakes WHERE {source_sql} AND opened_at<?1 AND delivered_at IS NOT NULL ORDER BY id LIMIT ?2)"
     );
@@ -1010,6 +1118,10 @@ mod tests {
             .await
             .unwrap();
 
+        let mut other = fact("attention", "other", "r", 5);
+        other.project_id = Some("other".into());
+        insert_fact(&db, other, LogDedupe::Unique).await.unwrap();
+
         let filter = |scope, source: Option<&str>| FactFilter {
             scope,
             source: source.map(str::to_owned),
@@ -1033,7 +1145,7 @@ mod tests {
         let workspace_rows = list_facts(&db, filter(FactScope::Workspace, Some("attention")))
             .await
             .unwrap();
-        assert_eq!(workspace_rows.len(), 2);
+        assert_eq!(workspace_rows.len(), 3);
         let ranged = list_facts(
             &db,
             FactFilter {
@@ -1072,8 +1184,128 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .identity,
-            "p1"
+            "other"
         );
+        let project = FactScope::Project("p".into());
+        for (source, expected) in [
+            ("attention", Some("p1")),
+            ("file_changed", Some("f")),
+            ("absent", None),
+        ] {
+            let sample = latest_for_source(&db, &project, source).await.unwrap();
+            assert_eq!(sample.as_ref().map(|row| row.identity.as_str()), expected);
+        }
+
+        for (scope, index) in [
+            (project, "idx_fact_log_project_source_id"),
+            (FactScope::Workspace, "idx_fact_log_source_id"),
+        ] {
+            let plan = seek_plan(&db, latest_per_source_query(&scope), index).await;
+            assert!(
+                plan.iter().any(|line| line.contains("source>?")),
+                "{plan:?}"
+            );
+            for source in ["attention", "file_changed", "absent"] {
+                seek_plan(&db, latest_for_source_query(&scope, source), index).await;
+            }
+            seek_plan(
+                &db,
+                list_facts_query(filter(scope, Some("attention")), false),
+                index,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn source_pages_seek_sparse_time_windows_without_assuming_id_order() {
+        let db = crate::storage::migrated_test_db("fact-log-source-time.db").await;
+        for (identity, time) in [
+            ("oldest-id", 90),
+            ("middle-id", 80),
+            ("newer-id", 84),
+            ("outside-1", 1),
+            ("outside-2", 2),
+            ("outside-3", 3),
+            ("outside-4", 4),
+            ("outside-5", 5),
+        ] {
+            insert_fact(&db, fact("s", identity, "r", time), LogDedupe::Unique)
+                .await
+                .unwrap();
+        }
+        let mut other = fact("s", "other-project", "r", 82);
+        other.project_id = Some("other".into());
+        let other_id = insert_fact(&db, other, LogDedupe::Unique)
+            .await
+            .unwrap()
+            .unwrap();
+
+        for (scope, expected) in [
+            (FactScope::Workspace, "newer-id"),
+            (FactScope::Project("p".into()), "middle-id"),
+        ] {
+            let filter = FactFilter {
+                scope,
+                source: Some("s".into()),
+                since_ms: Some(80),
+                from_id: None,
+                to_id: Some(other_id),
+                limit: 1,
+                offset: 1,
+            };
+            let plan = seek_plan(
+                &db,
+                list_facts_query(filter.clone(), true),
+                "idx_fact_log_source_expiry",
+            )
+            .await;
+            assert!(
+                plan.iter().any(|line| line.contains("minted_at>")),
+                "{plan:?}"
+            );
+            let page = list_facts(&db, filter.clone()).await.unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].identity, expected);
+            let wide = list_facts(
+                &db,
+                FactFilter {
+                    since_ms: Some(0),
+                    ..filter
+                },
+            )
+            .await
+            .unwrap();
+            let wide_expected = if expected == "newer-id" {
+                "outside-5"
+            } else {
+                "outside-4"
+            };
+            assert_eq!(wide[0].identity, wide_expected);
+        }
+    }
+
+    async fn seek_plan(
+        db: &LocalDb,
+        (sql, values): (String, Vec<Value>),
+        index: &str,
+    ) -> Vec<String> {
+        let plan = db
+            .query_all(format!("EXPLAIN QUERY PLAN {sql}"), values, |row| {
+                row.text(3)
+            })
+            .await
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH") && line.contains(index)),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("SCAN fact_log")),
+            "{plan:?}"
+        );
+        plan
     }
 
     #[tokio::test]
@@ -1095,6 +1327,26 @@ mod tests {
         insert_fact(&db, fact("a", "new", "r", 100), LogDedupe::Unique)
             .await
             .unwrap();
+        for selector in [
+            PruneSelector::Source("a".into()),
+            PruneSelector::Except(vec!["a".into()]),
+        ] {
+            let (sql, sources) = prune_selection(&selector);
+            let mut values = vec![50_i64.into(), 1000_i64.into()];
+            values.extend(sources.into_iter().map(Value::Text));
+            let plan = seek_plan(&db, (sql, values), "idx_fact_log_source_expiry").await;
+            assert!(
+                plan.iter().any(|line| line.contains("minted_at<?")),
+                "{plan:?}"
+            );
+        }
+        let running = insert_fact(&db, fact("a", "running", "r", 1), LogDedupe::Unique)
+            .await
+            .unwrap()
+            .unwrap();
+        set_index_outcome(&db, running, route_state::RUNNING, None, None)
+            .await
+            .unwrap();
         let removed = prune(&db, &PruneSelector::Source("a".into()), 50, 1000)
             .await
             .unwrap();
@@ -1106,7 +1358,250 @@ mod tests {
             removed, 1,
             "the default retention covers every other source"
         );
-        assert_eq!(count_facts(&db).await.unwrap(), 2);
+        assert_eq!(count_facts(&db).await.unwrap(), 3);
+        for (id, state) in [
+            (queued, route_state::QUEUED),
+            (running, route_state::RUNNING),
+        ] {
+            assert_eq!(get_fact(&db, id).await.unwrap().unwrap().route_state, state);
+        }
+    }
+
+    async fn seed_source_benchmark(path: &std::path::Path, count: i64, indexed: bool) -> LocalDb {
+        let migration = |name: &str| {
+            crate::storage::TURSO_MIGRATIONS
+                .iter()
+                .find(|migration| migration.name() == name)
+                .unwrap()
+                .sql()
+        };
+        {
+            let db = crate::turso::Builder::new_local(&path.to_string_lossy())
+                .build()
+                .await
+                .unwrap();
+            let conn = db.connect().unwrap();
+            let (schema, _) = migration("fact_log")
+                .split_once("ALTER TABLE route_firings")
+                .unwrap();
+            conn.execute_batch(schema).await.unwrap();
+            let mut start = 1;
+            while start <= count {
+                let end = (start + 9_999).min(count);
+                if let Some(path) = std::env::var_os("CAIRN_BATCH_PROGRESS") {
+                    let _ =
+                        std::fs::write(path, format!("Seeding indexed={indexed}: {end}/{count}"));
+                }
+                conn.execute_batch(&format!(
+                    "WITH RECURSIVE seq(i) AS (SELECT {start} UNION ALL SELECT i+1 FROM seq WHERE i<{end})
+                     INSERT INTO fact_log(id, project_id, source, identity, record_ref, fields_json,
+                                          presence, minted_at, route_provenance, route_state)
+                     SELECT i, CASE WHEN i%7=0 THEN NULL ELSE 'p'||(i%7) END,
+                            CASE WHEN i%100<70 THEN 'file_changed' WHEN i%100<97 THEN 'attention'
+                                 ELSE 'other'||(i%100) END,
+                            'identity'||i, 'record'||i, '{{}}', 'away', i,
+                            CASE WHEN i>{count}-64 THEN 'generated' END,
+                            CASE WHEN i%23=0 AND i<165 THEN 'running' ELSE 'done' END
+                     FROM seq"
+                ))
+                .await
+                .unwrap();
+                start = end + 1;
+            }
+            if indexed {
+                conn.execute_batch(migration("fact_log_source_seeks"))
+                    .await
+                    .unwrap();
+            }
+            let mut rows = conn
+                .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+                .await
+                .unwrap();
+            while rows.next().await.unwrap().is_some() {}
+        }
+        let db = LocalDb::open(path).await.unwrap();
+        assert_eq!(count_facts(&db).await.unwrap(), count);
+        db
+    }
+
+    #[tokio::test]
+    #[ignore = "manual benchmark on skewed fact history"]
+    async fn benchmark_fact_log_source_seeks() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        for count in [1_000_i64, 220_000] {
+            let before =
+                seed_source_benchmark(&dir.path().join(format!("before-{count}.db")), count, false)
+                    .await;
+            let after =
+                seed_source_benchmark(&dir.path().join(format!("after-{count}.db")), count, true)
+                    .await;
+
+            for scope in [FactScope::Workspace, FactScope::Project("p1".into())] {
+                let (scoped, project) = match &scope {
+                    FactScope::Workspace => (0_i64, Value::Null),
+                    FactScope::Project(id) => (1_i64, Value::Text(id.clone())),
+                };
+                for (label, since, limit) in [
+                    ("recent source page", count - 20, 50_i64),
+                    ("wide source page", 0, 50),
+                    ("wide source match batch", 0, 500),
+                ] {
+                    let filter = FactFilter {
+                        scope: scope.clone(),
+                        source: Some("file_changed".into()),
+                        since_ms: Some(since),
+                        from_id: None,
+                        to_id: None,
+                        limit,
+                        offset: 0,
+                    };
+                    let old = format!(
+                        "SELECT {COLUMNS} FROM fact_log WHERE (?1=0 OR project_id=?2) AND (?3 IS NULL OR source=?3) AND (?4 IS NULL OR minted_at>=?4) AND (?7 IS NULL OR id>=?7) AND (?8 IS NULL OR id<=?8) ORDER BY id DESC LIMIT ?5 OFFSET ?6"
+                    );
+                    let mut before_ms = Vec::new();
+                    let mut after_ms = Vec::new();
+                    for rep in 0..=5 {
+                        let start = Instant::now();
+                        let before_rows = before
+                            .query_all(
+                                old.clone(),
+                                params![
+                                    scoped,
+                                    project.clone(),
+                                    "file_changed",
+                                    since,
+                                    limit,
+                                    0_i64,
+                                    Value::Null,
+                                    Value::Null
+                                ],
+                                from_row,
+                            )
+                            .await
+                            .unwrap();
+                        let old_elapsed = start.elapsed();
+                        let start = Instant::now();
+                        let after_rows = list_facts(&after, filter.clone()).await.unwrap();
+                        let new_elapsed = start.elapsed();
+                        if rep > 0 {
+                            before_ms.push(old_elapsed.as_secs_f64() * 1_000.0);
+                            after_ms.push(new_elapsed.as_secs_f64() * 1_000.0);
+                        }
+                        assert_eq!(before_rows, after_rows, "{scope:?} {label}");
+                    }
+                    before_ms.sort_by(f64::total_cmp);
+                    after_ms.sort_by(f64::total_cmp);
+                    eprintln!(
+                        "{count} {scope:?} {label}: before {before_ms:.3?} ms; after {after_ms:.3?} ms"
+                    );
+                }
+                let mut cases = vec![(
+                    "latest per source",
+                    (
+                        format!(
+                            "SELECT {COLUMNS} FROM fact_log WHERE id IN (SELECT MAX(id) FROM fact_log WHERE route_provenance IS NULL AND (?1=0 OR project_id=?2) GROUP BY source) ORDER BY minted_at DESC, source"
+                        ),
+                        vec![scoped.into(), project.clone()],
+                    ),
+                    latest_per_source_query(&scope),
+                )];
+                for source in ["file_changed", "github_comment"] {
+                    cases.push((
+                        source,
+                        (
+                            format!(
+                                "SELECT {COLUMNS} FROM fact_log WHERE route_provenance IS NULL AND (?1=0 OR project_id=?2) AND source=?3 ORDER BY id DESC LIMIT 1"
+                            ),
+                            vec![scoped.into(), project.clone(), source.to_owned().into()],
+                        ),
+                        latest_for_source_query(&scope, source),
+                    ));
+                }
+                cases.push((
+                    "events page",
+                    (
+                        format!(
+                            "SELECT {COLUMNS} FROM fact_log WHERE (?1=0 OR project_id=?2) AND (?3 IS NULL OR source=?3) AND (?4 IS NULL OR minted_at>=?4) AND (?7 IS NULL OR id>=?7) AND (?8 IS NULL OR id<=?8) ORDER BY id DESC LIMIT ?5 OFFSET ?6"
+                        ),
+                        vec![
+                            scoped.into(),
+                            project,
+                            "other97".to_string().into(),
+                            Value::Null,
+                            25_i64.into(),
+                            0_i64.into(),
+                            Value::Null,
+                            Value::Null,
+                        ],
+                    ),
+                    list_facts_query(
+                        FactFilter {
+                            scope: scope.clone(),
+                            source: Some("other97".into()),
+                            since_ms: None,
+                            from_id: None,
+                            to_id: None,
+                            limit: 25,
+                            offset: 0,
+                        },
+                        false,
+                    ),
+                ));
+                if scope == FactScope::Workspace {
+                    for (label, selector) in [
+                        ("source prune", PruneSelector::Source("file_changed".into())),
+                        (
+                            "default prune",
+                            PruneSelector::Except(vec!["file_changed".into()]),
+                        ),
+                    ] {
+                        let (old_filter, sources) = selector_sql(&selector, "source");
+                        let (new_sql, _) = prune_selection(&selector);
+                        let mut values = vec![165_i64.into(), 500_i64.into()];
+                        values.extend(sources.into_iter().map(Value::Text));
+                        cases.push((
+                            label,
+                            (
+                                format!(
+                                    "SELECT id FROM fact_log WHERE {old_filter} AND minted_at<?1 AND route_state NOT IN ('queued','running') ORDER BY id LIMIT ?2"
+                                ),
+                                values.clone(),
+                            ),
+                            (new_sql, values),
+                        ));
+                    }
+                }
+                for (label, old, new) in cases {
+                    let mut before_ms = Vec::new();
+                    let mut after_ms = Vec::new();
+                    for rep in 0..=5 {
+                        let mut ids = Vec::new();
+                        for (db, (sql, values), timings) in [
+                            (&before, &old, &mut before_ms),
+                            (&after, &new, &mut after_ms),
+                        ] {
+                            let start = Instant::now();
+                            ids.push(
+                                db.query_all(sql.clone(), values.clone(), |row| row.i64(0))
+                                    .await
+                                    .unwrap(),
+                            );
+                            if rep > 0 {
+                                timings.push(start.elapsed().as_secs_f64() * 1_000.0);
+                            }
+                        }
+                        assert_eq!(ids[0], ids[1], "{scope:?} {label}");
+                    }
+                    before_ms.sort_by(f64::total_cmp);
+                    after_ms.sort_by(f64::total_cmp);
+                    eprintln!(
+                        "{count} {scope:?} {label}: before {before_ms:.3?} ms; after {after_ms:.3?} ms"
+                    );
+                }
+            }
+        }
     }
 
     fn matched(job: &str, source: &str, row_id: i64, at_ms: i64) -> WakeMatch {
