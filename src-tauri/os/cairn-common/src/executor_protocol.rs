@@ -12093,6 +12093,12 @@ pub struct LearnedResourceEstimate {
 /// compile-scope information and the executor's existing per-item measurements.
 /// The qualification and recent peak history never cross the wire; an older
 /// executor supplies the same measurements and receives the same request shape.
+///
+/// The executor bounds Result output and repairs oversized retained results
+/// locally. The runner receives the same Result variants, identifiers and
+/// acknowledgment contract. Other oversized outbound messages are withheld
+/// rather than sent as invalid frames. An older executor still sends the same
+/// wire format, with its existing risk of exceeding the receiver's limit.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]
