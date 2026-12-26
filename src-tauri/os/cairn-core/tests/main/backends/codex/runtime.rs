@@ -2057,8 +2057,9 @@ async fn a_late_tool_completion_lands_on_its_original_turn_after_a_goal_continua
     .unwrap()
     .expect("the resume note lists the call");
     assert!(
-        note.contains("its result arrived after your turn ended: LATE_RESULT"),
-        "{note}"
+        note.text()
+            .contains("its result arrived after your turn ended: LATE_RESULT"),
+        "{note:?}"
     );
     cairn_core::internal::orchestrator::lifecycle::unanswered_calls::set_aside_calls_open_at_turn_end(&orch, "r", "t");
     assert_eq!(

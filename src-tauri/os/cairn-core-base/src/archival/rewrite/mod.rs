@@ -36,6 +36,8 @@ use write::*;
 #[cfg(test)]
 mod tests_classify;
 #[cfg(test)]
+mod tests_context_tokens;
+#[cfg(test)]
 mod tests_system_blob;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testsupport;

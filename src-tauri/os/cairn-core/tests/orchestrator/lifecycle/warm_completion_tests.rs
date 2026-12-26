@@ -3810,7 +3810,7 @@ async fn owned_failure_answers_all_calls_before_publication() {
             .await
             .unwrap()
             .expect("successor prompt carries lost-call answers");
-        assert!(note.contains("file:a.rs"));
+        assert!(note.text().contains("file:a.rs"));
     }
 }
 #[tokio::test]

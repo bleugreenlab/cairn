@@ -1448,18 +1448,6 @@ pub(crate) fn job_chat_turns_sql(archive: bool) -> String {
     )
 }
 
-pub(crate) async fn has_history_catalog_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-) -> DbResult<bool> {
-    let mut rows = conn
-        .query(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'history_tier_runs'",
-            (),
-        )
-        .await?;
-    Ok(rows.next().await?.is_some())
-}
-
 pub(crate) async fn count_job_chat_turns(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -1499,7 +1487,8 @@ pub async fn advance_read_cursors_conn(
         };
         let archive = match archive {
             Some(archive) => archive,
-            None => *archive.insert(has_history_catalog_conn(conn).await?),
+            None => *archive
+                .insert(cairn_db::storage::events::history::has_history_catalog_conn(conn).await?),
         };
         let tail = count_job_chat_turns(conn, child_job_id, archive).await?;
         let updated = conn

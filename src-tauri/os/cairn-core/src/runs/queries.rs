@@ -927,31 +927,100 @@ fn attend_owed_resume(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChainCut {
-    pub(crate) turn_id: String,
-    pub(crate) end_reason: String,
-    pub(crate) started: bool,
-    pub(crate) created_at: i64,
-    pub(crate) ended_at: i64,
-    pub(crate) error: Option<String>,
-    pub(crate) unreachable: bool,
-    pub(crate) overloaded: bool,
+#[doc(hidden)]
+pub struct ChainCut {
+    pub turn_id: String,
+    pub end_reason: String,
+    pub started: bool,
+    pub created_at: i64,
+    pub ended_at: i64,
+    pub error: Option<String>,
+    pub unreachable: bool,
+    pub overloaded: bool,
+    pub unreadable: bool,
 }
 
+#[doc(hidden)]
+pub const UNREADABLE_CUT: &str = "what the provider reported is archived and could not be read";
+
 impl ChainCut {
+    fn cause(&self) -> Option<String> {
+        match (&self.error, self.unreadable) {
+            (Some(error), true) => Some(format!("{error}; {UNREADABLE_CUT}")),
+            (None, true) => Some(UNREADABLE_CUT.to_string()),
+            (error, false) => error.clone(),
+        }
+    }
+
     fn charged(&self) -> bool {
         self.started && is_live_host_cut(&self.end_reason) && !self.unreachable
     }
 
     fn describe(&self) -> String {
-        match &self.error {
-            Some(error) => format!("{} ({error})", self.end_reason),
+        match self.cause() {
+            Some(cause) => format!("{} ({cause})", self.end_reason),
             None => self.end_reason.clone(),
         }
     }
 }
 
-async fn cut_chain(
+#[derive(Debug, Default)]
+struct CutResult {
+    api_error: Option<String>,
+    status: Option<i64>,
+    error: Option<String>,
+    unreadable: bool,
+}
+
+async fn cut_result(
+    reader: &mut cairn_db::storage::events::history::HistoryReader<'_>,
+    turn_id: &str,
+) -> Result<CutResult, String> {
+    use cairn_db::storage::events::history::{EventFilter, HistoryError};
+    let mut rows = match reader
+        .turn_events_matching(turn_id, EventFilter::prefixed("result:"))
+        .await
+    {
+        Ok(page) => page.rows,
+        Err(HistoryError::Db(error)) => return Err(error.to_string()),
+        Err(error) => {
+            log::warn!("The archived result of cut turn {turn_id} cannot be read: {error}");
+            return Ok(CutResult {
+                unreadable: true,
+                ..Default::default()
+            });
+        }
+    };
+    rows.sort_by_key(|row| std::cmp::Reverse((row.event.created_at, row.event.sequence)));
+    let mut found = CutResult::default();
+    for (index, row) in rows.iter().enumerate() {
+        if row.reconstruction.is_unreadable() {
+            log::warn!("Archived result {} cannot be read", row.event.id);
+            found.unreadable = true;
+            continue;
+        }
+        let Ok(body) = serde_json::from_str::<serde_json::Value>(&row.event.data) else {
+            continue;
+        };
+        if index == 0 {
+            found.api_error = body
+                .pointer("/raw/api_error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            found.status = body
+                .pointer("/raw/api_error_status")
+                .and_then(serde_json::Value::as_i64);
+        }
+        if body["isError"] == true {
+            found.error = body["content"].as_str().map(str::to_string);
+            break;
+        }
+    }
+    Ok(found)
+}
+
+#[doc(hidden)]
+pub async fn cut_chain(
     db: &cairn_core_base::storage::LocalDb,
     turn_id: &str,
 ) -> Result<Vec<ChainCut>, String> {
@@ -960,23 +1029,13 @@ async fn cut_chain(
         format!(
             "SELECT COALESCE(t.end_reason, ''), t.predecessor_id, t.started_at IS NOT NULL,
                         t.created_at, COALESCE(t.ended_at, t.updated_at),
-                        (SELECT json_extract(e.data, '$.raw.api_error') FROM events e
-                          WHERE e.turn_id = t.id AND e.event_type LIKE 'result:%'
-                          ORDER BY e.created_at DESC, e.sequence DESC LIMIT 1),
-                        (SELECT json_extract(e.data, '$.raw.api_error_status') FROM events e
-                          WHERE e.turn_id = t.id AND e.event_type LIKE 'result:%'
-                          ORDER BY e.created_at DESC, e.sequence DESC LIMIT 1),
-                        COALESCE(
-                          (SELECT json_extract(e.data, '$.content') FROM events e
-                            WHERE e.turn_id = t.id AND e.event_type LIKE 'result:%'
-                              AND json_extract(e.data, '$.isError')
-                            ORDER BY e.created_at DESC, e.sequence DESC LIMIT 1),
-                          (SELECT r.error_message FROM runs r WHERE r.id = t.run_id)),
+                        (SELECT r.error_message FROM runs r WHERE r.id = t.run_id),
                         {}
                    FROM turns t WHERE t.id = ?1",
             cut_turn_sql("t")
         )
     });
+    let mut reader = cairn_db::storage::events::history::HistoryReader::new(db);
     let mut chain = Vec::new();
     let mut next = Some(turn_id.to_string());
     for _ in 0..CHAIN_LINKS {
@@ -992,24 +1051,12 @@ async fn cut_chain(
                     row.i64(3)?,
                     row.i64(4)?,
                     row.opt_text(5)?,
-                    row.opt_i64(6)?,
-                    row.opt_text(7)?,
-                    row.i64(8)? != 0,
+                    row.i64(6)? != 0,
                 ))
             })
             .await
             .map_err(|error| error.to_string())?;
-        let Some((
-            end_reason,
-            predecessor,
-            started,
-            created_at,
-            ended_at,
-            api_error,
-            status,
-            error,
-            cut,
-        )) = row
+        let Some((end_reason, predecessor, started, created_at, ended_at, run_error, cut)) = row
         else {
             break;
         };
@@ -1020,15 +1067,17 @@ async fn cut_chain(
         if !cut {
             break;
         }
+        let result = cut_result(&mut reader, &id).await?;
         chain.push(ChainCut {
             turn_id: id,
             end_reason,
             started,
             created_at,
             ended_at,
-            error,
-            unreachable: provider_unreachable(api_error.as_deref(), status),
-            overloaded: provider_overloaded(status),
+            error: result.error.or(run_error),
+            unreachable: provider_unreachable(result.api_error.as_deref(), result.status),
+            overloaded: provider_overloaded(result.status),
+            unreadable: result.unreadable,
         });
         next = predecessor;
     }
@@ -1176,7 +1225,8 @@ fn arm_unreachable_provider_hold(
     Ok(())
 }
 
-pub(crate) async fn describe_cut(db: &cairn_core_base::storage::LocalDb, turn_id: &str) -> String {
+#[doc(hidden)]
+pub async fn describe_cut(db: &cairn_core_base::storage::LocalDb, turn_id: &str) -> String {
     let cut = cut_chain(db, turn_id)
         .await
         .ok()
@@ -1201,8 +1251,8 @@ pub(crate) async fn describe_cut(db: &cairn_core_base::storage::LocalDb, turn_id
         }
         _ => "its turn was cut off",
     };
-    match cut.error {
-        Some(error) if is_live_host_cut(&cut.end_reason) => format!("{what} ({error})"),
+    match cut.cause() {
+        Some(cause) if is_live_host_cut(&cut.end_reason) => format!("{what} ({cause})"),
         _ => what.to_string(),
     }
 }

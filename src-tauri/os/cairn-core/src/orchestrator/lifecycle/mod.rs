@@ -124,7 +124,7 @@ pub use unanswered_calls::open_call_names;
 pub use unanswered_calls::settle_late_set_aside;
 pub(crate) use unanswered_calls::{
     call_order, lost_calls_note, set_aside_calls_open_at_turn_end,
-    settle_calls_cut_off_by_process_end, settle_unanswered_calls, InterruptCause,
+    settle_calls_cut_off_by_process_end, settle_unanswered_calls, InterruptCause, LostCalls,
     HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ENDED_REASON,
     USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
 };

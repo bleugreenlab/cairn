@@ -1,6 +1,7 @@
 use cairn_core::internal::orchestrator::lifecycle::unanswered_calls::{
-    is_wait_call, lost_calls_note, render_lost_calls, resend_hint, CallEffect, CALL_ANSWERS_SQL,
-    HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ASSISTANT_EVENTS_SQL, USER_STOP_REASON,
+    is_wait_call, lost_calls_note, render_lost_calls, resend_hint, CallEffect, LostCalls,
+    CALL_ANSWERS_SQL, HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ASSISTANT_EVENTS_SQL,
+    UNREADABLE_RESULT, USER_STOP_REASON,
 };
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::Value;
@@ -120,7 +121,7 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
             let note = lost_calls_note(&db, &run, turn, reasons).await.unwrap();
             assert_eq!(
                 note,
-                render_lost_calls(&whole, &whole, &whole, reasons),
+                render_lost_calls(&whole, &whole, &whole, reasons).map(LostCalls::Listed),
                 "{turn} {reasons:?}: the answers alone decide what the whole turn did"
             );
             assert_eq!(note.is_some(), reasons != [HOST_RESTART_REASON]);
@@ -129,7 +130,9 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
             .await
             .unwrap()
             .unwrap();
-        assert!(note.contains(&format!("`run` on `echo {}`: lost-marker", calls - 2)));
+        assert!(note
+            .text()
+            .contains(&format!("`run` on `echo {}`: lost-marker", calls - 2)));
 
         assert_eq!(
             transcript(&db, CALL_ANSWERS_SQL, &run, turn).await.len(),
@@ -141,7 +144,11 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
             .await
             .unwrap()
             .is_none());
-        assert_eq!(db.read_statement_count() - before, 1, "{turn}");
+        assert_eq!(
+            db.read_statement_count() - before,
+            2,
+            "{turn}: the turn's first row, then its answers"
+        );
     }
 
     let answers = cairn_db::storage::query_plan(&db, CALL_ANSWERS_SQL, binds("r", "t")).await;
@@ -160,6 +167,108 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
             && !calls.contains("SCAN"),
         "the calls are a seek on the turn: {calls}"
     );
+}
+
+async fn archive_run(db: &LocalDb, run: &str) {
+    db.execute_script(format!(
+        "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
+         INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+           VALUES ('p', 'w', 'P', 'P', '/nonexistent', 1, 1);
+         INSERT INTO executions(id, recipe_id, status, started_at) VALUES ('x', 'r', 'complete', 1);
+         INSERT INTO jobs(id, execution_id, project_id, status, created_at, updated_at)
+           VALUES ('j', 'x', 'p', 'complete', 1, 1);
+         UPDATE runs SET job_id = 'j', project_id = 'p' WHERE id = '{run}';"
+    ))
+    .await
+    .unwrap();
+    let archived = cairn_core_base::archival::archive_execution(
+        db,
+        cairn_core_base::archival::ArchiveTarget {
+            execution_id: "x".into(),
+            ranges: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(archived.zstd > 0);
+}
+
+#[tokio::test]
+async fn an_archived_turn_keeps_its_lost_calls_note() {
+    let db = cairn_core_base::storage::migrated_test_db("lost-calls-archived.db").await;
+    seed_long_turn(&db, "run", "turn", 4).await;
+    db.execute(
+        "INSERT INTO events (id, run_id, turn_id, sequence, timestamp, event_type, data, created_at)
+         VALUES ('late', 'run', 'turn', 100, 1, 'tool_result',
+                 '{\"eventType\":\"tool_result\",\"isError\":false,\"toolUseId\":\"turn-call-3\",\"toolName\":\"mcp__cairn__run\",\"toolResult\":\"late-marker\"}', 1)",
+        (),
+    )
+    .await
+    .unwrap();
+    let cases = [
+        &[PROCESS_LOST_REASON][..],
+        &[PROCESS_LOST_REASON, USER_STOP_REASON],
+        &[HOST_RESTART_REASON],
+    ];
+    let mut before = Vec::new();
+    for reasons in cases {
+        before.push(format!(
+            "{:?}",
+            lost_calls_note(&db, "run", "turn", reasons).await.unwrap()
+        ));
+    }
+    assert!(before[1].contains("late-marker") && before[1].contains("echo 3"));
+    archive_run(&db, "run").await;
+    for (reasons, before) in cases.into_iter().zip(&before) {
+        let after = lost_calls_note(&db, "run", "turn", reasons).await.unwrap();
+        assert_eq!(&format!("{after:?}"), before, "{reasons:?}");
+    }
+
+    db.execute(
+        "UPDATE events SET codec = 'none' WHERE id = 'turn-lost'",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        lost_calls_note(&db, "run", "turn", &[PROCESS_LOST_REASON])
+            .await
+            .unwrap(),
+        Some(LostCalls::Unreadable)
+    );
+    db.execute(
+        "UPDATE events SET codec = 'zstd_v1' WHERE id = 'turn-lost'",
+        (),
+    )
+    .await
+    .unwrap();
+
+    cairn_db::storage::history_pack::testing::publish_for_test(&db, "x").await;
+    db.execute(
+        "UPDATE events SET storage_mode = 'gitcoord', codec = 'none', data_blob = NULL,
+                content_commit = '0123456789012345678901234567890123456789', content_render_sha = 'gone',
+                data = '{\"eventType\":\"tool_result\",\"isError\":false,\"toolUseId\":\"turn-call-3\",\"toolName\":\"mcp__cairn__read\",\"toolInput\":{\"paths\":[\"file:gone.rs\"]},\"toolResult\":null}'
+          WHERE id = 'late'",
+        (),
+    )
+    .await
+    .unwrap();
+    let degraded = lost_calls_note(&db, "run", "turn", &[USER_STOP_REASON])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        degraded.text().contains(UNREADABLE_RESULT)
+            && !degraded
+                .text()
+                .contains(cairn_db::storage::events::reconstruct::STUB_PREFIX),
+        "{degraded:?}"
+    );
+    cairn_db::storage::history_pack::testing::evict_all(&db).await;
+    for (reasons, before) in cases.into_iter().zip(&before) {
+        let after = lost_calls_note(&db, "run", "turn", reasons).await.unwrap();
+        assert_eq!(&format!("{after:?}"), before, "evicted {reasons:?}");
+    }
 }
 
 #[test]

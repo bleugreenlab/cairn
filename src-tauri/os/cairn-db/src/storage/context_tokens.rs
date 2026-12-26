@@ -1,5 +1,8 @@
-use super::events::columns::reported_model;
+use super::events::columns::{event_from_row, reported_model, EVENT_COLUMNS};
+use super::events::history::HotRow;
+use super::events::reconstruct_events_reporting;
 use super::{DbResult, LocalDb, RowExt};
+use crate::models::Event;
 use cairn_domain::{ContextTokenEventSnapshot, ContextTokenState};
 use serde_json::Value;
 use std::sync::Arc;
@@ -10,8 +13,10 @@ pub async fn get_latest_context_token_event(
     session_id: &str,
 ) -> DbResult<Option<ContextTokenEventSnapshot>> {
     let session_id = session_id.to_string();
-    db.query_opt(
-        "SELECT e.run_id,
+    let found = db
+        .query_opt(
+            format!(
+                "SELECT e.run_id,
                 e.session_id,
                 COALESCE(s.backend, 'claude') AS backend,
                 j.model,
@@ -21,26 +26,7 @@ pub async fn get_latest_context_token_event(
                 e.output_tokens,
                 e.thinking_tokens,
                 e.created_at,
-                e.data,
-                (SELECT i.data FROM events i
-                  WHERE i.session_id = e.session_id
-                    AND i.event_type = 'system:init'
-                    AND i.parent_tool_use_id IS NULL
-                  ORDER BY i.created_at DESC, i.sequence DESC
-                  LIMIT 1) AS init_data,
-                -- The latest result from the process the latest init started:
-                -- an older process's result may describe another model.
-                (SELECT r.data FROM events r
-                  WHERE r.session_id = e.session_id
-                    AND r.event_type LIKE 'result%'
-                    AND r.parent_tool_use_id IS NULL
-                    AND r.created_at >= COALESCE(
-                        (SELECT MAX(i.created_at) FROM events i
-                          WHERE i.session_id = e.session_id
-                            AND i.event_type = 'system:init'
-                            AND i.parent_tool_use_id IS NULL), 0)
-                  ORDER BY r.created_at DESC, r.sequence DESC
-                  LIMIT 1) AS result_data
+                {}
          FROM events e
          LEFT JOIN runs r ON r.id = e.run_id
          LEFT JOIN sessions s ON s.id = e.session_id
@@ -57,51 +43,94 @@ pub async fn get_latest_context_token_event(
            )
          ORDER BY e.created_at DESC, e.sequence DESC
          LIMIT 1",
-        params![session_id],
-        |row| {
-            let db_model = row.opt_text(3)?;
-            let data = row.text(10)?;
-            let init_data = row.opt_text(11)?;
-            let result_data = row.opt_text(12)?;
-            let resolved_model = init_data
-                .as_deref()
-                .and_then(reported_model)
-                .or_else(|| reported_model(&data));
-            let model = db_model.or_else(|| resolved_model.clone());
-            let model_usage = result_data
-                .and_then(|data| serde_json::from_str::<Value>(&data).ok())
-                .and_then(|data| data.pointer("/raw/modelUsage").cloned());
-            Ok(ContextTokenEventSnapshot {
-                run_id: row.text(0)?,
-                session_id: row.text(1)?,
-                backend: row.text(2)?.to_ascii_lowercase(),
-                model,
-                resolved_model,
-                model_usage,
-                input_tokens: row.opt_i64(4)?,
-                cache_read_tokens: row.opt_i64(5)?,
-                cache_create_tokens: row.opt_i64(6)?,
-                output_tokens: row.opt_i64(7)?,
-                thinking_tokens: row.opt_i64(8)?,
-                captured_at: row.i64(9)?,
-            })
-        },
+                HotRow::columns(Some("e"))
+            ),
+            params![session_id.clone()],
+            |row| {
+                let snapshot = ContextTokenEventSnapshot {
+                    run_id: row.text(0)?,
+                    session_id: row.text(1)?,
+                    backend: row.text(2)?.to_ascii_lowercase(),
+                    model: row.opt_text(3)?,
+                    resolved_model: None,
+                    model_usage: None,
+                    input_tokens: row.opt_i64(4)?,
+                    cache_read_tokens: row.opt_i64(5)?,
+                    cache_create_tokens: row.opt_i64(6)?,
+                    output_tokens: row.opt_i64(7)?,
+                    thinking_tokens: row.opt_i64(8)?,
+                    captured_at: row.i64(9)?,
+                };
+                Ok((snapshot, HotRow::from_row_at(row, 10)?.event))
+            },
+        )
+        .await?;
+    let Some((mut snapshot, event)) = found else {
+        return Ok(None);
+    };
+    let init = newest_top_level(&db, &session_id, "event_type = 'system:init'", 0).await?;
+    // WHY: an older process's result may describe another model, so only a result from the process
+    // the latest init started counts.
+    let since = init.as_ref().map_or(0, |init| init.created_at);
+    let result = newest_top_level(&db, &session_id, "event_type LIKE 'result%'", since).await?;
+
+    snapshot.resolved_model = match payload(&db, init).await {
+        Some(data) => reported_model(&data),
+        None => None,
+    };
+    if snapshot.resolved_model.is_none() {
+        snapshot.resolved_model = payload(&db, Some(event))
+            .await
+            .and_then(|data| reported_model(&data));
+    }
+    if snapshot.model.is_none() {
+        snapshot.model = snapshot.resolved_model.clone();
+    }
+    snapshot.model_usage = payload(&db, result)
+        .await
+        .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+        .and_then(|data| data.pointer("/raw/modelUsage").cloned());
+    Ok(Some(snapshot))
+}
+
+async fn newest_top_level(
+    db: &LocalDb,
+    session_id: &str,
+    kind: &str,
+    since: i64,
+) -> DbResult<Option<Event>> {
+    db.query_opt(
+        format!(
+            "SELECT {EVENT_COLUMNS} FROM events
+              WHERE session_id = ?1 AND {kind} AND parent_tool_use_id IS NULL AND created_at >= ?2
+              ORDER BY created_at DESC, sequence DESC LIMIT 1"
+        ),
+        params![session_id.to_string(), since],
+        event_from_row,
     )
     .await
 }
+
+async fn payload(db: &LocalDb, event: Option<Event>) -> Option<String> {
+    let (event, outcome) = reconstruct_events_reporting(db, vec![event?]).await.pop()?;
+    if outcome.is_unreadable() {
+        log::warn!(
+            "context figures: archived event {} cannot be read",
+            event.id
+        );
+        return None;
+    }
+    Some(event.data)
+}
+
+const ESTIMATE_PAGE: usize = 16;
 
 pub async fn get_latest_context_estimate(
     db: Arc<LocalDb>,
     session_id: &str,
 ) -> DbResult<Option<ContextTokenState>> {
-    let session_id = session_id.to_string();
-    db.query_opt(
-        "SELECT e.run_id,
-                e.session_id,
-                COALESCE(s.backend, 'claude'),
-                j.model,
-                CAST(json_extract(e.data, '$.raw.lastModelCallTokens') AS INTEGER),
-                e.created_at
+    let candidates = format!(
+        "SELECT COALESCE(s.backend, 'claude'), j.model, {}
          FROM events e
          LEFT JOIN runs r ON r.id = e.run_id
          LEFT JOIN sessions s ON s.id = e.session_id
@@ -109,27 +138,65 @@ pub async fn get_latest_context_estimate(
          WHERE e.session_id = ?1
            AND e.parent_tool_use_id IS NULL
            AND e.event_type LIKE 'result%'
-           AND json_extract(e.data, '$.raw.lastModelCallTokens') IS NOT NULL
+           AND (COALESCE(e.storage_mode, 'full') <> 'full'
+                OR json_extract(e.data, '$.raw.lastModelCallTokens') IS NOT NULL)
          ORDER BY e.created_at DESC, e.sequence DESC
-         LIMIT 1",
-        params![session_id],
-        |row| {
-            Ok(ContextTokenState {
-                run_id: row.text(0)?,
-                session_id: Some(row.text(1)?),
-                backend: row.text(2)?.to_ascii_lowercase(),
-                model: row.opt_text(3)?,
-                used_tokens: row.i64(4)?,
+         LIMIT ?2 OFFSET ?3",
+        HotRow::columns(Some("e"))
+    );
+    let mut offset = 0;
+    loop {
+        let page = db
+            .query_all(
+                candidates.clone(),
+                params![session_id.to_string(), ESTIMATE_PAGE as i64, offset as i64],
+                |row| {
+                    Ok((
+                        row.text(0)?,
+                        row.opt_text(1)?,
+                        HotRow::from_row_at(row, 2)?.event,
+                    ))
+                },
+            )
+            .await?;
+        let fetched = page.len();
+        for (backend, model, event) in page {
+            let (run_id, captured_at) = (event.run_id.clone(), event.created_at);
+            // WHY: an unreadable newer row ends the search, because an older figure would be shown
+            // as the current one.
+            let Some(data) = payload(&db, Some(event)).await else {
+                return Ok(None);
+            };
+            let Some(used_tokens) = last_model_call_tokens(&data) else {
+                continue;
+            };
+            return Ok(Some(ContextTokenState {
+                run_id,
+                session_id: Some(session_id.to_string()),
+                backend: backend.to_ascii_lowercase(),
+                model,
+                used_tokens,
                 context_window: None,
                 auto_compact_limit: None,
                 reasoning_tokens: None,
                 last_output_tokens: None,
-                captured_at: row.i64(5)?,
+                captured_at,
                 estimate: true,
-            })
-        },
-    )
-    .await
+            }));
+        }
+        if fetched < ESTIMATE_PAGE {
+            return Ok(None);
+        }
+        offset += fetched;
+    }
+}
+
+fn last_model_call_tokens(data: &str) -> Option<i64> {
+    let data: Value = serde_json::from_str(data).ok()?;
+    let tokens = data.pointer("/raw/lastModelCallTokens")?;
+    tokens
+        .as_i64()
+        .or_else(|| tokens.as_f64().map(|tokens| tokens as i64))
 }
 
 #[cfg(test)]

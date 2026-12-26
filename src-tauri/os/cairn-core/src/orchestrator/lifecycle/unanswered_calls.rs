@@ -1462,13 +1462,83 @@ fn answers_for(event: &TranscriptEvent, reasons: &[&str]) -> bool {
         .is_some_and(|reason| reasons.contains(&reason))
 }
 
+const UNREADABLE_CALLS: &str = "Some tool results of your previous turn are archived and could not be read, so a call whose result never reached you may be missing from this notice. Check what a call did before you send it again.";
+
+#[doc(hidden)]
+pub const UNREADABLE_RESULT: &str = "(this result is archived and its text could not be read)";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum LostCalls {
+    Listed(String),
+    Unreadable,
+}
+
+impl LostCalls {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Listed(calls) => calls,
+            Self::Unreadable => UNREADABLE_CALLS,
+        }
+    }
+}
+
+async fn archived_lost_calls(
+    reader: &mut cairn_db::storage::events::history::HistoryReader<'_>,
+    run_id: &str,
+    turn_id: &str,
+    reasons: &[&str],
+) -> DbResult<Option<LostCalls>> {
+    use cairn_db::storage::events::history::{EventFilter, HistoryError};
+    let rows = match reader
+        .turn_events_matching(turn_id, EventFilter::types(&["assistant", "tool_result"]))
+        .await
+    {
+        Ok(page) => page.rows,
+        Err(HistoryError::Db(error)) => return Err(error),
+        Err(error) => {
+            log::warn!("The archived calls of turn {turn_id} cannot be read: {error}");
+            return Ok(Some(LostCalls::Unreadable));
+        }
+    };
+    let mut events = Vec::new();
+    let mut unreadable = false;
+    for row in rows.iter().filter(|row| row.event.run_id == run_id) {
+        if row.reconstruction.is_unreadable() {
+            log::warn!("Archived event {} cannot be read", row.event.id);
+            unreadable |= row.event.event_type == "tool_result";
+        } else if let Ok(mut event) = serde_json::from_str::<TranscriptEvent>(&row.event.data) {
+            // WHY: a degraded result carries reconstruction's placeholder where its text was.
+            if row.reconstruction.is_unresolved() && event.tool_result.is_some() {
+                event.tool_result = Some(UNREADABLE_RESULT.to_string());
+            }
+            events.push(event);
+        }
+    }
+    Ok(
+        match (
+            render_lost_calls(&events, &events, &events, reasons),
+            unreadable,
+        ) {
+            (Some(calls), true) => Some(LostCalls::Listed(format!("{calls}\n{UNREADABLE_CALLS}"))),
+            (Some(calls), false) => Some(LostCalls::Listed(calls)),
+            (None, true) => Some(LostCalls::Unreadable),
+            (None, false) => None,
+        },
+    )
+}
+
 #[doc(hidden)]
 pub async fn lost_calls_note(
     db: &LocalDb,
     run_id: &str,
     turn_id: &str,
     reasons: &[&str],
-) -> DbResult<Option<String>> {
+) -> DbResult<Option<LostCalls>> {
+    let mut reader = cairn_db::storage::events::history::HistoryReader::new(db);
+    if reader.turn_rewritten(turn_id).await? {
+        return archived_lost_calls(&mut reader, run_id, turn_id, reasons).await;
+    }
     let answers = turn_transcript_events(db, CALL_ANSWERS_SQL, run_id, turn_id, &[]).await?;
     if !answers.iter().any(|event| {
         answers_for(event, reasons) && event.tool_use_id.is_some() && event.tool_result.is_some()
@@ -1484,7 +1554,7 @@ pub async fn lost_calls_note(
     let ids = serde_json::to_string(&answered).unwrap_or_else(|_| "[]".to_string());
     let results =
         turn_transcript_events(db, TURN_REAL_RESULTS_SQL, run_id, turn_id, &[&ids]).await?;
-    Ok(render_lost_calls(&answers, &calls, &results, reasons))
+    Ok(render_lost_calls(&answers, &calls, &results, reasons).map(LostCalls::Listed))
 }
 
 fn is_synthetic(event: &TranscriptEvent) -> bool {

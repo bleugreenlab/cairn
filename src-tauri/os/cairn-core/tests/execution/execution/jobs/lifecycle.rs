@@ -521,6 +521,56 @@ mod tests {
         }
     }
     #[test]
+    fn a_damaged_archived_result_does_not_hide_a_turn_ended_answer() {
+        let db = super::run_db(async {
+            let db = Arc::new(migrated_test_db("damaged-archive-resume-note").await);
+            db.execute_script(
+                r#"INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+                 INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
+                 INSERT INTO executions(id,recipe_id,status,started_at) VALUES('x','r','complete',1);
+                 INSERT INTO jobs(id,execution_id,project_id,status,current_session_id,created_at,updated_at) VALUES('j','x','p','idle','s',1,1);
+                 INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at) VALUES('s','j','codex','open',1,1,1);
+                 INSERT INTO runs(id,job_id,project_id,session_id,status,created_at,updated_at) VALUES('r','j','p','s','exited',1,2);
+                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,started_at,ended_at,created_at,updated_at)
+                 VALUES('t','s','r','j',1,'complete','initial',1,2,1,2);
+                 INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at) VALUES
+                 ('damaged','r','s','t',1,1,'tool_result','{"eventType":"tool_result","isError":false,"toolUseId":"a","toolName":"run","toolResult":"done"}',1),
+                 ('settled','r','s','t',2,1,'tool_result','{"eventType":"tool_result","isError":true,"toolUseId":"b","toolName":"run","toolResult":"kept-marker","raw":{"synthetic":true,"reason":"turn_ended"}}',1);"#,
+            ).await.map_err(|e| e.to_string())?;
+            let archived = cairn_core_base::archival::archive_execution(
+                &db,
+                cairn_core_base::archival::ArchiveTarget {
+                    execution_id: "x".into(),
+                    ranges: vec![],
+                },
+            )
+            .await?;
+            assert_eq!(archived.zstd, 2);
+            db.execute("UPDATE events SET codec = 'none' WHERE id = 'damaged'", ())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(db)
+        })
+        .unwrap();
+        let note = super::restart_resume_note(&db, "j").unwrap();
+        assert!(note.contains("kept-marker"), "{note}");
+        assert!(note.contains("could not be read"), "{note}");
+
+        let damaging = db.clone();
+        super::run_db(async move {
+            damaging
+                .execute("UPDATE events SET codec = 'none' WHERE id = 'settled'", ())
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let note = super::restart_resume_note(&db, "j").unwrap();
+        assert!(
+            note.contains("could not be read") && !note.contains(super::PROCESS_LOST_RESUME_NOTE),
+            "{note}"
+        );
+    }
+    #[test]
     fn session_boundary_payloads_use_the_transcript_contract() {
         let boundaries = [
             SessionBoundary::provider_change("codex".into(), "claude".into(), Some("fable"), 100),

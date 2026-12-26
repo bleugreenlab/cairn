@@ -86,6 +86,10 @@ impl Reconstruction {
     pub fn is_unresolved(self) -> bool {
         matches!(self, Reconstruction::Degraded | Reconstruction::Undecodable)
     }
+
+    pub fn is_unreadable(self) -> bool {
+        matches!(self, Reconstruction::Undecodable | Reconstruction::Withheld)
+    }
 }
 
 pub async fn reconstruct_events_reporting(

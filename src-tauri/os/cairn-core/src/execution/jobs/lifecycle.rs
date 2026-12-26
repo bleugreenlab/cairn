@@ -5545,7 +5545,7 @@ pub fn restart_resume_note_for_turn(
                 )
             });
             Some(match calls {
-                Some(calls) => format!("{HOST_RESTART_RESUME_NOTE}\n\n{calls}"),
+                Some(calls) => format!("{HOST_RESTART_RESUME_NOTE}\n\n{}", calls.text()),
                 None => HOST_RESTART_RESUME_NOTE.to_string(),
             })
         }
@@ -5554,7 +5554,8 @@ pub fn restart_resume_note_for_turn(
         }
         Ok(Some((reason, true, turn_id, Some(run_id)))) => {
             use crate::orchestrator::lifecycle::{
-                PROCESS_LOST_REASON, USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
+                LostCalls, PROCESS_LOST_REASON, TURN_ENDED_REASON,
+                USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
             };
             let reasons: &'static [&'static str] = if reason == "user_stop" {
                 &[PROCESS_LOST_REASON]
@@ -5565,16 +5566,20 @@ pub fn restart_resume_note_for_turn(
                     USER_STOP_AFTER_WRITE_EFFECT_REASON,
                 ]
             };
-            calls_note(run_id.clone(), turn_id.clone(), reasons)
-                .map(|calls| format!("{PROCESS_LOST_RESUME_NOTE}\n\n{calls}"))
-                .or_else(|| {
-                    calls_note(
-                        run_id,
-                        turn_id,
-                        &[crate::orchestrator::lifecycle::TURN_ENDED_REASON],
-                    )
-                    .map(|calls| format!("{TURN_ENDED_RESUME_NOTE}\n\n{calls}"))
-                })
+            let mut unreadable = None;
+            for (reasons, lead) in [
+                (reasons, PROCESS_LOST_RESUME_NOTE),
+                (&[TURN_ENDED_REASON], TURN_ENDED_RESUME_NOTE),
+            ] {
+                match calls_note(run_id.clone(), turn_id.clone(), reasons) {
+                    Some(LostCalls::Listed(calls)) => return Some(format!("{lead}\n\n{calls}")),
+                    Some(LostCalls::Unreadable) => {
+                        unreadable = Some(LostCalls::Unreadable.text().to_string());
+                    }
+                    None => {}
+                }
+            }
+            unreadable
         }
         Ok(_) => None,
         Err(error) => {

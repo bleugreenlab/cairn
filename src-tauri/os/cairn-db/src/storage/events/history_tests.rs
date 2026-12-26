@@ -599,10 +599,23 @@ async fn the_hot_statements_stay_on_their_indexes() {
     plan_uses(
         &query_plan(
             &db,
-            &statements::turn_page(),
+            &statements::turn_page(&filter),
             vec![text("t"), int(0), int(512)],
         )
         .await,
+        "idx_events_turn_id",
+    );
+    plan_uses(
+        &query_plan(
+            &db,
+            &statements::turn_page(&EventFilter::prefixed("result:")),
+            vec![text("t"), int(0), int(512), text("result:")],
+        )
+        .await,
+        "idx_events_turn_id",
+    );
+    plan_uses(
+        &query_plan(&db, statements::TURN_FIRST_STORAGE, vec![text("t")]).await,
         "idx_events_turn_id",
     );
     plan_uses(

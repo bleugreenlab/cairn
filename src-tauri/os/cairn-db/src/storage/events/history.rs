@@ -17,11 +17,38 @@ pub fn archived_run_sql(db: &LocalDb, run: &str) -> String {
     if !db.has_history_catalog() {
         return "0".to_string();
     }
+    evicted_run_sql(run)
+}
+
+fn evicted_run_sql(run: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM history_tier_runs archived_m
                  JOIN history_tier archived_h ON archived_h.scope_id = archived_m.scope_id
                  WHERE archived_m.run_id = {run} AND archived_h.evicted_at IS NOT NULL)"
     )
+}
+
+pub async fn has_history_catalog_conn(conn: &TrackedConnection) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'history_tier_runs'",
+            (),
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
+}
+
+pub async fn run_evicted_conn(conn: &TrackedConnection, run_id: &str) -> DbResult<bool> {
+    if !has_history_catalog_conn(conn).await? {
+        return Ok(false);
+    }
+    let mut rows = conn
+        .query(
+            &format!("SELECT 1 WHERE {}", evicted_run_sql("?1")),
+            (run_id,),
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
 }
 
 pub fn archived_session_sql(db: &LocalDb, session: &str) -> String {
@@ -142,6 +169,7 @@ impl BodyProjection {
 #[derive(Clone, Copy, Default)]
 pub struct EventFilter<'a> {
     pub event_types: Option<&'a [&'a str]>,
+    pub type_prefix: Option<&'a str>,
     pub bodies: Option<&'a BodyProjection>,
 }
 
@@ -149,20 +177,30 @@ impl<'a> EventFilter<'a> {
     pub fn types(event_types: &'a [&'a str]) -> Self {
         EventFilter {
             event_types: Some(event_types),
-            bodies: None,
+            ..Default::default()
+        }
+    }
+
+    pub fn prefixed(type_prefix: &'a str) -> Self {
+        EventFilter {
+            type_prefix: Some(type_prefix),
+            ..Default::default()
         }
     }
 
     pub fn projecting(bodies: &'a BodyProjection) -> Self {
         EventFilter {
-            event_types: None,
             bodies: Some(bodies),
+            ..Default::default()
         }
     }
 
     fn wants(&self, event_type: &str) -> bool {
         self.event_types
             .is_none_or(|types| types.contains(&event_type))
+            && self
+                .type_prefix
+                .is_none_or(|prefix| event_type.starts_with(prefix))
     }
 
     pub fn columns(&self) -> String {
@@ -175,17 +213,24 @@ impl<'a> EventFilter<'a> {
     // WHY: the unary + keeps event_type out of index selection; without it Turso seeks
     // idx_events_type_run and sorts every event of those types in the database.
     fn type_clause(&self, first: usize) -> (String, Vec<Value>) {
-        let Some(types) = self.event_types else {
-            return (String::new(), Vec::new());
-        };
-        let placeholders = (0..types.len())
-            .map(|offset| format!("?{}", first + offset))
-            .collect::<Vec<_>>()
-            .join(", ");
-        (
-            format!(" AND +event_type IN ({placeholders})"),
-            types.iter().map(|t| Value::Text(t.to_string())).collect(),
-        )
+        let mut clause = String::new();
+        let mut binds = Vec::new();
+        if let Some(types) = self.event_types {
+            let placeholders = (0..types.len())
+                .map(|offset| format!("?{}", first + offset))
+                .collect::<Vec<_>>()
+                .join(", ");
+            clause.push_str(&format!(" AND +event_type IN ({placeholders})"));
+            binds.extend(types.iter().map(|t| Value::Text(t.to_string())));
+        }
+        if let Some(prefix) = self.type_prefix {
+            let bind = first + binds.len();
+            clause.push_str(&format!(
+                " AND substr(event_type, 1, length(?{bind})) = ?{bind}"
+            ));
+            binds.push(Value::Text(prefix.to_string()));
+        }
+        (clause, binds)
     }
 }
 
@@ -377,12 +422,16 @@ pub mod statements {
         )
     }
 
-    pub fn turn_page() -> String {
+    pub fn turn_page(filter: &EventFilter<'_>) -> String {
+        let (types, _) = filter.type_clause(4);
         format!(
-            "SELECT {} FROM events WHERE turn_id = ?1 AND rowid > ?2 ORDER BY rowid ASC LIMIT ?3",
-            EventFilter::default().columns()
+            "SELECT {} FROM events WHERE turn_id = ?1 AND rowid > ?2{types} ORDER BY rowid ASC LIMIT ?3",
+            filter.columns()
         )
     }
+
+    pub const TURN_FIRST_STORAGE: &str = "SELECT COALESCE(storage_mode, 'full') FROM events
+         WHERE turn_id = ?1 ORDER BY rowid ASC LIMIT 1";
 
     pub fn session_page(filter: &EventFilter<'_>, except_run: bool) -> String {
         let first_type = if except_run { 5 } else { 4 };
@@ -1222,20 +1271,44 @@ impl<'db> HistoryReader<'db> {
         }))
     }
 
+    // WHY: archival rewrites an execution's rows together and in order, so a turn's first row
+    // answers for the turn without reading every body in it.
+    pub async fn turn_rewritten(&mut self, turn_id: &str) -> Result<bool, HistoryError> {
+        if self.source_of_turn(turn_id).await? != Source::Hot {
+            return Ok(true);
+        }
+        let first = self
+            .db
+            .query_opt(
+                statements::TURN_FIRST_STORAGE,
+                (turn_id.to_string(),),
+                |row| row.text(0),
+            )
+            .await?;
+        Ok(first.is_some_and(|mode| mode != "full"))
+    }
+
     pub async fn turn_events(&mut self, turn_id: &str) -> Result<Page, HistoryError> {
-        let filter = EventFilter::default();
+        self.turn_events_matching(turn_id, EventFilter::default())
+            .await
+    }
+
+    pub async fn turn_events_matching(
+        &mut self,
+        turn_id: &str,
+        filter: EventFilter<'_>,
+    ) -> Result<Page, HistoryError> {
         let mut page = match self.source_of_turn(turn_id).await? {
             Source::Hot => {
-                self.hot_page(
-                    statements::turn_page(),
-                    vec![
-                        Value::Text(turn_id.to_string()),
-                        Value::Integer(i64::MIN),
-                        Value::Integer(-1),
-                    ],
-                    filter,
-                )
-                .await?
+                let (_, type_binds) = filter.type_clause(4);
+                let mut binds = vec![
+                    Value::Text(turn_id.to_string()),
+                    Value::Integer(i64::MIN),
+                    Value::Integer(-1),
+                ];
+                binds.extend(type_binds);
+                self.hot_page(statements::turn_page(&filter), binds, filter)
+                    .await?
             }
             Source::Pack(source) => {
                 let pack = self.pack(&source.content_hash).await?;
@@ -1246,11 +1319,10 @@ impl<'db> HistoryReader<'db> {
                     .collect();
                 let mut rows = Vec::new();
                 for run_id in run_ids {
-                    rows.extend(
-                        pack.run_events(&run_id)?
-                            .into_iter()
-                            .filter(|row| row.event.turn_id.as_deref() == Some(turn_id)),
-                    );
+                    rows.extend(pack.run_events(&run_id)?.into_iter().filter(|row| {
+                        row.event.turn_id.as_deref() == Some(turn_id)
+                            && filter.wants(&row.event.event_type)
+                    }));
                 }
                 pack_page(rows, filter, source)
             }

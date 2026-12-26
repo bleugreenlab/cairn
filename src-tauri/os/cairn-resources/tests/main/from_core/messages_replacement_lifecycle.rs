@@ -1253,3 +1253,108 @@ async fn a_thread_opening_launched_without_a_run_is_editable_and_replaced_cold()
         "an opening is never resumed natively"
     );
 }
+
+async fn archive_job(db: &cairn_db::storage::LocalDb, job: &str) {
+    let archived = cairn_core_base::archival::archive_execution(
+        db,
+        cairn_core_base::archival::ArchiveTarget {
+            execution_id: format!("exec-{job}"),
+            ranges: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(archived.zstd > 0);
+}
+
+async fn correction_proof(
+    db: &cairn_db::storage::LocalDb,
+    job: &'static str,
+    head: &str,
+) -> (&'static str, bool) {
+    let unproven = db
+        .read(move |conn| {
+            Box::pin(async move {
+                cairn_db::storage::message_replacements::unproven_replacement_context_conn(
+                    conn, job,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap()
+        .is_some();
+    (
+        recovery_control_restart_binding(db, job, head)
+            .await
+            .unwrap(),
+        unproven,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archived_history_never_proves_or_disproves_an_answer_it_cannot_show() {
+    use cairn_db::storage::history_pack::testing::{archive_for_test, publish_for_test};
+    const OWED: (&str, bool) = ("current", true);
+    const UNKNOWN: (&str, bool) = ("none", true);
+    const ANSWERED: (&str, bool) = ("none", false);
+
+    let job = "edit-archived";
+    let (orch, db, _prompts, _starts, _backend) =
+        host_recording("replacement-archived", false).await;
+    job_with_answered_message(&orch, &db, job, 1).await;
+    let (host, _running_backend, installed) = crash_after_install_running(orch, &db, job).await;
+    let run = installed.new_run_id.clone().unwrap();
+    let head = installed.new_turn_id.clone().unwrap();
+    host_only_rows(&db, &run).await;
+    let (_booted, _booted_backend, _delivered) = recovery_control_reboot_swept(host).await;
+
+    assert_eq!(correction_proof(&db, job, &head).await, OWED);
+    archive_job(&db, job).await;
+    assert_eq!(
+        correction_proof(&db, job, &head).await,
+        OWED,
+        "an archived API error is no answer"
+    );
+
+    let api_error = format!("host-{run}-4");
+    for (codec, expected) in [("none", UNKNOWN), ("zstd_v1", OWED)] {
+        db.execute(
+            "UPDATE events SET codec = ?1 WHERE id = ?2",
+            (codec, api_error.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(correction_proof(&db, job, &head).await, expected, "{codec}");
+    }
+
+    model_answer(&db, &run).await;
+    assert_eq!(correction_proof(&db, job, &head).await, ANSWERED);
+    archive_job(&db, job).await;
+    assert_eq!(
+        correction_proof(&db, job, &head).await,
+        ANSWERED,
+        "archived"
+    );
+
+    db.execute(
+        "UPDATE runs SET status = 'exited' WHERE job_id = ?1",
+        (job,),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE issues SET status = 'merged', completed_at = 1 WHERE id = 'i-' || ?1",
+        (job,),
+    )
+    .await
+    .unwrap();
+    publish_for_test(&db, &format!("exec-{job}")).await;
+    let tallies = archive_for_test(&db).await;
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM events WHERE run_id = ?1", &run).await,
+        0,
+        "{tallies:?}"
+    );
+    assert_eq!(correction_proof(&db, job, &head).await, UNKNOWN, "evicted");
+}

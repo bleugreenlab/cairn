@@ -64,6 +64,83 @@ async fn seed_unreachable_cut(db: &cairn_core_base::storage::LocalDb, job: &str,
     rest_pending(db, job).await;
 }
 
+async fn archive_job(db: &cairn_core_base::storage::LocalDb, job: &str) {
+    let archived = cairn_core_base::archival::archive_execution(
+        db,
+        cairn_core_base::archival::ArchiveTarget {
+            execution_id: format!("exec-{job}"),
+            ranges: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(archived.zstd > 0, "{job} must exercise the archive rewrite");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archival_keeps_a_cuts_diagnosis_and_its_provider_classification() {
+    let (orch, db, _prompts, _backend) = host("cut-resume-archived-diagnosis").await;
+    crate::unit_defaults(&orch);
+    seed_unreachable_cut(&db, "j-down", 1).await;
+    seed_unreachable_cut(&db, "j-busy", 2).await;
+    db.execute(
+        "UPDATE events SET data = '{\"isError\":true,\"content\":\"Overloaded\",\"raw\":{\"api_error\":null,\"api_error_status\":529}}'
+          WHERE id = 'result-j-busy'",
+        (),
+    )
+    .await
+    .unwrap();
+
+    for (job, overloaded) in [("j-down", false), ("j-busy", true)] {
+        let turn = format!("turn-{job}");
+        let before = (
+            super::cut_chain(&db, &turn).await.unwrap(),
+            super::describe_cut(&db, &turn).await,
+        );
+        assert_eq!(
+            (before.0[0].unreachable, before.0[0].overloaded),
+            (true, overloaded)
+        );
+        assert!(before.0[0].error.is_some());
+        archive_job(&db, job).await;
+        assert_eq!(
+            before,
+            (
+                super::cut_chain(&db, &turn).await.unwrap(),
+                super::describe_cut(&db, &turn).await,
+            ),
+            "{job}"
+        );
+    }
+
+    let packed = super::cut_chain(&db, "turn-j-down").await.unwrap();
+    db.execute(
+        "UPDATE events SET codec = 'none' WHERE id = 'result-j-down'",
+        (),
+    )
+    .await
+    .unwrap();
+    let unread = super::cut_chain(&db, "turn-j-down").await.unwrap();
+    assert!(unread[0].unreadable && !unread[0].unreachable);
+    assert!(super::describe_cut(&db, "turn-j-down")
+        .await
+        .contains(super::UNREADABLE_CUT));
+    db.execute(
+        "UPDATE events SET codec = 'zstd_v1' WHERE id = 'result-j-down'",
+        (),
+    )
+    .await
+    .unwrap();
+
+    cairn_db::storage::history_pack::testing::publish_for_test(&db, "exec-j-down").await;
+    cairn_db::storage::history_pack::testing::evict_all(&db).await;
+    assert_eq!(
+        super::cut_chain(&db, "turn-j-down").await.unwrap(),
+        packed,
+        "evicted"
+    );
+}
+
 async fn rest_pending(db: &cairn_core_base::storage::LocalDb, job: &str) {
     rest_on_cut(db, job, "pending").await;
 }

@@ -837,15 +837,69 @@ async fn exists_conn(conn: &TrackedConnection, sql: &str, arg: &str) -> DbResult
     Ok(rows.next().await?.is_some())
 }
 
-async fn model_answered_conn(conn: &TrackedConnection, run_id: &str) -> DbResult<bool> {
-    exists_conn(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelAnswer {
+    Answered,
+    NotAnswered,
+    Unknown,
+}
+
+fn archived_row_answers(codec: Option<&str>, blob: Option<&[u8]>) -> Option<bool> {
+    let bytes = super::events::decompress(codec?, blob?).ok()?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(
+        body.pointer("/raw/is_api_error_message")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true),
+    )
+}
+
+async fn model_answer_conn(conn: &TrackedConnection, run_id: &str) -> DbResult<ModelAnswer> {
+    if exists_conn(
         conn,
         "SELECT 1 FROM events WHERE run_id = ?1 AND event_type = 'assistant'
-           AND parent_tool_use_id IS NULL
+           AND parent_tool_use_id IS NULL AND COALESCE(storage_mode, 'full') = 'full'
            AND COALESCE(json_extract(data, '$.raw.is_api_error_message'), 0) = 0 LIMIT 1",
         run_id,
     )
-    .await
+    .await?
+    {
+        return Ok(ModelAnswer::Answered);
+    }
+    let mut unreadable = 0;
+    let mut rows = conn
+        .query(
+            "SELECT codec, data_blob FROM events WHERE run_id = ?1 AND event_type = 'assistant'
+               AND parent_tool_use_id IS NULL AND COALESCE(storage_mode, 'full') <> 'full'",
+            params![run_id],
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        let codec = row.opt_text(0)?;
+        let blob = match row.get_value(1)? {
+            crate::turso::Value::Blob(bytes) => Some(bytes),
+            _ => None,
+        };
+        match archived_row_answers(codec.as_deref(), blob.as_deref()) {
+            Some(true) => return Ok(ModelAnswer::Answered),
+            Some(false) => {}
+            None => unreadable += 1,
+        }
+    }
+    drop(rows);
+    if unreadable > 0 {
+        log::warn!(
+            "whether the model answered run {run_id} is unknown: {unreadable} archived rows cannot be read"
+        );
+        return Ok(ModelAnswer::Unknown);
+    }
+    if super::events::history::run_evicted_conn(conn, run_id).await? {
+        log::warn!(
+            "whether the model answered run {run_id} is unknown: its history is archived in a pack"
+        );
+        return Ok(ModelAnswer::Unknown);
+    }
+    Ok(ModelAnswer::NotAnswered)
 }
 
 async fn unanswered_interruption_conn(
@@ -858,7 +912,7 @@ async fn unanswered_interruption_conn(
                 turn.end_reason.as_str(),
                 "host_restart" | "orphaned_pending"
             );
-            Ok(interrupted && !model_answered_conn(conn, run).await?)
+            Ok(interrupted && model_answer_conn(conn, run).await? == ModelAnswer::NotAnswered)
         }
         None => Ok(matches!(
             turn.end_reason.as_str(),
@@ -1085,7 +1139,7 @@ pub async fn unproven_replacement_context_conn(
             }
             drop(runs);
             for run in ids {
-                if model_answered_conn(conn, &run).await? {
+                if model_answer_conn(conn, &run).await? == ModelAnswer::Answered {
                     return Ok(None);
                 }
             }
