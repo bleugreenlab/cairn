@@ -3,7 +3,7 @@ use cairn_core::execution::checks::requests::answered::{
     note_at_resolution, on_observation, on_refusal, reuse_note, write_note, Noted,
     NOT_PLACED_BOUND_MS, TOLD_NOT_PLACED,
 };
-use cairn_core::execution::checks::requests::testing::{insert_request, row};
+use cairn_core::execution::checks::requests::testing::{insert_request, put_payload, row};
 use cairn_core::execution::checks::requests::{
     delivery, now_ms, request_value, CheckRequestAnswer,
 };
@@ -40,9 +40,15 @@ async fn queued(orch: &Orchestrator, suite: &str, tree: &str, input: &str, set: 
         "queued",
         &format!(
             "suite='{suite}', cadence='requested', tree_hash='{tree}', input_hash='{input}',
-             commit_sha='{tree}-commit', context_json='{}'{set}",
-            context(&format!("{tree}-commit"))
+             commit_sha='{tree}-commit'{set}"
         ),
+    )
+    .await;
+    put_payload(
+        &orch.db.local,
+        &id,
+        "context",
+        &context(&format!("{tree}-commit")),
     )
     .await;
     let uri = row(orch, &id).await.uri("proj");

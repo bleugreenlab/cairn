@@ -14,19 +14,19 @@ const CHECKPOINTS: &[&str] = &[
     "delivery_refused",
 ];
 
-fn projection(request: &str, slot: &str, legacy_column: &str) -> String {
+fn payload(request: &str, slot: &str) -> String {
     format!(
-        "coalesce((SELECT p.payload_json FROM check_request_payloads p
-                    WHERE p.request_id={request}.id AND p.slot='{slot}'), {request}.{legacy_column})"
+        "(SELECT p.payload_json FROM check_request_payloads p
+           WHERE p.request_id={request}.id AND p.slot='{slot}')"
     )
 }
 
 pub fn context_base(request: &str) -> String {
-    projection(request, CONTEXT, "context_json")
+    payload(request, CONTEXT)
 }
 
 pub fn outcome(request: &str) -> String {
-    projection(request, OUTCOME, "outcome_json")
+    payload(request, OUTCOME)
 }
 
 fn invalid_json(error: serde_json::Error) -> DbError {
@@ -101,32 +101,4 @@ pub async fn put_context(conn: &TrackedConnection, id: &str, context: &str) -> D
     } else {
         put(conn, id, CONTEXT, context).await
     }
-}
-
-pub async fn normalize(conn: &TrackedConnection, id: &str) -> DbResult<bool> {
-    let mut rows = conn
-        .query(
-            "SELECT context_json,outcome_json FROM check_requests WHERE id=?1
-             AND (context_json IS NOT NULL OR outcome_json IS NOT NULL)",
-            (id,),
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Ok(false);
-    };
-    let context = row.opt_text(0)?;
-    let outcome = row.opt_text(1)?;
-    drop(rows);
-    if let Some(context) = context {
-        put_context(conn, id, &context).await?;
-    }
-    if let Some(outcome) = outcome {
-        put(conn, id, OUTCOME, &outcome).await?;
-    }
-    conn.execute(
-        "UPDATE check_requests SET context_json=NULL,outcome_json=NULL WHERE id=?1",
-        (id,),
-    )
-    .await?;
-    Ok(true)
 }

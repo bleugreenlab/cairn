@@ -2662,7 +2662,8 @@ async fn shared_publication_registration_allows_pending_retry_but_not_settled_mo
                exit_code,verdict,complete,reusable,parser_version,result_schema_version,
                ran_at,duration_ms,cadence,output_tail)
              VALUES('source','p','commit','tree','suite','input','env',0,'passed',1,1,1,1,1,1,'review','ok');
-             UPDATE check_requests SET outcome_json='{}',publication_id='receipt-group' WHERE id='receipt';
+             UPDATE check_requests SET publication_id='receipt-group' WHERE id='receipt';
+             INSERT INTO check_request_payloads(request_id,slot,payload_json) VALUES('receipt','outcome','{}');
              UPDATE check_requests SET observation_id='source',publication_id='attached-group' WHERE id='attached';"
     ).await.unwrap();
     let first = PublicationCoordination::new();

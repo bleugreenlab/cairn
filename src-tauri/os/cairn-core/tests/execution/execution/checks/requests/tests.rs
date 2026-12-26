@@ -313,6 +313,7 @@ async fn an_explicit_revision_is_marked_when_it_is_the_filers_head() {
     }
 }
 const RECOVERY_CONTEXT: &str = r#"{"project_key":"proj","placement":{"selector":null,"verdict_platforms":[],"executor_name":null,"note":null},"runtime_instruments":[]}"#;
+const RUNNER_REFUSED: &str = r#"{"state":"failed","error":"runner refused"}"#;
 #[tokio::test]
 async fn an_identical_open_request_is_joined_not_duplicated() {
     let (_root, orch) = row_fixture().await;
@@ -1354,12 +1355,8 @@ async fn an_own_head_request_at_its_base_rewrites_nothing() {
 #[tokio::test]
 async fn a_lane_left_running_at_shutdown_keeps_its_request_open() {
     let (_root, orch) = row_fixture().await;
-    let recorded = insert_request(
-        &orch,
-        "running",
-        &format!("context_json='{RECOVERY_CONTEXT}'"),
-    )
-    .await;
+    let recorded = insert_request(&orch, "running", "").await;
+    put_payload(&orch.db.local, &recorded, "context", RECOVERY_CONTEXT).await;
     cairn_core::execution::cache::attach_manual_check_observation(
         &orch.db.local,
         "p",
@@ -1404,12 +1401,8 @@ async fn a_lane_left_running_at_shutdown_keeps_its_request_open() {
 #[tokio::test]
 async fn a_settled_answer_reads_from_its_row_and_is_project_fenced() {
     let (_root, orch) = row_fixture().await;
-    let id = insert_request(
-        &orch,
-        "failed",
-        r#"outcome_json='{"state":"failed","error":"runner refused"}',evidence='runner refused'"#,
-    )
-    .await;
+    let id = insert_request(&orch, "failed", "evidence='runner refused'").await;
+    put_payload(&orch.db.local, &id, "outcome", RUNNER_REFUSED).await;
     assert_eq!(answer(&orch, &id).await["error"], "runner refused");
     assert!(load_request(&orch.db.local, "q", &id)
         .await
@@ -1420,12 +1413,8 @@ async fn a_settled_answer_reads_from_its_row_and_is_project_fenced() {
 async fn an_attached_ledger_source_recovers_without_a_written_answer() {
     let (_root, orch) = row_fixture().await;
     for disposition in ["fresh", "cached"] {
-        let id = insert_request(
-            &orch,
-            "running",
-            &format!("context_json='{RECOVERY_CONTEXT}'"),
-        )
-        .await;
+        let id = insert_request(&orch, "running", "").await;
+        put_payload(&orch.db.local, &id, "context", RECOVERY_CONTEXT).await;
         cairn_core::execution::cache::attach_manual_check_observation(
             &orch.db.local,
             "p",
@@ -1718,11 +1707,10 @@ async fn a_request_recorded_before_a_restart_takes_its_observation_and_runs_noth
     let id = insert_request(
         &orch,
         "running",
-        &format!(
-            "observation_id='source',commit_sha='source-commit',tree_hash='source-tree',input_hash='input',disposition='fresh',context_json='{RECOVERY_CONTEXT}'"
-        ),
+        "observation_id='source',commit_sha='source-commit',tree_hash='source-tree',input_hash='input',disposition='fresh'",
     )
     .await;
+    put_payload(&orch.db.local, &id, "context", RECOVERY_CONTEXT).await;
     let mut settled = subscribe_settlements();
     rearm_at_boot(&orch).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), settled.changed()).await;
@@ -2719,9 +2707,10 @@ async fn a_requester_that_ends_its_turn_is_woken_once_with_the_outcome() {
     let id = insert_request(
         &orch,
         "running",
-        &format!("open_key='{key}', cadence='requested', context_json='{RECOVERY_CONTEXT}'"),
+        &format!("open_key='{key}', cadence='requested'"),
     )
     .await;
+    put_payload(&orch.db.local, &id, "context", RECOVERY_CONTEXT).await;
     let filed = file_check_request(&orch, filing).await.unwrap();
     assert_eq!(filed.id, id, "joined, so no driver races the test");
     let armed = orch
@@ -2871,12 +2860,8 @@ async fn a_subscription_to_a_settled_request_fires_at_once() {
     let (_root, orch) = row_fixture().await;
     seed_waiting_node(&orch).await;
     seed_watching_node(&orch).await;
-    let id = insert_request(
-        &orch,
-        "failed",
-        r#"outcome_json='{"state":"failed","error":"runner refused"}',evidence='runner refused'"#,
-    )
-    .await;
+    let id = insert_request(&orch, "failed", "evidence='runner refused'").await;
+    put_payload(&orch.db.local, &id, "outcome", RUNNER_REFUSED).await;
     let uri = row(&orch, &id).await.uri("proj");
     let request = request_at(&orch, &uri).await.unwrap().unwrap();
     assert_eq!(

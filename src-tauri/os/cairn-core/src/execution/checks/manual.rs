@@ -1,7 +1,7 @@
 use super::requests::seat::RequestedSeat;
 use super::*;
 use cairn_config::project_source::ConfigRevision;
-use cairn_db::storage::check_request_payloads::{context_base, normalize, put_context};
+use cairn_db::storage::check_request_payloads::{context_base, put_context};
 use cairn_db::storage::check_request_writes::check_request_change_conn;
 use cairn_db::turso::IntoParams;
 
@@ -1585,7 +1585,6 @@ pub async fn record_request_resolution(
             Box::pin(async move {
                 let updated = check_request_change_conn(conn, sql, params).await?;
                 if updated == 1 {
-                    normalize(conn, &handle_id).await?;
                     put_context(conn, &handle_id, &context).await?;
                 }
                 Ok(updated)

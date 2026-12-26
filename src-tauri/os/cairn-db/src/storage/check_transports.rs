@@ -308,7 +308,6 @@ pub async fn release_owner_rows(
 
 pub(crate) const STALE_EDGE_WALK: &str = "SELECT rowid, project_id, owner_kind, owner_id, digest \
      FROM check_transport_owners WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
-// WHY: `state` precedes `context_json` in the row, so this probe reads no overflow page.
 pub(crate) const REQUEST_OWNER_OPEN: &str = "SELECT 1 FROM check_requests \
      WHERE id = ?1 AND state IN ('accepted','queued','granted','running')";
 pub(crate) const WAVE_OWNER_PENDING: &str =

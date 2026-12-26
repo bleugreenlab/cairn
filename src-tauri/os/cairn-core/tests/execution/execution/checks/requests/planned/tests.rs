@@ -6,6 +6,7 @@ use cairn_core::execution::checks::requests::planned::{
     record_planned_fold, report_progress, retire_settled_requests, submit_with_progress, Context,
     Returned, Snapshot, WriteLanePhase,
 };
+use cairn_core::execution::checks::requests::testing::put_payload;
 use cairn_core::execution::checks::requests::{
     accept_with_context, load_request_by_id, progress_writer, settle, subscribe_settlements,
     CheckRequestAnswer, CheckRequestSpec, Coordinate,
@@ -16,7 +17,7 @@ use cairn_core::execution::checks::{
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
-use cairn_db::storage::{check_request_payloads as payloads, check_transports};
+use cairn_db::storage::check_transports;
 use cairn_fleet::execution_lifetime::CancelCause;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -193,7 +194,7 @@ async fn context_bytes(orch: &Orchestrator, id: &str) -> i64 {
     orch.db
         .local
         .query_one(
-            "SELECT coalesce(length(context_json),0) + coalesce((SELECT sum(length(payload_json)) FROM check_request_payloads WHERE request_id=?1 AND slot<>'outcome'),0) FROM check_requests WHERE id=?1",
+            "SELECT coalesce(sum(length(payload_json)),0) FROM check_request_payloads WHERE request_id=?1 AND slot<>'outcome'",
             (id.to_string(),),
             |row| row.i64(0),
         )
@@ -395,11 +396,10 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
 }
 
 #[tokio::test]
-async fn relocated_checkpoints_replay_despite_different_object_key_order() {
+async fn stored_checkpoints_replay_despite_different_object_key_order() {
     let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let id = accepted(&orch, "wave:fixer", WriteLanePhase::Fixer).await;
     let db = &orch.db.local;
-    let raw = payloads::read_context(db, &id).await.unwrap().unwrap();
     let observation = cairn_domain::RecordedCheckObservation {
         id: "observation".into(),
         number: 1,
@@ -418,26 +418,9 @@ async fn relocated_checkpoints_replay_despite_different_object_key_order() {
     let answer = sorted(&terminal);
     assert_ne!(local, serde_json::to_string(&observation).unwrap());
     assert_ne!(answer, serde_json::to_string(&terminal).unwrap());
-    db.execute(
-        "DELETE FROM check_request_payloads WHERE request_id=?1",
-        (id.clone(),),
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "UPDATE check_requests SET context_json=json_set(?2,'$.local_observation',json(?3),
-             '$.terminal',json(?4),'$.recorded',json('false')) WHERE id=?1",
-        (id.clone(), raw, local, answer),
-    )
-    .await
-    .unwrap();
-    let request = id.clone();
-    db.write(move |conn| {
-        let request = request.clone();
-        Box::pin(async move { payloads::normalize(conn, &request).await })
-    })
-    .await
-    .unwrap();
+    put_payload(db, &id, "local_observation", &local).await;
+    put_payload(db, &id, "terminal", &answer).await;
+    put_payload(db, &id, "recorded", "false").await;
     checkpoint(db, &id, "local_observation", &observation)
         .await
         .unwrap();
@@ -1437,8 +1420,7 @@ async fn assert_rows_small(orch: &Orchestrator, ids: &[String], step: &str) {
         .db
         .local
         .query_one(
-            "SELECT (SELECT count(*) FROM check_requests WHERE instr(context_json,'bbbbbbbbbbbbbbbb')>0)
-                    + (SELECT count(*) FROM check_request_payloads WHERE instr(payload_json,'bbbbbbbbbbbbbbbb')>0)",
+            "SELECT count(*) FROM check_request_payloads WHERE instr(payload_json,'bbbbbbbbbbbbbbbb')>0",
             (),
             |row| row.i64(0),
         )

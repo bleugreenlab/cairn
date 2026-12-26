@@ -2605,6 +2605,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inline_check_request_payloads_move_to_their_slots_before_the_columns_drop() {
+        const NAME: &str = "drop_inline_check_request_payloads";
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("inline-payloads.db");
+        let position = TURSO_MIGRATIONS
+            .iter()
+            .position(|migration| migration.name() == NAME)
+            .unwrap();
+        let db = LocalDb::open(&path).await.unwrap();
+        MigrationRunner::new(TURSO_MIGRATIONS[..position].to_vec())
+            .run(&db)
+            .await
+            .unwrap();
+        db.execute_script(
+            r#"INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+                VALUES('p','w','P','proj','/unused',1,1);
+             INSERT INTO check_requests(rowid,id,project_id,suite,consumer,requester_ref,priority,state,
+                    accepted_at_ms,state_since_ms,updated_ms,context_json,outcome_json) VALUES
+                (3,'manual','p','s','requested','r','review_check','recorded',1,1,1,
+                    '{"capture":"c","terminal":"kept"}','{"state":"complete"}'),
+                (7,'settled','p','s','write','r','write_check','recorded',1,1,1,
+                    '{"write_lane":{"phase":"fixer","transport":[["K","V"]]},"returned":{"results":[1]},"recorded":true,"delivery_refused":"a \"q\"","terminal":null}',NULL),
+                (11,'open','p','s','write','r','write_check','running',1,1,1,
+                    '{"write_lane":{"phase":"verifier","transport":[["K","V"]]},"recorded":false}',NULL),
+                (13,'text','p','s','requested','r','review_check','failed',1,1,1,'not json',NULL),
+                (17,'moved','p','s','requested','r','review_check','recorded',1,1,1,'{"stale":1}','{"stale":1}');
+             INSERT INTO check_request_payloads(request_id,slot,payload_json) VALUES
+                ('moved','context','{"current":1}'),('moved','outcome','{"current":1}');"#,
+        )
+        .await
+        .unwrap();
+
+        MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
+            .run(&db)
+            .await
+            .unwrap();
+        drop(db);
+        let db = LocalDb::open(&path).await.unwrap();
+
+        assert_eq!(
+            db.query_all(
+                "SELECT r.rowid || ' ' || r.id || ' ' || p.slot || ' ' || p.payload_json
+                   FROM check_requests r JOIN check_request_payloads p ON p.request_id = r.id
+                  ORDER BY r.rowid, p.slot",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap(),
+            [
+                r#"3 manual context {"capture":"c","terminal":"kept"}"#,
+                r#"3 manual outcome {"state":"complete"}"#,
+                r#"7 settled context {"write_lane":{"phase":"fixer"}}"#,
+                r#"7 settled delivery_refused "a \"q\"""#,
+                "7 settled recorded true",
+                r#"7 settled returned {"results":[1]}"#,
+                r#"11 open context {"write_lane":{"phase":"verifier","transport":[["K","V"]]}}"#,
+                "11 open recorded false",
+                "13 text context not json",
+                r#"17 moved context {"current":1}"#,
+                r#"17 moved outcome {"current":1}"#,
+            ]
+        );
+        assert_eq!(
+            db.query_all(
+                "SELECT name FROM pragma_table_info('check_requests')
+                  WHERE name IN ('context_json','outcome_json')
+                 UNION ALL
+                 SELECT name FROM sqlite_schema GROUP BY type, name HAVING count(*) > 1",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
     async fn misfired_legacy_write_requests_are_deleted_and_their_consumers_cancelled() {
         let temp = tempdir().unwrap();
         let db = LocalDb::open_unsynced_for_test(temp.path().join("legacy-write-misfire.db"))

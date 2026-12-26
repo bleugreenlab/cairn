@@ -1638,16 +1638,13 @@ mod tests {
             "write_lane": {"phase": "fixer"},
             "returned": {"output": "x".repeat(256 * 1024)}
         });
-        let legacy = context.to_string();
-        db.execute(
-            "UPDATE check_requests SET context_json=?1,outcome_json='{}' WHERE id='request'",
-            (legacy,),
-        )
+        let stored = context.to_string();
+        db.write(move |conn| {
+            let stored = stored.clone();
+            Box::pin(async move { payloads::put_context(conn, "request", &stored).await })
+        })
         .await
         .unwrap();
-        db.write(|conn| Box::pin(async move { payloads::normalize(conn, "request").await }))
-            .await
-            .unwrap();
         let restored = payloads::read_context(&db, "request")
             .await
             .unwrap()
@@ -1655,16 +1652,6 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&restored).unwrap(),
             context
-        );
-        assert_eq!(
-            db.query_opt_i64(
-                "SELECT count(*) FROM check_requests WHERE id='request'
-                 AND context_json IS NULL AND outcome_json IS NULL",
-                (),
-            )
-            .await
-            .unwrap(),
-            Some(1)
         );
         let schema = SchemaMap::new([schema_rows(&db).await]);
         let mut decoder = LogDecoder::new();

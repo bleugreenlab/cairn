@@ -6863,8 +6863,11 @@ pub mod tests {
         );
         let attached = db
             .query_one(
-                "SELECT observation_id,commit_sha,disposition,outcome_json
+                format!(
+                    "SELECT observation_id,commit_sha,disposition,{}
              FROM check_requests WHERE id='fresh-handle'",
+                    check_request_payloads::outcome("check_requests"),
+                ),
                 (),
                 |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.opt_text(3)?)),
             )
@@ -6924,8 +6927,10 @@ pub mod tests {
         )
         .unwrap();
         db.execute_script(
-            "INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,priority,state,state_since_ms,updated_ms,commit_sha,tree_hash,input_hash,outcome_json)
-             VALUES('shutdown-handle','project-a',1,'rust','requested','test','review_check','queued',1,1,'commit-1','tree-commit-1','input-rust','{\"awaitingAdoption\":true}');",
+            "INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,priority,state,state_since_ms,updated_ms,commit_sha,tree_hash,input_hash)
+             VALUES('shutdown-handle','project-a',1,'rust','requested','test','review_check','queued',1,1,'commit-1','tree-commit-1','input-rust');
+             INSERT INTO check_request_payloads(request_id,slot,payload_json)
+             VALUES('shutdown-handle','outcome','{\"awaitingAdoption\":true}');",
         ).await.unwrap();
         for (project, commit, tree, input) in [
             ("project-b", "commit-1", "tree-commit-1", "input-rust"),
@@ -6977,7 +6982,10 @@ pub mod tests {
         .unwrap();
         let saved = db
             .query_one(
-                "SELECT observation_id,outcome_json FROM check_requests WHERE id='shutdown-handle'",
+                format!(
+                    "SELECT observation_id,{} FROM check_requests WHERE id='shutdown-handle'",
+                    check_request_payloads::outcome("check_requests"),
+                ),
                 (),
                 |row| Ok((row.text(0)?, row.text(1)?)),
             )
@@ -7145,8 +7153,11 @@ pub mod tests {
         .unwrap();
         let attached = db
             .query_one(
-                "SELECT observation_id,commit_sha,tree_hash,disposition,outcome_json
+                format!(
+                    "SELECT observation_id,commit_sha,tree_hash,disposition,{}
              FROM check_requests WHERE id='cached-handle'",
+                    check_request_payloads::outcome("check_requests"),
+                ),
                 (),
                 |row| {
                     Ok((

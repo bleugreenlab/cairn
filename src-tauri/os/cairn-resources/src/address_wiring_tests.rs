@@ -401,7 +401,7 @@ async fn status_providers_use_current_versions_generations_and_event_dates() {
 }
 
 #[tokio::test]
-async fn a_numbered_check_request_keeps_its_output_and_citation_after_relocation() {
+async fn a_numbered_check_request_renders_its_stored_output_and_citation() {
     let orch = seeded().await;
     let db = &orch.db.local;
     let citation = "cairn://p/proj/check-results/unit?observation=recorded-unit";
@@ -416,33 +416,28 @@ async fn a_numbered_check_request_keeps_its_output_and_citation_after_relocation
     });
     db.execute(
         "INSERT INTO check_requests(id,project_id,suite,consumer,requester_ref,priority,state,
-                accepted_at_ms,state_since_ms,updated_ms,number,outcome_json)
-         VALUES('completed-check','p','unit','write','node','write_check','recorded',1,1,1,32,?1)",
+                accepted_at_ms,state_since_ms,updated_ms,number)
+         VALUES('completed-check','p','unit','write','node','write_check','recorded',1,1,1,32)",
+        (),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO check_request_payloads(request_id,slot,payload_json)
+         VALUES('completed-check','outcome',?1)",
         (answer.to_string(),),
     )
     .await
     .unwrap();
     let read = |json| super::check_requests::read_check_request(&orch, "proj", "32", json);
-    let before = (read(false).await.unwrap(), read(true).await.unwrap());
-    assert!(before.0.contains("durable check output"), "{}", before.0);
-    assert!(before.0.contains(citation), "{}", before.0);
-    let value: serde_json::Value = serde_json::from_str(&before.1).unwrap();
+    let text = read(false).await.unwrap();
+    assert!(text.contains("durable check output"), "{text}");
+    assert!(text.contains(citation), "{text}");
+    let value: serde_json::Value = serde_json::from_str(&read(true).await.unwrap()).unwrap();
     assert_eq!(value["uri"], "cairn://p/proj/check-requests/32");
     assert_eq!(
         value["observation"]["result"]["outputTail"],
         "durable check output"
     );
     assert_eq!(value["observation"]["result"]["observationRef"], citation);
-
-    db.write(|conn| {
-        Box::pin(async move {
-            cairn_db::storage::check_request_payloads::normalize(conn, "completed-check").await
-        })
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        (read(false).await.unwrap(), read(true).await.unwrap()),
-        before
-    );
 }

@@ -875,16 +875,30 @@ mod tests {
         wave(&db, "newer", 2).await;
         db.execute(
             "INSERT INTO check_requests(id,project_id,suite,subject_job_id,consumer,requester_ref,
-                priority,state,context_json,accepted_at_ms,state_since_ms,updated_ms)
-             VALUES('settled','p','fix','j','write','w','write_check','recorded',
-                json_object('write_lane',json_object('phase','fixer'),
-                    'returned',json_object('results',json_object('0',json_object('Ok',?1)),
-                        'identity',json_array('physical','attempt'),'delta',NULL),
-                    'recorded',json('true'),'terminal',json_object('outputTail',?1)),1,1,1)",
-            ("o".repeat(40 << 10),),
+                priority,state,accepted_at_ms,state_since_ms,updated_ms)
+             VALUES('settled','p','fix','j','write','w','write_check','recorded',1,1,1)",
+            (),
         )
         .await
         .unwrap();
+        let output = "o".repeat(40 << 10);
+        crate::execution::checks::requests::testing::put_payload(
+            &db,
+            "settled",
+            "context",
+            &serde_json::json!({
+                "write_lane": {"phase": "fixer"},
+                "returned": {
+                    "results": {"0": {"Ok": output}},
+                    "identity": ["physical", "attempt"],
+                    "delta": null,
+                },
+                "recorded": true,
+                "terminal": {"outputTail": output},
+            })
+            .to_string(),
+        )
+        .await;
         let settled = request_bytes(&db).await;
 
         delivered(&db, "newer").await.unwrap();

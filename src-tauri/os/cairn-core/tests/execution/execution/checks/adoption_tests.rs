@@ -19,6 +19,7 @@ use cairn_core::execution::checks::manual::{
 use cairn_core::execution::checks::observe_retry;
 use cairn_core::execution::checks::planning::{run_planned_checks_with_board, CheckRunCommit};
 use cairn_core::execution::checks::requests::planned::{Context, Snapshot, WriteLanePhase};
+use cairn_core::execution::checks::requests::testing::put_payload;
 use cairn_core::execution::checks::write_wave::split_write_check_batch_outcome;
 use cairn_core::execution::checks::{
     plan_environment_fingerprint, CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode,
@@ -557,12 +558,7 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
         .await
         .unwrap();
     assert_eq!(receipt.as_deref(), Some(original_id.as_str()));
-    db.execute(
-        "UPDATE check_requests SET outcome_json='{}' WHERE id=?1",
-        (handle.clone(),),
-    )
-    .await
-    .unwrap();
+    put_payload(&db, &handle, "outcome", "{}").await;
     let persisted = claims::lookup(&orch.db.local, REQUEST, ATTEMPT)
         .await
         .unwrap()
@@ -628,7 +624,10 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
     assert_eq!(replay.observation_id.as_deref(), Some(original_id.as_str()));
     let receipt = db
         .query_opt(
-            "SELECT observation_id,outcome_json FROM check_requests WHERE id=?1",
+            format!(
+                "SELECT observation_id,{} FROM check_requests WHERE id=?1",
+                cairn_db::storage::check_request_payloads::outcome("check_requests")
+            ),
             (handle,),
             |row| Ok((row.text(0)?, row.text(1)?)),
         )
@@ -811,34 +810,12 @@ async fn a_runner_shutting_down_leaves_an_adopted_request_running_for_the_next()
     use cairn_core::execution::checks::requests;
     let home = tempfile::tempdir().unwrap();
     let (orch, id) = requested_lane(home.path()).await;
-    let legacy_context = r#"{"sealed":"legacy context"}"#;
-    orch.db
-        .local
-        .execute(
-            "UPDATE check_requests SET context_json=?1 WHERE id=?2",
-            (legacy_context, id.clone()),
-        )
-        .await
-        .unwrap();
     let _frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
     requests::rearm_at_boot(&orch).await;
     assert!(
         requests::driving_for_test(&id),
         "the request re-bound to its lane"
     );
-    let payload = orch
-        .db
-        .local
-        .query_opt(
-            "SELECT r.context_json,p.payload_json FROM check_requests r
-           JOIN check_request_payloads p ON p.request_id=r.id AND p.slot='context'
-          WHERE r.id=?1",
-            (id.clone(),),
-            |row| Ok((row.get::<Option<String>>(0)?, row.get::<String>(1)?)),
-        )
-        .await
-        .unwrap();
-    assert_eq!(payload, Some((None, legacy_context.to_string())));
     orch.fleet.begin_runner_shutdown();
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while requests::driving_for_test(&id) {
@@ -1731,11 +1708,10 @@ async fn shared_manual_grant(
         .expect("a detached manual consumer must commit cancellation before the result");
         local
             .execute(
-                "UPDATE check_requests SET outcome_json=?2,commit_sha=?3,tree_hash=?4,input_hash=?5
+                "UPDATE check_requests SET commit_sha=?2,tree_hash=?3,input_hash=?4
              WHERE id=?1 AND observation_id IS NULL",
                 cairn_db::turso::params![
                     handle.clone(),
-                    r#"{"cancelled":true}"#.to_string(),
                     commit.clone(),
                     contract.context.tree_hash.clone(),
                     input.clone(),
@@ -1743,6 +1719,7 @@ async fn shared_manual_grant(
             )
             .await
             .unwrap();
+        put_payload(&local, &handle, "outcome", r#"{"cancelled":true}"#).await;
         let before_result = claims::waiters(&local, REQUEST, ATTEMPT).await.unwrap();
         let manuals = before_result
             .iter()
@@ -2765,7 +2742,8 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
     let home = tempfile::tempdir().unwrap();
     let (first, id) = durable_lane(home.path(), CheckConsumer::Write).await;
     first.db.local.execute(
-        "UPDATE check_requests SET context_json=json_set(context_json,'$.write_lane.phase','fixer') WHERE id=?1",
+        "UPDATE check_request_payloads SET payload_json=json_set(payload_json,'$.write_lane.phase','fixer')
+         WHERE request_id=?1 AND slot='context'",
         (id.clone(),)).await.unwrap();
     first
         .db
@@ -2993,15 +2971,12 @@ async fn install_granted_write_for_test(
         delivery_refused: None,
     };
     db.execute(
-        "UPDATE check_requests SET context_json=?2,commit_sha=?3 WHERE id=?1",
-        cairn_db::turso::params![
-            id,
-            serde_json::to_string(&c).unwrap(),
-            claim.commit_sha.clone()
-        ],
+        "UPDATE check_requests SET commit_sha=?2 WHERE id=?1",
+        cairn_db::turso::params![id, claim.commit_sha.clone()],
     )
     .await
     .unwrap();
+    put_payload(db, id, "context", &serde_json::to_string(&c).unwrap()).await;
     let (project, id) = (claim.project_id.clone(), id.to_string());
     db.write(move |conn| {
         let (project, id, payload) = (project.clone(), id.clone(), payload.clone());

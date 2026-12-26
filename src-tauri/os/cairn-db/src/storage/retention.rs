@@ -1076,9 +1076,8 @@ pub(crate) const QUEUE_ENTRY_ROWS: &str = "SELECT rowid, sequence, \
      + coalesce(length(CAST(detail AS BLOB)), 0) \
      FROM execution_queue WHERE entry_id = ?1 ORDER BY sequence LIMIT ?2";
 pub(crate) const CHECK_REQUEST_WALK: &str = "SELECT rowid, consumer, state, state_since_ms, \
-     accepted_at_ms, subject_job_id, coalesce(length(CAST(context_json AS BLOB)), 0) \
-     + coalesce(length(CAST(outcome_json AS BLOB)), 0) \
-     + coalesce((SELECT sum(length(CAST(p.payload_json AS BLOB))) FROM check_request_payloads p \
+     accepted_at_ms, subject_job_id, \
+     coalesce((SELECT sum(length(CAST(p.payload_json AS BLOB))) FROM check_request_payloads p \
                   WHERE p.request_id=check_requests.id), 0) \
      FROM check_requests WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
 pub(crate) const WRITE_JOB_PENDING_WAVE: &str =

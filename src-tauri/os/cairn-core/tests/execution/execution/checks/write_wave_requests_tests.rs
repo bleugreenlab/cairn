@@ -1123,9 +1123,19 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
     )
     .await
     .unwrap();
-    db.execute("UPDATE check_requests SET state='running',outcome_json=NULL,observation_id=NULL,
-        context_json=json_set(?2,'$.recorded',json('false'),'$.final_recording',NULL,'$.terminal',NULL,'$.fold',NULL,'$.write_lane.transport_ref',?3)
-        WHERE id=?1",(first_request.clone(),first_context,digest)).await.unwrap();
+    db.execute(
+        "UPDATE check_requests SET state='running',observation_id=NULL WHERE id=?1",
+        (first_request.clone(),),
+    )
+    .await
+    .unwrap();
+    let mut reopened: serde_json::Value = serde_json::from_str(&first_context).unwrap();
+    reopened["recorded"] = false.into();
+    for slot in ["final_recording", "terminal", "fold"] {
+        reopened[slot] = serde_json::Value::Null;
+    }
+    reopened["write_lane"]["transport_ref"] = digest.into();
+    requests::testing::put_payload(&db, &first_request, "context", &reopened.to_string()).await;
     // WHY: The raw reopen bypasses the job's stored open-request count.
     cairn_db::stored_status::jobs::seed_from_sources_for_test(&db)
         .await

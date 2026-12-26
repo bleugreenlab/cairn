@@ -48,8 +48,8 @@ pub(crate) const OPEN_STATES: &str = "('accepted','queued','granted','running')"
 const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,consumer,
     requester_ref,requester_job_id,state,commit_sha,request_id,executor,diagnostic,held_by,held_at_ms,
     held_count,pinned_executor,waiting_to_learn,observation_id,
-    coalesce((SELECT p.payload_json FROM check_request_payloads p
-               WHERE p.request_id=check_requests.id AND p.slot='outcome'),outcome_json),
+    (SELECT p.payload_json FROM check_request_payloads p
+      WHERE p.request_id=check_requests.id AND p.slot='outcome'),
     evidence,cancel_requested_by,
     accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason";
 
@@ -2080,7 +2080,6 @@ pub async fn settle_row(
                     (outcome.clone(), evidence.clone(), observation_id.clone());
                 Box::pin(async move {
                     use cairn_db::storage::check_request_payloads as payloads;
-                    payloads::normalize(conn, &id).await?;
                     let settled = cairn_db::storage::check_request_writes::check_request_change_conn(
                         conn,
                         format!(
@@ -2485,18 +2484,12 @@ pub async fn rearm_at_boot(orch: &Orchestrator) {
         let rows = match db
             .query_all(
                 format!(
-                    "SELECT {ROW_COLUMNS}, context_json IS NOT NULL OR outcome_json IS NOT NULL
-                       FROM check_requests
+                    "SELECT {ROW_COLUMNS} FROM check_requests
                       WHERE state IN {OPEN_STATES} AND COALESCE(driven_by,?1)=?1
                       ORDER BY accepted_at_ms"
                 ),
                 (this_runner(),),
-                |row| {
-                    Ok((
-                        CheckRequestRow::from_row(row)?,
-                        row.i64(ROW_COLUMN_COUNT)? != 0,
-                    ))
-                },
+                CheckRequestRow::from_row,
             )
             .await
         {
@@ -2506,25 +2499,7 @@ pub async fn rearm_at_boot(orch: &Orchestrator) {
                 continue;
             }
         };
-        for (row, legacy) in rows {
-            if legacy {
-                let request_id = row.id.clone();
-                if let Err(error) = db
-                    .write(move |conn| {
-                        let request_id = request_id.clone();
-                        Box::pin(async move {
-                            cairn_db::storage::check_request_payloads::normalize(conn, &request_id)
-                                .await
-                        })
-                    })
-                    .await
-                {
-                    log::error!(
-                        "check request {} could not be normalized at boot; rearming from inline data: {error}",
-                        row.id
-                    );
-                }
-            }
+        for row in rows {
             rearm(orch, &db, row).await;
         }
         planned::rearm_deliveries(orch, &db).await;
@@ -3204,6 +3179,28 @@ pub mod testing {
         )
         .build();
         (root, orch)
+    }
+
+    pub async fn put_payload(
+        db: &cairn_core_base::storage::LocalDb,
+        id: &str,
+        slot: &'static str,
+        value: &str,
+    ) {
+        use cairn_db::storage::check_request_payloads as payloads;
+        let (id, value) = (id.to_string(), value.to_string());
+        db.write(move |conn| {
+            let (id, value) = (id.clone(), value.clone());
+            Box::pin(async move {
+                if slot == payloads::CONTEXT {
+                    payloads::put_context(conn, &id, &value).await
+                } else {
+                    payloads::put(conn, &id, slot, &value).await
+                }
+            })
+        })
+        .await
+        .unwrap();
     }
 
     pub async fn insert_request(orch: &Orchestrator, state: &str, set: &str) -> String {

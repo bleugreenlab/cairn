@@ -1043,16 +1043,25 @@ async fn insert_check_request(
 ) {
     db.execute(
         "INSERT INTO check_requests (id, project_id, suite, subject_job_id, consumer, requester_ref,
-            priority, state, context_json, accepted_at_ms, state_since_ms, updated_ms)
-         VALUES (?1, 'p', 'suite', ?2, ?3, 'node', 'write_check', ?4, ?5, ?6, ?7, ?7)",
+            priority, state, accepted_at_ms, state_since_ms, updated_ms)
+         VALUES (?1, 'p', 'suite', ?2, ?3, 'node', 'write_check', ?4, ?5, ?6, ?6)",
         (
             id.to_string(),
             job.to_string(),
             consumer.to_string(),
             state.to_string(),
-            format!(r#"{{"pad":"{}"}}"#, "x".repeat(context_bytes)),
             accepted_s * 1_000,
             settled_s * 1_000,
+        ),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO check_request_payloads (request_id, slot, payload_json)
+         VALUES (?1, 'context', ?2)",
+        (
+            id.to_string(),
+            format!(r#"{{"pad":"{}"}}"#, "x".repeat(context_bytes)),
         ),
     )
     .await
@@ -1190,15 +1199,6 @@ async fn oversized_settled_check_requests_go_in_pages_of_a_few_megabytes() {
             3 << 20,
         )
         .await;
-        if id != "a" {
-            db.write(move |conn| {
-                Box::pin(async move {
-                    crate::storage::check_request_payloads::normalize(conn, id).await
-                })
-            })
-            .await
-            .unwrap();
-        }
     }
 
     let report = run(&db, UNBOUNDED, &[Eviction::SettledCheckRequests]).await;

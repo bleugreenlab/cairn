@@ -365,11 +365,7 @@ fn retirable(allow_retirement: &str) -> String {
     format!(
         "(json_type({base},'$.write_lane.transport_ref') IS NOT NULL
           OR (({allow_retirement}) AND (
-              json_type(context_json,'$.returned.results') IS NOT NULL
-              OR json_type(context_json,'$.returned.delta') IS NOT NULL
-              OR json_type(context_json,'$.fold') IS NOT NULL
-              OR json_type(context_json,'$.terminal') IS NOT NULL
-              OR EXISTS(SELECT 1 FROM check_request_payloads p WHERE p.request_id=check_requests.id AND
+              EXISTS(SELECT 1 FROM check_request_payloads p WHERE p.request_id=check_requests.id AND
                   (p.slot IN ('fold','terminal') OR (p.slot='returned' AND
                        (json_type(p.payload_json,'$.results') IS NOT NULL
                         OR json_type(p.payload_json,'$.delta') IS NOT NULL)))))))"
@@ -384,7 +380,6 @@ async fn retire_context(
     id: &str,
     retire_checkpoints: bool,
 ) -> cairn_core_base::storage::DbResult<()> {
-    payloads::normalize(conn, id).await?;
     strip_request_transport(conn, id).await?;
     if retire_checkpoints {
         // WHY: Checkpoint writers also write the parent, so retirement conflicts with a racing checkpoint even when its slot does not exist yet.
@@ -630,7 +625,6 @@ pub async fn checkpoint(
         .write(move |conn| {
             let (id, field, value) = (request.clone(), field.clone(), value.clone());
             Box::pin(async move {
-                payloads::normalize(conn, &id).await?;
                 let mut changed = true;
                 if field != "recorded" {
                     let mut rows = conn
