@@ -447,7 +447,10 @@ async fn repl_answers_when_a_registered_secret_begins_with_a_newline() {
     let run_id = "run-repl-leading-newline";
     let (_temp, _db, orch, cwd) = setup(run_id).await;
     let ctx = repl_ctx(run_id, &cwd);
-    let Ok(session) = repl::spawn_session(
+    if cairn_common::skip_ledger::skip_without_python() {
+        return;
+    }
+    let session = repl::spawn_session(
         &orch,
         &ctx.job_id,
         &ctx.project_id,
@@ -459,10 +462,7 @@ async fn repl_answers_when_a_registered_secret_begins_with_a_newline() {
         None,
     )
     .await
-    else {
-        eprintln!("skipping repl_answers_when_a_registered_secret_begins_with_a_newline: no python/uv available");
-        return;
-    };
+    .expect("Python REPL starts");
     orch.repl_state
         .insert(ctx.job_id.clone(), "analysis".to_string(), session);
 
@@ -572,6 +572,7 @@ async fn setup_with_emitter(
     )
     .build();
     common::load_fleet_settings(&orch);
+    common::attach_test_executor(&orch);
 
     common::provision_jj_workspace(
         &temp.path().join("config"),
@@ -597,7 +598,10 @@ async fn repl_funnel_records_history_and_emits_events() {
     let (_temp, _db, orch, cwd) = setup_with_emitter(run_id, emitter.clone()).await;
     let ctx = repl_ctx(run_id, &cwd);
 
-    let Ok(session) = repl::spawn_session(
+    if cairn_common::skip_ledger::skip_without_python() {
+        return;
+    }
+    let session = repl::spawn_session(
         &orch,
         &ctx.job_id,
         &ctx.project_id,
@@ -609,10 +613,7 @@ async fn repl_funnel_records_history_and_emits_events() {
         None,
     )
     .await
-    else {
-        eprintln!("skipping repl_funnel: no python/uv available to spawn the eval-server");
-        return;
-    };
+    .expect("Python REPL starts");
     orch.repl_state
         .insert(ctx.job_id.clone(), "fn".to_string(), session);
 
@@ -1034,11 +1035,14 @@ async fn repl_stop_keeps_the_transcript_and_resume_starts_an_empty_namespace() {
     use cairn_mcp::repl_host::{self, ReplOpenKind};
 
     let run_id = "run-repl-resume";
-    let (_temp, _db, orch, cwd) = setup_without_executor(run_id).await;
+    let (_temp, _db, orch, cwd) = setup(run_id).await;
     let ctx = repl_ctx(run_id, &cwd);
     let db = &orch.db.local;
 
-    let Ok(opened) = repl_host::open_repl(
+    if cairn_common::skip_ledger::skip_without_python() {
+        return;
+    }
+    let opened = repl_host::open_repl(
         &orch,
         &ctx.job_id,
         &ctx.project_id,
@@ -1050,10 +1054,7 @@ async fn repl_stop_keeps_the_transcript_and_resume_starts_an_empty_namespace() {
         None,
     )
     .await
-    else {
-        eprintln!("skipping repl_stop_keeps_the_transcript: no python/uv available");
-        return;
-    };
+    .expect("Python REPL starts");
     assert_eq!(opened.kind, ReplOpenKind::Created);
     assert_eq!(opened.info.generation, 1);
 
@@ -1142,10 +1143,13 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
     use std::sync::Arc;
 
     let run_id = "run-repl-recreate";
-    let (_temp, _db, orch, cwd) = setup_without_executor(run_id).await;
+    let (_temp, _db, orch, cwd) = setup(run_id).await;
     let ctx = repl_ctx(run_id, &cwd);
 
-    let Ok(a) = repl::spawn_session(
+    if cairn_common::skip_ledger::skip_without_python() {
+        return;
+    }
+    let a = repl::spawn_session(
         &orch,
         &ctx.job_id,
         &ctx.project_id,
@@ -1157,16 +1161,14 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
         None,
     )
     .await
-    else {
-        eprintln!("skipping repl_registry_guards: no python/uv available");
-        return;
-    };
+    .expect("Python REPL starts");
     orch.repl_state
         .insert(ctx.job_id.clone(), "fn".to_string(), a.clone());
 
     orch.repl_state.remove(&ctx.job_id, "fn");
     a.stop_and_release(&orch).await;
-    let Ok(b) = repl::spawn_session(
+
+    let b = repl::spawn_session(
         &orch,
         &ctx.job_id,
         &ctx.project_id,
@@ -1178,9 +1180,7 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
         None,
     )
     .await
-    else {
-        return;
-    };
+    .expect("Python REPL restarts");
     assert!(orch
         .repl_state
         .insert_if_absent(ctx.job_id.clone(), "fn".to_string(), b.clone()));
@@ -1198,26 +1198,10 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
         "the replacement generation must survive"
     );
 
-    let Ok(c) = repl::spawn_session(
-        &orch,
-        &ctx.job_id,
-        &ctx.project_id,
-        &cwd,
-        Some(&ctx),
-        ReplLang::Python,
-        "fn",
-        &[],
-        None,
-    )
-    .await
-    else {
-        b.stop_and_release(&orch).await;
-        return;
-    };
     assert!(
         !orch
             .repl_state
-            .insert_if_absent(ctx.job_id.clone(), "fn".to_string(), c.clone()),
+            .insert_if_absent(ctx.job_id.clone(), "fn".to_string(), a),
         "insert must refuse an occupied slot"
     );
     let current = orch
@@ -1225,7 +1209,6 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
         .get(&ctx.job_id, "fn")
         .expect("B still registered");
     assert!(Arc::ptr_eq(&current, &b));
-    c.stop_and_release(&orch).await;
 
     assert!(orch.repl_state.remove_if(&ctx.job_id, "fn", &b));
     b.stop_and_release(&orch).await;
@@ -1234,6 +1217,7 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
 #[tokio::test]
 async fn repl_funnel_dead_session_unregisters_and_emits_exited() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
+    use cairn_core::internal::execution::repl::store::{self, ReplExitReason, ReplRowStatus};
     use cairn_core::internal::execution::repl::{ReplExchangeStatus, ReplOrigin};
     use cairn_core_base::services::testing::CapturingEmitter;
     use cairn_mcp::repl;
@@ -1244,7 +1228,10 @@ async fn repl_funnel_dead_session_unregisters_and_emits_exited() {
     let (_temp, _db, orch, cwd) = setup_with_emitter(run_id, emitter.clone()).await;
     let ctx = repl_ctx(run_id, &cwd);
 
-    let Ok(session) = repl::spawn_session(
+    if cairn_common::skip_ledger::skip_without_python() {
+        return;
+    }
+    let session = repl::spawn_session(
         &orch,
         &ctx.job_id,
         &ctx.project_id,
@@ -1256,10 +1243,7 @@ async fn repl_funnel_dead_session_unregisters_and_emits_exited() {
         None,
     )
     .await
-    else {
-        eprintln!("skipping repl_funnel_dead: no python/uv available");
-        return;
-    };
+    .expect("Python REPL starts");
     session.stop_and_release(&orch).await;
     orch.repl_state
         .insert(ctx.job_id.clone(), "dead".to_string(), session);
@@ -1280,10 +1264,19 @@ async fn repl_funnel_dead_session_unregisters_and_emits_exited() {
         !orch.repl_state.contains(&ctx.job_id, "dead"),
         "a dead session must be unregistered"
     );
-    let states = emitter.events_named("repl-state");
+    let row = store::load(&orch.db.local, &ctx.job_id, "dead")
+        .await
+        .expect("load")
+        .expect("a dead REPL keeps its row");
+    assert_eq!(row.status, ReplRowStatus::Exited);
+    assert_eq!(row.exit_reason, Some(ReplExitReason::Died));
+
+    let changes = emitter.events_named("db-change");
     assert!(
-        states.iter().any(|e| e["status"] == "exited"),
-        "a dead send must emit repl-state exited: {states:?}"
+        changes
+            .iter()
+            .any(|e| e["table"] == "job_repls" && e["action"] == "update"),
+        "a dead send must notify consumers of the REPL update: {changes:?}"
     );
 }
 
@@ -2378,9 +2371,9 @@ mod callback_surface {
             .await,
         );
         assert!(
-        reached.contains("deep-research"),
-        "an ordinary issue's batch must reach workflow dispatch, or this test proves nothing: {reached}"
-    );
+            reached.contains("deep-research"),
+            "an ordinary issue's batch must reach workflow dispatch, or this test proves nothing: {reached}"
+        );
 
         let (_thread_temp, thread_db, thread_orch, thread_cwd) =
             setup_without_executor("run-workflow-thread").await;

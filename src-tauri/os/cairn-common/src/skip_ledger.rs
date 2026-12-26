@@ -4,6 +4,33 @@ pub const SKIP_LOG_ENV: &str = "CAIRN_SKIP_LOG";
 
 pub const OBSERVATION_MARKER: &str = "#observation";
 
+pub fn skip_without_bun() -> bool {
+    if crate::spawn::command("bun")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return false;
+    }
+    let test = current_test_name();
+    record_skip(&test, "bun-unavailable");
+    true
+}
+
+pub fn skip_without_python() -> bool {
+    match crate::spawn::command("python3").arg("--version").output() {
+        Ok(output) => {
+            assert!(output.status.success(), "python3 --version failed");
+            return false;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("could not probe python3: {error}"),
+    }
+    let test = current_test_name();
+    record_skip(&test, "python-unavailable");
+    true
+}
+
 pub fn record_skip(test: &str, reason: &str) {
     if let Some(log) = std::env::var_os(SKIP_LOG_ENV) {
         record_skip_to(Path::new(&log), test, reason);
@@ -88,7 +115,10 @@ mod tests {
     #[test]
     fn an_observation_is_one_marked_line_whatever_its_detail_holds() {
         assert_eq!(
-            observation_line("nested-sandbox-cross-check-disagreed", "in-process\tAVAILABLE\nrecord UNAVAILABLE"),
+            observation_line(
+                "nested-sandbox-cross-check-disagreed",
+                "in-process\tAVAILABLE\nrecord UNAVAILABLE"
+            ),
             "#observation\tnested-sandbox-cross-check-disagreed\tin-process AVAILABLE record UNAVAILABLE\n"
         );
     }

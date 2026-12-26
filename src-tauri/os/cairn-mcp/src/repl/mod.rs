@@ -857,10 +857,10 @@ mod eval_server_tests {
 
     #[test]
     fn state_persists_across_requests() {
-        let Some(mut server) = EvalServer::start() else {
-            eprintln!("skipping: python3 not available");
+        if cairn_common::skip_ledger::skip_without_python() {
             return;
-        };
+        }
+        let mut server = EvalServer::start().expect("eval server starts");
         assert!(server.eval("x = 41").succeeded());
         let r = server.eval("x + 1");
         assert!(r.succeeded());
@@ -869,9 +869,10 @@ mod eval_server_tests {
 
     #[test]
     fn trailing_expression_yields_value_statement_does_not() {
-        let Some(mut server) = EvalServer::start() else {
+        if cairn_common::skip_ledger::skip_without_python() {
             return;
-        };
+        }
+        let mut server = EvalServer::start().expect("eval server starts");
         let expr = server.eval("1 + 2");
         assert_eq!(expr.value.as_deref(), Some("3"));
         let stmt = server.eval("y = 5");
@@ -880,9 +881,10 @@ mod eval_server_tests {
 
     #[test]
     fn print_captured_without_breaking_framing() {
-        let Some(mut server) = EvalServer::start() else {
+        if cairn_common::skip_ledger::skip_without_python() {
             return;
-        };
+        }
+        let mut server = EvalServer::start().expect("eval server starts");
         let r = server.eval("print('hello')\nprint('world')");
         assert!(r.succeeded());
         assert_eq!(r.stdout, "hello\nworld\n");
@@ -891,9 +893,10 @@ mod eval_server_tests {
 
     #[test]
     fn exception_returns_error_with_traceback() {
-        let Some(mut server) = EvalServer::start() else {
+        if cairn_common::skip_ledger::skip_without_python() {
             return;
-        };
+        }
+        let mut server = EvalServer::start().expect("eval server starts");
         let r = server.eval("1 / 0");
         assert!(!r.succeeded());
         assert_eq!(r.kind, "error");
@@ -903,9 +906,10 @@ mod eval_server_tests {
 
     #[test]
     fn stderr_is_captured() {
-        let Some(mut server) = EvalServer::start() else {
+        if cairn_common::skip_ledger::skip_without_python() {
             return;
-        };
+        }
+        let mut server = EvalServer::start().expect("eval server starts");
         let r = server.eval("import sys\nsys.stderr.write('oops')");
         assert!(r.succeeded());
         assert_eq!(r.stderr, "oops");
@@ -913,9 +917,10 @@ mod eval_server_tests {
 
     #[test]
     fn direct_fd_stdout_write_does_not_corrupt_framing() {
-        let Some(mut server) = EvalServer::start() else {
+        if cairn_common::skip_ledger::skip_without_python() {
             return;
-        };
+        }
+        let mut server = EvalServer::start().expect("eval server starts");
         let r = server.eval("import os\nos.write(1, b'raw\\n')");
         assert!(r.succeeded(), "got: {r:?}");
         assert_eq!(r.stdout, "raw\n");
@@ -924,9 +929,10 @@ mod eval_server_tests {
 
     #[test]
     fn direct_fd_stderr_write_is_captured() {
-        let Some(mut server) = EvalServer::start() else {
+        if cairn_common::skip_ledger::skip_without_python() {
             return;
-        };
+        }
+        let mut server = EvalServer::start().expect("eval server starts");
         let r = server.eval("import os\nos.write(2, b'boom')");
         assert!(r.succeeded(), "got: {r:?}");
         assert_eq!(r.stderr, "boom");
@@ -935,9 +941,10 @@ mod eval_server_tests {
 
     #[test]
     fn python_reports_its_namespace_on_every_response() {
-        let Some(mut server) = EvalServer::start() else {
+        if cairn_common::skip_ledger::skip_without_python() {
             return;
-        };
+        }
+        let mut server = EvalServer::start().expect("eval server starts");
         let bound = server.eval("x = 5\nrows = [1, 2, 3]");
         let vars = bound.vars.unwrap_or_default();
         let x = vars
@@ -965,9 +972,10 @@ mod eval_server_tests {
 
     #[test]
     fn hostile_bindings_cannot_break_a_send() {
-        let Some(mut server) = EvalServer::start() else {
+        if cairn_common::skip_ledger::skip_without_python() {
             return;
-        };
+        }
+        let mut server = EvalServer::start().expect("eval server starts");
         let r = server.eval(
             "class Hostile:\n    def __repr__(self): raise RuntimeError('nope')\n    def __len__(self): raise RuntimeError('nope')\nh = Hostile()",
         );
@@ -984,10 +992,10 @@ mod eval_server_tests {
 
     #[test]
     fn ts_state_and_defs_persist_across_requests() {
-        let Some(mut server) = EvalServer::start_ts() else {
-            eprintln!("skipping: bun not available");
+        if cairn_common::skip_ledger::skip_without_bun() {
             return;
-        };
+        }
+        let mut server = EvalServer::start_ts().expect("eval server starts");
         assert!(server.eval("x = 40").succeeded());
         assert!(server.eval("const y = 2").succeeded());
         assert_eq!(server.eval("x + y").value.as_deref(), Some("42"));
@@ -999,9 +1007,10 @@ mod eval_server_tests {
 
     #[test]
     fn ts_trailing_expression_yields_value_statement_does_not() {
-        let Some(mut server) = EvalServer::start_ts() else {
+        if cairn_common::skip_ledger::skip_without_bun() {
             return;
-        };
+        }
+        let mut server = EvalServer::start_ts().expect("eval server starts");
         assert_eq!(server.eval("1 + 2").value.as_deref(), Some("3"));
         assert!(server.eval("({a:1})").value.is_some());
         assert_eq!(server.eval("null").value.as_deref(), Some("null"));
@@ -1010,9 +1019,10 @@ mod eval_server_tests {
 
     #[test]
     fn ts_console_and_subprocess_captured_without_breaking_framing() {
-        let Some(mut server) = EvalServer::start_ts() else {
+        if cairn_common::skip_ledger::skip_without_bun() {
             return;
-        };
+        }
+        let mut server = EvalServer::start_ts().expect("eval server starts");
         let r = server.eval("console.log('hello'); console.log('world')");
         assert!(r.succeeded(), "got: {r:?}");
         assert_eq!(r.stdout, "hello\nworld\n");
@@ -1025,9 +1035,10 @@ mod eval_server_tests {
 
     #[test]
     fn ts_error_returns_stack() {
-        let Some(mut server) = EvalServer::start_ts() else {
+        if cairn_common::skip_ledger::skip_without_bun() {
             return;
-        };
+        }
+        let mut server = EvalServer::start_ts().expect("eval server starts");
         let r = server.eval("throw new Error('boom')");
         assert!(!r.succeeded());
         assert_eq!(r.kind, "error");
@@ -1036,9 +1047,10 @@ mod eval_server_tests {
 
     #[test]
     fn ts_typescript_annotations_are_stripped() {
-        let Some(mut server) = EvalServer::start_ts() else {
+        if cairn_common::skip_ledger::skip_without_bun() {
             return;
-        };
+        }
+        let mut server = EvalServer::start_ts().expect("eval server starts");
         assert_eq!(
             server.eval("const n: number = 9; n").value.as_deref(),
             Some("9")
@@ -1047,9 +1059,10 @@ mod eval_server_tests {
 
     #[test]
     fn ts_top_level_await_bare_assignment_persists_and_notes_declarations() {
-        let Some(mut server) = EvalServer::start_ts() else {
+        if cairn_common::skip_ledger::skip_without_bun() {
             return;
-        };
+        }
+        let mut server = EvalServer::start_ts().expect("eval server starts");
         assert!(server.eval("g = await Promise.resolve(100)").succeeded());
         assert_eq!(server.eval("g").value.as_deref(), Some("100"));
         let decl = server.eval("const h = await Promise.resolve(1)");
@@ -1059,9 +1072,10 @@ mod eval_server_tests {
 
     #[test]
     fn ts_top_level_return_yields_value() {
-        let Some(mut server) = EvalServer::start_ts() else {
+        if cairn_common::skip_ledger::skip_without_bun() {
             return;
-        };
+        }
+        let mut server = EvalServer::start_ts().expect("eval server starts");
         assert_eq!(server.eval("return 5 + 5").value.as_deref(), Some("10"));
         let r = server.eval("const os = await import('node:os'); return typeof os.tmpdir");
         assert_eq!(r.value.as_deref(), Some("\"function\""));
@@ -1069,9 +1083,10 @@ mod eval_server_tests {
 
     #[test]
     fn ts_static_import_returns_clear_error() {
-        let Some(mut server) = EvalServer::start_ts() else {
+        if cairn_common::skip_ledger::skip_without_bun() {
             return;
-        };
+        }
+        let mut server = EvalServer::start_ts().expect("eval server starts");
         let r = server.eval("import x from 'node:os'");
         assert!(!r.succeeded());
         assert_eq!(server.eval("1 + 1").value.as_deref(), Some("2"));
@@ -1079,9 +1094,10 @@ mod eval_server_tests {
 
     #[test]
     fn ts_user_thrown_syntaxerror_does_not_double_execute() {
-        let Some(mut server) = EvalServer::start_ts() else {
+        if cairn_common::skip_ledger::skip_without_bun() {
             return;
-        };
+        }
+        let mut server = EvalServer::start_ts().expect("eval server starts");
         assert!(server.eval("count = 0").succeeded());
         let r = server.eval("count++; throw new SyntaxError('nope')");
         assert!(!r.succeeded());
@@ -1090,9 +1106,10 @@ mod eval_server_tests {
 
     #[test]
     fn ts_malformed_request_is_framed_error() {
-        let Some(mut server) = EvalServer::start_ts() else {
+        if cairn_common::skip_ledger::skip_without_bun() {
             return;
-        };
+        }
+        let mut server = EvalServer::start_ts().expect("eval server starts");
         let r = server.send_raw("not json at all");
         assert!(!r.succeeded());
         assert_eq!(server.eval("2 + 2").value.as_deref(), Some("4"));

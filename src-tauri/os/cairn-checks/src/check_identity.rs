@@ -9,9 +9,12 @@ pub const CHECK_PARSER_VERSION: u32 = 2;
 const CONTENT_IDENTITY_VERSION: &str = "check-content-v1";
 
 pub const RUST_SKIP_LEDGER_ENVIRONMENT: &[&str] = &[
+    "CAIRN_BUN_TESTS_OPTIONAL",
     "CAIRN_JJ_TESTS_OPTIONAL",
+    "CAIRN_PYTHON_TESTS_OPTIONAL",
     "CAIRN_SYNC_TESTS_OPTIONAL",
     "CAIRN_TEST_SYNC_URL",
+    "CAIRN_WRITE_PERMISSION_TESTS_OPTIONAL",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -588,9 +591,12 @@ mod tests {
         assert_eq!(
             verdict_environment_names(&check),
             vec![
+                "CAIRN_BUN_TESTS_OPTIONAL",
                 "CAIRN_JJ_TESTS_OPTIONAL",
+                "CAIRN_PYTHON_TESTS_OPTIONAL",
                 "CAIRN_SYNC_TESTS_OPTIONAL",
                 "CAIRN_TEST_SYNC_URL",
+                "CAIRN_WRITE_PERMISSION_TESTS_OPTIONAL",
                 "CUSTOM_FLAG"
             ]
         );

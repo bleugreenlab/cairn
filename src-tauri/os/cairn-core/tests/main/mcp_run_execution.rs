@@ -4,20 +4,9 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-fn binary_available(bin: &str) -> bool {
-    Command::new(bin)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 #[test]
 fn a_runner_installed_ancestor_tree_resolves_a_bare_specifier() {
-    if !binary_available("bun") {
-        eprintln!(
-            "skipping a_runner_installed_ancestor_tree_resolves_a_bare_specifier: bun not resolvable"
-        );
+    if cairn_common::skip_ledger::skip_without_bun() {
         return;
     }
     let temp = TempDir::new().unwrap();
