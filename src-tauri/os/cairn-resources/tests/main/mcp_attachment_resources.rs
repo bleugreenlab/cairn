@@ -38,7 +38,6 @@ async fn a_removed_image_reads_as_its_tombstone() {
 
     cairn_core_base::attachments::remove_attachment(
         &db,
-        &db,
         &project_id,
         "att",
         &cairn_uri::AttachmentScopeRef::Issue(7),

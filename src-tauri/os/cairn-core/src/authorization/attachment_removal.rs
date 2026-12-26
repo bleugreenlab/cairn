@@ -7,7 +7,6 @@ use cairn_uri::{build_project_attachment_uri, AttachmentRef, AttachmentScopeRef}
 #[allow(clippy::too_many_arguments)]
 pub async fn remove_as_operator(
     db: &LocalDb,
-    private: &LocalDb,
     project_id: &str,
     project_key: &str,
     scope: &AttachmentScopeRef,
@@ -21,16 +20,8 @@ pub async fn remove_as_operator(
     if reason.is_empty() {
         return Err(AttachmentError::ReasonRequired);
     }
-    let preflight = removal_preflight(
-        db,
-        private,
-        project_id,
-        project_key,
-        scope,
-        ordinal,
-        include_shared,
-    )
-    .await?;
+    let preflight =
+        removal_preflight(db, project_id, project_key, scope, ordinal, include_shared).await?;
     let decision_id = if preflight.row.removal.is_some() {
         None
     } else {
@@ -50,7 +41,7 @@ pub async fn remove_as_operator(
             .summary
             .push_str(&format!(" (content hash: {})", preflight.row.content_hash));
         Some(
-            crate::authorization::journal_operator_act(private, &authority, operator)
+            crate::authorization::journal_operator_act(db, &authority, operator)
                 .await
                 .map_err(|error| AttachmentError::Reference {
                     operation: "journal removal",
@@ -60,7 +51,6 @@ pub async fn remove_as_operator(
     };
     remove_attachment(
         db,
-        private,
         project_id,
         project_key,
         scope,

@@ -219,7 +219,6 @@ pub(crate) async fn attachment_removal_authority(
     };
     match cairn_core_base::attachments::removal_preflight(
         &db,
-        &orch.db.local,
         &project_id,
         project,
         &ask.scope,
@@ -254,7 +253,6 @@ async fn remove(
         .map_err(|error| build_failure(index, item, error))?;
     let preflight = cairn_core_base::attachments::removal_preflight(
         &db,
-        &orch.db.local,
         &project_id,
         project,
         &ask.scope,
@@ -329,7 +327,6 @@ async fn remove(
         .unwrap_or_else(|| "an agent run".to_string());
     let outcome = cairn_core_base::attachments::remove_attachment(
         &db,
-        &orch.db.local,
         &project_id,
         project,
         &ask.scope,

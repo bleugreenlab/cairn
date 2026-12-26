@@ -96,6 +96,220 @@ async fn assert_seeks(db: &LocalDb, sql: &str, binds: usize, using: &str) {
 }
 
 #[tokio::test]
+async fn managed_cas_retention_keeps_live_and_legacy_bytes_across_pages() {
+    let (_temp, db) = private_db().await;
+    db.execute(crate::storage::TEST_PROJECT_SQL, ())
+        .await
+        .unwrap();
+    let cutoff = NOW - INLINE_CONTENT_RECOVERY_AGE_S;
+    let oldest = cutoff - 2;
+    db.execute(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1)
+         INSERT INTO cas_cache(hash, content, fetched_at, managed)
+         SELECT printf('live-%04d', n), x'01', ?2, 1 FROM seq",
+        (PAGE_ROWS as i64, oldest),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO attachments(project_id, scope, scope_key, ordinal, content_hash,
+                                 kind, file_name, created_at, retired_at)
+         SELECT 'project', 'project', '', rowid, hash, 'file', 'file', 1, 1 FROM cas_cache",
+        (),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO cas_cache (hash, content, fetched_at, managed) VALUES
+           ('a-first-orphan', x'01', ?1, 1),
+           ('z-same-age-orphan', x'01', ?1, 1),
+           ('later-old-orphan', x'01', ?2, 1),
+           ('at-boundary', x'01', ?3, 1),
+           ('new', x'01', ?3 + 1, 1),
+           ('legacy-only', x'01', ?2, 1),
+           ('exact-alias', x'01', ?2, 1),
+           ('shared', x'01', ?2, 1)",
+        (oldest, cutoff - 1, cutoff),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO cas_cache (hash, content, fetched_at) VALUES ('historical-hash', x'01', ?1)",
+        (oldest,),
+    )
+    .await
+    .unwrap();
+    db.exclusive(|conn| {
+        Box::pin(async move {
+            crate::storage::content_store::put_inline_content(conn, "historical-hash", b"\x01")
+                .await
+        })
+    })
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO image_refs(project_id, issue_number, ordinal, content_hash, created_at) VALUES
+           ('project', 7, 1, 'legacy-only', 1),
+           ('project', 7, 2, 'exact-alias', 1)",
+        (),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO attachments(project_id, scope, scope_key, issue_number, ordinal, content_hash,
+                                 kind, file_name, created_at, removed_at) VALUES
+           ('project', 'issue', '7', 7, 1, 'different-hash', 'image', 'image', 1, 2),
+           ('project', 'issue', '7', 7, 2, 'exact-alias', 'image', 'image', 1, 2),
+           ('project', 'issue', '7', 7, 3, 'shared', 'image', 'image', 1, 2),
+           ('project', 'issue', '7', 7, 4, 'shared', 'image', 'image', 1, NULL)",
+        (),
+    )
+    .await
+    .unwrap();
+
+    let rules = [Eviction::OrphanedInlineContent];
+    let budget = EvictorBudget {
+        pass_rows: 1,
+        ..UNBOUNDED
+    };
+    let mut state = EvictorState::default();
+    let report = run_rules(&db, NOW, budget, &mut state, &rules).await;
+    assert_eq!(report.end, PassEnd::RowBudget);
+    assert_eq!(report.rules[0].error, None);
+    assert!(!report.rules[0].finished);
+    assert_eq!(report.rules[0].select_ms.len(), 1);
+    assert_eq!(report.rows(), 1);
+    assert_eq!(
+        state.inline_content,
+        Some((oldest, format!("live-{:04}", PAGE_ROWS - 1)))
+    );
+
+    let report = run_rules(&db, NOW, UNBOUNDED, &mut state, &rules).await;
+    let rule = &report.rules[0];
+    assert_eq!(rule.error, None);
+    assert!(rule.finished);
+    assert_eq!(rule.select_ms.len(), 1);
+    assert!(state.inline_content.is_none());
+    assert_eq!(rule.rows, 3);
+    assert_eq!(rule.max_page_rows, 3);
+
+    let remaining = db
+        .query_all(
+            "SELECT hash FROM cas_cache WHERE hash NOT LIKE 'live-%' ORDER BY hash",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining,
+        [
+            "at-boundary",
+            "historical-hash",
+            "legacy-only",
+            "new",
+            "shared"
+        ]
+    );
+    assert_eq!(
+        db.query_opt(
+            "SELECT managed FROM cas_cache WHERE hash = 'historical-hash'",
+            (),
+            |row| { row.i64(0) }
+        )
+        .await
+        .unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        db.get_content("historical-hash").await.unwrap(),
+        Some(vec![1])
+    );
+
+    for (sql, binds) in [
+        (INLINE_CONTENT_FIRST, 2),
+        (INLINE_CONTENT_SAME_AGE, 3),
+        (INLINE_CONTENT_LATER, 3),
+    ] {
+        let plan = query_plan(&db, sql, binds).await;
+        assert!(
+            plan.iter()
+                .any(|line| line.starts_with("SEARCH")
+                    && line.contains("idx_cas_cache_fetched_hash")),
+            "{sql}: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.starts_with("SCAN") || line.contains("SORTER")),
+            "{sql}: {plan:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn managed_cas_sweep_rechecks_keys_after_a_same_hash_write() {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    let (_temp, db) = private_db().await;
+    let db = Arc::new(db);
+    db.execute(crate::storage::TEST_PROJECT_SQL, ())
+        .await
+        .unwrap();
+    let cutoff = NOW - INLINE_CONTENT_RECOVERY_AGE_S;
+    db.execute(
+        "INSERT INTO cas_cache(hash, content, fetched_at, managed) VALUES
+            ('same-hash', x'01', ?1, 1), ('freshened', x'01', ?1, 1), ('unmanaged', x'01', ?1, 1)",
+        (cutoff - 1,),
+    )
+    .await
+    .unwrap();
+    let selected = Arc::new(Barrier::new(2));
+    let committed = Arc::new(Barrier::new(2));
+    let sweep = {
+        let (db, selected, committed) = (db.clone(), selected.clone(), committed.clone());
+        tokio::spawn(async move {
+            let selection = select_inline_content(&db, cutoff, None).await;
+            selected.wait().await;
+            committed.wait().await;
+            let (hashes, _, _) = selection.unwrap();
+            assert_eq!(hashes, ["freshened", "same-hash", "unmanaged"]);
+            sweep_inline_content(&db, cutoff, hashes).await.unwrap()
+        })
+    };
+    selected.wait().await;
+    db.exclusive(|conn| {
+        Box::pin(async move {
+            crate::storage::content_store::put_inline_content(conn, "same-hash", b"\x01").await?;
+            conn.execute(
+                "INSERT INTO attachments(project_id, scope, scope_key, ordinal, content_hash,
+                                         kind, file_name, created_at)
+                 VALUES ('project', 'project', '', 1, 'same-hash', 'file', 'file', 1)",
+                (),
+            )
+            .await?;
+            conn.execute(
+                "UPDATE cas_cache SET fetched_at = ?1 WHERE hash = 'freshened'",
+                (cutoff,),
+            )
+            .await?;
+            conn.execute(
+                "UPDATE cas_cache SET managed = 0 WHERE hash = 'unmanaged'",
+                (),
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    committed.wait().await;
+    assert_eq!(sweep.await.unwrap(), 0);
+    assert_eq!(db.get_content("same-hash").await.unwrap(), Some(vec![1]));
+}
+
+#[tokio::test]
 async fn every_selection_and_delete_seeks() {
     let (_temp, db) = private_db().await;
     const ROWID: &str = "USING INTEGER PRIMARY KEY";
@@ -3176,6 +3390,14 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
     let old = NOW - 3 * 24 * HOUR;
     let days = |n: i64| NOW - n * DAY_S;
     match eviction {
+        Eviction::OrphanedInlineContent => {
+            db.execute(
+                "INSERT INTO cas_cache(hash, content, fetched_at, managed) VALUES ('old', x'01', ?1, 1)",
+                (old,),
+            )
+            .await
+            .unwrap();
+        }
         Eviction::WatchdogLifecycle => {
             seed_wait_owners(db).await;
             insert_watchdog(db, "watchdog-old", "phase_transition", days(8)).await;

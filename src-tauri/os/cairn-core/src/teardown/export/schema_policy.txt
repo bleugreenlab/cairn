@@ -47,7 +47,7 @@ bucket_uploads id:0o bucket_id:0o path:0o mutation:0o sha256:0o size_bytes:0o co
 buckets id:0o project_id:0o thread_id:0o name:0o max_bytes:0o retention_policy_json:0o sensitivity:0o lineage:0o created_by_principal_json:0o created_by_appearance_json:0o approved_request_id:0o created_at:0o deleted_at:0o deleted_by_principal_json:0o deleted_by_appearance_json:0o
 cached_result_slimming_state id:0o cursor_rowid:0o rewritten:0o completed_at:0o
 cairn_schema_migrations version:0o name:0o applied_at:0o
-cas_cache hash:0o content:0o fetched_at:0o
+cas_cache hash:0o content:0o fetched_at:0o managed:0o
 channel_ask_action action_ref:0o kind:0o lease_token:0o lease_until:0o attempt_count:0o last_error:0o domain_resolved_at:0o parked_at:0o parked_reason:0o
 channel_ask_resolution binding_ref:0o action_ref:0o kind:0o answer:0o winner_provider:0o winner_conversation:0o resolved_at:0o domain_resolved_at:0o resolution_id:0o winner_surface:0o winner_actor:0o
 channel_conversation_binding provider:0o conversation:0o target_uri:0o binding_kind:0o message_classes:0o bound_at:0o

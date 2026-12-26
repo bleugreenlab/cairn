@@ -5,6 +5,7 @@ use futures_util::future::BoxFuture;
 
 use super::check_passes;
 use super::check_transports;
+use super::content_store::has_live_content_reference;
 use super::history_pack;
 use crate::storage::{
     CheckpointReport, DbResult, DrainBudget, DrainHolder, LocalDb, MaintenanceRead, RowExt,
@@ -422,14 +423,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
          claim; pruning when origin first passes head_after is unsound, since origin can be \
          rewritten later",
     ),
-    undecided(
-        "cas_cache",
-        "cairn/4648",
-        "not a cache on a private database: 99% of rows (944 of 949 MB on 10-30) are the \
-         authoritative bytes of local attachments; only rows 4648's reference inventory \
-         proves unreferenced may go",
-    )
-    .budget(1_024),
+    evict("cas_cache", Eviction::OrphanedInlineContent).budget(1_024),
     evict("check_result_cache", Eviction::OldCheckCache).budget(1_400),
     evict("instinct_shadow_predictions", Eviction::OldInstinctPredictions).budget(64),
     owned_by(
@@ -926,6 +920,7 @@ const DAY_S: i64 = 86_400;
 
 pub const DEFAULT_HISTORY_WINDOW_S: i64 = 30 * DAY_S;
 const DONE_OUTBOX_AGE_S: i64 = DAY_S;
+const INLINE_CONTENT_RECOVERY_AGE_S: i64 = DAY_S;
 const APPLIED_SEARCH_OUTBOX_AGE_S: i64 = DAY_S;
 const TERMINAL_STREAM_AGE_S: i64 = DAY_S;
 const INVALIDATED_CODEMAP_AGE_S: i64 = DAY_S;
@@ -1138,10 +1133,11 @@ pub enum Eviction {
     OldCheckObservations,
     PackedHistory,
     QueueEvidence,
+    OrphanedInlineContent,
 }
 
 impl Eviction {
-    pub const ALL: [Eviction; 31] = [
+    pub const ALL: [Eviction; 32] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1173,6 +1169,7 @@ impl Eviction {
         Eviction::OldCheckCache,
         Eviction::OldCheckObservations,
         Eviction::PackedHistory,
+        Eviction::OrphanedInlineContent,
     ];
 
     pub fn name(self) -> &'static str {
@@ -1208,12 +1205,14 @@ impl Eviction {
             Eviction::OldCheckObservations => "old_check_observations",
             Eviction::PackedHistory => "packed_history",
             Eviction::QueueEvidence => "queue_evidence",
+            Eviction::OrphanedInlineContent => "orphaned_inline_content",
         }
     }
 
     pub fn tables(self) -> &'static [&'static str] {
         match self {
             Eviction::DoneOutbox => &["effect_outbox"],
+            Eviction::OrphanedInlineContent => &["cas_cache"],
             Eviction::AppliedSearchOutbox => &["search_outbox"],
             Eviction::TerminalStreams => &["message_streams", "message_stream_chunks"],
             Eviction::InvalidatedCodemaps => &["codemap_cache"],
@@ -1282,6 +1281,9 @@ impl Eviction {
     }
 
     async fn page(self, db: &LocalDb, now: i64, cursor: &mut Cursor) -> DbResult<Page> {
+        if self == Eviction::OrphanedInlineContent {
+            return inline_content_page(db, now, &mut cursor.inline_content).await;
+        }
         if self == Eviction::QueueEvidence {
             let started = Instant::now();
             if !cursor.gated_evidence.finished() {
@@ -1438,6 +1440,7 @@ impl Eviction {
             Eviction::PlainPassTestResults => unreachable!("paged by check_passes"),
             Eviction::PackedHistory => unreachable!("paged by history_pack::evict"),
             Eviction::QueueEvidence => unreachable!("paged by queue_evidence"),
+            Eviction::OrphanedInlineContent => unreachable!("paged by inline_content_page"),
             Eviction::UnownedCheckTransports => unreachable!("paged by check_transports"),
         };
         let select = started.elapsed();
@@ -1979,6 +1982,7 @@ struct Cursor {
     transport_payloads: bool,
     history_window_secs: i64,
     packed: history_pack::evict::PackedWalk,
+    inline_content: Option<InlineContentKey>,
 }
 
 #[derive(Debug, Default)]
@@ -2010,6 +2014,109 @@ struct Page {
     select: Duration,
     write: Duration,
     done: bool,
+}
+
+type InlineContentKey = (i64, String);
+
+const INLINE_CONTENT_FIRST: &str =
+    "SELECT fetched_at, hash FROM cas_cache WHERE managed = 1 AND fetched_at < ?1
+     ORDER BY fetched_at, hash LIMIT ?2";
+const INLINE_CONTENT_SAME_AGE: &str =
+    "SELECT fetched_at, hash FROM cas_cache WHERE managed = 1 AND fetched_at = ?1 AND hash > ?2
+     ORDER BY fetched_at, hash LIMIT ?3";
+const INLINE_CONTENT_LATER: &str =
+    "SELECT fetched_at, hash FROM cas_cache WHERE managed = 1 AND fetched_at > ?1 AND fetched_at < ?2
+     ORDER BY fetched_at, hash LIMIT ?3";
+const INLINE_CONTENT_DELETE: &str =
+    "DELETE FROM cas_cache WHERE hash = ?1 AND managed = 1 AND fetched_at < ?2";
+
+async fn select_inline_content(
+    db: &LocalDb,
+    cutoff: i64,
+    after: Option<InlineContentKey>,
+) -> DbResult<(Vec<String>, Option<InlineContentKey>, bool)> {
+    db.read(move |conn| {
+        Box::pin(async move {
+            let mut keys = Vec::new();
+            if let Some((age, hash)) = after {
+                if age < cutoff {
+                    let mut rows = conn
+                        .query(INLINE_CONTENT_SAME_AGE, (age, hash, PAGE_ROWS as i64))
+                        .await?;
+                    while let Some(row) = rows.next().await? {
+                        keys.push((row.i64(0)?, row.text(1)?));
+                    }
+                    drop(rows);
+                    if keys.len() < PAGE_ROWS {
+                        let remaining = (PAGE_ROWS - keys.len()) as i64;
+                        let mut rows = conn
+                            .query(INLINE_CONTENT_LATER, (age, cutoff, remaining))
+                            .await?;
+                        while let Some(row) = rows.next().await? {
+                            keys.push((row.i64(0)?, row.text(1)?));
+                        }
+                    }
+                }
+            } else {
+                let mut rows = conn
+                    .query(INLINE_CONTENT_FIRST, (cutoff, PAGE_ROWS as i64))
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    keys.push((row.i64(0)?, row.text(1)?));
+                }
+            }
+            let done = keys.len() < PAGE_ROWS;
+            let next = if done { None } else { keys.last().cloned() };
+            let mut candidates = Vec::new();
+            for (_, hash) in keys {
+                if !has_live_content_reference(conn, &hash).await? {
+                    candidates.push(hash);
+                }
+            }
+            Ok((candidates, next, done))
+        })
+    })
+    .await
+}
+
+async fn sweep_inline_content(db: &LocalDb, cutoff: i64, hashes: Vec<String>) -> DbResult<usize> {
+    if hashes.is_empty() {
+        return Ok(0);
+    }
+    db.exclusive(move |conn| {
+        let hashes = hashes.clone();
+        Box::pin(async move {
+            let mut removed = 0;
+            for hash in hashes {
+                if !has_live_content_reference(conn, &hash).await? {
+                    removed += conn.execute(INLINE_CONTENT_DELETE, (hash, cutoff)).await? as usize;
+                }
+            }
+            Ok(removed)
+        })
+    })
+    .await
+}
+
+async fn inline_content_page(
+    db: &LocalDb,
+    now: i64,
+    cursor: &mut Option<InlineContentKey>,
+) -> DbResult<Page> {
+    let cutoff = now.saturating_sub(INLINE_CONTENT_RECOVERY_AGE_S);
+    let started = Instant::now();
+    let (hashes, next, done) = select_inline_content(db, cutoff, cursor.clone()).await?;
+    let select = started.elapsed();
+    let started = Instant::now();
+    let rows = sweep_inline_content(db, cutoff, hashes).await?;
+    *cursor = next;
+    Ok(Page {
+        rows,
+        bytes: 0,
+        select,
+        write: started.elapsed(),
+        done,
+    })
 }
 
 async fn retire_queue_rows(conn: &TrackedConnection, rowids: &[i64], now: i64) -> DbResult<()> {
@@ -3225,6 +3332,7 @@ struct FoldCost {
 #[derive(Debug, Default)]
 pub struct EvictorState {
     gated_evidence: super::queue_evidence::GatedEvidenceWalk,
+    inline_content: Option<InlineContentKey>,
     costs: HashMap<Eviction, FoldCost>,
     recent_work_ms: VecDeque<u64>,
     unfolded: Option<(Eviction, usize)>,
@@ -3629,6 +3737,7 @@ pub async fn run_rules(
                 super::queue_evidence::GatedEvidenceWalk::default()
             },
             history_window_secs: state.history_window_secs(),
+            inline_content: state.inline_content.clone(),
             ..Cursor::default()
         };
         loop {
@@ -3657,6 +3766,9 @@ pub async fn run_rules(
             }
             match eviction.page(db, now, &mut cursor).await {
                 Ok(page) => {
+                    if eviction == Eviction::OrphanedInlineContent {
+                        state.inline_content = cursor.inline_content.clone();
+                    }
                     if eviction == Eviction::QueueEvidence {
                         state.gated_evidence = if page.done {
                             super::queue_evidence::GatedEvidenceWalk::default()

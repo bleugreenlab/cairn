@@ -1,4 +1,8 @@
-use crate::storage::{content_store::content_hash, LocalDb};
+use crate::storage::content_store::{
+    content_hash, delete_inline_content, get_inline_content, has_live_content_reference,
+    put_inline_content,
+};
+use crate::storage::{DbResult, LocalDb, TrackedConnection};
 use base64::Engine;
 use cairn_db::storage::RowExt;
 use cairn_uri::{
@@ -180,10 +184,7 @@ pub enum AttachmentError {
     },
     #[error("attachment {uri} was retired and no longer resolves")]
     Retired { uri: String },
-    #[error(
-        "{uri} was removed by {removed_by} on {when}: {reason}. Its stored bytes were \
-         deleted, so this record is all that remains"
-    )]
+    #[error("{uri} was removed by {removed_by} on {when}: {reason}. This address no longer serves bytes")]
     Removed {
         uri: String,
         removed_by: String,
@@ -445,7 +446,7 @@ async fn mint_reference(
     media_type: &str,
     declared_media_type: Option<&str>,
     file_name: &str,
-    byte_size: usize,
+    bytes: Vec<u8>,
     provenance: &AttachmentProvenance,
 ) -> Result<i32, AttachmentError> {
     let project_id = scope.project_id.clone();
@@ -458,10 +459,11 @@ async fn mint_reference(
     let media_type = media_type.to_string();
     let declared_media_type = declared_media_type.map(str::to_string);
     let file_name = file_name.to_string();
-    let byte_size = byte_size as i64;
+    let byte_size = bytes.len() as i64;
+    let bytes: std::sync::Arc<[u8]> = bytes.into();
     let provenance = provenance.clone();
 
-    db.write(move |conn| {
+    db.exclusive(move |conn| {
         let project_id = project_id.clone();
         let scope_key = scope_key.clone();
         let thread_id = thread_id.clone();
@@ -470,7 +472,9 @@ async fn mint_reference(
         let declared_media_type = declared_media_type.clone();
         let file_name = file_name.clone();
         let provenance = provenance.clone();
+        let bytes = bytes.clone();
         Box::pin(async move {
+            put_inline_content(conn, &hash, &bytes).await?;
             let mut rows = conn
                 .query(
                     "SELECT COALESCE(MAX(ordinal), 0) FROM attachments
@@ -551,12 +555,6 @@ pub async fn store_attachment_bytes(
     let byte_size = bytes.len();
 
     let hash = content_hash(&bytes);
-    db.put_content(&hash, &bytes)
-        .await
-        .map_err(|message| AttachmentError::Store {
-            operation: "write",
-            message,
-        })?;
     let ordinal = mint_reference(
         db,
         scope,
@@ -565,7 +563,7 @@ pub async fn store_attachment_bytes(
         &media_type,
         declared_media_type,
         &file_name,
-        byte_size,
+        bytes,
         provenance,
     )
     .await?;
@@ -628,14 +626,12 @@ pub async fn store_image_base64(
     .map(|stored| stored.uri)
 }
 
-pub async fn resolve_attachment(
-    db: &LocalDb,
-    project_id: &str,
+fn unregistered_attachment(
     project_key: &str,
     scope: &AttachmentScopeRef,
     ordinal: i32,
-) -> Result<AttachmentRow, AttachmentError> {
-    let unregistered = || AttachmentError::Unregistered {
+) -> AttachmentError {
+    AttachmentError::Unregistered {
         uri: build_project_attachment_uri(
             project_key,
             &AttachmentRef::Scoped {
@@ -643,25 +639,59 @@ pub async fn resolve_attachment(
                 ordinal,
             },
         ),
-    };
+    }
+}
+
+async fn attachment_row(
+    conn: &TrackedConnection,
+    project_id: &str,
+    scope: &AttachmentScopeRef,
+    scope_name: &str,
+    scope_key: &str,
+    ordinal: i32,
+) -> DbResult<Option<AttachmentRow>> {
+    let mut rows = conn
+        .query(
+            format!(
+                "SELECT {ATTACHMENT_COLUMNS} FROM attachments
+             WHERE project_id = ?1 AND scope = ?2 AND scope_key = ?3 AND ordinal = ?4
+             LIMIT 1"
+            ),
+            (project_id, scope_name, scope_key, ordinal as i64),
+        )
+        .await?;
+    rows.next()
+        .await?
+        .map(|row| map_attachment_row(scope, &row))
+        .transpose()
+}
+
+pub async fn resolve_attachment(
+    db: &LocalDb,
+    project_id: &str,
+    project_key: &str,
+    scope: &AttachmentScopeRef,
+    ordinal: i32,
+) -> Result<AttachmentRow, AttachmentError> {
+    let unregistered = || unregistered_attachment(project_key, scope, ordinal);
     let Some((scope_name, scope_key)) = scope_key_of(db, project_id, scope).await? else {
         return Err(unregistered());
     };
+    let project = project_id.to_owned();
     let scope_for_row = scope.clone();
-    db.query_opt(
-        format!(
-            "SELECT {ATTACHMENT_COLUMNS} FROM attachments
-             WHERE project_id = ?1 AND scope = ?2 AND scope_key = ?3 AND ordinal = ?4
-             LIMIT 1"
-        ),
-        (
-            project_id.to_string(),
-            scope_name,
-            scope_key,
-            ordinal as i64,
-        ),
-        move |row| map_attachment_row(&scope_for_row, row),
-    )
+    db.read(move |conn| {
+        Box::pin(async move {
+            attachment_row(
+                conn,
+                &project,
+                &scope_for_row,
+                scope_name,
+                &scope_key,
+                ordinal,
+            )
+            .await
+        })
+    })
     .await
     .map_err(|error| AttachmentError::Reference {
         operation: "resolve",
@@ -686,17 +716,10 @@ pub async fn resolve_content_hash(
     }
 }
 
-pub async fn fetch_bytes(db: &LocalDb, hash: &str) -> Result<Vec<u8>, AttachmentError> {
-    let bytes = db
-        .get_content(hash)
-        .await
-        .map_err(|message| AttachmentError::Store {
-            operation: "read",
-            message,
-        })?
-        .ok_or_else(|| AttachmentError::Missing {
-            hash: hash.to_string(),
-        })?;
+fn checked_bytes(hash: &str, bytes: Option<Vec<u8>>) -> Result<Vec<u8>, AttachmentError> {
+    let bytes = bytes.ok_or_else(|| AttachmentError::Missing {
+        hash: hash.to_string(),
+    })?;
     if content_hash(&bytes) != hash {
         return Err(AttachmentError::Corrupt {
             hash: hash.to_string(),
@@ -719,33 +742,59 @@ pub async fn fetch_attachment(
     project_key: &str,
     reference: &AttachmentRef,
 ) -> Result<FetchedAttachment, AttachmentError> {
-    let row = match reference {
-        AttachmentRef::Hash(hash) => {
-            // WHY: A broker can still hold tombstoned bytes; hash permalinks must not fetch them back.
-            if let Some(removal) = removal_of_hash(db, hash).await? {
-                return Err(removal.refusal(build_project_attachment_uri(project_key, reference)));
-            }
-            None
-        }
-        AttachmentRef::Scoped { scope, ordinal } => {
-            let row = resolve_attachment(db, project_id, project_key, scope, *ordinal).await?;
-            if let Some(removal) = &row.removal {
-                return Err(removal.refusal(row.canonical_uri(project_key)));
-            }
-            if row.retired_at.is_some() {
-                return Err(AttachmentError::Retired {
-                    uri: row.attachment_uri(project_key),
-                });
-            }
-            Some(row)
-        }
+    let scope_key = match reference {
+        AttachmentRef::Hash(_) => None,
+        AttachmentRef::Scoped { scope, ordinal } => Some(
+            scope_key_of(db, project_id, scope)
+                .await?
+                .ok_or_else(|| unregistered_attachment(project_key, scope, *ordinal))?,
+        ),
     };
-    let hash = match (&row, reference) {
-        (Some(row), _) => row.content_hash.clone(),
-        (None, AttachmentRef::Hash(hash)) => hash.clone(),
-        (None, AttachmentRef::Scoped { .. }) => unreachable!("a scoped reference resolved a row"),
-    };
-    let bytes = fetch_bytes(db, &hash).await?;
+    let project = project_id.to_owned();
+    let key = project_key.to_owned();
+    let reference = reference.clone();
+    let (row, hash, bytes) = db
+        .read(move |conn| {
+            Box::pin(async move {
+                let (row, hash) = match reference {
+                    AttachmentRef::Hash(hash) => {
+                        if let Some(removal) = removal_of_hash(conn, &hash).await? {
+                            let uri =
+                                build_project_attachment_uri(&key, &AttachmentRef::Hash(hash));
+                            return Ok(Err(removal.refusal(uri)));
+                        }
+                        (None, hash)
+                    }
+                    AttachmentRef::Scoped { scope, ordinal } => {
+                        let (scope_name, scope_key) = scope_key.expect("scoped attachment key");
+                        let Some(row) =
+                            attachment_row(conn, &project, &scope, scope_name, &scope_key, ordinal)
+                                .await?
+                        else {
+                            return Ok(Err(unregistered_attachment(&key, &scope, ordinal)));
+                        };
+                        if let Some(removal) = &row.removal {
+                            return Ok(Err(removal.refusal(row.canonical_uri(&key))));
+                        }
+                        if row.retired_at.is_some() {
+                            return Ok(Err(AttachmentError::Retired {
+                                uri: row.attachment_uri(&key),
+                            }));
+                        }
+                        let hash = row.content_hash.clone();
+                        (Some(row), hash)
+                    }
+                };
+                let bytes = get_inline_content(conn, &hash).await?;
+                Ok(Ok((row, hash, bytes)))
+            })
+        })
+        .await
+        .map_err(|error| AttachmentError::Store {
+            operation: "read",
+            message: error.to_string(),
+        })??;
+    let bytes = checked_bytes(&hash, bytes)?;
     let file_name = row
         .as_ref()
         .map(|row| row.file_name.clone())
@@ -864,7 +913,6 @@ pub async fn list_attachments(
     })
 }
 
-// WHY: Retirement cannot reclaim bytes: the private cache mixes authoritative private objects with broker copies.
 pub async fn retire_attachment(
     db: &LocalDb,
     project_id: &str,
@@ -900,31 +948,31 @@ pub async fn retire_attachment(
 }
 
 async fn removal_of_hash(
-    db: &LocalDb,
+    conn: &TrackedConnection,
     hash: &str,
-) -> Result<Option<AttachmentRemoval>, AttachmentError> {
-    db.query_opt(
-        "SELECT removed_at, removed_by, removal_reason, removal_decision_id FROM attachments
+) -> DbResult<Option<AttachmentRemoval>> {
+    let mut rows = conn
+        .query(
+            "SELECT removed_at, removed_by, removal_reason, removal_decision_id FROM attachments
          WHERE content_hash = ?1 AND removed_at IS NOT NULL
-           AND NOT EXISTS (
-               SELECT 1 FROM attachments WHERE content_hash = ?1 AND removed_at IS NULL)
          ORDER BY removed_at DESC
          LIMIT 1",
-        (hash.to_string(),),
-        |row| {
-            Ok(AttachmentRemoval {
-                removed_at: row.i64(0)?,
-                removed_by: row.opt_text(1)?.unwrap_or_default(),
-                reason: row.opt_text(2)?.unwrap_or_default(),
-                decision_id: row.opt_text(3)?,
-            })
-        },
-    )
-    .await
-    .map_err(|error| AttachmentError::Reference {
-        operation: "resolve removal",
-        message: error.to_string(),
-    })
+            (hash,),
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    drop(rows);
+    if has_live_content_reference(conn, hash).await? {
+        return Ok(None);
+    }
+    Ok(Some(AttachmentRemoval {
+        removed_at: row.i64(0)?,
+        removed_by: row.opt_text(1)?.unwrap_or_default(),
+        reason: row.opt_text(2)?.unwrap_or_default(),
+        decision_id: row.opt_text(3)?,
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -936,52 +984,51 @@ struct HashReference {
     retired: bool,
 }
 
-async fn references_to(db: &LocalDb, hash: &str) -> Result<Vec<HashReference>, AttachmentError> {
-    db.query_all(
-        "SELECT a.project_id, a.scope, a.scope_key, a.ordinal, a.kind, a.issue_number,
+async fn references_to(conn: &TrackedConnection, hash: &str) -> DbResult<Vec<HashReference>> {
+    let mut rows = conn
+        .query(
+            "SELECT a.project_id, a.scope, a.scope_key, a.ordinal, a.kind, a.issue_number,
                 t.name, p.key, a.retired_at,
                 (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
          FROM attachments a
          JOIN projects p ON p.id = a.project_id
          LEFT JOIN threads t ON t.id = a.thread_id
          WHERE a.content_hash = ?1 AND a.removed_at IS NULL",
-        (hash.to_string(),),
-        |row| {
-            let scope = match row.text(1)?.as_str() {
-                "issue" => AttachmentScopeRef::Issue(row.opt_i64(5)?.unwrap_or_default() as i32),
-                "thread" => AttachmentScopeRef::Thread(cairn_db::lineage::thread_home(
-                    match row.opt_text(6)? {
-                        Some(name) => name,
-                        None => row.text(2)?,
-                    },
-                    row.opt_text(9)?,
-                )),
-                _ => AttachmentScopeRef::Project,
-            };
-            let ordinal = row.i64(3)? as i32;
-            let project_key = row.text(7)?;
-            let reference = AttachmentRef::Scoped {
-                scope: scope.clone(),
-                ordinal,
-            };
-            let uri = match AttachmentKind::from_str(&row.text(4)?) {
-                AttachmentKind::Image => build_project_image_uri(&project_key, &reference),
-                AttachmentKind::File => build_project_attachment_uri(&project_key, &reference),
-            };
-            Ok(HashReference {
-                project_id: row.text(0)?,
-                scope,
-                ordinal,
-                uri,
-                retired: row.opt_i64(8)?.is_some(),
-            })
-        },
-    )
-    .await
-    .map_err(|error| AttachmentError::Reference {
-        operation: "list references",
-        message: error.to_string(),
-    })
+            (hash,),
+        )
+        .await?;
+    let mut references = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let scope = match row.text(1)?.as_str() {
+            "issue" => AttachmentScopeRef::Issue(row.opt_i64(5)?.unwrap_or_default() as i32),
+            "thread" => AttachmentScopeRef::Thread(cairn_db::lineage::thread_home(
+                match row.opt_text(6)? {
+                    Some(name) => name,
+                    None => row.text(2)?,
+                },
+                row.opt_text(9)?,
+            )),
+            _ => AttachmentScopeRef::Project,
+        };
+        let ordinal = row.i64(3)? as i32;
+        let project_key = row.text(7)?;
+        let reference = AttachmentRef::Scoped {
+            scope: scope.clone(),
+            ordinal,
+        };
+        let uri = match AttachmentKind::from_str(&row.text(4)?) {
+            AttachmentKind::Image => build_project_image_uri(&project_key, &reference),
+            AttachmentKind::File => build_project_attachment_uri(&project_key, &reference),
+        };
+        references.push(HashReference {
+            project_id: row.text(0)?,
+            scope,
+            ordinal,
+            uri,
+            retired: row.opt_i64(8)?.is_some(),
+        });
+    }
+    Ok(references)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1016,9 +1063,9 @@ impl RemovalOutcome {
         out.push_str(if self.bytes_deleted {
             " Its stored bytes were deleted from this machine."
         } else {
-            " This machine held no stored copy of its bytes."
+            " No stored bytes were deleted from this machine."
         });
-        out.push_str(" Every address now answers with the tombstone.");
+        out.push_str(" The removed attachment addresses now answer with the tombstone.");
         if !self.unreached.is_empty() {
             out.push_str("\n\nThis removal could not reach:\n");
             for unreached in &self.unreached {
@@ -1045,61 +1092,88 @@ pub struct RemovalPreflight {
     pub retired: Vec<String>,
 }
 
-fn removal_stores<'a>(db: &'a LocalDb, cache: &'a LocalDb) -> Vec<&'a LocalDb> {
-    if std::ptr::eq(db, cache) {
-        vec![db]
-    } else {
-        vec![db, cache]
+#[allow(clippy::too_many_arguments)]
+async fn inspect_removal(
+    conn: &TrackedConnection,
+    project_id: &str,
+    project_key: &str,
+    scope: &AttachmentScopeRef,
+    scope_name: &str,
+    scope_key: &str,
+    ordinal: i32,
+    include_shared: bool,
+) -> DbResult<Result<RemovalPreflight, AttachmentError>> {
+    let Some(row) = attachment_row(conn, project_id, scope, scope_name, scope_key, ordinal).await?
+    else {
+        return Ok(Err(unregistered_attachment(project_key, scope, ordinal)));
+    };
+    let uri = row.canonical_uri(project_key);
+    let mut others = Vec::new();
+    let mut retired = Vec::new();
+    if row.removal.is_none() {
+        for reference in references_to(conn, &row.content_hash).await? {
+            if reference.project_id == project_id
+                && reference.scope == row.scope
+                && reference.ordinal == row.ordinal
+            {
+                continue;
+            }
+            if reference.retired {
+                retired.push(reference.uri);
+            } else {
+                others.push(reference.uri);
+            }
+        }
     }
+    if !others.is_empty() && !include_shared {
+        return Ok(Err(AttachmentError::SharedContent { uri, others }));
+    }
+    Ok(Ok(RemovalPreflight {
+        row,
+        uri,
+        others,
+        retired,
+    }))
 }
 
 pub async fn removal_preflight(
     db: &LocalDb,
-    cache: &LocalDb,
     project_id: &str,
     project_key: &str,
     scope: &AttachmentScopeRef,
     ordinal: i32,
     include_shared: bool,
 ) -> Result<RemovalPreflight, AttachmentError> {
-    let row = resolve_attachment(db, project_id, project_key, scope, ordinal).await?;
-    let uri = row.canonical_uri(project_key);
-    let mut others = Vec::new();
-    let mut retired = Vec::new();
-    if row.removal.is_none() {
-        for (index, store) in removal_stores(db, cache).iter().enumerate() {
-            for reference in references_to(store, &row.content_hash).await? {
-                let is_target = index == 0
-                    && reference.project_id == project_id
-                    && reference.scope == row.scope
-                    && reference.ordinal == row.ordinal;
-                if is_target {
-                    continue;
-                }
-                if reference.retired {
-                    retired.push(reference.uri);
-                } else {
-                    others.push(reference.uri);
-                }
-            }
-        }
-    }
-    if !others.is_empty() && !include_shared {
-        return Err(AttachmentError::SharedContent { uri, others });
-    }
-    Ok(RemovalPreflight {
-        row,
-        uri,
-        others,
-        retired,
+    let Some((scope_name, scope_key)) = scope_key_of(db, project_id, scope).await? else {
+        return Err(unregistered_attachment(project_key, scope, ordinal));
+    };
+    let project_id = project_id.to_owned();
+    let project_key = project_key.to_owned();
+    let scope = scope.clone();
+    db.read(move |conn| {
+        Box::pin(async move {
+            inspect_removal(
+                conn,
+                &project_id,
+                &project_key,
+                &scope,
+                scope_name,
+                &scope_key,
+                ordinal,
+                include_shared,
+            )
+            .await
+        })
     })
+    .await
+    .map_err(|error| AttachmentError::Reference {
+        operation: "inspect removal",
+        message: error.to_string(),
+    })?
 }
 
-// WHY: A team removal must count private references too: the shared cache may hold their only copy.
-#[allow(clippy::too_many_arguments)]
 pub async fn remove_attachment(
     db: &LocalDb,
-    cache: &LocalDb,
     project_id: &str,
     project_key: &str,
     scope: &AttachmentScopeRef,
@@ -1109,84 +1183,92 @@ pub async fn remove_attachment(
     if request.reason.trim().is_empty() {
         return Err(AttachmentError::ReasonRequired);
     }
-    let RemovalPreflight {
-        row,
-        uri,
-        others,
-        retired,
-    } = removal_preflight(
-        db,
-        cache,
-        project_id,
-        project_key,
-        scope,
-        ordinal,
-        request.include_shared,
-    )
-    .await?;
-    if row.removal.is_some() {
-        return Ok(RemovalOutcome {
-            uri: uri.clone(),
-            tombstoned: vec![uri],
-            already_removed: true,
-            bytes_deleted: false,
-            unreached: Vec::new(),
-        });
-    }
-    let hash = row.content_hash.clone();
-    let stores = removal_stores(db, cache);
-
-    // WHY: Tombstone by hash so a reference minted during removal cannot point to deleted bytes.
-    let now = chrono::Utc::now().timestamp();
-    for store in &stores {
-        store
-            .execute(
+    let Some((scope_name, scope_key)) = scope_key_of(db, project_id, scope).await? else {
+        return Err(unregistered_attachment(project_key, scope, ordinal));
+    };
+    let project_id = project_id.to_owned();
+    let project_key = project_key.to_owned();
+    let scope = scope.clone();
+    let request = request.clone();
+    db.exclusive(move |conn| {
+        let (project_id, project_key, scope, scope_key, request) = (
+            project_id.clone(),
+            project_key.clone(),
+            scope.clone(),
+            scope_key.clone(),
+            request.clone(),
+        );
+        Box::pin(async move {
+            let RemovalPreflight {
+                row,
+                uri,
+                others,
+                retired,
+            } = match inspect_removal(
+                conn,
+                &project_id,
+                &project_key,
+                &scope,
+                scope_name,
+                &scope_key,
+                ordinal,
+                request.include_shared,
+            )
+            .await?
+            {
+                Ok(preflight) => preflight,
+                Err(error) => return Ok(Err(error)),
+            };
+            if row.removal.is_some() {
+                return Ok(Ok(RemovalOutcome {
+                    uri: uri.clone(),
+                    tombstoned: vec![uri],
+                    already_removed: true,
+                    bytes_deleted: false,
+                    unreached: Vec::new(),
+                }));
+            }
+            let hash = row.content_hash;
+            conn.execute(
                 "UPDATE attachments
-                 SET removed_at = ?2, removed_by = ?3, removal_reason = ?4,
-                     removal_decision_id = ?5, retired_at = COALESCE(retired_at, ?2)
+                 SET removed_at = unixepoch(), removed_by = ?2, removal_reason = ?3,
+                     removal_decision_id = ?4, retired_at = COALESCE(retired_at, unixepoch())
                  WHERE content_hash = ?1 AND removed_at IS NULL",
                 cairn_db::turso::params![
                     hash.clone(),
-                    now,
-                    request.removed_by.clone(),
+                    request.removed_by,
                     request.reason.trim().to_string(),
-                    request.decision_id.clone(),
+                    request.decision_id,
                 ],
             )
-            .await
-            .map_err(|error| AttachmentError::Reference {
-                operation: "remove",
-                message: error.to_string(),
-            })?;
-    }
-
-    let mut bytes_deleted = false;
-    for store in &stores {
-        bytes_deleted |=
-            store
-                .delete_local_content(&hash)
-                .await
-                .map_err(|message| AttachmentError::Store {
-                    operation: "delete",
-                    message,
-                })?;
-    }
-
-    let unreached: Vec<String> = REMOVAL_LIMITS
-        .iter()
-        .map(|limit| limit.to_string())
-        .collect();
-
-    let mut tombstoned = vec![uri.clone()];
-    tombstoned.extend(others);
-    tombstoned.extend(retired);
-    Ok(RemovalOutcome {
-        uri,
-        tombstoned,
-        already_removed: false,
-        bytes_deleted,
-        unreached,
+            .await?;
+            let still_referenced = has_live_content_reference(conn, &hash).await?;
+            let bytes_deleted = !still_referenced && delete_inline_content(conn, &hash).await?;
+            let mut unreached: Vec<_> = REMOVAL_LIMITS
+                .iter()
+                .map(|limit| limit.to_string())
+                .collect();
+            if still_referenced {
+                unreached
+                    .push("bytes retained for an independent legacy image reference".to_string());
+            }
+            let mut tombstoned = vec![uri.clone()];
+            tombstoned.extend(others);
+            tombstoned.extend(retired);
+            Ok(Ok(RemovalOutcome {
+                uri,
+                tombstoned,
+                already_removed: false,
+                bytes_deleted,
+                unreached,
+            }))
+        })
     })
+    .await
+    .map_err(|error| AttachmentError::Reference {
+        operation: "remove",
+        message: error.to_string(),
+    })?
 }
 
 #[cfg(test)]
@@ -1256,6 +1338,137 @@ mod tests {
             | Some(CairnResource::ProjectAttachment { reference, .. }) => reference,
             other => panic!("{uri} did not parse as an attachment: {other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_attachment_upload_waits_out_an_exclusive_writer() {
+        let (_dir, db) = seeded_db().await;
+        let holder = db.connect().await.unwrap();
+        holder.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+
+        let upload = store(&db, AttachmentAnchor::Project, png(), "held.png");
+        tokio::pin!(upload);
+        tokio::select! {
+            _ = &mut upload => panic!("upload finished while the exclusive writer was held"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+        holder.execute("COMMIT", ()).await.unwrap();
+        let stored = upload.await;
+        assert_eq!(stored.ordinal, 1);
+        let fetched = fetch_image(&db, "p", "cairn", &reference_of(&stored.uri))
+            .await
+            .unwrap();
+        assert_eq!(fetched.bytes, png());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_uploads_deduplicate_bytes_and_mint_distinct_ordinals() {
+        let (_dir, db) = seeded_db().await;
+        let db = std::sync::Arc::new(db);
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(16));
+        let jobs: Vec<_> = (0..16)
+            .map(|uploader| {
+                let db = db.clone();
+                let start = start.clone();
+                tokio::spawn(async move {
+                    start.wait().await;
+                    let mut ordinals = Vec::new();
+                    for n in 0..8 {
+                        let bytes = if n % 2 == 0 {
+                            png()
+                        } else {
+                            format!("file-{uploader}-{n}").into_bytes()
+                        };
+                        let stored = store(&db, AttachmentAnchor::Project, bytes, "upload").await;
+                        ordinals.push(stored.ordinal);
+                    }
+                    ordinals
+                })
+            })
+            .collect();
+        let mut ordinals = Vec::new();
+        for job in jobs {
+            ordinals.extend(job.await.unwrap());
+        }
+        ordinals.sort_unstable();
+        assert_eq!(ordinals, (1..=128).collect::<Vec<_>>());
+        assert_eq!(
+            db.query_opt("SELECT count(*) FROM cas_cache", (), |row| row.i64(0))
+                .await
+                .unwrap(),
+            Some(65)
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_hash_permalink_survives_retention_even_after_dedup() {
+        use crate::storage::retention::{run_rules, Eviction, EvictorBudget, EvictorState};
+
+        let (_dir, db) = seeded_db().await;
+        let hash = content_hash(&png());
+        db.execute(
+            "INSERT INTO cas_cache(hash, content, fetched_at) VALUES (?1, ?2, 1)",
+            (hash.clone(), cairn_db::turso::Value::Blob(png())),
+        )
+        .await
+        .unwrap();
+        let reference = AttachmentRef::Hash(hash);
+        let mut state = EvictorState::default();
+        for dedup in [false, true] {
+            if dedup {
+                store(&db, AttachmentAnchor::Issue(1), png(), "duplicate.png").await;
+                db.execute("DELETE FROM attachments WHERE project_id = 'p'", ())
+                    .await
+                    .unwrap();
+            }
+            let report = run_rules(
+                &db,
+                100_000,
+                EvictorBudget::PRODUCTION,
+                &mut state,
+                &[Eviction::OrphanedInlineContent],
+            )
+            .await;
+            assert!(report.rules[0].finished);
+            assert_eq!(report.rules[0].error, None);
+            assert_eq!(report.rules[0].rows, 0);
+            assert_eq!(
+                fetch_image(&db, "p", "cairn", &reference)
+                    .await
+                    .unwrap()
+                    .bytes,
+                png()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_reference_insert_rolls_back_new_bytes() {
+        let (_dir, db) = seeded_db().await;
+        let bytes = png();
+        let hash = content_hash(&bytes);
+        let error = store_attachment_bytes(
+            &db,
+            &scope(AttachmentAnchor::Project),
+            bytes,
+            "a.png",
+            None,
+            &AttachmentProvenance {
+                author_principal_json: Some("{}".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("attachment authorship"),
+            "{error}"
+        );
+        assert!(db.get_content(&hash).await.unwrap().is_none());
+        assert!(list_attachments(&db, "p", &AttachmentScopeRef::Project)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -1700,7 +1913,6 @@ mod tests {
 
         let outcome = remove_attachment(
             &db,
-            &db,
             "p",
             "cairn",
             &AttachmentScopeRef::Issue(6110),
@@ -1740,7 +1952,6 @@ mod tests {
 
         let again = remove_attachment(
             &db,
-            &db,
             "p",
             "cairn",
             &AttachmentScopeRef::Issue(6110),
@@ -1767,6 +1978,10 @@ mod tests {
     async fn shared_bytes_are_refused_with_their_references_unless_included() {
         let (_dir, db) = seeded_db().await;
         store(&db, AttachmentAnchor::Issue(1), png(), "a.png").await;
+        let before = removal_preflight(&db, "p", "cairn", &AttachmentScopeRef::Issue(1), 1, false)
+            .await
+            .unwrap();
+        assert!(before.others.is_empty());
         store(&db, AttachmentAnchor::Issue(2), png(), "b.png").await;
         store(&db, AttachmentAnchor::Issue(3), png(), "c.png").await;
         retire_attachment(&db, "p", "cairn", &AttachmentScopeRef::Issue(3), 1)
@@ -1775,7 +1990,6 @@ mod tests {
         let hash = content_hash(&png());
 
         let refused = remove_attachment(
-            &db,
             &db,
             "p",
             "cairn",
@@ -1803,7 +2017,6 @@ mod tests {
         .is_ok());
 
         let outcome = remove_attachment(
-            &db,
             &db,
             "p",
             "cairn",
@@ -1836,7 +2049,6 @@ mod tests {
         store(&db, AttachmentAnchor::Issue(1), png(), "a.png").await;
         assert_eq!(
             remove_attachment(
-                &db,
                 &db,
                 "p",
                 "cairn",
@@ -1873,7 +2085,10 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1, "a retired reference is listed, not erased");
         assert_eq!(
-            fetch_bytes(&db, &content_hash(&png())).await.unwrap(),
+            db.get_content(&content_hash(&png()))
+                .await
+                .unwrap()
+                .unwrap(),
             png(),
             "retirement leaves the object exactly where it was"
         );
