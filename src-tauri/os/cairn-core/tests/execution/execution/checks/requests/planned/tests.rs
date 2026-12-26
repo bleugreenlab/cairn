@@ -209,25 +209,6 @@ async fn accepted_with(
     phase: WriteLanePhase,
     request: PlannedCheckRequest,
 ) -> String {
-    file_fixture(orch, key, phase, request, false).await
-}
-
-async fn accepted_inline(
-    orch: &Orchestrator,
-    key: &str,
-    phase: WriteLanePhase,
-    request: PlannedCheckRequest,
-) -> String {
-    file_fixture(orch, key, phase, request, true).await
-}
-
-async fn file_fixture(
-    orch: &Orchestrator,
-    key: &str,
-    phase: WriteLanePhase,
-    request: PlannedCheckRequest,
-    inline: bool,
-) -> String {
     let (snapshot, payload) = Snapshot::capture(&request, phase).unwrap();
     let c = Context {
         write_lane: snapshot,
@@ -256,36 +237,17 @@ async fn file_fixture(
         paced_origin: false,
     };
     let id = filing_id("p", key);
-    let mut json = serde_json::to_value(&c).unwrap();
-    if inline {
-        let lane = json["write_lane"].as_object_mut().unwrap();
-        lane.remove("transport_ref");
-        lane.insert(
-            "transport".into(),
-            serde_json::to_value(&c.write_lane.transport).unwrap(),
-        );
-    }
-    let json = json.to_string();
+    let json = serde_json::to_string(&c).unwrap();
     accept_with_context(
         &orch.db.local,
         &spec,
         "fix",
         &Coordinate::Commit("commit".into()),
         Some(&id),
-        (!inline).then_some((json.as_str(), &payload)),
+        Some((json.as_str(), &payload)),
     )
     .await
     .unwrap();
-    if inline {
-        orch.db
-            .local
-            .execute(
-                "UPDATE check_requests SET context_json=?2 WHERE id=?1",
-                (id.as_str(), json.as_str()),
-            )
-            .await
-            .unwrap();
-    }
     id
 }
 
@@ -567,8 +529,7 @@ async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
     let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let mut request = request();
     request.item.env.push(base_content());
-    let id = accepted_inline(&orch, "wave:verdict", WriteLanePhase::Fixer, request).await;
-    assert!(context_bytes(&orch, &id).await > 2 << 20);
+    let id = accepted_with(&orch, "wave:verdict", WriteLanePhase::Fixer, request).await;
     let open = context(&orch.db.local, &id).await.unwrap().unwrap();
     let transport = open
         .write_lane
@@ -606,7 +567,7 @@ async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
     let settled = context_bytes(&orch, &id).await;
     assert!(settled < SETTLED_ROW_BYTES, "{settled} bytes");
     let c = context(&orch.db.local, &id).await.unwrap().unwrap();
-    assert!(c.recorded && c.write_lane.transport.is_empty());
+    assert!(c.recorded && c.write_lane.transport_ref.is_none());
     let replay = c.returned.unwrap().outcome(&orch, &id, &c.write_lane);
     assert_eq!(replay.delta.unwrap().delta_commit, "rewrite");
     assert_eq!(replay.request.unwrap().request_id, "physical");
@@ -634,7 +595,7 @@ async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
 }
 
 #[tokio::test]
-async fn the_boot_sweep_strips_settled_rows_and_leaves_open_ones_whole() {
+async fn the_boot_sweep_releases_ended_rows_and_leaves_open_ones_whole() {
     let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let db = &orch.db.local;
     db.execute(
@@ -647,7 +608,7 @@ async fn the_boot_sweep_strips_settled_rows_and_leaves_open_ones_whole() {
     for key in ["old-retired", "old-held", "open"] {
         let mut request = request();
         request.item.env.push(base_content());
-        let id = accepted_inline(&orch, key, WriteLanePhase::Fixer, request).await;
+        let id = accepted_with(&orch, key, WriteLanePhase::Fixer, request).await;
         checkpoint(db, &id, "returned", &returned()).await.unwrap();
         ids.push(id);
     }
@@ -670,21 +631,121 @@ async fn the_boot_sweep_strips_settled_rows_and_leaves_open_ones_whole() {
     )
     .await
     .unwrap();
+    let acknowledged = check_transports::TransportPayload::encode(&exact_transport());
+    db.execute(
+        "INSERT INTO write_check_waves(id,project_id,job_id,run_id,tool_use_id,driven_by,snapshot_json,completed,delivered,created_at_ms)
+         VALUES('acknowledged','p','j','r','acknowledged','runner',
+            json_object('planned',json_object('transport_ref',?1)),1,1,2)",
+        (acknowledged.digest().to_string(),),
+    )
+    .await
+    .unwrap();
+    db.write(move |conn| {
+        let payload = acknowledged.clone();
+        Box::pin(async move {
+            check_transports::attach(
+                conn,
+                "p",
+                check_transports::OwnerKind::Wave,
+                "acknowledged",
+                0,
+                &payload,
+                1,
+            )
+            .await
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(count(&orch, "check_transport_payloads").await, 2);
+    assert_eq!(count(&orch, "check_transport_owners").await, 4);
 
     compact_settled_backlog(orch.clone()).await;
 
     let retired = context_bytes(&orch, &ids[0]).await;
     assert!(retired < SETTLED_ROW_BYTES, "{retired} bytes");
     let held = context(db, &ids[1]).await.unwrap().unwrap();
-    assert!(held.write_lane.transport.is_empty());
+    assert!(held.write_lane.transport_ref.is_none());
     assert!(
         held.returned.unwrap().delta.is_some(),
         "a pending wave of the job may still replay it"
     );
     assert!(context_bytes(&orch, &ids[1]).await < SETTLED_ROW_BYTES);
+    let open = context(db, &ids[2]).await.unwrap().unwrap();
     assert!(
-        context_bytes(&orch, &ids[2]).await > 2 << 20,
+        open.write_lane
+            .launch_transport(db, "p")
+            .await
+            .unwrap()
+            .contains(&base_content()),
         "an open request keeps what its relaunch needs"
+    );
+    assert_eq!(
+        db.query_text(
+            "SELECT snapshot_json FROM write_check_waves WHERE id='acknowledged'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        r#"{"planned":{}}"#,
+        "a wave acknowledged just before the runner stopped is compacted at boot"
+    );
+    assert_eq!(count(&orch, "check_transport_payloads").await, 1);
+    assert_eq!(count(&orch, "check_transport_owners").await, 1);
+}
+
+async fn accepted_inline(orch: &Orchestrator, key: &str, phase: WriteLanePhase) -> String {
+    let id = accepted(orch, key, phase).await;
+    orch.db
+        .local
+        .execute(
+            "UPDATE check_request_payloads SET payload_json=json_set(
+             json_remove(payload_json,'$.write_lane.transport_ref'),
+             '$.write_lane.transport',json('[[\"CAIRN_CHECK_CHANGED_FILES_CONTENT\",\"file.rs\"]]'))
+         WHERE request_id=?1 AND slot='context'",
+            (id.clone(),),
+        )
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn an_open_request_naming_no_transport_settles_lost_instead_of_launching_without_it() {
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
+    let db = &orch.db.local;
+    for (key, live) in [
+        ("wave:rearmed", None),
+        ("wave:refiled", Some(Box::new(request()))),
+    ] {
+        let id = accepted_inline(&orch, key, WriteLanePhase::Verifier).await;
+        drive_inner(&orch, db.clone(), &id, live).await.unwrap();
+        let row = load_request_by_id(db, &id).await.unwrap().unwrap();
+        assert_eq!(row.state, "lost", "{key}");
+        assert!(row.request_id.is_none(), "{key}: no lane was asked for");
+        assert!(
+            row.evidence
+                .as_deref()
+                .is_some_and(|e| e.contains("cannot be relaunched")),
+            "{key}: {:?}",
+            row.evidence
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_checkpointed_result_answers_without_a_launch_transport() {
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
+    let db = &orch.db.local;
+    let id = accepted_inline(&orch, "wave:returned", WriteLanePhase::Fixer).await;
+    checkpoint(db, &id, "returned", &returned()).await.unwrap();
+    drive_inner(&orch, db.clone(), &id, None).await.unwrap();
+    let lane = lane_state(db, &id).await.unwrap().unwrap();
+    assert_eq!(lane.state, "accepted", "the wave still has to fold it");
+    assert_eq!(
+        lane.answer().unwrap().unwrap().identity,
+        returned().identity
     );
 }
 
@@ -1459,7 +1520,7 @@ async fn an_open_request_relaunches_with_the_exact_bytes_it_was_filed_with() {
     let id = accepted_with(&orch, "wave:exact", WriteLanePhase::Verifier, filing).await;
 
     let open = context(db, &id).await.unwrap().unwrap();
-    assert!(open.write_lane.transport.is_empty() && open.write_lane.transport_ref.is_some());
+    assert!(open.write_lane.transport_ref.is_some());
     let transport = open.write_lane.launch_transport(db, "p").await.unwrap();
     assert_eq!(transport, exact_transport());
     let relaunch = open.write_lane.restore(&orch, &id, transport);

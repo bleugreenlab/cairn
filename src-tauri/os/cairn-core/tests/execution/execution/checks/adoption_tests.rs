@@ -35,6 +35,7 @@ use cairn_core::runs::batches::checks::CheckExecResult;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{check_lane_adoptions as claims, LocalDb, RowExt, SearchIndex};
+use cairn_db::storage::check_transports;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2834,9 +2835,24 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
     drop(frames);
     drop(first);
     local
-        .execute_script("DROP TRIGGER reject_returned_delta;")
+        .execute_script(
+            "DROP TRIGGER reject_returned_delta;
+             UPDATE check_request_payloads
+                SET payload_json=json_remove(payload_json,'$.write_lane.transport_ref')
+              WHERE slot='context';",
+        )
         .await
         .unwrap();
+    assert!(
+        requests::planned::context(&local, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .write_lane
+            .transport_ref
+            .is_none(),
+        "adopting a granted lane needs no launch transport"
+    );
 
     let second = Orchestrator::builder(
         db,
@@ -2942,6 +2958,7 @@ async fn install_granted_write_for_test(
         ),
         avoid_executor_ids: Vec::new(),
     };
+    let payload = check_transports::TransportPayload::encode(&[]);
     let snapshot = Snapshot {
         project_caches: None,
         project_id: claim.project_id.clone(),
@@ -2961,8 +2978,7 @@ async fn install_granted_write_for_test(
         priority: CellPriority::WriteCheck,
         item,
         run_context: None,
-        transport: Vec::new(),
-        transport_ref: None,
+        transport_ref: Some(payload.digest().to_string()),
         phase: WriteLanePhase::Verifier,
         deferred: false,
     };
@@ -2984,6 +3000,24 @@ async fn install_granted_write_for_test(
             claim.commit_sha.clone()
         ],
     )
+    .await
+    .unwrap();
+    let (project, id) = (claim.project_id.clone(), id.to_string());
+    db.write(move |conn| {
+        let (project, id, payload) = (project.clone(), id.clone(), payload.clone());
+        Box::pin(async move {
+            check_transports::attach(
+                conn,
+                &project,
+                check_transports::OwnerKind::Request,
+                &id,
+                0,
+                &payload,
+                1,
+            )
+            .await
+        })
+    })
     .await
     .unwrap();
 }

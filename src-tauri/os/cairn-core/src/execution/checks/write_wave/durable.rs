@@ -93,9 +93,12 @@ pub(super) async fn launch_planned(
     snapshot: &Snapshot,
 ) -> Result<PlannedWriteWave, TransportReadError> {
     let mut planned = snapshot.planned.clone();
-    if let Some(digest) = &planned.transport_ref {
-        planned.transport = check_transports::load(db, &snapshot.run.project_id, digest).await?;
-    }
+    planned.transport = check_transports::load_named(
+        db,
+        &snapshot.run.project_id,
+        planned.transport_ref.as_deref(),
+    )
+    .await?;
     Ok(planned)
 }
 
@@ -208,12 +211,11 @@ pub(super) async fn superseded(db: &Arc<LocalDb>, id: &str) -> Result<(), String
     .await
 }
 
-const DELIVERED_SNAPSHOT: &str = "snapshot_json=json_remove(snapshot_json,\
-     '$.planned.transport','$.planned.transport_ref'),rekeys_json='{}'";
+const DELIVERED_SNAPSHOT: &str =
+    "snapshot_json=json_remove(snapshot_json,'$.planned.transport_ref'),rekeys_json='{}'";
 
 const DELIVERED_COMPACTABLE: &str = "delivered=1 \
-     AND (json_type(snapshot_json,'$.planned.transport') IS NOT NULL \
-       OR json_type(snapshot_json,'$.planned.transport_ref') IS NOT NULL \
+     AND (json_type(snapshot_json,'$.planned.transport_ref') IS NOT NULL \
        OR rekeys_json<>'{}')";
 
 async fn compact_delivered(
@@ -328,7 +330,7 @@ pub(super) struct Rekey {
     keyed: Vec<(CheckPlan, String)>,
     tree_hash: String,
     invalidated: Vec<usize>,
-    #[serde(default, skip_serializing)]
+    #[serde(skip)]
     transport: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport_ref: Option<String>,
@@ -384,12 +386,10 @@ pub(super) async fn rekey(
         return Ok(None);
     };
     let mut rekey: Rekey = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    if let Some(digest) = &rekey.transport_ref {
-        match check_transports::load(db, &project_id, digest).await {
-            Ok(transport) => rekey.transport = transport,
-            Err(TransportReadError::Db { source, .. }) => return Err(source.to_string()),
-            Err(error) => return Ok(Some(Err(error.to_string()))),
-        }
+    match check_transports::load_named(db, &project_id, rekey.transport_ref.as_deref()).await {
+        Ok(transport) => rekey.transport = transport,
+        Err(TransportReadError::Db { source, .. }) => return Err(source.to_string()),
+        Err(error) => return Ok(Some(Err(error.to_string()))),
     }
     Ok(Some(Ok(rekey)))
 }
@@ -617,18 +617,14 @@ mod tests {
 
     const DELIVERED_WAVE_BYTES: i64 = 4 * 1024;
 
-    async fn wave(db: &LocalDb, id: &str, created_at_ms: i64) {
-        db.execute(
-            "INSERT INTO write_check_waves(id,project_id,job_id,run_id,tool_use_id,driven_by,
-                snapshot_json,rekeys_json,completed,created_at_ms)
-             VALUES(?1,'p','j','r',?1,'runner',
-                json_object('planned',json_object('sealed_commit','c','transport',
-                    json_array(json_array('CAIRN_CHECK_BASE_CONTENT_CONTENT',?2)))),
-                json_object('0',json_object('transport',json_array(json_array('X',?2)))),1,?3)",
-            cairn_db::turso::params![id, "b".repeat(2 << 20), created_at_ms],
-        )
-        .await
-        .unwrap();
+    async fn wave(db: &Arc<LocalDb>, id: &str, created_at_ms: i64) {
+        save(db, id, &snapshot(bundle(""), created_at_ms))
+            .await
+            .unwrap();
+        save_rekey(db, id, 0, &fixed(bundle("folded")))
+            .await
+            .unwrap();
+        complete(db, id, None).await.unwrap();
     }
 
     async fn bytes(db: &LocalDb, sql: &str, id: &str) -> i64 {
@@ -833,7 +829,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cached_rekey_whose_payload_is_gone_fails_closed() {
+    async fn a_wave_or_cached_rekey_without_its_transport_fails_closed() {
         let db =
             Arc::new(cairn_core_base::storage::migrated_test_db("wave-rekey-missing.db").await);
         seed(&db).await;
@@ -841,6 +837,26 @@ mod tests {
         save_rekey(&db, "w", 0, &fixed(bundle("folded")))
             .await
             .unwrap();
+        save(&db, "inline", &snapshot(bundle(""), 2)).await.unwrap();
+        save_rekey(&db, "inline", 0, &fixed(bundle("folded")))
+            .await
+            .unwrap();
+        db.execute(
+            "UPDATE write_check_waves SET
+                snapshot_json=json_set(json_remove(snapshot_json,'$.planned.transport_ref'),
+                    '$.planned.transport',json_array(json_array('X','x'))),
+                rekeys_json=json_set(json_remove(rekeys_json,'$.\"0\".transport_ref'),
+                    '$.\"0\".transport',json_array(json_array('X','x')))
+             WHERE id='inline'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(rekey(&db, "inline", 0).await, Ok(Some(Err(_)))));
+        assert!(matches!(
+            launch_planned(&db, &stored(&db, "inline").await).await,
+            Err(TransportReadError::Unnamed { .. })
+        ));
         db.execute_script(
             "DELETE FROM check_transport_owners; DELETE FROM check_transport_pins;
              DELETE FROM check_transport_payloads;",
@@ -854,22 +870,14 @@ mod tests {
     #[tokio::test]
     async fn a_delivered_wave_stores_kilobytes_and_retires_its_jobs_settled_requests() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("delivered-waves.db").await);
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-               VALUES('p','w','P','proj','/unused',1,1);
-             INSERT INTO jobs(id,project_id,status,created_at,updated_at) VALUES('j','p','running',1,1);
-             INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('r','j','exited',1,1);",
-        )
-        .await
-        .unwrap();
+        seed(&db).await;
         wave(&db, "older", 1).await;
         wave(&db, "newer", 2).await;
         db.execute(
             "INSERT INTO check_requests(id,project_id,suite,subject_job_id,consumer,requester_ref,
                 priority,state,context_json,accepted_at_ms,state_since_ms,updated_ms)
              VALUES('settled','p','fix','j','write','w','write_check','recorded',
-                json_object('write_lane',json_object('phase','fixer','transport',json_array()),
+                json_object('write_lane',json_object('phase','fixer'),
                     'returned',json_object('results',json_object('0',json_object('Ok',?1)),
                         'identity',json_array('physical','attempt'),'delta',NULL),
                     'recorded',json('true'),'terminal',json_object('outputTail',?1)),1,1,1)",
@@ -883,8 +891,12 @@ mod tests {
 
         let newer = wave_bytes(&db, "newer").await;
         assert!(newer < DELIVERED_WAVE_BYTES, "{newer} bytes");
-        assert!(
-            wave_bytes(&db, "older").await > 2 << 20,
+        assert_eq!(
+            launch_planned(&db, &stored(&db, "older").await)
+                .await
+                .unwrap()
+                .transport,
+            bundle(""),
             "a pending wave keeps what its relaunch needs"
         );
         assert_eq!(
@@ -895,7 +907,7 @@ mod tests {
         assert_eq!(
             db.query_text(
                 "SELECT json_extract(snapshot_json,'$.planned.sealed_commit')||'/'||
-                    coalesce(json_type(snapshot_json,'$.planned.transport'),'absent')||'/'||rekeys_json
+                    coalesce(json_type(snapshot_json,'$.planned.transport_ref'),'absent')||'/'||rekeys_json
                  FROM write_check_waves WHERE id='newer'",
                 (),
             )

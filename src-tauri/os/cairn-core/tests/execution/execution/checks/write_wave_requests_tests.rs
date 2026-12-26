@@ -16,6 +16,7 @@ use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 use cairn_core_base::run_context::RunContext;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, RowExt as _, SearchIndex};
+use cairn_db::storage::check_transports;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1079,14 +1080,43 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
             .await
             .unwrap()
             .unwrap();
+    let digest = db
+        .query_text(
+            "SELECT json_extract(snapshot_json,'$.planned.transport_ref') FROM write_check_waves
+             WHERE id='write:job:tool-use'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let transport = check_transports::load(&db, &replay_run.project_id, &digest)
+        .await
+        .unwrap();
     assert_superseded_summary_restart(&orch, &config_dir, &bin).await;
     let recorded = observations(&db).await;
 
     db.execute("UPDATE jobs SET status='cancelled' WHERE id='job'", ())
         .await
         .unwrap();
-    db.execute("UPDATE write_check_waves SET completed=0,delivered=0,summary=NULL WHERE id='write:job:tool-use'",())
-        .await.unwrap();
+    db.execute("UPDATE write_check_waves SET completed=0,delivered=0,summary=NULL,
+        snapshot_json=json_set(snapshot_json,'$.planned.transport_ref',?1) WHERE id='write:job:tool-use'",
+        (digest.clone(),)).await.unwrap();
+    let payload = check_transports::TransportPayload::encode(&transport);
+    let (project, request) = (replay_run.project_id.clone(), first_request.clone());
+    db.write(move |conn| {
+        let (project, request, payload) = (project.clone(), request.clone(), payload.clone());
+        Box::pin(async move {
+            for (kind, owner) in [
+                (check_transports::OwnerKind::Wave, "write:job:tool-use"),
+                (check_transports::OwnerKind::Request, request.as_str()),
+            ] {
+                check_transports::attach(conn, &project, kind, owner, 0, &payload, 1).await?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
     db.execute(
         "DELETE FROM check_request_payloads WHERE request_id=?1",
         (first_request.clone(),),
@@ -1094,8 +1124,8 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
     .await
     .unwrap();
     db.execute("UPDATE check_requests SET state='running',outcome_json=NULL,observation_id=NULL,
-        context_json=json_set(?2,'$.recorded',json('false'),'$.final_recording',NULL,'$.terminal',NULL,'$.fold',NULL)
-        WHERE id=?1",(first_request.clone(),first_context)).await.unwrap();
+        context_json=json_set(?2,'$.recorded',json('false'),'$.final_recording',NULL,'$.terminal',NULL,'$.fold',NULL,'$.write_lane.transport_ref',?3)
+        WHERE id=?1",(first_request.clone(),first_context,digest)).await.unwrap();
     // WHY: The raw reopen bypasses the job's stored open-request count.
     cairn_db::stored_status::jobs::seed_from_sources_for_test(&db)
         .await

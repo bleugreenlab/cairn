@@ -41,8 +41,6 @@ pub struct Snapshot {
     pub item: PlannedCheckBatchItem,
     #[serde(skip)]
     pub run_context: Option<cairn_core_base::run_context::RunContext>,
-    #[serde(default, skip_serializing)]
-    pub transport: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_ref: Option<String>,
     pub phase: WriteLanePhase,
@@ -128,14 +126,9 @@ impl Snapshot {
             run_context: request.run_context.clone(),
             phase,
             transport_ref: Some(payload.digest().to_string()),
-            transport,
             deferred,
         };
         Ok((snapshot, payload))
-    }
-
-    fn holds_transport(&self) -> bool {
-        self.transport_ref.is_some() || !self.transport.is_empty()
     }
 
     #[doc(hidden)]
@@ -144,10 +137,7 @@ impl Snapshot {
         db: &LocalDb,
         project_id: &str,
     ) -> Result<Vec<(String, String)>, TransportReadError> {
-        match &self.transport_ref {
-            Some(digest) => check_transports::load(db, project_id, digest).await,
-            None => Ok(self.transport.clone()),
-        }
+        check_transports::load_named(db, project_id, self.transport_ref.as_deref()).await
     }
 
     #[doc(hidden)]
@@ -360,11 +350,10 @@ pub(crate) async fn strip_request_transport(
     id: &str,
 ) -> cairn_core_base::storage::DbResult<()> {
     conn.execute(
-        "UPDATE check_request_payloads SET payload_json=json_remove(payload_json,
-             '$.write_lane.transport','$.write_lane.transport_ref')
-         WHERE request_id=?1 AND slot='context' AND
-             (json_type(payload_json,'$.write_lane.transport') IS NOT NULL
-              OR json_type(payload_json,'$.write_lane.transport_ref') IS NOT NULL)",
+        "UPDATE check_request_payloads
+         SET payload_json=json_remove(payload_json,'$.write_lane.transport_ref')
+         WHERE request_id=?1 AND slot='context'
+           AND json_type(payload_json,'$.write_lane.transport_ref') IS NOT NULL",
         (id,),
     )
     .await?;
@@ -374,8 +363,7 @@ pub(crate) async fn strip_request_transport(
 fn retirable(allow_retirement: &str) -> String {
     let base = payloads::context_base("check_requests");
     format!(
-        "(json_type({base},'$.write_lane.transport') IS NOT NULL
-          OR json_type({base},'$.write_lane.transport_ref') IS NOT NULL
+        "(json_type({base},'$.write_lane.transport_ref') IS NOT NULL
           OR (({allow_retirement}) AND (
               json_type(context_json,'$.returned.results') IS NOT NULL
               OR json_type(context_json,'$.returned.delta') IS NOT NULL
@@ -919,7 +907,7 @@ pub async fn launch_as_filed(
     db: &LocalDb,
     project_id: &str,
 ) -> Result<(), String> {
-    if !filed.holds_transport() {
+    if filed.transport_ref.is_none() {
         return Ok(());
     }
     let transport = filed
@@ -1113,26 +1101,24 @@ pub async fn drive_inner(
         }
         return Ok(());
     }
+    let mut unlaunchable = c.write_lane.transport_ref.is_none().then(|| {
+        TransportReadError::Unnamed {
+            project_id: row.project_id.clone(),
+        }
+        .to_string()
+    });
     let mut request = match live {
         Some(live) => *live,
         None => {
-            let transport = if row.is_open() {
+            let transport = if unlaunchable.is_none() && row.is_open() {
                 match c.write_lane.launch_transport(&db, &row.project_id).await {
                     Ok(transport) => transport,
                     Err(TransportReadError::Db { source, .. }) => {
                         return Err(format!("read the write lane's launch transport: {source}"));
                     }
                     Err(error) => {
-                        settle(
-                            orch,
-                            &db,
-                            &row,
-                            CheckRequestAnswer::Lost {
-                                evidence: format!("the write lane cannot be relaunched: {error}"),
-                            },
-                        )
-                        .await;
-                        return Ok(());
+                        unlaunchable = Some(error.to_string());
+                        Vec::new()
                     }
                 }
             } else {
@@ -1280,6 +1266,13 @@ pub async fn drive_inner(
                 }
                 if let Some(by) = &row.cancel_requested_by {
                     settle(orch, &db, &row, cancelled_answer(&row, by)).await;
+                    return Ok(());
+                }
+                if let Some(error) = unlaunchable {
+                    if row.is_open() {
+                        let evidence = format!("the write lane cannot be relaunched: {error}");
+                        settle(orch, &db, &row, CheckRequestAnswer::Lost { evidence }).await;
+                    }
                     return Ok(());
                 }
                 request.producer = CheckProducer {

@@ -218,6 +218,8 @@ pub async fn collect_if_unowned(
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportReadError {
+    #[error("no launch transport is named for it in project {project_id}")]
+    Unnamed { project_id: String },
     #[error("launch transport {digest} is missing from project {project_id}")]
     Missing { project_id: String, digest: String },
     #[error("launch transport {digest} of project {project_id} is corrupt: {reason}")]
@@ -259,6 +261,19 @@ pub async fn load(
         return Err(corrupt("its bytes do not hash to its digest".into()));
     }
     serde_json::from_str(&json).map_err(|error| corrupt(error.to_string()))
+}
+
+pub async fn load_named(
+    db: &LocalDb,
+    project_id: &str,
+    digest: Option<&str>,
+) -> Result<Transport, TransportReadError> {
+    match digest {
+        Some(digest) => load(db, project_id, digest).await,
+        None => Err(TransportReadError::Unnamed {
+            project_id: project_id.to_string(),
+        }),
+    }
 }
 
 pub async fn release_owner_rows(

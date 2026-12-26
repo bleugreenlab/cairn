@@ -290,7 +290,7 @@ pub struct PlannedWriteWave {
     pub sealed_commit: String,
     #[serde(default)]
     pub(super) governing_revision: Option<ConfigRevision>,
-    #[serde(default, skip_serializing)]
+    #[serde(skip)]
     pub transport: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) transport_ref: Option<String>,
