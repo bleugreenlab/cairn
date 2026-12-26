@@ -8,7 +8,7 @@ use cairn_core::execution::model_selection::{
     SelectionRefusal, SelectionSubject, TopOfAllotment,
 };
 use cairn_core::models::RuntimeExtras;
-use cairn_models::supply::SupplyInputs;
+use cairn_models::supply::{SupplyInputs, SupplyModel};
 use cairn_models::types::catalog::{ServedVerb, VerbKind, Wire};
 use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
 
@@ -33,7 +33,13 @@ fn effort_comes_from_the_requirement_else_the_providers_default() {
             supply: SupplyInputs {
                 store: None,
                 project_id: None,
-                assignments: &[],
+                role: None,
+                model: None,
+                committed: &[],
+                waiting: Some(&[]),
+                waiting_incomplete: false,
+                assignments_incomplete: false,
+                subscription_rates: &|_| None,
                 provider_windows: &no_windows,
                 now: NOW,
             },
@@ -60,25 +66,223 @@ fn chosen(record: &SelectionRecord) -> String {
     model_ref(&record.chosen)
 }
 #[test]
-fn the_top_of_the_allotment_runs_and_supply_orders_the_band() {
-    let record = run(
-        &["sm", "md", "lg"],
+fn the_top_band_ranks_signed_costs_and_records_the_winning_account() {
+    use cairn_models::accounts::{
+        AccountSource, CredentialStore, ProviderAccount, ProviderAccountHealth, ProviderAuth,
+    };
+    use cairn_models::types::catalog::{ModelPricing, Price};
+    use cairn_models::types::drain::{
+        Components, DrainFit, Estimate, IntervalKind, Rates, SizeSample, TaskSizes, WindowFit,
+    };
+    use cairn_models::types::provider_id::ApiProvider;
+    use cairn_models::types::usage::{Charge, Meter};
+
+    let profile = |id: &str, sort_order, health| ProviderAccount {
+        id: id.into(),
+        label: id.into(),
+        api_provider: ApiProvider::Anthropic,
+        source: AccountSource::Configured,
+        auth: ProviderAuth::ClaudeProfile { oauth: None },
+        project_id: None,
+        sort_order,
+        created_at: NOW - 3600,
+        last_used_at: None,
+        email: None,
+        plan: Some("max".into()),
+        plan_choice: Some("max_20x".into()),
+        health,
+    };
+    let (mut weekly, _) = windows("claude").unwrap();
+    weekly[0].used_percent = 99.9;
+    weekly[0].remaining_percent = 0.1;
+    let store = CredentialStore {
+        user_id: "operator".into(),
+        accounts: vec![
+            profile(
+                "sliver",
+                0,
+                Some(ProviderAccountHealth {
+                    captured_at: NOW,
+                    windows_captured_at: Some(NOW),
+                    windows: weekly,
+                    blocked_until: None,
+                    blocked_until_declared: false,
+                    held: None,
+                }),
+            ),
+            profile("roomy", 1, None),
+        ],
+        git_identities: Vec::new(),
+        project_overrides: Default::default(),
+        retired_logins: Vec::new(),
+        config_dir: Default::default(),
+    };
+    let mut drain = DrainFit::default();
+    drain.families.insert("opus".into(), "claude".into());
+    drain.windows.push(WindowFit {
+        provider: "claude".into(),
+        plan: "max_20x".into(),
+        window_name: "Week".into(),
+        scope_target: None,
+        duration_mins: 10_080,
+        instances: 1,
+        accounts: 1,
+        samples: 2,
+        interval: IntervalKind::SampleLevel,
+        families: Vec::new(),
+        all: Estimate::exact(2.0),
+        residual_sd: 0.0,
+        account_scales: Vec::new(),
+        validation: None,
+        component_check: None,
+        stability: Vec::new(),
+        scope_check: None,
+    });
+    let sizes = TaskSizes::fit(
+        &[
+            (Some("opus"), "Builder", 1.0),
+            (None, "Builder", 1.0),
+            (None, "Reviewer", 4.0),
+        ]
+        .map(|(family, role, millions)| SizeSample {
+            role: Some(role.into()),
+            family: family.map(str::to_owned),
+            tokens: Components {
+                output: millions * 1_000_000.0,
+                ..Default::default()
+            },
+            list_usd: millions,
+        }),
+        Default::default(),
+    );
+    let supply_model = SupplyModel {
+        drain: std::sync::Arc::new(drain),
+        sizes,
+    };
+    let mut metered = discovered("paid", &[], None);
+    metered.pricing = Some(ModelPricing {
+        prices: [(Charge::Input, "0.000001"), (Charge::Output, "0.000003")]
+            .into_iter()
+            .map(|(charge, usd)| Price {
+                meter: Meter::tokens(charge),
+                usd: usd.into(),
+            })
+            .collect(),
+        ..Default::default()
+    });
+    let mut catalog = catalog();
+    catalog
+        .providers
+        .insert(0, provider("openrouter", vec![metered]));
+    let mut unpriced = discovered("unpriced", &[], None);
+    unpriced.pricing = None;
+    catalog
+        .providers
+        .insert(0, provider("ollama", vec![unpriced]));
+    let mut models = models();
+    models
+        .ladder
+        .extend([rung("openrouter/paid", "lg"), rung("ollama/unpriced", "lg")]);
+    let record = select(
+        &SelectionContext {
+            models: &models,
+            catalog: &catalog,
+            requirements: &NoLaunchRequirements,
+            supply: SupplyInputs {
+                store: Some(&store),
+                project_id: None,
+                role: Some("Builder"),
+                model: Some(&supply_model),
+                committed: &[],
+                waiting: Some(&[]),
+                waiting_incomplete: false,
+                assignments_incomplete: false,
+                subscription_rates: &|_| {
+                    Some(Rates {
+                        output: 1.0,
+                        ..Default::default()
+                    })
+                },
+                provider_windows: &no_windows,
+                now: NOW,
+            },
+        },
+        &parse_allotment(&["sm", "md", "lg"]).unwrap(),
+        VerbKind::Session,
         &ResolvedConstraints::default(),
-        &windows,
+        &TopOfAllotment,
     )
     .unwrap();
+
     assert_eq!(record.band.as_deref(), Some("lg"));
-    assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
-    let flat = run(
-        &["sm", "md", "lg"],
-        &ResolvedConstraints::default(),
-        &no_windows,
-    )
-    .unwrap();
-    assert_eq!(chosen(&flat), "claude/opus");
-    let small = run(&["sm", "md"], &ResolvedConstraints::default(), &windows).unwrap();
-    assert_eq!(small.band.as_deref(), Some("md"));
-    assert_eq!(chosen(&small), "claude/sonnet");
+    assert_eq!(chosen(&record), "claude/opus");
+    assert_eq!(record.account.as_ref().unwrap().id, "roomy");
+    let rows: Vec<_> = record
+        .candidates
+        .iter()
+        .filter(|row| row.band.as_deref() == Some("lg"))
+        .collect();
+    assert!(record
+        .candidates
+        .iter()
+        .filter(|row| row.band.as_deref() != Some("lg"))
+        .all(|row| row.cost == Some(None)));
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.model.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "claude/opus",
+            "openrouter/paid",
+            "ollama/unpriced",
+            "codex/gpt-5.6-sol"
+        ]
+    );
+    let opus = rows[0].ranked_cost().unwrap();
+    let quote = &opus.effective;
+    let dollars = quote.dollars.unwrap();
+    assert!(dollars < 0.0);
+    assert!(quote.recovered < 0.0);
+    assert_eq!(quote.hold, 0.0);
+    assert!(
+        (dollars - (quote.recovered + quote.displaced + quote.overflow + quote.reprime)).abs()
+            < 1e-10
+    );
+    assert_eq!(quote.p_fit, Some(1.0));
+    assert_eq!(quote.binding.as_ref().unwrap().name, "Week");
+    assert!(!quote.basis.is_empty());
+    assert_eq!(opus.account_id.as_deref(), Some("roomy"));
+    let [other] = opus.other_accounts.as_slice() else {
+        panic!("expected the other usable subscription account")
+    };
+    assert_eq!(other.account_id, "sliver");
+    assert!(other.dollars.unwrap() > dollars);
+    let paid_dollars = rows[1].ranked_cost().unwrap().effective.dollars.unwrap();
+    assert!((paid_dollars - 3.0).abs() < 1e-10);
+    assert!(rows[2].ranked_cost().unwrap().effective.dollars.is_none());
+    assert_eq!(rows[3].cost, Some(None));
+
+    let task = record.task.as_ref().unwrap();
+    assert_eq!(task.role.as_deref(), Some("Builder"));
+    let paid = task
+        .families
+        .iter()
+        .find(|family| family.family == "paid")
+        .unwrap();
+    assert!((paid.p50 - 3.0).abs() < 1e-10);
+    assert!((paid.p90 - 3.0).abs() < 1e-10);
+
+    let wire = serde_json::to_value(&record).unwrap();
+    assert_eq!(wire["candidates"][0]["cost"]["accountId"], "roomy");
+    assert_eq!(wire["candidates"][0]["cost"]["dollars"], dollars);
+    assert!(wire["candidates"][2]["cost"].is_object());
+    assert_eq!(
+        wire["candidates"][3].get("cost"),
+        Some(&serde_json::Value::Null)
+    );
+    let back: SelectionRecord = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(back.candidates[3].cost, Some(None));
+    assert_eq!(serde_json::to_value(back).unwrap(), wire);
 }
 #[test]
 fn equal_cost_in_one_band_orders_by_provider_then_model_id() {
@@ -97,7 +301,13 @@ fn equal_cost_in_one_band_orders_by_provider_then_model_id() {
         supply: SupplyInputs {
             store: None,
             project_id: None,
-            assignments: &[],
+            role: None,
+            model: None,
+            committed: &[],
+            waiting: Some(&[]),
+            waiting_incomplete: false,
+            assignments_incomplete: false,
+            subscription_rates: &|_| None,
             provider_windows: &no_windows,
             now: NOW,
         },
@@ -113,7 +323,7 @@ fn equal_cost_in_one_band_orders_by_provider_then_model_id() {
     let ranked: Vec<&str> = record
         .candidates
         .iter()
-        .filter(|c| c.class.is_some())
+        .filter(|c| c.ranked_cost().is_some())
         .map(|c| c.model.as_str())
         .collect();
     assert_eq!(
@@ -134,7 +344,7 @@ fn a_model_in_no_band_sits_at_the_top() {
     let top: Vec<&str> = record
         .candidates
         .iter()
-        .filter(|c| c.class.is_some())
+        .filter(|c| c.ranked_cost().is_some())
         .map(|c| c.model.as_str())
         .collect();
     assert_eq!(
@@ -170,7 +380,13 @@ fn a_named_model_in_no_band_takes_its_suggested_band() {
             supply: SupplyInputs {
                 store: None,
                 project_id: None,
-                assignments: &[],
+                role: None,
+                model: None,
+                committed: &[],
+                waiting: Some(&[]),
+                waiting_incomplete: false,
+                assignments_incomplete: false,
+                subscription_rates: &|_| None,
                 provider_windows: &no_windows,
                 now: NOW,
             },
@@ -304,6 +520,7 @@ fn builder(model: &str, band: Option<&str>, maker: Option<&str>) -> SelectionRec
         ),
         band: band.map(str::to_string),
         candidates: Vec::new(),
+        task: None,
         chosen: parse_model_ref(model).unwrap(),
         maker: maker.map(str::to_string),
         account: None,
@@ -379,6 +596,17 @@ fn a_record_stored_with_levels_still_reads() {
     assert_eq!(record.band.as_deref(), Some("lg"));
     assert_eq!(record.candidates.len(), 2);
     assert_eq!(record.candidates[1].band_source, None);
+    assert!(record.task.is_none());
+    assert!(record
+        .candidates
+        .iter()
+        .all(|candidate| candidate.cost.is_none()));
+    let wire = serde_json::to_value(&record).unwrap();
+    assert!(wire.get("task").is_none());
+    for candidate in wire["candidates"].as_array().unwrap() {
+        assert!(candidate.get("cost").is_none());
+        assert!(candidate.get("class").is_none());
+    }
     assert_eq!(record.requirement.source, RequirementSource::AllotmentTop);
     assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
 }
@@ -409,7 +637,13 @@ fn select_with_launch_requirements(
             supply: SupplyInputs {
                 store: None,
                 project_id: None,
-                assignments: &[],
+                role: None,
+                model: None,
+                committed: &[],
+                waiting: Some(&[]),
+                waiting_incomplete: false,
+                assignments_incomplete: false,
+                subscription_rates: &|_| None,
                 provider_windows: &no_windows,
                 now: NOW,
             },
@@ -432,7 +666,7 @@ fn a_candidate_a_workspace_requirement_rules_out_is_passed_over() {
     assert_eq!(record.band, baseline.band);
     assert!(record.relaxations.is_empty());
     assert!(record.candidates.iter().any(|c| c.model == "claude/opus"
-        && c.class.is_none()
+        && c.ranked_cost().is_none()
         && c.note
             == "ruled out: zero data retention (workspace setting): no zero-retention endpoint"));
     assert!(record
@@ -545,7 +779,13 @@ fn an_uninstalled_cli_is_set_aside_and_an_older_release_still_selects() {
                 supply: SupplyInputs {
                     store: None,
                     project_id: None,
-                    assignments: &[],
+                    role: None,
+                    model: None,
+                    committed: &[],
+                    waiting: Some(&[]),
+                    waiting_incomplete: false,
+                    assignments_incomplete: false,
+                    subscription_rates: &|_| None,
                     provider_windows: &no_windows,
                     now: NOW,
                 },
@@ -560,7 +800,7 @@ fn an_uninstalled_cli_is_set_aside_and_an_older_release_still_selects() {
     assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
     assert!(
         record.candidates.iter().any(|c| c.model == "claude/opus"
-            && c.class.is_none()
+            && c.ranked_cost().is_none()
             && c.note == "Claude Code is not installed"),
         "{:?}",
         record.candidates
@@ -607,7 +847,13 @@ fn a_signed_out_claude_gives_way_to_ollama_in_its_band_and_alone_refuses() {
                 supply: SupplyInputs {
                     store: Some(&store),
                     project_id: None,
-                    assignments: &[],
+                    role: None,
+                    model: None,
+                    committed: &[],
+                    waiting: Some(&[]),
+                    waiting_incomplete: false,
+                    assignments_incomplete: false,
+                    subscription_rates: &|_| None,
                     provider_windows: &no_windows,
                     now: NOW,
                 },
@@ -662,7 +908,13 @@ fn excluded_providers_roll_selection_onto_next_cross_provider_model_and_stop_whe
                 supply: SupplyInputs {
                     store: None,
                     project_id: None,
-                    assignments: &[],
+                    role: None,
+                    model: None,
+                    committed: &[],
+                    waiting: Some(&[]),
+                    waiting_incomplete: false,
+                    assignments_incomplete: false,
+                    subscription_rates: &|_| None,
                     provider_windows: &no_windows,
                     now: NOW,
                 },

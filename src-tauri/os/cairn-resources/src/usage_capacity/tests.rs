@@ -243,7 +243,15 @@ fn the_json_form_carries_the_same_numbers_for_programs() {
 
 #[test]
 fn the_inverse_prices_a_spend_against_every_window_it_counts_against() {
-    let (fit, current, accounts) = fixture();
+    let (fit, mut current, accounts) = fixture();
+    let mut unfitted = window("a", 80.0, NOW + H);
+    unfitted.window_name = "Session".into();
+    unfitted.window_id = "session_all".into();
+    current.push(unfitted.clone());
+    unfitted.window_name = "Sonnet only".into();
+    unfitted.window_id = "session_sonnet".into();
+    unfitted.scope_target = Some("sonnet".into());
+    current.push(unfitted);
     let raw = "capacity&model=claude-opus-5-5&cacheRead=100000000";
     let body = render(
         &query(&format!("{raw}&format=json")).unwrap(),
@@ -256,7 +264,12 @@ fn the_inverse_prices_a_spend_against_every_window_it_counts_against() {
     assert_eq!(parsed["family"], "opus");
     let a = &parsed["accounts"][0];
     assert!(a["fits"].as_f64().unwrap() > 0.999, "{a}");
+    assert_eq!(a["unfittedWindows"], serde_json::json!(["Session"]));
+    assert_eq!(a["windows"].as_array().unwrap().len(), 1);
     assert_eq!(parsed["accounts"][2]["fits"], 0.0);
+    let markdown = render(&query(raw).unwrap(), &fit, &current, &accounts, NOW);
+    assert!(markdown.contains("Unfitted windows: Session."));
+    assert!(markdown.contains("P(fits) (fitted windows only):"));
 }
 
 #[test]

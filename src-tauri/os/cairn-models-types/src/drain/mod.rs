@@ -1,5 +1,9 @@
+mod burn;
 pub mod fit;
+pub use burn::{AccountBurn, BurnBasis, BurnFit, CompletedSlack};
 pub mod report;
+mod size;
+pub use size::{ContextBasis, SizeBasis, SizeEstimate, SizeSample, TaskSizes};
 
 use std::collections::BTreeMap;
 
@@ -182,6 +186,9 @@ pub struct Watermark {
     pub reading_id: i64,
     pub rollup_bucket: i64,
     pub rollup_events: i64,
+    pub completed_count: i64,
+    pub completed_max: i64,
+    pub completed_sum: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -433,6 +440,8 @@ pub struct DrainFit {
     pub dropped: Vec<DroppedSpend>,
     pub skipped_instances: BTreeMap<String, usize>,
     pub readings: usize,
+    #[serde(skip)]
+    pub burns: BurnFit,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -469,6 +478,12 @@ pub struct Capacity {
     pub usd: Estimate,
     pub tokens: Option<Estimate>,
     pub rate: Rate,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FitProbability {
+    pub probability: Option<f64>,
+    pub unfitted_windows: Vec<String>,
 }
 
 impl DrainFit {
@@ -611,20 +626,25 @@ impl DrainFit {
         Some(rate.percent_per_usd.scaled(usd))
     }
 
-    pub fn fits(
+    pub fn fit_probability(
         &self,
         account: &AccountRef,
         model: &str,
         usd: f64,
         latest: &[LatestReading],
-    ) -> Option<f64> {
-        let family = family_of(model)?;
-        let mut probability = None;
+    ) -> FitProbability {
+        let mut result = FitProbability::default();
+        let Some(family) = family_of(model) else {
+            return result;
+        };
         for reading in latest {
             if !window_admits(reading.scope_target, &family) {
                 continue;
             }
             let Some(rate) = self.rate(account, reading.window_name, model) else {
+                result
+                    .unfitted_windows
+                    .push(reading.window_name.to_string());
                 continue;
             };
             let k = rate.percent_per_usd;
@@ -637,9 +657,9 @@ impl DrainFit {
             let sd = ((k_sd * usd).powi(2) + rate.residual_sd.powi(2) + ROUNDING_VARIANCE).sqrt();
             let remaining = (100.0 - reading.used_pct).clamp(0.0, 100.0);
             let p = normal_cdf((remaining - mean) / sd);
-            probability = Some(probability.unwrap_or(1.0) * p);
+            result.probability = Some(result.probability.unwrap_or(1.0) * p);
         }
-        probability
+        result
     }
 
     pub fn percent_per_list_dollar(

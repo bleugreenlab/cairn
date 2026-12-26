@@ -5,8 +5,8 @@ use cairn_common::query::QueryParam;
 use cairn_models::interface::ModelScope;
 use cairn_models::types::drain::report::{dollars, interval, short_account, sig, token_count};
 use cairn_models::types::drain::{
-    current_windows, family_of, report, AccountRef, Capacity, Components, CurrentWindow, DrainFit,
-    LatestReading,
+    current_windows, family_of, report, window_admits, AccountRef, Capacity, Components,
+    CurrentWindow, DrainFit, FitProbability, LatestReading,
 };
 use cairn_models::types::usage::agent_account_name;
 use serde_json::{json, Value};
@@ -220,7 +220,7 @@ type AccountEstimate<'r, 'a> = (
         cairn_models::types::drain::Estimate,
         cairn_models::types::drain::Rate,
     )>,
-    Option<f64>,
+    FitProbability,
 );
 
 struct AccountNow<'a> {
@@ -493,6 +493,9 @@ fn render_inverse(
                 .windows
                 .iter()
                 .filter_map(|window| {
+                    if !window_admits(window.window.scope_target.as_deref(), &family) {
+                        return None;
+                    }
                     let rate = fit.rate(&reference, &window.window.window_name, model)?;
                     let percent =
                         fit.percent_for(&reference, &window.window.window_name, model, usd)?;
@@ -501,11 +504,10 @@ fn render_inverse(
                 .collect();
             let latest: Vec<LatestReading> =
                 account.windows.iter().map(WindowNow::latest).collect();
-            let fits = if account.account.blocked.is_some() {
-                Some(0.0)
-            } else {
-                fit.fits(&reference, model, usd, &latest)
-            };
+            let mut fits = fit.fit_probability(&reference, model, usd, &latest);
+            if account.account.blocked.is_some() {
+                fits.probability = Some(0.0);
+            }
             (*account, rows, fits)
         })
         .collect();
@@ -518,7 +520,8 @@ fn render_inverse(
                     "name": account.account.name,
                     "plan": account.plan,
                     "blocked": account.account.blocked,
-                    "fits": fits,
+                    "fits": fits.probability,
+                    "unfittedWindows": fits.unfitted_windows,
                     "windows": rows.iter().map(|(window, percent, rate)| json!({
                         "windowName": window.window.window_name,
                         "expectedPercent": estimate_json(percent),
@@ -543,7 +546,7 @@ fn render_inverse(
     let mut out = String::from("# Usage capacity: what a spend costs\n\n");
     let _ = writeln!(
         out,
-        "{model} (drains as {family}): {} input, {} cache read, {} cache write and {} output tokens, {} at list price. Each row is the share of that window the spend is expected to use; P(fits) is the chance it fits what every window it counts against has left, treating the windows as independent (which understates it when they move together).\n",
+        "{model} (drains as {family}): {} input, {} cache read, {} cache write and {} output tokens, {} at list price. Each row is the share of that window the spend is expected to use. P(fits) covers only applicable windows with a fitted rate and treats them as independent.\n",
         token_count(spend.input),
         token_count(spend.cache_read),
         token_count(spend.cache_write),
@@ -563,6 +566,13 @@ fn render_inverse(
                 "Blocked ({reason}): nothing fits until it is reconnected."
             );
             continue;
+        }
+        if !fits.unfitted_windows.is_empty() {
+            let _ = writeln!(
+                out,
+                "Unfitted windows: {}.\n",
+                fits.unfitted_windows.join(", ")
+            );
         }
         if rows.is_empty() {
             out.push_str("No fitted rate covers this account's windows yet.\n");
@@ -585,8 +595,13 @@ fn render_inverse(
                 rate.instances,
             );
         }
-        if let Some(fits) = fits {
-            let _ = writeln!(out, "\nP(fits): {}", sig(*fits));
+        if let Some(probability) = fits.probability {
+            let scope = if fits.unfitted_windows.is_empty() {
+                ""
+            } else {
+                " (fitted windows only)"
+            };
+            let _ = writeln!(out, "\nP(fits){scope}: {}", sig(probability));
         }
     }
     out

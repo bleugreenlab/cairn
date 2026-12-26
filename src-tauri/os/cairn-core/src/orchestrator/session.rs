@@ -360,23 +360,19 @@ fn route(
     project_id: Option<&str>,
     explicit: Option<&ExplicitAccount>,
     requested_model: Option<&str>,
+    job_id: Option<&str>,
     mode: SelectionMode,
 ) -> Result<RoutedSelection, RouteRefusal> {
     let explicit_id = explicit.map(|explicit| explicit.id.as_str());
-    let selected = match mode {
-        SelectionMode::Serve => {
-            orch.select_routed_identity(provider, project_id, explicit_id, None, requested_model)
-        }
-        SelectionMode::Probe => orch.select_routed_identity_among(
-            provider,
-            project_id,
-            explicit_id,
-            None,
-            requested_model,
-            &[],
-            false,
-        ),
-    };
+    let selected = orch.select_routed_identity_among(
+        provider,
+        project_id,
+        explicit_id,
+        None,
+        requested_model,
+        job_id,
+        matches!(mode, SelectionMode::Serve),
+    );
     match selected {
         Some((account_id, identity)) => Ok(RoutedSelection {
             account_id: Some(account_id),
@@ -406,6 +402,7 @@ pub fn select_routed_serving_identity(
         project_id,
         policy.explicit.as_ref(),
         requested_model,
+        None,
         mode,
     )?;
     let authenticated = match provider {
@@ -437,6 +434,11 @@ enum SessionRoute {
     Selected(RoutedSelection),
 }
 
+struct SessionRouteRequest<'a> {
+    job_id: Option<&'a str>,
+    mode: SelectionMode,
+}
+
 fn route_session(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -444,7 +446,7 @@ fn route_session(
     project_id: Option<&str>,
     requested_model: Option<&str>,
     policy: &AccountPolicy,
-    mode: SelectionMode,
+    request: SessionRouteRequest<'_>,
 ) -> Result<SessionRoute, RouteRefusal> {
     // WHY: a session keeps its pin while that account can serve, because its
     // conversation and prompt cache live there; policy chooses only for a
@@ -460,7 +462,8 @@ fn route_session(
         project_id,
         policy.explicit.as_ref(),
         requested_model,
-        mode,
+        request.job_id,
+        request.mode,
     )
     .map(SessionRoute::Selected)
 }
@@ -481,7 +484,10 @@ pub fn routed_session_can_launch(
         project_id,
         requested_model,
         &AccountPolicy::resolve(orch, provider, project_id, snapshot_account_id),
-        SelectionMode::Probe,
+        SessionRouteRequest {
+            job_id: None,
+            mode: SelectionMode::Probe,
+        },
     )
     .is_ok()
 }
@@ -604,17 +610,17 @@ pub fn agy_residence(
             && cairn_common::paths::resolve_agy_profile_home(&account.id).is_ok()
             && orch.acquire_agy_profile(&account.id).is_ok()
     });
-    Ok(store
-        .select_routed_account(
+    Ok(orch
+        .costed_routed_account(
+            &store,
             provider,
             project_id,
             policy.explicit_id(),
             source,
             model,
-            &[],
-            now,
+            Some(job_id),
         )
-        .map_or(unmoved, |account| AgyResidence::Replace(account.id.clone())))
+        .map_or(unmoved, AgyResidence::Replace))
 }
 
 #[doc(hidden)]
@@ -703,7 +709,10 @@ pub fn resolve_routed_session_identity(
         project_id,
         requested_model,
         &policy,
-        SelectionMode::Serve,
+        SessionRouteRequest {
+            job_id: session.job_id.as_deref(),
+            mode: SelectionMode::Serve,
+        },
     )?;
     let selection = match route {
         SessionRoute::Pinned(identity) => return Ok(Some(identity)),
@@ -987,10 +996,17 @@ pub fn resolve_routed_fallback(
     }
 
     let store = orch.get_credential_store();
-    if let Some((account_id, identity)) = store
-        .as_ref()
-        .and_then(|store| store.resolve_routed_api_key_fallback(provider, project_id))
-    {
+    if let Some((account_id, identity)) = store.as_ref().and_then(|store| {
+        let account = store.eligible_routed_api_key_fallback(
+            provider,
+            project_id,
+            None,
+            requested_model,
+            chrono::Utc::now().timestamp(),
+        )?;
+        let identity = store.resolve_with_routed_account(provider, project_id, &account.id);
+        Some((account.id.clone(), identity))
+    }) {
         return Ok(RoutedSelection {
             account_id: Some(account_id),
             identity,

@@ -274,16 +274,6 @@ pub async fn set_usage_baseline(
     .map_err(|e| format!("Failed to record the session's usage baseline: {e}"))
 }
 
-pub async fn account_assignments(db: &LocalDb) -> Result<Vec<(String, i64)>, String> {
-    db.query_all(
-        "SELECT account_id, created_at FROM sessions WHERE account_id IS NOT NULL",
-        (),
-        |row| Ok((row.text(0)?, row.i64(1)?)),
-    )
-    .await
-    .map_err(|e| format!("Failed to load session account assignments: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

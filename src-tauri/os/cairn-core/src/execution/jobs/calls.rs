@@ -58,6 +58,7 @@ pub fn prepare_call_run(
             &project_id,
             input.models.as_deref(),
             &agent_config.models,
+            &agent_config.id,
             subject,
         )?
     };
@@ -573,7 +574,13 @@ fn select_call_via_openrouter(
         &models.default_models,
     );
     if let [AllotmentEntry::Model(_)] = allotment.as_slice() {
-        return orch.select_for_agent(project_id, Some(&allotment), &agent.models, subject);
+        return orch.select_for_agent(
+            project_id,
+            Some(&allotment),
+            &agent.models,
+            &agent.id,
+            subject,
+        );
     }
     let routed: Vec<AllotmentEntry> = models
         .expand(&allotment, &cairn_config::allotment::unplaced)?
@@ -589,7 +596,8 @@ fn select_call_via_openrouter(
             names.join(", ")
         ));
     }
-    let record = orch.select_for_agent(project_id, Some(&routed), &agent.models, subject)?;
+    let record =
+        orch.select_for_agent(project_id, Some(&routed), &agent.models, &agent.id, subject)?;
     log::info!(
         "[select] call routed through OpenRouter: {} ({})",
         model_ref(&record.chosen),

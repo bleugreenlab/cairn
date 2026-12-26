@@ -18,11 +18,6 @@ pub struct UserIdentity {
 
 pub trait CredentialStoreExt {
     fn from_user_identity(identity: &UserIdentity) -> Self;
-    fn resolve_routed_api_key_fallback(
-        &self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-    ) -> Option<(String, UserIdentity)>;
     fn resolve_with_routed_account(
         &self,
         provider: RoutedProvider,
@@ -123,18 +118,6 @@ impl CredentialStoreExt for CredentialStore {
             retired_logins: Vec::new(),
             config_dir: std::path::PathBuf::new(),
         }
-    }
-    fn resolve_routed_api_key_fallback(
-        &self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-    ) -> Option<(String, UserIdentity)> {
-        let account_id = self
-            .routed_api_key_fallback(provider, project_id)?
-            .id
-            .clone();
-        let identity = self.resolve_with_routed_account(provider, project_id, &account_id);
-        Some((account_id, identity))
     }
     fn resolve_with_routed_account(
         &self,
@@ -349,15 +332,9 @@ mod tests {
         );
         store.accounts = vec![terminal_429, usable_for_opus];
         let selected_id = store
-            .select_routed_account(
-                RoutedProvider::Claude,
-                None,
-                None,
-                None,
-                Some("opus"),
-                &[],
-                200,
-            )
+            .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, Some("opus"), 200)
+            .into_iter()
+            .next()
             .expect("Opus has one available managed profile")
             .id
             .clone();

@@ -1,7 +1,6 @@
 pub mod constraints;
 pub mod requirement;
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -10,10 +9,10 @@ use cairn_config::allotment::{
 };
 use cairn_models::interface::{BenchmarkPlacement, Catalog, CatalogProvider};
 use cairn_models::supply::{
-    self, CapacityRefusal, Shortfall, Supply, SupplyAccount, SupplyInputs, SupplyKey,
+    self, BandCandidate, CapacityRefusal, Shortfall, SupplyAccount, SupplyInputs,
 };
 use cairn_models::types::catalog::VerbKind;
-use cairn_models::types::supply::CostClass;
+use cairn_models::types::supply::EffectiveCost;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{ModelSelection, RuntimeExtras};
@@ -31,8 +30,57 @@ pub struct RankedCandidate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub band_source: Option<BandSource>,
     pub maker: Option<String>,
-    pub class: Option<CostClass>,
+    #[serde(
+        default,
+        deserialize_with = "present_cost",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cost: Option<Option<CandidateCost>>,
     pub note: String,
+}
+
+impl RankedCandidate {
+    pub fn ranked_cost(&self) -> Option<&CandidateCost> {
+        self.cost.as_ref()?.as_ref()
+    }
+}
+
+fn present_cost<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<CandidateCost>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateCost {
+    #[serde(flatten)]
+    pub effective: EffectiveCost,
+    pub account_id: Option<String>,
+    pub other_accounts: Vec<OtherAccountCost>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtherAccountCost {
+    pub account_id: String,
+    pub dollars: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskEstimate {
+    pub role: Option<String>,
+    pub families: Vec<FamilyEstimate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FamilyEstimate {
+    pub family: String,
+    pub p50: f64,
+    pub p90: f64,
+    pub basis: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +90,8 @@ pub struct SelectionRecord {
     pub requirement: Requirement,
     pub band: Option<String>,
     pub candidates: Vec<RankedCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskEstimate>,
     pub chosen: ModelSelection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maker: Option<String>,
@@ -493,27 +543,18 @@ pub fn select(
         }
     }
 
-    let mut ranked: Vec<(&Live<'_>, Result<Supply, Shortfall>)> = in_band
+    let offers: Vec<_> = in_band
         .iter()
-        .map(|l| {
-            (
-                *l,
-                supply::supply_for(l.provider, l.candidate.model.model.as_str(), &ctx.supply),
-            )
+        .map(|l| BandCandidate {
+            provider: l.provider,
+            model: l.candidate.model.model.as_str(),
+            provider_order: l.order,
         })
         .collect();
-    ranked.sort_by(|(left, ls), (right, rs)| match (ls, rs) {
-        (Ok(ls), Ok(rs)) => supply::compare(&key(left, ls), &key(right, rs)),
-        (Ok(_), Err(_)) => Ordering::Less,
-        (Err(_), Ok(_)) => Ordering::Greater,
-        (Err(_), Err(_)) => left.order.cmp(&right.order).then_with(|| {
-            left.candidate
-                .model
-                .model
-                .as_str()
-                .cmp(right.candidate.model.model.as_str())
-        }),
-    });
+    let ranked: Vec<_> = supply::rank_band(&offers, &ctx.supply)
+        .into_iter()
+        .map(|ranked| (in_band[ranked.index], ranked.supply))
+        .collect();
     let sole_named = expanded.candidates.len() == 1 && expanded.candidates[0].named;
     let (first, first_supply) = &ranked[0];
     if first_supply.is_err() {
@@ -580,7 +621,20 @@ pub fn select(
             band: l.candidate.band.clone(),
             band_source: l.candidate.band_source,
             maker: l.maker.clone(),
-            class: supply.as_ref().ok().map(|s| s.cost.class()),
+            cost: Some(supply.as_ref().ok().map(|s| {
+                CandidateCost {
+                    effective: s.cost.clone(),
+                    account_id: s.account.as_ref().map(|account| account.id.clone()),
+                    other_accounts: s
+                        .other_accounts
+                        .iter()
+                        .map(|(account, cost)| OtherAccountCost {
+                            account_id: account.id.clone(),
+                            dollars: cost.dollars,
+                        })
+                        .collect(),
+                }
+            })),
             note: match supply {
                 Ok(s) => supply::describe(&l.provider.descriptor.display_name, s),
                 Err(why) => why.reason.clone(),
@@ -656,11 +710,39 @@ pub fn select(
         &clause,
         &notes,
     );
+    let mut families = BTreeMap::new();
+    for (live, supply) in &ranked {
+        let Some(size) = supply.as_ref().ok().and_then(|s| s.task.as_ref()) else {
+            continue;
+        };
+        let model = live.candidate.model.model.as_str();
+        let family = cairn_models::types::drain::family_of(model)
+            .unwrap_or_else(|| model_ref(&live.candidate.model));
+        families
+            .entry(family.clone())
+            .or_insert_with(|| FamilyEstimate {
+                family,
+                p50: size.log_mean.exp(),
+                p90: (size.log_mean + 1.281_551_565_544_600_4 * size.log_sd).exp(),
+                basis: vec![
+                    format!("size: {} (n={})", size.basis.label(), size.samples),
+                    format!(
+                        "cache context: {}",
+                        size.context_basis
+                            .map_or("unavailable", |basis| basis.label())
+                    ),
+                ],
+            });
+    }
     Ok(SelectionRecord {
         allotment: allotment.to_vec(),
         requirement,
         band,
         candidates,
+        task: Some(TaskEstimate {
+            role: ctx.supply.role.map(str::to_owned),
+            families: families.into_values().collect(),
+        }),
         maker: first.maker.clone(),
         account: first_supply.account.clone(),
         chosen,
@@ -706,9 +788,10 @@ pub fn pinned(models: &ModelsConfig, catalog: &Catalog, pin: &ModelSelection) ->
             band,
             band_source,
             maker: maker.clone(),
-            class: None,
+            cost: Some(None),
             note: "pinned".to_string(),
         }],
+        task: None,
         chosen: pin.clone(),
         maker,
         account: None,
@@ -728,14 +811,6 @@ enum MakerOutcome<'a> {
     Waived { node: &'a str, theirs: String },
 }
 
-fn key<'a>(live: &'a Live<'_>, supply: &'a Supply) -> SupplyKey<'a> {
-    SupplyKey {
-        supply,
-        provider_order: live.order,
-        model: live.candidate.model.model.as_str(),
-    }
-}
-
 fn aside(candidate: &Candidate, maker: Option<String>, note: String) -> RankedCandidate {
     RankedCandidate {
         model: model_ref(&candidate.model),
@@ -743,7 +818,7 @@ fn aside(candidate: &Candidate, maker: Option<String>, note: String) -> RankedCa
         band: candidate.band.clone(),
         band_source: candidate.band_source,
         maker,
-        class: None,
+        cost: Some(None),
         note,
     }
 }
@@ -955,7 +1030,13 @@ pub mod testing {
             supply: SupplyInputs {
                 store: None,
                 project_id: None,
-                assignments: &[],
+                role: None,
+                model: None,
+                committed: &[],
+                waiting: Some(&[]),
+                waiting_incomplete: false,
+                assignments_incomplete: false,
+                subscription_rates: &|_| None,
                 provider_windows,
                 now: NOW,
             },

@@ -6,6 +6,7 @@ mod economics;
 mod roles;
 mod spend;
 pub mod subscriptions;
+pub mod task_sizes;
 mod tokens;
 mod tools;
 

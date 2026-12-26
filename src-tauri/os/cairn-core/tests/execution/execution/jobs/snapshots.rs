@@ -929,6 +929,7 @@ mod host_snapshot_tests {
                     },
                     band: None,
                     candidates: vec![],
+                    task: None,
                     chosen,
                     maker: None,
                     account: None,

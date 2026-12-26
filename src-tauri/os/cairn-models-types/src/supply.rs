@@ -1,394 +1,725 @@
-use std::cmp::Ordering;
-
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::ModelPricing;
-use crate::usage::{BillingUnit, Charge, ProviderUsageWindow};
-
-pub const EXPIRING_THRESHOLD_PERCENT: f64 = 5.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum CostClass {
-    Expiring,
-    Headroom,
-    HeadroomUnknown,
-    Metered,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WindowReading {
+pub struct WindowPosition {
     pub name: String,
+    pub duration_hours: f64,
     pub remaining_percent: f64,
+    pub committed_percent: f64,
+    pub queued_percent: f64,
     pub hours_to_reset: Option<f64>,
-    pub projected_unused_percent: Option<f64>,
+    pub captured_at: Option<i64>,
+    pub resets_at: Option<i64>,
+    pub slack_mean: f64,
+    pub slack_sd: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", tag = "class")]
-pub enum Cost {
-    Expiring {
-        percent: f64,
-        window: WindowReading,
-    },
-    Headroom {
-        percent: f64,
-        window: WindowReading,
-    },
-    HeadroomUnknown {
-        measured_before: bool,
-    },
-    Metered {
-        output_per_mtok: Option<f64>,
-        input_per_mtok: Option<f64>,
-    },
-}
-
-impl Cost {
-    pub fn class(&self) -> CostClass {
-        match self {
-            Self::Expiring { .. } => CostClass::Expiring,
-            Self::Headroom { .. }
-            | Self::HeadroomUnknown {
-                measured_before: false,
-            } => CostClass::Headroom,
-            Self::HeadroomUnknown {
-                measured_before: true,
-            } => CostClass::HeadroomUnknown,
-            Self::Metered { .. } => CostClass::Metered,
-        }
+impl WindowPosition {
+    fn headroom(&self) -> f64 {
+        (self.remaining_percent - self.committed_percent - self.queued_percent).max(0.0)
     }
 
-    fn headroom(&self) -> Option<f64> {
+    fn valid(&self) -> bool {
+        self.duration_hours.is_finite()
+            && self.duration_hours > 0.0
+            && self.slack_mean.is_finite()
+            && self.hours_to_reset.is_none_or(nonnegative)
+            && [
+                self.remaining_percent,
+                self.committed_percent,
+                self.queued_percent,
+                self.slack_sd,
+            ]
+            .into_iter()
+            .all(nonnegative)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RatedWindow {
+    pub position: WindowPosition,
+    pub mean_drain: f64,
+    pub rate_log_sd: f64,
+}
+
+impl RatedWindow {
+    fn median_log_drain(&self, task_log_sd: f64) -> f64 {
+        self.mean_drain.ln() - 0.5 * (task_log_sd.powi(2) + self.rate_log_sd.powi(2))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowQuantities {
+    pub recovered_share: f64,
+    pub overflow_share: f64,
+    pub displaced_share: f64,
+    pub p_fit: f64,
+    pub paid_mean_drain: f64,
+    pub binding: WindowPosition,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BandOffer {
+    Metered {
+        dollars: f64,
+        basis: Vec<String>,
+    },
+    Subscription {
+        quantities: WindowQuantities,
+        dollars_per_paid_percent: f64,
+        basis: Vec<String>,
+    },
+    Unpriced {
+        basis: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveCost {
+    pub dollars: Option<f64>,
+    pub recovered: f64,
+    pub displaced: f64,
+    pub overflow: f64,
+    pub reprime: f64,
+    pub hold: f64,
+    pub p_fit: Option<f64>,
+    pub binding: Option<WindowPosition>,
+    pub basis: Vec<String>,
+    #[serde(skip)]
+    pub alternative: Option<usize>,
+}
+
+fn nonnegative(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+fn probability(value: f64) -> bool {
+    (0.0..=1.0).contains(&value)
+}
+
+fn normal_pdf(z: f64) -> f64 {
+    (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
+}
+
+fn normal_expectation(f: impl Fn(f64) -> f64) -> f64 {
+    const STEPS: i32 = 128;
+    const STEP: f64 = 16.0 / STEPS as f64;
+    (0..=STEPS)
+        .map(|i| {
+            let z = f64::from(i) * STEP - 8.0;
+            let weight = if i == 0 || i == STEPS { 0.5 } else { 1.0 };
+            weight * normal_pdf(z) * f(z)
+        })
+        .sum::<f64>()
+        * STEP
+}
+
+fn normal_left(bound: f64, sd: f64) -> f64 {
+    if sd == 0.0 {
+        if bound >= 0.0 {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        crate::drain::normal_cdf(bound / sd)
+    }
+}
+
+fn valid_windows(windows: &[RatedWindow], task_log_sd: f64) -> bool {
+    !windows.is_empty()
+        && nonnegative(task_log_sd)
+        && windows.iter().all(|w| {
+            w.position.valid()
+                && w.mean_drain.is_finite()
+                && w.mean_drain > 0.0
+                && nonnegative(w.rate_log_sd)
+                && w.median_log_drain(task_log_sd).is_finite()
+        })
+}
+
+fn fit_log_bounds(windows: &[RatedWindow], task_log_sd: f64) -> Vec<(f64, f64)> {
+    windows
+        .iter()
+        .map(|w| {
+            let headroom = w.position.headroom();
+            let bound = if task_log_sd == 0.0 && w.rate_log_sd == 0.0 {
+                if w.mean_drain <= headroom {
+                    0.0
+                } else {
+                    f64::NEG_INFINITY
+                }
+            } else {
+                headroom.ln() - w.median_log_drain(task_log_sd)
+            };
+            (bound, w.rate_log_sd)
+        })
+        .collect()
+}
+
+fn joint_fit(bounds: &[(f64, f64)], task_log_sd: f64, rate_tilt: f64, task_tilt: f64) -> f64 {
+    if task_log_sd == 0.0 {
+        let mut bound = f64::INFINITY;
+        for &(limit, rate_sd) in bounds {
+            if rate_sd == 0.0 {
+                if limit < 0.0 {
+                    return 0.0;
+                }
+            } else {
+                bound = bound.min(limit / rate_sd - rate_tilt);
+            }
+        }
+        return normal_left(bound, 1.0);
+    }
+
+    if bounds.iter().all(|&(_, sd)| sd == bounds[0].1) {
+        let rate_sd = bounds[0].1;
+        let limit = bounds
+            .iter()
+            .map(|&(bound, _)| bound)
+            .fold(f64::INFINITY, f64::min);
+        return normal_left(
+            limit - rate_sd * rate_tilt - task_log_sd * task_tilt,
+            rate_sd.hypot(task_log_sd),
+        );
+    }
+    let conditional_fit = |rate_z: f64| {
+        let bound = bounds
+            .iter()
+            .map(|&(limit, rate_sd)| limit - rate_sd * (rate_z + rate_tilt))
+            .fold(f64::INFINITY, f64::min);
+        normal_left(bound - task_log_sd * task_tilt, task_log_sd)
+    };
+
+    // WHY: Sharing the rate quantile couples duplicate constraints without inventing
+    // per-window independence. Split around sharp transitions and binding-window changes.
+    let mut cuts = vec![-8.0, 8.0];
+    let mut cut = |z: f64| {
+        if (-8.0..8.0).contains(&z) {
+            cuts.push(z);
+        }
+    };
+    for (i, &(limit, rate_sd)) in bounds.iter().enumerate() {
+        if rate_sd > 0.0 {
+            let center = (limit - task_log_sd * task_tilt) / rate_sd - rate_tilt;
+            let width = 8.0 * task_log_sd / rate_sd;
+            cut(center - width);
+            cut(center);
+            cut(center + width);
+        }
+        for &(other, other_sd) in &bounds[..i] {
+            if rate_sd != other_sd {
+                cut((limit - other) / (rate_sd - other_sd) - rate_tilt);
+            }
+        }
+    }
+    cuts.sort_unstable_by(f64::total_cmp);
+    cuts.dedup();
+    cuts.windows(2)
+        .map(|segment| integrate_fit_segment(segment, &conditional_fit))
+        .sum()
+}
+
+fn integrate_fit_segment(segment: &[f64], fit: &impl Fn(f64) -> f64) -> f64 {
+    const NODES: [f64; 4] = [
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_3,
+    ];
+    const WEIGHTS: [f64; 4] = [
+        0.362_683_783_378_362,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_5,
+        0.101_228_536_290_376_3,
+    ];
+    let width = segment[1] - segment[0];
+    let panels = (width / 2.0).ceil() as usize;
+    let half = 0.5 * width / panels as f64;
+    let integrand = |z| normal_pdf(z) * fit(z);
+    (0..panels)
+        .map(|i| {
+            let middle = segment[0] + (2.0 * i as f64 + 1.0) * half;
+            NODES
+                .iter()
+                .zip(WEIGHTS)
+                .map(|(&node, weight)| {
+                    weight * (integrand(middle - half * node) + integrand(middle + half * node))
+                })
+                .sum::<f64>()
+                * half
+        })
+        .sum()
+}
+
+pub fn fitting_drain(
+    windows: &[RatedWindow],
+    task_log_sd: f64,
+    window_index: usize,
+) -> Option<(f64, f64)> {
+    let window = windows.get(window_index)?;
+    if !valid_windows(windows, task_log_sd) {
+        return None;
+    }
+    let bounds = fit_log_bounds(windows, task_log_sd);
+    let p_fit = joint_fit(&bounds, task_log_sd, 0.0, 0.0).clamp(0.0, 1.0);
+    let drain_share = joint_fit(&bounds, task_log_sd, window.rate_log_sd, task_log_sd);
+    Some((p_fit, window.mean_drain * drain_share.clamp(0.0, 1.0)))
+}
+
+fn expected_positive_normal(mean: f64, sd: f64) -> f64 {
+    if sd == 0.0 {
+        return mean.max(0.0);
+    }
+    let z = mean / sd;
+    mean * normal_left(mean, sd) + sd * normal_pdf(z)
+}
+
+fn recovered_share(window: &RatedWindow, task_log_sd: f64) -> f64 {
+    let WindowPosition {
+        slack_mean,
+        slack_sd,
+        ..
+    } = window.position;
+    let sd = task_log_sd.hypot(window.rate_log_sd);
+    let available = expected_positive_normal(slack_mean, slack_sd);
+    let recovery_at_drain = |drain: f64| {
+        if slack_sd == 0.0 {
+            return drain.min(slack_mean.max(0.0));
+        }
+        (available - expected_positive_normal(slack_mean - drain, slack_sd)).clamp(0.0, drain)
+    };
+    let recovery = if sd == 0.0 {
+        recovery_at_drain(window.mean_drain)
+    } else {
+        let log_median = window.median_log_drain(task_log_sd);
+        normal_expectation(|z| recovery_at_drain((log_median + sd * z).exp().min(f64::MAX)))
+    };
+    (recovery / window.mean_drain).clamp(0.0, 1.0)
+}
+
+fn overflow_share(window: &RatedWindow, task_log_sd: f64) -> f64 {
+    let headroom = window.position.headroom();
+    let sd = task_log_sd.hypot(window.rate_log_sd);
+    if sd == 0.0 {
+        return (1.0 - headroom / window.mean_drain).max(0.0);
+    }
+    if headroom == 0.0 {
+        return 1.0;
+    }
+    let bound = (window.median_log_drain(task_log_sd) - headroom.ln()) / sd;
+    (crate::drain::normal_cdf(bound + sd)
+        - headroom / window.mean_drain * crate::drain::normal_cdf(bound))
+    .clamp(0.0, 1.0)
+}
+
+pub fn window_quantities(windows: &[RatedWindow], task_log_sd: f64) -> Option<WindowQuantities> {
+    if !valid_windows(windows, task_log_sd) {
+        return None;
+    }
+    let paid = windows.iter().min_by(|a, b| {
+        b.position
+            .duration_hours
+            .total_cmp(&a.position.duration_hours)
+            .then_with(|| a.position.name.cmp(&b.position.name))
+    })?;
+    let mut recovered = (1.0, paid);
+    let mut overflow = (0.0, paid);
+    for window in windows {
+        let r = recovered_share(window, task_log_sd);
+        let o = overflow_share(window, task_log_sd);
+        if !probability(r) || !probability(o) {
+            return None;
+        }
+        if r < recovered.0 || (r == recovered.0 && window.position.name < recovered.1.position.name)
+        {
+            recovered = (r, window);
+        }
+        if o > overflow.0 || (o == overflow.0 && window.position.name < overflow.1.position.name) {
+            overflow = (o, window);
+        }
+    }
+    let runnable = 1.0 - overflow.0;
+    let recovered_share = recovered.0.min(runnable);
+    let binding = if overflow.0 > 1.0 - recovered.0 {
+        overflow.1
+    } else {
+        recovered.1
+    };
+    let bounds = fit_log_bounds(windows, task_log_sd);
+    let p_fit = joint_fit(&bounds, task_log_sd, 0.0, 0.0).clamp(0.0, 1.0);
+    Some(WindowQuantities {
+        recovered_share,
+        overflow_share: overflow.0,
+        displaced_share: runnable - recovered_share,
+        p_fit,
+        paid_mean_drain: paid.mean_drain,
+        binding: binding.position.clone(),
+    })
+}
+
+impl BandOffer {
+    fn terminal(&self) -> Option<f64> {
         match self {
-            Self::Headroom { percent, .. } => Some(*percent),
-            // WHY: a never-measured account is a fresh sign-in, and ranking it below
-            // measured accounts would starve the sessions that measure it.
-            Self::HeadroomUnknown {
-                measured_before: false,
-            } => Some(100.0),
+            Self::Metered { dollars, .. } if nonnegative(*dollars) => Some(*dollars),
+            Self::Subscription {
+                quantities: q,
+                dollars_per_paid_percent,
+                ..
+            } if nonnegative(*dollars_per_paid_percent)
+                && q.binding.valid()
+                && q.paid_mean_drain > 0.0
+                && probability(q.p_fit)
+                && [q.recovered_share, q.displaced_share, q.overflow_share]
+                    .into_iter()
+                    .all(probability)
+                && close(
+                    q.recovered_share + q.displaced_share + q.overflow_share,
+                    1.0,
+                ) =>
+            {
+                let dollars = dollars_per_paid_percent * q.paid_mean_drain;
+                nonnegative(dollars).then_some(dollars)
+            }
             _ => None,
         }
     }
 
-    pub fn compare(&self, other: &Self) -> Ordering {
-        self.class()
-            .cmp(&other.class())
-            .then_with(|| match (self, other) {
-                (Self::Expiring { percent: a, .. }, Self::Expiring { percent: b, .. }) => {
-                    b.total_cmp(a)
-                }
-                _ if self.class() == CostClass::Headroom => {
-                    let a = self.headroom().unwrap_or(0.0);
-                    let b = other.headroom().unwrap_or(0.0);
-                    b.total_cmp(&a)
-                }
-                (
-                    Self::Metered {
-                        output_per_mtok: ao,
-                        input_per_mtok: ai,
-                    },
-                    Self::Metered {
-                        output_per_mtok: bo,
-                        input_per_mtok: bi,
-                    },
-                ) => price_order(*ao, *bo).then_with(|| price_order(*ai, *bi)),
-                _ => Ordering::Equal,
-            })
+    fn basis(&self) -> Vec<String> {
+        match self {
+            Self::Metered { basis, .. }
+            | Self::Subscription { basis, .. }
+            | Self::Unpriced { basis } => basis.clone(),
+        }
     }
 
-    pub fn describe(&self) -> String {
+    fn evaluate(&self, terminal: f64, alternative: f64, reprime: Option<f64>) -> EffectiveCost {
+        let mut quote = EffectiveCost {
+            dollars: Some(terminal),
+            recovered: 0.0,
+            displaced: 0.0,
+            overflow: 0.0,
+            reprime: 0.0,
+            hold: 0.0,
+            p_fit: Some(1.0),
+            binding: None,
+            basis: self.basis(),
+            alternative: None,
+        };
+        if let Self::Subscription { quantities: q, .. } = self {
+            quote.recovered = -terminal * q.recovered_share;
+            let opportunity_cost = alternative.max(0.0);
+            quote.displaced = q.displaced_share * opportunity_cost;
+            quote.overflow = q.overflow_share * opportunity_cost;
+            quote.reprime = (1.0 - q.p_fit) * reprime.unwrap_or(0.0);
+            if q.p_fit < 1.0 && reprime.is_none() {
+                quote
+                    .basis
+                    .push("re-prime valuation unavailable for selected alternative".into());
+            }
+            let dollars = quote.recovered + quote.displaced + quote.overflow + quote.reprime;
+            quote.dollars = dollars.is_finite().then_some(dollars);
+            quote.p_fit = Some(q.p_fit);
+            quote.binding = Some(q.binding.clone());
+        }
+        quote
+    }
+
+    fn linear(&self, terminal: f64, reprime: f64, positive: bool) -> (f64, f64) {
         match self {
-            Self::Expiring { percent, window } => format!(
-                "{}, ~{}% would expire unused",
-                describe_window(window),
-                percent.round()
-            ),
-            Self::Headroom { window, .. } => describe_window(window),
-            Self::HeadroomUnknown {
-                measured_before: false,
-            } => "no usage measured yet".to_string(),
-            Self::HeadroomUnknown {
-                measured_before: true,
-            } => "usage windows reset since last measured".to_string(),
-            Self::Metered {
-                output_per_mtok,
-                input_per_mtok,
-            } => match (input_per_mtok, output_per_mtok) {
-                (Some(input), Some(output)) => {
-                    format!("metered ${input:.2}/${output:.2} per Mtok")
-                }
-                (None, Some(output)) => format!("metered ${output:.2} per Mtok out"),
-                _ => "metered, unpriced".to_string(),
-            },
+            Self::Subscription { quantities: q, .. } => {
+                let base = -terminal * q.recovered_share + (1.0 - q.p_fit) * reprime;
+                let slope = if positive {
+                    q.displaced_share + q.overflow_share
+                } else {
+                    0.0
+                };
+                (base, slope)
+            }
+            _ => (terminal, 0.0),
+        }
+    }
+
+    fn unpriced(&self) -> EffectiveCost {
+        let mut basis = self.basis();
+        if !matches!(self, Self::Unpriced { .. }) {
+            basis.push("invalid cost inputs".into());
+        }
+        EffectiveCost {
+            dollars: None,
+            recovered: 0.0,
+            displaced: 0.0,
+            overflow: 0.0,
+            reprime: 0.0,
+            hold: 0.0,
+            p_fit: None,
+            binding: None,
+            basis,
+            alternative: None,
         }
     }
 }
 
-fn price_order(a: Option<f64>, b: Option<f64>) -> Ordering {
-    match (a, b) {
-        (Some(a), Some(b)) => a.total_cmp(&b),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-10 * (1.0 + a.abs().max(b.abs()))
 }
 
-fn describe_window(window: &WindowReading) -> String {
-    let mut text = format!("{} {}% left", window.name, window.remaining_percent.round());
-    if let Some(hours) = window.hours_to_reset {
-        text.push_str(&format!(", resets in {}", describe_hours(hours)));
+fn cheapest_pair(values: &[Option<f64>]) -> [Option<usize>; 2] {
+    let mut first = None;
+    let mut second = None;
+    for (i, value) in values.iter().enumerate() {
+        if let Some(value) = value {
+            let precedes = |index: usize| *value < values[index].unwrap();
+            if first.is_none_or(precedes) {
+                second = first;
+                first = Some(i);
+            } else if second.is_none_or(precedes) {
+                second = Some(i);
+            }
+        }
     }
-    text
+    [first, second]
 }
 
-fn describe_hours(hours: f64) -> String {
-    if hours < 1.0 {
-        format!("{}m", (hours * 60.0).round().max(1.0))
-    } else if hours < 48.0 {
-        format!("{}h", hours.round())
+fn step(
+    offers: &[BandOffer],
+    reprime: impl Fn(usize, usize) -> Option<f64> + Copy,
+    terminals: &[Option<f64>],
+    values: &[Option<f64>],
+) -> Vec<EffectiveCost> {
+    let [first, second] = cheapest_pair(values);
+    offers
+        .iter()
+        .enumerate()
+        .map(|(i, offer)| {
+            let Some(terminal) = terminals[i] else {
+                return offer.unpriced();
+            };
+            if matches!(offer, BandOffer::Metered { .. }) {
+                return offer.evaluate(terminal, terminal, Some(0.0));
+            }
+            let target = if first == Some(i) { second } else { first };
+            let mut cost = offer.evaluate(
+                terminal,
+                target.and_then(|j| values[j]).unwrap_or(terminal),
+                reprime(i, target.unwrap_or(i)),
+            );
+            cost.alternative = target;
+            if target.is_none() {
+                cost.basis.push("alternative: own reset valuation".into());
+            }
+            cost
+        })
+        .collect()
+}
+
+fn consistent(
+    offers: &[BandOffer],
+    reprime: impl Fn(usize, usize) -> Option<f64> + Copy,
+    terminals: &[Option<f64>],
+    quotes: &[EffectiveCost],
+    values: &[Option<f64>],
+) -> bool {
+    if values
+        .iter()
+        .zip(terminals)
+        .any(|(value, terminal)| terminal.is_some() && value.is_none())
+    {
+        return false;
+    }
+
+    if let [Some(i), Some(j)] = cheapest_pair(values) {
+        let (x, y) = (values[i].unwrap(), values[j].unwrap());
+        let (_, b) = offers[i].linear(
+            terminals[i].unwrap(),
+            reprime(i, j).unwrap_or(0.0),
+            y >= 0.0,
+        );
+        let (_, d) = offers[j].linear(
+            terminals[j].unwrap(),
+            reprime(j, i).unwrap_or(0.0),
+            x >= 0.0,
+        );
+        if (1.0 - b * d).abs() < 1e-10 {
+            return false;
+        }
+    }
+    step(offers, reprime, terminals, values)
+        .iter()
+        .zip(quotes)
+        .all(|(next, quote)| {
+            next.alternative == quote.alternative
+                && match (next.dollars, quote.dollars) {
+                    (Some(a), Some(b)) => close(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+}
+
+fn linear_pair(
+    offers: &[BandOffer],
+    reprime: impl Fn(usize, usize) -> Option<f64> + Copy,
+    terminals: &[Option<f64>],
+    i: usize,
+    j: usize,
+    i_positive: bool,
+    j_positive: bool,
+) -> Option<Vec<EffectiveCost>> {
+    let (ti, tj) = (terminals[i]?, terminals[j]?);
+    let (a, b) = offers[i].linear(ti, reprime(i, j).unwrap_or(0.0), j_positive);
+    let (c, d) = offers[j].linear(tj, reprime(j, i).unwrap_or(0.0), i_positive);
+    let determinant = 1.0 - b * d;
+    if determinant.abs() < 1e-10 {
+        return None;
+    }
+    let x = (a + b * c) / determinant;
+    let y = (c + d * a) / determinant;
+    if !x.is_finite()
+        || !y.is_finite()
+        || (i_positive && x < 0.0)
+        || (!i_positive && x > 0.0)
+        || (j_positive && y < 0.0)
+        || (!j_positive && y > 0.0)
+    {
+        return None;
+    }
+    let (first, second) = if x < y || (x == y && i < j) {
+        ((i, x), (j, y))
     } else {
-        format!("{}d", (hours / 24.0).round())
-    }
-}
-
-pub fn projected_unused(window: &ProviderUsageWindow, now: i64) -> Option<f64> {
-    let duration_h = f64::from(window.window_duration_mins?) / 60.0;
-    let hours_to_reset = (window.resets_at? - now) as f64 / 3600.0;
-    let elapsed_h = duration_h - hours_to_reset;
-    if duration_h <= 0.0 || elapsed_h <= 0.0 || hours_to_reset < 0.0 {
-        return None;
-    }
-    let burn = window.used_percent / elapsed_h;
-    Some((window.remaining_percent - burn * hours_to_reset).max(0.0))
-}
-
-fn reading(window: &ProviderUsageWindow, now: i64) -> WindowReading {
-    WindowReading {
-        name: window.family_name(),
-        remaining_percent: window.remaining_percent,
-        hours_to_reset: window
-            .resets_at
-            .map(|resets_at| ((resets_at - now) as f64 / 3600.0).max(0.0)),
-        projected_unused_percent: projected_unused(window, now),
-    }
-}
-
-pub fn account_cost(
-    windows: Option<(&[ProviderUsageWindow], i64)>,
-    requested_model: Option<&str>,
-    now: i64,
-) -> Option<Cost> {
-    account_cost_for_backend("", windows, requested_model, now)
-}
-
-pub fn account_cost_for_backend(
-    backend: &str,
-    windows: Option<(&[ProviderUsageWindow], i64)>,
-    requested_model: Option<&str>,
-    now: i64,
-) -> Option<Cost> {
-    let Some((windows, captured_at)) = windows else {
-        return Some(Cost::HeadroomUnknown {
-            measured_before: false,
-        });
+        ((j, y), (i, x))
     };
-    let live: Vec<&ProviderUsageWindow> = windows
+    let quotes: Vec<_> = offers
         .iter()
-        .filter(|window| window.is_live_at(captured_at, now))
-        .filter(|window| window.matches_model(requested_model))
+        .enumerate()
+        .map(|(k, offer)| {
+            let Some(terminal) = terminals[k] else {
+                return offer.unpriced();
+            };
+            let (target, alternative) = if k == first.0 { second } else { first };
+            let mut cost = offer.evaluate(terminal, alternative, reprime(k, target));
+            if matches!(offer, BandOffer::Subscription { .. }) {
+                cost.alternative = Some(target);
+            }
+            cost
+        })
         .collect();
-    if live.is_empty() {
-        return Some(Cost::HeadroomUnknown {
-            measured_before: !windows.is_empty(),
-        });
-    }
-    if live.iter().any(|window| window.remaining_percent <= 0.0) {
-        return None;
-    }
-    let tightest = live
-        .iter()
-        .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
-        .expect("non-empty");
-    if backend == crate::catalog::AGY_BACKEND_KEY {
-        return Some(Cost::Headroom {
-            percent: tightest.remaining_percent,
-            window: reading(tightest, now),
-        });
-    }
-    let projections: Option<Vec<(f64, &ProviderUsageWindow)>> = live
-        .iter()
-        .map(|window| projected_unused(window, now).map(|x| (x, *window)))
-        .collect();
-    let binding = projections
-        .and_then(|projections| projections.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)));
-    Some(match binding {
-        Some((percent, window)) if percent >= EXPIRING_THRESHOLD_PERCENT => Cost::Expiring {
-            percent,
-            window: reading(window, now),
-        },
-        _ => Cost::Headroom {
-            percent: tightest.remaining_percent,
-            window: reading(tightest, now),
-        },
-    })
+    let values = quotes.iter().map(|quote| quote.dollars).collect::<Vec<_>>();
+    (cheapest_pair(&values) == [Some(first.0), Some(second.0)]
+        && consistent(offers, reprime, terminals, &quotes, &values))
+    .then_some(quotes)
 }
 
-pub fn metered_cost(pricing: Option<&ModelPricing>) -> Cost {
-    let per_mtok = |charge: Charge| {
-        pricing
-            .and_then(|pricing| pricing.usd_per(charge, None, BillingUnit::Tokens))
-            .and_then(|usd| usd.parse::<f64>().ok())
-            .map(|usd| usd * 1_000_000.0)
-    };
-    Cost::Metered {
-        output_per_mtok: per_mtok(Charge::Output),
-        input_per_mtok: per_mtok(Charge::Input),
+pub fn solve_band(
+    offers: &[BandOffer],
+    cache_write_dollars: &[Vec<Option<f64>>],
+) -> Vec<EffectiveCost> {
+    if !cache_write_dollars.is_empty()
+        && (cache_write_dollars.len() != offers.len()
+            || cache_write_dollars.iter().any(|row| {
+                row.len() != offers.len()
+                    || row.iter().flatten().any(|&dollars| !nonnegative(dollars))
+            }))
+    {
+        return offers
+            .iter()
+            .map(|offer| {
+                let mut cost = offer.unpriced();
+                cost.basis
+                    .push("invalid origin/target cache-write valuations".into());
+                cost
+            })
+            .collect();
     }
+    let reprime = |origin: usize, target: usize| {
+        if cache_write_dollars.is_empty() {
+            Some(0.0)
+        } else {
+            cache_write_dollars[origin][target]
+        }
+    };
+    let terminals: Vec<_> = offers.iter().map(BandOffer::terminal).collect();
+    let metered_seed = offers
+        .iter()
+        .zip(&terminals)
+        .enumerate()
+        .filter_map(|(i, (offer, terminal))| {
+            matches!(offer, BandOffer::Metered { .. }).then_some((i, (*terminal)?))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let seeds: Vec<_> = terminals
+        .iter()
+        .map(|terminal| terminal.map(|t| metered_seed.map_or(t, |(_, dollars)| dollars)))
+        .collect();
+    let seeds: Vec<_> = offers
+        .iter()
+        .zip(&terminals)
+        .zip(seeds)
+        .map(|((offer, terminal), seed)| {
+            if matches!(offer, BandOffer::Metered { .. }) {
+                *terminal
+            } else {
+                seed
+            }
+        })
+        .collect();
+    let mut quotes = step(offers, reprime, &terminals, &seeds);
+    for _ in 0..64 {
+        let values = quotes.iter().map(|quote| quote.dollars).collect::<Vec<_>>();
+        if consistent(offers, reprime, &terminals, &quotes, &values) {
+            return quotes;
+        }
+        quotes = step(offers, reprime, &terminals, &values);
+    }
+    for i in 0..offers.len() {
+        for j in 0..i {
+            for (x, y) in [(false, false), (false, true), (true, false), (true, true)] {
+                if let Some(quotes) = linear_pair(offers, reprime, &terminals, i, j, x, y) {
+                    return quotes;
+                }
+            }
+        }
+    }
+    offers
+        .iter()
+        .zip(terminals)
+        .enumerate()
+        .map(|(i, (offer, terminal))| {
+            let Some(terminal) = terminal else {
+                return offer.unpriced();
+            };
+            let mut cost = offer.evaluate(terminal, terminal, Some(0.0));
+            if let BandOffer::Subscription { quantities, .. } = offer {
+                let (target, valuation) = metered_seed.unwrap_or((i, terminal));
+                let terminal_cache_write = reprime(i, target);
+                let terminal_reprime =
+                    (1.0 - quantities.p_fit) * terminal_cache_write.unwrap_or(0.0);
+                if quantities.p_fit < 1.0 && terminal_cache_write.is_none() {
+                    cost.basis
+                        .push("re-prime valuation unavailable for terminal alternative".into());
+                }
+                let dollars = valuation + terminal_reprime;
+                cost.dollars = dollars.is_finite().then_some(dollars);
+                cost.recovered = 0.0;
+                cost.displaced = 0.0;
+                cost.overflow = 0.0;
+                cost.reprime = terminal_reprime;
+                cost.p_fit = Some(quantities.p_fit);
+                cost.basis.push(
+                    if metered_seed.is_some() {
+                        "solver fallback: terminal metered valuation"
+                    } else {
+                        "solver fallback: terminal reset valuation"
+                    }
+                    .into(),
+                );
+            }
+            cost
+        })
+        .collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::catalog::Price;
-    use crate::usage::{Meter, ProviderUsageScope};
-
-    const HOUR: i64 = 3600;
-    const NOW: i64 = 1_000_000;
-
-    fn week(used: f64, hours_to_reset: i64) -> ProviderUsageWindow {
-        ProviderUsageWindow {
-            id: "week".into(),
-            label: "Weekly".into(),
-            scope: ProviderUsageScope::Weekly,
-            scope_target: None,
-            used_percent: used,
-            remaining_percent: 100.0 - used,
-            resets_at: Some(NOW + hours_to_reset * HOUR),
-            reset_at_text: None,
-            window_duration_mins: Some(7 * 24 * 60),
-        }
-    }
-
-    fn five_hour(used: f64, hours_to_reset: i64) -> ProviderUsageWindow {
-        ProviderUsageWindow {
-            id: "5h".into(),
-            label: "5h".into(),
-            scope: ProviderUsageScope::RollingWindow,
-            window_duration_mins: Some(300),
-            ..week(used, hours_to_reset)
-        }
-    }
-
-    fn cost(windows: &[ProviderUsageWindow]) -> Option<Cost> {
-        account_cost(Some((windows, NOW)), None, NOW)
-    }
-
-    #[test]
-    fn a_slow_burn_late_in_the_week_is_expiring() {
-        let cost = cost(&[week(36.0, 14)]).unwrap();
-        let Cost::Expiring { percent, .. } = cost else {
-            panic!("{cost:?}")
-        };
-        assert!((percent - 60.73).abs() < 0.01, "{percent}");
-    }
-
-    #[test]
-    fn claude_weekly_usage_beats_codex_when_more_allowance_would_expire() {
-        // WHY: matches the `weekly_all` window the Claude OAuth limits parser emits.
-        let claude = ProviderUsageWindow {
-            id: "weekly_all".into(),
-            label: "Current week (all models)".into(),
-            scope: ProviderUsageScope::Weekly,
-            scope_target: None,
-            used_percent: 11.0,
-            remaining_percent: 89.0,
-            resets_at: Some(NOW + 5 * 24 * HOUR),
-            reset_at_text: None,
-            window_duration_mins: Some(10_080),
-        };
-        let claude = cost(&[claude]).unwrap();
-        let codex = cost(&[week(49.0, 3 * 24)]).unwrap();
-        assert_eq!(claude.class(), CostClass::Expiring);
-        assert_eq!(codex.class(), CostClass::Expiring);
-        assert_eq!(claude.compare(&codex), Ordering::Less);
-    }
-
-    #[test]
-    fn a_fast_burn_is_headroom_and_the_tightest_window_binds() {
-        let fast = cost(&[week(78.0, 120)]).unwrap();
-        assert_eq!(fast.class(), CostClass::Headroom);
-        let both = cost(&[week(36.0, 14), five_hour(60.0, 2)]).unwrap();
-        let Cost::Headroom { percent, window } = both else {
-            panic!("{both:?}")
-        };
-        assert_eq!((percent, window.name.as_str()), (40.0, "5-hour"));
-    }
-
-    #[test]
-    fn an_undefined_projection_is_headroom_not_expiring() {
-        let mut unknown = week(10.0, 14);
-        unknown.window_duration_mins = None;
-        assert_eq!(cost(&[unknown]).unwrap().class(), CostClass::Headroom);
-        assert_eq!(
-            cost(&[week(0.0, 168)]).unwrap().class(),
-            CostClass::Headroom
-        );
-    }
-
-    #[test]
-    fn an_empty_window_excludes_the_account() {
-        assert_eq!(cost(&[week(30.0, 14), five_hour(100.0, 1)]), None);
-    }
-
-    #[test]
-    fn rolled_over_usage_ranks_after_measured_and_a_fresh_login_competes_as_full() {
-        let fresh = account_cost(None, None, NOW).unwrap();
-        let mut rolled = week(10.0, 14);
-        rolled.resets_at = Some(NOW - HOUR);
-        let stale = cost(&[rolled]).unwrap();
-        let measured = cost(&[week(90.0, 120)]).unwrap();
-        assert_eq!(stale.class(), CostClass::HeadroomUnknown);
-        assert_eq!(measured.compare(&stale), Ordering::Less);
-        assert_eq!(fresh.compare(&measured), Ordering::Less);
-        assert_eq!(
-            cost(&[week(36.0, 14)]).unwrap().compare(&fresh),
-            Ordering::Less
-        );
-    }
-
-    #[test]
-    fn metered_orders_by_output_then_input_price_with_unpriced_last() {
-        let priced = |input: &str, output: &str| {
-            metered_cost(Some(&ModelPricing {
-                prices: vec![
-                    Price {
-                        meter: Meter::tokens(Charge::Input),
-                        usd: input.into(),
-                    },
-                    Price {
-                        meter: Meter::tokens(Charge::Output),
-                        usd: output.into(),
-                    },
-                ],
-                ..ModelPricing::default()
-            }))
-        };
-        let sonnet = priced("0.000003", "0.000015");
-        let cheap_out = priced("0.000005", "0.000010");
-        let same_out_cheaper_in = priced("0.000001", "0.000015");
-        let unpriced = metered_cost(None);
-        let mut costs = vec![
-            unpriced.clone(),
-            sonnet.clone(),
-            same_out_cheaper_in.clone(),
-            cheap_out.clone(),
-        ];
-        costs.sort_by(Cost::compare);
-        assert_eq!(
-            costs,
-            [cheap_out, same_out_cheaper_in, sonnet.clone(), unpriced]
-        );
-    }
-}
+mod signed_tests;

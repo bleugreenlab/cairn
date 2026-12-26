@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use cairn_analytics::drain_inputs::{drain_inputs, drain_watermark};
+use cairn_analytics::task_sizes::task_sizes;
 use cairn_db::storage::usage_readings::{record_usage_readings, UsageReadingInput};
 use cairn_db::storage::LocalDb;
-use cairn_models::types::drain::DrainFit;
+use cairn_models::supply::SupplyModel;
+use cairn_models::types::drain::{DrainFit, Watermark};
 use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageSnapshot};
 use cairn_models::usage::drain::DrainBook;
 
@@ -47,17 +49,24 @@ fn scope_name(scope: ProviderUsageScope) -> &'static str {
 async fn fit_now(
     db: &LocalDb,
     now: i64,
-) -> Result<(DrainFit, cairn_models::types::drain::Watermark), String> {
-    let watermark = drain_watermark(db)
-        .await
-        .map_err(|error| error.to_string())?;
+    watermark: Watermark,
+) -> Result<(SupplyModel, Watermark), String> {
     let inputs = drain_inputs(db, now)
         .await
         .map_err(|error| error.to_string())?;
     let fit = tokio::task::spawn_blocking(move || cairn_models::types::drain::fit(&inputs))
         .await
         .map_err(|error| error.to_string())?;
-    Ok((fit, watermark))
+    let sizes = task_sizes(db, now)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((
+        SupplyModel {
+            drain: Arc::new(fit),
+            sizes,
+        },
+        watermark,
+    ))
 }
 
 #[doc(hidden)]
@@ -72,25 +81,59 @@ pub async fn refit_drain(
     let Some(_slot) = book.claim() else {
         return Ok(None);
     };
+    refit_claimed(db, book, now).await
+}
+
+async fn refit_claimed(
+    db: &LocalDb,
+    book: &DrainBook,
+    now: i64,
+) -> Result<Option<Arc<DrainFit>>, String> {
+    if !book.due(now) {
+        return Ok(None);
+    }
     let watermark = drain_watermark(db)
         .await
         .map_err(|error| error.to_string())?;
-    if book.watermark() == Some(watermark) {
+    if book.watermark() == Some(watermark)
+        && book
+            .model()
+            .is_some_and(|model| model.drain.fitted_at.div_euclid(3600) == now.div_euclid(3600))
+    {
         book.unchanged(now);
         return Ok(None);
     }
-    let (fit, watermark) = fit_now(db, now).await?;
-    Ok(Some(book.store(fit, watermark, now)))
+    let (model, watermark) = fit_now(db, now, watermark).await?;
+    Ok(Some(book.store(model, watermark, now).drain.clone()))
 }
 
 impl Orchestrator {
     pub async fn drain_fit(&self) -> Result<Arc<DrainFit>, String> {
-        if let Some(fit) = self.drain_book.fit() {
-            return Ok(fit);
-        }
+        self.supply_model().await.map(|model| model.drain.clone())
+    }
+
+    pub(crate) async fn supply_model(&self) -> Result<Arc<SupplyModel>, String> {
         let now = chrono::Utc::now().timestamp();
-        let (fit, watermark) = fit_now(&self.db.local, now).await?;
-        Ok(self.drain_book.store(fit, watermark, now))
+        if let Some(model) = self.drain_book.model() {
+            if self.drain_book.due(now) {
+                let db = self.db.local.clone();
+                let book = self.drain_book.clone();
+                self.spawn_detached(async move {
+                    if let Err(error) = refit_drain(&db, &book, now).await {
+                        log::warn!("Failed to refit supply model: {error}");
+                    }
+                });
+            }
+            return Ok(model);
+        }
+        let _slot = self.drain_book.wait_for_refit().await;
+        if let Some(model) = self.drain_book.model() {
+            return Ok(model);
+        }
+        refit_claimed(&self.db.local, &self.drain_book, now).await?;
+        self.drain_book
+            .model()
+            .ok_or_else(|| "Supply fit was not published".to_string())
     }
 
     // WHY: the store path runs synchronously on backend event threads, so this never

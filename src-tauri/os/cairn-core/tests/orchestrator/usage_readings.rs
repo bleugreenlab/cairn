@@ -117,6 +117,14 @@ async fn the_store_path_records_readings_and_skips_non_readings() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn concurrent_cold_callers_receive_the_same_fit() {
+    let orch = test_orchestrator().await;
+    assert!(orch.drain_book.model().is_none());
+    let (first, second) = tokio::join!(orch.drain_fit(), orch.drain_fit());
+    assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_refit_waits_for_its_interval_and_for_inputs_that_moved() {
     let orch = test_orchestrator().await;
     let book = orch.drain_book.clone();
@@ -125,7 +133,7 @@ async fn a_refit_waits_for_its_interval_and_for_inputs_that_moved() {
     assert!(first.is_some());
     assert!(refit_drain(&db, &book, 10_001).await.unwrap().is_none());
     let later = 10_000 + cairn_models::usage::drain::REFIT_INTERVAL_SECS;
-    assert!(refit_drain(&db, &book, later).await.unwrap().is_none());
+    assert!(refit_drain(&db, &book, later).await.unwrap().is_some());
     record_usage_readings(
         &db,
         "claude",
@@ -144,7 +152,7 @@ async fn a_refit_waits_for_its_interval_and_for_inputs_that_moved() {
 
 async fn fitted_eventually(book: &DrainBook) -> bool {
     for _ in 0..200 {
-        if book.fit().is_some() {
+        if book.model().is_some() {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -186,9 +194,9 @@ async fn a_refresh_that_records_nothing_new_still_refits_when_due() {
     )
     .await
     .unwrap();
-    assert!(orch.drain_book.fit().is_none());
+    assert!(orch.drain_book.model().is_none());
     orch.store_provider_account_usage_snapshot(Some("acct-a".to_string()), measured(40.0));
     assert!(fitted_eventually(&orch.drain_book).await);
-    assert_eq!(orch.drain_book.fit().unwrap().readings, 1);
+    assert_eq!(orch.drain_book.model().unwrap().drain.readings, 1);
     assert_eq!(readings_eventually(&orch, "acct-a", 1).await, 1);
 }

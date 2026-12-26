@@ -1041,15 +1041,9 @@ async fn a_sticky_hold_survives_usage_refresh_until_explicitly_cleared() {
         .held
         .is_some());
     assert!(store
-        .select_routed_account(
-            RoutedProvider::Claude,
-            None,
-            None,
-            None,
-            None,
-            &[],
-            i64::MAX,
-        )
+        .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, i64::MAX)
+        .into_iter()
+        .next()
         .is_none());
 
     orch.clear_account_hold(&account.id)
@@ -1066,15 +1060,9 @@ async fn a_sticky_hold_survives_usage_refresh_until_explicitly_cleared() {
     assert!(health.held.is_none());
     assert_eq!(health.windows[0].remaining_percent, 75.0);
     assert!(cleared
-        .select_routed_account(
-            RoutedProvider::Claude,
-            None,
-            None,
-            None,
-            None,
-            &[],
-            i64::MAX,
-        )
+        .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, i64::MAX)
+        .into_iter()
+        .next()
         .is_some());
 }
 

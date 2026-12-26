@@ -445,12 +445,20 @@ fn the_queries_invert_one_another_and_price_a_percent() {
     assert!((percent.value - 60.0).abs() < 1e-6, "{percent:?}");
     assert!(percent.low <= 60.0 && 60.0 <= percent.high);
 
-    let windows = [latest];
-    let small = fit
-        .fits(&account, "opus", usd(&mix.tokens.scaled(0.01)), &windows)
-        .unwrap();
+    let windows = [
+        latest,
+        LatestReading {
+            window_name: "Session",
+            scope_target: None,
+            used_pct: 40.0,
+        },
+    ];
+    let small = fit.fit_probability(&account, "opus", usd(&mix.tokens.scaled(0.01)), &windows);
+    assert_eq!(small.unfitted_windows, ["Session"]);
+    let small = small.probability.unwrap();
     let huge = fit
-        .fits(&account, "opus", usd(&spend.scaled(10.0)), &windows)
+        .fit_probability(&account, "opus", usd(&spend.scaled(10.0)), &windows)
+        .probability
         .unwrap();
     assert!(small > 0.99 && huge < 0.01, "{small} {huge}");
 

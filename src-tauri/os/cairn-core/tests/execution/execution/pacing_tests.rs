@@ -156,7 +156,7 @@ fn an_account_is_behind_when_its_debited_week_still_projects_unused() {
     let behind = pace_reading(&health(vec![weekly(20.0, 84)], 60), None, NOW).unwrap();
     assert_eq!(behind.resets_at, NOW + 84 * HOUR);
     assert!(!behind.late);
-    assert!((behind.projected_unused - 56.0).abs() < 0.01, "{behind:?}");
+    assert!((behind.unused_at_reset - 56.0).abs() < 0.01, "{behind:?}");
 
     let ahead = pace_reading(&health(vec![weekly(49.0, 84)], 60), None, NOW).unwrap_err();
     assert!(matches!(ahead, Refusal::Ahead { .. }), "{ahead:?}");
@@ -165,14 +165,14 @@ fn an_account_is_behind_when_its_debited_week_still_projects_unused() {
 #[test]
 fn the_target_is_strict_and_judged_after_the_debit() {
     let refused = pace_reading(&health(vec![weekly(47.4, 84)], 60), None, NOW).unwrap_err();
-    assert!(matches!(refused, Refusal::Ahead { projected_unused } if projected_unused < 5.0));
+    assert!(matches!(refused, Refusal::Ahead { unused_at_reset } if unused_at_reset < 5.0));
 }
 
 #[test]
 fn the_last_slice_of_a_week_takes_the_larger_debit() {
     let late = pace_reading(&health(vec![weekly(80.0, 6)], 60), None, NOW).unwrap();
     assert!(late.late);
-    assert!((late.projected_unused - 12.888).abs() < 0.01, "{late:?}");
+    assert!((late.unused_at_reset - 12.888).abs() < 0.01, "{late:?}");
 }
 
 #[test]

@@ -93,7 +93,13 @@ fn alias_provenance_survives_without_a_benchmark_and_never_changes_stored_levels
                 supply: SupplyInputs {
                     store: None,
                     project_id: None,
-                    assignments: &[],
+                    role: None,
+                    model: None,
+                    committed: &[],
+                    waiting: Some(&[]),
+                    waiting_incomplete: false,
+                    assignments_incomplete: false,
+                    subscription_rates: &|_| None,
                     provider_windows: &|_| None,
                     now,
                 },
@@ -140,7 +146,13 @@ fn alias_provenance_survives_without_a_benchmark_and_never_changes_stored_levels
             supply: SupplyInputs {
                 store: None,
                 project_id: None,
-                assignments: &[],
+                role: None,
+                model: None,
+                committed: &[],
+                waiting: Some(&[]),
+                waiting_incomplete: false,
+                assignments_incomplete: false,
+                subscription_rates: &|_| None,
                 provider_windows: &|_| None,
                 now,
             },
@@ -428,9 +440,16 @@ fn the_selection_preview_renders_the_provenance_and_the_ranked_band() {
     )
     .unwrap();
     assert!(text.contains("[sm, md, lg] for session"), "{text}");
-    assert!(text.contains("Chosen: `codex/gpt-5.6-sol`,"), "{text}");
-    assert!(text.contains("; effort: provider default**"), "{text}");
-    assert!(text.contains("band lg"), "{text}");
+    assert!(
+        text.contains("Chosen: `claude/opus`, by anthropic, band lg"),
+        "{text}"
+    );
+    let provenance = text
+        .lines()
+        .find(|line| line.starts_with("**lg = top of [sm, md, lg] → claude/opus:"))
+        .expect(&text);
+    assert!(provenance.contains("unpriced for this task"), "{text}");
+    assert!(provenance.contains("; effort: provider default"), "{text}");
     assert!(
         text.contains("set aside: outside the chosen band"),
         "{text}"
@@ -748,7 +767,13 @@ fn a_provider_added_to_an_empty_ladder_gives_lg_a_selection() {
             supply: SupplyInputs {
                 store: None,
                 project_id: None,
-                assignments: &[],
+                role: None,
+                model: None,
+                committed: &[],
+                waiting: Some(&[]),
+                waiting_incomplete: false,
+                assignments_incomplete: false,
+                subscription_rates: &|_| None,
                 provider_windows: &|_| None,
                 now: chrono::Utc::now().timestamp(),
             },

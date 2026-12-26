@@ -76,6 +76,68 @@ async fn fixture_db() -> LocalDb {
 }
 
 #[tokio::test]
+async fn size_fit_uses_completed_jobs_and_rollup_context() {
+    use cairn_models_types::drain::{ContextBasis, SizeBasis};
+
+    let db = fixture_db().await;
+    let before = drain_inputs::drain_watermark(&db).await.unwrap();
+    assert!(before.rollup_events > 0, "metered rows participate");
+    db.execute(
+        "UPDATE jobs SET completed_at = 91_000 WHERE id = 'job-claude'",
+        (),
+    )
+    .await
+    .unwrap();
+    let after = drain_inputs::drain_watermark(&db).await.unwrap();
+    assert_ne!(after, before);
+    assert_eq!(after.rollup_events, before.rollup_events);
+    let rates = drain_inputs::list_price("sonnet").unwrap().rates;
+    let as_of = task_sizes::task_sizes(&db, 90_999).await.unwrap();
+    assert!(as_of.estimate(Some("builder"), "sonnet", rates).is_none());
+    db.execute(
+        "UPDATE events SET cache_read_tokens = 999999 WHERE id = 'c1'",
+        (),
+    )
+    .await
+    .unwrap();
+    let fit = task_sizes::task_sizes(&db, 95_000).await.unwrap();
+    let estimate = fit.estimate(Some("builder"), "sonnet", rates).unwrap();
+    assert_eq!(estimate.samples, 1);
+    assert_eq!(estimate.context_basis, Some(ContextBasis::HourlyMeanProxy));
+    assert_eq!(estimate.context_tokens, Some(60.0));
+    assert_eq!(estimate.mean_tokens.output, 13.0);
+    assert_eq!(
+        fit.estimate(Some("planner-0"), "gpt", rates).unwrap().basis,
+        SizeBasis::PooledTokens
+    );
+
+    db.execute(
+        "UPDATE token_rollup SET token_event_count = 4 WHERE run_id = 'run-claude'",
+        (),
+    )
+    .await
+    .unwrap();
+    let proxy = task_sizes::task_sizes(&db, 95_000).await.unwrap();
+    let estimate = proxy.estimate(Some("builder"), "sonnet", rates).unwrap();
+    assert_eq!(estimate.context_basis, Some(ContextBasis::HourlyMeanProxy));
+    assert_eq!(estimate.context_tokens, Some(30.0));
+
+    db.execute(
+        "UPDATE token_rollup SET model = NULL WHERE run_id = 'run-claude'",
+        (),
+    )
+    .await
+    .unwrap();
+    let unclassified = task_sizes::task_sizes(&db, 95_000).await.unwrap();
+    let estimate = unclassified
+        .estimate(Some("builder"), "sonnet", rates)
+        .unwrap();
+    assert_eq!(estimate.basis, SizeBasis::RoleTokens);
+    assert_eq!(estimate.samples, 1);
+    assert_eq!(estimate.mean_tokens.output, 13.0);
+}
+
+#[tokio::test]
 async fn tool_summary_recovers_next_maximum_after_result_update() {
     let db = fixture_db().await;
     db.execute_script(

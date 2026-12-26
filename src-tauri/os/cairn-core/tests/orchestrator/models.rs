@@ -113,6 +113,7 @@ async fn a_workspace_with_no_providers_refuses_launches_and_installs() {
             "no-project",
             None,
             &[],
+            "test",
             cairn_core::execution::model_selection::SelectionSubject::default(),
         )
         .is_err());

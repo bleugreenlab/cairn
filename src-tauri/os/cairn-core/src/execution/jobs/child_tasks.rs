@@ -60,6 +60,7 @@ fn create_child_task_inner(
         &project_id,
         input.models.as_deref(),
         &agent_config.models,
+        &agent_config.id,
         crate::execution::model_selection::SelectionSubject {
             issue_id: issue_id.clone(),
             execution_id: execution_id.clone(),

@@ -1973,6 +1973,56 @@ pub fn launch_run_id(launch_key: &str) -> Option<&str> {
         .or_else(|| launch_key.strip_prefix(CALL_LAUNCH_PREFIX))
 }
 
+#[derive(Debug)]
+pub struct WaitingSupplyJob {
+    pub project_id: String,
+    pub agent_config_id: Option<String>,
+    pub selection: Option<String>,
+    pub model: Option<String>,
+    pub pinned_account_id: Option<String>,
+}
+
+pub async fn waiting_supply_jobs(
+    db: &LocalDb,
+    exclude_job: Option<&str>,
+) -> DbResult<Vec<WaitingSupplyJob>> {
+    db.query_all(
+        format!(
+            "WITH queued AS (
+                SELECT p.job_id,p.provider_account_id,p.model,
+                       ROW_NUMBER() OVER (PARTITION BY p.job_id ORDER BY runtime_admission_requests.created_at DESC,p.request_id) AS latest
+                FROM runtime_admission_requests
+                JOIN prepared_ordinary_launches p USING (request_id)
+                WHERE runtime_admission_requests.state='queued'
+                  AND {RUN_QUEUE_ALLOWS_ADMISSION_SQL} AND {PREPARED_LAUNCH_IS_READY_SQL}
+             ), waiting AS (
+                SELECT job_id FROM queued
+                UNION
+                SELECT j.id FROM provider_limit_holds supply_hold
+                JOIN jobs j ON j.id=supply_hold.job_id
+                WHERE supply_hold.kind='launch' AND {}
+             )
+             SELECT j.project_id,j.agent_config_id,j.selection,COALESCE(q.model,j.model),q.provider_account_id
+             FROM waiting JOIN jobs j ON j.id=waiting.job_id
+             LEFT JOIN queued q ON q.job_id=j.id AND q.latest=1
+             WHERE (?1 IS NULL OR j.id<>?1)
+             ORDER BY j.id",
+            crate::supply_hold_owns_job_sql!(),
+        ),
+        (exclude_job.map(str::to_owned),),
+        |row| {
+            Ok(WaitingSupplyJob {
+                project_id: row.text(0)?,
+                agent_config_id: row.opt_text(1)?,
+                selection: row.opt_text(2)?,
+                model: row.opt_text(3)?,
+                pinned_account_id: row.opt_text(4)?,
+            })
+        },
+    )
+    .await
+}
+
 pub async fn pending_launch_run_ids(db: &LocalDb) -> DbResult<HashSet<String>> {
     db.read(|conn| Box::pin(async move { pending_launch_run_ids_conn(conn).await }))
         .await
@@ -2737,7 +2787,7 @@ mod tests {
             session_start: PreparedSessionStart::New {
                 session_id: "s".into(),
             },
-            model: String::new(),
+            model: "claude/opus".into(),
             agent_config: serde_json::Value::Null,
             output_schema: None,
             runtime_capability: PreparedRuntimeCapability {
@@ -2756,11 +2806,40 @@ mod tests {
             identity_override: None,
             created_at: 1,
         };
-        let mut request = request("ordinary", false, 1);
-        request.launch_key = "ordinary:r".into();
-        enqueue_prepared_ordinary_launch(&db, request, launch, None, None)
+        let mut ordinary = request("ordinary", false, 1);
+        ordinary.launch_key = "ordinary:r".into();
+        enqueue_prepared_ordinary_launch(&db, ordinary, launch, None, None)
             .await
             .unwrap();
+        enqueue_admission_request(&db, self::request("no-prepared-launch", false, 2))
+            .await
+            .unwrap();
+        let jobs = waiting_supply_jobs(&db, None).await.unwrap();
+        let [job] = jobs.as_slice() else {
+            panic!("only the queued ordinary launch contributes waiting demand")
+        };
+        assert_eq!(job.project_id, "p");
+        assert_eq!(job.model.as_deref(), Some("claude/opus"));
+        assert_eq!(job.pinned_account_id.as_deref(), Some("gone"));
+        assert!(waiting_supply_jobs(&db, Some("j"))
+            .await
+            .unwrap()
+            .is_empty());
+
+        db.execute(
+            "UPDATE prepared_ordinary_launches SET runtime_capability_json=json_set(runtime_capability_json,'$.launch_gate',1) WHERE request_id='ordinary'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(waiting_supply_jobs(&db, None).await.unwrap().is_empty());
+        db.execute(
+            "UPDATE prepared_ordinary_launches SET runtime_capability_json=json_remove(runtime_capability_json,'$.launch_gate') WHERE request_id='ordinary'",
+            (),
+        )
+        .await
+        .unwrap();
+
         db.execute(
             "UPDATE runtime_admission_requests SET state='leased', lease_owner='promoter', lease_generation=2, lease_expires_at=9999999999 WHERE request_id='ordinary'",
             (),
@@ -2789,6 +2868,31 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(account(&db).await.as_deref(), Some("other"));
+        assert!(waiting_supply_jobs(&db, None).await.unwrap().is_empty());
+
+        db.execute_script(
+            "INSERT INTO jobs(id,project_id,execution_id,status,agent_config_id,model,created_at,updated_at)
+                VALUES('held','p','x','pending','Reviewer','codex/gpt-5.6-sol',1,1),
+                      ('stale','p','x','running','Builder','claude/opus',1,1),
+                      ('settled','p','x','pending','Builder','claude/opus',1,1);
+             INSERT INTO provider_limit_holds(id,job_id,backend,boundary_source,kind,state,created_at,updated_at)
+                VALUES('active-launch','held','codex','supply_reset','launch','active',1,1),
+                      ('stale-launch','stale','claude','supply_reset','launch','active',1,1),
+                      ('settled-launch','settled','claude','supply_reset','launch','resolved',1,1);",
+        )
+        .await
+        .unwrap();
+        let jobs = waiting_supply_jobs(&db, None).await.unwrap();
+        let [job] = jobs.as_slice() else {
+            panic!("only the active launch hold owning a pending job contributes")
+        };
+        assert_eq!(job.agent_config_id.as_deref(), Some("Reviewer"));
+        assert_eq!(job.model.as_deref(), Some("codex/gpt-5.6-sol"));
+        assert!(job.pinned_account_id.is_none());
+        assert!(waiting_supply_jobs(&db, Some("held"))
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

@@ -642,7 +642,10 @@ pub fn render_selection(
         out.push_str("\nNo allotment is walked: every offer that serves decide, best first, is at `cairn://models/decide`.\n");
         return Ok(out);
     }
-    out.push_str("\n## Candidates\n\nIn supply order, then everything set aside.\n\n");
+    render_task_estimate(&mut out, record.task.as_ref());
+    out.push_str(
+        "\n## Candidates\n\nUsable offers in supply order, then everything set aside.\n\n",
+    );
     for candidate in &record.candidates {
         let mut line = format!("- `{}`", candidate.model);
         if let Some(band) = &candidate.band {
@@ -654,18 +657,78 @@ pub fn render_selection(
         if let Some(maker) = &candidate.maker {
             let _ = write!(line, ", by {maker}");
         }
-        let state = if candidate.class.is_some() {
-            ""
-        } else {
-            "set aside: "
+        let state = match &candidate.cost {
+            Some(Some(_)) => "",
+            Some(None) => "set aside: ",
+            None => "no cost record: ",
         };
         if let Some(note) = &candidate.identity_note {
             let _ = write!(line, " · {note}");
         }
         let _ = write!(line, " — {state}{}", candidate.note);
         let _ = writeln!(out, "{line}");
+        if let Some(cost) = candidate.ranked_cost() {
+            render_candidate_cost(&mut out, cost);
+        }
     }
     Ok(out)
+}
+
+fn render_task_estimate(
+    out: &mut String,
+    task: Option<&cairn_core::execution::model_selection::TaskEstimate>,
+) {
+    let Some(task) = task else { return };
+    let role = task.role.as_deref().unwrap_or("pooled across roles");
+    let _ = writeln!(out, "\n## Task estimate\n\nRole: {role}");
+    if task.families.is_empty() {
+        out.push_str("\nNo family size estimate is available.\n");
+    }
+    for family in &task.families {
+        let _ = write!(
+            out,
+            "\n- `{}`: p50 ${:.3}, p90 ${:.3} at list price",
+            family.family, family.p50, family.p90
+        );
+        if !family.basis.is_empty() {
+            let _ = write!(out, " ({})", family.basis.join("; "));
+        }
+        out.push('\n');
+    }
+}
+
+fn render_candidate_cost(
+    out: &mut String,
+    cost: &cairn_core::execution::model_selection::CandidateCost,
+) {
+    let effective = &cost.effective;
+    if let Some(account) = &cost.account_id {
+        let _ = writeln!(out, "  - Account: `{account}`");
+    }
+    if effective.dollars.is_some() && effective.p_fit.is_some() {
+        let _ = writeln!(
+            out,
+            "  - Signed terms (USD): recovery {:+.3}, displacement {:+.3}, overflow {:+.3}, cache re-prime {:+.3}, hold {:+.3}",
+            effective.recovered, effective.displaced, effective.overflow, effective.reprime, effective.hold
+        );
+    }
+    if let Some(window) = &effective.binding {
+        let _ = write!(out, "  - Binding window: {}", window.name);
+        if let Some(at) = window.captured_at {
+            let _ = write!(out, ", measured {}", when(at));
+        }
+        if let Some(at) = window.resets_at {
+            let _ = write!(out, ", resets {}", when(at));
+        }
+        out.push('\n');
+    }
+    for other in &cost.other_accounts {
+        let price = other.dollars.map_or_else(
+            || "unpriced".to_owned(),
+            |dollars| format!("{dollars:+.3} USD"),
+        );
+        let _ = writeln!(out, "  - Other account `{}`: {price}", other.account_id);
+    }
 }
 
 pub(crate) fn render_index() -> String {
@@ -2386,6 +2449,61 @@ mod tests {
     use crate::test_support::seeded_orchestrator;
     use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_core::internal::orchestrator::Orchestrator;
+
+    #[test]
+    fn selection_preview_distinguishes_priced_unpriced_set_aside_and_historical_candidates() {
+        use cairn_core::internal::orchestrator::model_selection::{
+            PreviewedAllotment, SelectionPreview,
+        };
+
+        let record = serde_json::from_value(serde_json::json!({
+            "allotment": [],
+            "requirement": {"source": {"kind": "allotmentTop"}, "note": "lg"},
+            "chosen": {"backend": "claude", "model": "priced"},
+            "extras": {},
+            "provenance": "Selected a model",
+            "task": {"role": null, "families": [
+                {"family": "opus", "p50": 0.2, "p90": 1.0, "basis": ["size: pooled"]}
+            ]},
+            "candidates": [
+                {"model": "claude/priced", "note": "Account: -0.25 USD for this task; fitted", "cost": {
+                    "dollars": -0.25, "recovered": -0.25, "displaced": 0.0, "overflow": 0.0,
+                    "reprime": 0.0, "hold": 0.0, "pFit": 0.98, "basis": ["fitted"],
+                    "binding": {
+                        "name": "Week", "durationHours": 168.0, "remainingPercent": 42.0,
+                        "committedPercent": 0.0, "queuedPercent": 0.0,
+                        "capturedAt": 0, "resetsAt": 3600,
+                        "slackMean": 30.0, "slackSd": 0.0
+                    },
+                    "accountId": "acct-a", "otherAccounts": [{"accountId": "acct-b", "dollars": null}]
+                }},
+                {"model": "claude/unpriced", "note": "unpriced for this task", "cost": {
+                    "dollars": null, "recovered": 0.0, "displaced": 0.0, "overflow": 0.0,
+                    "reprime": 0.0, "hold": 0.0, "basis": [], "otherAccounts": []
+                }},
+                {"model": "claude/blocked", "note": "blocked", "cost": null},
+                {"model": "claude/old", "note": "historical account", "class": "headroom"}
+            ]
+        }))
+        .unwrap();
+
+        let body = super::render_selection(&[], |_, _| SelectionPreview {
+            asked: PreviewedAllotment::WorkspaceDefault,
+            record: Ok(record),
+        })
+        .unwrap();
+
+        assert!(body.contains("Role: pooled across roles"));
+        assert!(body.contains("`opus`: p50 $0.200, p90 $1.000 at list price (size: pooled)"));
+        assert!(body.contains("recovery -0.250"));
+        assert!(body.contains("Week, measured 1970-01-01 00:00 UTC, resets 1970-01-01 01:00 UTC"));
+        assert!(body.contains("Other account `acct-b`: unpriced"));
+        assert!(body.contains("`claude/unpriced` — unpriced for this task"));
+        assert!(body.contains("`claude/blocked` — set aside: blocked"));
+        assert!(body.contains("`claude/old` — no cost record: historical account"));
+        assert_eq!(body.matches("-0.25 USD for this task").count(), 1);
+        assert_eq!(body.matches("; fitted").count(), 1);
+    }
 
     fn request() -> McpCallbackRequest {
         McpCallbackRequest {

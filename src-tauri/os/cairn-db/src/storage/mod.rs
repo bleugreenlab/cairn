@@ -161,7 +161,7 @@ pub use runtime_admission::{
     prepared_launch_gates, prepared_launch_wait_reason, provider_admission_records,
     readmit_ordinary_launch, reap_expired_admissions, record_pool_server,
     refresh_prepared_cli_gates, renew_admission_leases, repin_prepared_launch_account,
-    repoint_pooled_claim, requeue_orphaned_admissions, transition_admission,
+    repoint_pooled_claim, requeue_orphaned_admissions, transition_admission, waiting_supply_jobs,
     withdraw_queued_call_admission, withdraw_queued_ordinary_admission, AdmissionRequest,
     AdmissionStatus, HostMemoryEnvelope, HostOfflineHold, LaneBudget, LaneOccupancy, LaneShortfall,
     LaunchOrigin, LeaseDecision, LeaseRenewal, MemoryPriority, NewAdmissionRequest,
@@ -170,7 +170,7 @@ pub use runtime_admission::{
     PreparedRuntimeHostRequirement, PreparedSessionStart, PreparedUserIdentity,
     ProviderAdmissionOwner, ProviderAdmissionRecord, QueuedOrdinaryLaunch, RuntimeAdmissionReason,
     RuntimeAdmissionState, RuntimeHostIdentity, RuntimeResourceCapacity, RuntimeResourceClaim,
-    SharedServerRoom, SpawnWindow, UnsettledCallAdmission, WithdrawnAdmission,
+    SharedServerRoom, SpawnWindow, UnsettledCallAdmission, WaitingSupplyJob, WithdrawnAdmission,
     CALL_ADMISSION_WORKSPACE, CODEX_POOL_SERVER_LANE, DEFAULT_URGENT_BURST,
 };
 pub use search_index::{

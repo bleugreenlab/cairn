@@ -9,11 +9,11 @@ use cairn_db::models::Event;
 use cairn_db::storage::events::history::archived_run_sql;
 use cairn_db::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
-const BACKEND_EXPR: &str = "LOWER(COALESCE(s.backend, 'claude'))";
+pub(crate) const BACKEND_EXPR: &str = "LOWER(COALESCE(s.backend, 'claude'))";
 
 const RESULT_BILLING_BACKENDS: &[&str] = &["codex", "agy"];
 
-fn billable_predicate() -> String {
+pub(crate) fn billable_predicate() -> String {
     let backends = RESULT_BILLING_BACKENDS
         .iter()
         .map(|backend| format!("'{backend}'"))
@@ -44,7 +44,7 @@ fn alias_spellings() -> String {
         .join(", ")
 }
 
-fn model_key_expr() -> String {
+pub(crate) fn model_key_expr() -> String {
     let arms: String = ALIAS_GENERATIONS
         .iter()
         .map(|(alias, _)| {
@@ -134,7 +134,7 @@ fn unmetered_usage_columns(source: &str) -> String {
     usage_select(|_, alias| format!("{source}.unmetered_{alias}"))
 }
 
-fn usage_at(row: &impl RowExt, at: usize) -> DbResult<TieredUsage> {
+pub(crate) fn usage_at(row: &impl RowExt, at: usize) -> DbResult<TieredUsage> {
     let col = |i: usize| row.i64(at + i);
     Ok(TieredUsage {
         all: Components {

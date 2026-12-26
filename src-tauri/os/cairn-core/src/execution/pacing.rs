@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use cairn_db::turso::params;
-use cairn_models::types::supply::{account_cost, projected_unused, Cost};
 use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
 use serde::{Deserialize, Serialize};
 
@@ -60,7 +59,7 @@ pub enum Refusal {
     Blocked,
     NoWeeklyWindow,
     InvalidReading,
-    Ahead { projected_unused: f64 },
+    Ahead { unused_at_reset: f64 },
 }
 
 impl Refusal {
@@ -75,8 +74,8 @@ impl Refusal {
             Refusal::Blocked => "the account is blocked or held".into(),
             Refusal::NoWeeklyWindow => "the account reports no live weekly window".into(),
             Refusal::InvalidReading => "the account's weekly reading is not valid".into(),
-            Refusal::Ahead { projected_unused } => format!(
-                "the account is on pace ({projected_unused:.1}% projected unused after the allowance)"
+            Refusal::Ahead { unused_at_reset } => format!(
+                "the account is on pace ({unused_at_reset:.1}% projected unused after the allowance)"
             ),
         }
     }
@@ -86,7 +85,7 @@ impl Refusal {
 pub struct Behind {
     pub sample_at: i64,
     pub resets_at: i64,
-    pub projected_unused: f64,
+    pub unused_at_reset: f64,
     pub late: bool,
 }
 
@@ -158,30 +157,33 @@ pub fn pace_reading(
     } else {
         DEBIT_PERCENT
     };
-    let debited: Vec<ProviderUsageWindow> = live
-        .into_iter()
-        .map(|window| {
-            let mut window = window.clone();
-            window.window_duration_mins = Some(WEEK_MINS);
-            window.used_percent += debit;
-            window.remaining_percent -= debit;
-            window
-        })
-        .collect();
-    match account_cost(Some((debited.as_slice(), sample_at)), requested_model, now) {
-        Some(Cost::Expiring { percent, .. }) if percent > TARGET_UNUSED_PERCENT => Ok(Behind {
+    let weeks_hours = f64::from(WEEK_MINS) / 60.0;
+    let mut tightest = None::<f64>;
+    let mut all_projected = true;
+    for window in live {
+        let hours_left = (window.resets_at.unwrap_or(now) - now) as f64 / 3600.0;
+        let elapsed = weeks_hours - hours_left;
+        if elapsed <= 0.0 {
+            all_projected = false;
+            continue;
+        }
+        let remaining = window.remaining_percent - debit;
+        let burn = (window.used_percent + debit) / elapsed;
+        let unused = (remaining - burn * hours_left).max(0.0);
+        tightest = Some(tightest.map_or(unused, |previous| previous.min(unused)));
+    }
+    let unused = tightest.unwrap_or(0.0);
+    if all_projected && unused > TARGET_UNUSED_PERCENT {
+        Ok(Behind {
             sample_at,
             resets_at,
-            projected_unused: percent,
+            unused_at_reset: unused,
             late,
-        }),
-        _ => Err(Refusal::Ahead {
-            projected_unused: debited
-                .iter()
-                .filter_map(|window| projected_unused(window, now))
-                .reduce(f64::min)
-                .unwrap_or(0.0),
-        }),
+        })
+    } else {
+        Err(Refusal::Ahead {
+            unused_at_reset: unused,
+        })
     }
 }
 

@@ -657,6 +657,7 @@ mod tests {
             },
             band: None,
             candidates: Vec::new(),
+            task: None,
             chosen: ModelSelection::new("ollama", Model::new("shared")),
             maker: None,
             account: None,

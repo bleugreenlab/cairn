@@ -1,13 +1,15 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use tokio::sync::{Mutex, MutexGuard};
 
-use cairn_models_types::drain::{DrainFit, Watermark};
+use cairn_models_types::drain::Watermark;
+
+use crate::supply::SupplyModel;
 
 pub const REFIT_INTERVAL_SECS: i64 = 15 * 60;
 
 #[derive(Debug, Clone)]
 struct Held {
-    fit: Arc<DrainFit>,
+    model: Arc<SupplyModel>,
     watermark: Watermark,
     checked_at: i64,
 }
@@ -15,15 +17,7 @@ struct Held {
 #[derive(Debug, Default)]
 pub struct DrainBook {
     held: RwLock<Option<Held>>,
-    refitting: AtomicBool,
-}
-
-pub struct RefitSlot(Arc<DrainBook>);
-
-impl Drop for RefitSlot {
-    fn drop(&mut self) {
-        self.0.refitting.store(false, Ordering::Release);
-    }
+    refitting: Mutex<()>,
 }
 
 impl DrainBook {
@@ -31,8 +25,12 @@ impl DrainBook {
         Self::default()
     }
 
-    pub fn fit(&self) -> Option<Arc<DrainFit>> {
-        self.held.read().ok()?.as_ref().map(|held| held.fit.clone())
+    pub fn model(&self) -> Option<Arc<SupplyModel>> {
+        self.held
+            .read()
+            .ok()?
+            .as_ref()
+            .map(|held| held.model.clone())
     }
 
     pub fn watermark(&self) -> Option<Watermark> {
@@ -47,23 +45,24 @@ impl DrainBook {
             .is_none_or(|checked_at| now - checked_at >= REFIT_INTERVAL_SECS)
     }
 
-    pub fn claim(self: &Arc<Self>) -> Option<RefitSlot> {
-        self.refitting
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| RefitSlot(self.clone()))
+    pub fn claim(&self) -> Option<MutexGuard<'_, ()>> {
+        self.refitting.try_lock().ok()
     }
 
-    pub fn store(&self, fit: DrainFit, watermark: Watermark, at: i64) -> Arc<DrainFit> {
-        let fit = Arc::new(fit);
+    pub async fn wait_for_refit(&self) -> MutexGuard<'_, ()> {
+        self.refitting.lock().await
+    }
+
+    pub fn store(&self, model: SupplyModel, watermark: Watermark, at: i64) -> Arc<SupplyModel> {
+        let model = Arc::new(model);
         if let Ok(mut held) = self.held.write() {
             *held = Some(Held {
-                fit: fit.clone(),
+                model: model.clone(),
                 watermark,
                 checked_at: at,
             });
         }
-        fit
+        model
     }
 
     pub fn unchanged(&self, at: i64) {
@@ -83,15 +82,23 @@ mod tests {
     fn a_refit_is_due_when_empty_then_once_per_interval_and_single_flight() {
         let book = Arc::new(DrainBook::new());
         assert!(book.due(0));
-        assert!(book.fit().is_none());
+        assert!(book.model().is_none());
         let slot = book.claim().unwrap();
         assert!(book.claim().is_none(), "one refit at a time");
         let watermark = Watermark {
             reading_id: 7,
             rollup_bucket: 3600,
             rollup_events: 9,
+            ..Default::default()
         };
-        book.store(DrainFit::default(), watermark, 1_000);
+        book.store(
+            SupplyModel {
+                drain: Arc::new(Default::default()),
+                sizes: Default::default(),
+            },
+            watermark,
+            1_000,
+        );
         drop(slot);
         assert!(book.claim().is_some(), "the slot frees on drop");
         assert_eq!(book.watermark(), Some(watermark));
@@ -99,6 +106,6 @@ mod tests {
         assert!(book.due(1_000 + REFIT_INTERVAL_SECS));
         book.unchanged(5_000);
         assert!(!book.due(5_000 + 1));
-        assert!(book.fit().is_some());
+        assert!(book.model().is_some());
     }
 }

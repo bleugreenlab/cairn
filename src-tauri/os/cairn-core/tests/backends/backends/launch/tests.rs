@@ -274,7 +274,13 @@ async fn selection_passes_over_openrouter_models_the_workspace_retention_floor_r
 
         let allotment = parse_allotment(&[FREE, ELIGIBLE]).unwrap();
         let pick = |orch: &Orchestrator| {
-            orch.select_for_agent(PROJECT, None, &allotment, SelectionSubject::default())
+            orch.select_for_agent(
+                PROJECT,
+                None,
+                &allotment,
+                "test",
+                SelectionSubject::default(),
+            )
         };
         let listed = &[("openai/gpt-5", "OpenAI", "openai", false)];
         zdr_list(&mut orch, listed);
@@ -284,7 +290,7 @@ async fn selection_passes_over_openrouter_models_the_workspace_retention_floor_r
         let selected = pick(&orch).unwrap();
         assert_eq!(model_ref(&selected.chosen), ELIGIBLE);
         assert!(selected.candidates.iter().any(|c| c.model == FREE
-            && c.class.is_none()
+            && c.ranked_cost().is_none()
             && c.note.starts_with("ruled out: zero data retention")
             && c.note.contains("has no endpoint for it")));
 

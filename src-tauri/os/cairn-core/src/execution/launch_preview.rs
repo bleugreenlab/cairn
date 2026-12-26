@@ -6,7 +6,7 @@ use cairn_models::interface::{ModelScope, Models, OfferQuery};
 use cairn_models::types::catalog::VerbKind;
 
 use crate::execution::model_selection::{
-    effective_allotment, ResolvedConstraints, SelectionRecord,
+    effective_allotment, ResolvedConstraints, SelectionRecord, SelectionSubject,
 };
 use crate::models::{ExecutionSnapshot, ModelSelection, RecipeNodeType, RecipeSnapshot};
 use crate::orchestrator::model_selection::LadderView;
@@ -81,7 +81,7 @@ impl StepPreview {
 pub(crate) fn preview_steps(
     recipe: &RecipeSnapshot,
     steps: &[StepInput],
-    select: impl Fn(&[AllotmentEntry], &ResolvedConstraints) -> Result<SelectionRecord, String>,
+    select: impl Fn(&str, &[AllotmentEntry], &ResolvedConstraints) -> Result<SelectionRecord, String>,
     serves_session: impl Fn(&ModelSelection) -> Result<(), String>,
 ) -> Vec<StepPreview> {
     let name_of = |id: &str| {
@@ -103,11 +103,16 @@ pub(crate) fn preview_steps(
                     .map_err(|why| format!("{}: {why}", model_ref(pin)))
                     .and_then(|()| {
                         select(
+                            &step.node_id,
                             &[AllotmentEntry::Model(pin.clone())],
                             &ResolvedConstraints::default(),
                         )
                     }),
-                None => select(&step.allotment, &ResolvedConstraints::default()),
+                None => select(
+                    &step.node_id,
+                    &step.allotment,
+                    &ResolvedConstraints::default(),
+                ),
             })
         })
         .collect();
@@ -182,7 +187,7 @@ pub(crate) fn preview_steps(
                             *slot = picks.get(reference).cloned().map(|record| (name, record));
                         }
                     }
-                    select(&step.allotment, &resolved)
+                    select(&step.node_id, &step.allotment, &resolved)
                 };
             preview.pick = match (constraint_error, record, &step.pin) {
                 (Some(error), _, _) => Err(error),
@@ -283,6 +288,7 @@ pub fn admitted_offers<'a>(
 }
 
 struct NodeJob {
+    id: String,
     model: Option<String>,
     selection: Option<SelectionRecord>,
 }
@@ -309,7 +315,7 @@ async fn load_snapshot_and_jobs(
                 drop(rows);
                 let mut rows = conn
                     .query(
-                        "SELECT recipe_node_id, model, selection FROM jobs
+                        "SELECT recipe_node_id, id, model, selection FROM jobs
                           WHERE execution_id = ?1 AND recipe_node_id IS NOT NULL
                             AND status <> 'cancelled'
                           ORDER BY created_at DESC",
@@ -318,7 +324,12 @@ async fn load_snapshot_and_jobs(
                     .await?;
                 let mut jobs = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    jobs.push((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?));
+                    jobs.push((
+                        row.text(0)?,
+                        row.text(1)?,
+                        row.opt_text(2)?,
+                        row.opt_text(3)?,
+                    ));
                 }
                 Ok((snapshot, jobs))
             })
@@ -329,7 +340,7 @@ async fn load_snapshot_and_jobs(
     let snapshot = crate::config::snapshot_migrate::load(&snapshot)
         .map_err(|error| format!("the execution's snapshot does not parse: {error}"))?;
     let mut by_node = HashMap::new();
-    for (node, model, selection) in jobs {
+    for (node, id, model, selection) in jobs {
         if by_node.contains_key(&node) {
             continue;
         }
@@ -337,7 +348,14 @@ async fn load_snapshot_and_jobs(
             .map(|json| serde_json::from_str(&json))
             .transpose()
             .map_err(|error| format!("a stored selection does not parse: {error}"))?;
-        by_node.insert(node, NodeJob { model, selection });
+        by_node.insert(
+            node,
+            NodeJob {
+                id,
+                model,
+                selection,
+            },
+        );
     }
     Ok((snapshot, by_node))
 }
@@ -432,13 +450,16 @@ fn preview_with_jobs(
     let mut previews = preview_steps(
         &snapshot.recipe,
         &steps,
-        |allotment, constraints| {
+        |node_id, allotment, constraints| {
             orch.select_models(
                 Some(project_id),
                 allotment,
                 VerbKind::Session,
                 constraints,
-                Default::default(),
+                SelectionSubject {
+                    job_id: jobs.get(node_id).map(|job| job.id.clone()),
+                    ..SelectionSubject::default()
+                },
             )
             .map_err(String::from)
         },

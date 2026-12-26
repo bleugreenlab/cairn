@@ -491,6 +491,12 @@ pub(super) mod tests {
         let review = step(&before, "review");
         let predicted_review = review.record().cloned().unwrap();
 
+        assert_eq!(
+            builder.record().unwrap().subject.job_id.as_deref(),
+            Some("builder-1")
+        );
+        assert_eq!(predicted_review.subject.job_id.as_deref(), Some("review"));
+
         let launched = launch(&orch, &db, "builder-1").unwrap();
         assert_eq!(
             unsubjected(builder.record().cloned().unwrap()),

@@ -813,12 +813,6 @@ pub struct RetiredLogin {
     pub retired_at: i64,
 }
 
-#[derive(Debug, Clone)]
-pub struct RoutedCost<'a> {
-    pub account: &'a ProviderAccount,
-    pub cost: cairn_models_types::supply::Cost,
-    pub burst: usize,
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutedProvider {
     Claude,
@@ -1279,14 +1273,22 @@ impl CredentialStore {
                     && a.project_id.as_deref() == project_id
             })
             .collect();
-        private_accounts.sort_by_key(|a| a.sort_order);
+        private_accounts.sort_by(|left, right| {
+            left.sort_order
+                .cmp(&right.sort_order)
+                .then_with(|| left.id.cmp(&right.id))
+        });
 
         let mut shared_accounts: Vec<_> = self
             .accounts
             .iter()
             .filter(|a| a.api_provider == provider && a.project_id.is_none())
             .collect();
-        shared_accounts.sort_by_key(|a| a.sort_order);
+        shared_accounts.sort_by(|left, right| {
+            left.sort_order
+                .cmp(&right.sort_order)
+                .then_with(|| left.id.cmp(&right.id))
+        });
 
         let mut accounts = private_accounts;
         accounts.extend(shared_accounts);
@@ -1340,6 +1342,23 @@ impl CredentialStore {
         accounts.into_iter().find(|a| a.serves_backend(backend))
     }
 
+    pub fn eligible_routed_accounts(
+        &self,
+        provider: RoutedProvider,
+        project_id: Option<&str>,
+        explicit_id: Option<&str>,
+        excluded_id: Option<&str>,
+        requested_model: Option<&str>,
+        now: i64,
+    ) -> Vec<&ProviderAccount> {
+        let explicit_id =
+            explicit_id.or_else(|| self.routed_project_override(provider, project_id));
+        self.routed_candidates(provider, project_id, explicit_id)
+            .filter(|account| excluded_id != Some(account.id.as_str()))
+            .filter(|account| account.is_available_for_model(requested_model, now))
+            .collect()
+    }
+
     pub fn routed_account_is_available(
         &self,
         provider: RoutedProvider,
@@ -1348,93 +1367,10 @@ impl CredentialStore {
         requested_model: Option<&str>,
         now: i64,
     ) -> bool {
-        self.routed_candidates(provider, project_id).any(|account| {
-            account.id == account_id && account.is_available_for_model(requested_model, now)
-        })
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "orthogonal routing facts; bundling them would hide which constraints selection uses"
-    )]
-    pub fn select_routed_account(
-        &self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-        override_id: Option<&str>,
-        excluded_id: Option<&str>,
-        requested_model: Option<&str>,
-        assignments: &[(String, i64)],
-        now: i64,
-    ) -> Option<&ProviderAccount> {
-        let backend = provider.backend();
-        let accounts = self.accounts_for_provider(provider.api_provider(), project_id);
-        if let Some(id) = override_id {
-            return accounts.into_iter().find(|account| {
-                account.id == id
-                    && excluded_id != Some(account.id.as_str())
-                    && account.serves_backend(backend)
-                    && Self::routed_profile_is_available(provider, account)
-                    && account.is_available_for_model(requested_model, now)
-            });
-        }
-
-        self.routed_account_costs(
-            provider,
-            project_id,
-            excluded_id,
-            requested_model,
-            assignments,
-            now,
-        )
-        .into_iter()
-        .next()
-        .map(|routed| routed.account)
-    }
-
-    pub fn routed_account_costs(
-        &self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-        excluded_id: Option<&str>,
-        requested_model: Option<&str>,
-        assignments: &[(String, i64)],
-        now: i64,
-    ) -> Vec<RoutedCost<'_>> {
-        let mut ranked: Vec<RoutedCost<'_>> = self
-            .routed_candidates(provider, project_id)
-            .filter(|account| excluded_id != Some(account.id.as_str()))
-            .filter(|account| !account.sign_in_lapsed(now))
-            .filter_map(|account| {
-                let health = account.health.as_ref();
-                if health.is_some_and(|health| health.is_blocked(now)) {
-                    return None;
-                }
-                let cost = cairn_models_types::supply::account_cost_for_backend(
-                    provider.backend(),
-                    health.map(|health| (health.windows.as_slice(), health.captured_at)),
-                    requested_model,
-                    now,
-                )?;
-                let since = health.map_or(account.created_at, |health| health.captured_at);
-                let burst = assignments
-                    .iter()
-                    .filter(|(id, created_at)| id == &account.id && *created_at >= since)
-                    .count();
-                Some(RoutedCost {
-                    account,
-                    cost,
-                    burst,
-                })
+        self.routed_candidates(provider, project_id, None)
+            .any(|account| {
+                account.id == account_id && account.is_available_for_model(requested_model, now)
             })
-            .collect();
-        ranked.sort_by(|left, right| {
-            left.cost
-                .compare(&right.cost)
-                .then_with(|| left.burst.cmp(&right.burst))
-                .then_with(|| left.account.sort_order.cmp(&right.account.sort_order))
-        });
-        ranked
     }
 
     pub fn routed_project_override(
@@ -1450,12 +1386,17 @@ impl CredentialStore {
         }
     }
 
-    pub fn routed_api_key_fallback(
+    pub fn eligible_routed_api_key_fallback(
         &self,
         provider: RoutedProvider,
         project_id: Option<&str>,
+        excluded_id: Option<&str>,
+        requested_model: Option<&str>,
+        now: i64,
     ) -> Option<&ProviderAccount> {
-        if provider == RoutedProvider::Agy {
+        if provider == RoutedProvider::Agy
+            || self.routed_project_override(provider, project_id).is_some()
+        {
             return None;
         }
         self.accounts_for_provider(provider.api_provider(), project_id)
@@ -1463,11 +1404,13 @@ impl CredentialStore {
             .find(|account| {
                 matches!(account.auth, ProviderAuth::ApiKey { .. })
                     && account.serves_backend(provider.backend())
+                    && excluded_id != Some(account.id.as_str())
+                    && account.is_available_for_model(requested_model, now)
             })
     }
 
     pub fn routes_any(&self, provider: RoutedProvider, project_id: Option<&str>) -> bool {
-        self.routed_candidates(provider, project_id)
+        self.routed_candidates(provider, project_id, None)
             .next()
             .is_some()
     }
@@ -1476,15 +1419,15 @@ impl CredentialStore {
         &'a self,
         provider: RoutedProvider,
         project_id: Option<&str>,
+        explicit_id: Option<&str>,
     ) -> impl Iterator<Item = &'a ProviderAccount> + 'a {
-        let backend = provider.backend();
-        self.accounts_for_provider(provider.api_provider(), project_id)
-            .into_iter()
-            .filter(move |account| {
-                provider.routes(&account.auth)
-                    && account.serves_backend(backend)
-                    && Self::routed_profile_is_available(provider, account)
-            })
+        let mut accounts = self.accounts_for_provider(provider.api_provider(), project_id);
+        accounts.retain(|account| {
+            explicit_id.map_or_else(|| provider.routes(&account.auth), |id| account.id == id)
+                && account.serves_backend(provider.backend())
+                && Self::routed_profile_is_available(provider, account)
+        });
+        accounts.into_iter()
     }
 
     fn routed_profile_is_available(provider: RoutedProvider, account: &ProviderAccount) -> bool {
@@ -1501,10 +1444,31 @@ impl CredentialStore {
         requested_model: Option<&str>,
         now: i64,
     ) -> RoutedAvailability {
+        self.routed_availability_excluding(
+            provider,
+            project_id,
+            explicit_account,
+            None,
+            requested_model,
+            now,
+        )
+    }
+
+    pub fn routed_availability_excluding(
+        &self,
+        provider: RoutedProvider,
+        project_id: Option<&str>,
+        explicit_account: Option<&str>,
+        excluded_id: Option<&str>,
+        requested_model: Option<&str>,
+        now: i64,
+    ) -> RoutedAvailability {
+        let explicit =
+            explicit_account.or_else(|| self.routed_project_override(provider, project_id));
         let mut candidates = 0usize;
         let earliest = self
-            .routed_candidates(provider, project_id)
-            .filter(|account| explicit_account.is_none_or(|id| account.id == id))
+            .routed_candidates(provider, project_id, explicit)
+            .filter(|account| excluded_id != Some(account.id.as_str()))
             .inspect(|_| candidates += 1)
             .filter_map(|account| {
                 if account.sign_in_lapsed(now) {
@@ -2053,7 +2017,9 @@ mod tests {
         store.accounts = vec![lapsed, next];
 
         let chosen = store
-            .select_routed_account(RoutedProvider::Claude, None, None, None, None, &[], now)
+            .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, now)
+            .into_iter()
+            .next()
             .map(|account| account.id.as_str());
         assert_eq!(chosen, Some("next"));
         assert!(!store.routed_account_is_available(
@@ -2100,7 +2066,9 @@ mod tests {
             .unwrap();
         assert_eq!(label, "dead@example.com");
         assert!(store
-            .select_routed_account(RoutedProvider::Claude, None, None, None, None, &[], 60)
+            .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, 60)
+            .into_iter()
+            .next()
             .is_none());
         store.routed_account_diagnostics(RoutedProvider::Claude, None, None, None, None, 60)[0]
             .rejection
@@ -2209,11 +2177,15 @@ mod tests {
         store.accounts = vec![spent];
 
         assert!(store
-            .select_routed_account(RoutedProvider::Claude, None, None, None, None, &[], 399)
+            .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, 399)
+            .into_iter()
+            .next()
             .is_none());
         assert_eq!(
             store
-                .select_routed_account(RoutedProvider::Claude, None, None, None, None, &[], 400)
+                .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, 400)
+                .into_iter()
+                .next()
                 .map(|account| account.id.as_str()),
             Some("spent")
         );
@@ -2242,15 +2214,9 @@ mod tests {
         store.accounts = vec![terminal_429, model_scoped];
 
         let opus = store
-            .select_routed_account(
-                RoutedProvider::Claude,
-                None,
-                None,
-                None,
-                Some("opus"),
-                &[],
-                200,
-            )
+            .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, Some("opus"), 200)
+            .into_iter()
+            .next()
             .expect("the profile with global headroom can serve Opus");
         assert_eq!(opus.id, "fable-spent");
         assert!(store.routed_account_is_available(
@@ -2262,15 +2228,9 @@ mod tests {
         ));
 
         assert!(store
-            .select_routed_account(
-                RoutedProvider::Claude,
-                None,
-                None,
-                None,
-                Some("fable"),
-                &[],
-                200,
-            )
+            .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, Some("fable"), 200)
+            .into_iter()
+            .next()
             .is_none());
         assert!(!store.routed_account_is_available(
             RoutedProvider::Claude,
@@ -2282,6 +2242,68 @@ mod tests {
     }
 
     #[test]
+    fn a_project_override_limits_eligible_accounts_before_any_costing() {
+        let mut store = test_store();
+        let mut held = healthy_claude_account("held", 92.0, 100);
+        held.health.as_mut().unwrap().blocked_until = Some(300);
+        let mut private = healthy_claude_account("private", 35.0, 100);
+        private.project_id = Some("p".into());
+        let mut right = healthy_claude_account("right", 90.0, 100);
+        right.sort_order = 2;
+        let mut left = healthy_claude_account("left", 40.0, 100);
+        left.sort_order = 2;
+        store.accounts = vec![right, held, left, private];
+        let ids = |project| {
+            store
+                .eligible_routed_accounts(
+                    RoutedProvider::Claude,
+                    project,
+                    None,
+                    None,
+                    Some("opus"),
+                    200,
+                )
+                .into_iter()
+                .map(|account| account.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(None), vec!["left", "right"]);
+        assert_eq!(ids(Some("p")), vec!["private", "left", "right"]);
+        store.project_overrides.insert(
+            "p".into(),
+            AccountOverrides {
+                anthropic_account_id: Some("held".into()),
+                ..Default::default()
+            },
+        );
+        assert!(store
+            .eligible_routed_accounts(
+                RoutedProvider::Claude,
+                Some("p"),
+                None,
+                None,
+                Some("opus"),
+                200
+            )
+            .is_empty());
+        let eligible = store.eligible_routed_accounts(
+            RoutedProvider::Claude,
+            Some("p"),
+            Some("private"),
+            None,
+            Some("opus"),
+            200,
+        );
+        assert_eq!(
+            eligible
+                .iter()
+                .map(|account| account.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["private"]
+        );
+    }
+
+    #[test]
     fn unavailable_explicit_override_does_not_fall_back() {
         let mut store = test_store();
         store.accounts = vec![
@@ -2290,15 +2312,16 @@ mod tests {
         ];
 
         assert!(store
-            .select_routed_account(
+            .eligible_routed_accounts(
                 RoutedProvider::Claude,
                 None,
                 Some("explicit"),
                 None,
                 Some("opus"),
-                &[],
-                200,
+                200
             )
+            .into_iter()
+            .next()
             .is_none());
     }
 
@@ -2311,15 +2334,16 @@ mod tests {
 
         assert_eq!(
             store
-                .select_routed_account(
+                .eligible_routed_accounts(
                     RoutedProvider::Claude,
                     None,
                     Some("project-key"),
                     None,
                     Some("opus"),
-                    &[],
-                    200,
+                    200
                 )
+                .into_iter()
+                .next()
                 .expect("an explicit API-key override is not subscription routing")
                 .id,
             "project-key"
@@ -2354,24 +2378,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_selection_prefers_headroom_over_list_order() {
-        let mut store = test_store();
-        let mut first = healthy_claude_account("first", 20.0, 100);
-        first.sort_order = 0;
-        let mut second = healthy_claude_account("second", 80.0, 100);
-        second.sort_order = 1;
-        store.accounts = vec![first, second];
-
-        assert_eq!(
-            store
-                .select_routed_account(RoutedProvider::Claude, None, None, None, None, &[], 200)
-                .map(|account| account.id.as_str()),
-            Some("second"),
-            "order is a tie-break, not a preference: the emptier account is not the active one"
-        );
-    }
-
-    #[test]
     fn a_healthy_pin_remains_available_while_another_account_has_more_headroom() {
         let mut store = test_store();
         store.accounts = vec![
@@ -2389,31 +2395,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_selection_spreads_equal_headroom_bursts() {
-        let mut store = test_store();
-        store.accounts = vec![
-            healthy_claude_account("first", 80.0, 100),
-            healthy_claude_account("second", 80.0, 100),
-        ];
-        let assignments = vec![("first".to_string(), 101)];
-        assert_eq!(
-            store
-                .select_routed_account(
-                    RoutedProvider::Claude,
-                    None,
-                    None,
-                    None,
-                    None,
-                    &assignments,
-                    200
-                )
-                .unwrap()
-                .id,
-            "second"
-        );
-    }
-
-    #[test]
     fn a_profile_with_no_snapshot_yet_is_selectable() {
         let mut store = test_store();
         let mut fresh = test_account(
@@ -2423,14 +2404,10 @@ mod tests {
         fresh.id = "fresh".to_string();
         store.accounts = vec![healthy_claude_account("measured", 40.0, 100), fresh];
 
-        assert_eq!(
-            store
-                .select_routed_account(RoutedProvider::Claude, None, None, None, None, &[], 200)
-                .unwrap()
-                .id,
-            "fresh",
-            "an unmeasured profile competes at full headroom"
-        );
+        assert!(store
+            .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, 200)
+            .iter()
+            .any(|account| account.id == "fresh"));
         assert!(store.routed_account_is_available(
             RoutedProvider::Claude,
             None,
@@ -2448,7 +2425,9 @@ mod tests {
         store.accounts = vec![blocked];
 
         assert!(store
-            .select_routed_account(RoutedProvider::Claude, None, None, None, None, &[], 200)
+            .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, 200)
+            .into_iter()
+            .next()
             .is_none());
         assert!(!store.routed_account_is_available(
             RoutedProvider::Claude,
@@ -2471,15 +2450,9 @@ mod tests {
         store.accounts = vec![depleted];
 
         assert!(store
-            .select_routed_account(
-                RoutedProvider::Claude,
-                None,
-                None,
-                None,
-                None,
-                &[],
-                i64::MAX,
-            )
+            .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, i64::MAX)
+            .into_iter()
+            .next()
             .is_none());
     }
 
@@ -2509,7 +2482,9 @@ mod tests {
 
         assert!(
             store
-                .select_routed_account(RoutedProvider::Claude, None, None, None, None, &[], 200)
+                .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, 200)
+                .into_iter()
+                .next()
                 .is_none(),
             "an empty window still standing excludes the account"
         );
@@ -2523,9 +2498,11 @@ mod tests {
 
         assert!(
             store
-                .select_routed_account(RoutedProvider::Claude, None, None, None, None, &[], 600)
+                .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, 600)
+                .into_iter()
+                .next()
                 .is_some(),
-            "after the window resets the account competes at unknown headroom again"
+            "after the window resets the account becomes eligible again"
         );
         assert!(store.routed_account_is_available(
             RoutedProvider::Claude,
@@ -2561,7 +2538,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_selection_prefers_headroom_and_skips_blocked() {
+    fn codex_eligibility_excludes_a_blocked_account_until_expiry() {
         let mut store = test_store();
         store.accounts = vec![
             codex_account("busy", Some(15.0), 100),
@@ -2577,6 +2554,32 @@ mod tests {
     }
 
     #[test]
+    fn api_key_fallback_skips_a_blocked_key_and_respects_exclusions() {
+        let mut store = test_store();
+        let mut first = healthy_claude_account("first", 100.0, 100);
+        first.auth = api_key_auth("first-key");
+        first.health.as_mut().unwrap().blocked_until = Some(300);
+        let mut second = test_account(ApiProvider::Anthropic, api_key_auth("second-key"));
+        second.id = "second".into();
+        second.sort_order = first.sort_order + 1;
+        store.accounts = vec![first, second];
+
+        let fallback = |excluded| {
+            store
+                .eligible_routed_api_key_fallback(
+                    RoutedProvider::Claude,
+                    None,
+                    excluded,
+                    Some("opus"),
+                    200,
+                )
+                .map(|account| account.id.as_str())
+        };
+        assert_eq!(fallback(None), Some("second"));
+        assert_eq!(fallback(Some("second")), None);
+    }
+
+    #[test]
     fn an_openai_api_key_is_not_routed_by_usage() {
         let mut store = test_store();
         let mut key = test_account(ApiProvider::OpenAI, api_key_auth("sk-test"));
@@ -2584,7 +2587,9 @@ mod tests {
         store.accounts = vec![key];
 
         assert!(store
-            .select_routed_account(RoutedProvider::Codex, None, None, None, None, &[], 200)
+            .eligible_routed_accounts(RoutedProvider::Codex, None, None, None, None, 200)
+            .into_iter()
+            .next()
             .is_none());
         assert!(!store.routed_account_is_available(RoutedProvider::Codex, None, "key", None, 200));
     }
@@ -2601,14 +2606,18 @@ mod tests {
 
         assert_eq!(
             store
-                .select_routed_account(RoutedProvider::Codex, None, None, None, None, &[], 200)
+                .eligible_routed_accounts(RoutedProvider::Codex, None, None, None, None, 200)
+                .into_iter()
+                .next()
                 .unwrap()
                 .id,
             "codex"
         );
         assert_eq!(
             store
-                .select_routed_account(RoutedProvider::Claude, None, None, None, None, &[], 200)
+                .eligible_routed_accounts(RoutedProvider::Claude, None, None, None, None, 200)
+                .into_iter()
+                .next()
                 .unwrap()
                 .id,
             "claude"

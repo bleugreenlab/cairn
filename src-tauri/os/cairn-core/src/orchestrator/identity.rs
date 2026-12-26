@@ -188,18 +188,13 @@ impl Orchestrator {
         excluded_account_id: Option<&str>,
         requested_model: Option<&str>,
     ) -> Option<(String, UserIdentity)> {
-        let assignments = cairn_core_base::storage::run_db_blocking({
-            let db = self.db.local.clone();
-            move || async move { crate::sessions::queries::account_assignments(&db).await }
-        })
-        .unwrap_or_default();
         self.select_routed_identity_among(
             provider,
             project_id,
             override_id,
             excluded_account_id,
             requested_model,
-            &assignments,
+            None,
             true,
         )
     }
@@ -212,7 +207,7 @@ impl Orchestrator {
         override_id: Option<&str>,
         excluded_account_id: Option<&str>,
         requested_model: Option<&str>,
-        assignments: &[(String, i64)],
+        job_id: Option<&str>,
         diagnose: bool,
     ) -> Option<(String, UserIdentity)> {
         let mut store = self.get_credential_store()?;
@@ -221,14 +216,14 @@ impl Orchestrator {
                 .accounts
                 .retain(|account| !self.agy_profile_removal_pending(&account.id));
         }
-        let account = store.select_routed_account(
+        let account = self.costed_routed_account(
+            &store,
             provider,
             project_id,
             override_id,
             excluded_account_id,
             requested_model,
-            assignments,
-            chrono::Utc::now().timestamp(),
+            job_id,
         );
         if account.is_none() && diagnose {
             let diagnostics = store.routed_account_diagnostics(
@@ -266,10 +261,115 @@ impl Orchestrator {
                 .unwrap_or_else(|_| "diagnostics unavailable".into())
             );
         }
-        let account = account?;
-        let account_id = account.id.clone();
+        let account_id = account?;
         let identity = store.resolve_with_routed_account(provider, project_id, &account_id);
         Some((account_id, identity))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn costed_routed_account(
+        &self,
+        store: &CredentialStore,
+        provider: RoutedProvider,
+        project_id: Option<&str>,
+        override_id: Option<&str>,
+        excluded: Option<&str>,
+        requested_model: Option<&str>,
+        job_id: Option<&str>,
+    ) -> Option<String> {
+        use cairn_models::interface::{ModelScope, Models};
+        use cairn_models::supply::{rank_band, rank_band_excluding, BandCandidate, SupplyInputs};
+
+        let eligible = store.eligible_routed_accounts(
+            provider,
+            project_id,
+            override_id,
+            excluded,
+            requested_model,
+            chrono::Utc::now().timestamp(),
+        );
+        match eligible.as_slice() {
+            [] => return None,
+            [one] => return Some(one.id.clone()),
+            _ => {}
+        }
+        let record = job_id.and_then(|id| self.job_selection(id).ok().flatten());
+        let role = record
+            .as_ref()
+            .and_then(|r| r.task.as_ref())
+            .and_then(|t| t.role.as_deref());
+        let catalog = self
+            .catalog(&ModelScope {
+                project_id: project_id.map(str::to_owned),
+            })
+            .ok();
+        let Some(catalog) = catalog.as_ref() else {
+            return eligible.first().map(|account| account.id.clone());
+        };
+        let (order, candidate_provider) = catalog
+            .providers
+            .iter()
+            .enumerate()
+            .find(|(_, candidate)| candidate.descriptor.key == provider.backend())?;
+        let recorded_model = record
+            .as_ref()
+            .filter(|r| r.chosen.backend == provider.backend())
+            .map(|r| r.chosen.model.as_str());
+        let Some(model) = requested_model.or(recorded_model) else {
+            return eligible.first().map(|account| account.id.clone());
+        };
+        let target = BandCandidate {
+            provider: candidate_provider,
+            model,
+            provider_order: order,
+        };
+        let mut band = vec![target];
+        if let Some(record) = &record {
+            band.extend(
+                record
+                    .candidates
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.ranked_cost().is_some() && candidate.band == record.band
+                    })
+                    .filter_map(|candidate| {
+                        let (backend, key) = candidate.model.split_once('/')?;
+                        if backend == provider.backend() && key == model {
+                            return None;
+                        }
+                        let (provider_order, provider) = catalog
+                            .providers
+                            .iter()
+                            .enumerate()
+                            .find(|(_, p)| p.installed && p.descriptor.key == backend)?;
+                        provider
+                            .admit(key, cairn_models::types::catalog::VerbKind::Session)
+                            .ok()?;
+                        Some(BandCandidate {
+                            provider,
+                            model: key,
+                            provider_order,
+                        })
+                    }),
+            );
+        }
+        self.with_supply(project_id, role, job_id, |inputs| {
+            let inputs = SupplyInputs {
+                store: Some(store),
+                ..inputs
+            };
+            let ranked = match excluded {
+                Some(id) => rank_band_excluding(&band, &inputs, id),
+                None => rank_band(&band, &inputs),
+            };
+            ranked
+                .into_iter()
+                .find(|ranked| ranked.index == 0)
+                .and_then(|ranked| ranked.supply.ok())
+                .and_then(|supply| supply.account)
+                .map(|account| account.id)
+                .filter(|id| eligible.iter().any(|account| &account.id == id))
+        })
     }
 
     #[doc(hidden)]

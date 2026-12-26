@@ -937,18 +937,19 @@ mod tests {
         assert!(local.accounts.iter().any(|account| account.id == id));
         assert!(!local.routes_any(crate::RoutedProvider::Agy, Some("project")));
         assert!(local
-            .select_routed_account(
+            .eligible_routed_accounts(
                 crate::RoutedProvider::Agy,
                 Some("project"),
                 Some(&id),
                 None,
                 None,
-                &[],
-                2,
+                2
             )
+            .into_iter()
+            .next()
             .is_none());
         assert!(local
-            .routed_api_key_fallback(crate::RoutedProvider::Agy, None)
+            .eligible_routed_api_key_fallback(crate::RoutedProvider::Agy, None, None, None, 2)
             .is_none());
         local.remove_account(&id).unwrap();
         assert_eq!(

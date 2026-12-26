@@ -9,9 +9,11 @@ use cairn_config::project_source::ProjectConfigSource;
 use cairn_config::settings::{
     convert_settings_tiers, get_settings_path, load_settings_file, RETIRED_GRID_FILE,
 };
-use cairn_db::storage::run_db_blocking;
+use cairn_db::storage::{
+    run_db_blocking, waiting_supply_jobs, DbError, LocalDb, RowExt, WaitingSupplyJob,
+};
 use cairn_models::interface::{Catalog, CatalogProvider, ModelScope, Models};
-use cairn_models::supply::SupplyInputs;
+use cairn_models::supply::{BandCandidate, CommittedAssignment, SupplyInputs, WaitingDemand};
 use cairn_models::types::catalog::VerbKind;
 use cairn_models::types::usage::ProviderUsageWindow;
 use serde::Serialize;
@@ -668,6 +670,49 @@ impl Orchestrator {
         constraints: &ResolvedConstraints,
         subject: SelectionSubject,
     ) -> Result<SelectionRecord, SelectionRefusal> {
+        let role = subject
+            .job_id
+            .as_deref()
+            .and_then(|id| self.supply_role(id));
+        self.select_models_for_role(
+            project_id,
+            allotment,
+            verb,
+            constraints,
+            subject,
+            role.as_deref(),
+        )
+    }
+
+    fn supply_role(&self, job_id: &str) -> Option<String> {
+        let orch = self.clone();
+        let job_id = job_id.to_owned();
+        run_db_blocking(move || async move {
+            let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            db.query_opt(
+                "SELECT agent_config_id FROM jobs WHERE id=?1",
+                (job_id,),
+                |row| row.opt_text(0),
+            )
+            .await
+            .map(Option::flatten)
+            .map_err(|error| error.to_string())
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn select_models_for_role(
+        &self,
+        project_id: Option<&str>,
+        allotment: &[AllotmentEntry],
+        verb: VerbKind,
+        constraints: &ResolvedConstraints,
+        subject: SelectionSubject,
+        role: Option<&str>,
+    ) -> Result<SelectionRecord, SelectionRefusal> {
         let catalog = self.catalog(&ModelScope {
             project_id: project_id.map(str::to_string),
         })?;
@@ -680,26 +725,100 @@ impl Orchestrator {
             },
             managed: &self.models_runtime().managed,
         };
-        let mut record = self.with_supply(project_id, |supply| {
-            let ctx = SelectionContext {
-                models: &models,
-                catalog: &catalog,
-                requirements: &requirements,
-                supply,
-            };
-            select(&ctx, allotment, verb, constraints, &TopOfAllotment)
-        })?;
+        let mut record =
+            self.with_supply(project_id, role, subject.job_id.as_deref(), |supply| {
+                let ctx = SelectionContext {
+                    models: &models,
+                    catalog: &catalog,
+                    requirements: &requirements,
+                    supply,
+                };
+                select(&ctx, allotment, verb, constraints, &TopOfAllotment)
+            })?;
         record.subject = subject;
         Ok(record)
     }
 
-    fn with_supply<T>(&self, project_id: Option<&str>, f: impl FnOnce(SupplyInputs<'_>) -> T) -> T {
+    pub(crate) fn with_supply<T>(
+        &self,
+        project_id: Option<&str>,
+        role: Option<&str>,
+        job_id: Option<&str>,
+        f: impl FnOnce(SupplyInputs<'_>) -> T,
+    ) -> T {
         let store = self.get_credential_store();
-        let assignments = run_db_blocking({
-            let db = self.db.local.clone();
-            move || async move { crate::sessions::queries::account_assignments(&db).await }
+        let orch = self.clone();
+        let now = chrono::Utc::now().timestamp();
+        let exclude = job_id.map(str::to_owned);
+        let (model, committed, queued) = run_db_blocking(move || async move {
+            let model = orch.supply_model().await.ok();
+            let committed = committed_assignments(&orch.db.local, now, exclude.as_deref()).await;
+            let queued = waiting_supply_jobs(&orch.db.local, exclude.as_deref()).await;
+            Ok((model, committed, queued))
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|error| {
+            (
+                None,
+                Err(DbError::internal(error)),
+                Err(DbError::internal("admission snapshot unavailable")),
+            )
+        });
+        let assignments_incomplete = committed.is_err();
+        let committed = committed.unwrap_or_default();
+        let mut waiting_incomplete = false;
+        let mut catalogs = BTreeMap::new();
+        let mut configs = BTreeMap::new();
+        let rows = queued.as_deref().unwrap_or_default();
+        let waiting_plans: Vec<_> = rows
+            .iter()
+            .filter_map(|job| {
+                let project = Some(job.project_id.as_str());
+                let catalog = catalogs
+                    .entry(&job.project_id)
+                    .or_insert_with(|| {
+                        self.catalog(&ModelScope {
+                            project_id: project.map(str::to_owned),
+                        })
+                        .ok()
+                    })
+                    .as_ref();
+                let models = configs
+                    .entry(&job.project_id)
+                    .or_insert_with(|| self.effective_models(project).ok())
+                    .as_ref();
+                let plan = catalog
+                    .zip(models)
+                    .and_then(|(catalog, models)| self.waiting_bands(job, models, catalog));
+                waiting_incomplete |= plan.is_none();
+                plan.map(|band| (job, band))
+            })
+            .collect();
+        let waiting_bands: Vec<_> = waiting_plans
+            .iter()
+            .map(|(job, bands)| {
+                let catalog = catalogs[&job.project_id]
+                    .as_ref()
+                    .expect("resolved waiting catalog");
+                bands
+                    .iter()
+                    .map(|band| {
+                        band.iter()
+                            .filter_map(|selection| band_candidate(catalog, selection))
+                            .collect()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let waiting: Vec<_> = waiting_plans
+            .iter()
+            .zip(&waiting_bands)
+            .map(|((job, _), bands)| WaitingDemand {
+                project_id: Some(&job.project_id),
+                role: job.agent_config_id.as_deref(),
+                pinned_account_id: job.pinned_account_id.as_deref(),
+                bands,
+            })
+            .collect();
         let book = self.provider_usage_snapshots.all();
         let provider_windows = |key: &str| -> Option<(Vec<ProviderUsageWindow>, i64)> {
             if RoutedProvider::for_backend(key).is_some() {
@@ -717,10 +836,96 @@ impl Orchestrator {
         f(SupplyInputs {
             store: store.as_ref(),
             project_id,
-            assignments: &assignments,
+            model: model.as_deref(),
+            role,
+            committed: &committed,
+            waiting: queued.is_ok().then_some(waiting.as_slice()),
+            waiting_incomplete,
+            assignments_incomplete,
             provider_windows: &provider_windows,
-            now: chrono::Utc::now().timestamp(),
+            subscription_rates: &|model| {
+                cairn_analytics::drain_inputs::list_price(model).map(|price| price.rates)
+            },
+            now,
         })
+    }
+
+    fn waiting_bands(
+        &self,
+        job: &WaitingSupplyJob,
+        models: &ModelsConfig,
+        catalog: &Catalog,
+    ) -> Option<Vec<Vec<crate::models::ModelSelection>>> {
+        if let Some(record) = job
+            .selection
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<SelectionRecord>(json).ok())
+        {
+            let chosen = model_ref(&record.chosen);
+            let mut band = vec![record.chosen];
+            if job.pinned_account_id.is_none() {
+                band.extend(
+                    record
+                        .candidates
+                        .iter()
+                        .filter(|candidate| {
+                            candidate.model != chosen
+                                && candidate.ranked_cost().is_some()
+                                && candidate.band == record.band
+                        })
+                        .filter_map(|candidate| {
+                            cairn_config::allotment::parse_model_ref(&candidate.model).ok()
+                        }),
+                );
+            }
+            return Some(vec![band]);
+        }
+        if let Some(model) = job.model.as_deref() {
+            return crate::execution::jobs::node_selection::pinned(Some(model), None)
+                .map(|model| vec![vec![model]]);
+        }
+        let roots = self.library_roots(Some(&job.project_id)).ok()?;
+        let agent =
+            crate::config::agents::get_agent(&roots, job.agent_config_id.as_deref()?).ok()??;
+        let allotment = crate::execution::model_selection::effective_allotment(
+            None,
+            &agent.models,
+            &models.default_models,
+        );
+        let placer = BenchmarkPlacer::new(models, catalog);
+        let mut expanded = models
+            .expand(&allotment, &|model| placer.suggested_band(model))
+            .ok()?;
+        expanded
+            .candidates
+            .retain(|candidate| band_candidate(catalog, &candidate.model).is_some());
+        expanded.bands.retain(|band| {
+            expanded
+                .candidates
+                .iter()
+                .any(|candidate| candidate.band.as_deref() == Some(band.id.as_str()))
+        });
+        let band_ids: Vec<_> = if expanded.bands.is_empty() {
+            vec![None]
+        } else {
+            expanded
+                .bands
+                .iter()
+                .map(|band| Some(band.id.as_str()))
+                .collect()
+        };
+        let bands: Vec<Vec<_>> = band_ids
+            .into_iter()
+            .map(|id| {
+                expanded
+                    .in_band(id)
+                    .iter()
+                    .map(|candidate| candidate.model.clone())
+                    .collect()
+            })
+            .filter(|band: &Vec<_>| !band.is_empty())
+            .collect();
+        (!bands.is_empty()).then_some(bands)
     }
 
     #[doc(hidden)]
@@ -729,17 +934,19 @@ impl Orchestrator {
         project_id: &str,
         own: Option<&[AllotmentEntry]>,
         agent: &[AllotmentEntry],
+        role: &str,
         subject: SelectionSubject,
     ) -> Result<SelectionRecord, String> {
         let defaults = self.effective_models(Some(project_id))?.default_models;
         let allotment =
             crate::execution::model_selection::effective_allotment(own, agent, &defaults);
-        self.select_models(
+        self.select_models_for_role(
             Some(project_id),
             &allotment,
             VerbKind::Session,
             &ResolvedConstraints::default(),
             subject,
+            Some(role),
         )
         .map_err(String::from)
     }
@@ -789,9 +996,28 @@ impl Orchestrator {
             .iter()
             .find(|provider| provider.installed && provider.descriptor.key == pin.backend.as_str())
         {
-            let shortfall = self.with_supply(project_id, |supply| {
-                cairn_models::supply::supply_for(provider, pin.model.as_str(), &supply).err()
-            });
+            let role = subject
+                .job_id
+                .as_deref()
+                .and_then(|id| self.supply_role(id));
+            let shortfall = self.with_supply(
+                project_id,
+                role.as_deref(),
+                subject.job_id.as_deref(),
+                |supply| {
+                    cairn_models::supply::rank_band(
+                        &[BandCandidate {
+                            provider,
+                            model: pin.model.as_str(),
+                            provider_order: 0,
+                        }],
+                        &supply,
+                    )
+                    .into_iter()
+                    .next()
+                    .and_then(|ranked| ranked.supply.err())
+                },
+            );
             if let Some(why) = shortfall.filter(|why| why.supply) {
                 return Err(SelectionRefusal::NoSupply(
                     cairn_models::supply::CapacityRefusal::of(
@@ -959,6 +1185,23 @@ impl Orchestrator {
     }
 }
 
+fn band_candidate<'a>(
+    catalog: &'a Catalog,
+    selection: &'a crate::models::ModelSelection,
+) -> Option<BandCandidate<'a>> {
+    let (provider_order, provider) =
+        catalog.providers.iter().enumerate().find(|(_, provider)| {
+            provider.installed && provider.descriptor.key == selection.backend.as_str()
+        })?;
+    let model = selection.model.as_str();
+    provider.admit(model, VerbKind::Session).ok()?;
+    Some(BandCandidate {
+        provider,
+        model,
+        provider_order,
+    })
+}
+
 struct WorkspaceLaunchRequirements<'a> {
     retention: crate::backends::retention::WorkspaceRetention<'a>,
     managed: &'a cairn_models::managed::ManagedTools,
@@ -1026,4 +1269,85 @@ fn managed_selection_tool<'a>(
         return None;
     }
     Some(super::models::managed_cli_backend(provider)?.tool(managed))
+}
+
+async fn committed_assignments(
+    db: &LocalDb,
+    now: i64,
+    exclude_job: Option<&str>,
+) -> Result<Vec<CommittedAssignment>, DbError> {
+    db.query_all(
+        "SELECT s.account_id, MIN(r.started_at) AS assigned_at, j.model, j.agent_config_id
+         FROM sessions s
+         JOIN jobs j ON j.id=s.job_id
+         JOIN runs r ON r.session_id=s.id AND r.started_at IS NOT NULL
+         WHERE s.account_id IS NOT NULL AND (?3 IS NULL OR s.job_id<>?3)
+         GROUP BY s.id
+         HAVING MIN(r.started_at) BETWEEN ?1 AND ?2
+         ORDER BY assigned_at,s.id",
+        (now - 31 * 86400, now, exclude_job.map(str::to_owned)),
+        |row| {
+            Ok(CommittedAssignment {
+                account_id: row.text(0)?,
+                assigned_at: row.i64(1)?,
+                model: row.opt_text(2)?.unwrap_or_default(),
+                role: row.opt_text(3)?,
+            })
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod committed_assignment_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn committed_assignment_crosses_the_reading_at_its_first_run_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(dir.path().join("orch.db"))
+            .await
+            .unwrap();
+        let reading_at = 31 * 86400 + 30;
+        let first_start = reading_at + 1;
+        db.execute_script(format!(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('i','p',1,'I','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('e','r','i','p','running',1,1);
+             INSERT INTO jobs(id,execution_id,project_id,issue_id,status,agent_config_id,model,created_at,updated_at)
+               VALUES('j','e','p','i','running','Reviewer','opus',1,1);
+             INSERT INTO sessions(id,job_id,backend,status,sequence,account_id,created_at,updated_at)
+               VALUES('s','j','claude','open',1,'account',1,1);
+             INSERT INTO runs(id,project_id,job_id,session_id,status,started_at,start_mode,created_at,updated_at)
+               VALUES('never-started','p','j','s','exited',NULL,'fresh',1,2),
+                     ('resume','p','j','s','live',{first_start}+5,'resume',{first_start}+4,{first_start}+5),
+                     ('first','p','j','s','exited',{first_start},'fresh',2,{first_start}+2);"
+        ))
+        .await
+        .unwrap();
+
+        assert!(committed_assignments(&db, reading_at, None)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let now = first_start + 6;
+        let assignments = committed_assignments(&db, now, None).await.unwrap();
+        let [assignment] = assignments.as_slice() else {
+            panic!("one committed assignment per started session");
+        };
+        assert!((reading_at..=now).contains(&assignment.assigned_at));
+        assert_eq!(assignment.assigned_at, first_start);
+        assert_eq!(assignment.account_id, "account");
+        assert_eq!(assignment.model, "opus");
+        assert_eq!(assignment.role.as_deref(), Some("Reviewer"));
+        assert!(committed_assignments(&db, now, Some("j"))
+            .await
+            .unwrap()
+            .is_empty());
+    }
 }

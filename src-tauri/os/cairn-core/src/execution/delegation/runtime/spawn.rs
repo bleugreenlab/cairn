@@ -110,14 +110,21 @@ async fn resolve_task_agent_config(
     }
 
     let agent = file_agent.agent_config(&parent_ctx.project_id);
-    let (orch, project_id, own, models) = (
+    let (orch, project_id, own, models, role) = (
         orch.clone(),
         parent_ctx.project_id.clone(),
         payload.models.clone(),
         agent.models.clone(),
+        agent.id.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        orch.select_for_agent(&project_id, own.as_deref(), &models, Default::default())
+        orch.select_for_agent(
+            &project_id,
+            own.as_deref(),
+            &models,
+            &role,
+            Default::default(),
+        )
     })
     .await
     .map_err(|error| format!("Task selection did not finish: {error}"))?

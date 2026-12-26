@@ -1234,6 +1234,7 @@ pub fn fit(inputs: &DrainInputs) -> DrainFit {
         dropped: inputs.dropped.clone(),
         skipped_instances: skipped,
         readings: inputs.readings.len(),
+        burns: super::burn::BurnFit::fit(&instances, inputs.now),
     }
 }
 

@@ -27,16 +27,27 @@ pub async fn drain_watermark(db: &LocalDb) -> DbResult<Watermark> {
     let rollup = db
         .query_opt(
             "SELECT COALESCE(MAX(bucket_start), 0), COALESCE(SUM(token_event_count), 0)
-             FROM token_rollup WHERE account_id IS NOT NULL",
+             FROM token_rollup WHERE token_event_count > 0",
             (),
             |row| Ok((row.i64(0)?, row.i64(1)?)),
         )
         .await?
         .unwrap_or((0, 0));
+    let completed = db
+        .query_one(
+            "SELECT COUNT(*), COALESCE(MAX(completed_at), 0), COALESCE(SUM(completed_at), 0)
+         FROM jobs WHERE completed_at IS NOT NULL",
+            (),
+            |row| Ok((row.i64(0)?, row.i64(1)?, row.i64(2)?)),
+        )
+        .await?;
     Ok(Watermark {
         reading_id,
         rollup_bucket: rollup.0,
         rollup_events: rollup.1,
+        completed_count: completed.0,
+        completed_max: completed.1,
+        completed_sum: completed.2,
     })
 }
 
@@ -57,7 +68,7 @@ fn components(row: &impl RowExt, at: usize) -> DbResult<pricing::Components> {
     })
 }
 
-async fn rollup_rows(db: &LocalDb) -> DbResult<Vec<RollupRow>> {
+async fn rollup_rows(db: &LocalDb, now: i64) -> DbResult<Vec<RollupRow>> {
     db.query_all(
         "SELECT account_id, bucket_start, backend, model,
                 SUM(input_tokens), SUM(cache_read_tokens), SUM(cache_create_tokens),
@@ -65,10 +76,10 @@ async fn rollup_rows(db: &LocalDb) -> DbResult<Vec<RollupRow>> {
                 SUM(long_input_tokens), SUM(long_cache_read_tokens),
                 SUM(long_cache_create_tokens), SUM(long_output_tokens)
          FROM token_rollup
-         WHERE account_id IS NOT NULL AND token_event_count > 0
+         WHERE account_id IS NOT NULL AND token_event_count > 0 AND bucket_start < ?1
          GROUP BY account_id, bucket_start, backend, model
          ORDER BY account_id, bucket_start",
-        (),
+        (now.div_euclid(3600) * 3600,),
         |row| {
             Ok(RollupRow {
                 account: row.text(0)?,
@@ -154,18 +165,20 @@ pub async fn drain_inputs(db: &LocalDb, now: i64) -> DbResult<DrainInputs> {
     let plans: Vec<PlanSpan> = plan_periods(db)
         .await?
         .into_iter()
+        .filter(|period| period.started_at <= now)
         .map(|period| PlanSpan {
             account: period.account_id,
             provider: period.provider,
             plan: period.plan_key,
             started_at: period.started_at,
-            ended_at: period.ended_at,
+            ended_at: period.ended_at.filter(|&at| at <= now),
         })
         .collect();
     let accounts = db
         .query_all(
-            "SELECT DISTINCT account_id FROM usage_window_readings ORDER BY account_id",
-            (),
+            "SELECT DISTINCT account_id FROM usage_window_readings
+             WHERE captured_at <= ?1 ORDER BY account_id",
+            (now,),
             |row| row.text(0),
         )
         .await?;
@@ -175,6 +188,7 @@ pub async fn drain_inputs(db: &LocalDb, now: i64) -> DbResult<DrainInputs> {
             list_usage_readings(db, account, None, None)
                 .await?
                 .into_iter()
+                .filter(|reading| reading.captured_at <= now)
                 .map(reading_of),
         );
     }
@@ -193,7 +207,7 @@ pub async fn drain_inputs(db: &LocalDb, now: i64) -> DbResult<DrainInputs> {
     let mut spend = Vec::new();
     let mut dropped: BTreeMap<(String, String, &'static str), f64> = BTreeMap::new();
     let mut newest: BTreeMap<String, (i64, &'static str)> = BTreeMap::new();
-    for row in rollup_rows(db).await? {
+    for row in rollup_rows(db, now).await? {
         let model = row.model.clone().unwrap_or_default();
         let mut drop = |reason: &'static str| {
             *dropped
@@ -332,7 +346,7 @@ mod tests {
     #[tokio::test]
     async fn rollup_rows_are_priced_per_component_and_mismatches_are_counted() {
         let db = seeded().await;
-        let inputs = drain_inputs(&db, 9_000).await.unwrap();
+        let inputs = drain_inputs(&db, 14_400).await.unwrap();
 
         assert_eq!(inputs.readings.len(), 1);
         assert_eq!(inputs.readings[0].used_pct, 30.0);
@@ -410,6 +424,33 @@ mod tests {
         let watermark = drain_watermark(&db).await.unwrap();
         assert_eq!(watermark.rollup_bucket, 10_800);
         assert!(watermark.reading_id > 0);
+    }
+
+    #[tokio::test]
+    async fn as_of_inputs_exclude_future_readings_plan_changes_and_partial_hours() {
+        let db = seeded().await;
+        let early = drain_inputs(&db, 4_000).await.unwrap();
+        assert!(early.readings.is_empty());
+        assert!(early.spend.is_empty());
+        assert_eq!(
+            early
+                .plans
+                .iter()
+                .find(|p| p.account == "acct-c")
+                .unwrap()
+                .ended_at,
+            None
+        );
+        assert!(!early
+            .plans
+            .iter()
+            .any(|p| p.plan.as_deref() == Some("max_20x")));
+        let partial = drain_inputs(&db, 9_000).await.unwrap();
+        assert_eq!(partial.readings.len(), 1);
+        assert!(partial.spend.is_empty());
+        let closed = drain_inputs(&db, 10_800).await.unwrap();
+        assert!(!closed.spend.is_empty());
+        assert!(closed.spend.iter().all(|s| s.hour == 7_200));
     }
 
     #[test]
