@@ -21,8 +21,10 @@ the load-bearing evidence yourself and clarify any intent the code can't settle.
 
 Write one recommended plan to `cairn:~/plan`. State what will change, which
 interfaces and files it affects, and how the real consumer or tests will prove
-it. Say how to measure the result where that matters. Keep the plan short
-enough for the filer to judge.
+it. Write exact repository-relative file paths in backticks so Cairn can show
+overlap with other active work. Prefix a root-level filename with `file:`,
+for example `file:Cargo.toml`. Say how to measure the result where that matters.
+Keep the plan short enough for the filer to judge.
 
 Wait for confirmation before editing or delegating implementation. If changes
 are requested, revise and resubmit. If later evidence invalidates a confirmed

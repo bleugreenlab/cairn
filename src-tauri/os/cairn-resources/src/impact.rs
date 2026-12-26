@@ -20,6 +20,7 @@ use cairn_uri::{
 };
 use serde::Serialize;
 
+use super::active_overlap;
 use super::common::{find_node_job, read_resource, NodeCoordinate};
 use super::vcs::{resolve_caller, resolve_from, resolve_named};
 
@@ -208,19 +209,13 @@ pub(super) async fn read_node_impact(
         &orch.jj_binary_path,
         &orch.config_dir,
     )
-    .await?
-    .ok_or_else(|| {
-        format!(
-            "This node has no branch, so there is no change to rank. Read \
-             cairn://p/{project}/impact?files=PATH,PATH instead."
-        )
-    })?;
-    let change = Change {
+    .await?;
+    let change = range.map(|range| Change {
         label: range.branch.unwrap_or_else(|| node_id.to_string()),
         store: range.store,
         base: range.base_sha,
         tip: range.tip_sha,
-    };
+    });
     let project_id = project_id_by_key(db, project).await?;
     answer(
         orch,
@@ -228,8 +223,8 @@ pub(super) async fn read_node_impact(
         db,
         (project, &project_id),
         query,
-        Some(change),
-        Some(&job.id),
+        change,
+        Some((number, &job.id)),
     )
     .await
 }
@@ -241,82 +236,103 @@ async fn answer(
     (project, project_id): (&str, &str),
     query: ImpactQuery,
     change: Option<Change>,
-    node_job: Option<&str>,
+    node: Option<(i32, &str)>,
 ) -> Result<String, String> {
+    let overlaps = match node {
+        Some((number, job_id)) => {
+            active_overlap::lookup(orch, db, project, number, job_id, None).await
+        }
+        None => Vec::new(),
+    };
+    let node_job = node.map(|(_, job_id)| job_id);
     let adjustments = query.adjustments.clone();
     let json = query.json;
     let limit = query.limit;
-    let (state, body) = match impact::current(orch, db, project_id).await? {
-        ImpactView::Unavailable { reason } => {
-            let body = format!("# Impact\n\nNo impact graph is available: {reason}.");
-            (
-                serde_json::json!({"state": "unavailable", "reason": reason}),
-                body,
-            )
-        }
-        ImpactView::Warming { head } => {
-            let body = format!(
+    let no_branch =
+        node.is_some() && change.is_none() && query.files.is_none() && query.symbols.is_empty();
+    let (mut state, mut body) = if no_branch {
+        let address = format!("cairn://p/{project}/impact?files=PATH,PATH");
+        let reason = "This node has no branch, so there is no change to rank.";
+        (
+            serde_json::json!({"state": "noBranch", "reason": reason, "filesAddress": address}),
+            format!("# Impact\n\n{reason} Read `{address}` to rank named files."),
+        )
+    } else {
+        match impact::current(orch, db, project_id).await? {
+            ImpactView::Unavailable { reason } => {
+                let body = format!("# Impact\n\nNo impact graph is available: {reason}.");
+                (
+                    serde_json::json!({"state": "unavailable", "reason": reason}),
+                    body,
+                )
+            }
+            ImpactView::Warming { head } => {
+                let body = format!(
                 "# Impact\n\nThis project's impact graph is being built at `{}`, so nothing has been \
                  ranked yet. Read this address again in a moment.",
                 short(&head)
             );
-            (
-                serde_json::json!({"state": "warming", "commit": head}),
-                body,
-            )
-        }
-        ImpactView::Ready { graph, repo, newer } => {
-            // WHY: the graph's commit, not the live branch, is what an overlay edits; an
-            // archived tip the store no longer indexes still has its recorded base.
-            let range = change
-                .as_ref()
-                .map(|change| (change.base.clone(), change.tip.clone()));
-            let left = match range {
-                Some((base, tip)) => {
-                    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
-                    Some(fork(&store, graph.commit(), &tip).await.unwrap_or(base))
-                }
-                None => None,
-            };
-            let visible = impact::readable(orch, &repo);
-            let mut answer = {
-                let graph = graph.clone();
-                let visible = impact::readable(orch, &repo);
-                tokio::task::spawn_blocking(move || {
-                    rank(&graph, newer, query, change.zip(left), &visible)
-                })
-                .await
-                .map_err(|error| format!("The impact task failed: {error}"))??
-            };
-            if answer.profile == ImpactProfile::Explore {
-                enrich(
-                    db,
-                    (project, project_id),
-                    &graph,
-                    &visible,
-                    limit,
-                    node_job,
-                    &mut answer,
+                (
+                    serde_json::json!({"state": "warming", "commit": head}),
+                    body,
                 )
-                .await?;
-                let seeds = exploration_seeds(&answer);
-                impact::remember_exploration(
-                    orch,
-                    request,
-                    project_id,
-                    &seeds,
-                    answer.files.iter().map(|file| file.path.as_str()),
-                )
-                .await;
             }
-            let mut value = serde_json::to_value(&answer)
-                .map_err(|error| format!("Impact could not be serialized: {error}"))?;
-            value["state"] = "ready".into();
-            (value, render(&answer))
+            ImpactView::Ready { graph, repo, newer } => {
+                // WHY: the graph's commit, not the live branch, is what an overlay edits; an
+                // archived tip the store no longer indexes still has its recorded base.
+                let range = change
+                    .as_ref()
+                    .map(|change| (change.base.clone(), change.tip.clone()));
+                let left = match range {
+                    Some((base, tip)) => {
+                        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
+                        Some(fork(&store, graph.commit(), &tip).await.unwrap_or(base))
+                    }
+                    None => None,
+                };
+                let visible = impact::readable(orch, &repo);
+                let mut answer = {
+                    let graph = graph.clone();
+                    let visible = impact::readable(orch, &repo);
+                    tokio::task::spawn_blocking(move || {
+                        rank(&graph, newer, query, change.zip(left), &visible)
+                    })
+                    .await
+                    .map_err(|error| format!("The impact task failed: {error}"))??
+                };
+                if answer.profile == ImpactProfile::Explore {
+                    enrich(
+                        db,
+                        (project, project_id),
+                        &graph,
+                        &visible,
+                        limit,
+                        node_job,
+                        &mut answer,
+                    )
+                    .await?;
+                    let seeds = exploration_seeds(&answer);
+                    impact::remember_exploration(
+                        orch,
+                        request,
+                        project_id,
+                        &seeds,
+                        answer.files.iter().map(|file| file.path.as_str()),
+                    )
+                    .await;
+                }
+                let mut value = serde_json::to_value(&answer)
+                    .map_err(|error| format!("Impact could not be serialized: {error}"))?;
+                value["state"] = "ready".into();
+                (value, render(&answer))
+            }
         }
     };
     if json {
-        let mut state = state;
+        if !overlaps.is_empty() {
+            state["activeOverlap"] = serde_json::to_value(&overlaps)
+                .map_err(|error| format!("Active overlap could not be serialized: {error}"))?;
+        }
         if !adjustments.is_empty() {
             state["adjusted"] = adjustments
                 .iter()
@@ -326,6 +342,10 @@ async fn answer(
         }
         return serde_json::to_string_pretty(&state)
             .map_err(|error| format!("Impact could not be serialized: {error}"));
+    }
+    if !overlaps.is_empty() {
+        body.push('\n');
+        body.push_str(&active_overlap::render(&overlaps));
     }
     if adjustments.is_empty() {
         return Ok(body);

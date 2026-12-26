@@ -4572,6 +4572,15 @@ pub(super) async fn read_node_artifact(
         Some(state) => with_review_line(&body, &state.line()),
         None => body,
     };
+    if let Some(plan) = artifact.as_ref().filter(|_| resolved_name == Some("plan")) {
+        let overlaps =
+            super::active_overlap::lookup(orch, db, project_key, number, &job.id, Some(&plan.data))
+                .await;
+        if !overlaps.is_empty() {
+            output.push('\n');
+            output.push_str(&super::active_overlap::render(&overlaps));
+        }
+    }
     if resolved_name == Some("create-pr") {
         if let Some(line) = cairn_pr::actions::forge_wait::prose_hold_line(orch, &job.id).await {
             output = with_review_line(&output, &line);

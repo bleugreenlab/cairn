@@ -255,6 +255,70 @@ fn listed(value: &Value) -> Vec<&str> {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
+async fn node_impact_and_plan_show_the_same_active_overlap() {
+    let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
+        return;
+    };
+    let world = world(&bin).await;
+    assert!(world.json(CHILD).await.get("activeOverlap").is_none());
+    let db = &world.orch.db.local;
+    db.execute_script("UPDATE jobs SET base_branch = 'main' WHERE id = 'j2'")
+        .await
+        .unwrap();
+    let branch_only = world.json(CHILD).await;
+    assert_eq!(
+        branch_only["activeOverlap"][0]["paths"],
+        serde_json::json!(["web/math.ts"])
+    );
+    db.execute_script(
+        r#"INSERT INTO artifacts
+               (id, job_id, artifact_type, output_name, data, version, confirmed, created_at, updated_at)
+           VALUES
+               ('p1', 'j1', 'plan', 'plan', '{"title":"Parent plan","content":"Add `web/future.ts`."}', 1, 1, 1, 1),
+               ('p2', 'j2', 'plan', 'plan', '{"title":"Child plan","content":"Edit `web/math.ts` and add `web/future.ts`."}', 1, 0, 1, 1);"#,
+    )
+    .await
+    .unwrap();
+
+    let impact_json = world.json(CHILD).await;
+    let overlaps = impact_json["activeOverlap"].as_array().unwrap();
+    assert_eq!(overlaps.len(), 1, "{impact_json}");
+    assert_eq!(overlaps[0]["issue"], "cairn://p/prj/1");
+    assert_eq!(overlaps[0]["status"], "running");
+    assert_eq!(
+        overlaps[0]["paths"],
+        serde_json::json!(["web/future.ts", "web/math.ts"])
+    );
+    db.execute_script("UPDATE jobs SET branch = NULL WHERE id = 'j2'")
+        .await
+        .unwrap();
+    let branchless = world.json(CHILD).await;
+    assert_eq!(branchless["state"], "noBranch");
+    assert_eq!(
+        branchless["filesAddress"],
+        "cairn://p/prj/impact?files=PATH,PATH"
+    );
+    assert_eq!(branchless["activeOverlap"], impact_json["activeOverlap"]);
+    let branchless_text = world.text(CHILD).await;
+    assert!(branchless_text.contains("This node has no branch"));
+    assert!(branchless_text.contains("cairn://p/prj/impact?files=PATH,PATH"));
+    let plan = "cairn://p/prj/2/1/builder/plan";
+    let plan_json = world.json(plan).await;
+    assert_eq!(plan_json["title"], "Child plan");
+    assert!(plan_json.get("activeOverlap").is_none());
+    for reply in [world.text(CHILD).await, world.text(plan).await] {
+        let (_, advisory) = reply
+            .split_once("## Overlapping active work")
+            .unwrap_or_else(|| panic!("{reply}"));
+        for expected in ["cairn://p/prj/1", "web/math.ts", "web/future.ts"] {
+            assert!(advisory.contains(expected), "{reply}");
+        }
+        assert!(!advisory.contains("web/child.ts"), "{reply}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
 async fn named_files_rank_with_reasons_and_unusable_ones_are_named() {
     let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
         return;
