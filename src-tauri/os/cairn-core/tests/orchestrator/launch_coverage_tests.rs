@@ -1213,6 +1213,163 @@ async fn every_catalog_provider_launches_through_the_facet() {
     }
 }
 
+#[derive(Default)]
+struct AnsweringChat(Mutex<Vec<(String, String, Value)>>);
+
+impl Complete for AnsweringChat {
+    fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
+        let CompletionWire::Chat(endpoint) = &call.wire else {
+            panic!("expected a chat, got {}", call.wire.family());
+        };
+        self.0.lock().unwrap().push((
+            call.wire.backend_key().to_string(),
+            endpoint.chat_url.clone(),
+            call.body,
+        ));
+        Ok(CompletionReply::Chat(
+            serde_json::from_value(json!({
+                "choices": [{"message": {"role": "assistant", "content": "inference answer"},
+                             "finish_reason": "stop"}]
+            }))
+            .unwrap(),
+        ))
+    }
+}
+
+async fn say_to_thread(orch: &Orchestrator, job: &str, text: &'static str, settled: i64) {
+    let (sender, target) = (orch.clone(), job.to_string());
+    tokio::task::spawn_blocking(move || {
+        cairn_core::execution::jobs::continue_job_or_enqueue(
+            &sender,
+            &target,
+            Some(text),
+            None,
+            None,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let complete = orch
+            .db
+            .local
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM turns WHERE job_id = ?1 AND state = 'complete'",
+                (job.to_string(),),
+            )
+            .await
+            .unwrap();
+        if complete == Some(settled) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{text:?} never completed turn {settled}: {}",
+            stored_text(orch).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_created_on_an_inference_model_talks_to_its_deployment() {
+    let mut orch = seeded_orchestrator().await;
+    orch.turn_end_tails.set_inline(true);
+    let chat = Arc::new(AnsweringChat::default());
+    orch.models_runtime = ModelRuntime {
+        complete: chat.clone(),
+        ..orch.models_runtime.clone()
+    };
+    seed_inference(&orch).await;
+    let warm = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        cairn_core::internal::orchestrator::inference_route::ready_blocking(
+            &warm,
+            INFERENCE_MODEL,
+            VerbKind::Session,
+            "the ready card",
+            Some(Duration::from_secs(10)),
+            || false,
+            |_| {},
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let agents = orch.config_dir.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("thread.md"),
+        "---\nname: Thread\ndescription: Holds a topic\n---\nHold the topic.\n",
+    )
+    .unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let db = orch.db.local.clone();
+    db.execute_script(format!(
+        "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('chat-ws', 'Chat', 1, 1);
+         INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+           VALUES ('chat-project', 'chat-ws', 'Chat', 'CHAT', '{}', 1, 1);",
+        repo.path().display()
+    ))
+    .await
+    .unwrap();
+
+    let inference = cairn_core::internal::backends::inference::INFERENCE_BACKEND_KEY;
+    let thread = cairn_core::threads::crud::create_with_admission(
+        &orch,
+        &db,
+        cairn_core::models::CreateThread {
+            project_id: "chat-project".into(),
+            name: Some("local-model".into()),
+            jurisdiction: None,
+            definition: None,
+            model: Some(cairn_core::models::ModelSelection::new(
+                inference,
+                Model::new(INFERENCE_MODEL),
+            )),
+            parent_thread_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let job = cairn_core::threads::ensure_thread_session(&db, &thread.id)
+        .await
+        .unwrap();
+
+    say_to_thread(&orch, &job, "first question", 1).await;
+    say_to_thread(&orch, &job, "second question", 2).await;
+
+    let sent = chat.0.lock().unwrap().clone();
+    for question in ["first question", "second question"] {
+        assert!(
+            sent.iter()
+                .any(|(_, _, body)| body.to_string().contains(question)),
+            "{question:?} never reached the deployment"
+        );
+    }
+    for (backend, url, body) in &sent {
+        assert_eq!(
+            (backend.as_str(), url.as_str(), body["model"].as_str()),
+            (inference, INFERENCE_CHAT_URL, Some(INFERENCE_SERVED_NAME))
+        );
+    }
+    let sessions = db
+        .query_all(
+            "SELECT s.backend, j.model FROM sessions s JOIN jobs j ON j.id = s.job_id WHERE j.id = ?1",
+            (job,),
+            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions,
+        [(inference.to_string(), INFERENCE_MODEL.to_string())],
+        "the thread keeps one inference session"
+    );
+}
+
 fn one_shot_request(model: &str, output_schema: Option<Value>) -> CompletionRequest {
     CompletionRequest {
         system: None,
