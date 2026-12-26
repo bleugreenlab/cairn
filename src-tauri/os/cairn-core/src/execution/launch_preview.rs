@@ -279,7 +279,8 @@ pub(crate) fn ladder_session_offers(
     }))
 }
 
-fn admitted_offers<'a>(
+#[doc(hidden)]
+pub fn admitted_offers<'a>(
     models: impl Iterator<Item = &'a str>,
     admit: &impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ModelSelection> {
@@ -469,38 +470,4 @@ fn preview_with_jobs(
         }
     }
     Ok(previews)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn selection(backend: &str, model: &str) -> ModelSelection {
-        ModelSelection {
-            backend: backend.to_string(),
-            model: model.into(),
-        }
-    }
-
-    #[test]
-    fn offers_drop_what_the_door_refuses_and_repeat_nothing() {
-        let offered = admitted_offers(
-            [
-                "claude/sonnet",
-                "codex/gpt-5",
-                "claude/sonnet",
-                "ollama/gemma4:e4b",
-                "not a model ref",
-            ]
-            .into_iter(),
-            &|selection: &ModelSelection| selection.backend != "codex",
-        );
-        assert_eq!(
-            offered,
-            vec![
-                selection("claude", "sonnet"),
-                selection("ollama", "gemma4:e4b")
-            ]
-        );
-    }
 }

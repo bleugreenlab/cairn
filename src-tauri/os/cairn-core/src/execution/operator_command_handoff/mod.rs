@@ -1,3 +1,7 @@
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod detect;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod detect;
 
 use crate::agent_process::stream::TranscriptEvent;

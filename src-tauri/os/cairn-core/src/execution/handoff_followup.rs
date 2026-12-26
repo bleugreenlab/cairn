@@ -1373,3 +1373,14 @@ pub(crate) async fn settle_conn(
         }
     }
 }
+
+#[cfg(feature = "test-utils")]
+pub async fn settle_conn_for_test(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    job_id: &str,
+    run_id: &str,
+    head: Option<&str>,
+    gated: bool,
+) -> DbResult<MissingHandoff> {
+    settle_conn(conn, job_id, run_id, head, gated).await
+}

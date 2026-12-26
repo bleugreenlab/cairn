@@ -731,3 +731,12 @@ pub(crate) async fn record_remote_gate_decision(
         .await
         .map(|_| ())
 }
+
+#[cfg(feature = "test-utils")]
+pub async fn confirm_artifact_for_test(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<crate::models::Artifact, ConfirmError> {
+    confirm_artifact(orch, db, job_id, None, None).await
+}

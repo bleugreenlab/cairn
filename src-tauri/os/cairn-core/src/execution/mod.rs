@@ -62,6 +62,10 @@ pub mod recipe_resolution;
 pub mod repl;
 pub mod report_resolution;
 pub mod resolution_cleanups;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod review_rounds;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod review_rounds;
 #[doc(hidden)]
 pub mod review_verdict_delivery;

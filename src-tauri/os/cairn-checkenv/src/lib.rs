@@ -588,7 +588,7 @@ mod tests {
             "os/cairn-core/tests/execution/execution/checks/requests/planned/tests.rs",
             "os/cairn-checks/src/check_identity/base_relative_key_tests.rs",
             "os/cairn-checks/src/failure/host_ended_compile_specimens.rs",
-            "os/cairn-core/src/execution/impact_slice/tests.rs",
+            "os/cairn-core/tests/execution/execution/impact_slice/tests.rs",
             "os/cairn-core/src/execution/checks_status.rs",
             "os/cairn-core/tests/execution/execution/checks_turn_end/lifecycle_tests.rs",
             "os/cairn-core/src/execution/cache.rs",

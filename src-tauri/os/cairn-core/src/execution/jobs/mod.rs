@@ -21,6 +21,10 @@ use std::sync::Arc;
 
 mod admission_renewal;
 pub(crate) use admission_renewal::AdmissionRenewal;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod branch_posture;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod branch_posture;
 pub(crate) use branch_posture::{branch_posture, unstarted_node_refusal};
 #[doc(hidden)]

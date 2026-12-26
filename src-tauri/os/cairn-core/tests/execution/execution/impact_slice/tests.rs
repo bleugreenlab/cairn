@@ -99,10 +99,6 @@ async fn a_slice_uses_the_sealed_pin_and_attests_the_lane_path() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().join("tree");
     let files = materialize(repo.path(), &commit, &selector(&["input.txt"]), &root).unwrap();
-    let cleanup = LaneCleanup {
-        scratch: root.clone(),
-        group: std::sync::Mutex::new(None),
-    };
     let (_, mut item) = lane_with_env(vec![], vec![]);
     item.timeout_ms = 5_000;
     item.command = "test -f input.txt && test -f rust-toolchain.toml && bun --version".into();
@@ -112,7 +108,6 @@ async fn a_slice_uses_the_sealed_pin_and_attests_the_lane_path() {
         &item,
         vec![var("PATH", &path)],
         files,
-        &cleanup,
     )
     .await
     .unwrap();
@@ -128,7 +123,7 @@ async fn a_slice_uses_the_sealed_pin_and_attests_the_lane_path() {
         Some("1.4.4")
     );
 
-    use crate::execution::{checks, inputs, selection};
+    use cairn_core::execution::{inputs, selection};
     let configured = serde_yaml::from_str(
         "command: bun run check:migrations\nexecutor: {requiredToolchains: [bun]}",
     )
@@ -144,8 +139,11 @@ async fn a_slice_uses_the_sealed_pin_and_attests_the_lane_path() {
         .pop()
         .unwrap();
     let declared = provenance.verdict_environment_hash.unwrap();
-    let observed =
-        checks::observed_verdict_environment_hash(&plan, Some(declared.clone()), Some(identity));
+    let observed = cairn_checks::selection::observed_verdict_environment_hash(
+        &plan,
+        Some(declared.clone()),
+        Some(identity),
+    );
     assert_eq!(
         observed,
         Some(cairn_checkenv::verdict_environment_with_runtime(
@@ -213,7 +211,7 @@ fn a_selection_over_the_file_bound_is_a_declaration_to_fix() {
 
 #[test]
 fn an_unrunnable_tree_impact_declaration_is_a_per_check_config_error() {
-    let check = |yaml: &str| -> crate::config::project_settings::CheckCommand {
+    let check = |yaml: &str| -> cairn_core::config::project_settings::CheckCommand {
         serde_yaml::from_str(yaml).unwrap()
     };
     assert!(impact_tree_config_error(&check("command: x\ntree: impact\nimpact: [a]\n")).is_none());
@@ -276,14 +274,14 @@ fn lane_with_env(
         timeout_ms: 1,
         executor: None,
         verdict_platforms: Vec::new(),
-        resource_class: crate::config::project_settings::CheckResourceClass::Shared,
-        infra_scopes: crate::execution::cache::InfraScopes::head_only("job", "commit"),
+        resource_class: cairn_core::config::project_settings::CheckResourceClass::Shared,
+        infra_scopes: cairn_core::execution::cache::InfraScopes::head_only("job", "commit"),
         avoid_executor_ids: Vec::new(),
     };
     let batch = PlannedCheckBatchRequest {
         project_caches: None,
-        producer: crate::execution::checks::CheckProducer::new(
-            crate::execution::checks::CheckConsumer::Write,
+        producer: cairn_core::execution::checks::CheckProducer::new(
+            cairn_core::execution::checks::CheckConsumer::Write,
             "job",
         ),
         project_id: "project".into(),
@@ -299,11 +297,11 @@ fn lane_with_env(
             execution_seq: None,
             node_kind: None,
         },
-        priority: crate::fleet::CellPriority::WriteCheck,
+        priority: cairn_common::wire_vocabulary::CellPriority::WriteCheck,
         env: batch_env,
         items: vec![item.clone()],
         run_context: None,
-        mutation_policy: crate::fleet::MutationPolicy::AllowDelta,
+        mutation_policy: cairn_common::executor_protocol::MutationPolicy::AllowDelta,
         status_board: None,
         on_group_complete: None,
         seat: cairn_fleet::seat::CheckSeat::Ordinary,

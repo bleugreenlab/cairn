@@ -72,7 +72,8 @@ enum Reason {
 }
 
 #[derive(Debug)]
-pub(crate) struct LoadAdmission {
+#[doc(hidden)]
+pub struct LoadAdmission {
     reading: Option<CpuReading>,
     brake: Option<Brake>,
     reason: Reason,
@@ -116,8 +117,9 @@ impl LoadAdmission {
         (!matches!(self.reason, Reason::Admit | Reason::Unsupported)).then(|| self.to_string())
     }
 
-    #[cfg(test)]
-    pub(crate) fn measured_for_test(utilization: f64) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn measured_for_test(utilization: f64) -> Self {
         Self::evaluate(CpuReading::new(utilization, None), false, None, None)
     }
 }

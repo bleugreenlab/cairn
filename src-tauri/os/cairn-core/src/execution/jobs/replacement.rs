@@ -1096,7 +1096,8 @@ pub(crate) fn unproven_replacement_context(
     })
 }
 
-pub(crate) const UNPROVEN_COMPACT_REFUSAL: &str = "This conversation was rebuilt for a corrected message that no reply has confirmed yet, so it cannot be compacted. Send a message first; compact after the agent answers.";
+#[doc(hidden)]
+pub const UNPROVEN_COMPACT_REFUSAL: &str = "This conversation was rebuilt for a corrected message that no reply has confirmed yet, so it cannot be compacted. Send a message first; compact after the agent answers.";
 
 pub(crate) fn refuse_unproven_correction_context(
     db: &Arc<LocalDb>,

@@ -33,7 +33,8 @@ fn recovery_settles_at(started_unix: i64, now_unix: i64) -> i64 {
     (started_unix + terminal_owner_recovery_duration().as_secs() as i64).max(now_unix)
 }
 
-fn owner_recovery_window_elapsed(started: Instant, now: Instant) -> bool {
+#[doc(hidden)]
+pub fn owner_recovery_window_elapsed(started: Instant, now: Instant) -> bool {
     now.duration_since(started) >= terminal_owner_recovery_duration()
 }
 
@@ -41,22 +42,4 @@ pub fn terminal_owner_recovery_window_elapsed() -> bool {
     TERMINAL_OWNER_RECOVERY_STARTED
         .get()
         .is_some_and(|started| owner_recovery_window_elapsed(*started, Instant::now()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn owner_recovery_window_uses_startup_not_terminal_exit_time() {
-        let started = Instant::now();
-        assert!(!owner_recovery_window_elapsed(
-            started,
-            started + Duration::from_secs(599)
-        ));
-        assert!(owner_recovery_window_elapsed(
-            started,
-            started + Duration::from_secs(600)
-        ));
-    }
 }

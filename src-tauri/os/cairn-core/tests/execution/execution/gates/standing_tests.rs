@@ -2,14 +2,15 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::cancellation::{cancel, Actor};
-use super::census::{
+use crate::execution::gates::env;
+use cairn_core::execution::gates::cancellation::{cancel_for_test as cancel, Actor};
+use cairn_core::execution::gates::census::{
     gated_executions_for_issues_conn, gated_executions_for_project_conn, oracle,
     IssueGatedExecutions,
 };
-use super::sweep::testing::{env, execution, file, now, Env};
-use super::sweep::{release, sweep_at, ReleaseCause};
-use crate::transitions::Resolution;
+use cairn_core::execution::gates::sweep::testing::{execution, file, now, Env};
+use cairn_core::execution::gates::sweep::{release, sweep_at, ReleaseCause};
+use cairn_core::transitions::Resolution;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 fn issue_ids() -> Vec<String> {
@@ -75,7 +76,7 @@ fn merged_after(number: i32) -> Value {
 }
 
 async fn resolve(env: &Env, number: i32, resolution: Resolution) -> Result<(), String> {
-    crate::issues::crud::resolve(
+    cairn_core::issues::crud::resolve(
         &env.db,
         &*env.orch.services.clock,
         &format!("i{number}"),
@@ -88,7 +89,7 @@ async fn resolve(env: &Env, number: i32, resolution: Resolution) -> Result<(), S
 }
 
 async fn reopen(env: &Env, number: i32) -> Result<(), String> {
-    crate::issues::crud::unresolve(&env.db, &*env.orch.services.clock, &format!("i{number}"))
+    cairn_core::issues::crud::unresolve(&env.db, &*env.orch.services.clock, &format!("i{number}"))
         .await
         .map_err(|error| error.to_string())
 }
@@ -144,7 +145,7 @@ async fn replace(env: &Env, number: i32, keep_first: bool) -> Result<(), String>
         .await
         .unwrap();
     let gates: Vec<String> = first.into_iter().filter(|_| keep_first).collect();
-    super::authoring::replace_gates(&env.orch, &id, &gates, "execution")
+    cairn_core::execution::gates::authoring::replace_gates(&env.orch, &id, &gates, "execution")
         .await
         .map(|_| ())
 }
@@ -318,7 +319,7 @@ async fn a_rolled_back_write_stores_and_announces_nothing() {
 }
 
 const MIGRATION: &str =
-    include_str!("../../../../../turso_migrations/0520_execution_gate_standing.sql");
+    include_str!("../../../../../../turso_migrations/0520_execution_gate_standing.sql");
 
 fn backfill_statements() -> Vec<String> {
     let code = MIGRATION
@@ -384,7 +385,7 @@ async fn the_backfill_stores_what_the_census_derives() {
         gates.push_str(&format!(
             "INSERT INTO execution_gates(id, execution_id, seq, predicate_json, created_at)
                VALUES('g{n}', '{execution}', 0, '{}', 1);",
-            super::census::test_support::CHECK_GATE
+            cairn_core::execution::gates::census::test_support::CHECK_GATE
         ));
     }
     db.execute_script(&gates).await.unwrap();

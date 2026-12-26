@@ -13,7 +13,8 @@ use crate::models::decision::{Decision, DecisionAnswer};
 use crate::orchestrator::{DecideRequest, DecisionFailure, Orchestrator};
 
 // WHY: Calibration is valid only for the model used to fit it.
-pub(crate) fn fast_zdr_request(
+#[doc(hidden)]
+pub fn fast_zdr_request(
     input: String,
     questions: Vec<crate::models::decision::DecisionQuestion>,
 ) -> DecideRequest {

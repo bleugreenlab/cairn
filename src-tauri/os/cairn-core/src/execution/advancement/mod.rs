@@ -3,6 +3,10 @@ use crate::orchestrator::Orchestrator;
 
 mod actions;
 mod recompute;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod turnless_calls;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod turnless_calls;
 pub use actions::{
     advance_execution_with_actions, block_job, mark_job_failed, rearm_failed_pr_actions,

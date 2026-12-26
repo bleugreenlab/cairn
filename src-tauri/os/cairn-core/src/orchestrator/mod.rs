@@ -68,6 +68,10 @@ pub mod inference_route;
 pub mod inference_run;
 pub mod inference_verify;
 pub mod inference_wording;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod integrity_sweep;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod integrity_sweep;
 pub mod landing;
 pub mod lifecycle;
@@ -75,6 +79,10 @@ mod maintenance;
 pub mod model_defaults;
 pub mod model_selection;
 pub mod models;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod models_aliases;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod models_aliases;
 mod object_plane;
 pub mod owned_workspace_settings;
@@ -88,6 +96,10 @@ pub mod served_api;
 pub mod session;
 pub(crate) mod settings;
 mod sign_in_notices;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod weight_peers;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod weight_peers;
 pub use sign_in_notices::time_left as sign_in_time_left;
 pub mod host_network;

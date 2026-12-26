@@ -250,7 +250,8 @@ pub async fn was_cancelled(db: &LocalDb, id: &str) -> bool {
     wait_row_state(db, id).await.as_deref() == Some("cancelled")
 }
 
-pub(crate) async fn still_pending(db: &LocalDb, id: &str) -> bool {
+#[doc(hidden)]
+pub async fn still_pending(db: &LocalDb, id: &str) -> bool {
     wait_row_state(db, id)
         .await
         .is_none_or(|state| state == "pending")
@@ -4279,8 +4280,7 @@ pub mod testing {
         (orch, record, emitter)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn supersede_test_batch(orch: &Orchestrator, record: &Record) {
+    pub async fn supersede_test_batch(orch: &Orchestrator, record: &Record) {
         supersede_abandoned(orch, &orch.db.local, record)
             .await
             .unwrap();
@@ -4718,4 +4718,14 @@ pub mod testing {
         reconcile(orch).await;
         assert_eq!(wait_state(orch).await, "pending");
     }
+}
+
+#[cfg(feature = "test-utils")]
+pub fn steer_gate_feedback_for_test(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+    message: &crate::messages::delivery::MessageRef,
+) -> Result<Option<(Vec<String>, Record)>, String> {
+    steer_gate_feedback(orch, db, job_id, message)
 }

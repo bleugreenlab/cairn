@@ -9,6 +9,10 @@ pub mod repair;
 pub(crate) mod repair;
 pub mod request_branch;
 pub mod store_merge;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod structural_merge;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod structural_merge;
 pub mod transaction;
 
@@ -37,7 +41,8 @@ pub struct MergeRules {
 }
 
 impl MergeRules {
-    pub(crate) fn from_settings(settings: &LandingSettings) -> Self {
+    #[doc(hidden)]
+    pub fn from_settings(settings: &LandingSettings) -> Self {
         let rules = settings
             .merge
             .iter()
@@ -56,11 +61,13 @@ impl MergeRules {
             .find(|rule| rule.globs.iter().any(|glob| glob.is_match(path)))
     }
 
-    pub(crate) fn kind_for(&self, path: &str) -> Option<LandingMergeKind> {
+    #[doc(hidden)]
+    pub fn kind_for(&self, path: &str) -> Option<LandingMergeKind> {
         self.rule_for(path).and_then(|rule| rule.kind)
     }
 
-    pub(crate) fn merge(&self, path: &str, base: &str, ours: &str, theirs: &str) -> Option<String> {
+    #[doc(hidden)]
+    pub fn merge(&self, path: &str, base: &str, ours: &str, theirs: &str) -> Option<String> {
         let rule = self.rule_for(path)?;
         match rule.kind? {
             LandingMergeKind::OrderedSet if path.ends_with(".rs") => {
@@ -118,12 +125,14 @@ fn compile_globs(patterns: &[String], what: &str) -> Vec<GlobMatcher> {
 }
 
 #[derive(Default)]
-pub(crate) struct RegenerateRules {
+#[doc(hidden)]
+pub struct RegenerateRules {
     rules: Vec<(Vec<GlobMatcher>, LandingRegenerateRule)>,
 }
 
 impl RegenerateRules {
-    pub(crate) fn from_settings(settings: &LandingSettings) -> Self {
+    #[doc(hidden)]
+    pub fn from_settings(settings: &LandingSettings) -> Self {
         Self {
             rules: settings
                 .regenerate
@@ -143,11 +152,13 @@ impl RegenerateRules {
             .position(|(globs, _)| globs.iter().any(|glob| glob.is_match(path)))
     }
 
-    pub(crate) fn covers(&self, path: &str) -> bool {
+    #[doc(hidden)]
+    pub fn covers(&self, path: &str) -> bool {
         self.rule_index(path).is_some()
     }
 
-    pub(crate) fn group<'p>(
+    #[doc(hidden)]
+    pub fn group<'p>(
         &self,
         paths: impl IntoIterator<Item = &'p str>,
     ) -> Option<Vec<(&LandingRegenerateRule, Vec<String>)>> {
@@ -278,97 +289,4 @@ pub fn identifier_rules(
         )
     });
     Ok(rules)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::project_settings::LandingMergeRule;
-
-    #[test]
-    fn regenerate_rules_group_paths_by_their_first_rule_and_refuse_strays() {
-        let rule = |paths: &[&str], command: &str| LandingRegenerateRule {
-            paths: paths.iter().map(|path| path.to_string()).collect(),
-            regenerate: command.into(),
-            check: format!("{command} --check"),
-            executor: None,
-            timeout: None,
-            lane: None,
-        };
-        let rules = RegenerateRules::from_settings(&LandingSettings {
-            regenerate: vec![
-                rule(&["packages/ui/src/uri-wasm/**"], "wasm"),
-                rule(&["packages/**", "Cargo.lock"], "other"),
-            ],
-            ..LandingSettings::default()
-        });
-        let grouped = rules
-            .group([
-                "packages/ui/src/uri-wasm/build.json",
-                "Cargo.lock",
-                "packages/ui/src/uri-wasm/cairn_uri_bg.wasm",
-            ])
-            .unwrap();
-        assert_eq!(grouped.len(), 2);
-        assert_eq!(grouped[0].0.regenerate, "wasm");
-        assert_eq!(
-            grouped[0].1,
-            [
-                "packages/ui/src/uri-wasm/build.json",
-                "packages/ui/src/uri-wasm/cairn_uri_bg.wasm"
-            ]
-        );
-        assert_eq!(grouped[1].1, ["Cargo.lock"]);
-        assert!(rules.group(["Cargo.lock", "src/lib.rs"]).is_none());
-        assert!(!rules.covers("lockfile/Cargo.lock"), "globs are anchored");
-    }
-
-    #[test]
-    fn the_first_declared_rule_naming_a_path_decides_it() {
-        let rules = MergeRules::from_settings(&LandingSettings {
-            merge: vec![
-                LandingMergeRule {
-                    paths: vec!["src/registry.rs".into(), "src/**/mod.rs".into()],
-                    kind: "ordered-set".into(),
-                    anchor: None,
-                },
-                LandingMergeRule {
-                    paths: vec!["src/*.rs".into()],
-                    kind: "from-the-future".into(),
-                    anchor: None,
-                },
-            ],
-            ..LandingSettings::default()
-        });
-        assert_eq!(
-            rules.kind_for("src/registry.rs"),
-            Some(LandingMergeKind::OrderedSet)
-        );
-        assert_eq!(
-            rules.kind_for("src/a/b/mod.rs"),
-            Some(LandingMergeKind::OrderedSet)
-        );
-        assert_eq!(rules.kind_for("src/other.rs"), None, "unknown kind");
-        assert_eq!(
-            rules.kind_for("src/a/other.rs"),
-            None,
-            "`*` stays in a segment"
-        );
-    }
-
-    #[test]
-    fn a_version_paragraphs_rule_without_an_anchor_keeps_the_line_merge() {
-        let rules = MergeRules::from_settings(&LandingSettings {
-            merge: vec![LandingMergeRule {
-                paths: vec!["src/protocol.rs".into()],
-                kind: "version-paragraphs".into(),
-                anchor: None,
-            }],
-            ..LandingSettings::default()
-        });
-        let base = "/// Version 1 a.\npub const V: u32 = 1;\n";
-        let ours = "/// Version 1 a.\n///\n/// Version NEXT b.\npub const V: u32 = 1;\n";
-        let theirs = "/// Version 1 a.\n///\n/// Version 2 c.\npub const V: u32 = 1;\n";
-        assert_eq!(rules.merge("src/protocol.rs", base, ours, theirs), None);
-    }
 }

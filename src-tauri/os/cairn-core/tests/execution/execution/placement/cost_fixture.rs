@@ -1,7 +1,7 @@
-use super::context::{hash, ContextSnapshot, ContextTenet};
-use super::scorer::{combine, question, IssueText};
-use crate::judgment::token_forecast::{answerer::fast_zdr_request, question as forecast};
-use crate::orchestrator::DecideRequest;
+use cairn_core::execution::placement::context::{hash, ContextSnapshot, ContextTenet};
+use cairn_core::execution::placement::scorer::{combine, question, IssueText};
+use cairn_core::internal::orchestrator::DecideRequest;
+use cairn_core::judgment::token_forecast::{answerer::fast_zdr_request, question as forecast};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;

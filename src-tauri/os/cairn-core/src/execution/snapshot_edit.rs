@@ -448,7 +448,8 @@ impl AgentEdit {
     }
 }
 
-fn changed_keys(before: Option<&AgentSnapshot>, after: &AgentSnapshot) -> Vec<String> {
+#[doc(hidden)]
+pub fn changed_keys(before: Option<&AgentSnapshot>, after: &AgentSnapshot) -> Vec<String> {
     let object = |agent: Option<&AgentSnapshot>| {
         agent
             .and_then(|agent| serde_json::to_value(agent).ok())
@@ -553,33 +554,4 @@ async fn load_agent_job_sessions(
     })
     .await
     .map_err(|e| e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn account_patch_preserves_latest_prompt_and_previous_overrides() {
-        let latest: AgentSnapshot = serde_json::from_value(serde_json::json!({
-            "id": "thread", "name": "Thread", "description": "", "prompt": "Latest definition",
-            "editedKeys": ["selection"]
-        }))
-        .unwrap();
-        let patch = serde_json::json!({
-            "providerAccount": {"account": "work"},
-            "editedKeys": ["prompt"], "editedAt": 42
-        });
-        let mut after =
-            crate::models::merge_agent_patch(Some(&latest), patch.as_object().unwrap()).unwrap();
-        let changed = changed_keys(Some(&latest), &after);
-        assert_eq!(changed, vec!["providerAccount"]);
-        after.edited_keys.extend(changed);
-        assert_eq!(after.prompt, "Latest definition");
-        assert_eq!(
-            after.edited_keys,
-            ["providerAccount".to_string(), "selection".to_string()].into()
-        );
-        assert!(changed_keys(Some(&after), &after).is_empty());
-    }
 }

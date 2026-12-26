@@ -37,7 +37,8 @@ pub fn decision_segment_cache(home: &std::path::Path) -> SegmentIds {
 
 // WHY: A cold local model must load before it can answer, so this is far above a warm
 // decision's sub-second time.
-const DECISION_TIMEOUT: Duration = Duration::from_secs(30);
+#[doc(hidden)]
+pub const DECISION_TIMEOUT: Duration = Duration::from_secs(30);
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1486,6 +1487,11 @@ impl DecisionAccounting {
             notified.await;
         }
     }
+    #[cfg(feature = "test-utils")]
+    pub fn worker_for_test(&self) -> AccountingWorker {
+        self.worker()
+    }
+
     fn worker(&self) -> AccountingWorker {
         self.0
             .active
@@ -1493,7 +1499,8 @@ impl DecisionAccounting {
         AccountingWorker(self.clone())
     }
 }
-struct AccountingWorker(DecisionAccounting);
+#[doc(hidden)]
+pub struct AccountingWorker(DecisionAccounting);
 impl Drop for AccountingWorker {
     fn drop(&mut self) {
         self.0
@@ -1561,10 +1568,11 @@ impl Drop for DecisionPermit {
         BOUNDED_REQUESTS.1.notify_one();
     }
 }
-struct BudgetedComplete<'a> {
-    inner: &'a dyn cairn_models::interface::complete::Complete,
-    budget: &'a DecisionBudget,
-    probe: bool,
+#[doc(hidden)]
+pub struct BudgetedComplete<'a> {
+    pub inner: &'a dyn cairn_models::interface::complete::Complete,
+    pub budget: &'a DecisionBudget,
+    pub probe: bool,
 }
 impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
     fn complete(
@@ -1708,125 +1716,5 @@ impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
             zero_data_retention: self.budget.zero_data_retention.clone(),
         };
         result
-    }
-}
-
-#[cfg(test)]
-mod bounded_tests {
-    use super::*;
-    use cairn_models::interface::complete::{
-        Complete, CompletionCall, CompletionError, CompletionReply, CompletionWire, Delivery,
-    };
-    use cairn_models::wire::decisions::http::DecisionsEndpoint;
-    use serde_json::json;
-
-    struct Transport {
-        observed: Mutex<Vec<Duration>>,
-        delay: Duration,
-    }
-    impl Complete for Transport {
-        fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
-            let Delivery::Whole { timeout } = call.delivery else {
-                panic!("whole request")
-            };
-            self.observed.lock().unwrap().push(timeout);
-            std::thread::sleep(self.delay);
-            Ok(CompletionReply::Decisions(serde_json::from_value(json!({
-                "model":"fixture", "answers":[], "usage":{"input_tokens":17,"output_tokens":0,"total_tokens":17}
-            })).unwrap()))
-        }
-    }
-    fn endpoint() -> DecisionsEndpoint {
-        DecisionsEndpoint {
-            provider_name: "fixture".into(),
-            backend_key: "fixture".into(),
-            url: "http://fixture.invalid".into(),
-            withdrawal: None,
-            headers: vec![],
-            context_limits: None,
-            connect_timeout: None,
-            extras: Default::default(),
-        }
-    }
-    #[test]
-    fn expired_budget_never_starts_a_request() {
-        let transport = Transport {
-            observed: Mutex::new(vec![]),
-            delay: Duration::ZERO,
-        };
-        let budget = DecisionBudget::new(
-            Instant::now() - Duration::from_secs(1),
-            "pairwise",
-            Default::default(),
-        );
-        let complete = BudgetedComplete {
-            inner: &transport,
-            budget: &budget,
-            probe: false,
-        };
-        assert!(matches!(
-            complete.complete(CompletionCall::whole(
-                CompletionWire::Decisions(&endpoint()),
-                json!({}),
-                DECISION_TIMEOUT
-            )),
-            Err(CompletionError::Timeout)
-        ));
-        assert!(transport.observed.lock().unwrap().is_empty());
-        assert!(budget.accounting.snapshot().is_empty());
-    }
-    #[tokio::test]
-    async fn late_reply_is_counted_after_caller_returns_and_no_next_request_starts() {
-        let accounting = DecisionAccounting::default();
-        let worker = accounting.worker();
-        let observed = std::sync::Arc::new(Transport {
-            observed: Mutex::new(vec![]),
-            delay: Duration::from_millis(30),
-        });
-        let transport = observed.clone();
-        let budget = DecisionBudget::new(
-            Instant::now() + Duration::from_millis(15),
-            "pairwise",
-            accounting.clone(),
-        );
-        let (sent, started) = tokio::sync::oneshot::channel();
-        let handle = tokio::task::spawn_blocking(move || {
-            let _worker = worker;
-            let complete = BudgetedComplete {
-                inner: transport.as_ref(),
-                budget: &budget,
-                probe: false,
-            };
-            sent.send(()).unwrap();
-            complete
-                .complete(CompletionCall::whole(
-                    CompletionWire::Decisions(&endpoint()),
-                    json!({"model":"fixture"}),
-                    DECISION_TIMEOUT,
-                ))
-                .unwrap();
-            assert!(complete
-                .complete(CompletionCall::whole(
-                    CompletionWire::Decisions(&endpoint()),
-                    json!({}),
-                    DECISION_TIMEOUT
-                ))
-                .is_err());
-        });
-        started.await.unwrap();
-        assert!(!accounting.is_settled());
-        drop(handle);
-        accounting.wait_settled().await;
-        let records = accounting.snapshot();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].input_tokens, Some(17));
-        assert_eq!(
-            records[0].cached_input_tokens, None,
-            "the fixture reports none"
-        );
-        assert_eq!(records[0].output_tokens, Some(0));
-        assert!(records[0].late);
-        assert!(records[0].response.is_some());
-        assert!(observed.observed.lock().unwrap()[0] <= Duration::from_millis(15));
     }
 }

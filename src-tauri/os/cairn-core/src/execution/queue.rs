@@ -2939,10 +2939,11 @@ pub(crate) async fn placement_job_snapshot(
     placement_snapshot_locked(orch, owner).await.map(Some)
 }
 
-pub(crate) const PLACEMENT_OWNER_EXISTS_SQL: &str =
-    "SELECT 1 FROM run_queue WHERE owner_key=?1 LIMIT 1";
+#[doc(hidden)]
+pub const PLACEMENT_OWNER_EXISTS_SQL: &str = "SELECT 1 FROM run_queue WHERE owner_key=?1 LIMIT 1";
 
-pub(crate) const PLACEMENT_CONTEXT_OWNERS_SQL: &str =
+#[doc(hidden)]
+pub const PLACEMENT_CONTEXT_OWNERS_SQL: &str =
     "SELECT q.owner_key,q.execution_id FROM run_queue q INDEXED BY idx_run_queue_owner
      WHERE q.owner_key>'' AND q.parked_at IS NULL AND NOT EXISTS
        (SELECT 1 FROM queue_position_locks l WHERE l.execution_id=q.execution_id AND l.membership_id=q.membership_id)";
@@ -3688,4 +3689,13 @@ pub mod testing {
         assert_eq!(stored(db, execution).await, expected, "stored after {step}");
         assert_job_facts(db, execution, step).await;
     }
+}
+
+#[cfg(feature = "test-utils")]
+pub async fn placement_job_snapshot_for_test(
+    orch: &Orchestrator,
+    owner: &super::placement::projection::Owner,
+    lease: &super::placement::store::Lease,
+) -> Result<Option<PlacementSnapshot>, String> {
+    placement_job_snapshot(orch, owner, lease).await
 }

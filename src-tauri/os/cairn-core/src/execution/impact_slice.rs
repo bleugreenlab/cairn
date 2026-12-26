@@ -16,7 +16,8 @@ use super::wire::CheckResourceIdentityInput;
 use crate::config::project_settings::CheckTree;
 use crate::runs::batches::checks::CheckExecResult;
 
-pub(crate) const MAX_SLICE_FILES: usize = 5_000;
+#[doc(hidden)]
+pub const MAX_SLICE_FILES: usize = 5_000;
 pub(crate) const MAX_SLICE_BYTES: u64 = 64 * 1024 * 1024;
 const RUNNER_LANES: usize = 4;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -48,7 +49,8 @@ pub(crate) fn runner_globs(item: &PlannedCheckBatchItem) -> Option<Vec<String>> 
     check.impact.clone()
 }
 
-fn selector_admits_runner(selector: Option<&ExecutorSelector>) -> bool {
+#[doc(hidden)]
+pub fn selector_admits_runner(selector: Option<&ExecutorSelector>) -> bool {
     let Some(selector) = selector else {
         return true;
     };
@@ -164,7 +166,8 @@ fn slices_root() -> PathBuf {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SliceError {
+#[doc(hidden)]
+pub enum SliceError {
     TooLarge(String),
     Read(String),
 }
@@ -505,5 +508,36 @@ fn runner_account(
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "test-utils")]
+pub fn materialize_for_test(
+    repository: &Path,
+    commit: &str,
+    selector: &InputSelector,
+    root: &Path,
+) -> Result<usize, SliceError> {
+    materialize(repository, commit, selector, root)
+}
+
+#[cfg(feature = "test-utils")]
+pub fn lane_env_for_test(
+    batch: &PlannedCheckBatchRequest,
+    item: &PlannedCheckBatchItem,
+    scratch: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    lane_env(batch, item, scratch)
+}
+
+#[cfg(feature = "test-utils")]
+pub async fn spawn_for_test(
+    root: &Path,
+    scratch: &Path,
+    item: &PlannedCheckBatchItem,
+    env: Vec<(String, String)>,
+    files: usize,
+) -> Result<CheckExecResult, CheckExecutionFailure> {
+    let cleanup = LaneCleanup {
+        scratch: root.to_path_buf(),
+        group: Default::default(),
+    };
+    spawn(root, scratch, item, env, files, &cleanup).await
+}

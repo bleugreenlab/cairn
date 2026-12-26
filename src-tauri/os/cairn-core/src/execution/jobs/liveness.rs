@@ -180,8 +180,9 @@ impl WorkObserver {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_processes(mut self, processes: Arc<ProcessState>) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn with_processes(mut self, processes: Arc<ProcessState>) -> Self {
         self.processes = Some(processes);
         self
     }
@@ -277,8 +278,9 @@ impl WorkObserver {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn launching<'a>(jobs: impl IntoIterator<Item = &'a str>) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn launching<'a>(jobs: impl IntoIterator<Item = &'a str>) -> Self {
         Self {
             claimed_jobs: Arc::new(jobs.into_iter().map(str::to_string).collect()),
             ..Self::nothing()
