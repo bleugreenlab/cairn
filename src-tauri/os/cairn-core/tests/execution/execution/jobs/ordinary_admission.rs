@@ -98,7 +98,7 @@ mod drift_tests {
     }
 }
 
-mod tests {
+pub(super) mod tests {
     use super::apply_prepared_identity_metadata;
     use cairn_core::internal::agent_process::process::ProcessAdmissionClaim;
 
@@ -316,6 +316,331 @@ mod tests {
         fn supports_warm_processes(&self) -> bool {
             true
         }
+    }
+
+    use cairn_models::interface::session::InputAuthor;
+
+    #[derive(Default)]
+    struct RecordingOpening(Arc<Mutex<Option<(InputAuthor, String)>>>);
+
+    impl AgentBackend for RecordingOpening {
+        fn name(&self) -> &str {
+            "Recording opening"
+        }
+        fn is_available(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
+            Ok(Vec::new())
+        }
+        fn serves(
+            &self,
+            _: &Orchestrator,
+            _: Option<&str>,
+        ) -> Vec<cairn_models::types::catalog::ServedVerb> {
+            Vec::new()
+        }
+        fn supports_resume(&self) -> bool {
+            true
+        }
+        fn supports_warm_processes(&self) -> bool {
+            true
+        }
+        fn start_session(
+            &self,
+            config: SessionConfig,
+            orch: &Orchestrator,
+            admitted: cairn_core::internal::backends::Admitted,
+        ) -> Result<(), String> {
+            let opening = (
+                config.opening_author,
+                config
+                    .opening_author
+                    .labelled(&config.message_content)
+                    .text
+                    .clone(),
+            );
+            assert!(self.0.lock().unwrap().replace(opening).is_none());
+            CountingBackend(Arc::default()).start_session(config, orch, admitted)
+        }
+    }
+
+    fn issue_creation_pair(remote: bool) -> (String, String) {
+        use cairn_common::identity::*;
+        use cairn_common::requests::DESKTOP_OPERATOR_CREDENTIAL_REF;
+        use cairn_core_base::issues::authorship::{encode_issue_authorship, IssueAuthorship};
+
+        let principal = PrincipalRef::Machine {
+            device_id: "device".into(),
+        };
+        let (transport, address, verification) = if remote {
+            (
+                AppearanceTransport::RemoteClient,
+                Address::Device {
+                    enrollment_id: "enrolled-device".into(),
+                },
+                VerificationRecord::enrolled_device_credential(
+                    "enrolled-device".into(),
+                    "1".into(),
+                    CredentialRef::new("remote-client:enrolled-device").unwrap(),
+                    KeyBackingEvidence::new(KeyBacking::OsBacked, KeyBacking::OsBacked),
+                    1,
+                )
+                .unwrap(),
+            )
+        } else {
+            (
+                AppearanceTransport::AuthenticatedDesktop,
+                Address::Desktop {
+                    device_id: "device".into(),
+                },
+                VerificationRecord::new(
+                    VerificationMethod::DesktopCredential,
+                    VerificationStatus::Verified,
+                    None,
+                    None,
+                    None,
+                    Some(CredentialRef::new(DESKTOP_OPERATOR_CREDENTIAL_REF).unwrap()),
+                    VerificationStrength::new("local_shared_secret").unwrap(),
+                    1,
+                    Vec::new(),
+                )
+                .unwrap(),
+            )
+        };
+        let evidence = AppearanceEvidence::new(transport, address, verification, 1, None).unwrap();
+        let appearance =
+            AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap();
+        encode_issue_authorship(&IssueAuthorship::new(principal, appearance).unwrap()).unwrap()
+    }
+
+    fn peer_creation_pair(node: &str) -> (String, String) {
+        use cairn_common::identity::*;
+        use cairn_core_base::issues::authorship::{encode_issue_authorship, IssueAuthorship};
+
+        let principal = PrincipalRef::Agent {
+            node: node.into(),
+            run_id: Some("peer-run".into()),
+        };
+        let verification = VerificationRecord::new(
+            VerificationMethod::NodeSession,
+            VerificationStatus::Verified,
+            None,
+            None,
+            Some("session".into()),
+            None,
+            VerificationStrength::new("session-bound").unwrap(),
+            1,
+            Vec::new(),
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::ResourcePatch,
+            Address::Resource { node: node.into() },
+            verification,
+            1,
+            None,
+        )
+        .unwrap();
+        let appearance =
+            AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap();
+        encode_issue_authorship(&IssueAuthorship::new(principal, appearance).unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leased_issue_launch_keeps_the_composed_opening_author_after_reload() {
+        use cairn_core::execution::jobs::lifecycle::compose_launch_inputs;
+        use cairn_core_base::storage::{
+            get_prepared_ordinary_launch, persist_prepared_ordinary_launch, LaunchOrigin,
+        };
+        use cairn_models::interface::session::RELAYED_LABEL;
+
+        let (desktop, desktop_appearance) = issue_creation_pair(false);
+        let (remote, remote_appearance) = issue_creation_pair(true);
+        let (cairn, cairn_appearance) =
+            cairn_core_base::issues::authorship::encode_issue_authorship(
+                &cairn_core_base::issues::authorship::installation_machine_authorship("device", 1)
+                    .unwrap(),
+            )
+            .unwrap();
+        let (agent, agent_appearance) = peer_creation_pair("cairn://p/p/1/1/builder");
+        let (thread, thread_appearance) = peer_creation_pair("cairn://p/p/identity");
+        let (service, service_appearance) =
+            peer_creation_pair("cairn://p/p/identity/services/monitor");
+        let cases = [
+            (
+                "desktop",
+                Some(desktop.as_str()),
+                Some(desktop_appearance.as_str()),
+                1_i64,
+                InputAuthor::Operator,
+            ),
+            (
+                "desktop-with-plan",
+                Some(desktop.as_str()),
+                Some(desktop_appearance.as_str()),
+                1,
+                InputAuthor::Cairn,
+            ),
+            (
+                "remote",
+                Some(remote.as_str()),
+                Some(remote_appearance.as_str()),
+                1,
+                InputAuthor::Operator,
+            ),
+            (
+                "historical",
+                Some(desktop.as_str()),
+                Some(desktop_appearance.as_str()),
+                0,
+                InputAuthor::Cairn,
+            ),
+            (
+                "installation",
+                Some(cairn.as_str()),
+                Some(cairn_appearance.as_str()),
+                1,
+                InputAuthor::Cairn,
+            ),
+            (
+                "agent",
+                Some(agent.as_str()),
+                Some(agent_appearance.as_str()),
+                0,
+                InputAuthor::Cairn,
+            ),
+            (
+                "thread",
+                Some(thread.as_str()),
+                Some(thread_appearance.as_str()),
+                0,
+                InputAuthor::Cairn,
+            ),
+            (
+                "service",
+                Some(service.as_str()),
+                Some(service_appearance.as_str()),
+                0,
+                InputAuthor::Cairn,
+            ),
+            ("missing", None, None, 1, InputAuthor::Cairn),
+            (
+                "malformed",
+                Some("{}"),
+                Some(desktop_appearance.as_str()),
+                1,
+                InputAuthor::Cairn,
+            ),
+        ];
+        const BODY: &str = "Repair the export's missing footer.";
+        for (case, principal, appearance, opening, expected) in cases {
+            let (orch, request, mut snapshot) = lifecycle_fixture_with_issue(
+                &format!("ordinary-issue-opening-{case}.db"),
+                None,
+                Some(cairn_core::internal::orchestrator::provider_test_key_store()),
+                TestServicesBuilder::new(),
+                ("Export footer", Some(BODY), principal, appearance, opening),
+            )
+            .await;
+            seed_builder_execution_snapshot(&orch).await;
+            orch.db.local.execute_script(
+                r#"UPDATE executions SET snapshot=json_insert(snapshot,
+                    '$.recipe.nodes[#]', json('{"id":"trigger","nodeType":"trigger","name":"Issue","position":{"x":0.0,"y":0.0}}'),
+                    '$.recipe.edges[#]', json('{"id":"assignment","edgeType":"context","sourceNodeId":"trigger","sourceHandle":"context-out","targetNodeId":"builder","targetHandle":"context-in"}'))
+                   WHERE id='e';
+                   UPDATE turns SET start_reason='initial' WHERE id='t';"#,
+            ).await.unwrap();
+            if case == "desktop-with-plan" {
+                orch.db.local.execute_script(
+                    r#"UPDATE executions SET snapshot=json_insert(snapshot,
+                        '$.recipe.nodes[#]', json('{"id":"planner","nodeType":"agent","name":"Planner","position":{"x":0.0,"y":1.0}}'),
+                        '$.recipe.edges[#]', json('{"id":"plan-input","edgeType":"context","sourceNodeId":"planner","sourceHandle":"plan","targetNodeId":"builder","targetHandle":"context-in"}'))
+                       WHERE id='e';
+                       INSERT INTO jobs(id, execution_id, recipe_node_id, project_id, issue_id, status, uri_segment, node_name, created_at, updated_at)
+                         VALUES('jp','e','planner','p','i','complete','planner','Planner',1,1);
+                       INSERT INTO artifacts(id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
+                         VALUES('a-plan','jp','plan',1,'{"content":"Inspect the generated footer first."}',1,'plan',1,1);"#,
+                ).await.unwrap();
+            }
+            let (prompt, _, _, initial_input_is_operator) =
+                compose_launch_inputs(orch.db.local.clone(), "j".into(), None)
+                    .await
+                    .unwrap();
+            snapshot.prompt = prompt;
+            snapshot.initial_input_is_operator = initial_input_is_operator;
+            snapshot.reason = cairn_core::models::TurnStartReason::Initial;
+            snapshot.origin = LaunchOrigin::Operator;
+            persist_prepared_ordinary_launch(&orch.db.local, snapshot)
+                .await
+                .unwrap();
+            let reloaded = get_prepared_ordinary_launch(&orch.db.local, "req")
+                .await
+                .unwrap()
+                .unwrap();
+
+            let recording = RecordingOpening::default();
+            let capture = recording.0.clone();
+            let _backend =
+                cairn_core::internal::orchestrator::session::install_orchestrator_test_session_backend(
+                    &orch,
+                    move || Box::new(RecordingOpening(capture.clone())),
+                );
+            assert!(
+                super::start_leased(&orch, super::OrdinaryLease::Private(request), reloaded)
+                    .unwrap()
+            );
+            let (author, text) = recording.0.lock().unwrap().take().unwrap();
+            assert_eq!(author, expected, "{case}");
+            assert_eq!(
+                text.contains(RELAYED_LABEL),
+                expected == InputAuthor::Cairn,
+                "{case}"
+            );
+            assert!(
+                text.contains("Export footer") && text.contains(BODY),
+                "{case}: {text}"
+            );
+            if case == "desktop-with-plan" {
+                assert!(
+                    text.contains("Inspect the generated footer first."),
+                    "{text}"
+                );
+            }
+            if case == "agent" {
+                assert!(text.contains("Your assigned issue:"), "{text}");
+                eprintln!("Relayed issue opening:\n{text}");
+            }
+        }
+    }
+
+    pub(in super::super) async fn record_immediate_opening(
+        is_operator: bool,
+    ) -> (InputAuthor, String) {
+        let (orch, _, _) = lifecycle_fixture(&format!("immediate-opening-{is_operator}.db")).await;
+        orch.db.local.execute_script(
+            "DELETE FROM runtime_admission_requests WHERE request_id='req';
+             UPDATE jobs SET execution_id=NULL, recipe_node_id=NULL, current_turn_id='t' WHERE id='j';
+             UPDATE sessions SET backend='openrouter' WHERE id='s';
+             UPDATE turns SET start_reason='initial' WHERE id='t';",
+        ).await.unwrap();
+        let mut prepared = stateless_prepared(&orch);
+        prepared.execution_id = None;
+        prepared.start_reason = cairn_core::models::TurnStartReason::Initial;
+        prepared.initial_input_is_operator = is_operator;
+        prepared.prompt = "Repair the export's missing footer.".into();
+        let recording = RecordingOpening::default();
+        let capture = recording.0.clone();
+        let _backend =
+            cairn_core::internal::orchestrator::session::install_orchestrator_test_session_backend(
+                &orch,
+                move || Box::new(RecordingOpening(capture.clone())),
+            );
+        assert!(
+            cairn_core::execution::jobs::start_prepared_job_session(&orch, prepared, None).unwrap()
+        );
+        let opening = recording.0.lock().unwrap().take().unwrap();
+        opening
     }
 
     struct StartedReader {
@@ -1879,11 +2204,18 @@ mod tests {
         use super::super::lifecycle::testing::{assert_exact_delivery_refusal, RefusingControl};
 
         let reason = "queued warm handoff refused this prompt";
-        for (has_control, refused) in [(false, false), (true, true), (true, false)] {
-            let (orch, request, snapshot) = lifecycle_fixture(&format!(
-                "ordinary-warm-race-wake-{has_control}-{refused}.db"
+        for (has_control, refused, is_operator) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+            (true, true, true),
+            (true, false, true),
+        ] {
+            let (orch, request, mut snapshot) = lifecycle_fixture(&format!(
+                "ordinary-warm-race-wake-{has_control}-{refused}-{is_operator}.db"
             ))
             .await;
+            snapshot.initial_input_is_operator = is_operator;
             orch.db.local.execute("INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,started_at,created_at,updated_at) VALUES('warm','p','i','j','s','live',1,1,1)", ()).await.unwrap();
             brief(&orch, "cold", "t", "j").await;
             orch.db.local.execute_script(
@@ -1904,7 +2236,11 @@ mod tests {
                     next_send_error: refused.then_some(reason),
                     delivered: delivered.clone(),
                     receipt_reads: receipt_reads.clone(),
-                    author: cairn_models::interface::session::InputAuthor::Operator,
+                    author: if is_operator {
+                        InputAuthor::Operator
+                    } else {
+                        InputAuthor::Cairn
+                    },
                 })
                     as Box<dyn cairn_core::internal::agent_process::process::SessionControl>
             })));
@@ -2421,6 +2757,7 @@ mod tests {
         let prepared = |orch: &Orchestrator| super::PreparedJob {
             launch_branch: None,
             resume_json: None,
+            initial_input_is_operator: false,
             job_id: "j".into(),
             project_id: "p".into(),
             run_id: "cold".into(),
@@ -2572,21 +2909,49 @@ mod tests {
         cairn_core_base::storage::AdmissionRequest,
         cairn_core_base::storage::PreparedOrdinaryLaunch,
     ) {
+        lifecycle_fixture_with_issue(
+            name,
+            warm_gc,
+            credentials,
+            services,
+            ("I", None, None, None, 0),
+        )
+        .await
+    }
+
+    async fn lifecycle_fixture_with_issue(
+        name: &str,
+        warm_gc: Option<Arc<cairn_core::internal::agent_process::gc::WarmProcessGC>>,
+        credentials: Option<cairn_core::credentials::CredentialStore>,
+        services: TestServicesBuilder,
+        issue: (&str, Option<&str>, Option<&str>, Option<&str>, i64),
+    ) -> (
+        Orchestrator,
+        cairn_core_base::storage::AdmissionRequest,
+        cairn_core_base::storage::PreparedOrdinaryLaunch,
+    ) {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         let root = tempfile::tempdir().unwrap().keep();
         let repo = root.to_string_lossy().replace('\'', "''");
         db.execute_script(format!("\
             INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);\
             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','P','{repo}',1,1);\
-            INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at) VALUES('i','p',1,'I','active','active','none',1,1);\
+        ")).await.unwrap();
+        db.execute(
+            "INSERT INTO issues(id,project_id,number,title,description,author_principal_json,appearance_snapshot_json,opening_text_is_operator,status,progress,attention,created_at,updated_at)
+             VALUES('i','p',1,?1,?2,?3,?4,?5,'active','active','none',1,1)",
+            issue,
+        ).await.unwrap();
+        db.execute_script(
+            "\
             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('e','r','i','p','running',1,1);\
             INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,node_name,uri_segment,status,current_session_id,created_at,updated_at) VALUES('j','e','builder','i','p','Builder','builder','running','s',1,1);\
             INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at) VALUES('s','j','claude','open',1,1,1);\
             INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,start_mode,created_at,updated_at) VALUES('cold','p','i','j','s','starting','resume',1,1);\
             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES('t','s','cold','j',1,'pending','resume',1,1);\
-            INSERT INTO events(id,run_id,turn_id,sequence,event_type,data,timestamp,created_at) VALUES('ev','cold','t',1,'user','{{\"eventType\":\"user\",\"content\":\"queued hello\",\"isError\":false}}',1,1);\
-            INSERT INTO runtime_admission_requests(request_id,workspace_key,resource_lane,launch_key,claim_json,priority,enqueue_seq,state,lease_owner,lease_generation,lease_expires_at,created_at,updated_at) VALUES('req','private-runtime','lane','ordinary:cold','{{\"residentProcessUnits\":1,\"logicalStreamUnits\":1}}',0,1,'leased','ordinary-session-promoter',1,9999999999,1,1);"
-        )).await.unwrap();
+            INSERT INTO events(id,run_id,turn_id,sequence,event_type,data,timestamp,created_at) VALUES('ev','cold','t',1,'user','{\"eventType\":\"user\",\"content\":\"queued hello\",\"isError\":false}',1,1);\
+            INSERT INTO runtime_admission_requests(request_id,workspace_key,resource_lane,launch_key,claim_json,priority,enqueue_seq,state,lease_owner,lease_generation,lease_expires_at,created_at,updated_at) VALUES('req','private-runtime','lane','ordinary:cold','{\"residentProcessUnits\":1,\"logicalStreamUnits\":1}',0,1,'leased','ordinary-session-promoter',1,9999999999,1,1);"
+        ).await.unwrap();
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let orch = crate::execution::armed(
             Orchestrator::builder(
@@ -2607,6 +2972,7 @@ mod tests {
         let snapshot = cairn_core_base::storage::PreparedOrdinaryLaunch {
             launch_branch: None,
             resume_json: None,
+            initial_input_is_operator: false,
             request_id: "req".into(), job_id: "j".into(), run_id: "cold".into(), session_id: "s".into(), turn_id: "t".into(), execution_id: "e".into(), prompt: "queued hello".into(), reason: cairn_core::models::TurnStartReason::FollowUp,
             session_start: cairn_core_base::storage::PreparedSessionStart::New { session_id: "s".into() }, model: String::new(), agent_config: serde_json::Value::Null, output_schema: None,
             runtime_capability: serde_json::from_value(serde_json::json!({"class":"dedicated_process","lane":"lane","host_requirement":{"requirement":"resident_on","host_kind":"runner"},"claim":{"resident_process_units":1,"server_instance_key":null,"logical_stream_units":1,"estimated_memory_bytes":null},"supports_warm_reuse":true})).unwrap(),
@@ -5191,6 +5557,7 @@ mod tests {
         super::PreparedJob {
             launch_branch: None,
             resume_json: None,
+            initial_input_is_operator: false,
             job_id: "j".into(),
             project_id: "p".into(),
             run_id: "cold".into(),
@@ -6540,6 +6907,7 @@ mod tests {
             let mut prepared = super::PreparedJob {
                 launch_branch: None,
                 resume_json: None,
+                initial_input_is_operator: false,
                 job_id: "j".into(),
                 project_id: "p".into(),
                 run_id: "cold".into(),

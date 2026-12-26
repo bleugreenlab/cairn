@@ -77,7 +77,7 @@ const RESTORE_DOMAIN_V1: &[u8] = b"cairn.secret_store.restore.security_key.v1\0"
 const COMMITMENT_DOMAIN_V1: &[u8] = b"cairn.security_key.secret_commitment.v1\0";
 
 #[doc(hidden)]
-pub const DESKTOP_OPERATOR_CREDENTIAL_REF: &str = "desktop_operator_credential";
+pub use cairn_common::requests::DESKTOP_OPERATOR_CREDENTIAL_REF;
 
 pub enum SecretAct<'a> {
     SlotSupply {

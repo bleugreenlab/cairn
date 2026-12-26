@@ -13,11 +13,16 @@ pub(super) async fn format_launch_inputs(
     db: &LocalDb,
     inputs: &[ResolvedInput],
     coordinate: Option<(&Path, &Result<String, String>)>,
-) -> (String, bool) {
+) -> (String, bool, usize) {
     let mut sections = Vec::new();
     let mut complete = true;
+    let mut rendered_inputs = 0;
     for input in inputs {
-        sections.push(format_resolved_inputs(std::slice::from_ref(input)));
+        let section = format_resolved_inputs(std::slice::from_ref(input));
+        if !section.trim().is_empty() {
+            rendered_inputs += 1;
+        }
+        sections.push(section);
         if input.artifact_type == "plan" {
             if let Some((store, start)) = coordinate {
                 let (note, checked) = plan_notice(db, input, store, start).await;
@@ -26,7 +31,7 @@ pub(super) async fn format_launch_inputs(
             }
         }
     }
-    (sections.join("\n\n"), complete)
+    (sections.join("\n\n"), complete, rendered_inputs)
 }
 
 async fn plan_notice(

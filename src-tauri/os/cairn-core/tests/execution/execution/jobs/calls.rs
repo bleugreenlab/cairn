@@ -907,7 +907,7 @@ mod restart_call_tests {
     }
 
     struct RenewalProbe {
-        seen: Arc<std::sync::Mutex<Vec<bool>>>,
+        seen: Arc<std::sync::Mutex<Vec<(bool, cairn_models::interface::session::InputAuthor)>>>,
     }
 
     impl cairn_core::internal::backends::AgentBackend for RenewalProbe {
@@ -938,7 +938,10 @@ mod restart_call_tests {
             let registered = orch
                 .admission_renewal
                 .is_registered(&format!("call-admission:{}", config.run_id), 2);
-            self.seen.lock().unwrap().push(registered);
+            self.seen
+                .lock()
+                .unwrap()
+                .push((registered, config.opening_author));
             register_call_process(orch, &config.run_id);
             Ok(())
         }
@@ -977,7 +980,10 @@ mod restart_call_tests {
         .unwrap();
 
         assert!(leased);
-        assert_eq!(*seen.lock().unwrap(), vec![true]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(true, cairn_models::interface::session::InputAuthor::Cairn)]
+        );
         assert_eq!(admission_state(&db, "call-run").await, "active");
     }
 

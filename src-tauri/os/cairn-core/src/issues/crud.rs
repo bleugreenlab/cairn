@@ -6,7 +6,9 @@ use crate::models::{
 use crate::transitions::Resolution;
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_common::ids;
-use cairn_core_base::issues::authorship::{encode_issue_authorship, IssueAuthorship};
+use cairn_core_base::issues::authorship::{
+    encode_issue_authorship, is_verified_operator_appearance, IssueAuthorship,
+};
 use cairn_core_base::issues::queries::{
     issue_from_row, issue_project_conn, list_page_conn, IssueListPage, IssueListQuery,
     ISSUE_COLUMNS,
@@ -335,6 +337,7 @@ pub(crate) async fn create_conn(
         label_ids,
     } = input;
     let (author_json, appearance_json) = encode_issue_authorship(&authorship)?;
+    let opening_text_is_operator = authorship.is_verified_operator();
     let (parent_issue_id, parent_thread_id) = match context.parent_uri.as_deref() {
         Some(parent_uri) => match resolve_parent_edge(conn, &project_id, parent_uri).await? {
             ParentEdge::Issue(id) => (Some(id), None),
@@ -368,10 +371,11 @@ pub(crate) async fn create_conn(
         "INSERT INTO issues (
             id, project_id, number, title, description, status, progress, attention,
             priority, created_at, updated_at, model, parent_issue_id, parent_job_id,
-            parent_thread_id, author_principal_json, appearance_snapshot_json
+            parent_thread_id, author_principal_json, appearance_snapshot_json,
+            opening_text_is_operator
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, 'backlog', 'backlog', 'none', 0, ?6, ?6, ?7,
-            ?8, ?9, ?10, ?11, ?12
+            ?8, ?9, ?10, ?11, ?12, ?13
          )",
         params![
             id,
@@ -385,7 +389,8 @@ pub(crate) async fn create_conn(
             parent_job_id.as_deref(),
             parent_thread_id.as_deref(),
             author_json.as_str(),
-            appearance_json.as_str()
+            appearance_json.as_str(),
+            i64::from(opening_text_is_operator)
         ],
     )
     .await?;
@@ -683,9 +688,12 @@ pub async fn update(
     db: &LocalDb,
     clock: &dyn Clock,
     input: UpdateIssue,
-    remote_editor: Option<(&AppearanceSnapshot, &str)>,
+    editor: Option<(&AppearanceSnapshot, Option<&str>)>,
 ) -> Result<Issue, CairnError> {
-    let provenance = remote_editor
+    let editor_is_operator =
+        editor.is_some_and(|(appearance, _)| is_verified_operator_appearance(appearance));
+    let provenance = editor
+        .and_then(|(appearance, label)| label.map(|label| (appearance, label)))
         .map(|(appearance, label)| {
             serde_json::to_string(appearance)
                 .map(|json| (ids::mint_child(&input.id), label.to_owned(), json))
@@ -717,7 +725,12 @@ pub async fn update(
                  SET title = COALESCE(?1, title),
                      description = CASE WHEN ?2 IS NULL THEN description ELSE ?2 END,
                      model = CASE WHEN ?3 = 0 THEN model WHEN ?4 IS NULL THEN NULL ELSE ?4 END,
-                     updated_at = ?5
+                     updated_at = ?5,
+                     opening_text_is_operator = CASE
+                         WHEN ?7 = 0 AND (
+                             (?1 IS NOT NULL AND ?1 IS NOT title) OR
+                             (?2 IS NOT NULL AND ?2 IS NOT COALESCE(description, ''))
+                         ) THEN 0 ELSE opening_text_is_operator END
                  WHERE id = ?6",
                 params![
                     title.as_deref(),
@@ -725,7 +738,8 @@ pub async fn update(
                     if backend_present { 1 } else { 0 },
                     backend_value.as_deref(),
                     now,
-                    id.as_str()
+                    id.as_str(),
+                    i64::from(editor_is_operator)
                 ],
             )
             .await?;

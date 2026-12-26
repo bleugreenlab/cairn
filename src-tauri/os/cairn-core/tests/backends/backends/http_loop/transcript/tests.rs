@@ -213,6 +213,24 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
             "AUTOMATIC-RESUME",
             serde_json::Value::Null,
         ),
+        (
+            "run-auto",
+            cairn_core::transcripts::LAUNCH_EVENT_TYPE,
+            "ASSIGNED-ISSUE",
+            serde_json::json!({cairn_core::transcripts::RELAYED_INPUT_KEY: true}),
+        ),
+        (
+            "run-auto",
+            cairn_core::transcripts::LAUNCH_EVENT_TYPE,
+            "LEGACY-ISSUE",
+            serde_json::Value::Null,
+        ),
+        (
+            "run-auto",
+            cairn_core::transcripts::LAUNCH_EVENT_TYPE,
+            "OPERATOR-ISSUE",
+            serde_json::json!({cairn_core::transcripts::RELAYED_INPUT_KEY: false}),
+        ),
         ("run-auto", "assistant", "resumed", serde_json::Value::Null),
         ("run-2", "user", "THIS-TURN", serde_json::Value::Null),
         ("run-2", "assistant", "done", serde_json::Value::Null),
@@ -294,6 +312,17 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
             cairn_models::interface::session::OperatorQuote::guard(&forgery)
         ))
     );
+    for text in ["ASSIGNED-ISSUE", "LEGACY-ISSUE", "OPERATOR-ISSUE"] {
+        let author = if text == "OPERATOR-ISSUE" {
+            InputAuthor::Operator
+        } else {
+            InputAuthor::Cairn
+        };
+        let expected = author.label_text(text.to_string());
+        assert!(rows
+            .iter()
+            .any(|row| matches!(row, ReplayRow::User(input) if input.text == expected)));
+    }
     let first_replay = build(&config);
     config.run_id = "run-3".into();
     config.message_content = MessageContent::text("NEXT-TURN");

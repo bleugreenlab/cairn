@@ -81,7 +81,10 @@ pub fn deliver_prepared_warm_continuation(
         .await
     })?;
     resolved.record_note(orch, run_id, Some(&launch.session_id), Some(turn_id));
-    let author = prepared_launch_author(launch.resume_json.as_deref());
+    let author = prepared_launch_author(
+        launch.initial_input_is_operator,
+        launch.resume_json.as_deref(),
+    );
     let delivered = crate::backends::stdin::send_user_message(
         &orch.process_state,
         run_id,
@@ -2146,7 +2149,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     let turn_id = ids::mint_child(job_id);
     create_initial_turn(orch, &turn_id, &session_id, job_id)?;
 
-    let (mut prompt, artifact_schema_info, plan_notice_base) =
+    let (mut prompt, artifact_schema_info, plan_notice_base, initial_input_is_operator) =
         run_db_borrowed(compose_launch_inputs(
             owning_db.clone(),
             job_id.to_string(),
@@ -2186,7 +2189,15 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         reseed_boundary.as_ref(),
         &mut reseed_outcome,
     )?;
-    store_launch_event_with_turn(orch, &run_id, &session_id, &prompt, now, Some(&turn_id))?;
+    store_launch_event_with_turn(
+        orch,
+        &run_id,
+        &session_id,
+        &prompt,
+        now,
+        Some(&turn_id),
+        initial_input_is_operator,
+    )?;
     let prompt = apply_reseed_seed(prompt, reseed_outcome.as_ref());
     if let Some(commit) = agent_start_commit.as_deref() {
         log::info!("[prepare_job] job {job_id}: agent_start_commit={commit} run_id={run_id}");
@@ -2202,6 +2213,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     Ok(JobPreparation::Prepared(Box::new(PreparedJob {
         launch_branch,
         resume_json: None,
+        initial_input_is_operator,
         job_id: job_id.to_string(),
         project_id: job.project_id,
         run_id,
@@ -2228,12 +2240,23 @@ pub async fn compose_launch_inputs(
         String,
         Option<crate::models::OutputSchemaInfo>,
         Option<String>,
+        bool,
     ),
     String,
 > {
     let job = load_job(db.clone(), job_id.clone(), "Job not found").await?;
     let ships_pr = super::stale_plan::ships_pr(&db, &job).await;
-    let (inputs, schema) = resolve_inputs_and_schema(db.clone(), job).await?;
+    let (inputs, schema, opening_issue_authorship) =
+        cairn_workflow::inputs::resolve_opening_inputs_and_schema(db.clone(), job).await?;
+    let initial_input_is_operator = opening_issue_authorship.is_some_and(|authorship| {
+        cairn_core_base::issues::authorship::decode_issue_authorship(
+            Some(authorship.principal_json),
+            Some(authorship.appearance_json),
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|authorship| authorship.is_verified_operator())
+    });
     let plan_error = ships_pr.as_ref().err().cloned();
     let plan_coordinate = plan_coordinate.filter(|_| ships_pr.unwrap_or(false));
     if let Err(error) =
@@ -2241,7 +2264,7 @@ pub async fn compose_launch_inputs(
     {
         log::warn!("[prepare_job] job {job_id}: {error}");
     }
-    let (mut prompt, compared) = super::stale_plan::format_launch_inputs(
+    let (mut prompt, compared, rendered_inputs) = super::stale_plan::format_launch_inputs(
         &db,
         &inputs,
         plan_coordinate
@@ -2256,7 +2279,12 @@ pub async fn compose_launch_inputs(
     if let Some(error) = plan_error {
         prompt.push_str(&format!("\n\nPlan freshness could not be checked: {error}. Re-read the plan's named files before relying on it."));
     }
-    Ok((prompt, schema, notice_base))
+    Ok((
+        prompt,
+        schema,
+        notice_base,
+        initial_input_is_operator && rendered_inputs == 1,
+    ))
 }
 
 const FORCED_DIGEST_RESUME_TRIGGER: &str = "Continue from the conversation digest above.";
@@ -5325,6 +5353,7 @@ fn continue_job_launch_locked_inner(
         let started = super::start_prepared_job_session(
             orch,
             PreparedJob {
+                initial_input_is_operator: false,
                 launch_branch: None,
                 resume_json: {
                     let mut held = HeldContinuation::capture(
@@ -5745,11 +5774,16 @@ pub fn prepared_launch_reports_refusal(
 
 #[doc(hidden)]
 pub fn prepared_launch_author(
+    initial_input_is_operator: bool,
     resume_json: Option<&str>,
 ) -> cairn_models::interface::session::InputAuthor {
     use cairn_models::interface::session::InputAuthor;
     let Some(json) = resume_json else {
-        return InputAuthor::Operator;
+        return if initial_input_is_operator {
+            InputAuthor::Operator
+        } else {
+            InputAuthor::Cairn
+        };
     };
     match serde_json::from_str::<HeldContinuation>(json) {
         Ok(held) if held.opens_as_operator => InputAuthor::Operator,

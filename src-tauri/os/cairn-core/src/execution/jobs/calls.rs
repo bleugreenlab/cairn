@@ -614,7 +614,7 @@ fn start_call_run_now(orch: &Orchestrator, prepared: &PreparedCallRun) -> Result
         false,
         prepared.execution_id.as_deref(),
         None,
-        cairn_models::interface::session::InputAuthor::Operator,
+        cairn_models::interface::session::InputAuthor::Cairn,
         None,
     )?;
 

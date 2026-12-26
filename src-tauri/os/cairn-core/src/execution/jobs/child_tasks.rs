@@ -165,6 +165,7 @@ fn create_child_task_inner(
             &input.prompt,
             now,
             Some(&turn_id),
+            false,
         )?;
     }
 
@@ -181,6 +182,7 @@ fn create_child_task_inner(
         PreparedJob {
             launch_branch: None,
             resume_json: None,
+            initial_input_is_operator: operator.is_some(),
             job_id: job_id.clone(),
             project_id,
             run_id: run_id.clone(),

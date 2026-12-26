@@ -174,13 +174,14 @@ mod prepared_launch_author_tests {
         {
             held.opens_as_operator = opens_as_operator;
             let json = serde_json::to_string(&held).unwrap();
-            assert_eq!(prepared_launch_author(Some(&json)), author);
+            assert_eq!(prepared_launch_author(false, Some(&json)), author);
             assert!(prepared_launch_reports_refusal(
                 LaunchOrigin::Background,
                 Some(&json)
             ));
         }
-        assert_eq!(prepared_launch_author(None), InputAuthor::Operator);
+        assert_eq!(prepared_launch_author(true, None), InputAuthor::Operator);
+        assert_eq!(prepared_launch_author(false, None), InputAuthor::Cairn);
     }
 
     #[test]
@@ -191,8 +192,14 @@ mod prepared_launch_author_tests {
             held.resume_message(),
             Some(ResumeMessage::peer("rebase now"))
         );
-        assert_eq!(prepared_launch_author(Some(json)), InputAuthor::Cairn);
-        assert_eq!(prepared_launch_author(Some("not json")), InputAuthor::Cairn);
+        assert_eq!(
+            prepared_launch_author(false, Some(json)),
+            InputAuthor::Cairn
+        );
+        assert_eq!(
+            prepared_launch_author(false, Some("not json")),
+            InputAuthor::Cairn
+        );
     }
 }
 
@@ -272,6 +279,21 @@ mod rebuild_cause_tests {
 }
 
 mod tests {
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_immediate_launch_preserves_the_prepared_opening_author() {
+        use cairn_models::interface::session::{InputAuthor, RELAYED_LABEL};
+
+        for (is_operator, expected) in [(false, InputAuthor::Cairn), (true, InputAuthor::Operator)]
+        {
+            let (author, text) =
+                super::super::ordinary_admission::tests::record_immediate_opening(is_operator)
+                    .await;
+            assert_eq!(author, expected);
+            assert_eq!(text.contains(RELAYED_LABEL), !is_operator);
+            assert!(text.contains("Repair the export's missing footer."));
+        }
+    }
     pub use super::testing::*;
     use super::{authored_resume_text, ResumeMessage};
 
@@ -1846,6 +1868,7 @@ mod tests {
         );
         let opened = await_opened(&stdin).await;
         assert!(opened.text.contains("please look"), "{}", opened.text);
+        assert!(!opened.synthetic, "{}", opened.text);
         assert_eq!(
             current_session_backend(&orch).await.as_deref(),
             Some("ollama")
@@ -4795,6 +4818,7 @@ mod tests {
         let overtaken = cairn_core_base::storage::PreparedOrdinaryLaunch {
             launch_branch: None,
             resume_json: None,
+            initial_input_is_operator: false,
             request_id: "req-overtaken".into(),
             job_id: "j".into(),
             run_id: relaunch_run.clone(),

@@ -591,6 +591,7 @@ pub fn enqueue_or_start(
     let snapshot = cairn_core_base::storage::PreparedOrdinaryLaunch {
         launch_branch: prepared.launch_branch.clone(),
         resume_json: prepared.resume_json.clone(),
+        initial_input_is_operator: prepared.initial_input_is_operator,
         request_id: request_id.clone(),
         job_id: prepared.job_id.clone(),
         run_id: prepared.run_id.clone(),
@@ -794,6 +795,7 @@ fn defer_stateless_start(
     let mut deferred = PreparedJob {
         launch_branch: prepared.launch_branch.clone(),
         resume_json: prepared.resume_json.clone(),
+        initial_input_is_operator: prepared.initial_input_is_operator,
         job_id: prepared.job_id.clone(),
         project_id: prepared.project_id.clone(),
         run_id: prepared.run_id.clone(),
@@ -2064,7 +2066,10 @@ pub fn start_leased_inner(
         output.as_ref(),
         Some(&snapshot.execution_id),
         identity_override.clone(),
-        super::lifecycle::prepared_launch_author(snapshot.resume_json.as_deref()),
+        super::lifecycle::prepared_launch_author(
+            snapshot.initial_input_is_operator,
+            snapshot.resume_json.as_deref(),
+        ),
         snapshot.launch_branch.as_ref(),
         prepared_turn,
     );

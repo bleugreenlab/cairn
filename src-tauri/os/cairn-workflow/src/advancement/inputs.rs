@@ -102,6 +102,13 @@ pub fn format_resolved_inputs(inputs: &[ResolvedInput]) -> String {
                         parts.push(section);
                     } else if is_thread && !description.is_empty() {
                         parts.push(description.to_string());
+                    } else if issue.get("kind").and_then(|v| v.as_str()) == Some("issue") {
+                        let mut assignment = format!("Your assigned issue:\n\n# {title}");
+                        if !description.is_empty() {
+                            assignment.push_str("\n\n");
+                            assignment.push_str(description);
+                        }
+                        parts.push(assignment);
                     } else if description.is_empty() {
                         parts.push(format!("# {}", title));
                     } else {

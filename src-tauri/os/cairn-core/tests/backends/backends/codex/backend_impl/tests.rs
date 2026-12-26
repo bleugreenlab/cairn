@@ -1595,6 +1595,7 @@ async fn a_hundred_admitted_launches_fill_two_shards_charged_two_units() {
             cairn_core_base::storage::PreparedOrdinaryLaunch {
                 launch_branch: None,
                 resume_json: None,
+                initial_input_is_operator: false,
                 request_id: format!("req-{n}"),
                 job_id: format!("job-{n}"),
                 run_id: format!("run-{n}"),

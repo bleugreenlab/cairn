@@ -1187,6 +1187,7 @@ pub fn store_launch_event_with_turn(
     content: &str,
     now: i32,
     turn_id: Option<&str>,
+    initial_input_is_operator: bool,
 ) -> Result<String, String> {
     let transcript_event = TranscriptEvent {
         event_type: crate::transcripts::LAUNCH_EVENT_TYPE.to_string(),
@@ -1202,7 +1203,9 @@ pub fn store_launch_event_with_turn(
         is_error: false,
         thinking_ms: None,
         queued_message_id: None,
-        raw: None,
+        raw: Some(serde_json::json!({
+            crate::transcripts::RELAYED_INPUT_KEY: !initial_input_is_operator,
+        })),
     };
     store_transcript_event_with_turn(
         orch,
@@ -1230,6 +1233,7 @@ pub(crate) fn store_launch_event(
         content,
         now,
         current_turn.as_deref(),
+        false,
     )
     .map(|_| ())
 }

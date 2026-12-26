@@ -95,10 +95,30 @@ pub async fn resolve_inputs_and_schema(
     db: Arc<LocalDb>,
     job: DbJob,
 ) -> Result<(Vec<ResolvedInput>, Option<OutputSchemaInfo>), String> {
+    let (inputs, schema, _) = resolve_opening_inputs_and_schema(db, job).await?;
+    Ok((inputs, schema))
+}
+
+pub struct OpeningIssueAuthorship {
+    pub principal_json: String,
+    pub appearance_json: String,
+}
+
+pub async fn resolve_opening_inputs_and_schema(
+    db: Arc<LocalDb>,
+    job: DbJob,
+) -> Result<
+    (
+        Vec<ResolvedInput>,
+        Option<OutputSchemaInfo>,
+        Option<OpeningIssueAuthorship>,
+    ),
+    String,
+> {
     db.read(|conn| {
         let job = job.clone();
         Box::pin(async move {
-            let inputs = resolve_job_inputs_conn(conn, &job).await?;
+            let (inputs, opening_issue_authorship) = resolve_job_inputs_conn(conn, &job).await?;
             let schema = if let (Some(node_id), Some(execution_id)) =
                 (&job.recipe_node_id, &job.execution_id)
             {
@@ -106,7 +126,7 @@ pub async fn resolve_inputs_and_schema(
             } else {
                 None
             };
-            Ok((inputs, schema))
+            Ok((inputs, schema, opening_issue_authorship))
         })
     })
     .await
@@ -134,12 +154,12 @@ pub async fn find_job_downstream_artifact_schema(
 async fn resolve_job_inputs_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job: &DbJob,
-) -> DbResult<Vec<ResolvedInput>> {
+) -> DbResult<(Vec<ResolvedInput>, Option<OpeningIssueAuthorship>)> {
     let Some(node_id) = job.recipe_node_id.as_deref() else {
-        return Ok(vec![]);
+        return Ok((vec![], None));
     };
     let Some(execution_id) = job.execution_id.as_deref() else {
-        return Ok(vec![]);
+        return Ok((vec![], None));
     };
 
     let snapshot = require_execution_snapshot_conn(conn, execution_id).await?;
@@ -166,13 +186,16 @@ async fn resolve_job_inputs_conn(
         .collect();
 
     let mut inputs = Vec::new();
+    let mut opening_issue_authorship = None;
     for edge in context_edges {
         let Some(source_node) = node_map.get(edge.source_node_id.as_str()).copied() else {
             continue;
         };
 
         if source_node.node_type == "trigger" {
-            inputs.push(build_trigger_context_conn(conn, &snapshot, job).await?);
+            let (input, authorship) = build_trigger_context_conn(conn, &snapshot, job).await?;
+            opening_issue_authorship = authorship;
+            inputs.push(input);
             continue;
         }
 
@@ -268,7 +291,7 @@ async fn resolve_job_inputs_conn(
         }
     }
 
-    Ok(inputs)
+    Ok((inputs, opening_issue_authorship))
 }
 
 async fn load_artifact_node_input_conn(
@@ -343,8 +366,9 @@ async fn build_trigger_context_conn(
     conn: &cairn_db::storage::TrackedConnection,
     snapshot: &ExecutionSnapshot,
     job: &DbJob,
-) -> DbResult<ResolvedInput> {
+) -> DbResult<(ResolvedInput, Option<OpeningIssueAuthorship>)> {
     let mut data = serde_json::json!({});
+    let mut opening_issue_authorship = None;
     let event_payload = snapshot.trigger_context.event_payload.clone();
     if let Some(payload) = event_payload.as_ref() {
         data["event"] = payload.clone();
@@ -392,9 +416,10 @@ async fn build_trigger_context_conn(
             }
         }
     } else if let Some(issue_id) = &job.issue_id {
-        if let Some((title, description)) =
+        if let Some((title, description, authorship)) =
             load_issue_title_description_conn(conn, issue_id).await?
         {
+            opening_issue_authorship = authorship.filter(|_| event_payload.is_none());
             data["issue"] = serde_json::json!({
                 "id": issue_id,
                 "title": title,
@@ -404,11 +429,14 @@ async fn build_trigger_context_conn(
         }
     }
 
-    Ok(ResolvedInput {
-        artifact_type: "trigger_context".to_string(),
-        data,
-        source: None,
-    })
+    Ok((
+        ResolvedInput {
+            artifact_type: "trigger_context".to_string(),
+            data,
+            source: None,
+        },
+        opening_issue_authorship,
+    ))
 }
 
 async fn load_issue_by_project_key_number_conn(
@@ -434,16 +462,26 @@ async fn load_issue_by_project_key_number_conn(
 async fn load_issue_title_description_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
-) -> DbResult<Option<(String, Option<String>)>> {
+) -> DbResult<Option<(String, Option<String>, Option<OpeningIssueAuthorship>)>> {
     let mut rows = conn
         .query(
-            "SELECT title, description FROM issues WHERE id = ?1",
+            "SELECT title, description, opening_text_is_operator, author_principal_json,
+                    appearance_snapshot_json FROM issues WHERE id = ?1",
             (issue_id,),
         )
         .await?;
     rows.next()
         .await?
-        .map(|row| Ok::<_, DbError>((row.text(0)?, row.opt_text(1)?)))
+        .map(|row| {
+            let authorship = match (row.i64(2)?, row.opt_text(3)?, row.opt_text(4)?) {
+                (1, Some(principal_json), Some(appearance_json)) => Some(OpeningIssueAuthorship {
+                    principal_json,
+                    appearance_json,
+                }),
+                _ => None,
+            };
+            Ok((row.text(0)?, row.opt_text(1)?, authorship))
+        })
         .transpose()
 }
 
@@ -1535,7 +1573,9 @@ mod port_model_tests {
                     )
                     .await?
                     .expect("builder job");
-                    resolve_job_inputs_conn(conn, &builder).await
+                    resolve_job_inputs_conn(conn, &builder)
+                        .await
+                        .map(|(inputs, _)| inputs)
                 })
             })
             .await
@@ -1599,7 +1639,9 @@ mod port_model_tests {
                     )
                     .await?
                     .expect("reviewer job");
-                    resolve_job_inputs_conn(conn, &reviewer).await
+                    resolve_job_inputs_conn(conn, &reviewer)
+                        .await
+                        .map(|(inputs, _)| inputs)
                 })
             })
             .await
@@ -1665,7 +1707,9 @@ mod port_model_tests {
                     crate::db_records::load_live_job_by_execution_node_conn(conn, "e-1", consumer)
                         .await?
                         .expect("consumer job");
-                resolve_job_inputs_conn(conn, &job).await
+                resolve_job_inputs_conn(conn, &job)
+                    .await
+                    .map(|(inputs, _)| inputs)
             })
         })
         .await

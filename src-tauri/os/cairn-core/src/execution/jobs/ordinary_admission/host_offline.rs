@@ -415,6 +415,7 @@ impl Restored {
         PreparedJob {
             launch_branch: launch.launch_branch,
             resume_json: launch.resume_json,
+            initial_input_is_operator: launch.initial_input_is_operator,
             job_id: launch.job_id,
             project_id,
             run_id,

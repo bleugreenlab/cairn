@@ -1029,7 +1029,7 @@ async fn sender_job_id(orch: &Orchestrator, request: &McpCallbackRequest) -> Opt
     crate::messages::side_channel::job_id_for_run(&sender_db, run_id).await
 }
 
-fn sent_by_verified_operator(request: &McpCallbackRequest) -> bool {
+pub(crate) fn sent_by_verified_operator(request: &McpCallbackRequest) -> bool {
     use cairn_common::protocol::DispatchOrigin;
     request.run_id.is_none()
         && matches!(

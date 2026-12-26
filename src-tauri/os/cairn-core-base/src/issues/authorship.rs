@@ -4,6 +4,34 @@ use cairn_common::identity::{
     PrincipalRef, VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
 };
 
+pub fn is_verified_operator_appearance(appearance: &AppearanceSnapshot) -> bool {
+    if cairn_common::requests::operator_filer(appearance.principal(), appearance).is_ok() {
+        return true;
+    }
+    if !appearance.delegation().is_empty() || appearance.terminal_represented().is_some() {
+        return false;
+    }
+    let evidence = appearance.evidence();
+    let verification = &evidence.verification;
+    if verification.status() != VerificationStatus::Verified {
+        return false;
+    }
+    match (
+        appearance.principal(),
+        evidence.transport,
+        &evidence.address,
+        verification.method(),
+    ) {
+        (
+            PrincipalRef::Human { .. } | PrincipalRef::Machine { .. },
+            AppearanceTransport::RemoteClient,
+            Address::Device { enrollment_id },
+            VerificationMethod::EnrolledDeviceCredential,
+        ) => verification.subject() == Some(enrollment_id.as_str()),
+        _ => false,
+    }
+}
+
 fn db_internal(message: impl Into<String>) -> DbError {
     DbError::internal(message.into())
 }
@@ -48,6 +76,11 @@ pub struct IssueAuthorship {
 }
 
 impl IssueAuthorship {
+    pub fn is_verified_operator(&self) -> bool {
+        self.appearance.principal() == &self.author
+            && is_verified_operator_appearance(&self.appearance)
+    }
+
     pub fn new(author: PrincipalRef, appearance: AppearanceSnapshot) -> DbResult<Self> {
         author
             .validate_at(PrincipalPosition::DecisionActor)

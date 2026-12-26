@@ -88,7 +88,8 @@ async fn a_launch_prompt_is_not_stored_as_a_user_event() {
 
     let task =
         "# Fix the panic in the CLI logger\n\nEvery fenced batch shell dies at logging init.";
-    store_launch_event_with_turn(&orch, "run-1", "session-1", task, 7, Some("turn-1")).unwrap();
+    store_launch_event_with_turn(&orch, "run-1", "session-1", task, 7, Some("turn-1"), false)
+        .unwrap();
 
     assert_eq!(
         common::scalar_text_by_id(

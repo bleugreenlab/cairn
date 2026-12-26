@@ -994,6 +994,7 @@ async fn update_issue_row(
     project_id: &str,
     issue_num: i32,
     patch: IssuePatchFields,
+    editor_is_operator: bool,
 ) -> DbResult<IssueRowUpdate> {
     let project_id = project_id.to_string();
     db.write(|conn| {
@@ -1047,14 +1048,20 @@ async fn update_issue_row(
                     UPDATE issues
                     SET title = COALESCE(?1, title),
                         description = CASE WHEN ?2 IS NULL THEN description ELSE ?2 END,
-                        updated_at = ?3
+                        updated_at = ?3,
+                        opening_text_is_operator = CASE
+                            WHEN ?5 = 0 AND (
+                                (?1 IS NOT NULL AND ?1 IS NOT title) OR
+                                (?2 IS NOT NULL AND ?2 IS NOT COALESCE(description, ''))
+                            ) THEN 0 ELSE opening_text_is_operator END
                     WHERE id = ?4
                     ",
                     params![
                         title.as_deref(),
                         description.as_deref(),
                         now,
-                        issue_id.as_str()
+                        issue_id.as_str(),
+                        i64::from(editor_is_operator)
                     ],
                 )
                 .await?;
@@ -1216,22 +1223,28 @@ pub async fn update_issue_by_project_number(
         .await
         .map_err(|refusal| refusal.to_string())?;
     }
-    let (issue, created_labels, text_edited, section_appended) =
-        match update_issue_row(&owning_db, &ctx.project_id, issue_num, patch)
-            .await
-            .map_err(|e| format!("Failed to update issue: {e}"))?
-        {
-            IssueRowUpdate::Updated {
-                issue,
-                created_labels,
-                text_edited,
-                section_appended,
-            } => (*issue, created_labels, text_edited, section_appended),
-            IssueRowUpdate::NotFound => {
-                return Err(format!("Issue {}/{} not found", ctx.project_key, issue_num))
-            }
-            IssueRowUpdate::Refused(refusal) => return Err(refusal),
-        };
+    let editor_is_operator = crate::messages::send::sent_by_verified_operator(request);
+    let (issue, created_labels, text_edited, section_appended) = match update_issue_row(
+        &owning_db,
+        &ctx.project_id,
+        issue_num,
+        patch,
+        editor_is_operator,
+    )
+    .await
+    .map_err(|e| format!("Failed to update issue: {e}"))?
+    {
+        IssueRowUpdate::Updated {
+            issue,
+            created_labels,
+            text_edited,
+            section_appended,
+        } => (*issue, created_labels, text_edited, section_appended),
+        IssueRowUpdate::NotFound => {
+            return Err(format!("Issue {}/{} not found", ctx.project_key, issue_num))
+        }
+        IssueRowUpdate::Refused(refusal) => return Err(refusal),
+    };
 
     let issue_uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
     let description_changed = description_set
@@ -1356,4 +1369,66 @@ pub async fn adopt_unparented_issue_into_thread(
         orch.invalidate_sidebar_active_issues();
     }
     Ok(adoption)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn issue_opening_text_provenance_clears_for_structured_edits_and_appends() {
+        let db = cairn_core_base::storage::migrated_test_db("issue-opening-text.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES('p', 'w', 'Project', 'proj', '/tmp/repo', 1, 1);
+             INSERT INTO issues(id, project_id, number, title, description, created_at, updated_at, opening_text_is_operator)
+             VALUES ('structured', 'p', 1, 'Original title', 'Original body', 1, 1, 1),
+                    ('append', 'p', 2, 'Original title', 'Original body', 1, 1, 1);",
+        )
+        .await
+        .unwrap();
+        for (number, text_edit, description_section) in [
+            (
+                1,
+                Some(IssueTextEdit {
+                    field: Some(IssueTextField::Title),
+                    old: "Original".into(),
+                    new: "Rewritten".into(),
+                    replace_all: false,
+                }),
+                None,
+            ),
+            (2, None, Some("Additional material".into())),
+        ] {
+            let result = update_issue_row(
+                &db,
+                "p",
+                number,
+                IssuePatchFields {
+                    title: None,
+                    description: None,
+                    labels: None,
+                    description_section,
+                    status: None,
+                    duplicate_of: None,
+                    parent: None,
+                    text_edit,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, IssueRowUpdate::Updated { .. }));
+            let provenance = db
+                .query_opt(
+                    "SELECT opening_text_is_operator FROM issues WHERE project_id = 'p' AND number = ?1",
+                    (number,),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(provenance, Some(0));
+        }
+    }
 }

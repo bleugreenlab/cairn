@@ -576,7 +576,10 @@ fn start_ordinary_session_now(
         prepared.artifact_schema_info.as_ref(),
         prepared.execution_id.as_deref(),
         identity_override,
-        lifecycle::prepared_launch_author(prepared.resume_json.as_deref()),
+        lifecycle::prepared_launch_author(
+            prepared.initial_input_is_operator,
+            prepared.resume_json.as_deref(),
+        ),
         prepared.launch_branch.as_ref(),
         prepared_turn,
     )
@@ -630,6 +633,7 @@ pub struct PreparedCallRun {
 pub struct PreparedJob {
     pub launch_branch: Option<cairn_core_base::storage::PreparedLaunchBranch>,
     pub resume_json: Option<String>,
+    pub initial_input_is_operator: bool,
     pub job_id: String,
     pub project_id: String,
     pub run_id: String,

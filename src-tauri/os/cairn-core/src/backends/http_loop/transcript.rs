@@ -43,7 +43,20 @@ fn input_author(event_type: &str, event: &TranscriptEvent) -> Option<InputAuthor
     }
     match event_type {
         CONTINUATION_EVENT_TYPE => Some(InputAuthor::Cairn),
-        "user" | LAUNCH_EVENT_TYPE => Some(InputAuthor::Operator),
+        LAUNCH_EVENT_TYPE => Some(
+            if event
+                .raw
+                .as_ref()
+                .and_then(|raw| raw.get(crate::transcripts::RELAYED_INPUT_KEY))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            {
+                InputAuthor::Operator
+            } else {
+                InputAuthor::Cairn
+            },
+        ),
+        "user" => Some(InputAuthor::Operator),
         _ => None,
     }
 }
