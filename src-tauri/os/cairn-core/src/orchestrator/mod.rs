@@ -846,7 +846,6 @@ impl OrchestratorBuilder {
             decision_observations: Arc::default(),
             segment_ids: Arc::new(decide::decision_segment_cache(&self.config_dir)),
             decision_staged_adapters: Arc::default(),
-            recipe_chooser: Arc::default(),
             token_forecaster: Arc::default(),
             mcp_binary_path: self.mcp_binary_path,
             jj_binary_path: self.jj_binary_path,
@@ -1504,7 +1503,6 @@ pub struct Orchestrator {
     #[doc(hidden)]
     pub segment_ids: Arc<cairn_models::decide::segments::SegmentIds>,
     pub decision_staged_adapters: Arc<decide_adapters::StagedAdapters>,
-    recipe_chooser: Arc<std::sync::OnceLock<crate::execution::recipe_resolution::InstalledChooser>>,
     token_forecaster:
         Arc<std::sync::OnceLock<Arc<dyn crate::judgment::token_forecast::TokenForecaster>>>,
 
@@ -2147,20 +2145,6 @@ impl Orchestrator {
         executor: Arc<dyn EffectExecutor>,
     ) -> Result<(), Arc<dyn EffectExecutor>> {
         self.executor.set(executor)
-    }
-
-    pub(crate) fn recipe_chooser(
-        &self,
-    ) -> Option<crate::execution::recipe_resolution::InstalledChooser> {
-        self.recipe_chooser.get().cloned()
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn install_recipe_chooser_for_test(
-        &self,
-        chooser: crate::execution::recipe_resolution::InstalledChooser,
-    ) {
-        let _ = self.recipe_chooser.set(chooser);
     }
 
     #[expect(
@@ -3350,8 +3334,8 @@ impl Orchestrator {
         cairn_common::task::spawn(async move { orch.run_check_pass_backlog().await });
     }
 
-    pub fn spawn_recipe_scheduler(&self) {
-        crate::execution::scheduler::spawn_recipe_scheduler(self.clone());
+    pub fn spawn_scheduler(&self) {
+        crate::execution::scheduler::spawn_scheduler(self.clone());
     }
 
     pub fn spawn_durable_wait_scheduler(&self) {

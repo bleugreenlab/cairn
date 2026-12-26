@@ -491,25 +491,23 @@ async fn a_cut_on_a_stewarded_issue_is_refused() {
 
     let cut: cairn_core::models::UpstreamCut =
         serde_json::from_str(r#"{"upstreamBranch":"main","sources":[]}"#).unwrap();
-    let Err(launched) =
-        cairn_core::execution::recipe::start_recipe_execution_and_advance_attributed(
-            &orch,
-            "issue",
-            Some("build"),
-            "project",
-            None,
-            None,
-            None,
-            None,
-            cairn_core::models::TriggerType::Manual,
-            cairn_core::execution::recipe::LaunchIntent::NewAttempt,
-            &[],
-            None,
-            cairn_core::execution::recipe::FilingCapture::NoReply,
-            Some(cairn_core::upstream_contributions::UpstreamLaunch::Cut(cut)),
-            Default::default(),
-        )
-        .await
+    let Err(launched) = cairn_core::execution::recipe::start_execution_and_advance(
+        &orch,
+        "issue",
+        "project",
+        None,
+        None,
+        None,
+        cairn_core::models::LaunchInput::Request(Default::default()),
+        cairn_core::models::TriggerType::Manual,
+        cairn_core::execution::recipe::LaunchIntent::NewAttempt,
+        &[],
+        None,
+        cairn_core::execution::recipe::FilingCapture::NoReply,
+        Some(cairn_core::upstream_contributions::UpstreamLaunch::Cut(cut)),
+        Default::default(),
+    )
+    .await
     else {
         panic!("a cut launched on a stewarded issue");
     };

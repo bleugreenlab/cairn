@@ -131,10 +131,6 @@ pub(super) async fn dispatch(
                     )
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
-                spec.creator = cairn_core::internal::execution::recipe_resolution::ResolutionCreator::of_request(
-                    orch, request,
-                )
-                .await;
                 if let Some(contribution) = spec.contribution.as_mut() {
                     contribution.filer = request.clone();
                 }
@@ -148,17 +144,9 @@ pub(super) async fn dispatch(
             let summary = if dry_run {
                 match &execution {
                     Some(spec) => {
-                        let resolution = issues::preview_create_recipe(
-                            orch,
-                            project,
-                            title,
-                            description,
-                            labels.as_deref(),
-                            parent.as_deref(),
-                            spec,
-                        )
-                        .await
-                        .map_err(|error| build_failure(index, item, error))?;
+                        let settings = issues::preview_create_execution(orch, project, spec)
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?;
                         let adopts = match &spec.contribution {
                             Some(contribution) => {
                                 let checked = cairn_core::upstream_contributions::filing::check(
@@ -168,13 +156,6 @@ pub(super) async fn dispatch(
                                     &contribution.named,
                                     spec.branch_target,
                                     spec.continuity.as_ref(),
-                                )
-                                .await
-                                .map_err(|error| build_failure(index, item, error))?;
-                                cairn_core::upstream_contributions::filing::check_recipe(
-                                    orch,
-                                    &checked.project_id,
-                                    &resolution.recipe,
                                 )
                                 .await
                                 .map_err(|error| build_failure(index, item, error))?;
@@ -195,32 +176,13 @@ pub(super) async fn dispatch(
                                 )
                                 .await
                                 .map_err(|error| build_failure(index, item, error))?;
-                                cairn_core::upstream_contributions::cut::check_recipe(
-                                    orch,
-                                    &resolved.project_id,
-                                    &resolution.recipe,
-                                )
-                                .await
-                                .map_err(|error| build_failure(index, item, error))?;
-                                cairn_core::internal::execution::filing::check_create_launch(
-                                    orch,
-                                    &resolved.project_id,
-                                    &resolution.recipe,
-                                    spec.launch_customization(),
-                                    spec.branch_target,
-                                    spec.continuity.clone(),
-                                    Some(cairn_core::upstream_contributions::UpstreamKind::Cut),
-                                )
-                                .await
-                                .map_err(|error| build_failure(index, item, error))?;
                                 format!("\nWould start it {}", resolved.porting())
                             }
                             None => String::new(),
                         };
                         format!(
                             "Would create issue in project {project}: {title} and start an \
-                             execution\n{}{adopts}{ports}",
-                            resolution.line()
+                             execution\n{settings}{adopts}{ports}"
                         )
                     }
                     None => format!("Would create issue in project {project}: {title}"),
@@ -1175,7 +1137,7 @@ fn parse_create_execution_spec(
             index,
             item,
             format!(
-                "payload.execution must be true (start, Cairn chooses the recipe) or an object \
+                "payload.execution must be true (start with the default settings) or an object \
                  {}; omit it to create the issue without starting one",
                 cairn_common::contract::object_shape(execution_keys())
             ),
@@ -1205,21 +1167,14 @@ fn parse_create_execution_spec(
             super::executions::RETIRED_EXECUTION_BACKEND.replace("payload.", "payload.execution."),
         ));
     }
+    let request =
+        super::executions::parse_execution_request(index, item, Some(value), "payload.execution")?;
     if let Some(refusal) = unknown_execution_keys_refusal(obj) {
         return Err(build_failure(index, item, refusal));
     }
-    let recipe = str_field("recipe")?;
-    let contract = super::executions::parse_execution_contract(
-        index,
-        item,
-        Some(value),
-        "payload.execution",
-        recipe.as_deref(),
-    )?;
     Ok(Some(issues::CreateExecutionSpec {
-        contract,
+        request,
         principal: None,
-        recipe,
         branch_target: str_field("branch")?
             .map(|raw| {
                 raw.parse().map_err(|error| {
@@ -1238,7 +1193,6 @@ fn parse_create_execution_spec(
                 })
             })
             .transpose()?,
-        creator: Default::default(),
         contribution: match obj.get("contribution") {
             None | Some(serde_json::Value::Null) => None,
             Some(value) => Some(
@@ -1285,15 +1239,6 @@ fn parse_create_execution_spec(
                 )?,
             ),
         },
-        overrides_filed: obj.get("overrides").cloned(),
-        overrides: super::executions::parse_launch_overrides(index, item, Some(value)).map_err(
-            |mut failure| {
-                failure.error = failure
-                    .error
-                    .replace("payload.overrides", "payload.execution.overrides");
-                failure
-            },
-        )?,
         after: {
             super::executions::refuse_place(
                 index,

@@ -145,12 +145,11 @@ mod tests {
             .await
             .unwrap();
 
-        let filed = cairn_core::execution::recipe::start_recipe_execution_impl(
+        let filed = cairn_core::execution::recipe::start_issue_execution(
             &env.orch,
             "i2",
-            Some(RECIPE),
             "p",
-            None,
+            unplanned().into(),
             None,
             None,
             None,
@@ -898,7 +897,7 @@ mod tests {
             &env.orch,
             env.db.clone(),
             "i3",
-            RECIPE,
+            "declarative",
             snapshot,
             own_plan,
             observed,
@@ -916,6 +915,87 @@ mod tests {
             released_at.is_some() && jobs > 0,
             "released: {released_at:?}, {jobs} jobs"
         );
+    }
+    #[tokio::test]
+    async fn a_held_recipe_execution_releases_from_its_stored_snapshot() {
+        use cairn_core::models::{
+            ExecutionSnapshot, RecipeFile, RecipeSnapshot, RequestedExecution, ResolvedExecution,
+        };
+
+        let env = env("gate-sweep-stored-recipe.db").await;
+        file(&env, 1, json!([])).await.unwrap();
+        let filed: ExecutionSnapshot = serde_json::from_str(
+            &env.db
+                .query_opt_text("SELECT snapshot FROM executions WHERE issue_id = 'i1'", ())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let recipe = RecipeFile::from_yaml(include_str!(
+            "../../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"
+        ))
+        .unwrap()
+        .into_recipe(Some("default".into()), None);
+        let mut stored = filed.clone();
+        stored.recipe = RecipeSnapshot {
+            id: "chore".into(),
+            name: recipe.name,
+            description: recipe.description,
+            trigger: recipe.trigger,
+            nodes: recipe.nodes,
+            edges: recipe.edges,
+        };
+        let mut build = filed.agents["agent"].clone();
+        build.id = "build".into();
+        stored.agents = [("build".to_string(), build)].into();
+
+        let mut named = cairn_domain::ExecutionProvenance::legacy("chore".into());
+        named.requested = RequestedExecution {
+            preset: Some("chore".into()),
+            settings: Default::default(),
+        };
+        let mut preset = filed.provenance.clone().unwrap();
+        preset.requested.preset = Some("chore".into());
+        for (number, provenance) in [(2, None), (3, Some(named)), (4, Some(preset))] {
+            stored.provenance = provenance.clone();
+            super::file_held_with_observed_satisfaction(
+                &env.orch,
+                env.db.clone(),
+                &format!("i{number}"),
+                "chore",
+                stored.to_json().unwrap(),
+                canonical(merged_after(5)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(execution(&env, number).await.1, "held");
+            let resolved: ResolvedExecution = serde_json::from_str(
+                &env.db
+                    .query_opt_text(
+                        "SELECT resolved FROM executions WHERE issue_id = ?1",
+                        (format!("i{number}"),),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                matches!(resolved, ResolvedExecution::LegacyDag { .. }),
+                number != 4,
+                "issue {number}"
+            );
+        }
+
+        resolve_issue(&env, 5, "merged").await;
+        sweep_at(&env.orch, now()).await.unwrap();
+        for number in [2, 3, 4] {
+            let (id, _, released_at, jobs) = execution(&env, number).await;
+            assert!(released_at.is_some(), "issue {number}");
+            assert_eq!(jobs, 1, "issue {number}: {id}");
+        }
     }
     #[tokio::test]
     async fn the_satisfaction_that_waived_a_self_wait_is_latched_on_patch() {

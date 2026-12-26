@@ -280,7 +280,7 @@ mod tests {
             written_at_commit: commit.map(str::to_string),
         };
         for (seeds, refusal) in [
-            (vec![seed("reviewer", plan(), None)], "not in the recipe"),
+            (vec![seed("reviewer", plan(), None)], "not in the execution"),
             (
                 vec![seed("planner", serde_json::json!({"title": "T"}), None)],
                 "schema",

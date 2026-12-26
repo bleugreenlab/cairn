@@ -1,4 +1,4 @@
-use cairn_core::internal::execution::gates::sweep::testing::{env, execution, RECIPE};
+use cairn_core::internal::execution::gates::sweep::testing::{env, execution, unplanned_fields};
 use cairn_core::internal::execution::placement::filing::FilingSnapshot;
 use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use serde_json::json;
@@ -26,9 +26,9 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
             tool: "write".to_string(),
             payload: json!({"changes": [
                 {"target": "cairn:@/issues", "mode": "append",
-                 "payload": {"title": "Batch filed", "execution": {"recipe": RECIPE}}},
+                 "payload": {"title": "Batch filed", "execution": unplanned_fields()}},
                 {"target": "cairn://p/prj/3/executions", "mode": "append",
-                 "payload": {"recipe": RECIPE}}
+                 "payload": unplanned_fields()}
             ]}),
             tool_use_id: None,
             origin: None,
@@ -95,7 +95,9 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
 }
 
 mod issue_filing_reply {
-    use cairn_core::internal::execution::gates::sweep::testing::{env, Env, RECIPE};
+    use cairn_core::internal::execution::gates::sweep::testing::{
+        env, unplanned_fields, Env, UNPLANNED,
+    };
     use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
     use serde_json::{json, Value};
 
@@ -157,9 +159,7 @@ mod issue_filing_reply {
     fn assert_reply(applied: &Value, standing: &str, state: &str) -> String {
         let summary = applied["summary"].as_str().unwrap().to_string();
         assert!(
-            summary.starts_with(&format!(
-                "Filed prj/100 on recipe {RECIPE}; it is {standing}"
-            )),
+            summary.starts_with(&format!("Filed prj/100 as {UNPLANNED}; it is {standing}")),
             "{summary}"
         );
         assert_eq!(sentences(&summary), 1, "{summary}");
@@ -169,9 +169,9 @@ mod issue_filing_reply {
         assert_eq!(data["number"], 100, "{data}");
         let execution = &data["execution"];
         assert_eq!(execution["uri"], "cairn://p/prj/100/executions/1", "{data}");
-        assert_eq!(execution["recipe"], RECIPE, "{data}");
+        assert_eq!(execution["label"], UNPLANNED, "{data}");
         assert_eq!(execution["state"], state, "{data}");
-        assert_eq!(execution["agent"], "build", "{data}");
+        assert_eq!(execution["agent"], "agent", "{data}");
         assert!(execution["model"].is_string(), "{data}");
         summary
     }
@@ -181,7 +181,7 @@ mod issue_filing_reply {
         let env = filed("filing-reply-started.db").await;
         let applied = file(
             &env,
-            json!({"title": TITLE, "description": "Body.", "execution": {"recipe": RECIPE}, "success": ["Keep the report short.", "Name the result."]}),
+            json!({"title": TITLE, "description": "Body.", "execution": unplanned_fields(), "success": ["Keep the report short.", "Name the result."]}),
         )
         .await;
         let summary = assert_reply(&applied, "running ", "running");
@@ -208,7 +208,7 @@ mod issue_filing_reply {
         let env = filed("filing-reply-held.db").await;
         let applied = file(
             &env,
-            json!({"title": TITLE, "execution": {"recipe": RECIPE}, "after": [
+            json!({"title": TITLE, "execution": unplanned_fields(), "after": [
                 {"fact": "issue_merged", "issue": "cairn://p/prj/1"}
             ]}),
         )
@@ -228,7 +228,7 @@ mod issue_filing_reply {
         let env = filed("filing-reply-adjusted.db").await;
         let applied = file(
             &env,
-            json!({"title": TITLE, "descriptoin": "Body.", "execution": {"recipe": RECIPE}}),
+            json!({"title": TITLE, "descriptoin": "Body.", "execution": unplanned_fields()}),
         )
         .await;
         let summary = assert_reply(&applied, "running ", "running");
@@ -265,12 +265,12 @@ async fn remembered_execution_append_refuses_invalid_or_live_rounds_without_writ
         .await
         .unwrap();
     for (payload, expected) in [
-        (json!({"recipe": "chore", "contribution": null}), "verdict"),
         (
-            json!({"recipe": "build", "overrides": {"without": ["Review", "Verdict"]}}),
-            "verdict",
+            json!({"addons": [], "review": false, "contribution": null}),
+            "needs independent review",
         ),
-        (json!({"recipe": "build"}), "already has a live round"),
+        (json!({"deliver": "report"}), "delivers a PR"),
+        (json!({}), "already has a live round"),
     ] {
         for preview in [true, false] {
             let report = cairn_mcp::handlers::write::handle_write(

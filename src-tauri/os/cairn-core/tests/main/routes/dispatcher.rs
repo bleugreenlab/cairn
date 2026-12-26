@@ -1476,3 +1476,68 @@ async fn the_dry_run_asks_the_decision_but_delivers_and_journals_nothing() {
         Some(0)
     );
 }
+
+#[tokio::test]
+async fn an_issue_sink_files_and_starts_what_its_execution_says() {
+    use cairn_core::execution::gates::sweep::testing::{count, env};
+
+    let env = env("route-issue-sink.db").await;
+    env.db
+        .execute(
+            "UPDATE projects SET next_issue_number = 100 WHERE id = 'p'",
+            (),
+        )
+        .await
+        .unwrap();
+    let origin = cairn_core_base::issues::authorship::installation_machine_authorship(
+        env.orch.anon_device_manager.device_id(),
+        env.orch.services.clock.now(),
+    )
+    .unwrap();
+    let fields = BTreeMap::from([
+        ("project".to_string(), serde_json::json!("prj")),
+        ("title".to_string(), serde_json::json!("From a route")),
+    ]);
+    let settings =
+        |value| serde_json::from_value::<cairn_core::models::ExecutionSettings>(value).unwrap();
+    let labels = ["github".to_string()];
+    let started = "SELECT COUNT(*) FROM executions e JOIN issues i ON i.id = e.issue_id
+                    WHERE i.number >= 100";
+
+    fire_issue_sink(&env.orch, &fields, &labels, None, Some(&origin))
+        .await
+        .unwrap();
+    assert_eq!(count(&env, started).await, 0);
+
+    let defaults = settings(serde_json::json!({}));
+    fire_issue_sink(&env.orch, &fields, &labels, Some(&defaults), Some(&origin))
+        .await
+        .unwrap();
+    assert_eq!(count(&env, started).await, 1);
+    assert_eq!(
+        env.db
+            .query_opt_text(
+                "SELECT json_extract(snapshot, '$.recipe.name') FROM executions e
+                   JOIN issues i ON i.id = e.issue_id WHERE i.number = 101",
+                (),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("PR · plan · review")
+    );
+
+    let unknown = settings(serde_json::json!({"agent": "absent"}));
+    let error = fire_issue_sink(&env.orch, &fields, &labels, Some(&unknown), Some(&origin))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("was created, but execution start failed") && error.contains("absent"),
+        "{error}"
+    );
+    assert_eq!(
+        count(&env, "SELECT COUNT(*) FROM issues WHERE number >= 100").await,
+        3
+    );
+    assert_eq!(count(&env, started).await, 1);
+}

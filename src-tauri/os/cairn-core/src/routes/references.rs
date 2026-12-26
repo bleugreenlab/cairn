@@ -6,28 +6,8 @@ use cairn_uri::{parse_uri, CairnResource};
 pub async fn validate_references(
     orch: &Orchestrator,
     route: &RouteDefinition,
-    project_id: Option<&str>,
-) -> Result<(), String> {
-    let roots = orch.library_roots_async(project_id).await?;
-    validate_references_with(
-        orch,
-        route,
-        &|reference| {
-            crate::config::responses::get_response(&roots, reference)
-                .map(|file| file.map(|file| file.definition))
-        },
-        &|reference| {
-            crate::config::recipes::get_recipe(&roots, reference).map(|file| file.is_some())
-        },
-    )
-    .await
-}
-
-pub async fn validate_references_with(
-    orch: &Orchestrator,
-    route: &RouteDefinition,
     response: &(impl Fn(&str) -> Result<Option<crate::responses::ResponseDefinition>, String> + Sync),
-    recipe_exists: &(impl Fn(&str) -> Result<bool, String> + Sync),
+    check_execution: &(impl Fn(&crate::models::ExecutionSettings) -> Result<(), String> + Sync),
 ) -> Result<(), String> {
     let response_definition = response;
     let graph = RouteGraph::new(route)?;
@@ -50,7 +30,7 @@ pub async fn validate_references_with(
                     })?;
             }
             RouteNodeConfig::Sink { sink } => {
-                validate_sink_references(orch, sink, recipe_exists).await?
+                validate_sink_references(orch, sink, check_execution).await?
             }
             RouteNodeConfig::Trigger { .. } | RouteNodeConfig::Decision { .. } => {}
         }
@@ -61,16 +41,14 @@ pub async fn validate_references_with(
 async fn validate_sink_references(
     orch: &Orchestrator,
     sink: &RouteSink,
-    recipe_exists: &(impl Fn(&str) -> Result<bool, String> + Sync),
+    check_execution: &(impl Fn(&crate::models::ExecutionSettings) -> Result<(), String> + Sync),
 ) -> Result<(), String> {
-    if let RouteSink::Issue {
-        recipe: Some(recipe),
+    if let RouteSink::Issue(super::IssueSink {
+        execution: Some(settings),
         ..
-    } = sink
+    }) = sink
     {
-        if !recipe_exists(recipe)? {
-            return Err(format!("Unknown recipe '{recipe}'"));
-        }
+        check_execution(settings).map_err(|error| format!("Issue sink execution: {error}"))?;
     }
     if let RouteSink::Message {
         target: Bindable::Fixed(target),

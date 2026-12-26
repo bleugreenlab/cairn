@@ -284,8 +284,8 @@ mod tests {
             .unwrap_err();
         assert!(
             stale.contains(
-                "recipe has no single review of its builder that produces a review verdict"
-            ) && stale.contains("`build`")
+                "execution has no single review of its builder that produces a review verdict"
+            ) && stale.contains("append `{}`")
                 && !stale.contains("Message"),
             "{stale}"
         );
@@ -306,7 +306,7 @@ mod tests {
             .edges
             .retain(|edge| edge.source_node_id != verdict && edge.target_node_id != verdict);
         let refused = require_verdict_node(&db, &unjudged).await.unwrap_err();
-        assert!(refused.contains("such as `build`"), "{refused}");
+        assert!(refused.contains("Send review:true"), "{refused}");
 
         let mut isolated = build.clone();
         isolated
@@ -319,7 +319,7 @@ mod tests {
             .expect("the bundled review declares its branch mode")
             .branch_mode = cairn_core::models::BranchMode::Isolate;
         let refused = require_verdict_node(&db, &isolated).await.unwrap_err();
-        assert!(refused.contains("follows it on its branch"), "{refused}");
+        assert!(refused.contains("Send review:true"), "{refused}");
 
         let duplicate = |snapshot: &cairn_core::models::ExecutionSnapshot, names: &[&str]| {
             let mut out = snapshot.clone();

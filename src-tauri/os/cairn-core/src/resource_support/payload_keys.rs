@@ -66,11 +66,41 @@ pub fn nearest_payload_key(
     (cairn_common::adjustment::unique_nearest(key, &rivals) == Some(nearest)).then_some(*canonical)
 }
 
+pub fn filed_recipe_refusal(
+    kind: ResourceKind,
+    mode: ChangeMode,
+    payload: Option<&serde_json::Value>,
+) -> Option<String> {
+    use cairn_common::retired_recipes::{refusal, SettingsPlace};
+    if mode != ChangeMode::Append {
+        return None;
+    }
+    let (place, homes): (_, &[&str]) = match kind {
+        ResourceKind::IssueExecutions => (SettingsPlace::Payload, &["/recipe"]),
+        ResourceKind::ProjectIssues => (
+            SettingsPlace::ExecutionObject,
+            &["/execution/recipe", "/recipe"],
+        ),
+        _ => return None,
+    };
+    homes.iter().find_map(|home| {
+        let recipe = payload?.pointer(home)?;
+        let key = format!("payload{}", home.replace('/', "."));
+        Some(format!(
+            "{} Nothing was filed.",
+            refusal(&key, recipe.as_str(), place)
+        ))
+    })
+}
+
 pub fn normalize_payload_keys(
     index: usize,
     item: &mut ChangeItem,
     kind: ResourceKind,
 ) -> Result<Vec<Adjustment>, String> {
+    if let Some(refusal) = filed_recipe_refusal(kind, item.mode, item.payload.as_ref()) {
+        return Err(refusal);
+    }
     let mut adjustments = Vec::new();
     match normalize_into(index, item, kind, &mut adjustments) {
         Ok(()) => Ok(adjustments),

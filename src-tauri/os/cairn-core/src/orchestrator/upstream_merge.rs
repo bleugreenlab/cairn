@@ -1314,7 +1314,14 @@ pub async fn sync_issue(
             Some(sync_issue_description(consent, default, pair, paths)),
             Some(vec![SYNC_ISSUE_LABEL.to_string()]),
             Some(crate::issues::mutations::CreateExecutionSpec {
-                recipe: Some("chore".to_string()),
+                request: crate::models::ExecutionSettings {
+                    addons: Some(crate::models::ExecutionChoice::Value(Vec::new())),
+                    review: Some(crate::models::ExecutionChoice::Value(
+                        crate::models::ExecutionReview::Enabled(false),
+                    )),
+                    ..Default::default()
+                }
+                .into(),
                 ..Default::default()
             }),
             None,

@@ -970,10 +970,10 @@ async fn an_update_from_a_round_whose_recipe_writes_no_verdict_is_refused() {
     commit_round(&steward);
     let refused = file_update(&steward).await.unwrap_err();
     assert!(
-        refused
-            .contains("recipe has no single review of its builder that produces a review verdict")
-            && refused.contains("Start a new round")
-            && refused.contains("`build`")
+        refused.contains(
+            "execution has no single review of its builder that produces a review verdict"
+        ) && refused.contains("Start a new round")
+            && refused.contains("append `{}`")
             && refused.contains("Nothing was filed")
             && !refused.contains("Message"),
         "{refused}"
@@ -1147,7 +1147,7 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
     let (moved, upstream_next) = diverge(&steward).await;
     let upstream_refs = refs(&steward.upstream_git);
 
-    let prepared = filing::prepare_round(orch, "project", 1, None, "build", None, None, None)
+    let prepared = filing::prepare_round(orch, "project", 1, None, &Default::default(), None, None)
         .await
         .unwrap()
         .expect("the issue remembers the PR it stewards");
@@ -1155,11 +1155,18 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
     assert_eq!(prepared.head_sha, moved);
     let named =
         ContributionRef::parse(&serde_json::json!(format!("{}#{PR}", steward.upstream))).unwrap();
-    let explicit =
-        filing::prepare_round(orch, "project", 1, Some(named), "build", None, None, None)
-            .await
-            .unwrap()
-            .expect("an explicit reference prepares a round");
+    let explicit = filing::prepare_round(
+        orch,
+        "project",
+        1,
+        Some(named),
+        &Default::default(),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("an explicit reference prepares a round");
     assert_eq!(
         (explicit.target.contribution_id, explicit.head_sha),
         (steward.contribution_id.clone(), moved.clone())
@@ -1170,16 +1177,9 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
         "{preview}"
     );
     let requests_before = update_cards(&steward).await;
-    let execution_filing = cairn_core::execution::filing::resolve_filing(
-        orch,
-        "project",
-        1,
-        Some("build"),
-        Default::default(),
-        None,
-    )
-    .await
-    .unwrap();
+    let execution_filing = cairn_core::execution::filing::ExecutionFiling::new(
+        cairn_core::models::ExecutionSettings::default(),
+    );
     let started = filing::file(
         orch,
         &callback("thread-run"),
@@ -1187,7 +1187,6 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
         1,
         prepared,
         execution_filing,
-        None,
         None,
         LaunchIntent::NewAttempt,
         vec![],
@@ -1317,8 +1316,7 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
         || Ok(None),
         "project",
         "issue",
-        Some("build"),
-        None,
+        &Default::default(),
         None,
         false,
     )
@@ -1350,49 +1348,20 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
         || Ok(Some(origin())),
         "project",
         "issue",
-        Some("build"),
-        None,
+        &Default::default(),
         None,
         false,
     )
     .await
     .unwrap()
     .expect("the issue remembers the PR it stewards");
-    let mut graph = cairn_core::models::RecipeFile::from_yaml(include_str!(
-        "../../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
-    ))
-    .unwrap()
-    .into_recipe(None, Some("project".into()));
-    let builder = graph
-        .nodes
-        .iter()
-        .find(|node| node.name == "Builder")
-        .unwrap()
-        .id
-        .clone();
-    graph.nodes.retain(|node| node.id != builder);
-    graph
-        .edges
-        .retain(|edge| edge.source_node_id != builder && edge.target_node_id != builder);
-    let builderless: cairn_core::models::SnapshotOverrides =
-        serde_json::from_value(serde_json::json!({
-            "recipe": {"id": graph.id, "name": graph.name, "trigger": graph.trigger,
-                       "nodes": graph.nodes, "edges": graph.edges},
-        }))
-        .unwrap();
-    let Err(ComposerRefusal::Refused(failed)) = filing::file_composer_round(
-        orch,
-        round,
-        "issue",
-        "build",
-        Some(cairn_core::models::LaunchCustomization::Snapshot(
-            builderless,
-        )),
-        Default::default(),
-    )
-    .await
+    let without_pr: cairn_core::models::ExecutionSettings =
+        serde_json::from_value(serde_json::json!({"deliver": "report"})).unwrap();
+    let Err(ComposerRefusal::Refused(failed)) =
+        filing::file_composer_round(orch, round, "issue", without_pr.into(), Default::default())
+            .await
     else {
-        panic!("a builderless round launched");
+        panic!("a round with no PR to update launched");
     };
     assert!(failed.contains("was withdrawn"), "{failed}");
     let withdrawn = db
@@ -1443,8 +1412,7 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
         || Ok(Some(origin())),
         "project",
         "issue",
-        Some("build"),
-        None,
+        &Default::default(),
         None,
         false,
     )
@@ -1453,7 +1421,7 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
     .expect("the issue remembers the PR it stewards");
     assert_eq!(round.checked().head_sha, moved);
     let execution =
-        filing::file_composer_round(orch, round, "issue", "build", None, Default::default())
+        filing::file_composer_round(orch, round, "issue", Default::default(), Default::default())
             .await
             .unwrap();
     let round = execution.id.clone();
@@ -1556,20 +1524,16 @@ async fn diverge(steward: &Steward) -> (String, String) {
     let orch = &steward.orch;
     for (path, body) in [
         (
-            "recipes/build.yaml",
-            include_str!("../../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
+            "agents/agent.md",
+            include_str!("../../../../../../packs/core/agents/agent.md"),
         ),
         (
-            "agents/build.md",
-            include_str!("../../../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
+            "agents/review.md",
+            include_str!("../../../../../../packs/core/agents/review.md"),
         ),
         (
-            "agents/planner.md",
-            include_str!("../../../../../cairn-domain/tests/fixtures/legacy-agents/planner.md"),
-        ),
-        (
-            "agents/pr-review.md",
-            include_str!("../../../../../cairn-domain/tests/fixtures/legacy-agents/pr-review.md"),
+            "addons/plan.md",
+            include_str!("../../../../../../packs/core/addons/plan.md"),
         ),
     ] {
         let path = orch.config_dir.join(path);

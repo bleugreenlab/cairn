@@ -91,7 +91,7 @@ use cairn_common::contract::{contract_for, KeyType, MutationSpec};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::payload_keys::{
-    candidate_specs, normalize_payload_keys, retired_noop_keys,
+    candidate_specs, filed_recipe_refusal, normalize_payload_keys, retired_noop_keys,
 };
 use cairn_core::internal::resource_support::values::ResourceAppliedChange;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
@@ -259,6 +259,9 @@ pub(super) fn gate_resource_change(
         return Err(build_failure(index, item, refusal));
     }
     if let Some(refusal) = retired_model_keys_refusal(kind, item.payload.as_ref()) {
+        return Err(build_failure(index, item, refusal));
+    }
+    if let Some(refusal) = filed_recipe_refusal(kind, item.mode, item.payload.as_ref()) {
         return Err(build_failure(index, item, refusal));
     }
     if kind == ResourceKind::IssueExecutions && item.mode == ChangeMode::Append {

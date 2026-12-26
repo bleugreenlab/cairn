@@ -16,8 +16,6 @@ use std::sync::Arc;
 
 const NOW: i64 = 1_900_000_000;
 
-const RECIPE: &str = "chore";
-
 const THREAD_RUN: &str = "run-thread";
 
 const COORD_RUN: &str = "run-coord";
@@ -36,16 +34,16 @@ async fn env(name: &str) -> Env {
     let config_dir = temp.path().join("config");
     let project_dir = temp.path().join("project");
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-    std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
+    std::fs::create_dir_all(config_dir.join("addons")).unwrap();
     std::fs::create_dir_all(project_dir.join(".cairn/agents")).unwrap();
     std::fs::write(
-        config_dir.join("recipes/chore.yaml"),
-        include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"),
+        config_dir.join("agents/agent.md"),
+        include_str!("../../../../../packs/core/agents/agent.md"),
     )
     .unwrap();
     std::fs::write(
-        config_dir.join("agents/build.md"),
-        include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
+        config_dir.join("addons/plan.md"),
+        include_str!("../../../../../packs/core/addons/plan.md"),
     )
     .unwrap();
     let mut seed = format!(
@@ -243,7 +241,7 @@ async fn file_on(env: &Env, run: &str, number: i32, tenet: i64) -> String {
         env,
         run,
         &format!("cairn://p/prj/{number}/executions"),
-        json!({"recipe": RECIPE, "after": on_tenet(tenet)}),
+        json!({"review": false, "after": on_tenet(tenet)}),
     )
     .await
     .unwrap()
@@ -257,7 +255,7 @@ async fn a_top_level_after_beside_execution_files_the_issue_held() {
     call.payload = json!({"changes": [{
         "target": "cairn://p/prj/issues",
         "mode": "append",
-        "payload": {"title": "Held plan", "execution": {"recipe": RECIPE}, "after": on_tenet(tenet)}
+        "payload": {"title": "Held plan", "execution": {"review": false}, "after": on_tenet(tenet)}
     }]});
     let report = cairn_mcp::handlers::write::handle_write(&env.orch, &call).await;
     let parsed: Value = serde_json::from_str(&report).unwrap();
@@ -294,7 +292,7 @@ async fn a_top_level_after_with_no_single_home_or_a_bad_clause_is_refused() {
 
     let both = filing_refusal(
         &env,
-        json!({"title": "t", "execution": {"recipe": RECIPE, "after": on_tenet(tenet)}, "after": on_tenet(tenet)}),
+        json!({"title": "t", "execution": {"review": false, "after": on_tenet(tenet)}, "after": on_tenet(tenet)}),
     )
     .await;
     assert!(
@@ -305,19 +303,19 @@ async fn a_top_level_after_with_no_single_home_or_a_bad_clause_is_refused() {
     let orphan = filing_refusal(&env, json!({"title": "t", "after": on_tenet(tenet)})).await;
     assert!(
         orphan.contains("`after` belongs to `execution`")
-            && orphan.contains("`execution:{recipe:\"…\", after:[…]}`"),
+            && orphan.contains("`execution:{agent:\"…\", after:[…]}`"),
         "{orphan}"
     );
 
     let bad = json!([{"fact": "no_such_fact"}]);
     let inside = filing_refusal(
         &env,
-        json!({"title": "t", "execution": {"recipe": RECIPE, "after": bad}}),
+        json!({"title": "t", "execution": {"review": false, "after": bad}}),
     )
     .await;
     let moved = filing_refusal(
         &env,
-        json!({"title": "t", "execution": {"recipe": RECIPE}, "after": bad}),
+        json!({"title": "t", "execution": {"review": false}, "after": bad}),
     )
     .await;
     assert_eq!(
@@ -330,7 +328,7 @@ async fn a_top_level_after_with_no_single_home_or_a_bad_clause_is_refused() {
 
     let misspelled = filing_refusal(
         &env,
-        json!({"title": "t", "execution": {"recipe": RECIPE, "afer": on_tenet(tenet)}}),
+        json!({"title": "t", "execution": {"review": false, "afer": on_tenet(tenet)}}),
     )
     .await;
     assert!(
@@ -340,13 +338,13 @@ async fn a_top_level_after_with_no_single_home_or_a_bad_clause_is_refused() {
 }
 
 #[tokio::test]
-async fn a_thread_files_any_recipe_without_a_tenet_and_it_starts() {
+async fn a_thread_files_without_a_tenet_and_it_starts() {
     let env = env("tenet-gate-none.db").await;
     write(
         &env,
         THREAD_RUN,
         "cairn://p/prj/1/executions",
-        json!({"recipe": RECIPE}),
+        json!({"review": false}),
     )
     .await
     .unwrap();
@@ -356,7 +354,7 @@ async fn a_thread_files_any_recipe_without_a_tenet_and_it_starts() {
         &env,
         THREAD_RUN,
         "cairn://p/prj/issues",
-        json!({"title": "A plan", "execution": {"recipe": RECIPE}}),
+        json!({"title": "A plan", "execution": {"review": false}}),
     )
     .await
     .unwrap();
@@ -373,8 +371,8 @@ async fn a_filing_carrying_proposal_or_tenet_is_refused_pointing_at_after() {
         json!({"proposal": {"statement": "Plan it."}}),
         json!({"tenet": tenet}),
     ] {
-        let mut appended = json!({"recipe": RECIPE});
-        let mut execution = json!({"recipe": RECIPE});
+        let mut appended = json!({"review": false});
+        let mut execution = json!({"review": false});
         for (key, value) in keys.as_object().unwrap() {
             appended[key] = value.clone();
             execution[key] = value.clone();
@@ -426,7 +424,7 @@ async fn only_the_tenets_append_reports_a_proposed_tenet() {
         &env,
         THREAD_RUN,
         "cairn://p/prj/1/executions",
-        json!({"recipe": RECIPE, "after": on_tenet(1)}),
+        json!({"review": false, "after": on_tenet(1)}),
     )
     .await
     .unwrap();
@@ -436,7 +434,7 @@ async fn only_the_tenets_append_reports_a_proposed_tenet() {
         &env,
         THREAD_RUN,
         "cairn://p/prj/issues",
-        json!({"title": "A plan", "execution": {"recipe": RECIPE, "after": on_tenet(1)}}),
+        json!({"title": "A plan", "execution": {"review": false, "after": on_tenet(1)}}),
     )
     .await
     .unwrap();
@@ -468,7 +466,7 @@ async fn an_after_tenet_clause_holds_the_filing_on_the_verdict() {
         &env,
         THREAD_RUN,
         "cairn://p/prj/1/executions",
-        json!({"recipe": RECIPE, "after": after}),
+        json!({"review": false, "after": after}),
     )
     .await
     .unwrap();
@@ -506,7 +504,7 @@ async fn an_after_tenet_clause_holds_the_filing_on_the_verdict() {
         &env,
         THREAD_RUN,
         "cairn://p/prj/issues",
-        json!({"title": "Second plan", "execution": {"recipe": RECIPE, "after": on_tenet(tenet)}}),
+        json!({"title": "Second plan", "execution": {"review": false, "after": on_tenet(tenet)}}),
     )
     .await
     .unwrap();
@@ -701,54 +699,4 @@ async fn withdrawing_the_tenet_forecloses_its_filing() {
     let report = sweep_at(&env.orch, NOW).await.unwrap();
     assert_eq!(report.foreclosed.len(), 1);
     assert_eq!(thread_messages(&env).await.len(), 1);
-}
-
-#[tokio::test]
-async fn a_filing_names_its_recipe_by_id() {
-    let env = env("tenet-gate-spellings.db").await;
-    let spellings = [format!("{RECIPE}.yaml"), format!("../recipes/{RECIPE}")];
-    for spelling in &spellings {
-        write(
-            &env,
-            THREAD_RUN,
-            "cairn://p/prj/1/executions",
-            json!({"recipe": spelling}),
-        )
-        .await
-        .unwrap_err();
-        write(
-            &env,
-            THREAD_RUN,
-            "cairn://p/prj/issues",
-            json!({"title": "Spelled plan", "execution": {"recipe": spelling}}),
-        )
-        .await
-        .unwrap_err();
-    }
-    assert_eq!(
-        count(
-            &env,
-            "SELECT COUNT(*) FROM issues WHERE title = 'Spelled plan'"
-        )
-        .await,
-        0,
-        "a refused spelling leaves no orphan issue"
-    );
-
-    write(
-        &env,
-        THREAD_RUN,
-        "cairn://p/prj/1/executions",
-        json!({"recipe": "CHORE"}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        texts(
-            &env,
-            "SELECT recipe_id FROM executions WHERE issue_id != 'ip'"
-        )
-        .await,
-        vec!["chore".to_string()]
-    );
 }

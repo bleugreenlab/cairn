@@ -76,19 +76,6 @@ impl StepPreview {
             (Err(error), _) => format!("{name} cannot launch now: {error}"),
         }
     }
-
-    pub(crate) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "node": self.node_id,
-            "allotment": self.allotment,
-            "pinned": self.pin.is_some(),
-            "model": self.model(),
-            "provenance": self.record().map(|record| record.provenance.clone()),
-            "dependsOn": self.depends_on,
-            "stored": matches!(self.pick, Ok(StepPick::Chosen(_))),
-            "error": self.pick.as_ref().err(),
-        })
-    }
 }
 
 pub(crate) fn preview_steps(

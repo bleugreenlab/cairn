@@ -48,7 +48,7 @@ pub use common::{
 pub use workspace::{
     AgySubscriptionTier, ChannelsConfig, ExternalReplyMode, IMessageChannelConfig,
     OpenRouterRouting, OpenRouterSort, Settings, TelegramChannelConfig, UpdateSettings,
-    DEFAULT_MAX_PACED_EXECUTIONS, SHIPPED_DEFAULT_RECIPE,
+    DEFAULT_MAX_PACED_EXECUTIONS,
 };
 
 pub use project::{
@@ -142,18 +142,17 @@ pub use snapshot::{
     merge_agent_patch, AgentSnapshot, ContributionTarget, DelegatedOutputContract,
     DelegatedOwnershipScope, DelegatedSessionMode, DelegatedSessionStrategy, DelegatedStatus,
     DelegatedWorkPacket, DelegationOrigin, ExecutionSnapshot, ForkSource, PinnedSkillPackage,
-    RecipeSnapshot, SkillPrompt, SkillSnapshot, SnapshotOverrides, StackBase, StackEvidence,
-    TaskSkillSelection, TriggerContext, UpstreamCut, DECLARATIVE_GRAPH_EDIT_REFUSAL,
-    SKILL_PROMPT_KEY, SKILL_PROMPT_SHA256_KEY,
+    RecipeSnapshot, SkillPrompt, SkillSnapshot, StackBase, StackEvidence, TaskSkillSelection,
+    TriggerContext, UpstreamCut, SKILL_PROMPT_KEY, SKILL_PROMPT_SHA256_KEY,
 };
 
-pub use launch_deltas::{LaunchCustomization, LaunchDeltas};
+pub use launch_deltas::{ExecutionRequest, LaunchDeltas, LaunchInput};
 
 pub use files::{detect_language, BranchInfo, FileContent};
 
 pub use message::{ChannelType, ClientSender, DeliveryUrgency, Message, MessageRecipient, Wake};
 
-pub use trigger_event::{JobEndedEvent, SkillCalledEvent, TriggerEvent};
+pub use trigger_event::TriggerEvent;
 
 pub use search::{Excerpt, ExcerptSpan, SearchContentType, SearchFilters, SearchResult};
 

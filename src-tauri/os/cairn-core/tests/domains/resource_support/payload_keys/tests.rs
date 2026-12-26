@@ -280,11 +280,11 @@ fn a_key_of_the_one_object_that_takes_it_moves_into_that_object() {
     let (outcome, payload) = normalize(
         ResourceKind::ProjectIssues,
         ChangeMode::Append,
-        json!({"title": "t", "execution": {"recipe": "build"}, "after": after}),
+        json!({"title": "t", "execution": {"review": false}, "after": after}),
     );
     assert_eq!(
         payload,
-        json!({"title": "t", "execution": {"recipe": "build", "after": after}})
+        json!({"title": "t", "execution": {"review": false, "after": after}})
     );
     assert_eq!(
             cairn_common::adjustment::render(&outcome.unwrap()),
@@ -314,7 +314,7 @@ fn a_key_of_the_one_object_that_takes_it_moves_into_that_object() {
         "{error}"
     );
     assert!(
-        error.contains("`execution:{recipe:\"…\", after:[…]}`"),
+        error.contains("`execution:{agent:\"…\", after:[…]}`"),
         "{error}"
     );
     assert_eq!(payload, sent);

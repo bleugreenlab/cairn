@@ -1210,21 +1210,11 @@ pub mod testing {
 
     pub async fn file(env: &Env, number: i32, after: Value) -> Result<String, String> {
         let clauses = super::super::authoring::parse_after(Some(&after), "after")?;
-        let filing = crate::execution::filing::resolve_filing(
-            &env.orch,
-            "prj",
-            number,
-            Some(RECIPE),
-            Default::default(),
-            None,
-        )
-        .await?;
         start_execution_from_collection(
             &env.orch,
             "prj",
             number,
-            filing,
-            None,
+            crate::execution::filing::ExecutionFiling::new(unplanned()),
             None,
             None,
             LaunchIntent::NewAttempt,
@@ -1284,34 +1274,34 @@ pub mod testing {
         NOW
     }
 
-    pub const RECIPE: &str = "chore";
+    pub fn unplanned() -> crate::models::ExecutionSettings {
+        serde_json::from_value(unplanned_fields()).unwrap()
+    }
+
+    pub fn unplanned_fields() -> Value {
+        serde_json::json!({"addons": [], "review": false})
+    }
+
+    pub const UNPLANNED: &str = "PR";
 
     pub async fn env_over(temp: tempfile::TempDir, db: Arc<LocalDb>) -> Env {
         let config_dir = temp.path().join("config");
         let project_dir = temp.path().join("project");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-        std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
+        std::fs::create_dir_all(config_dir.join("addons")).unwrap();
         std::fs::create_dir_all(project_dir.join(".cairn/agents")).unwrap();
         for (path, body) in [
             (
-                "recipes/chore.yaml",
-                include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"),
+                "agents/agent.md",
+                include_str!("../../../../../packs/core/agents/agent.md"),
             ),
             (
-                "recipes/build.yaml",
-                include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
+                "agents/review.md",
+                include_str!("../../../../../packs/core/agents/review.md"),
             ),
             (
-                "agents/build.md",
-                include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
-            ),
-            (
-                "agents/planner.md",
-                include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/planner.md"),
-            ),
-            (
-                "agents/pr-review.md",
-                include_str!("../../../../cairn-domain/tests/fixtures/legacy-agents/pr-review.md"),
+                "addons/plan.md",
+                include_str!("../../../../../packs/core/addons/plan.md"),
             ),
         ] {
             std::fs::write(config_dir.join(path), body).unwrap();

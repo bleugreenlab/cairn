@@ -415,10 +415,6 @@ fn publish_projection(orch: &Orchestrator, execution_id: &str, outcome: &Recompu
         if change.fires_job_ended() {
             let _ = orch.trigger_events.send(TriggerEvent::JobEnded {
                 job_id: change.job_id.clone(),
-                status: change.to.to_string(),
-                execution_id: Some(execution_id.to_string()),
-                issue_id: change.issue_id.clone(),
-                project_id: change.project_id.clone(),
             });
         }
     }

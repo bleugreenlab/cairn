@@ -75,6 +75,7 @@ pub mod references;
 pub mod remote_gui;
 pub mod requests;
 pub mod retired_home;
+pub mod retired_recipes;
 pub mod run_admission;
 pub mod run_contract;
 pub mod run_grammar;

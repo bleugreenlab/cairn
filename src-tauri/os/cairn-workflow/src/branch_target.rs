@@ -75,11 +75,9 @@ fn transform_for_target(
     });
 }
 
-pub const CONTRIBUTION_RECIPE_REFUSAL: &str = "`contribution` runs only on a recipe whose \
-PR node is fed by one builder node and is either terminal or fires only nodes that wait on it \
-opening (a review): the operator-accepted `update` push to the existing upstream PR replaces \
-that PR step, and a review moves to follow the builder. Name a recipe that builds and ends in \
-a PR (cairn://p/PROJECT/recipes lists them). Nothing was filed.";
+pub const CONTRIBUTION_SHAPE_REFUSAL: &str = "`contribution` needs an execution that delivers a \
+PR: the operator-accepted `update` push to the existing upstream PR replaces its PR step. Send \
+deliver:\"pr\", or omit deliver. Nothing was filed.";
 
 const PR_OPEN_PORT: &str = "open";
 
@@ -93,23 +91,21 @@ pub fn prune_for_contribution(snapshot: &mut ExecutionSnapshot) -> Result<(), St
     Ok(())
 }
 
-pub const CUT_RECIPE_REFUSAL: &str = "`cutFrom` runs only on a recipe whose PR node is fed by \
-one builder node and is either terminal or fires only nodes that wait on it opening (a review): \
-the PR step files the contribution request for the builder's branch, and the review checks that \
-branch before anything leaves Cairn. Name a recipe that builds and ends in a PR \
-(cairn://p/PROJECT/recipes lists them). Nothing was filed.";
+pub const CUT_SHAPE_REFUSAL: &str = "`cutFrom` needs an execution that delivers a PR: its PR step \
+files the contribution request for the builder's branch. Send deliver:\"pr\", or omit deliver. \
+Nothing was filed.";
 
 pub fn check_cut_shape(snapshot: &ExecutionSnapshot) -> Result<(), String> {
     contribution_graph(&snapshot.recipe.nodes, &snapshot.recipe.edges)
         .map(|_| ())
-        .map_err(|_| CUT_RECIPE_REFUSAL.to_string())
+        .map_err(|_| CUT_SHAPE_REFUSAL.to_string())
 }
 
 fn contribution_graph(
     nodes: &[RecipeNode],
     edges: &[crate::models::RecipeEdge],
 ) -> Result<(HashSet<String>, Vec<crate::models::RecipeEdge>), String> {
-    let refuse = || Err(CONTRIBUTION_RECIPE_REFUSAL.to_string());
+    let refuse = || Err(CONTRIBUTION_SHAPE_REFUSAL.to_string());
     let control =
         |edge: &crate::models::RecipeEdge| edge.edge_type == crate::models::RecipeEdgeType::Control;
     let agents: HashSet<&str> = nodes

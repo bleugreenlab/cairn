@@ -67,7 +67,7 @@ async fn executions_of(env: &Env, number: i32) -> i64 {
 }
 
 fn build() -> Value {
-    json!({"recipe": "chore"})
+    json!({"addons": [], "review": false})
 }
 
 #[tokio::test]
@@ -148,7 +148,7 @@ async fn a_preview_or_a_refused_filing_adopts_nothing() {
         "room to spare, so nothing would hold it: {preview}"
     );
 
-    let unknown = file_as(&env, Some(ALPHA), 210, json!({"recipe": "no-such-recipe"}))
+    let unknown = file_as(&env, Some(ALPHA), 210, json!({"agent": "no-such-agent"}))
         .await
         .unwrap_err();
     assert!(!unknown.contains("adopted"), "{unknown}");
@@ -156,7 +156,7 @@ async fn a_preview_or_a_refused_filing_adopts_nothing() {
         &env,
         Some(ALPHA),
         210,
-        json!({"recipe": "chore", "lifecycle": "sideways"}),
+        json!({"addons": [], "review": false, "lifecycle": "sideways"}),
     )
     .await
     .unwrap_err();
@@ -165,7 +165,7 @@ async fn a_preview_or_a_refused_filing_adopts_nothing() {
         &env,
         Some(ALPHA),
         210,
-        json!({"recipe": "chore", "branch": "base"}),
+        json!({"addons": [], "review": false, "branch": "base"}),
     )
     .await
     .unwrap_err();
@@ -183,7 +183,7 @@ async fn a_start_refused_after_adoption_keeps_the_parent_and_says_so() {
         &env,
         Some(ALPHA),
         210,
-        json!({"recipe": "chore",
+        json!({"addons": [], "review": false,
                "after": [{"fact": "issue_resolution", "issue": "cairn://p/prj/210", "resolution": "merged"}]}),
     )
     .await

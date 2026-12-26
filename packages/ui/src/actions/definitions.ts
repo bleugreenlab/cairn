@@ -253,13 +253,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("n", "meta")),
   },
   {
-    id: "execution.cycleRecipe",
-    label: "Cycle through recipes",
-    category: "actions",
-    contexts: ["issueDetail", "dialog"],
-    defaultSequence: keySequence(keybind("j", "meta")),
-  },
-  {
     id: "execution.cycleModel",
     label: "Choose launch model",
     category: "actions",

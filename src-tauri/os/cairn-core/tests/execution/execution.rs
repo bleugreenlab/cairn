@@ -1,4 +1,3 @@
-mod accumulator;
 mod actions;
 mod advancement;
 mod approvals;
@@ -24,7 +23,6 @@ mod pacing;
 mod placement;
 mod queue;
 mod recipe;
-mod recipe_resolution;
 mod report_resolution;
 mod resolution_cleanups;
 mod review_rounds;
@@ -36,7 +34,6 @@ mod snapshot_edit;
 mod teardown;
 mod terminal_recovery_clock;
 mod terminal_refs;
-mod triggers;
 mod checks_base_compile {
     mod evaluator;
 }

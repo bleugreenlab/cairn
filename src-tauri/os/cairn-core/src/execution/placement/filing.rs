@@ -45,8 +45,8 @@ pub struct FilingSnapshot {
     pub project_key: String,
     #[serde(default)]
     pub issue: String,
-    #[serde(default)]
-    pub recipe: String,
+    #[serde(default, alias = "recipe")]
+    pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_until: Option<String>,
 }
@@ -67,10 +67,7 @@ impl FilingSnapshot {
             }
             _ => self.state.clone(),
         };
-        let mut line = format!(
-            "{} on recipe {}; it is {standing}.",
-            self.issue, self.recipe
-        );
+        let mut line = format!("{} as {}; it is {standing}.", self.issue, self.label);
         if self.queued.is_some() {
             line.push(' ');
             line.push_str(&self.move_hint());
@@ -554,7 +551,7 @@ pub async fn capture_placement(
             concat!(
                 "SELECT p.key,i.parent_thread_id,COALESCE(t.name,p.key),CASE WHEN ",
                 cairn_db::gated_unreleased_sql!(),
-                " THEN 'held' ELSE e.status END,i.number,e.seq,e.recipe_id
+                " THEN 'held' ELSE e.status END,i.number,e.seq,COALESCE(json_extract(e.snapshot,'$.recipe.name'),e.recipe_id)
          FROM executions e JOIN issues i ON i.id=e.issue_id JOIN projects p ON p.id=i.project_id
          LEFT JOIN threads t ON t.id=i.parent_thread_id WHERE e.id=?1"
             ),
@@ -616,7 +613,7 @@ pub async fn capture_placement(
         .unwrap_or((false, None));
     let execution_uri =
         cairn_uri::build_issue_execution_uri(&facts.0, facts.4 as i32, facts.5 as i32);
-    let (issue, recipe) = (format!("{}/{}", facts.0, facts.4), facts.6);
+    let (issue, label) = (format!("{}/{}", facts.0, facts.4), facts.6);
     let mut snapshot = from_queue(
         &state,
         positions.as_ref(),
@@ -634,7 +631,7 @@ pub async fn capture_placement(
     snapshot.reason = reason;
     snapshot.forecast = forecast;
     snapshot.issue = issue;
-    snapshot.recipe = recipe;
+    snapshot.label = label;
     Ok((snapshot, placement.map(|placement| placement.id)))
 }
 
@@ -710,7 +707,7 @@ pub fn from_queue(
         forecast: None,
         project_key,
         issue: String::new(),
-        recipe: String::new(),
+        label: String::new(),
         held_until: None,
     }
 }

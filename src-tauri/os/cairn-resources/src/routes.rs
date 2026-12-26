@@ -24,7 +24,7 @@ fn sink_kind(s: &RouteSink) -> &'static str {
     match s {
         RouteSink::Channel { .. } => "channel (retired)",
         RouteSink::Message { .. } => "message",
-        RouteSink::Issue { .. } => "issue",
+        RouteSink::Issue(_) => "issue",
         RouteSink::Label { .. } => "label",
     }
 }

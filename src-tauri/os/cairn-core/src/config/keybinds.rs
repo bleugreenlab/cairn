@@ -521,7 +521,7 @@ mod tests {
     fn rejects_override_conflicting_with_alternative() {
         let mut file = KeybindsFile::default();
         file.set_keybind(
-            "execution.cycleRecipe",
+            "execution.cycleModel",
             vec![stroke("Enter", vec![Modifier::Ctrl])],
         )
         .unwrap_err();

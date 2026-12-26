@@ -30,7 +30,6 @@ pub enum SettingsSection {
     ImageModel,
     SpeechModel,
     EmbeddingModel,
-    DefaultRecipe,
     OpenrouterRouting,
     RouteCallsViaOpenRouter,
     PrivateDedicatedProcessCapacity,
@@ -47,7 +46,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 35] = [
         Self::MaxThinkingTokens,
         Self::MergeType,
         Self::OrphanCleanupDays,
@@ -70,7 +69,6 @@ impl SettingsSection {
         Self::ImageModel,
         Self::SpeechModel,
         Self::EmbeddingModel,
-        Self::DefaultRecipe,
         Self::OpenrouterRouting,
         Self::RouteCallsViaOpenRouter,
         Self::PrivateDedicatedProcessCapacity,
@@ -110,7 +108,6 @@ impl SettingsSection {
             Self::ImageModel => "imageModel",
             Self::SpeechModel => "speechModel",
             Self::EmbeddingModel => "embeddingModel",
-            Self::DefaultRecipe => "defaultRecipe",
             Self::OpenrouterRouting => "openrouterRouting",
             Self::RouteCallsViaOpenRouter => "routeCallsViaOpenRouter",
             Self::PrivateDedicatedProcessCapacity => "privateDedicatedProcessCapacity",

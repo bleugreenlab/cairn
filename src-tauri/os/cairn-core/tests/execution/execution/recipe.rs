@@ -1,25 +1,20 @@
-use cairn_config::allotment::{model_ref, AllotmentEntry};
-use cairn_core::config::project_source_context::ProjectSourceContext;
-use cairn_core::config::{agents as config_agents, library_roots};
+use cairn_config::allotment::AllotmentEntry;
 use cairn_core::execution::canonical;
 use cairn_core::execution::recipe::{
-    build_execution_snapshot_from_files, carry_former_name, check_node_constraints,
-    get_selected_recipe, insert_issue_execution_atomic, prepare_issue_launch,
-    preview_execution_launch, resolve_execution_owner, resolve_launch_nodes, IssueLaunch,
-    LaunchGates, LaunchIntent, LaunchOverrides, LaunchSelectionOverride, NewExecution,
-    ResolvedLaunchNode,
+    build_execution_snapshot_from_files, check_node_constraints, insert_issue_execution_atomic,
+    prepare_issue_launch, preview_execution_launch, resolve_execution_owner, IssueLaunch,
+    LaunchGates, LaunchIntent, NewExecution,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{
-    BranchTarget, ExecutionSnapshot, LaunchCustomization, ModelSelection, RecipeEdgeType,
-    RecipeNode, RecipeNodeType, RecipeSnapshot, TriggerType,
+    BranchTarget, ExecutionSnapshot, RecipeEdgeType, RecipeNode, RecipeNodeType, RecipeSnapshot,
+    TriggerType,
 };
 use cairn_db::turso::params;
 use std::sync::Arc;
 
 mod tests {
     use super::*;
-    use cairn_config::allotment::parse_model_ref;
 
     #[test]
     fn execution_owner_preflight_pins_addons_and_refuses_incompatible_roles() {
@@ -139,36 +134,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_former_name_is_carried_only_when_no_file_answers_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let config_dir = temp.path();
-        std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
-        std::fs::write(
-            config_dir.join("recipes/build.yaml"),
-            include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
-        )
-        .unwrap();
-        let roots = LibraryRoots::workspace(config_dir);
-        assert_eq!(
-            carry_former_name(&roots, "PlanBuild").unwrap(),
-            ("build".to_string(), Some("PlanBuild".to_string()))
-        );
-        std::fs::write(
-            config_dir.join("recipes/planbuild.yaml"),
-            include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"),
-        )
-        .unwrap();
-        assert_eq!(
-            carry_former_name(&roots, "planbuild").unwrap(),
-            ("planbuild".to_string(), None)
-        );
-    }
     use cairn_config::allotment::NodeConstraints;
     #[allow(unused_imports)]
-    use cairn_config::library::{LibraryRoots, Origin};
-    use cairn_core::execution::model_selection::testing::{run_entries, windows};
-    use cairn_core::models::{AgentNodeConfig, Model, NodePosition, RecipeEdge, RecipeTrigger};
+    use cairn_config::library::LibraryRoots;
+    use cairn_core::models::{AgentNodeConfig, NodePosition, RecipeEdge, RecipeTrigger};
 
     fn install_declarative_fixture(orch: &Orchestrator) {
         for (path, body) in [
@@ -184,10 +153,6 @@ mod tests {
                 "addons/plan.md",
                 include_str!("../../../../../packs/core/addons/plan.md"),
             ),
-            (
-                "recipes/build.yaml",
-                include_str!("../../../../../packs/core/recipes/build.yaml"),
-            ),
         ] {
             let path = orch.config_dir.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -197,12 +162,12 @@ mod tests {
 
     #[tokio::test]
     async fn default_filing_and_preview_survive_exhausted_supply() {
-        use cairn_core::execution::filing::{resolve_filing, start_execution_from_collection};
+        use cairn_core::execution::filing::{start_execution_from_collection, ExecutionFiling};
         use cairn_core::execution::gates::{
             authoring::parse_after,
             sweep::testing::{env, execution},
         };
-        use cairn_core::execution::model_selection::testing::{band, discovered, rung};
+        use cairn_core::execution::model_selection::testing::{band, discovered, rung, windows};
         use cairn_models::types::{catalog::ProviderModelCatalog, usage::ProviderUsageSnapshot};
         use serde_json::json;
 
@@ -227,12 +192,11 @@ mod tests {
             error: None,
         });
 
-        let preview =
-            || preview_execution_launch(orch, "p", Some("i2"), None, Default::default(), None);
+        let preview = || preview_execution_launch(orch, "p", Some("i2"), Default::default(), None);
         let available = preview().await.unwrap();
         assert!(available.model.is_some(), "{:?}", available.blocked_reason);
         let (_, snapshot) =
-            prepare_issue_launch(orch, Some("i2"), "build", "p", None, None, None, None)
+            prepare_issue_launch(orch, Some("i2"), "p", &Default::default(), None, None, None)
                 .await
                 .unwrap();
         assert!(matches!(
@@ -274,10 +238,8 @@ mod tests {
             available.resolved.unwrap().models
         );
 
-        let filing = resolve_filing(orch, "prj", 2, None, Default::default(), None)
-            .await
-            .unwrap();
-        assert_eq!(filing.resolution.recipe, "build");
+        let filing = ExecutionFiling::new(cairn_core::models::ExecutionSettings::default());
+        assert_eq!(filing.label(), "PR · plan · review");
         let after = parse_after(
             Some(&json!([{
                 "fact": "issue_resolution", "issue": "cairn://p/prj/1", "resolution": "merged"
@@ -290,7 +252,6 @@ mod tests {
             "prj",
             2,
             filing,
-            None,
             None,
             None,
             LaunchIntent::NewAttempt,
@@ -333,16 +294,12 @@ mod tests {
             (json!("report"), false),
             (json!("none"), false),
         ] {
-            let requested = cairn_domain::RequestedExecution {
-                preset: None,
-                settings: serde_json::from_value(json!({"deliver": deliver, "review": false}))
-                    .unwrap(),
-            };
+            let requested: cairn_core::models::ExecutionSettings =
+                serde_json::from_value(json!({"deliver": deliver, "review": false})).unwrap();
             let preview = preview_execution_launch(
                 &env.orch,
                 "p",
                 Some("i2"),
-                None,
                 requested.clone(),
                 Some(BranchTarget::Base),
             )
@@ -351,9 +308,8 @@ mod tests {
             let launch = prepare_issue_launch(
                 &env.orch,
                 Some("i2"),
-                "declarative",
                 "p",
-                Some(LaunchCustomization::Contract(requested)),
+                &requested.into(),
                 Some(BranchTarget::Base),
                 None,
                 None,
@@ -583,7 +539,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_succession_parallel_and_automatic_do_not_replace_pending() {
+    async fn pending_succession_parallel_does_not_replace_pending() {
         use cairn_core::execution::gates::sweep::testing::{count, env};
         let env = env("pending-independent.db").await;
         cairn_core::execution::gates::sweep::testing::file(
@@ -599,32 +555,11 @@ mod tests {
         let parallel = pending_filing(&env, "parallel", LaunchIntent::ParallelAlternative, true)
             .await
             .unwrap();
-        let automatic = pending_filing(&env, "automatic", LaunchIntent::AutomaticTrigger, false)
-            .await
-            .unwrap();
-        let automatic_again = pending_filing(
-            &env,
-            "automatic-again",
-            LaunchIntent::AutomaticTrigger,
-            false,
-        )
-        .await
-        .unwrap();
         assert_eq!(
             parallel.lifecycle,
             cairn_core::models::ExecutionLifecycle::Parallel
         );
-        assert_eq!(
-            automatic.lifecycle,
-            cairn_core::models::ExecutionLifecycle::Canonical
-        );
-        assert_eq!(
-            automatic_again.lifecycle,
-            cairn_core::models::ExecutionLifecycle::Parallel
-        );
         assert!(parallel.supersessions.is_empty());
-        assert!(automatic.supersessions.is_empty());
-        assert!(automatic_again.supersessions.is_empty());
         assert_eq!(pending_state(&env, &held).await, "pending");
         assert_eq!(
             count(
@@ -658,12 +593,10 @@ mod tests {
             .await
             .unwrap(),
             cairn_core::execution::gates::sweep::ReleaseOutcome::Released,
-            "an independent automatic canonical must not strand the held next attempt"
+            "an independent parallel attempt must not strand the held next attempt"
         );
         assert_eq!(pending_state(&env, &held).await, "canonical");
-        assert_eq!(pending_state(&env, "automatic").await, "superseded");
         assert_eq!(pending_state(&env, "parallel").await, "parallel");
-        assert_eq!(pending_state(&env, "automatic-again").await, "parallel");
         assert!(
             count(
                 &env,
@@ -729,237 +662,22 @@ mod tests {
         }
     }
 
-    fn file_agent(id: &str, models: &[&str]) -> config_agents::FileAgent {
-        config_agents::FileAgent {
-            id: id.to_string(),
-            name: format!("Agent {id}"),
-            description: String::new(),
-            prompt: "do work".to_string(),
-            models: cairn_config::allotment::parse_allotment(models).unwrap_or_default(),
-            fence: None,
-            skills: None,
-            hooks: None,
-            icon: None,
-            bundles: Vec::new(),
-            origin: Origin::Project { key: "demo".into() },
-            file_path: std::path::PathBuf::new(),
-            seed_budget_tokens: None,
-            seed_eras: None,
-            read_only: false,
-            system: false,
-        }
-    }
-
-    fn offered() -> Vec<ModelSelection> {
-        ["claude/sonnet", "claude/opus", "codex/gpt-5.6-sol"]
-            .into_iter()
-            .map(|raw| parse_model_ref(raw).unwrap())
-            .collect()
-    }
-
-    fn preview(
-        recipe: &RecipeSnapshot,
-        overrides: &LaunchOverrides,
-        agent_models: &[&str],
-        serves_session: impl Fn(&ModelSelection) -> Result<(), String>,
-    ) -> Vec<ResolvedLaunchNode> {
-        resolve_launch_nodes(
-            recipe,
-            overrides,
-            &[AllotmentEntry::Pool("md".into())],
-            offered(),
-            |id| Ok((id != "ghost").then(|| file_agent(id, agent_models))),
-            |allotment, constraints| {
-                run_entries(allotment, constraints, &windows).map_err(String::from)
-            },
-            serves_session,
-        )
-    }
-
-    fn chosen(row: &ResolvedLaunchNode) -> String {
-        model_ref(&row.resolved.as_ref().expect("a preview").selection)
-    }
-
     #[test]
-    fn a_row_previews_the_pick_with_its_provenance() {
-        let out = preview(
-            &recipe(vec![agent_node("n1", "builder")], &[]),
-            &LaunchOverrides::default(),
-            &["lg"],
-            |_| Ok(()),
-        );
-        let row = out[0].resolved.as_ref().unwrap();
-        assert_eq!(chosen(&out[0]), "codex/gpt-5.6-sol");
-        assert!(!row.preview.pinned);
-        assert_eq!(
-            row.preview.allotment,
-            vec![AllotmentEntry::Pool("lg".into())]
-        );
-    }
-
-    #[test]
-    fn the_default_and_an_allotment_override_are_what_the_row_selects_within() {
-        let nodes = recipe(vec![agent_node("n1", "builder")], &[]);
-        let out = preview(&nodes, &LaunchOverrides::default(), &[], |_| Ok(()));
-        assert_eq!(
-            out[0].resolved.as_ref().unwrap().preview.allotment,
-            vec![AllotmentEntry::Pool("md".into())]
-        );
-        let mut overrides = LaunchOverrides::default();
-        overrides.nodes.insert(
-            "n1".into(),
-            LaunchSelectionOverride::Allotment(vec![AllotmentEntry::Pool("sm".into())]),
-        );
-        let out = preview(&nodes, &overrides, &["lg"], |_| Ok(()));
-        assert_eq!(chosen(&out[0]), "claude/haiku");
-    }
-
-    #[test]
-    fn an_unknown_pool_is_a_row_error_that_can_still_be_pinned() {
-        let out = preview(
-            &recipe(vec![agent_node("n1", "weird")], &[]),
-            &LaunchOverrides::default(),
-            &["xl"],
-            |_| Ok(()),
-        );
-        assert!(out[0].resolved.is_none());
-        assert!(!out[0].available.is_empty());
-    }
-
-    #[test]
-    fn a_concrete_override_pins_verbatim_and_is_selectable() {
-        let mut overrides = LaunchOverrides::default();
-        let pin = ModelSelection::new("claude", Model::new("custom-xl"));
-        overrides
-            .nodes
-            .insert("n1".into(), LaunchSelectionOverride::Concrete(pin.clone()));
-        let out = preview(
-            &recipe(vec![agent_node("n1", "builder")], &[]),
-            &overrides,
-            &["lg"],
-            |_| Ok(()),
-        );
-        let row = out[0].resolved.as_ref().unwrap();
-        assert_eq!(row.selection, pin);
-        assert!(row.preview.pinned);
-        assert!(out[0].available.contains(&pin));
-    }
-
-    #[test]
-    fn a_constrained_row_depends_on_its_upstream_pick() {
-        let out = preview(
-            &recipe(
-                vec![agent_node("n1", "builder"), reviewing("n2", "n1")],
-                &[("n1", "n2")],
-            ),
-            &LaunchOverrides::default(),
-            &["lg"],
-            |_| Ok(()),
-        );
-        assert_eq!(chosen(&out[0]), "codex/gpt-5.6-sol");
-        assert_eq!(chosen(&out[1]), "claude/opus");
-        let review = &out[1].resolved.as_ref().unwrap().preview;
-        assert_eq!(review.depends_on, vec!["Node n1"]);
-    }
-
-    #[test]
-    fn a_constraint_naming_a_node_that_is_not_upstream_is_a_row_error() {
-        let nodes = recipe(
-            vec![agent_node("n1", "builder"), reviewing("n2", "n1")],
-            &[("n2", "n1")],
-        );
-        let out = preview(&nodes, &LaunchOverrides::default(), &["lg"], |_| Ok(()));
-        assert!(out[1]
-            .error
-            .as_ref()
-            .unwrap()
-            .contains("not an agent node upstream"));
-        assert!(check_node_constraints(&nodes).is_err());
-    }
-
-    #[test]
-    fn a_missing_agent_is_a_row_error() {
-        let out = preview(
-            &recipe(vec![agent_node("n1", "ghost")], &[]),
-            &LaunchOverrides::default(),
-            &["lg"],
-            |_| Ok(()),
-        );
-        assert!(out[0].error.as_ref().unwrap().contains("not found"));
-    }
-
-    #[test]
-    fn a_pin_that_cannot_hold_a_session_says_so() {
-        let mut overrides = LaunchOverrides::default();
-        overrides.nodes.insert(
-            "n1".into(),
-            LaunchSelectionOverride::Concrete(ModelSelection::new(
-                "codex",
-                Model::new("gpt-image-2"),
-            )),
-        );
-        let out = preview(
-            &recipe(vec![agent_node("n1", "builder")], &[]),
-            &overrides,
-            &["lg"],
-            |selection| {
-                if selection.model.as_str() == "gpt-image-2" {
-                    Err("'gpt-image-2' on codex serves only image".to_string())
-                } else {
-                    Ok(())
-                }
-            },
-        );
-        assert_eq!(
-            out[0].error.as_deref(),
-            Some("codex/gpt-image-2: 'gpt-image-2' on codex serves only image")
-        );
-    }
-
-    #[test]
-    fn a_launch_override_round_trips_its_wire_shape() {
-        let allotment: LaunchSelectionOverride =
-            serde_json::from_value(serde_json::json!({"kind": "allotment", "value": ["lg"]}))
-                .unwrap();
-        assert!(matches!(allotment, LaunchSelectionOverride::Allotment(_)));
-        let pin: LaunchSelectionOverride = serde_json::from_value(serde_json::json!({
-            "kind": "concrete", "value": {"backend": "claude", "model": "opus"}
-        }))
-        .unwrap();
-        assert!(matches!(pin, LaunchSelectionOverride::Concrete(_)));
-        assert!(serde_json::from_value::<LaunchSelectionOverride>(
-            serde_json::json!({"kind": "tier", "value": "lg"})
-        )
-        .is_err());
-    }
-
-    fn recipe_yaml(name: &str) -> String {
-        format!(
-            "cairnVersion: 1\nname: {name}\ntrigger: manual\nnodes:\n  - id: trigger-1\n    type: trigger\n    name: Trigger\n    position: 0@0\nedges: []\n"
-        )
+    fn a_constraint_naming_a_node_that_is_not_upstream_is_refused() {
+        let nodes = || vec![agent_node("n1", "builder"), reviewing("n2", "n1")];
+        assert!(check_node_constraints(&recipe(nodes(), &[("n1", "n2")])).is_ok());
+        let refusal = check_node_constraints(&recipe(nodes(), &[("n2", "n1")])).unwrap_err();
+        assert!(refusal.contains("not an agent node upstream"), "{refusal}");
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_pack_pinned_launch_snapshots_the_pinned_pack_s_recipe() {
+    async fn a_project_agent_keeps_its_body_as_the_declarative_owner() {
         use cairn_config::library::{test_support, LibraryKind};
         let temp = tempfile::tempdir().unwrap();
         let config_dir = temp.path().join("home");
         let project_dir = temp.path().join("repo");
         std::fs::create_dir_all(&project_dir).unwrap();
         test_support::install_pack_lock(&config_dir, "core", &[]);
-        test_support::write_item(
-            &test_support::pack_root(&config_dir, "core"),
-            LibraryKind::Recipe,
-            "build",
-            &recipe_yaml("Core Build"),
-        );
-        test_support::write_item(
-            &config_dir,
-            LibraryKind::Recipe,
-            "build",
-            &recipe_yaml("My Build"),
-        );
-
         let local = Arc::new(cairn_core_base::storage::migrated_test_db("pinned-launch.db").await);
         let index = Arc::new(
             cairn_core_base::storage::SearchIndex::open_or_create(temp.path().join("index"))
@@ -975,36 +693,6 @@ mod tests {
             cairn_core::surface_testing::surface_ports(),
         )
         .build();
-
-        let source = ProjectSourceContext {
-            project_id: "p".into(),
-            project_key: "p".into(),
-            checkout: project_dir.clone(),
-            workspace: None,
-        };
-        let snapshot_of = |reference: &str| {
-            let recipe = get_selected_recipe(&config_dir, &source, reference)?;
-            build_execution_snapshot_from_files(
-                &orch,
-                &library_roots::roots(&config_dir, Some(&source)),
-                &recipe,
-                None,
-                "p",
-                TriggerType::Manual,
-                None,
-                None,
-                None,
-            )
-        };
-
-        assert_eq!(snapshot_of("build").unwrap().recipe.name, "My Build");
-        assert_eq!(
-            snapshot_of("cairn://packs/core/recipes/build")
-                .unwrap()
-                .recipe
-                .name,
-            "Core Build"
-        );
 
         let roots = LibraryRoots::workspace(&config_dir).with_project(test_support::project(
             &project_dir,
@@ -1062,30 +750,6 @@ mod tests {
                 &snapshot, owner, &settings
             )
             .contains("cairn:~/create-pr")
-        );
-
-        std::fs::remove_file(config_dir.join("recipes/build.yaml")).unwrap();
-        test_support::install_pack_lock(&config_dir, "extra", &[]);
-        test_support::write_item(
-            &test_support::pack_root(&config_dir, "extra"),
-            LibraryKind::Recipe,
-            "build",
-            &recipe_yaml("Extra Build"),
-        );
-        assert!(snapshot_of("build").is_err());
-        assert_eq!(
-            snapshot_of("cairn://packs/core/recipes/build")
-                .unwrap()
-                .recipe
-                .name,
-            "Core Build"
-        );
-        assert_eq!(
-            snapshot_of("cairn://packs/extra/recipes/build")
-                .unwrap()
-                .recipe
-                .name,
-            "Extra Build"
         );
     }
 }

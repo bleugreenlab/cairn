@@ -27,77 +27,44 @@ pub(super) fn refuse_place(
     }
 }
 
-pub(super) fn parse_execution_contract(
+pub(super) fn parse_execution_request(
     index: usize,
     item: &ChangeItem,
     payload: Option<&serde_json::Value>,
     prefix: &str,
-    recipe: Option<&str>,
-) -> ResourceMutationResult<Option<cairn_core::models::RequestedExecution>> {
-    let mut settings = serde_json::Map::new();
-    for key in ["agent", "deliver", "addons", "review", "models", "skills"] {
-        if let Some(value) = payload.and_then(|payload| payload.get(key)) {
-            let field = serde_json::json!({key: value});
-            if value.is_null() {
-                return Err(build_failure(
-                    index,
-                    item,
-                    format!("{prefix}.{key} cannot be null"),
-                ));
-            }
-            serde_json::from_value::<cairn_core::models::ExecutionSettings>(field)
-                .map_err(|error| build_failure(index, item, format!("{prefix}.{key}: {error}")))?;
-            settings.insert(key.into(), value.clone());
-        }
-    }
-    if settings.is_empty() {
-        return Ok(None);
-    }
-    if payload
-        .and_then(|payload| payload.get("overrides"))
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err(build_failure(
-            index,
-            item,
-            format!("{prefix}: execution settings cannot be combined with graph overrides"),
-        ));
-    }
-    let settings = serde_json::from_value(serde_json::Value::Object(settings))
-        .map_err(|error| build_failure(index, item, format!("{prefix}: {error}")))?;
-    Ok(Some(cairn_core::models::RequestedExecution {
-        preset: recipe.map(str::to_owned),
+) -> ResourceMutationResult<cairn_core::models::ExecutionRequest> {
+    let Some(payload) = payload else {
+        return Ok(Default::default());
+    };
+    let settings = match payload.as_object() {
+        Some(fields) => cairn_core::models::ExecutionSettings::from_filed(fields, prefix)
+            .map_err(|error| build_failure(index, item, error))?,
+        None => Default::default(),
+    };
+    Ok(cairn_core::models::ExecutionRequest {
         settings,
-    }))
+        overrides: parse_launch_overrides(index, item, payload, prefix)?,
+    })
 }
 
-struct FilingKeys<'a> {
-    recipe: Option<&'a str>,
-    contract: Option<cairn_core::models::RequestedExecution>,
+struct FilingKeys {
+    request: cairn_core::models::ExecutionRequest,
     branch_target: Option<cairn_core::models::BranchTarget>,
     continuity: Option<cairn_core::models::Continuity>,
     contribution: Option<cairn_core::upstream_contributions::filing::ContributionRef>,
     cut: Option<Vec<cairn_core::upstream_contributions::cut::CutSourceRef>>,
     cut_onto: Option<cairn_core::upstream_contributions::stack::CutOntoRef>,
-    overrides: Option<cairn_core::models::LaunchDeltas>,
     after: Vec<cairn_core::routes::TriggerClause>,
     intent: cairn_core::internal::execution::recipe::LaunchIntent,
 }
 
-fn parse_filing_keys<'a>(
+fn parse_filing_keys(
     index: usize,
-    item: &'a ChangeItem,
+    item: &ChangeItem,
     adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
-) -> ResourceMutationResult<FilingKeys<'a>> {
+) -> ResourceMutationResult<FilingKeys> {
     let payload = item.payload.as_ref();
-    let recipe = match payload.and_then(|p| p.get("recipe")) {
-        Some(value) => Some(
-            value
-                .as_str()
-                .ok_or_else(|| build_failure(index, item, "payload.recipe must be a string"))?,
-        ),
-        None => None,
-    };
+    let request = parse_execution_request(index, item, payload, "payload")?;
     let branch_target = match payload.and_then(|p| p.get("branch")) {
         Some(value) => {
             let raw = value
@@ -160,7 +127,6 @@ fn parse_filing_keys<'a>(
                 .map_err(|error| build_failure(index, item, format!("payload.cutOnto {error}")))?,
         ),
     };
-    let overrides = parse_launch_overrides(index, item, payload)?;
     let after = parse_after_clauses(
         index,
         item,
@@ -192,14 +158,12 @@ fn parse_filing_keys<'a>(
         "payload.place",
     )?;
     Ok(FilingKeys {
-        recipe,
-        contract: parse_execution_contract(index, item, payload, "payload", recipe)?,
+        request,
         branch_target,
         continuity,
         contribution,
         cut,
         cut_onto,
-        overrides,
         after,
         intent,
     })
@@ -218,14 +182,12 @@ pub(super) async fn dispatch(
     let summary = match (resource, item.mode) {
         (CairnResource::IssueExecutions { project, number }, ChangeMode::Append) => {
             let FilingKeys {
-                recipe,
-                contract,
+                request: launch,
                 branch_target,
                 continuity,
                 contribution,
                 cut,
                 cut_onto,
-                overrides,
                 mut after,
                 intent,
             } = parse_filing_keys(index, item, &mut adjustments)?;
@@ -265,24 +227,7 @@ pub(super) async fn dispatch(
                         ),
                     ));
                 }
-                let creator = cairn_core::internal::execution::recipe_resolution::ResolutionCreator::of_request(
-                    orch, request,
-                )
-                .await;
-                let mut filing = executions::resolve_contract_filing(
-                    orch,
-                    project,
-                    *number,
-                    recipe,
-                    contract.clone(),
-                    creator,
-                    item.payload
-                        .as_ref()
-                        .and_then(|p| p.get("overrides"))
-                        .cloned(),
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?;
+                let mut filing = executions::ExecutionFiling::new(launch);
                 filing.principal =
                     cairn_core::internal::execution::gates::cancellation::filing_actor(
                         orch, request,
@@ -294,7 +239,6 @@ pub(super) async fn dispatch(
                     project,
                     *number,
                     &filing,
-                    overrides.as_ref(),
                     branch_target,
                     Some(original.continuity.clone()),
                     None,
@@ -306,7 +250,7 @@ pub(super) async fn dispatch(
                 if dry_run {
                     return Ok(Some(format!(
                         "Would file successor issue \"{title}\" and its execution from {}. The original was not reopened.\n{}",
-                        original.start, filing.resolution.line()
+                        original.start, filing.settings_line()
                     )));
                 }
                 let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
@@ -326,12 +270,8 @@ pub(super) async fn dispatch(
                     None,
                     Some(
                         cairn_core::internal::issues::mutations::CreateExecutionSpec {
-                            contract: filing.contract,
+                            request: filing.request,
                             principal: filing.principal,
-                            recipe: Some(filing.resolution.recipe),
-                            creator: filing.creator,
-                            overrides_filed: filing.overrides_filed,
-                            overrides,
                             after,
                             branch_target,
                             continuity: Some(original.continuity),
@@ -388,25 +328,7 @@ pub(super) async fn dispatch(
                 }
                 _ => None,
             };
-            let creator =
-                cairn_core::internal::execution::recipe_resolution::ResolutionCreator::of_request(
-                    orch, request,
-                )
-                .await;
-            let mut filing = executions::resolve_contract_filing(
-                orch,
-                project,
-                *number,
-                recipe,
-                contract,
-                creator,
-                item.payload
-                    .as_ref()
-                    .and_then(|p| p.get("overrides"))
-                    .cloned(),
-            )
-            .await
-            .map_err(|error| build_failure(index, item, error))?;
+            let mut filing = executions::ExecutionFiling::new(launch);
             filing.principal =
                 cairn_core::internal::execution::gates::cancellation::filing_actor(orch, request)
                     .await
@@ -442,10 +364,7 @@ pub(super) async fn dispatch(
                     project,
                     *number,
                     contribution,
-                    &filing.resolution.recipe,
-                    overrides
-                        .clone()
-                        .map(cairn_core::models::LaunchCustomization::Deltas),
+                    &filing.request,
                     branch_target,
                     continuity.clone(),
                 )
@@ -469,7 +388,6 @@ pub(super) async fn dispatch(
                     project,
                     *number,
                     &filing,
-                    overrides.as_ref(),
                     branch_target,
                     continuity.clone(),
                     resolved_cut
@@ -499,7 +417,7 @@ pub(super) async fn dispatch(
                     } else {
                         "file a held"
                     },
-                    filing.resolution.line()
+                    filing.settings_line()
                 )
             } else {
                 let mut adopted = None;
@@ -541,7 +459,6 @@ pub(super) async fn dispatch(
                         checked,
                         filing,
                         continuity,
-                        overrides,
                         intent,
                         after,
                         adopt_parent,
@@ -562,7 +479,6 @@ pub(super) async fn dispatch(
                                     filing,
                                     branch_target,
                                     continuity,
-                                    overrides,
                                     intent,
                                     after,
                                     Some(cairn_core::upstream_contributions::UpstreamLaunch::Cut(
@@ -580,7 +496,6 @@ pub(super) async fn dispatch(
                                     filing,
                                     branch_target,
                                     continuity,
-                                    overrides,
                                     intent,
                                     after,
                                 )
@@ -755,19 +670,17 @@ fn parse_gate_patch(
     )?)))
 }
 
-pub(super) fn parse_launch_overrides(
+fn parse_launch_overrides(
     index: usize,
     item: &ChangeItem,
-    payload: Option<&serde_json::Value>,
+    payload: &serde_json::Value,
+    prefix: &str,
 ) -> ResourceMutationResult<Option<cairn_core::models::LaunchDeltas>> {
-    let Some(value) = payload
-        .and_then(|payload| payload.get("overrides"))
-        .filter(|value| !value.is_null())
-    else {
+    let Some(value) = payload.get("overrides").filter(|value| !value.is_null()) else {
         return Ok(None);
     };
     let deltas = cairn_core::models::LaunchDeltas::parse(value)
-        .map_err(|error| build_failure(index, item, format!("payload.{error}")))?;
+        .map_err(|error| build_failure(index, item, format!("{prefix}.{error}")))?;
     Ok((!deltas.is_empty()).then_some(deltas))
 }
 

@@ -264,7 +264,7 @@ pub const RETIRED_AGENTS: &[(&str, RetiredAgent)] = &[
     ("debug", RetiredAgent::Refuse("use `agent`")),
     ("report", RetiredAgent::Refuse("use `agent`, with `deliver: \"report\"` for a reporting issue")),
     ("investigate", RetiredAgent::Refuse("use `agent` with `skills: [\"investigate\"]`")),
-    ("cairn-setup", RetiredAgent::Refuse("use the `setup` recipe (`execution: {recipe: \"setup\"}`)")),
+    ("cairn-setup", RetiredAgent::Refuse("use `execution: {addons: [], review: false, skills: [\"setup\", \"project-config\"]}`")),
     ("proctor", RetiredAgent::NotFound),
 ];
 

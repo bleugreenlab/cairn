@@ -740,3 +740,67 @@ fn absent_dedupe_stays_absent_in_emitted_yaml() {
     let parsed = parse(&graph_route("{ kind: channel, register: notify }", "")).unwrap();
     assert!(!serde_yaml::to_string(&parsed).unwrap().contains("dedupe"));
 }
+
+fn issue_sink(extra: &str) -> Result<IssueSink, String> {
+    let route = parse(&graph_route(
+        &format!("{{ kind: issue, labels: [github], {extra} }}"),
+        "",
+    ))?;
+    let sink = route.sinks().find_map(|sink| match sink {
+        RouteSink::Issue(sink) => Some(sink.clone()),
+        _ => None,
+    });
+    Ok(sink.unwrap())
+}
+
+#[test]
+fn an_issue_sink_starts_work_only_when_execution_is_present() {
+    let absent = issue_sink("").unwrap();
+    assert!(absent.execution.is_none());
+    assert_eq!(
+        serde_json::to_value(RouteSink::Issue(absent)).unwrap(),
+        serde_json::json!({"kind": "issue", "labels": ["github"]})
+    );
+    let defaults = issue_sink("execution: {}").unwrap();
+    assert_eq!(defaults.execution, Some(Default::default()));
+    assert_eq!(
+        serde_json::to_value(RouteSink::Issue(defaults)).unwrap()["execution"],
+        serde_json::json!({})
+    );
+    let chosen = issue_sink("execution: {deliver: report, skills: [investigate]}").unwrap();
+    assert_eq!(
+        serde_json::to_value(chosen.execution).unwrap(),
+        serde_json::json!({"deliver": "report", "skills": ["investigate"]})
+    );
+}
+
+#[test]
+fn a_saved_null_recipe_loads_and_is_not_written_back() {
+    let saved = issue_sink("recipe: null").unwrap();
+    assert!(saved.execution.is_none());
+    assert!(serde_json::to_value(RouteSink::Issue(saved))
+        .unwrap()
+        .get("recipe")
+        .is_none());
+}
+
+#[test]
+fn an_issue_sink_refuses_recipes_and_anything_but_literal_settings() {
+    for (extra, expected) in [
+        ("recipe: chore", "\"review\":false"),
+        ("recipe: mine", "deliver?"),
+        ("execution:", "omit the key"),
+        ("execution: null", "omit the key"),
+        ("execution: true", "omit the key"),
+        ("execution: {plan: true}", "no key `plan`"),
+        ("execution: {team: true}", "no key `team`"),
+        ("execution: {branch: base}", "no key `branch`"),
+        ("execution: {agent: null}", "execution.agent cannot be null"),
+        ("execution: {agent: {field: author}}", "execution.agent"),
+        ("execution: {skills: {field: labels}}", "execution.skills"),
+        ("execution: {deliver: {field: kind}}", "execution.deliver"),
+    ] {
+        let refusal = issue_sink(extra).unwrap_err();
+        assert!(refusal.contains(expected), "{extra}: {refusal}");
+    }
+}

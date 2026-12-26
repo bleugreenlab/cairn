@@ -104,6 +104,7 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
     exercise_skill_bytes(&repo).await;
     exercise_project_layer(&repo).await;
     exercise_addon_branch(&repo).await;
+    exercise_route_branch(&repo).await;
     assert_main_untouched();
     let patched_head = repo.branch_head();
     let ledger_before = count_rows(
@@ -703,6 +704,82 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         .join(".cairn/skills/generic-created")
         .exists());
     assert_eq!(repo.branch_head(), code_before);
+}
+
+async fn exercise_route_branch(repo: &ChangeTestRepo) {
+    let team = include_str!("../../../../packs/core/addons/team.md");
+    let reader = "---\nname: Reader\ndescription: Reads only\nreadOnly: true\n---\n\nRead.";
+    let agent = include_str!("../../../../packs/core/agents/agent.md");
+    for (path, content) in [
+        ("addons/team.md", team),
+        ("agents/agent.md", agent),
+        ("agents/reader.md", reader),
+    ] {
+        let path = repo.config.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let definitions = repo
+        .change_report(json!({"changes": [
+            {"target": "cairn://p/chg/addons", "mode": "create",
+                "payload": {"id": "team", "content": team}},
+            {"target": "cairn://p/chg/addons", "mode": "create",
+                "payload": {"id": "project-notes",
+                    "content": "---\nname: Project notes\n---\n\nProject notes."}},
+            {"target": "cairn://p/chg/agents", "mode": "create",
+                "payload": {"name": "Project Builder", "description": "Builds here", "prompt": "Build."}}
+        ]}))
+        .await;
+    assert_successful_change(&definitions, 3);
+    assert!(repo.logical_exists(".cairn/agents/project-builder.md"));
+
+    for (name, execution, refusal) in [
+        (
+            "project-team",
+            json!({"agent": "reader", "addons": ["team"]}),
+            None,
+        ),
+        (
+            "project-only",
+            json!({"agent": "project-builder", "addons": ["project-notes"]}),
+            None,
+        ),
+        (
+            "reader-alone",
+            json!({"agent": "reader", "addons": []}),
+            Some("read-only"),
+        ),
+        (
+            "missing-addon",
+            json!({"agent": "project-builder", "addons": ["absent"]}),
+            Some("absent"),
+        ),
+    ] {
+        let report = repo
+            .change_report(json!({"changes": [{
+                "target": "cairn://p/chg/routes", "mode": "create",
+                "payload": {"definition": {
+                    "name": name, "description": "File mentions.", "enabled": true,
+                    "nodes": [
+                        {"id": "mention", "type": "trigger", "when": {"fact": "github_comment"}},
+                        {"id": "work", "type": "sink",
+                            "sink": {"kind": "issue", "labels": ["github"], "execution": execution}}
+                    ],
+                    "edges": [{"from": "mention", "to": "work"}]
+                }}
+            }]}))
+            .await;
+        if let Some(expected) = refusal {
+            assert!(report.to_string().contains(expected), "{name}: {report}");
+        } else {
+            assert_successful_change(&report, 1);
+        }
+        assert_eq!(
+            repo.logical_exists(&format!(".cairn/routes/{name}.yaml")),
+            refusal.is_none(),
+            "{name}: {report}"
+        );
+    }
 }
 
 async fn exercise_addon_branch(repo: &ChangeTestRepo) {

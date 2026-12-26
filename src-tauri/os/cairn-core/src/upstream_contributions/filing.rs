@@ -10,7 +10,7 @@ use super::refresh::ClaimOutcome;
 use crate::execution::filing::{ExecutionFiling, StartedExecution};
 use crate::execution::recipe::LaunchPlacement;
 use crate::github::cli::{OriginRepo, UpstreamRepo};
-use crate::models::{BranchTarget, Continuity, ContributionTarget, LaunchCustomization};
+use crate::models::{BranchTarget, Continuity, ContributionTarget, ExecutionRequest};
 use crate::operator_requests::{Filer, OperatorOrigin};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
@@ -436,8 +436,7 @@ pub async fn prepare_round(
     project_key: &str,
     number: i32,
     explicit: Option<ContributionRef>,
-    recipe_id: &str,
-    customization: Option<crate::models::LaunchCustomization>,
+    request: &ExecutionRequest,
     branch: Option<BranchTarget>,
     continuity: Option<Continuity>,
 ) -> Result<Option<CheckedContribution>, String> {
@@ -457,12 +456,11 @@ pub async fn prepare_round(
         return Ok(None);
     };
     refuse_launch_options(branch, continuity.as_ref())?;
-    crate::execution::recipe::check_issue_launch(
+    crate::execution::recipe::prepare_issue_launch(
         orch,
         Some(&issue_id),
-        recipe_id,
         &project_id,
-        customization,
+        request,
         branch,
         continuity.clone(),
         Some(super::UpstreamKind::Steward),
@@ -569,8 +567,7 @@ pub async fn prepare_composer_round(
     operator: impl FnOnce() -> Result<Option<OperatorOrigin>, String>,
     project_id: &str,
     issue_id: &str,
-    recipe_id: Option<&str>,
-    customization: Option<LaunchCustomization>,
+    request: &ExecutionRequest,
     branch: Option<BranchTarget>,
     seeded: bool,
 ) -> Result<Option<ComposerRound>, ComposerRefusal> {
@@ -586,12 +583,10 @@ pub async fn prepare_composer_round(
     if seeded {
         return Err(format!(
             "Seeded nodes cannot start a stewardship round: the round waits for its adoption to \
-             be accepted before any node runs. Start Build without seeded nodes. {NOTHING_FILED}"
+             be accepted before any node runs. Start it without seeded nodes. {NOTHING_FILED}"
         )
         .into());
     }
-    let recipe_id =
-        recipe_id.ok_or("Select Build to configure a stewardship round.".to_string())?;
     if branch == Some(BranchTarget::Base) {
         return Err(
             "A stewardship round cannot commit to the base branch. Choose New branch."
@@ -599,24 +594,16 @@ pub async fn prepare_composer_round(
                 .into(),
         );
     }
-    crate::execution::recipe::check_issue_launch(
+    crate::execution::recipe::prepare_issue_launch(
         orch,
         Some(issue_id),
-        recipe_id,
         project_id,
-        customization,
+        request,
         branch,
         None,
         Some(super::UpstreamKind::Steward),
     )
-    .await
-    .map_err(|error| match error.as_str() {
-        cairn_workflow::branch_target::CONTRIBUTION_RECIPE_REFUSAL =>
-            "This recipe needs a builder feeding a terminal PR step. Select Build or restore those steps in the composer.".into(),
-        crate::execution::review_verdicts::NO_VERDICT_RECIPE =>
-            "This recipe needs a review that follows the builder on its branch and produces a verdict. Select Build or restore its review and verdict steps in the composer.".into(),
-        _ => error,
-    })?;
+    .await?;
     if let Some(upstream) = named.repository.as_deref() {
         let contribution = store::find_by_pr(&db, project_id, upstream, named.number)
             .await
@@ -669,8 +656,7 @@ pub async fn file_composer_round(
     orch: &Orchestrator,
     round: ComposerRound,
     issue_id: &str,
-    recipe_id: &str,
-    customization: Option<LaunchCustomization>,
+    request: ExecutionRequest,
     placement: LaunchPlacement,
 ) -> Result<crate::models::Execution, ComposerRefusal> {
     let ComposerRound { checked, operator } = round;
@@ -678,15 +664,7 @@ pub async fn file_composer_round(
         .await
         .map_err(|error| error.to_string())?;
     let (key, number) = issue_address(&db, issue_id).await?;
-    let mut filing = crate::execution::filing::resolve_filing(
-        orch,
-        &key,
-        number,
-        Some(recipe_id),
-        crate::execution::recipe_resolution::ResolutionCreator::desktop(),
-        None,
-    )
-    .await?;
+    let mut filing = ExecutionFiling::new(request);
     filing.principal = Some(crate::execution::gates::cancellation::Actor {
         kind: "operator".into(),
         id: None,
@@ -702,7 +680,6 @@ pub async fn file_composer_round(
         checked,
         filing,
         None,
-        customization,
         crate::execution::recipe::LaunchIntent::NewAttempt,
         Vec::new(),
         async { Ok(()) },
@@ -717,20 +694,6 @@ pub async fn file_composer_round(
 pub struct ContributionFiling {
     pub named: ContributionRef,
     pub filer: CallbackRequest,
-}
-
-pub async fn check_recipe(
-    orch: &Orchestrator,
-    project_id: &str,
-    recipe_id: &str,
-) -> Result<(), String> {
-    let mut snapshot =
-        crate::execution::recipe::snapshot_for_launch(orch, project_id, recipe_id).await?;
-    crate::execution::branch_target::prune_for_contribution(&mut snapshot)?;
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    crate::execution::review_verdicts::require_verdict_node(&db, &snapshot).await
 }
 
 #[derive(Debug, Clone)]
@@ -863,7 +826,6 @@ pub async fn file(
     checked: CheckedContribution,
     filing: ExecutionFiling,
     continuity: Option<Continuity>,
-    overrides: Option<crate::models::LaunchDeltas>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
 ) -> Result<StartedExecution, String> {
@@ -875,7 +837,6 @@ pub async fn file(
         checked,
         filing,
         continuity,
-        overrides,
         intent,
         after,
         async { Ok(()) },
@@ -892,7 +853,6 @@ pub async fn file_after_claim(
     checked: CheckedContribution,
     filing: ExecutionFiling,
     continuity: Option<Continuity>,
-    overrides: Option<crate::models::LaunchDeltas>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
     before_start: impl Future<Output = Result<(), String>>,
@@ -905,7 +865,6 @@ pub async fn file_after_claim(
         checked,
         filing,
         continuity,
-        overrides.map(LaunchCustomization::Deltas),
         intent,
         after,
         before_start,
@@ -924,7 +883,6 @@ async fn file_after_claim_as(
     checked: CheckedContribution,
     filing: ExecutionFiling,
     continuity: Option<Continuity>,
-    customization: Option<LaunchCustomization>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
     before_start: impl Future<Output = Result<(), String>>,
@@ -969,7 +927,6 @@ async fn file_after_claim_as(
             target,
             filing,
             continuity,
-            customization,
             intent,
             after,
             initiated_via,
@@ -994,7 +951,6 @@ async fn adopt_and_start(
     target: ContributionTarget,
     filing: ExecutionFiling,
     continuity: Option<Continuity>,
-    customization: Option<LaunchCustomization>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
     initiated_via: Option<&str>,
@@ -1024,7 +980,6 @@ async fn adopt_and_start(
                 filing,
                 None,
                 continuity,
-                customization,
                 intent,
                 after,
                 Some(

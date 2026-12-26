@@ -14,7 +14,6 @@ const CAPABILITY_BEARING_SETTINGS: &[&str] = &[
     "embeddingModel",
     "openrouterRouting",
     "routeCallsViaOpenRouter",
-    "defaultRecipe",
     "buildServices",
     "inference",
     "servedApi",

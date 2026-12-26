@@ -36,28 +36,6 @@ pub(crate) async fn resolve_project_and_issue(
     resolved.ok_or_else(|| format!("Issue {}/{} not found", key, number))
 }
 
-pub async fn check_create_launch(
-    orch: &Orchestrator,
-    project_id: &str,
-    recipe: &str,
-    customization: Option<crate::models::LaunchCustomization>,
-    branch_target: Option<crate::models::BranchTarget>,
-    continuity: Option<crate::models::Continuity>,
-    upstream: Option<crate::upstream_contributions::UpstreamKind>,
-) -> Result<(), String> {
-    crate::execution::recipe::check_issue_launch(
-        orch,
-        None,
-        recipe,
-        project_id,
-        customization,
-        branch_target,
-        continuity,
-        upstream,
-    )
-    .await
-}
-
 pub struct ResolvedFiling {
     pub issue_id: String,
     pub title: String,
@@ -158,84 +136,57 @@ pub async fn resolved_filing(
 
 pub struct ExecutionFiling {
     pub(crate) prepared: Option<Box<(crate::models::Recipe, crate::models::ExecutionSnapshot)>>,
-    pub contract: Option<crate::models::RequestedExecution>,
+    pub request: crate::models::ExecutionRequest,
     pub principal: Option<crate::execution::gates::cancellation::Actor>,
-    pub resolution: crate::execution::recipe_resolution::RecipeResolution,
-    pub creator: crate::execution::recipe_resolution::ResolutionCreator,
-    pub overrides_filed: Option<serde_json::Value>,
 }
 
 impl ExecutionFiling {
-    fn contract_customization(&self) -> Option<crate::models::LaunchCustomization> {
-        self.contract
-            .clone()
-            .map(crate::models::LaunchCustomization::Contract)
+    pub fn new(request: impl Into<crate::models::ExecutionRequest>) -> Self {
+        Self {
+            prepared: None,
+            request: request.into(),
+            principal: None,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        self.described(crate::models::EffectiveExecutionSettings::label)
+    }
+
+    pub fn settings_line(&self) -> String {
+        self.described(crate::models::EffectiveExecutionSettings::line)
+    }
+
+    fn described(
+        &self,
+        describe: impl Fn(&crate::models::EffectiveExecutionSettings) -> String,
+    ) -> String {
+        match self.request.settings.resolve(&Default::default()) {
+            Ok(settings) => describe(&settings),
+            Err(error) => error,
+        }
+    }
+
+    fn refile_payload(&self) -> String {
+        let fields = match serde_json::to_value(&self.request.settings) {
+            Ok(serde_json::Value::Object(fields)) => fields,
+            _ => Default::default(),
+        };
+        let mut parts: Vec<String> = fields
+            .iter()
+            .filter(|(key, _)| key.as_str() != "models")
+            .map(|(key, value)| format!("{key}:{value}"))
+            .collect();
+        parts.push("models:[...]".into());
+        format!("{{{}}}", parts.join(","))
     }
 }
-pub async fn resolve_filing(
-    orch: &Orchestrator,
-    project_key: &str,
-    number: i32,
-    named: Option<&str>,
-    creator: crate::execution::recipe_resolution::ResolutionCreator,
-    overrides_filed: Option<serde_json::Value>,
-) -> Result<ExecutionFiling, String> {
-    resolve_contract_filing(
-        orch,
-        project_key,
-        number,
-        named,
-        None,
-        creator,
-        overrides_filed,
-    )
-    .await
-}
 
-pub async fn resolve_contract_filing(
-    orch: &Orchestrator,
-    project_key: &str,
-    number: i32,
-    named: Option<&str>,
-    contract: Option<crate::models::RequestedExecution>,
-    creator: crate::execution::recipe_resolution::ResolutionCreator,
-    overrides_filed: Option<serde_json::Value>,
-) -> Result<ExecutionFiling, String> {
-    let owning_db = orch.db.for_project(project_key).await;
-    let (project_id, issue_id, _) =
-        resolve_project_and_issue(&owning_db, project_key, number).await?;
-    let facts = crate::execution::recipe_resolution::issue_facts(&owning_db, &issue_id).await?;
-    let resolution = if contract
-        .as_ref()
-        .is_some_and(|contract| contract.preset.is_none())
-    {
-        crate::execution::recipe_resolution::RecipeResolution::declarative()
-    } else {
-        crate::execution::recipe_resolution::resolve_execution_recipe(
-            orch,
-            &project_id,
-            &facts,
-            named,
-        )
-        .await?
-    };
-    Ok(ExecutionFiling {
-        prepared: None,
-        contract,
-        principal: None,
-        resolution,
-        creator,
-        overrides_filed,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 pub async fn check_filing(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
     filing: &ExecutionFiling,
-    overrides: Option<&crate::models::LaunchDeltas>,
     branch_target: Option<crate::models::BranchTarget>,
     continuity: Option<crate::models::Continuity>,
     upstream: Option<crate::upstream_contributions::UpstreamKind>,
@@ -243,21 +194,17 @@ pub async fn check_filing(
     let owning_db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
         resolve_project_and_issue(&owning_db, project_key, number).await?;
-    crate::execution::recipe::check_issue_launch(
+    crate::execution::recipe::prepare_issue_launch(
         orch,
         Some(&issue_id),
-        &filing.resolution.recipe,
         &project_id,
-        filing.contract_customization().or_else(|| {
-            overrides
-                .cloned()
-                .map(crate::models::LaunchCustomization::Deltas)
-        }),
+        &filing.request,
         branch_target,
         continuity,
         upstream,
     )
     .await
+    .map(|_| ())
 }
 
 async fn queue_standing(orch: &Orchestrator, execution_id: &str) -> String {
@@ -304,7 +251,7 @@ pub fn resolution_lines(
     seq: i32,
 ) -> String {
     use crate::execution::launch_preview::StepPick;
-    let mut lines = vec![filing.resolution.line()];
+    let mut lines = vec![filing.settings_line()];
     lines.extend(ends);
     match steps {
         Ok(steps) => lines.extend(steps.iter().map(|step| step.line())),
@@ -343,15 +290,9 @@ pub fn resolution_lines(
             "change a step: patch {execution_uri} {{agent:\"<agent>\",snapshot:{{models:[...]}}}}"
         )),
     }
-    let agent = steps
-        .as_ref()
-        .ok()
-        .and_then(|steps| steps.iter().find_map(|step| step.agent_id.clone()))
-        .unwrap_or_else(|| "<agent>".to_string());
     fixes.push(format!(
-        "re-run: append {{recipe:\"{recipe}\",overrides:{{agents:{{{agent}:{{models:[...]}}}}}}}} \
-         to {issue_uri}/executions (supersedes execution {seq})",
-        recipe = filing.resolution.recipe
+        "re-run: append {} to {issue_uri}/executions (supersedes execution {seq})",
+        filing.refile_payload()
     ));
     lines.push(fixes.join(" · "));
     lines.join("\n")
@@ -372,7 +313,6 @@ pub async fn start_execution_from_collection(
     filing: ExecutionFiling,
     branch_target: Option<crate::models::BranchTarget>,
     continuity: Option<crate::models::Continuity>,
-    overrides: Option<crate::models::LaunchDeltas>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
 ) -> Result<String, String> {
@@ -383,7 +323,6 @@ pub async fn start_execution_from_collection(
         filing,
         branch_target,
         continuity,
-        overrides,
         intent,
         after,
         None::<crate::upstream_contributions::UpstreamLaunch>,
@@ -400,7 +339,6 @@ pub async fn start_execution(
     filing: ExecutionFiling,
     branch_target: Option<crate::models::BranchTarget>,
     continuity: Option<crate::models::Continuity>,
-    overrides: Option<crate::models::LaunchDeltas>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
     upstream: Option<impl Into<crate::upstream_contributions::UpstreamLaunch>>,
@@ -412,7 +350,6 @@ pub async fn start_execution(
         filing,
         branch_target,
         continuity,
-        overrides.map(crate::models::LaunchCustomization::Deltas),
         intent,
         after,
         upstream.map(Into::into),
@@ -430,7 +367,6 @@ pub(crate) async fn start_execution_placed(
     mut filing: ExecutionFiling,
     branch_target: Option<crate::models::BranchTarget>,
     continuity: Option<crate::models::Continuity>,
-    customization: Option<crate::models::LaunchCustomization>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
     upstream: Option<crate::upstream_contributions::UpstreamLaunch>,
@@ -441,28 +377,11 @@ pub(crate) async fn start_execution_placed(
     let (project_id, issue_id, title) =
         resolve_project_and_issue(&owning_db, project_key, number).await?;
     let key = cairn_uri::canonical_project(project_key);
-    let recipe = Some(filing.resolution.recipe.as_str());
-    let customization = if let Some(prepared) = filing.prepared.take() {
-        Some(crate::models::LaunchCustomization::Prepared(prepared))
-    } else {
-        match (&filing.contract, customization) {
-            (Some(_), Some(_)) => {
-                return Err("Execution settings cannot be combined with graph overrides".into())
-            }
-            (Some(contract), None) => Some(crate::models::LaunchCustomization::Contract(
-                contract.clone(),
-            )),
-            (None, None)
-                if filing.resolution.source
-                    != crate::execution::recipe_resolution::RecipeSource::Named =>
-            {
-                Some(crate::models::LaunchCustomization::Contract(
-                    Default::default(),
-                ))
-            }
-            (None, customization) => customization,
-        }
+    let input = match filing.prepared.take() {
+        Some(prepared) => crate::models::LaunchInput::Prepared(prepared),
+        None => crate::models::LaunchInput::Request(filing.request.clone()),
     };
+    let label = filing.label();
 
     let superseded = if matches!(intent, crate::execution::recipe::LaunchIntent::NewAttempt) {
         canonical_execution(&owning_db, &issue_id).await
@@ -470,15 +389,14 @@ pub(crate) async fn start_execution_placed(
         None
     };
 
-    let launched = crate::execution::recipe::start_recipe_execution_and_advance_attributed(
+    let launched = crate::execution::recipe::start_execution_and_advance(
         orch,
         &issue_id,
-        recipe,
         &project_id,
         initiated_via,
         branch_target,
         continuity,
-        customization,
+        input,
         crate::models::TriggerType::Manual,
         intent,
         &after,
@@ -517,35 +435,9 @@ pub(crate) async fn start_execution_placed(
         &project_id,
     )
     .await;
-    let preview = match &steps {
-        Ok(steps) => serde_json::Value::Array(steps.iter().map(|step| step.to_json()).collect()),
-        Err(error) => serde_json::json!([{ "error": error }]),
-    };
-    if let Err(error) = crate::execution::recipe_resolution::record_resolution(
-        &owning_db,
-        crate::execution::recipe_resolution::ResolutionRecord {
-            resolution: &filing.resolution,
-            project_id: &project_id,
-            issue_id: &issue_id,
-            execution_id: &execution.id,
-            creator: &filing.creator,
-            overrides: filing.overrides_filed.as_ref(),
-            preview: &preview,
-            supersedes_execution_id: superseded.as_ref().map(|(id, _)| id.as_str()),
-        },
-    )
-    .await
-    {
-        log::warn!(
-            "execution {} started without its resolution record: {error}",
-            execution.id
-        );
-    }
     let ends =
         match crate::execution::launch_preview::execution_recipe(&owning_db, &execution.id).await {
-            Ok(recipe) => Some(crate::execution::recipe_resolution::recipe_end_line(
-                &recipe, &key,
-            )),
+            Ok(recipe) => Some(crate::execution::resolution_report::end_line(&recipe)),
             Err(error) => {
                 log::warn!(
                     "execution {} filed without its end line: {error}",
@@ -611,20 +503,13 @@ pub(crate) async fn start_execution_placed(
     let mut filing_reply = match &snapshot {
         Some(snapshot) => format!("Filed {}", snapshot.filing_line()),
         None => format!(
-            "Filed {key}/{number} on recipe {}{}.",
-            execution.recipe_id,
+            "Filed {key}/{number} as {label}{}.",
             standing
                 .as_deref()
                 .map(|standing| format!("; it is {standing}"))
                 .unwrap_or_default()
         ),
     };
-    let renamed = filing
-        .resolution
-        .renamed_line()
-        .map(|line| format!("{line}\n"))
-        .unwrap_or_default();
-    filing_reply.insert_str(0, &renamed);
     for adjustment in &launched.launch_adjustments {
         filing_reply.push('\n');
         filing_reply.push_str(adjustment);
@@ -644,7 +529,7 @@ pub(crate) async fn start_execution_placed(
     }
     let record = serde_json::json!({
         "uri": format!("{issue_uri}/executions/{seq}"),
-        "recipe": execution.recipe_id,
+        "label": label,
         "state": standing.as_deref().map(coarse_state),
         "agent": first_agent,
         "model": first_model,
@@ -660,7 +545,7 @@ pub(crate) async fn start_execution_placed(
         let held = held_filing_summary(
             &format!("{key}/{number} \"{title}\""),
             seq,
-            &execution.recipe_id,
+            &label,
             &issue_uri,
             evaluation,
             matches!(intent, crate::execution::recipe::LaunchIntent::NewAttempt)
@@ -669,7 +554,7 @@ pub(crate) async fn start_execution_placed(
         let overlap = snapshot
             .map(|snapshot| format!("\n{}", snapshot.line()))
             .unwrap_or_default();
-        return Ok(started(format!("{renamed}{held}{overlap}\n{resolved}")));
+        return Ok(started(format!("{held}{overlap}\n{resolved}")));
     }
     let lineage = match superseded {
         Some(prior) => format!(
@@ -693,15 +578,15 @@ pub(crate) async fn start_execution_placed(
         None => queue_standing(orch, &execution.id).await,
     };
     Ok(started(format!(
-        "{}Started execution {} for {}/{} \"{}\" (recipe '{}').{}{} Watch {} for attention.\n{}",
-        renamed, seq, key, number, title, execution.recipe_id, lineage, queued, issue_uri, resolved
+        "Started execution {} for {}/{} \"{}\" ({}).{}{} Watch {} for attention.\n{}",
+        seq, key, number, title, label, lineage, queued, issue_uri, resolved
     )))
 }
 
 fn held_filing_summary(
     issue: &str,
     seq: i32,
-    recipe_id: &str,
+    label: &str,
     issue_uri: &str,
     evaluation: &crate::execution::gates::sweep::Evaluation,
     next_attempt: Option<Option<i64>>,
@@ -733,7 +618,7 @@ fn held_filing_summary(
         )
     };
     format!(
-        "Filed execution {seq} for {issue} (recipe '{recipe_id}') HELD: no jobs and no \
+        "Filed execution {seq} for {issue} ({label}) HELD: no jobs and no \
          slot until {waiting}. It starts on its own when the last gate is satisfied.\
          {attempt}{foreclosed}{exit}"
     )
@@ -952,9 +837,12 @@ pub async fn edit_execution_agent(
         ));
     }
 
-    let actor = crate::execution::recipe_resolution::ResolutionCreator::of_request(orch, request)
-        .await
-        .uri;
+    let actor = match request.run_id {
+        Some(_) => cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
+            .await
+            .ok(),
+        None => None,
+    };
     crate::execution::snapshot_edit::update_execution_agent(
         orch,
         &execution_id,

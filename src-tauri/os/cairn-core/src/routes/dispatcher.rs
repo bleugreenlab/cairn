@@ -863,8 +863,8 @@ pub async fn sink_preview(
                 serde_json::json!({"nodeId":node_id,"kind":"label","labels":labels,"error":error})
             }
         },
-        RouteSink::Issue { labels, recipe } => {
-            serde_json::json!({"nodeId":node_id,"kind":"issue","project":fields.get("project"),"title":fields.get("title").or_else(||fields.get("text")),"description":fields.get("body").or_else(||fields.get("description")),"labels":labels,"recipe":recipe})
+        RouteSink::Issue(super::IssueSink { labels, execution }) => {
+            serde_json::json!({"nodeId":node_id,"kind":"issue","project":fields.get("project"),"title":fields.get("title").or_else(||fields.get("text")),"description":fields.get("body").or_else(||fields.get("description")),"labels":labels,"execution":execution})
         }
     }
 }
@@ -938,7 +938,7 @@ pub async fn fire_issue_sink(
     orch: &Orchestrator,
     fields: &BTreeMap<String, Value>,
     labels: &[String],
-    recipe: Option<&str>,
+    execution: Option<&crate::models::ExecutionSettings>,
     origin: Option<&cairn_core_base::issues::authorship::IssueAuthorship>,
 ) -> Result<String, String> {
     let origin = origin
@@ -972,33 +972,19 @@ pub async fn fire_issue_sink(
         origin,
     )
     .await?;
-    if let Some(recipe) = recipe {
-        let filing = crate::execution::filing::resolve_filing(
+    if let Some(settings) = execution {
+        crate::execution::filing::start_execution_from_collection(
             orch,
             project,
             outcome.number,
-            Some(recipe),
-            crate::execution::recipe_resolution::ResolutionCreator::route_dispatcher(),
+            crate::execution::filing::ExecutionFiling::new(settings.clone()),
             None,
-        );
-        let started = match filing.await {
-            Ok(filing) => {
-                crate::execution::filing::start_execution_from_collection(
-                    orch,
-                    project,
-                    outcome.number,
-                    filing,
-                    None,
-                    None,
-                    None,
-                    crate::execution::recipe::LaunchIntent::NewAttempt,
-                    Vec::new(),
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
-        started.map_err(|error| {
+            None,
+            crate::execution::recipe::LaunchIntent::NewAttempt,
+            Vec::new(),
+        )
+        .await
+        .map_err(|error| {
             format!(
                 "{} was created, but execution start failed: {error}",
                 outcome.uri
@@ -1317,7 +1303,7 @@ async fn dispatch_into(
                     .await;
                     settle(orch, &begun, Outcome::delivery(result, None)).await?;
                 }
-                RouteSink::Issue { labels, recipe } => {
+                RouteSink::Issue(super::IssueSink { labels, execution }) => {
                     let begun = begin(
                         orch,
                         firing,
@@ -1331,7 +1317,7 @@ async fn dispatch_into(
                             orch,
                             fields,
                             labels,
-                            recipe.as_deref(),
+                            execution.as_ref(),
                             fact.origin.as_ref(),
                         ),
                     )
@@ -1388,7 +1374,7 @@ async fn record(
         FiringSink::Route(RouteSink::Message { target, .. }) => {
             ("message", target.fixed().cloned())
         }
-        FiringSink::Route(RouteSink::Issue { .. }) => ("issue", None),
+        FiringSink::Route(RouteSink::Issue(_)) => ("issue", None),
         FiringSink::Route(RouteSink::Label { .. }) => ("label", None),
         FiringSink::Decision(node_id) => ("decision", Some(node_id.to_string())),
     };

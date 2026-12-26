@@ -1468,7 +1468,7 @@ pub(super) async fn read_issue_execution(
             let execution_id = execution_id.clone();
             Box::pin(async move {
                 Ok::<_, cairn_core_base::storage::DbError>(
-                    cairn_core::internal::execution::recipe_resolution::resolution_block(
+                    cairn_core::internal::execution::resolution_report::resolution_block(
                         conn,
                         &execution_id,
                     )

@@ -537,7 +537,8 @@ async fn plan_other(
     if kind == LibraryKind::Route && mode != ChangeMode::Delete {
         let (_, _, route) = super::routes::definition(payload)?;
         let roots = cairn_config::library::LibraryRoots::workspace(&orch.config_dir);
-        cairn_core::routes::validate_references_with(
+        let project_id = super::routes::project_id(orch, Some(project)).await?;
+        cairn_core::routes::validate_references(
             orch,
             &route,
             &|reference| {
@@ -547,23 +548,54 @@ async fn plan_other(
                 cairn_core::config::responses::get_response(&roots, reference)
                     .map(|file| file.map(|file| file.definition))
             },
-            &|reference| {
-                if let Some(path) = existing_path(files, LibraryKind::Recipe, reference)? {
-                    let recipe = cairn_core::models::RecipeFile::from_yaml(&files[&path])?;
-                    let validation = recipe.validate();
-                    if !validation.valid {
-                        return Err(validation.errors.join(", "));
-                    }
-                    return Ok(true);
-                }
-                cairn_core::config::recipes::get_recipe(&roots, reference)
-                    .map(|file| file.is_some())
+            &|settings| {
+                cairn_core::internal::execution::recipe::check_execution_settings(
+                    orch,
+                    &roots,
+                    project_id.as_deref(),
+                    &without_project_definitions(settings, files, &roots)?,
+                )
             },
         )
         .await?;
         super::routes::refuse_unanswerable(orch, &route, Some(project)).await?;
     }
     Ok(vec![edit(path, old.map(String::as_str), content)])
+}
+
+fn without_project_definitions(
+    settings: &cairn_core::models::ExecutionSettings,
+    files: &BTreeMap<String, String>,
+    roots: &cairn_config::library::LibraryRoots,
+) -> Result<cairn_core::models::ExecutionSettings, String> {
+    use cairn_core::models::ExecutionChoice;
+    let mut settings = settings.clone();
+    if let Some(agent) = &settings.agent {
+        if existing_path(files, LibraryKind::Agent, agent)?.is_some() {
+            settings.agent = None;
+        }
+    }
+    for (kind, choice) in [
+        (LibraryKind::Addon, &mut settings.addons),
+        (LibraryKind::Skill, &mut settings.skills),
+    ] {
+        let Some(ExecutionChoice::Value(names)) = choice else {
+            continue;
+        };
+        let mut elsewhere = Vec::new();
+        for name in names.iter() {
+            // WHY: `resolve_execution_owner` lets a read-only agent deliver a PR when `team` is
+            // selected, so the library's `team` stands in for a project's own.
+            let library_team = kind == LibraryKind::Addon
+                && name.eq_ignore_ascii_case("team")
+                && cairn_config::addons::resolve_and_pin_addon(roots, name).is_ok();
+            if library_team || existing_path(files, kind, name)?.is_none() {
+                elsewhere.push(name.clone());
+            }
+        }
+        *names = elsewhere;
+    }
+    Ok(settings)
 }
 
 pub(super) async fn refuse_direct(

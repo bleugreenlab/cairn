@@ -242,15 +242,10 @@ pub(crate) const REFERENCE_REFRESH: KeySpec = KeySpec::new(
     "when true, refresh the git reference after patching",
 );
 pub(crate) const TITLE: KeySpec = KeySpec::new("title", KeyType::Str, "");
-pub(crate) const EXECUTION_RECIPE: KeySpec = KeySpec::new(
-    "recipe",
-    KeyType::Str,
-    "recipe id to run exactly; omit and Cairn chooses (defaultRecipe). Discover ids via cairn://recipes",
-);
 pub(crate) const EXECUTION_BRANCH: KeySpec = KeySpec::new(
     "branch",
     KeyType::Str,
-    "new|base — where this execution's work lands; defaults to new (mint a branch and ship a PR). Only a recipe that declares the target accepts it",
+    "new|base — where this execution's work lands; defaults to new (mint a branch and ship a PR). base takes report or none delivery, never a PR",
 );
 pub(crate) const EXECUTION_CONTINUITY: KeySpec = KeySpec::new(
     "continuity",
@@ -260,12 +255,12 @@ pub(crate) const EXECUTION_CONTINUITY: KeySpec = KeySpec::new(
 pub(crate) const EXECUTION_CONTRIBUTION: KeySpec = KeySpec::new(
     "contribution",
     KeyType::Str,
-    "an existing upstream PR on a fork branch for this execution to steward, e.g. {contribution:\"#5780\"}: `owner/name#N`, the PR's URL, `#N` or `N` (the project's upstream). Cairn reads it on GitHub and refuses, filing nothing, unless it is open into upstream's followed branch with its head on origin; it then files the operator's `adopt` request and holds the execution until that is done. The recipe must build and end in a PR, whose step the operator-accepted `update` push replaces; not with `branch: base` or a continuity coordinate. The executions collection remembers the PR for later rounds, each held on a new adopt of its current fork tip. Automatic issue starts refuse on a stewarded issue; the operator's desktop composer starts Build there as a round held on an adopt the operator files",
+    "an existing upstream PR on a fork branch for this execution to steward, e.g. {contribution:\"#5780\"}: `owner/name#N`, the PR's URL, `#N` or `N` (the project's upstream). Cairn reads it on GitHub and refuses, filing nothing, unless it is open into upstream's followed branch with its head on origin; it then files the operator's `adopt` request and holds the execution until that is done. The execution must deliver a PR, whose step the operator-accepted `update` push replaces, and keep independent review; not with `branch: base` or a continuity coordinate. The executions collection remembers the PR for later rounds, each held on a new adopt of its current fork tip. Automatic issue starts refuse on a stewarded issue; the operator's desktop composer starts a round there, held on an adopt the operator files",
 );
 pub(crate) const EXECUTION_CUT_FROM: KeySpec = KeySpec::new(
     "cutFrom",
     KeyType::Array(&KeyType::Any),
-    "fork issues of this project whose landings on the fork's default branch this execution ports onto upstream's default branch, e.g. {cutFrom:[\"cairn/8601\",\"#8605\"]}: each `<project>/<number>`, `#<number>` or `<number>`, once. Cairn resolves each to its one merged landing and refuses, filing nothing, unless the project follows its upstream, the landing is in the fork's history and not yet upstream's, and the recipe builds and ends in a PR. The branch starts at upstream's tip (`<branch>@upstream`, read-only); every commit names the landings it carries in a `Cairn-Fork-Commit: <landing commit> <project>/<number>` trailer, which the PR step verifies. The PR step files a contribution request instead of a fork PR and pushes nothing. Not with `contribution`, `branch: base` or a continuity coordinate",
+    "fork issues of this project whose landings on the fork's default branch this execution ports onto upstream's default branch, e.g. {cutFrom:[\"cairn/8601\",\"#8605\"]}: each `<project>/<number>`, `#<number>` or `<number>`, once. Cairn resolves each to its one merged landing and refuses, filing nothing, unless the project follows its upstream, the landing is in the fork's history and not yet upstream's, and the execution delivers a PR. The branch starts at upstream's tip (`<branch>@upstream`, read-only); every commit names the landings it carries in a `Cairn-Fork-Commit: <landing commit> <project>/<number>` trailer, which the PR step verifies. The PR step files a contribution request instead of a fork PR and pushes nothing. Not with `contribution`, `branch: base` or a continuity coordinate",
 );
 pub(crate) const EXECUTION_CUT_ONTO: KeySpec = KeySpec::new(
     "cutOnto",
@@ -275,7 +270,7 @@ pub(crate) const EXECUTION_CUT_ONTO: KeySpec = KeySpec::new(
 pub(crate) const EXECUTION_DELIVER: KeySpec = KeySpec::new(
     "deliver",
     KeyType::Any,
-    "PR, report, none, or structured artifact delivery",
+    "what the execution hands off: \"pr\" (default), \"report\", \"none\", {artifact, schema?, confirm?} for another artifact, or {pr:true, artifact:{...}} for both",
 );
 pub(crate) const EXECUTION_AGENT: KeySpec = KeySpec::new(
     "agent",
@@ -285,32 +280,28 @@ pub(crate) const EXECUTION_AGENT: KeySpec = KeySpec::new(
 pub(crate) const EXECUTION_REVIEW: KeySpec = KeySpec::new(
     "review",
     KeyType::Any,
-    "true, false, auto, or {rounds:N}; controls independent review",
+    "true, false, auto, or {rounds:N} (1 to 6); independent review of what is delivered. On by default for a PR",
 );
 pub(crate) const EXECUTION_ADDONS: KeySpec = KeySpec::new(
     "addons",
     KeyType::Any,
-    "auto or a list of Library addon IDs; [] opts out, omission inherits the preset",
+    "auto or a list of Library addon IDs, such as plan (confirm a plan first), team (delegate to workers) and coordinate (run child issues on an integration branch); omit for auto, which plans a PR first; [] for none",
 );
 pub(crate) const EXECUTION_MODELS: KeySpec = KeySpec::new(
     "models",
     KeyType::Any,
-    "model pool or provider/model selectors; an empty list clears preset selectors",
+    "list of model pools or provider/model pairs the owning agent selects within; omit for its own",
 );
-pub(crate) const EXECUTION_SKILLS: KeySpec = KeySpec::new(
-    "skills",
-    KeyType::Any,
-    "flat skill names; an empty list clears preset attachments",
-);
+pub(crate) const EXECUTION_SKILLS: KeySpec =
+    KeySpec::new("skills", KeyType::Any, "list of flat skill names to attach");
 
 pub(crate) const EXECUTION: KeySpec = KeySpec::new(
     "execution",
     KeyType::Object,
-    "true | {recipe?, agent?, deliver?, addons?, review?, models?, skills?, branch?, continuity?, contribution?, cutFrom?, cutOnto?, overrides?, after?} — omit to create only the issue. Use true to start the configured default recipe, or supply an object to name a recipe or declare execution settings. A supplied field replaces its preset default; explicit auto asks policy instead. Without a recipe, declarative fields compile a standalone execution rather than selecting the default recipe. Legacy DAG overrides and declarative fields cannot be combined. Use after to hold the execution until every gate is satisfied. The execution read shows both requested and effective settings.",
+    "true | {agent?, deliver?, addons?, review?, models?, skills?, branch?, continuity?, contribution?, cutFrom?, cutOnto?, overrides?, after?} — omit to create only the issue. true and {} start with the defaults: a PR, planned first and independently reviewed. Send {addons:[], review:false} for mechanical work whose method is already given, {deliver:\"report\"} for a result with no PR. Use after to hold the execution until every gate is satisfied. The execution read shows both requested and effective settings.",
 )
 .with_nested(
     &[
-        EXECUTION_RECIPE,
         EXECUTION_AGENT,
         EXECUTION_DELIVER,
         EXECUTION_ADDONS,
@@ -337,7 +328,7 @@ pub(crate) const AFTER_GATES: KeySpec = KeySpec::new(
 pub(crate) const LAUNCH_OVERRIDES: KeySpec = KeySpec::new(
     "overrides",
     KeyType::Object,
-    "ad-hoc adjustments to THIS launch only, never to the recipe others run. `without:[node,...]` removes nodes and splices their edges through, e.g. {without:[\"review\"]} to skip review on a tiny fix; `nodes:{node:{agent}}` rebinds one node to a different agent and re-resolves its snapshot from that agent's config, e.g. {nodes:{\"builder\":{\"agent\":\"implementer\"}}}; `agents:{agentId:{...}}` merges agent-snapshot fields (prompt, models, selection, skills, extras, description), e.g. {agents:{\"builder\":{\"models\":[\"lg\"]}}} to give this launch's builder the lg pool, using the same grammar as the post-create snapshot patch. Address a node by its name or by the agent id it runs — recipe-file node ids are not stable and a token matching no node is refused, never skipped. Removing the trigger, the last agent node, or anything that would strand a node from the trigger is refused; a fence is not settable here",
+    "model choices for one agent of this launch, beside its settings: {agents:{agentId:{models, selection, extras}}}, e.g. {agents:{review:{models:[\"lg\"]}}} to give this launch's reviewer the lg pool, in the same grammar as the post-create snapshot patch. The owning agent is agent unless the settings name another, and the reviewer is review; an agent this launch does not run is refused. Everything else about the launch is a setting",
 );
 pub(crate) const PARENT: KeySpec = KeySpec::new(
     "parent",
@@ -960,12 +951,6 @@ pub(crate) const SYMBOLS_PROJECTIONS: &[ProjectionSpec] = &[
         values: "N — cap location rows (per section for the card)",
     },
 ];
-pub(crate) const RECIPE_CROSS_ACTIONS: &[CrossActionSpec] = &[CrossActionSpec {
-    kind: ResourceKind::IssueExecutions,
-    mode: ChangeMode::Append,
-    label: "start an execution with this recipe",
-    presentation: None,
-}];
 pub(crate) const PROJECT_RELATED: &[RelatedSpec] = &[
     RelatedSpec {
         label: "issues",
@@ -1084,11 +1069,6 @@ pub(crate) const SETTINGS_DECISION_MODEL: KeySpec = KeySpec::new(
     "decisionModel",
     KeyType::Str,
     "the pool or provider/model a decision node naming no models is answered within; null returns it to the catalog's choice",
-);
-pub(crate) const SETTINGS_DEFAULT_RECIPE: KeySpec = KeySpec::new(
-    "defaultRecipe",
-    KeyType::Str,
-    "the recipe id an execution naming no recipe starts (execution:true on issue create, an executions append without recipe); null clears it, and such a start then runs the pack's planned recipe `build`",
 );
 pub(crate) const SETTINGS_IMAGE_MODEL: KeySpec = KeySpec::new(
     "imageModel",

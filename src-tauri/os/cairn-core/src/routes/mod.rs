@@ -16,8 +16,8 @@ mod references;
 pub mod worker;
 
 pub use definition::{
-    parse_definition, ArgumentBinding, Bindable, ChannelDestination, DedupeWindow, NodePosition,
-    RouteDefinition, RouteEdge, RouteNode, RouteNodeConfig, RouteSink,
+    parse_definition, ArgumentBinding, Bindable, ChannelDestination, DedupeWindow, IssueSink,
+    NodePosition, RouteDefinition, RouteEdge, RouteNode, RouteNodeConfig, RouteSink,
 };
 pub use dispatcher::{
     test_definition, LoggedEvent, RouteContext, RouteTestResult, EVENT_PLACEHOLDER,
@@ -36,7 +36,7 @@ pub use predicate::{
     FieldVocabulary, LogDedupe, Presence, SourceSpec, TriggerClause, ANSWERS_PREFIX,
     COMPARISON_OPERATORS, EVENT_FIELD,
 };
-pub use references::{validate_references, validate_references_with};
+pub use references::validate_references;
 pub use worker::{
     addressed_via, explain_thread_triggers, fact_row_uri, project_key, rearm_held_wakes,
     HELD_HORIZON_MS,

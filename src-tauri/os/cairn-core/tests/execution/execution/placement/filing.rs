@@ -141,7 +141,7 @@ mod tests {
                 1_796_756_693,
             );
             snapshot.issue = "cairn/8639".into();
-            snapshot.recipe = "build".into();
+            snapshot.label = "build".into();
             snapshot
         };
 
@@ -152,12 +152,12 @@ mod tests {
         ));
         assert_eq!(
             running.filing_line(),
-            "cairn/8639 on recipe build; it is running 1/1."
+            "cairn/8639 as build; it is running 1/1."
         );
         let queued = snapshot("line");
-        assert!(queued.filing_line().starts_with(
-            "cairn/8639 on recipe build; it is at position 2, 3rd in line for a seat."
-        ));
+        assert!(queued
+            .filing_line()
+            .starts_with("cairn/8639 as build; it is at position 2, 3rd in line for a seat."));
         assert!(queued.filing_line().contains(&queued.move_hint()));
 
         let mut held = snapshot("absent");
@@ -165,7 +165,7 @@ mod tests {
         held.held_until = Some("after cairn://p/cairn/8629 resolves (no verdict yet)".into());
         assert_eq!(
             held.filing_line(),
-            "cairn/8639 on recipe build; it is held until after cairn://p/cairn/8629 resolves (no verdict yet)."
+            "cairn/8639 as build; it is held until after cairn://p/cairn/8629 resolves (no verdict yet)."
         );
 
         let mut unscrubbed = snapshot("seat");
@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shipped_coordinator_preset_is_outside_token_forecast_applicability() {
+    async fn a_coordinating_execution_is_outside_token_forecast_applicability() {
         use crate::execution::gates::env;
         use cairn_config::library::{test_support, LibraryKind};
         use cairn_core::execution::recipe::prepare_issue_launch;
@@ -281,19 +281,25 @@ mod tests {
                 "coordinate",
                 include_str!("../../../../../../packs/core/addons/coordinate.md"),
             ),
-            (
-                LibraryKind::Recipe,
-                "coordinator",
-                include_str!("../../../../../../packs/core/recipes/coordinator.yaml"),
-            ),
         ] {
             test_support::write_item(&orch.config_dir, kind, id, body);
         }
 
-        let (_, mut snapshot) =
-            prepare_issue_launch(orch, Some("i2"), "coordinator", "p", None, None, None, None)
-                .await
-                .unwrap();
+        let (_, mut snapshot) = prepare_issue_launch(
+            orch,
+            Some("i2"),
+            "p",
+            &serde_json::from_value::<cairn_core::models::ExecutionSettings>(
+                serde_json::json!({"addons": ["coordinate"], "review": false}),
+            )
+            .unwrap()
+            .into(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         snapshot.agents.get_mut("agent").unwrap().selection =
             Some(cairn_config::allotment::parse_model_ref("claude/sonnet").unwrap());
         env.db

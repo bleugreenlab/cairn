@@ -98,29 +98,12 @@ async fn seed_thread_and_unparented_issue(db: &LocalDb, root: &std::path::Path) 
     .unwrap();
 }
 
-fn install_build(temp: &TempDir) {
-    let config = temp.path().join("config");
+fn install_agent(temp: &TempDir) {
     std::fs::write(
-        config.join("recipes/build.yaml"),
-        include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
+        temp.path().join("config/agents/agent.md"),
+        include_str!("../../../../packs/core/agents/agent.md"),
     )
     .unwrap();
-    for (name, body) in [
-        (
-            "planner",
-            include_str!("../../../cairn-domain/tests/fixtures/legacy-agents/planner.md"),
-        ),
-        (
-            "build",
-            include_str!("../../../cairn-domain/tests/fixtures/legacy-agents/build.md"),
-        ),
-        (
-            "pr-review",
-            include_str!("../../../cairn-domain/tests/fixtures/legacy-agents/pr-review.md"),
-        ),
-    ] {
-        std::fs::write(config.join(format!("agents/{name}.md")), body).unwrap();
-    }
 }
 
 async fn write_as(orch: &Orchestrator, run_id: &str, changes: serde_json::Value) -> String {
@@ -139,12 +122,12 @@ async fn write_as(orch: &Orchestrator, run_id: &str, changes: serde_json::Value)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
+async fn a_thread_filing_on_an_unparented_issue_hears_its_report_gate() {
     let (temp, db) = common::migrated_db().await;
     seed_thread_and_unparented_issue(&db, temp.path()).await;
     let db = Arc::new(db);
     let (orch, recorder) = orchestrator(&temp, db.clone());
-    install_build(&temp);
+    install_agent(&temp);
 
     let filed = write_as(
         &orch,
@@ -152,7 +135,7 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
         serde_json::json!([{
             "target": format!("{ADOPTED_URI}/executions"),
             "mode": "append",
-            "payload": { "recipe": "build" },
+            "payload": { "deliver": "report" },
         }]),
     )
     .await;
@@ -174,16 +157,16 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
         Some("running".to_string()),
         "{filed}"
     );
-    let planner = match text(
+    let owner = match text(
         &db,
         "SELECT j.id FROM jobs j JOIN executions e ON e.id = j.execution_id
-          WHERE e.issue_id='loose' AND j.node_name='Planner'",
+          WHERE e.issue_id='loose' AND j.node_name='Builder'",
     )
     .await
     {
-        Some(planner) => planner,
+        Some(owner) => owner,
         None => panic!(
-            "the build execution has its planner; its jobs are {:?}",
+            "the report execution has its owner; its jobs are {:?}",
             text(
                 &db,
                 "SELECT group_concat(j.id || ':' || COALESCE(j.recipe_node_id, '-') || ':' ||
@@ -195,9 +178,9 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
         ),
     };
     let segment =
-        common::scalar_text_by_id(&db, "SELECT uri_segment FROM jobs WHERE id=?1", &planner)
+        common::scalar_text_by_id(&db, "SELECT uri_segment FROM jobs WHERE id=?1", &owner)
             .await
-            .expect("the planner has an address");
+            .expect("the owner has an address");
 
     db.execute_script(
         "UPDATE turns SET state='complete' WHERE id='arb-turn';
@@ -216,67 +199,56 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
 
     let live = live_since();
     db.execute_script(format!(
-        "UPDATE jobs SET status='running' WHERE id='{planner}';
+        "UPDATE jobs SET status='running' WHERE id='{owner}';
          INSERT INTO runs(id, project_id, issue_id, job_id, status, created_at, updated_at)
-           VALUES('planner-run','project','loose','{planner}','live',{live},{live});
+           VALUES('owner-run','project','loose','{owner}','live',{live},{live});
          INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
                            created_at, updated_at)
-           VALUES('planner-turn','planner-session','planner-run','{planner}',1,
+           VALUES('owner-turn','owner-session','owner-run','{owner}',1,
                   'running','initial',1,1);"
     ))
     .await
     .unwrap();
     let written = write_as(
         &orch,
-        "planner-run",
+        "owner-run",
         serde_json::json!([{
-            "target": format!("{ADOPTED_URI}/1/{segment}/plan"),
+            "target": format!("{ADOPTED_URI}/1/{segment}/report"),
             "mode": "create",
-            "payload": { "title": "Plan", "content": "Do the work." },
+            "payload": { "title": "Measured", "body": "What was found." },
         }]),
     )
     .await;
     assert!(
         !written.contains("\"failures\":[{"),
-        "the plan is written: {written}"
+        "the report is written: {written}"
     );
     db.execute_script(
-        "UPDATE turns SET state='complete', ended_at=2, updated_at=2 WHERE id='planner-turn';
-         UPDATE runs SET status='complete' WHERE id='planner-run';",
+        "UPDATE turns SET state='complete', ended_at=2, updated_at=2 WHERE id='owner-turn';
+         UPDATE runs SET status='complete' WHERE id='owner-run';",
     )
     .await
     .unwrap();
-    cairn_core::internal::execution::advancement::recompute_job(&orch, &planner).unwrap();
+    cairn_core::internal::execution::advancement::recompute_job(&orch, &owner).unwrap();
 
     assert_eq!(
-        common::scalar_text_by_id(&db, "SELECT status FROM jobs WHERE id=?1", &planner).await,
+        common::scalar_text_by_id(&db, "SELECT status FROM jobs WHERE id=?1", &owner).await,
         Some("blocked".to_string()),
-        "the unconfirmed plan under build's user gate holds the planner"
+        "the unconfirmed report holds its owner"
     );
     assert_eq!(
         common::scalar_text_by_id(
             &db,
             "SELECT CAST(confirmed AS TEXT) FROM artifacts WHERE job_id=?1 ORDER BY version DESC LIMIT 1",
-            &planner,
+            &owner,
         )
         .await,
         Some("0".to_string()),
-        "the plan is unconfirmed"
+        "the report is unconfirmed"
     );
-    assert_eq!(
-        text(
-            &db,
-            "SELECT j.status FROM jobs j JOIN executions e ON e.id = j.execution_id
-              WHERE e.issue_id='loose' AND j.node_name='Builder'",
-        )
-        .await,
-        Some("pending".to_string()),
-        "the builder stays gated behind the plan"
-    );
-
     let key = format!("review:{ADOPTED_URI}");
     let rows = await_push_rows(&db, &key).await;
-    assert_eq!(rows.len(), 1, "one review wake per gated plan: {rows:?}");
+    assert_eq!(rows.len(), 1, "one review wake per gated report: {rows:?}");
     assert_eq!(
         rows[0].0, "arb-session",
         "the wake reaches the thread: {rows:?}"
@@ -290,8 +262,8 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
     .await
     .expect("the review push carries a content_ref");
     assert!(
-        content_ref.ends_with(&format!("/{segment}/plan")),
-        "the thread is pointed at the plan awaiting confirmation, got {content_ref}"
+        content_ref.ends_with(&format!("/{segment}/report")),
+        "the thread is pointed at the report awaiting confirmation, got {content_ref}"
     );
 
     await_spawn_count(&recorder, 1).await;

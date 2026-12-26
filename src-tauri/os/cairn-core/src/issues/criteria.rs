@@ -99,7 +99,7 @@ pub async fn filer_of(
         .db
         .local
         .query_opt(
-            "SELECT e.recipe_id, j.model, j.selection FROM runs r JOIN jobs j ON j.id = r.job_id \
+            "SELECT NULLIF(e.recipe_id, 'declarative'), j.model, j.selection FROM runs r JOIN jobs j ON j.id = r.job_id \
              LEFT JOIN executions e ON e.id = j.execution_id WHERE r.id = ?1",
             (run_id,),
             |row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
@@ -978,7 +978,7 @@ async fn merging_execution_conn(
 ) -> DbResult<(Option<String>, Option<String>)> {
     let mut rows = conn
         .query(
-            "SELECT e.recipe_id, (SELECT j.model FROM jobs j WHERE j.execution_id = e.id \
+            "SELECT NULLIF(e.recipe_id, 'declarative'), (SELECT j.model FROM jobs j WHERE j.execution_id = e.id \
              AND j.parent_job_id IS NULL AND j.model IS NOT NULL ORDER BY j.created_at, j.id LIMIT 1) \
              FROM executions e WHERE e.issue_id = ?1 ORDER BY e.started_at DESC, e.id DESC LIMIT 1",
             params![issue_id],

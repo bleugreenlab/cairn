@@ -3881,22 +3881,27 @@ async fn agent_resource_delete_cannot_expose_a_wider_fence() {
 #[tokio::test]
 async fn executions_append_refuses_a_malformed_override_before_starting() {
     let orch = seeded_orch().await;
-    let agents = orch.config_dir.join("agents");
-    std::fs::create_dir_all(&agents).unwrap();
-    for id in ["planner", "build", "pr-review"] {
-        std::fs::write(
-            agents.join(format!("{id}.md")),
-            format!("---\nname: {id}\ndescription: Custom fixture agent\n---\nFollow the fixture instructions.\n"),
-        )
-        .unwrap();
+    for (kind, id, body) in [
+        (
+            "agents",
+            "agent",
+            include_str!("../../../../../packs/core/agents/agent.md"),
+        ),
+        (
+            "agents",
+            "review",
+            include_str!("../../../../../packs/core/agents/review.md"),
+        ),
+        (
+            "addons",
+            "plan",
+            include_str!("../../../../../packs/core/addons/plan.md"),
+        ),
+    ] {
+        let directory = orch.config_dir.join(kind);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{id}.md")), body).unwrap();
     }
-    let recipes = orch.config_dir.join("recipes");
-    std::fs::create_dir_all(&recipes).unwrap();
-    std::fs::write(
-        recipes.join("build.yaml"),
-        include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
-    )
-    .unwrap();
     let (_, number) = seed_issue(&orch).await;
     let target = format!("cairn://p/cairn/{number}/executions");
 
@@ -3904,24 +3909,28 @@ async fn executions_append_refuses_a_malformed_override_before_starting() {
         change_item(
             &target,
             ChangeMode::Append,
-            Some(serde_json::json!({"recipe": "build", "overrides": overrides})),
+            Some(serde_json::json!({"addons": ["plan"], "overrides": overrides})),
         )
     };
 
-    preview(&orch, &append(serde_json::json!({"witout": ["review"]})))
-        .await
-        .unwrap_err();
+    for (overrides, expected) in [
+        (serde_json::json!({"witout": ["review"]}), "`agents`"),
+        (serde_json::json!({"without": ["review"]}), "review:false"),
+        (
+            serde_json::json!({"agents": {"agent": {"fence": "allow"}}}),
+            "permission boundary",
+        ),
+    ] {
+        let error = preview(&orch, &append(overrides)).await.unwrap_err().error;
+        assert!(error.contains(expected), "{error}");
+    }
 
     preview(
         &orch,
-        &append(serde_json::json!({"agents": {"build": {"fence": "allow"}}})),
+        &append(serde_json::json!({"agents": {"agent": {"models": ["lg"]}}})),
     )
     .await
-    .unwrap_err();
-
-    preview(&orch, &append(serde_json::json!({"without": ["review"]})))
-        .await
-        .unwrap();
+    .unwrap();
 }
 
 async fn corpus(orch: &Orchestrator) -> Vec<cairn_core::models::Post> {

@@ -193,7 +193,7 @@ async fn resolve_observing(
     }
     let Some(target) = target(db, job_id).await? else {
         return existing.map(|context| (context, None)).ok_or_else(||
-            "No PR is available. This execution recipe has no unambiguous PR-opening step connected to this producer, so nothing will open its PR. Change the recipe and start a new execution, then repeat the same call.".into());
+            "No PR is available. This execution has no unambiguous PR-opening step connected to this producer, so nothing will open its PR. Start a new execution that delivers a PR, then repeat the same call.".into());
     };
     let deadline = tokio::time::Instant::now() + timeout;
     let mut waited = false;
@@ -230,7 +230,7 @@ async fn resolve_observing(
             if node.status == "failed" && target.first_class && node.live {
                 return Err(format!("PR publication at {} failed to open the PR: {detail}. Retry publication by patching that node with {{action:\"retry\"}}, then repeat the same call.", node.uri));
             }
-            return Err(format!("PR publication at {} ended without creating an available PR ({}): {detail}. Nothing will open a PR for this attempt. Start a new execution or change the recipe, then repeat the same call.", node.uri, node.status));
+            return Err(format!("PR publication at {} ended without creating an available PR ({}): {detail}. Nothing will open a PR for this attempt. Start a new execution that delivers a PR, then repeat the same call.", node.uri, node.status));
         }
         if !node.live {
             return Err(format!("PR publication at {} is not active because its execution has stopped or was superseded. Start a new execution, then repeat the same call.", node.uri));

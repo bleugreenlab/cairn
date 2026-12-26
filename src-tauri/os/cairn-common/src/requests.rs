@@ -672,7 +672,6 @@ impl From<cairn_uri::SettingsSection> for SectionAdapter {
             | MaxConcurrentExecutions
             | MaxPacedExecutions
             | Updates
-            | DefaultRecipe
             | DecisionModel
             | ImageModel
             | SpeechModel

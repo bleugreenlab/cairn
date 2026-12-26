@@ -242,16 +242,76 @@ pub enum RouteSink {
         #[serde(default, skip_serializing_if = "SinkUrgency::is_queue")]
         urgency: SinkUrgency,
     },
-    Issue {
-        #[serde(default)]
-        labels: Vec<String>,
-        #[serde(default)]
-        recipe: Option<String>,
-    },
+    Issue(IssueSink),
     Label {
         issue: ArgumentBinding,
         labels: Vec<String>,
     },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(try_from = "FiledIssueSink")]
+pub struct IssueSink {
+    pub labels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::models::ExecutionSettings>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FiledIssueSink {
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    recipe: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    execution: Option<Value>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<FiledIssueSink> for IssueSink {
+    type Error = String;
+
+    fn try_from(filed: FiledIssueSink) -> Result<Self, String> {
+        use cairn_common::retired_recipes::{refusal, SettingsPlace};
+        if let Some(recipe) = filed.recipe {
+            return Err(refusal(
+                "recipe",
+                recipe.as_str(),
+                SettingsPlace::ExecutionObject,
+            ));
+        }
+        let execution = match filed.execution {
+            None => None,
+            Some(Value::Object(fields)) => {
+                let accepted = crate::models::EXECUTION_SETTING_KEYS;
+                if let Some(unknown) = fields.keys().find(|key| !accepted.contains(&key.as_str())) {
+                    return Err(format!(
+                        "an issue sink's execution has no key `{unknown}`; it takes {}",
+                        accepted.join(", ")
+                    ));
+                }
+                Some(crate::models::ExecutionSettings::from_filed(
+                    &fields,
+                    "execution",
+                )?)
+            }
+            Some(_) => {
+                return Err(
+                    "an issue sink's execution is an object of literal settings: `{}` starts work \
+                     with the defaults; omit the key to create the issue without starting work"
+                        .into(),
+                )
+            }
+        };
+        Ok(Self {
+            labels: filed.labels,
+            execution,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -689,7 +749,7 @@ fn validate_sink(
             validate_binding(graph, index, registry, binding, &what)?;
             validate_bound_address(graph, index, registry, binding, AddressKind::Target, &what)?;
         }
-        RouteSink::Issue { labels, .. } | RouteSink::Label { labels, .. } => {
+        RouteSink::Issue(IssueSink { labels, .. }) | RouteSink::Label { labels, .. } => {
             if labels.is_empty() {
                 return Err("issue and label sinks require at least one label".into());
             }

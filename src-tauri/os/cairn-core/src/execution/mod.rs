@@ -1,4 +1,3 @@
-pub mod accumulator;
 pub mod actions;
 pub mod advancement;
 pub mod approvals;
@@ -58,10 +57,10 @@ pub mod provider_change;
 pub mod queries;
 pub mod queue;
 pub mod recipe;
-pub mod recipe_resolution;
 pub mod repl;
 pub mod report_resolution;
 pub mod resolution_cleanups;
+pub mod resolution_report;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub mod review_rounds;
@@ -80,7 +79,6 @@ pub mod teardown;
 pub mod terminal_recovery_clock;
 pub mod terminal_refs;
 pub mod terminal_slug;
-pub mod triggers;
 #[doc(hidden)]
 pub mod wire;
 

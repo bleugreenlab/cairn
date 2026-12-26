@@ -1175,36 +1175,6 @@ async fn issue_create_result_carries_structured_issue_ref() {
 }
 
 #[tokio::test]
-async fn issue_create_with_unknown_recipe_refuses_before_filing() {
-    let fixture = issue_project_fixture("mcp").await;
-
-    let result = apply_change(
-        &fixture.orch,
-        &fixture.project_issues_uri(),
-        "append",
-        json!({ "title": "Create and start", "execution": { "recipe": "no-such-recipe" } }),
-    )
-    .await;
-    assert!(
-        result.contains("Recipe not found: no-such-recipe"),
-        "{result}"
-    );
-
-    assert_eq!(
-        common::query_i64(&fixture.db, "SELECT COUNT(*) FROM issues")
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        common::query_i64(&fixture.db, "SELECT COUNT(*) FROM executions")
-            .await
-            .unwrap(),
-        0
-    );
-}
-
-#[tokio::test]
 async fn issue_create_rejects_malformed_execution_before_creating() {
     let fixture = issue_project_fixture("mcp").await;
 
@@ -1228,7 +1198,7 @@ async fn issue_create_rejects_malformed_execution_before_creating() {
         &fixture.orch,
         &fixture.project_issues_uri(),
         "append",
-        json!({ "title": "Bad field", "execution": { "recipe": 5 } }),
+        json!({ "title": "Bad field", "execution": { "agent": 5 } }),
     )
     .await;
 

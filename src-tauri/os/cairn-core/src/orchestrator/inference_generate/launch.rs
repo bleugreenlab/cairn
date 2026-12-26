@@ -330,6 +330,48 @@ pub struct LaunchedGeneration {
     pub issue_uri: String,
 }
 
+fn generation_settings() -> crate::models::ExecutionSettings {
+    use crate::models::{
+        ExecutionChoice, ExecutionDelivery, ExecutionReview, ExecutionSettings, StructuredDelivery,
+    };
+    ExecutionSettings {
+        deliver: Some(ExecutionChoice::Value(ExecutionDelivery::Structured(
+            StructuredDelivery {
+                artifact: PROFILE_ARTIFACT.into(),
+                confirm: Some(true),
+                schema: Some(serde_json::json!({
+                    "type": "object",
+                    "required": ["title", "content"],
+                    "properties": {
+                        "title": {"type": "string", "description": "Profile title"},
+                        "content": {
+                            "type": "string",
+                            "description": "The profile Cairn renders from passing verification"
+                        },
+                        "summary": {"type": "string", "description": "1-2 sentence summary"}
+                    }
+                })),
+            },
+        ))),
+        addons: Some(ExecutionChoice::Value(Vec::new())),
+        review: Some(ExecutionChoice::Value(ExecutionReview::Enabled(false))),
+        ..Default::default()
+    }
+}
+
+async fn prepare_generation(
+    orch: &Orchestrator,
+    project_id: &str,
+) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
+    crate::execution::recipe::prepare_system_launch(
+        orch,
+        project_id,
+        crate::models::SystemWorker::InferenceProfiler,
+        generation_settings(),
+    )
+    .await
+}
+
 pub async fn launch(
     orch: &Orchestrator,
     project_id: &str,
@@ -353,12 +395,7 @@ pub async fn launch(
         &detected,
         reported,
     )?;
-    let (recipe, mut snapshot) = crate::execution::recipe::snapshot_for_system_launch(
-        orch,
-        project_id,
-        crate::execution::recipe::SystemRecipe::InferenceGenerate,
-    )
-    .await?;
+    let (recipe, mut snapshot) = prepare_generation(orch, project_id).await?;
     let agent = sole_agent(&snapshot)?;
     if let Some(refusal) = predicted_refusal(orch, project_id, &snapshot, &agent.id) {
         return Err(refusal);
@@ -393,7 +430,7 @@ pub async fn launch(
     agent_snapshot.prompt.push_str(&format!("\n\n{prompt}"));
     // WHY: Snapshot refresh would otherwise overwrite the generation-specific prompt.
     agent_snapshot.edited_keys.insert("prompt".to_string());
-    let customization = crate::models::LaunchCustomization::Prepared(Box::new((recipe, snapshot)));
+    let prepared = Box::new((recipe, snapshot));
     let issue = crate::issues::mutations::create_issue_in_project(
         orch,
         &project_key,
@@ -479,11 +516,11 @@ pub async fn launch(
         ));
     }
 
-    let started = crate::execution::recipe::start_inference_generate_execution(
+    let started = crate::execution::recipe::start_prepared_execution(
         orch,
         execution_id.clone(),
         &issue.issue_id,
-        Some(customization),
+        prepared,
         project_id,
         None,
         crate::models::TriggerType::Manual,
@@ -1108,21 +1145,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_profiler_launch_uses_the_pinned_core_worker_over_a_leftover_workspace_file() {
-        use crate::execution::recipe::{
-            snapshot_for_system_launch, start_inference_generate_execution, SystemRecipe,
-        };
+        use crate::execution::recipe::start_prepared_execution;
         use cairn_config::library::{test_support, LibraryKind};
 
         let env = crate::execution::gates::sweep::testing::env("profiler-core-worker.db").await;
         let config = &env.orch.config_dir;
         test_support::install_pack_lock(config, "core", &[]);
         let core = test_support::pack_root(config, "core");
-        test_support::write_item(
-            &core,
-            LibraryKind::Recipe,
-            RECIPE,
-            include_str!("../../../../../packs/core/recipes/inference-generate.yaml"),
-        );
         test_support::write_item(
             &core,
             LibraryKind::Agent,
@@ -1154,16 +1183,14 @@ mod tests {
         let invalid = env.orch.list_invalid_configs(None, None, None).unwrap();
         assert!(invalid.iter().any(|entry| entry.id == "inference-profiler"
             && entry.error.contains("reserved for the core pack")));
-        let (recipe, snapshot) =
-            snapshot_for_system_launch(&env.orch, "p", SystemRecipe::InferenceGenerate)
-                .await
-                .unwrap();
-        let prepared = crate::models::LaunchCustomization::Prepared(Box::new((recipe, snapshot)));
-        start_inference_generate_execution(
+        let prepared = Box::new(prepare_generation(&env.orch, "p").await.unwrap());
+        let agent = sole_agent(&prepared.1).unwrap().clone();
+        assert!(profile_node(&prepared.1, &agent).is_ok());
+        start_prepared_execution(
             &env.orch,
             "profile-run".into(),
             "i2",
-            Some(prepared),
+            prepared,
             "p",
             Some("inference-generate"),
             crate::models::TriggerType::Manual,
@@ -1174,6 +1201,7 @@ mod tests {
         let snapshot =
             cairn_workflow::advancement::load_execution_snapshot(env.db.clone(), "profile-run")
                 .unwrap();
+        assert_eq!(ends_in_profile(&env.db, "profile-run").await, Some(true));
         let worker = &snapshot.agents["inference-profiler"];
         assert!(worker.prompt.starts_with("You are the one agent"));
         assert_eq!(worker.models, pin);

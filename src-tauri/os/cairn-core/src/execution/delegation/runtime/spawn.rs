@@ -2284,7 +2284,10 @@ pub mod unstarted_child_tests {
             ("debug", Err("use `agent`")),
             ("report", Err("deliver: \"report\"")),
             ("investigate", Err("skills: [\"investigate\"]")),
-            ("Cairn Setup", Err("use the `setup` recipe")),
+            (
+                "Cairn Setup",
+                Err("skills: [\"setup\", \"project-config\"]"),
+            ),
             ("proctor", Err("Agent config not found")),
         ];
         for (name, expected) in cases {

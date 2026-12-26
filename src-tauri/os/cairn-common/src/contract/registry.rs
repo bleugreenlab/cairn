@@ -29,7 +29,7 @@ pub(crate) const RECIPE_CONTRACT: ResourceContract =
         description: "A single recipe rendered as its full editable YAML source (cairnVersion, name, trigger, nodes, edges); patch it with a full content replace or a targeted old_string/new_string edit",
         read_projections: NO_PROJECTIONS,
         related: NO_RELATED,
-        cross_actions: RECIPE_CROSS_ACTIONS,
+        cross_actions: NO_CROSS_ACTIONS,
         mutations: &[
             MutationSpec {
                 mode: ChangeMode::Patch,
@@ -83,7 +83,7 @@ pub(crate) const PROJECT_RECIPE_CONTRACT: ResourceContract =
         description: "A single project-scoped recipe rendered as its full editable YAML source; patch it with a full content replace or a targeted old_string/new_string edit",
         read_projections: NO_PROJECTIONS,
         related: NO_RELATED,
-        cross_actions: RECIPE_CROSS_ACTIONS,
+        cross_actions: NO_CROSS_ACTIONS,
         mutations: &[
             MutationSpec {
                 mode: ChangeMode::Patch,

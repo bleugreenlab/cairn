@@ -52,31 +52,43 @@ async fn validate_references(
     route: &RouteDefinition,
 ) -> Result<(), String> {
     let roots = super::scope_roots(o, r, project).await?;
-    cairn_core::routes::validate_references_with(
+    let project_id = project_id(o, project).await?;
+    cairn_core::routes::validate_references(
         o,
         route,
         &|reference| {
             cairn_core::config::responses::get_response(&roots, reference)
                 .map(|file| file.map(|file| file.definition))
         },
-        &|reference| {
-            cairn_core::config::recipes::get_recipe(&roots, reference).map(|file| file.is_some())
+        &|settings| {
+            cairn_core::internal::execution::recipe::check_execution_settings(
+                o,
+                &roots,
+                project_id.as_deref(),
+                settings,
+            )
         },
     )
     .await
+}
+pub(super) async fn project_id(
+    o: &Orchestrator,
+    project_key: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(key) = project_key else {
+        return Ok(None);
+    };
+    let db = o.db.for_project(key).await;
+    cairn_core_base::run_context::project_id_by_key(&db, key)
+        .await
+        .map(Some)
 }
 pub(super) async fn refuse_unanswerable(
     o: &Orchestrator,
     route: &RouteDefinition,
     project_key: Option<&str>,
 ) -> Result<(), String> {
-    let project_id = match project_key {
-        Some(key) => {
-            let db = o.db.for_project(key).await;
-            Some(cairn_core_base::run_context::project_id_by_key(&db, key).await?)
-        }
-        None => None,
-    };
+    let project_id = project_id(o, project_key).await?;
     cairn_core::routes::decision::refuse_unanswerable_decisions(o, route, project_id.as_deref())
         .await
 }

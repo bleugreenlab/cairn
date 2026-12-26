@@ -59,16 +59,6 @@ pub struct IMessageChannelConfig {
     pub allow_from: Vec<String>,
 }
 
-pub const SHIPPED_DEFAULT_RECIPE: &str = "build";
-
-impl Settings {
-    pub fn default_recipe_id(&self) -> &str {
-        self.default_recipe
-            .as_deref()
-            .unwrap_or(SHIPPED_DEFAULT_RECIPE)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgySubscriptionTier {
@@ -111,8 +101,6 @@ pub struct Settings {
     pub speech_model: Option<String>,
     #[serde(default)]
     pub embedding_model: Option<String>,
-    #[serde(default)]
-    pub default_recipe: Option<String>,
 
     pub system_prompt: String,
     pub max_thinking_tokens: Option<i32>,
@@ -162,8 +150,6 @@ pub struct UpdateSettings {
     pub speech_model: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_optional_nullable")]
     pub embedding_model: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
-    pub default_recipe: Option<Option<String>>,
 
     pub system_prompt: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_nullable")]

@@ -180,6 +180,63 @@ pub fn canonicalize_addons(addons: &mut Vec<String>) {
 }
 
 impl EffectiveExecutionSettings {
+    fn delivery_name(&self) -> String {
+        match &self.deliver {
+            ExecutionDelivery::Standard(StandardDelivery::Pr) => "PR".to_string(),
+            ExecutionDelivery::Standard(StandardDelivery::Report) => "Report".to_string(),
+            ExecutionDelivery::Standard(StandardDelivery::None) => "No delivery".to_string(),
+            ExecutionDelivery::Structured(delivery) => delivery.artifact.clone(),
+            ExecutionDelivery::Dual(delivery) => format!("PR + {}", delivery.artifact.artifact),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.agent != default_agent() {
+            parts.push(self.agent.clone());
+        }
+        parts.push(self.delivery_name());
+        parts.extend(self.addons.iter().cloned());
+        if self.review {
+            parts.push("review".into());
+        }
+        parts.join(" · ")
+    }
+
+    pub fn line(&self) -> String {
+        let from = |source: ExecutionSource| match source {
+            ExecutionSource::Explicit => "",
+            ExecutionSource::Preset => " (preset)",
+            ExecutionSource::AutoPolicy => " (default)",
+        };
+        let listed = |items: Vec<String>| match items.is_empty() {
+            true => "none".to_string(),
+            false => items.join(", "),
+        };
+        let review = match self.review {
+            true => format!("up to {} rounds", self.review_rounds),
+            false => "none".to_string(),
+        };
+        let mut line = format!(
+            "settings: deliver {}{} · addons {}{} · review {review}{} · agent {}{}",
+            self.delivery_name(),
+            from(self.source.deliver),
+            listed(self.addons.clone()),
+            from(self.source.addons),
+            from(self.source.review),
+            self.agent,
+            from(self.source.agent),
+        );
+        if self.source.models != ExecutionSource::AutoPolicy {
+            let models = self.models.iter().map(ToString::to_string).collect();
+            line.push_str(&format!(" · models {}", listed(models)));
+        }
+        if !self.skills.is_empty() {
+            line.push_str(&format!(" · skills {}", self.skills.join(", ")));
+        }
+        line
+    }
+
     pub fn has_addon(&self, id: &str) -> bool {
         self.addons.iter().any(|addon| addon == id)
             || match id {
@@ -202,7 +259,30 @@ fn resolve_field<T: Clone>(
     }
 }
 
+pub const EXECUTION_SETTING_KEYS: [&str; 6] =
+    ["agent", "deliver", "addons", "review", "models", "skills"];
+
 impl ExecutionSettings {
+    pub fn from_filed(
+        fields: &serde_json::Map<String, Value>,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        let mut settings = serde_json::Map::new();
+        for key in EXECUTION_SETTING_KEYS {
+            let Some(value) = fields.get(key) else {
+                continue;
+            };
+            if value.is_null() {
+                return Err(format!("{prefix}.{key} cannot be null"));
+            }
+            serde_json::from_value::<Self>(serde_json::json!({ key: value }))
+                .map_err(|error| format!("{prefix}.{key}: {error}"))?;
+            settings.insert(key.into(), value.clone());
+        }
+        serde_json::from_value(Value::Object(settings))
+            .map_err(|error| format!("{prefix}: {error}"))
+    }
+
     pub fn resolve(&self, preset: &Self) -> Result<EffectiveExecutionSettings, String> {
         let (deliver, deliver_source) = resolve_field(
             &self.deliver,

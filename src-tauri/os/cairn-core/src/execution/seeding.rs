@@ -58,10 +58,15 @@ async fn check_seeds(
             .collect();
         let node = match matches.as_slice() {
             [node] => *node,
-            [] => return Err(format!("seeded node `{}` is not in the recipe", seed.node)),
+            [] => {
+                return Err(format!(
+                    "seeded node `{}` is not in the execution",
+                    seed.node
+                ))
+            }
             _ => {
                 return Err(format!(
-                    "seeded node `{}` names {} recipe nodes; a seed must name exactly one",
+                    "seeded node `{}` names {} nodes; a seed must name exactly one",
                     seed.node,
                     matches.len()
                 ))
@@ -133,14 +138,23 @@ async fn check_seeds(
 pub async fn check_seeds_for_launch(
     orch: &Orchestrator,
     project_id: &str,
-    recipe_id: &str,
+    request: &crate::models::ExecutionRequest,
+    branch_target: Option<crate::models::BranchTarget>,
     seeds: &[SeededNode],
 ) -> Result<(), String> {
     if seeds.is_empty() {
         return Ok(());
     }
-    let snapshot =
-        crate::execution::recipe::snapshot_for_launch(orch, project_id, recipe_id).await?;
+    let (_, snapshot) = crate::execution::recipe::prepare_issue_launch(
+        orch,
+        None,
+        project_id,
+        request,
+        branch_target,
+        None,
+        None,
+    )
+    .await?;
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;

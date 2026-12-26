@@ -325,8 +325,6 @@ pub struct SettingsFile {
     embedding_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     embedding_intent_revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    default_recipe: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<HashMap<String, cairn_packs::server_config::McpServerConfig>>,
@@ -820,7 +818,6 @@ impl SettingsFile {
             image_model: non_blank(&self.image_model),
             speech_model: non_blank(&self.speech_model),
             embedding_model: non_blank(&self.embedding_model),
-            default_recipe: non_blank(&self.default_recipe),
             system_prompt: String::new(),
             max_thinking_tokens,
             merge_type: self.merge_type.clone().unwrap_or(MergeType::Squash),
@@ -888,7 +885,6 @@ impl SettingsFile {
             speech_model: settings.speech_model.clone(),
             embedding_model: settings.embedding_model.clone(),
             embedding_intent_revision: None,
-            default_recipe: settings.default_recipe.clone(),
             mcp_servers: None,
             default_model: None,
             preferred_models: None,
@@ -1650,14 +1646,10 @@ pub fn reconcile_settings_update(
     let mut current = file.to_settings();
     let enablement_changed = input.enabled_providers.is_some();
     let models_changed = input.models.is_some();
-    let default_recipe_changed = input.default_recipe.is_some();
     let enabled_before = current.enabled_providers.clone();
     apply_settings_update(&mut current, input);
     validate_enabled_providers(&current, enablement_changed, provider_names)?;
     let (placed, removed) = reconcile_provider_models(&mut current, &enabled_before, file);
-    if default_recipe_changed {
-        validate_default_recipe(&current)?;
-    }
     if let (true, Some(models)) = (models_changed, &current.models) {
         models.validate()?;
     }
@@ -2057,16 +2049,6 @@ fn trimmed_model(value: Option<String>) -> Option<String> {
         .filter(|model| !model.is_empty())
 }
 
-fn validate_default_recipe(settings: &Settings) -> Result<(), String> {
-    match settings.default_recipe.as_deref() {
-        Some(id) if !cairn_domain::is_recipe_id(id) => Err(format!(
-            "defaultRecipe '{id}' is not a recipe id: {}",
-            cairn_domain::RECIPE_ID_SHAPE
-        )),
-        _ => Ok(()),
-    }
-}
-
 fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
     if let Some(value) = input.models {
         current.models = Some(value);
@@ -2085,9 +2067,6 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
     }
     if let Some(value) = input.embedding_model {
         current.embedding_model = trimmed_model(value);
-    }
-    if let Some(value) = input.default_recipe {
-        current.default_recipe = trimmed_model(value);
     }
     if let Some(value) = input.max_thinking_tokens {
         current.max_thinking_tokens = value;
@@ -2623,6 +2602,7 @@ mod tests {
     ];
 
     const SECTION_GAPS: &[&str] = &[
+        "defaultRecipe",
         "activeBackend",
         "activePdf",
         "activeWebFetch",
@@ -2953,20 +2933,13 @@ mod tests {
     }
 
     #[test]
-    fn default_recipe_is_set_cleared_and_omitted_when_unset() {
-        let mut current = test_settings();
-        apply_settings_update(
-            &mut current,
-            serde_json::from_value(serde_json::json!({ "defaultRecipe": " build " })).unwrap(),
-        );
-        assert!(validate_default_recipe(&current).is_ok());
-
-        current.default_recipe = Some("recipes/build.yaml".into());
-        validate_default_recipe(&current).unwrap_err();
-
-        current.default_recipe = Some("réviseur".into());
-        let refusal = validate_default_recipe(&current).unwrap_err();
-        assert!(refusal.contains("ASCII"), "{refusal}");
+    fn a_save_drops_the_retired_default_recipe() {
+        let config = tempfile::tempdir().unwrap();
+        let mut root: serde_yaml::Mapping =
+            serde_yaml::from_str("defaultRecipe: chore\nhandWritten: kept\n").unwrap();
+        merge_settings_keys(config.path(), &mut root, &test_settings()).unwrap();
+        assert!(!root.contains_key("defaultRecipe"));
+        assert_eq!(root["handWritten"], "kept");
     }
 
     #[test]

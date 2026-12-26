@@ -241,14 +241,6 @@ fn model_defaults(settings: &cairn_core::models::Settings) -> String {
                 .filter(|value| !value.is_empty()),
             "workspace embeddings are paused".into(),
         ),
-        line(
-            "defaultRecipe",
-            settings.default_recipe.as_deref(),
-            format!(
-                "`{}`, the pack's planned recipe",
-                cairn_core::models::SHIPPED_DEFAULT_RECIPE
-            ),
-        ),
     ]
     .concat()
 }

@@ -21,7 +21,7 @@ async fn filed(
         target: format!("cairn://p/prj/{number}/executions"),
         mode: ChangeMode::Append,
         payload: Some(
-            json!({"recipe": "chore", "after":[{"fact":"clock","notBefore":"2099-01-01T00:00:00Z"}]}),
+            json!({"addons": [], "review": false, "after":[{"fact":"clock","notBefore":"2099-01-01T00:00:00Z"}]}),
         ),
     };
     crate::mutations::dispatch_resource_change(

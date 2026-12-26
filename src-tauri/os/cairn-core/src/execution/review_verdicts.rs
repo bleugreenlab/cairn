@@ -304,10 +304,9 @@ pub(crate) async fn verdict_node_conn(
     Ok(found.cloned())
 }
 
-pub(crate) const NO_VERDICT_RECIPE: &str = "`contribution` needs a recipe with one builder whose \
-     one review follows it on its branch and produces a review verdict (`cairn:~/verdict`), such \
-     as `build`: an `update` is refused until the \
-     latest verdict approves the round's head. Nothing was filed.";
+pub(crate) const NO_VERDICT_REVIEW: &str = "`contribution` needs independent review: an `update` \
+     is refused until the latest review verdict (`cairn:~/verdict`) approves the round's head. \
+     Send review:true, or omit review. Nothing was filed.";
 
 #[doc(hidden)]
 pub async fn require_verdict_node(
@@ -321,17 +320,17 @@ pub async fn require_verdict_node(
             Box::pin(async move { Ok(verdict_node_conn(conn, &snapshot).await?.is_some()) })
         })
         .await
-        .map_err(|error| format!("The recipe's review could not be resolved: {error}"))?;
+        .map_err(|error| format!("The execution's review could not be resolved: {error}"))?;
     if found {
         Ok(())
     } else {
-        Err(NO_VERDICT_RECIPE.to_string())
+        Err(NO_VERDICT_REVIEW.to_string())
     }
 }
 
 fn no_verdict_recipe(head: &str) -> Gate {
     Gate::Refused(format!(
-        "This execution's recipe has no single review of its builder that produces a review verdict, so head `{head}` can never be approved. Start a new round of this pull request on a recipe whose review writes one (`cairn:~/verdict`), such as `build`."
+        "This execution has no single review of its builder that produces a review verdict, so head `{head}` can never be approved. Start a new round of this pull request with independent review: append `{{}}` to this issue's executions, or settings that keep review on."
     ))
 }
 

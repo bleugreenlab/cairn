@@ -502,16 +502,6 @@ fn order_in_fork(
     })
 }
 
-pub async fn check_recipe(
-    orch: &Orchestrator,
-    project_id: &str,
-    recipe_id: &str,
-) -> Result<(), String> {
-    let snapshot =
-        crate::execution::recipe::snapshot_for_launch(orch, project_id, recipe_id).await?;
-    crate::execution::branch_target::check_cut_shape(&snapshot)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CutCommit {
     pub id: String,
