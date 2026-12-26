@@ -15,7 +15,7 @@ pub use shadow::{shadow_context, shadow_unit, ShadowContext, ShadowSegment};
 
 pub use calibration::{Calibration, Decision, Instinct1Calibrator, ModelScores};
 pub use context::{skill_path_prefix, ContextMatch, ContextTerms, MAX_CONTEXT_FILES};
-pub use extract::{canonical_segments, declarations, Declaration as SourceDeclaration, Segment};
+pub use extract::{canonical_segments, Segment};
 pub use graph::ImpactGraph;
 pub use identifiers::{changed_symbols, ChangedSymbol, MAX_SEED_SYMBOLS};
 

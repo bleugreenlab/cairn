@@ -12,7 +12,7 @@ mod snapshot;
 mod typescript;
 
 pub(crate) use diff::parse_diff;
-pub use language::{declarations, Declaration};
+pub(crate) use language::declarations;
 pub use segments::{canonical_segments, Segment};
 pub(crate) use snapshot::Snapshot;
 

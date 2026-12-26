@@ -292,18 +292,12 @@ pub fn declarations_in(src: &str, lang: SupportLang, name: &str) -> Option<Decla
         let (start_line, start_byte) = leading_declaration_start(src, &outer, lang);
         let end = outer.end_pos();
         let end_line = end.line() + usize::from(end.column(&outer) != 0);
-        let signature_start = node
-            .children()
-            .find(|child| child.kind() != "decorator")
-            .map_or(node.range().start, |child| child.range().start);
-        let signature_end = node
-            .field("body")
-            .map_or(node.range().end, |body| body.range().start);
-        let signature = src
-            .get(signature_start..signature_end)
-            .filter(|text| !text.trim().is_empty())
-            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
-            .unwrap_or_else(|| super::engine::first_line(&node.text()));
+        let header = declaration_header(src, &node);
+        let signature = if header.trim().is_empty() {
+            super::engine::first_line(&node.text())
+        } else {
+            header.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
         Declaration {
             qualified_name,
             signature,
@@ -322,11 +316,21 @@ pub fn declarations_in(src: &str, lang: SupportLang, name: &str) -> Option<Decla
 
 fn root_declaration_names(root: &SymbolNode, lang: SupportLang) -> Vec<String> {
     let mut seen = BTreeSet::new();
-    root.dfs()
-        .filter(|node| at_file_root(node))
-        .filter_map(|node| declaration_name(&node, lang))
+    root_declarations(root, lang)
+        .map(|(name, _)| name)
         .filter(|name| seen.insert(name.clone()))
         .collect()
+}
+
+pub(crate) fn root_declarations<'r>(
+    root: &SymbolNode<'r>,
+    lang: SupportLang,
+) -> impl Iterator<Item = (String, SymbolNode<'r>)> {
+    root.dfs()
+        .filter(at_file_root)
+        .filter_map(move |node| Some((declaration_name(&node, lang)?, node)))
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 fn at_file_root(node: &SymbolNode) -> bool {
@@ -367,6 +371,16 @@ fn is_module_binding(node: &SymbolNode) -> bool {
         })
 }
 
+fn is_function_binding(node: &SymbolNode) -> bool {
+    node.kind() == "variable_declarator"
+        && node.field("value").is_some_and(|value| {
+            matches!(
+                value.kind().as_ref(),
+                "arrow_function" | "function_expression" | "generator_function"
+            )
+        })
+}
+
 fn matching_declaration(node: &SymbolNode, lang: SupportLang, name: &str) -> Option<String> {
     let bare = declaration_name(node, lang)?;
     let separator = match lang {
@@ -377,6 +391,7 @@ fn matching_declaration(node: &SymbolNode, lang: SupportLang, name: &str) -> Opt
         .ancestors()
         .filter(|ancestor| {
             is_declaration_container(ancestor.kind().as_ref())
+                || is_function_binding(ancestor)
                 || matches!(
                     ancestor.kind().as_ref(),
                     "function_definition"
@@ -433,7 +448,7 @@ fn is_declaration_container(kind: &str) -> bool {
     )
 }
 
-fn declaration_name(node: &SymbolNode, lang: SupportLang) -> Option<String> {
+pub(crate) fn declaration_name(node: &SymbolNode, lang: SupportLang) -> Option<String> {
     let kind = node.kind();
     if matches!(lang, SupportLang::Cpp | SupportLang::C) {
         if matches!(
@@ -456,8 +471,9 @@ fn declaration_name(node: &SymbolNode, lang: SupportLang) -> Option<String> {
     }
     if kind == "variable_declarator" {
         let name = node.field("name")?;
-        return (is_module_binding(node) && name.kind() == "identifier")
-            .then(|| name.text().into_owned());
+        return (name.kind() == "identifier"
+            && (is_function_binding(node) || is_module_binding(node)))
+        .then(|| name.text().into_owned());
     }
     if grammar::spec(lang).is_decl(&kind)
         || super::outline::is_outline_declaration(&kind)
@@ -757,18 +773,28 @@ impl CardSection {
     }
 }
 
-fn declaration_excerpt(src: &str, node: &SymbolNode) -> String {
+fn declaration_header<'a>(src: &'a str, node: &SymbolNode) -> &'a str {
     let range = node.range();
-    let start = node
-        .children()
-        .take_while(|child| child.kind().as_ref() == "decorator")
-        .map(|child| child.range().end)
-        .last()
-        .unwrap_or(range.start);
+    let leads_statement = node.kind() == "variable_declarator"
+        && !node
+            .prev_all()
+            .any(|sibling| sibling.kind() == "variable_declarator");
+    let start = if let Some(statement) = node.parent().filter(|_| leads_statement) {
+        statement.range().start
+    } else {
+        node.children()
+            .find(|child| child.kind() != "decorator")
+            .map_or(range.start, |child| child.range().start)
+    };
     let end = node
         .field("body")
+        .or_else(|| node.field("value")?.field("body"))
         .map_or(range.end, |body| body.range().start);
-    let mut words = src.get(start..end).unwrap_or_default().split_whitespace();
+    src.get(start..end).unwrap_or_default()
+}
+
+fn declaration_excerpt(src: &str, node: &SymbolNode) -> String {
+    let mut words = declaration_header(src, node).split_whitespace();
     let first = words.next().into_iter().flat_map(str::chars);
     card_excerpt(first.chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars()))))
 }
@@ -838,7 +864,12 @@ fn call_callee(node: &SymbolNode, spec: &LangSpec) -> Option<String> {
 
 fn enclosing_decl_line(node: &SymbolNode, spec: &LangSpec) -> Option<usize> {
     node.ancestors()
-        .find(|ancestor| spec.is_decl(ancestor.kind().as_ref()) && ancestor.field("name").is_some())
+        .find(|ancestor| {
+            let kind = ancestor.kind();
+            spec.is_decl(&kind)
+                && ancestor.field("name").is_some()
+                && (kind != "variable_declarator" || is_function_binding(ancestor))
+        })
         .map(|ancestor| ancestor.start_pos().line())
 }
 
@@ -1226,6 +1257,104 @@ mod tests {
             "class A:\n    def fetch(self): pass\n    def go(self):\n        def fetch(): pass\n";
         let found = declarations_in(python, SupportLang::Python, "A.fetch").unwrap();
         assert_eq!(found.matches.len(), 1, "{:?}", found.matches);
+    }
+
+    #[test]
+    fn script_bindings_are_definitions_with_clean_excerpts() {
+        let src = "const getEnv = ({env}, extend) => {\n    return secret(env);\n};\nexport const foo = async (x) => {\n    return x;\n};\nvar old = function () { return 1; };\nconst gen = function* () { yield 1; };\nconst limit = 3, pick = () => 4;\n";
+        for path in ["index.js", "index.ts", "index.tsx"] {
+            let files = [(path.to_string(), src.to_string())];
+            for (name, line, row) in [
+                ("getEnv", 0, "1-3: const getEnv = ({env}, extend) =>\n"),
+                ("foo", 3, "4-6: const foo = async (x) =>\n"),
+                ("old", 6, "7: var old = function ()\n"),
+                ("gen", 7, "8: const gen = function* ()\n"),
+                ("limit", 8, "9: const limit = 3\n"),
+                ("pick", 8, "9: pick = () =>\n"),
+            ] {
+                let lang = lang_for_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    lines_for(src, lang, SymbolOp::Definition, name),
+                    [line],
+                    "{path} {name}"
+                );
+                let card = query_texts(&files, None, name, None, &NavProjection::default());
+                assert!(
+                    card.body.contains(&format!("## Definitions\n{path}:{row}")),
+                    "{}",
+                    card.body
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_function_bindings_resolve_without_local_scalars() {
+        let binding =
+            "const revalidate = async () => {\n        const now = Date.now();\n        return now;\n    };";
+        let body = format!("{{\n    const now = Date.now();\n    const {{ a }} = load();\n    {binding}\n    return revalidate;\n}}");
+        for lang in [
+            SupportLang::JavaScript,
+            SupportLang::TypeScript,
+            SupportLang::Tsx,
+        ] {
+            for src in [
+                format!("function useSWRV() {body}\n"),
+                format!("export const useSWRV = () => {body};\n"),
+            ] {
+                for name in ["revalidate", "useSWRV.revalidate"] {
+                    let found = declarations_in(&src, lang, name).unwrap();
+                    let [hit] = found.matches.as_slice() else {
+                        panic!("{name}: {:?}", found.matches);
+                    };
+                    assert_eq!(src[hit.byte_range.clone()].trim_start(), binding);
+                    assert_eq!(hit.qualified_name, "useSWRV.revalidate");
+                    assert_eq!(hit.signature, "const revalidate = async () =>");
+                }
+                assert_eq!(
+                    lines_for(&src, lang, SymbolOp::Definition, "revalidate"),
+                    [3]
+                );
+                for local in ["now", "a"] {
+                    assert!(declarations_in(&src, lang, local)
+                        .unwrap()
+                        .matches
+                        .is_empty());
+                    assert!(lines_for(&src, lang, SymbolOp::Definition, local).is_empty());
+                }
+                assert_eq!(
+                    declarations_in(&src, lang, "missing")
+                        .unwrap()
+                        .outline_names,
+                    ["useSWRV"]
+                );
+            }
+        }
+
+        let src = format!(
+            "interface Response {{\n    revalidate: Function\n}}\nfunction useSWRV() {body}\n"
+        );
+        let names = |name| {
+            declarations_in(&src, SupportLang::TypeScript, name)
+                .unwrap()
+                .matches
+                .into_iter()
+                .map(|hit| hit.qualified_name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("revalidate"),
+            ["Response.revalidate", "useSWRV.revalidate"]
+        );
+        assert_eq!(names("useSWRV.revalidate"), ["useSWRV.revalidate"]);
+    }
+
+    #[test]
+    fn function_bindings_are_callers_but_scalar_bindings_are_not() {
+        let src = "const top = () => {\n    const value = load();\n    return value;\n};\nconst eager = load();\nfunction outer() {\n    const inner = () => load();\n    const value = load();\n}\n";
+        for lang in [SupportLang::JavaScript, SupportLang::TypeScript] {
+            assert_eq!(lines_for(src, lang, SymbolOp::Callers, "load"), [0, 5, 6]);
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use ast_grep_language::SupportLang;
@@ -7,6 +8,7 @@ use ast_grep_outline::model::{
 };
 
 use super::engine::{first_line, lang_for_path, parse, SymbolNode};
+use super::nav::{declaration_name, root_declarations};
 use super::render::Rendered;
 use super::walk::{build_globset, relative, source_files};
 
@@ -100,9 +102,50 @@ pub fn outline_text_rendered(src: &str, lang: Option<SupportLang>) -> Rendered {
     single_file_outline(outline_text(src, lang))
 }
 
-fn extract_items(src: &str, lang: SupportLang) -> Vec<OutlineItem<'static>> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct OutlineSymbol {
+    pub name: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+pub fn outline_symbols(src: &str, lang: SupportLang) -> Vec<OutlineSymbol> {
     let ast = parse(src, lang);
     let root = ast.root();
+    let mut symbols = BTreeMap::new();
+    let mut add = |name: String, start: usize, end: usize| {
+        if !name.is_empty() {
+            symbols.entry((start + 1, name)).or_insert(end + 1);
+        }
+    };
+    for item in items_in(&root, lang) {
+        let members = item.members.into_iter().map(|member| member.entry);
+        for entry in std::iter::once(item.entry).chain(members) {
+            add(
+                entry.name.into_owned(),
+                entry.range.start.line,
+                entry.range.end.line,
+            );
+        }
+    }
+    for (name, node) in root_declarations(&root, lang) {
+        add(name, node.start_pos().line(), node.end_pos().line());
+    }
+    symbols
+        .into_iter()
+        .map(|((start_line, name), end_line)| OutlineSymbol {
+            name,
+            start_line,
+            end_line,
+        })
+        .collect()
+}
+
+fn extract_items(src: &str, lang: SupportLang) -> Vec<OutlineItem<'static>> {
+    items_in(&parse(src, lang).root(), lang)
+}
+
+fn items_in(root: &SymbolNode, lang: SupportLang) -> Vec<OutlineItem<'static>> {
     let mut items = Vec::new();
     for child in root.children() {
         let node = unwrap_decl(&child);
@@ -110,7 +153,7 @@ fn extract_items(src: &str, lang: SupportLang) -> Vec<OutlineItem<'static>> {
             continue;
         };
         let exported = is_exported(&child) || is_exported(&node);
-        items.push(build_item(&node, symbol_type, exported));
+        items.push(build_item(&node, lang, symbol_type, exported));
     }
     items
 }
@@ -130,35 +173,45 @@ fn unwrap_decl<'r>(node: &SymbolNode<'r>) -> SymbolNode<'r> {
     node.clone()
 }
 
-fn build_item(node: &SymbolNode, symbol_type: SymbolType, exported: bool) -> OutlineItem<'static> {
+fn build_item(
+    node: &SymbolNode,
+    lang: SupportLang,
+    symbol_type: SymbolType,
+    exported: bool,
+) -> OutlineItem<'static> {
     let members = member_list(node)
         .map(|list| {
             list.children()
-                .filter_map(|child| build_member(&child))
+                .filter_map(|child| build_member(&child, lang))
                 .collect()
         })
         .unwrap_or_default();
     OutlineItem {
-        entry: entry(node, EntryRole::Item, symbol_type),
+        entry: entry(node, lang, EntryRole::Item, symbol_type),
         is_import: false,
         is_exported: exported,
         members,
     }
 }
 
-fn build_member(node: &SymbolNode) -> Option<OutlineMember<'static>> {
+fn build_member(node: &SymbolNode, lang: SupportLang) -> Option<OutlineMember<'static>> {
     let symbol_type = member_symbol_type(node.kind().as_ref())?;
     Some(OutlineMember {
-        entry: entry(node, EntryRole::Member, symbol_type),
+        entry: entry(node, lang, EntryRole::Member, symbol_type),
         is_public: is_public(node),
     })
 }
 
-fn entry(node: &SymbolNode, role: EntryRole, symbol_type: SymbolType) -> OutlineEntry<'static> {
+fn entry(
+    node: &SymbolNode,
+    lang: SupportLang,
+    role: EntryRole,
+    symbol_type: SymbolType,
+) -> OutlineEntry<'static> {
     OutlineEntry {
         role,
         symbol_type,
-        name: Cow::Owned(declared_name(node)),
+        name: Cow::Owned(declaration_name(node, lang).unwrap_or_default()),
         range: source_range(node),
         signature: Cow::Owned(first_line(&node.text())),
         ast_kind: Cow::Owned(node.kind().into_owned()),
@@ -179,24 +232,6 @@ fn source_range(node: &SymbolNode) -> SourceRange {
             column: end.column(node),
         },
     }
-}
-
-fn declared_name(node: &SymbolNode) -> String {
-    if let Some(name) = node.field("name") {
-        return name.text().into_owned();
-    }
-    if let Some(target) = node.field("type") {
-        let mut last = None;
-        for descendant in target.dfs() {
-            if descendant.kind().ends_with("identifier") {
-                last = Some(descendant.text().into_owned());
-            }
-        }
-        if let Some(name) = last {
-            return name;
-        }
-    }
-    String::new()
 }
 
 pub(crate) fn is_outline_declaration(kind: &str) -> bool {
@@ -347,6 +382,42 @@ mod tests {
             ),
             "2:function alpha() {}  [function]"
         );
+    }
+
+    #[test]
+    fn symbols_name_outline_entries_and_root_declarations() {
+        for (lang, src, expected) in [
+            (
+                SupportLang::TypeScript,
+                "export const useFoo = () => {\n  const now = 1;\n};\nconst limit = 3;\nclass A {\n  go() {}\n}\n",
+                &[
+                    ("useFoo", 1, 3),
+                    ("limit", 4, 4),
+                    ("A", 5, 7),
+                    ("go", 6, 6),
+                ][..],
+            ),
+            (
+                SupportLang::Go,
+                "package p\ntype Client struct {\n}\nfunc (c *Client) Fetch() {}\n",
+                &[("Client", 2, 3), ("Fetch", 4, 4)][..],
+            ),
+            (
+                SupportLang::Cpp,
+                "Widget build() { return Widget(); }\n",
+                &[("build", 1, 1)][..],
+            ),
+        ] {
+            let found: Vec<_> = outline_symbols(src, lang)
+                .into_iter()
+                .map(|symbol| (symbol.name, symbol.start_line, symbol.end_line))
+                .collect();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|&(name, start, end)| (name.to_string(), start, end))
+                .collect();
+            assert_eq!(found, expected, "{lang:?}");
+        }
     }
 
     #[test]
