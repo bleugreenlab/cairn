@@ -5188,9 +5188,9 @@ fn run_batch_line(request_id: &str) -> String {
         ),
         Some(home) => {
             let batch =
-                detached::live_segment(request_id).unwrap_or_else(|| request_id.to_string());
+                detached::batch_uri_under(&home, detached::live_number(request_id), request_id);
             format!(
-                "  - Run batch: `{home}/batches/{batch}`, which reads its whole lifecycle; cancel it with `write({{changes:[{{target:\"{home}/batches/{batch}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})`\n"
+                "  - Run batch: `{batch}`, which reads its whole lifecycle; cancel it with `write({{changes:[{{target:\"{batch}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})`\n"
             )
         }
         None => String::new(),
@@ -7694,11 +7694,12 @@ fn render_running_now_with_attribution(
                 use cairn_core::internal::runs::batches::detached;
                 match detached::live_owner(&request.request_id)
                     .and_then(|owner| owner.home)
-                    .zip(detached::live_segment(&request.request_id))
+                    .zip(detached::live_number(&request.request_id))
                 {
-                    Some((home, segment)) => format!(
-                        "batch [{segment}]({})",
-                        detached::batch_uri_under(&home, segment.parse().ok(), &request.request_id)
+                    Some((home, number)) => format!(
+                        "[{}]({})",
+                        number.label(),
+                        detached::batch_uri_under(&home, Some(number), &request.request_id)
                     ),
                     None => format!("request {}", request.request_id),
                 }

@@ -129,6 +129,52 @@ pub fn execution_output_variants() -> Vec<ResourceSample> {
             },
             RoundTrip::ThreadResolver,
         ),
+        (
+            OutputOwner::NodeCallItem {
+                project: project(),
+                number: 42,
+                exec_seq: 1,
+                node_id: "builder".into(),
+                call: 12,
+                item: 0,
+            },
+            RoundTrip::Parser,
+        ),
+        (
+            OutputOwner::TaskCallItem {
+                project: project(),
+                number: 42,
+                exec_seq: 1,
+                node_id: "builder".into(),
+                task_name: "review".into(),
+                call: 12,
+                item: 0,
+            },
+            RoundTrip::Parser,
+        ),
+        (
+            OutputOwner::NodeCallItem {
+                project: project(),
+                number: 0,
+                exec_seq: 0,
+                node_id: "uri-parity".into(),
+                call: 12,
+                item: 0,
+            },
+            RoundTrip::ThreadResolver,
+        ),
+        (
+            OutputOwner::TaskCallItem {
+                project: project(),
+                number: 0,
+                exec_seq: 0,
+                node_id: "uri-parity".into(),
+                task_name: "review".into(),
+                call: 12,
+                item: 0,
+            },
+            RoundTrip::ThreadResolver,
+        ),
     ]
     .into_iter()
     .map(|(owner, round_trip)| ResourceSample {

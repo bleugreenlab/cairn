@@ -19,9 +19,9 @@ fn every_cancel_answer_links_its_request_lifecycle() {
         CancelReport::NotLive,
     ];
     for report in reports {
-        let text = report.sentence("cancel-link");
+        let text = report.sentence("cairn:~/calls/4");
         assert!(
-            text.ends_with("Lifecycle: `cairn:~/batches/cancel-link`."),
+            text.ends_with("Lifecycle: `cairn:~/calls/4`."),
             "{report:?}: {text}"
         );
     }

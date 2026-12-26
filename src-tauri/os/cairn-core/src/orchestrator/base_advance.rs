@@ -1348,7 +1348,7 @@ pub struct InflightRunBatch {
     pub job_id: String,
     pub holder: Option<String>,
     pub request_id: String,
-    pub number: Option<u64>,
+    pub number: Option<crate::runs::batches::detached::BatchNumber>,
     pub label: Option<String>,
     pub parked_at_ms: i64,
     pub detached_because: Option<String>,
@@ -1370,7 +1370,7 @@ impl InflightRunBatch {
         let (batch, owner) = match self.cancel_uri() {
             Some(uri) => (uri, String::new()),
             None => (
-                format!("batches/{}", self.segment()),
+                self.handle_without_home(),
                 format!(" on job `{}`", self.job_id),
             ),
         };
@@ -1393,8 +1393,11 @@ impl InflightRunBatch {
         format!("{HOLD_CLAUSE_LEAD}{batch}`{label}{owner}{parked}{progress}")
     }
 
-    fn segment(&self) -> String {
-        crate::runs::batches::detached::batch_segment(self.number, &self.request_id)
+    fn handle_without_home(&self) -> String {
+        self.number.map_or_else(
+            || format!("cairn:@/requests/{}", self.request_id),
+            crate::runs::batches::detached::BatchNumber::path,
+        )
     }
 
     pub fn hold_clause(&self) -> String {
@@ -1417,12 +1420,11 @@ impl InflightRunBatch {
     }
 
     async fn resolve_holder(mut self, db: &LocalDb) -> Self {
-        use cairn_db::storage::address_numbers::{number_of, Numbered};
         self.holder = cairn_core_base::jobs::queries::home_uri_for_job(db, &self.job_id)
             .await
             .ok()
             .flatten();
-        self.number = number_of(db, Numbered::RunBatch, None, &self.request_id)
+        self.number = crate::runs::batches::detached::number_of_batch(db, &self.request_id)
             .await
             .ok()
             .flatten();
@@ -1722,8 +1724,8 @@ pub fn cancel_action(batch: &InflightRunBatch) -> String {
             "`write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})`"
         ),
         None => format!(
-            "an `action:\"cancel\"` patch on `batches/{}` under job `{}`'s home",
-            batch.segment(),
+            "an `action:\"cancel\"` patch on `{}` under job `{}`'s home",
+            batch.handle_without_home(),
             batch.job_id
         ),
     }

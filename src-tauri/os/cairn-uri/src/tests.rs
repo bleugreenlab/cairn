@@ -1414,6 +1414,10 @@ fn execution_output_samples_match_their_canonical_paths() {
         "cairn://p/cairn/uri-parity/task/review/terminal/build/output",
         "cairn://p/cairn/uri-parity/batches/run-123/items/0/output",
         "cairn://p/cairn/uri-parity/task/review/batches/run-123/items/0/output",
+        "cairn://p/cairn/42/1/builder/calls/12/items/0/output",
+        "cairn://p/cairn/42/1/builder/task/review/calls/12/items/0/output",
+        "cairn://p/cairn/uri-parity/calls/12/items/0/output",
+        "cairn://p/cairn/uri-parity/task/review/calls/12/items/0/output",
     ];
     let samples = samples::execution_output_variants();
     assert_eq!(samples.len(), expected.len());
@@ -1472,6 +1476,29 @@ fn execution_output_item_index_is_canonical_and_not_a_query() {
         assert_eq!(resolve("items/0/x"), None);
         assert_eq!(resolve("items/0"), None);
         assert_eq!(resolve("items/output?item=0"), None);
+
+        let calls = format!("{home_uri}/calls");
+        let resolve = |path: &str| {
+            parse_uri(&format!("{calls}/{path}")).and_then(|r| delegate_thread_descendant(r).ok())
+        };
+        let owner = OutputOwner::for_call_item(&home, 12, 3).unwrap();
+        assert_eq!(owner.uri(), format!("{calls}/12/items/3/output"));
+        assert_eq!(owner.item(), Some(3));
+        assert_eq!(
+            resolve("12/items/3/output"),
+            Some(CairnResource::ExecutionOutput { owner })
+        );
+        assert_eq!(OutputOwner::for_call_item(&home, 0, 0), None);
+        for invalid in [
+            "0/items/0/output",
+            "abc/items/0/output",
+            "12/items/01/output",
+            "12/items",
+            "12/items/0",
+            "12/items/0/output/extra",
+        ] {
+            assert_eq!(resolve(invalid), None, "{invalid}");
+        }
     }
 }
 

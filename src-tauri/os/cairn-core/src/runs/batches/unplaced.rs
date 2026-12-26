@@ -107,14 +107,14 @@ impl StalledBatch {
         for db in orch.db.all_dbs().await {
             let row = db
                 .query_opt(
-                    "SELECT r.job_id, r.number, j.parent_job_id, j.issue_id
+                    "SELECT r.job_id, r.number, j.parent_job_id, j.issue_id, r.call_number
                        FROM run_batch_requests r JOIN jobs j ON j.id = r.job_id
                       WHERE r.request_id = ?1",
                     (request_id.to_string(),),
                     |row| {
                         Ok((
                             row.text(0)?,
-                            row.opt_i64(1)?,
+                            super::detached::BatchNumber::of(row.opt_i64(4)?, row.opt_i64(1)?),
                             row.opt_text(2)?,
                             row.opt_text(3)?,
                         ))
@@ -130,11 +130,7 @@ impl StalledBatch {
                 .await
                 .ok()
                 .flatten();
-            let own_handle = super::detached::batch_handle(
-                home.as_deref(),
-                number.and_then(|number| u64::try_from(number).ok()),
-                request_id,
-            );
+            let own_handle = super::detached::batch_handle(home.as_deref(), number, request_id);
             let handle = match (own_handle.strip_prefix("cairn:~"), &home) {
                 (Some(rest), Some(home)) => format!("{home}{rest}"),
                 _ => own_handle.clone(),
@@ -156,8 +152,14 @@ impl StalledBatch {
         self.home.as_deref().unwrap_or(&self.job_id)
     }
 
+    fn can_be_cancelled(&self) -> bool {
+        self.home
+            .as_deref()
+            .is_some_and(super::detached::home_has_batches)
+    }
+
     fn child_text(&self, stall: &PlacementStall, waited_ms: i64) -> String {
-        let cancel = if cancel_address(&self.handle) {
+        let cancel = if self.can_be_cancelled() {
             format!(
                 "cancel it with `write({{changes:[{{target:\"{}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})`; ",
                 self.own_handle
@@ -177,7 +179,7 @@ impl StalledBatch {
     }
 
     async fn others_levers(&self, recipient: &str) -> String {
-        let cancel = if !cancel_address(&self.handle) {
+        let cancel = if !self.can_be_cancelled() {
             "It has no cancel address: it ends with the call that made it.".to_string()
         } else if may_cancel(&self.db, recipient, &self.job_id).await {
             format!(
@@ -195,15 +197,6 @@ impl StalledBatch {
             self.owner()
         )
     }
-}
-
-fn cancel_address(handle: &str) -> bool {
-    matches!(
-        cairn_uri::parse_uri(handle),
-        Some(
-            cairn_uri::CairnResource::NodeBatch { .. } | cairn_uri::CairnResource::TaskBatch { .. }
-        )
-    )
 }
 
 async fn may_cancel(db: &LocalDb, recipient: &str, owner: &str) -> bool {

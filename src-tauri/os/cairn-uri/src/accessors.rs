@@ -9,7 +9,9 @@ impl CairnResource {
                 | OutputOwner::NodeTerminal { project, .. }
                 | OutputOwner::TaskTerminal { project, .. }
                 | OutputOwner::NodeBatchItem { project, .. }
-                | OutputOwner::TaskBatchItem { project, .. } => Some(project),
+                | OutputOwner::TaskBatchItem { project, .. }
+                | OutputOwner::NodeCallItem { project, .. }
+                | OutputOwner::TaskCallItem { project, .. } => Some(project),
             },
             Project { project, .. }
             | ProjectImage { project, .. }
@@ -166,7 +168,9 @@ impl CairnResource {
                 | OutputOwner::NodeTerminal { project, .. }
                 | OutputOwner::TaskTerminal { project, .. }
                 | OutputOwner::NodeBatchItem { project, .. }
-                | OutputOwner::TaskBatchItem { project, .. } => Some(project),
+                | OutputOwner::TaskBatchItem { project, .. }
+                | OutputOwner::NodeCallItem { project, .. }
+                | OutputOwner::TaskCallItem { project, .. } => Some(project),
             },
             Self::ProjectSettings { project } => Some(project),
             Self::Settings | Self::SettingsSection { .. } | Self::Projects => None,
@@ -445,7 +449,9 @@ impl CairnResource {
                 OutputOwner::NodeTerminal { number, .. }
                 | OutputOwner::TaskTerminal { number, .. }
                 | OutputOwner::NodeBatchItem { number, .. }
-                | OutputOwner::TaskBatchItem { number, .. } => Some(*number),
+                | OutputOwner::TaskBatchItem { number, .. }
+                | OutputOwner::NodeCallItem { number, .. }
+                | OutputOwner::TaskCallItem { number, .. } => Some(*number),
             },
             Self::Settings
             | Self::SettingsSection { .. }
@@ -726,7 +732,9 @@ impl CairnResource {
                 OutputOwner::NodeTerminal { node_id, .. }
                 | OutputOwner::TaskTerminal { node_id, .. }
                 | OutputOwner::NodeBatchItem { node_id, .. }
-                | OutputOwner::TaskBatchItem { node_id, .. } => Some(node_id),
+                | OutputOwner::TaskBatchItem { node_id, .. }
+                | OutputOwner::NodeCallItem { node_id, .. }
+                | OutputOwner::TaskCallItem { node_id, .. } => Some(node_id),
             },
             Self::Node { node_id, .. }
             | Self::NodeChat { node_id, .. }

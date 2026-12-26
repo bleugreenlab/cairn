@@ -98,8 +98,8 @@ fn write_answer(
     let handle = request
         .run_id
         .as_ref()
-        .and_then(|_| crate::handlers::write::outcome::confirmed_write_id(request, snapshot))
-        .map(|id| format!("cairn:~/writes/{id}"));
+        .and_then(|_| crate::handlers::write::outcome::confirmed_write_path(request, snapshot))
+        .map(|path| format!("cairn:~/{path}"));
     let payload = cairn_common::call_shape::shaped(&request.tool, &request.payload);
     let changes = payload
         .get("changes")

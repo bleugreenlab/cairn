@@ -414,16 +414,14 @@ mod tests {
         );
         assert_eq!(body.matches("Adjusted:").count(), 1);
 
-        for id in ["b1", "b2", "b1", "b3"] {
+        for (id, number) in [("b1", 1), ("b2", 2), ("b3", 3)] {
             db.execute(
-                "INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
-                 VALUES(?1, 'job', 'run', 'p', 1)",
-                (id.to_string(),),
+                "INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
+                 VALUES(?1, 'job', 'run', 'p', 1, ?2)",
+                (id.to_string(), number as i64),
             )
             .await
             .unwrap();
-        }
-        for (id, number) in [("b1", 1), ("b2", 2), ("b3", 3)] {
             assert_eq!(
                 number_of(&db, Numbered::RunBatch, Some("job"), id)
                     .await
@@ -508,13 +506,6 @@ mod tests {
                         )
                         .await
                         .map_err(|error| format!("message {key}: {error}"))?;
-                        db.execute(
-                            "INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
-                             VALUES(?1, 'job', 'run', 'p', 1)",
-                            (format!("b{key}"),),
-                        )
-                        .await
-                        .map_err(|error| format!("batch {key}: {error}"))?;
                         observe(format!("t{key}"), None)
                             .await
                             .map_err(|error| format!("triggered observation {key}: {error}"))?;
@@ -537,10 +528,6 @@ mod tests {
         for (sql, expected) in [
             (
                 "SELECT COUNT(*), COUNT(DISTINCT number), MAX(number) FROM messages",
-                written,
-            ),
-            (
-                "SELECT COUNT(*), COUNT(DISTINCT number), MAX(number) FROM run_batch_requests WHERE job_id = 'job'",
                 written,
             ),
             (

@@ -632,10 +632,17 @@ async fn cancel_holding(
     .await;
     let progress =
         cairn_core::internal::runs::batches::detached::live_progress(orch, &batch.request_id);
+    let handle = batch.cancel_uri().unwrap_or_else(|| {
+        cairn_core::internal::runs::batches::detached::batch_handle(
+            None,
+            batch.number,
+            &batch.request_id,
+        )
+    });
     Ok(format!(
         "{}\n\n",
         report.sentence_with_progress(
-            &batch.request_id,
+            &handle,
             progress.as_ref(),
             chrono::Utc::now().timestamp_millis(),
         )

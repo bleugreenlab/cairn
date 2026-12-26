@@ -3669,17 +3669,18 @@ async fn executor_batch_capture_accepts_only_the_granted_link_and_registered_ite
         )
         .await
         .unwrap();
-    let owner = cairn_uri::OutputOwner::NodeBatchItem {
+    let owner = cairn_uri::OutputOwner::NodeCallItem {
         project: "p".into(),
         number: 1,
         exec_seq: 1,
         node_id: "builder".into(),
-        request_id: "request-1".into(),
+        call: 12,
         item: 4,
     };
     let registration = execution_outputs::BatchCapture::prepare(
         &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
         &owner,
+        "request-1",
         "p",
         "job",
     );

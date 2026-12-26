@@ -15,7 +15,7 @@ pub(super) async fn register(
     request: &McpCallbackRequest,
     sent_payload: &serde_json::Value,
     context: &RunContext,
-    receipt: &str,
+    (receipt, call): (&str, Option<i32>),
     resolved: &[(String, Result<RunSpec, String>)],
     inferred_tool_use: bool,
 ) -> Vec<Option<OutputOwner>> {
@@ -27,11 +27,15 @@ pub(super) async fn register(
         .iter()
         .enumerate()
         .map(|(index, (_, spec))| match spec {
-            Ok(RunSpec::Shell { .. } | RunSpec::Script { .. }) => OutputOwner::for_batch_item(
-                home.as_ref()?,
-                receipt.to_owned(),
-                index.try_into().ok()?,
-            ),
+            Ok(RunSpec::Shell { .. } | RunSpec::Script { .. }) => {
+                let (home, item) = (home.as_ref()?, index.try_into().ok()?);
+                // WHY: a run whose call could not be recorded still keeps its output, under the
+                // only id it has.
+                match call {
+                    Some(call) => OutputOwner::for_call_item(home, call, item),
+                    None => OutputOwner::for_batch_item(home, receipt.to_owned(), item),
+                }
+            }
             _ => None,
         })
         .collect();
@@ -44,6 +48,7 @@ pub(super) async fn register(
             BatchCapture::prepare(
                 &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
                 owner,
+                receipt,
                 &context.project_id,
                 &context.job_id,
             )
@@ -340,10 +345,28 @@ mod tests {
                 ..Default::default()
             };
             ledger::Ledger::default()
-                .open(&orch, &request, "run-x", false, 0, Default::default())
+                .open(
+                    &orch,
+                    &request,
+                    "run-x",
+                    false,
+                    0,
+                    Default::default(),
+                    Some(1),
+                )
                 .await;
 
-            let owners = register(&orch, db, &request, &sent, &ctx, "run-x", &resolved, true).await;
+            let owners = register(
+                &orch,
+                db,
+                &request,
+                &sent,
+                &ctx,
+                ("run-x", Some(1)),
+                &resolved,
+                true,
+            )
+            .await;
 
             let binding: BTreeMap<String, String> = serde_json::from_str(
                 &db.query_one(
@@ -430,10 +453,10 @@ mod tests {
         let a_receipt = ledger::Ledger::default();
         let b_receipt = ledger::Ledger::default();
         a_receipt
-            .open(&orch, &a, "run-a", false, 0, Default::default())
+            .open(&orch, &a, "run-a", false, 0, Default::default(), Some(1))
             .await;
         b_receipt
-            .open(&orch, &b, "run-b", false, 0, Default::default())
+            .open(&orch, &b, "run-b", false, 0, Default::default(), Some(2))
             .await;
         let resolved = [(
             "true".into(),
@@ -446,7 +469,15 @@ mod tests {
         )];
         let ambiguous = ledger::Ledger::default();
         ambiguous
-            .open(&orch, &a, "run-unmatched", false, 0, Default::default())
+            .open(
+                &orch,
+                &a,
+                "run-unmatched",
+                false,
+                0,
+                Default::default(),
+                None,
+            )
             .await;
         let unbound = register(
             &orch,
@@ -454,26 +485,38 @@ mod tests {
             &a,
             &a.payload,
             &ctx,
-            "run-unmatched",
+            ("run-unmatched", None),
             &resolved,
             true,
         )
         .await;
-        assert!(unbound[0].is_some(), "ambiguity must not suppress capture");
+        assert_eq!(
+            unbound[0].as_ref().map(OutputOwner::uri).as_deref(),
+            Some("cairn://p/prj/1/1/builder/batches/run-unmatched/items/0/output"),
+            "a run with no recorded call still keeps its output"
+        );
         finish_pending(&orch, &unbound).await;
 
         let mut sdk_request = a.clone();
         sdk_request.payload = input;
         let sdk = ledger::Ledger::default();
-        sdk.open(&orch, &sdk_request, "run-sdk", false, 0, Default::default())
-            .await;
+        sdk.open(
+            &orch,
+            &sdk_request,
+            "run-sdk",
+            false,
+            0,
+            Default::default(),
+            Some(3),
+        )
+        .await;
         let sdk_owners = register(
             &orch,
             db,
             &sdk_request,
             &sdk_request.payload,
             &ctx,
-            "run-sdk",
+            ("run-sdk", Some(3)),
             &resolved,
             false,
         )
@@ -494,8 +537,26 @@ mod tests {
         assert_eq!(binding_outcomes, vec![None, Some(0)]);
 
         let (first, second) = tokio::join!(
-            register(&orch, db, &a, &a.payload, &ctx, "run-a", &resolved, false),
-            register(&orch, db, &b, &b.payload, &ctx, "run-b", &resolved, false),
+            register(
+                &orch,
+                db,
+                &a,
+                &a.payload,
+                &ctx,
+                ("run-a", Some(1)),
+                &resolved,
+                false
+            ),
+            register(
+                &orch,
+                db,
+                &b,
+                &b.payload,
+                &ctx,
+                ("run-b", Some(2)),
+                &resolved,
+                false
+            ),
         );
         let stored: Value = serde_json::from_str(
             &db.query_one(
@@ -510,13 +571,13 @@ mod tests {
 
         let first = first[0].as_ref().unwrap();
         let second = second[0].as_ref().unwrap();
-        for (position, (owner, request_id)) in [(first, "run-a"), (second, "run-b")]
-            .into_iter()
-            .enumerate()
-        {
+        for (position, owner) in [first, second].into_iter().enumerate() {
             assert_eq!(
                 owner.uri(),
-                format!("cairn://p/prj/1/1/builder/batches/{request_id}/items/0/output")
+                format!(
+                    "cairn://p/prj/1/1/builder/calls/{}/items/0/output",
+                    position + 1
+                )
             );
             assert_eq!(stored["toolUses"][position]["outputUris"]["0"], owner.uri());
             let before = read_owner(orch.output_access(), owner, Some(1024))

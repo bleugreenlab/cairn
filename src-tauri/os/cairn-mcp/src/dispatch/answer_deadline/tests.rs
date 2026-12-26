@@ -90,18 +90,18 @@ async fn a_started_write_answers_applied_running_and_will_not_run_and_runs_nothi
     };
     let answer = deadline_of(race_answer(&request, &delivery, &mut work).await);
     assert_eq!(answer.action, DropAction::Finish);
-    assert_eq!(answer.handle.as_deref(), Some("cairn:~/writes/cb-1"));
+    assert_eq!(answer.handle.as_deref(), Some("cairn:~/calls?sent=cb-1"));
 
     let report: serde_json::Value = serde_json::from_str(&answer.output.content).unwrap();
     assert_eq!(report["applied"][0]["summary"], "applied: Added 1 todo");
     assert_eq!(report["unsettled"][0]["state"], "running");
     assert_eq!(report["unsettled"][1]["state"], "not_started");
-    assert_eq!(report["deadline"]["outcome"], "cairn:~/writes/cb-1");
+    assert_eq!(report["deadline"]["outcome"], "cairn:~/calls?sent=cb-1");
     assert_eq!(report["deadline"]["notice"], true);
     let shown = rendered(&answer);
     let first = shown.text.lines().next().unwrap();
     assert!(
-        first.contains("Its outcome will be recorded at `cairn:~/writes/cb-1`"),
+        first.contains("Its outcome will be recorded at `cairn:~/calls?sent=cb-1`"),
         "{first}"
     );
     assert!(
@@ -397,11 +397,11 @@ fn a_retransmission_names_the_earlier_deliverys_record() {
         serde_json::json!([{"target": "cairn:~/todos", "mode": "append"}]),
     );
     let (content, handle) = write_answer(&request, action, &snapshot, Duration::from_secs(75));
-    assert_eq!(handle.as_deref(), Some("cairn:~/writes/cb-1"));
+    assert_eq!(handle.as_deref(), Some("cairn:~/calls?sent=cb-1"));
     let shown = cairn_common::delivery::change_result_text(&content);
     let first = shown.text.lines().next().unwrap();
     assert!(first.contains("repeat delivery"), "{first}");
-    assert!(first.contains("`cairn:~/writes/cb-1`"), "{first}");
+    assert!(first.contains("`cairn:~/calls?sent=cb-1`"), "{first}");
     assert!(!shown.text.contains("will not run"), "{}", shown.text);
     assert!(!shown.text.contains("safe"), "{}", shown.text);
 }

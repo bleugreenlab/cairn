@@ -2825,7 +2825,7 @@ mod tests {
             job_id: "job-builder".to_string(),
             holder: Some("cairn://p/cairn/5069/1/builder".to_string()),
             request_id: "ba0e0085".to_string(),
-            number: Some(3),
+            number: Some(cairn_core::internal::runs::batches::detached::BatchNumber::Call(3)),
             label: Some("rust-tests on main".to_string()),
             parked_at_ms: 130_000,
             detached_because: None,
@@ -2839,7 +2839,7 @@ mod tests {
         assert!(deferred.contains("**Deferred.**"), "{deferred}");
         assert!(
             deferred.contains(
-                "run batch `cairn://p/cairn/5069/1/builder/batches/3` (\"rust-tests on main\")"
+                "run batch `cairn://p/cairn/5069/1/builder/calls/3` (\"rust-tests on main\")"
             ) && deferred.contains("The hold ends when that batch finishes")
                 && deferred.contains("action:\"cancel\"")
                 && deferred.contains("next commit, requested check or run, or merge"),
@@ -2866,7 +2866,7 @@ mod tests {
             "{unread}"
         );
         assert!(
-            unread.contains("`cairn://p/cairn/5069/1/builder/batches/3`"),
+            unread.contains("`cairn://p/cairn/5069/1/builder/calls/3`"),
             "the live hold is still reported: {unread}"
         );
 
@@ -2899,11 +2899,11 @@ mod tests {
             held_now.contains("`req-1`")
                 && held_now.contains("accepted at `c9bcf33c` onto `main` at `a337fa4d`")
                 && held_now.contains("**pending**")
-                && held_now.contains("run batch `cairn://p/cairn/5069/1/builder/batches/3`")
+                && held_now.contains("run batch `cairn://p/cairn/5069/1/builder/calls/3`")
                 && held_now.contains("when that batch completes")
                 && held_now.contains("do not need to request it again")
                 && held_now.contains(
-                    "target:\"cairn://p/cairn/5069/1/builder/batches/3\",mode:\"patch\",payload:{action:\"cancel\"}"
+                    "target:\"cairn://p/cairn/5069/1/builder/calls/3\",mode:\"patch\",payload:{action:\"cancel\"}"
                 ),
             "names the batch's own cancel: {held_now}"
         );

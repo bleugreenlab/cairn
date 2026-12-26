@@ -69,6 +69,8 @@ async fn an_interrupted_calls_notice_names_the_replay_that_is_safe() {
                 verb,
                 payload: Some(serde_json::json!({})),
                 source_uri: None,
+                caller: tool_calls::Caller::Model,
+                parent_number: None,
                 received_ms: 1,
             };
             tool_calls::open(db, &new).await.unwrap();

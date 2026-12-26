@@ -158,6 +158,7 @@ pub struct Recorded {
     pub replayed_from: Option<String>,
     pub input_bytes: Option<i64>,
     pub pinned_metrics_json: Option<String>,
+    pub call_number: Option<i64>,
 }
 
 impl Recorded {
@@ -199,6 +200,7 @@ impl Recorded {
             input_bytes: serde_json::to_string(input)
                 .ok()
                 .and_then(|text| i64::try_from(text.len()).ok()),
+            call_number: None,
         }
     }
 }
@@ -262,7 +264,7 @@ pub struct Ledger {
     tx: OnceLock<mpsc::UnboundedSender<Write>>,
     ended: AtomicBool,
     refusal: Mutex<Option<String>>,
-    number: OnceLock<u64>,
+    number: OnceLock<super::detached::BatchNumber>,
 }
 
 impl Ledger {
@@ -275,6 +277,7 @@ impl Ledger {
         received_ms: i64,
         recorded: Recorded,
     ) {
+        let call_number = recorded.call_number;
         let Some(run_id) = request.run_id.as_deref().filter(|id| !id.is_empty()) else {
             return;
         };
@@ -311,19 +314,11 @@ impl Ledger {
                 return;
             }
         };
-        match cairn_db::storage::address_numbers::number_of(
-            &db,
-            cairn_db::storage::address_numbers::Numbered::RunBatch,
-            None,
-            &receipt.request_id,
-        )
-        .await
-        {
-            Ok(Some(number)) => {
+        match super::detached::BatchNumber::of(call_number, None) {
+            Some(number) => {
                 let _ = self.number.set(number);
             }
-            Ok(None) => log::warn!("run batch {} has no number", receipt.request_id),
-            Err(error) => log::warn!("run batch {}: {error}", receipt.request_id),
+            None => log::warn!("run batch {} has no recorded call", receipt.request_id),
         }
         let (tx, rx) = mpsc::unbounded_channel();
         if self.tx.set(tx).is_err() {
@@ -332,7 +327,7 @@ impl Ledger {
         cairn_common::task::spawn(write_ledger(orch.clone(), db, receipt.request_id, rx));
     }
 
-    pub fn number(&self) -> Option<u64> {
+    pub fn number(&self) -> Option<super::detached::BatchNumber> {
         self.number.get().copied()
     }
 
@@ -769,8 +764,8 @@ async fn insert(
     db.execute(
         "INSERT OR IGNORE INTO run_batch_requests \
          (request_id, tool_use_id, job_id, run_id, session_id, turn_id, project_id, commits, received_ms, incarnation, \
-          replayed_from, input_bytes, pinned_metrics_json, scoped_tool) \
-         VALUES (?1, ?2, ?3, ?4, (SELECT session_id FROM runs WHERE id=?4), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+          replayed_from, input_bytes, pinned_metrics_json, scoped_tool, call_number) \
+         VALUES (?1, ?2, ?3, ?4, (SELECT session_id FROM runs WHERE id=?4), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             receipt.request_id.as_str(),
             receipt.tool_use_id.as_deref(),
@@ -785,6 +780,7 @@ async fn insert(
             recorded.input_bytes,
             recorded.pinned_metrics_json.as_deref(),
             i64::from(recorded.scoped_tool),
+            recorded.call_number,
         ],
     )
     .await
@@ -981,6 +977,15 @@ async fn end(
 pub mod testing {
     use super::*;
 
+    async fn next_call(db: &LocalDb, job_id: &str) -> Option<i64> {
+        db.query_opt_i64(
+            "SELECT COALESCE(MAX(call_number), 0) + 1 FROM run_batch_requests WHERE job_id=?1",
+            (job_id.to_string(),),
+        )
+        .await
+        .unwrap()
+    }
+
     pub async fn seed(
         db: &LocalDb,
         request_id: &str,
@@ -999,7 +1004,10 @@ pub mod testing {
                 commits: false,
                 received_ms,
                 incarnation: Some("incarnation-1".into()),
-                recorded: Recorded::default(),
+                recorded: Recorded {
+                    call_number: next_call(db, job_id).await,
+                    ..Recorded::default()
+                },
             },
             job_id,
             run_id,
@@ -1029,7 +1037,10 @@ pub mod testing {
                 commits: false,
                 received_ms,
                 incarnation: Some("incarnation-1".into()),
-                recorded,
+                recorded: Recorded {
+                    call_number: next_call(db, job_id).await,
+                    ..recorded
+                },
             },
             job_id,
             run_id,

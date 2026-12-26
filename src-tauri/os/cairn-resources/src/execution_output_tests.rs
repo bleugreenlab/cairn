@@ -337,16 +337,16 @@ mod through_the_store {
     use cairn_core_base::execution_outputs as store;
     use cairn_uri::OutputOwner;
 
-    const ITEM: &str = "cairn://p/prj/1/1/builder/batches/7/items/0/output";
+    const ITEM: &str = "cairn://p/prj/1/1/builder/calls/7/items/0/output";
     const BYTES: &[u8] = b"compiling\nerror: boom\n\x1b[31mred\x1b[0m\n";
 
     fn owner(project: &str, item: u32) -> OutputOwner {
-        OutputOwner::NodeBatchItem {
+        OutputOwner::NodeCallItem {
             project: project.into(),
             number: 1,
             exec_seq: 1,
             node_id: "builder".into(),
-            request_id: "7".into(),
+            call: 7,
             item,
         }
     }
@@ -365,6 +365,7 @@ mod through_the_store {
         let registration = store::BatchCapture::prepare(
             &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
             &owner,
+            "7",
             "p",
             "job-1",
         );

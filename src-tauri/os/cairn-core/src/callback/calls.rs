@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cairn_common::read::{ReadBatchEnvelope, RunBatchEnvelope, RunItemEnd, SegmentKind};
 use cairn_core_base::storage::LocalDb;
-use cairn_db::storage::tool_calls::{self, CallStatus, ItemOutcome, NewCall, Verb};
+use cairn_db::storage::tool_calls::{self, CallStatus, Caller, ItemOutcome, NewCall, Verb};
 
 use super::delivery::ItemState;
 use super::types::McpCallbackRequest;
@@ -25,6 +25,17 @@ pub struct RecordedCall {
 
 pub type Settlement = (CallStatus, Vec<ItemOutcome>);
 
+// WHY: `sent` matches only an id a client sent, so a write whose client sent none is named by its
+// call. One Cairn could not record has no number, and only its older address reaches its outcome.
+pub fn write_path(client_id: Option<&str>, number: Option<i64>, key: &str) -> Option<String> {
+    let valid = |id: &&str| cairn_uri::is_valid_write_id(id);
+    client_id
+        .filter(valid)
+        .map(|id| format!("calls?sent={id}"))
+        .or_else(|| number.map(|number| format!("calls/{number}")))
+        .or_else(|| Some(key).filter(valid).map(|key| format!("writes/{key}")))
+}
+
 pub fn current() -> Option<Arc<RecordedCall>> {
     CURRENT.try_with(Arc::clone).ok()
 }
@@ -43,8 +54,47 @@ pub async fn open(
     payload: Option<serde_json::Value>,
     source_uri: Option<&str>,
 ) -> Option<Arc<RecordedCall>> {
+    if !request.is_model_facing() {
+        return None;
+    }
+    record(orch, request, payload, source_uri, Caller::Model, None).await
+}
+
+// WHY: a run becomes a batch, which needs an address whoever started it. A cell's other calls
+// belong to the cell's own.
+pub async fn open_run(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    payload: serde_json::Value,
+    caller: Caller,
+) -> Option<Arc<RecordedCall>> {
+    let home = cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
+        .await
+        .ok()?;
+    // WHY: a service's home has no calls to read, so its runs keep their project request address.
+    if !crate::runs::batches::detached::home_has_batches(&home) {
+        return None;
+    }
+    let mut request = request.clone();
+    // WHY: a run started inside another call shares neither its id nor its transcript entry.
+    if caller != Caller::Script {
+        request.callback_id = None;
+        request.tool_use_id = None;
+    }
+    let parent = current().map(|call| call.number);
+    record(orch, &request, Some(payload), None, caller, parent).await
+}
+
+async fn record(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    payload: Option<serde_json::Value>,
+    source_uri: Option<&str>,
+    caller: Caller,
+    parent_number: Option<i64>,
+) -> Option<Arc<RecordedCall>> {
     let verb = Verb::of_tool(&request.tool)?;
-    if !request.is_model_facing() || request.run_id.as_deref().is_none_or(str::is_empty) {
+    if request.run_id.as_deref().is_none_or(str::is_empty) {
         return None;
     }
     let (run, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
@@ -63,6 +113,8 @@ pub async fn open(
         verb,
         payload: payload.map(without_transport_keys),
         source_uri: source_uri.map(str::to_owned),
+        caller,
+        parent_number,
         received_ms: chrono::Utc::now().timestamp_millis(),
     };
     match tool_calls::open(&db, &call).await {
@@ -451,6 +503,8 @@ mod tests {
                     verb: Verb::Write,
                     payload: Some(json!({"changes": [{}, {}]})),
                     source_uri: None,
+                    caller: Caller::Model,
+                    parent_number: None,
                     received_ms: 1,
                 },
             )
@@ -523,6 +577,8 @@ mod tests {
                 verb: Verb::Write,
                 payload: Some(json!({"changes": [{}, {}]})),
                 source_uri: None,
+                caller: Caller::Model,
+                parent_number: None,
                 received_ms: 1,
             };
             tool_calls::open(&db, &call).await.unwrap();

@@ -149,7 +149,9 @@ fn project(owner: &OutputOwner) -> &str {
         | OutputOwner::NodeTerminal { project, .. }
         | OutputOwner::TaskTerminal { project, .. }
         | OutputOwner::NodeBatchItem { project, .. }
-        | OutputOwner::TaskBatchItem { project, .. } => project,
+        | OutputOwner::TaskBatchItem { project, .. }
+        | OutputOwner::NodeCallItem { project, .. }
+        | OutputOwner::TaskCallItem { project, .. } => project,
     }
 }
 
@@ -389,7 +391,7 @@ pub struct BatchCapture {
     key: String,
     project_id: String,
     job_id: String,
-    request_id: Option<String>,
+    request_id: String,
     location: Location,
 }
 
@@ -397,6 +399,7 @@ impl BatchCapture {
     pub fn prepare(
         roots: &CaptureRoots,
         owner: &OutputOwner,
+        request_id: &str,
         project_id: &str,
         job_id: &str,
     ) -> Self {
@@ -407,11 +410,7 @@ impl BatchCapture {
             key: owner.uri(),
             project_id: project_id.into(),
             job_id: job_id.into(),
-            request_id: match owner {
-                OutputOwner::NodeBatchItem { request_id, .. }
-                | OutputOwner::TaskBatchItem { request_id, .. } => Some(request_id.clone()),
-                _ => None,
-            },
+            request_id: request_id.into(),
             location,
         }
     }
@@ -421,10 +420,6 @@ impl BatchCapture {
     }
 
     pub async fn register_in(&self, conn: &TrackedConnection) -> DbResult<bool> {
-        let request_id = self
-            .request_id
-            .as_deref()
-            .ok_or_else(|| DbError::Row("batch output needs a batch item owner".into()))?;
         let inserted = conn
             .execute(
                 "INSERT INTO execution_outputs
@@ -441,7 +436,7 @@ impl BatchCapture {
                     self.location.root.as_str(),
                     self.location.identity.as_deref(),
                     self.location.relative_path.as_deref(),
-                    request_id,
+                    self.request_id.as_str(),
                 ],
             )
             .await?;
@@ -1555,15 +1550,16 @@ mod tests {
         let record = settle(db, &record, 12).await;
         let at = record.expires_at.unwrap();
 
-        let owner = OutputOwner::NodeBatchItem {
+        let owner = OutputOwner::NodeCallItem {
             project: "p".into(),
             number: 1,
             exec_seq: 1,
             node_id: "builder".into(),
-            request_id: "owner-isolation".into(),
+            call: 3,
             item: 1,
         };
-        let registration = BatchCapture::prepare(&roots, &owner, "p", "open-job");
+        let registration =
+            BatchCapture::prepare(&roots, &owner, "owner-isolation", "p", "open-job");
         db.write(move |conn| {
             let registration = registration.clone();
             Box::pin(async move { registration.register_in(conn).await })

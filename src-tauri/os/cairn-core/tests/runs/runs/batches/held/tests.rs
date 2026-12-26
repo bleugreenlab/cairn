@@ -37,7 +37,7 @@ fn an_unpublished_row_renders_a_settled_batch_refusal_as_history() {
         job_id: "job".into(),
         holder: Some("cairn://p/cairn/8356/1/builder/task/evaluator".into()),
         request_id: "request".into(),
-        number: Some(11),
+        number: Some(cairn_core::internal::runs::batches::detached::BatchNumber::Call(11)),
         label: Some("typescript".into()),
         parked_at_ms: 1_765_000_000_000,
         detached_because: Some(cairn_core::runs::batches::detached::INLINE_CAPTURE.to_string()),
@@ -55,12 +55,7 @@ fn an_unpublished_row_renders_a_settled_batch_refusal_as_history() {
         still_held: Ok(vec![unpublished("02ef58b7", &refusal)]),
     };
     let text = barrier.refuse_merge().unwrap_err();
-    for stale in [
-        "cancel",
-        "waiting",
-        "batches/11",
-        "may commit to this branch",
-    ] {
+    for stale in ["cancel", "waiting", "calls/11", "may commit to this branch"] {
         assert!(!text.contains(stale), "{stale:?} in: {text}");
     }
     assert!(

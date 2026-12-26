@@ -18,6 +18,7 @@ pub enum CallBatchOutcome {
 pub struct CallBatch {
     pub request_id: String,
     pub number: Option<i64>,
+    pub call_number: Option<i64>,
     pub tool_use_id: String,
     pub state: String,
     pub outcome: Option<CallBatchOutcome>,
@@ -36,7 +37,7 @@ pub struct CallBatchResult {
 // authority; an inline capture that owes a notice never reached its call. The output prefix covers
 // the summary line alone, because one job can hold hundreds of megabytes of output.
 const FOR_JOB: &str = "SELECT d.request_id, r.tool_use_id, d.state, d.verdict, d.settled_ms,
-        CASE WHEN d.state='settled' AND d.verdict IS NOT ?3 THEN substr(d.output,1,512) END, r.number
+        CASE WHEN d.state='settled' AND d.verdict IS NOT ?3 THEN substr(d.output,1,512) END, r.number, r.call_number
      FROM run_batch_detached d JOIN run_batch_requests r ON r.request_id=d.request_id
      WHERE d.job_id=?1 AND r.tool_use_id IS NOT NULL
        AND (d.notified_ms IS NOT NULL OR (d.state IN ('parked','running') AND d.reason<>?2))
@@ -59,6 +60,7 @@ pub async fn call_batches_for_job(db: &LocalDb, job_id: &str) -> Result<Vec<Call
             Ok(CallBatch {
                 request_id: row.text(0)?,
                 number: row.opt_i64(6)?,
+                call_number: row.opt_i64(7)?,
                 tool_use_id: row.text(1)?,
                 state,
                 outcome,

@@ -546,14 +546,6 @@ impl WriteCall {
         self.source == IdentitySource::Fallback
     }
 
-    pub(crate) fn outcome_id(&self) -> Option<&str> {
-        self.alias
-            .callback_id
-            .as_deref()
-            .filter(|id| cairn_uri::is_valid_write_id(id))
-            .or_else(|| Some(self.id.as_str()).filter(|id| cairn_uri::is_valid_write_id(id)))
-    }
-
     pub fn stalled_error(&self, waited: std::time::Duration) -> String {
         let waited = if waited < std::time::Duration::from_secs(1) {
             format!("{} ms", waited.as_millis())
@@ -563,9 +555,12 @@ impl WriteCall {
         let mut error = format!(
             "A previous delivery claimed this resource write but did not settle within {waited}. Nothing was applied again because the first delivery may already have produced side effects."
         );
-        if let Some(id) = self.outcome_id() {
+        let number = crate::callback::delivery::current_delivery()
+            .and_then(|delivery| delivery.snapshot().call_number);
+        let client_id = self.alias.callback_id.as_deref();
+        if let Some(path) = crate::callback::calls::write_path(client_id, number, &self.id) {
             error.push_str(&format!(
-                " Read `cairn:~/writes/{id}` for its outcome before repeating any part of this write."
+                " Read `cairn:~/{path}` for its outcome before repeating any part of this write."
             ));
         }
         error
@@ -2956,7 +2951,7 @@ mod tests {
         );
         let error = call.stalled_error(Duration::from_millis(300));
         assert!(
-            error.contains("within 300 ms") && error.contains("`cairn:~/writes/cb-busy`"),
+            error.contains("within 300 ms") && error.contains("`cairn:~/calls?sent=cb-busy`"),
             "{error}"
         );
     }

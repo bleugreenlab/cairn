@@ -112,17 +112,19 @@ pub fn declared_need_of_payload(payload: &serde_json::Value) -> Option<Duration>
     declared_need(items?, sequential)
 }
 
-pub fn batch_line(handle: &str, rerun: Option<(&str, usize)>) -> String {
-    match rerun {
-        None => format!("Batch {handle}."),
-        Some((source, 0)) => format!("Batch {handle} (re-run of {source})."),
-        Some((source, 1)) => format!("Batch {handle} (re-run of {source}, 1 patch applied)."),
-        Some((source, patches)) => {
-            format!("Batch {handle} (re-run of {source}, {patches} patches applied).")
-        }
-    }
+pub fn with_batch_address(text: &str, address: &str) -> Option<String> {
+    let already_named = without_call_line(text).len() != text.len();
+    (!already_named).then(|| {
+        let noun = if address.contains("/calls/") {
+            "Call"
+        } else {
+            "Run"
+        };
+        format!("\n\n{noun} {address}.")
+    })
 }
 
+// WHY: replies stored before a run was addressed by its call open with its batch's handle.
 pub fn without_batch_line(text: &str) -> &str {
     let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
     let is_batch_line = first

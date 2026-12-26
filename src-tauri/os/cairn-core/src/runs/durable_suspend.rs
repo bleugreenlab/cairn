@@ -315,15 +315,18 @@ impl ParkClaim {
         }
     }
 
-    fn result_for(&self, record: &Record, waiting: Option<&str>) -> String {
-        match (self, &record.condition) {
+    fn result_for(&self, record: &Record, waiting: Option<&str>, batch: Option<&str>) -> String {
+        match (self, batch) {
             (Self::TimedWaits { result }, _) => result.clone(),
-            (Self::Message(message), Condition::RunBatch { request_id, .. }) => {
-                detached_by_message_result(message, request_id, waiting)
+            (Self::Message(message), Some(handle)) => {
+                detached_by_message_result(message, handle, waiting)
             }
             (Self::Message(message), _) => superseded_by_message_result(message),
-            (Self::GateFeedback(message), condition) => {
-                crate::execution::gates::resume_gate::changes_requested_result(condition, message)
+            (Self::GateFeedback(message), _) => {
+                crate::execution::gates::resume_gate::changes_requested_result(
+                    &record.condition,
+                    message,
+                )
             }
             (Self::Notice(notice), _) => superseded_by_notice_result(notice, record),
         }
@@ -428,10 +431,9 @@ pub const TURN_ENDED_WHILE_RUNNING: &str = "its turn ended while the batch ran";
 
 pub fn detached_by_message_result(
     message: &crate::messages::delivery::MessageRef,
-    request_id: &str,
+    handle: &str,
     waiting: Option<&str>,
 ) -> String {
-    let handle = detached::batch_handle(None, None, request_id);
     let stands = match waiting {
         Some(waiting) => format!(
             "Its batch has not started yet: it is {waiting}, and it keeps its place in the queue."
@@ -642,7 +644,13 @@ async fn claim_parked_waits(
                     | ParkClaim::GateFeedback(_)
                     | ParkClaim::Notice(_) => None,
                 };
-                let result = claim.result_for(&record, waiting.as_deref());
+                let batch = match &record.condition {
+                    Condition::RunBatch { request_id, .. } => {
+                        Some(detached::handle_in(c, request_id).await?)
+                    }
+                    _ => None,
+                };
+                let result = claim.result_for(&record, waiting.as_deref(), batch.as_deref());
                 let changed = c
                     .execute(
                         "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=?3,resume_cause=?4 WHERE id=?1 AND state='pending'",
@@ -2198,7 +2206,15 @@ async fn resolve_inner(
     }
     let readable = readable_resolution(&r.condition, result);
     let result = readable.as_ref();
+    // WHY: a run's own row names its call even when the provider's tool id was inferred after the call
+    // was recorded, which leaves the call unfindable by that id.
+    let run_line = match &r.condition {
+        Condition::RunBatch { request_id, .. } => detached::closing_line(db, request_id).await,
+        _ => None,
+    };
     if is_set_aside(db, &r.id).await? {
+        let addressed = run_line.map(|line| format!("{result}\n\n{line}"));
+        let result = addressed.as_deref().unwrap_or(result);
         return notify_job_of_result(orch, db, r, result, true).await;
     }
     let is_error = match stored_result {
@@ -2213,7 +2229,9 @@ async fn resolve_inner(
         Condition::RunBatch { .. }
         | Condition::McpContinuation { .. }
         | Condition::OperatorRequest { .. }
-        | Condition::ArtifactGate { .. } => line.map(|line| format!("{result}\n\n{line}")),
+        | Condition::ArtifactGate { .. } => {
+            line.or(run_line).map(|line| format!("{result}\n\n{line}"))
+        }
         _ => None,
     };
     let result = with_call.as_deref().unwrap_or(result);

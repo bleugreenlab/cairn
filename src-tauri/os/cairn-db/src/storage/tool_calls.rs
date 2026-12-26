@@ -7,6 +7,7 @@ use crate::turso::params;
 pub const PAYLOAD_CAP_BYTES: usize = 256 * 1024;
 pub const SUCCEEDED_AGE_MS: i64 = 2 * 86_400_000;
 pub const UNSUCCESSFUL_AGE_MS: i64 = 14 * 86_400_000;
+pub const BATCH_AGE_MS: i64 = super::retention::BATCH_PAYLOAD_AGE_S * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
@@ -119,6 +120,32 @@ pub fn status_of(items: &[ItemOutcome]) -> CallStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    Model,
+    Cell,
+    Script,
+}
+
+impl Caller {
+    const ALL: [Self; 3] = [Self::Model, Self::Cell, Self::Script];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Cell => "cell",
+            Self::Script => "script",
+        }
+    }
+
+    fn parse(text: &str) -> DbResult<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|caller| caller.as_str() == text)
+            .ok_or_else(|| DbError::Row(format!("unknown tool call caller `{text}`")))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NewCall {
     pub id: String,
@@ -128,6 +155,8 @@ pub struct NewCall {
     pub verb: Verb,
     pub payload: Option<serde_json::Value>,
     pub source_uri: Option<String>,
+    pub caller: Caller,
+    pub parent_number: Option<i64>,
     pub received_ms: i64,
 }
 
@@ -136,6 +165,7 @@ pub struct ToolCall {
     pub id: String,
     pub job_id: String,
     pub run_id: String,
+    pub tool_use_id: Option<String>,
     pub number: i64,
     pub verb: String,
     pub payload: StoredPayload,
@@ -145,6 +175,8 @@ pub struct ToolCall {
     pub changed_state: bool,
     pub source_uri: Option<String>,
     pub batch_request_id: Option<String>,
+    pub caller: Caller,
+    pub parent_number: Option<i64>,
     pub received_ms: i64,
     pub settled_ms: Option<i64>,
 }
@@ -159,7 +191,8 @@ pub enum StoredPayload {
 }
 
 const COLUMNS: &str = "id, job_id, run_id, number, verb, payload_json, payload_bytes, withheld, \
-     status, items_json, changed_state, source_uri, batch_request_id, received_ms, settled_ms";
+     status, items_json, changed_state, source_uri, batch_request_id, received_ms, settled_ms, \
+     caller, parent_number, tool_use_id";
 
 fn decode(row: &turso::Row) -> DbResult<ToolCall> {
     let id = row.text(0)?;
@@ -202,6 +235,9 @@ fn decode(row: &turso::Row) -> DbResult<ToolCall> {
         batch_request_id,
         received_ms: row.i64(13)?,
         settled_ms: row.opt_i64(14)?,
+        caller: Caller::parse(&row.text(15)?)?,
+        parent_number: row.opt_i64(16)?,
+        tool_use_id: row.opt_text(17)?,
         id,
     })
 }
@@ -267,8 +303,9 @@ pub async fn open(db: &LocalDb, call: &NewCall) -> DbResult<Opened> {
             drop(rows);
             conn.execute(
                 "INSERT INTO tool_calls (id, job_id, run_id, tool_use_id, number, verb, payload_json,
-                     payload_bytes, withheld, source_uri, received_ms, expires_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     payload_bytes, withheld, source_uri, received_ms, expires_ms, caller,
+                     parent_number)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     call.id.as_str(),
                     call.job_id.as_str(),
@@ -282,6 +319,8 @@ pub async fn open(db: &LocalDb, call: &NewCall) -> DbResult<Opened> {
                     call.source_uri.as_deref(),
                     call.received_ms,
                     call.received_ms + UNSUCCESSFUL_AGE_MS,
+                    call.caller.as_str(),
+                    call.parent_number,
                 ],
             )
             .await?;
@@ -309,9 +348,10 @@ pub async fn settle(
     };
     db.execute(
         "UPDATE tool_calls
-            SET status = ?2, items_json = ?3, settled_ms = ?4, expires_ms = received_ms + ?5
+            SET status = ?2, items_json = ?3, settled_ms = ?4,
+                expires_ms = received_ms + CASE WHEN batch_request_id IS NULL THEN ?5 ELSE ?6 END
           WHERE id = ?1 AND status IN ('open', 'interrupted')",
-        params![id, status.as_str(), items, settled_ms, age],
+        params![id, status.as_str(), items, settled_ms, age, BATCH_AGE_MS],
     )
     .await
     .map(drop)
@@ -388,6 +428,90 @@ pub async fn by_batch(db: &LocalDb, request_id: &str) -> DbResult<Option<ToolCal
     .await
 }
 
+pub async fn write_by_sent_id(
+    db: &LocalDb,
+    job_id: &str,
+    sent: &str,
+) -> DbResult<Option<ToolCall>> {
+    db.query_opt(
+        format!(
+            "SELECT {COLUMNS} FROM tool_calls \
+             WHERE id = ?1 AND +job_id = ?2 AND +verb = 'write'"
+        ),
+        (sent.to_string(), job_id.to_string()),
+        decode,
+    )
+    .await
+}
+
+pub async fn write_by_tool_use(
+    db: &LocalDb,
+    job_id: &str,
+    tool_use_id: &str,
+) -> DbResult<Option<ToolCall>> {
+    db.query_opt(
+        format!(
+            "SELECT {COLUMNS} FROM tool_calls \
+             WHERE run_id IN (SELECT id FROM runs WHERE job_id = ?1) AND tool_use_id = ?2 \
+               AND +verb = 'write' \
+             ORDER BY number DESC LIMIT 1"
+        ),
+        (job_id.to_string(), tool_use_id.to_string()),
+        decode,
+    )
+    .await
+}
+
+// WHY: a batch that outlived the process that started it settles with no task left to settle its
+// call, so its call takes the batch's verdict. One already settled keeps its item outcomes.
+pub async fn settle_batch(
+    conn: &super::TrackedConnection,
+    request_id: &str,
+    status: CallStatus,
+    settled_ms: i64,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE tool_calls SET status = ?2, settled_ms = ?3
+          WHERE batch_request_id = ?1 AND batch_request_id IS NOT NULL AND status = 'open'",
+        params![request_id, status.as_str(), settled_ms],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn running(db: &LocalDb, job_id: &str) -> DbResult<Vec<ToolCall>> {
+    db.query_all(
+        format!(
+            "SELECT {COLUMNS} FROM tool_calls \
+             WHERE job_id = ?1 AND status = 'open' AND +batch_request_id IS NOT NULL \
+             ORDER BY number DESC"
+        ),
+        (job_id.to_string(),),
+        decode,
+    )
+    .await
+}
+
+pub async fn batch_of_call(db: &LocalDb, job_id: &str, number: i64) -> DbResult<Option<String>> {
+    db.query_opt(
+        "SELECT request_id FROM run_batch_requests WHERE job_id = ?1 AND call_number = ?2",
+        (job_id.to_string(), number),
+        |row| row.text(0),
+    )
+    .await
+}
+
+pub async fn call_of_batch(db: &LocalDb, request_id: &str) -> DbResult<Option<i64>> {
+    Ok(db
+        .query_opt(
+            "SELECT call_number FROM run_batch_requests WHERE request_id = ?1",
+            (request_id.to_string(),),
+            |row| row.opt_i64(0),
+        )
+        .await?
+        .flatten())
+}
+
 pub async fn recent(db: &LocalDb, job_id: &str, limit: usize) -> DbResult<Vec<ToolCall>> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM tool_calls WHERE job_id = ?1 ORDER BY number DESC LIMIT ?2"),
@@ -421,6 +545,8 @@ mod tests {
             verb: Verb::Write,
             payload,
             source_uri: None,
+            caller: Caller::Model,
+            parent_number: None,
             received_ms: 1_000,
         }
     }
@@ -481,6 +607,145 @@ mod tests {
                 .unwrap();
             assert_eq!((stored.status, stored.items), (status, items));
         }
+    }
+
+    #[tokio::test]
+    async fn a_batch_keeps_its_calls_number_and_its_call_as_long_as_its_payload() {
+        let db = crate::storage::migrated_test_db("tool-calls-batch-link.db").await;
+        open(&db, &call("run", Some(json!({"commands": []}))))
+            .await
+            .unwrap();
+        db.execute(
+            "INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, call_number)
+             VALUES('req', 'j', 'r', 'p', 1000, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        link_batch(&db, "run", "req").await.unwrap();
+        settle(
+            &db,
+            "run",
+            CallStatus::Succeeded,
+            &[ItemOutcome::Succeeded],
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(expires(&db, "run").await, 1_000 + BATCH_AGE_MS);
+
+        db.execute("DELETE FROM tool_calls", ()).await.unwrap();
+        assert_eq!(
+            batch_of_call(&db, "j", 1).await.unwrap().as_deref(),
+            Some("req"),
+            "the link outlives the call row"
+        );
+        assert_eq!(batch_of_call(&db, "other", 1).await.unwrap(), None);
+        assert_eq!(call_of_batch(&db, "req").await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn the_upgrade_links_each_batch_to_its_call_and_numbers_no_more_batches() {
+        use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("call-addresses.db"))
+            .await
+            .unwrap();
+        let (before, after) = TURSO_MIGRATIONS.split_at(
+            TURSO_MIGRATIONS
+                .iter()
+                .position(|migration| migration.name() == "call_addresses")
+                .unwrap(),
+        );
+        MigrationRunner::new(before.to_vec())
+            .run(&db)
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
+               VALUES('unlinked','j','r','p',1), ('linked','j','r','p',2), ('other','k','r','p',3);
+             INSERT INTO tool_calls(id, job_id, run_id, number, verb, payload_bytes, status,
+                                    batch_request_id, received_ms, expires_ms)
+               VALUES('a','j','r',40,'run',0,'succeeded','linked',1000,172801000),
+                     ('b','k','r',40,'run',0,'open','other',1000,1209601000),
+                     ('c','j','r',41,'read',0,'succeeded',NULL,1000,172801000);",
+        )
+        .await
+        .unwrap();
+        MigrationRunner::new(after.to_vec()).run(&db).await.unwrap();
+
+        let mut links = Vec::new();
+        for id in ["unlinked", "linked", "other"] {
+            links.push(call_of_batch(&db, id).await.unwrap());
+        }
+        assert_eq!(links, [None, Some(40), Some(40)]);
+        assert_eq!(
+            expires(&db, "a").await,
+            1_000 + BATCH_AGE_MS,
+            "a run's call lasts as long as its batch's payload"
+        );
+        assert_eq!(expires(&db, "c").await, 1_000 + SUCCEEDED_AGE_MS);
+        let call = by_number(&db, "j", 40).await.unwrap().unwrap();
+        assert_eq!((call.caller, call.parent_number), (Caller::Model, None));
+
+        db.execute(
+            "INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, call_number)
+             VALUES('new','j','r','p',4,42)",
+            (),
+        )
+        .await
+        .unwrap();
+        let number = |id: &'static str| {
+            let db = &db;
+            async move {
+                db.query_opt(
+                    "SELECT number FROM run_batch_requests WHERE request_id = ?1",
+                    (id.to_string(),),
+                    |row| row.opt_i64(0),
+                )
+                .await
+                .unwrap()
+                .flatten()
+            }
+        };
+        assert_eq!(number("linked").await, Some(2), "an old number stays");
+        assert_eq!(number("new").await, None, "no new batch is numbered");
+    }
+
+    #[tokio::test]
+    async fn a_sent_id_finds_only_its_own_jobs_call() {
+        let db = crate::storage::migrated_test_db("tool-calls-sent.db").await;
+        open(&db, &call("cb-1", Some(json!({})))).await.unwrap();
+        let read = NewCall {
+            verb: Verb::Read,
+            ..call("cb-read", Some(json!({})))
+        };
+        open(&db, &read).await.unwrap();
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p', 'w', 'P', 'prj', '/tmp/p', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+               VALUES('j', 'p', 'running', 1, 1);
+             INSERT INTO runs(id, job_id, created_at, updated_at) VALUES('r', 'j', 1, 1);",
+        )
+        .await
+        .unwrap();
+        for (job, sent, expected) in [
+            ("j", "cb-1", Some(1)),
+            ("other", "cb-1", None),
+            ("j", "cb-2", None),
+            ("j", "cb-read", None),
+            ("j", "use-cb-read", None),
+            ("j", "use-cb-1", None),
+        ] {
+            let found = write_by_sent_id(&db, job, sent).await.unwrap();
+            assert_eq!(found.map(|call| call.number), expected, "{job} {sent}");
+        }
+        let older = write_by_tool_use(&db, "j", "use-cb-1").await.unwrap();
+        assert_eq!(older.map(|call| call.number), Some(1));
+        let read = write_by_tool_use(&db, "j", "use-cb-read").await.unwrap();
+        assert_eq!(read, None);
     }
 
     #[tokio::test]

@@ -116,7 +116,14 @@ pub(crate) const PROJECT_REQUEST_CONTRACT: ResourceContract = ResourceContract {
     }],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
-    mutations: NO_MUTATIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[BATCH_ACTION],
+        optional: &[BATCH_CANCEL_REASON],
+        authority: Authority::Anyone,
+        label: "cancel this run, by its request id; a service call's run ends with its call",
+        example: "write({changes:[{target:\"cairn:@/requests/<id>\",mode:\"patch\",payload:{action:\"cancel\"}}]})",
+    }],
 };
 
 pub(crate) const PROJECT_IMAGES_CONTRACT: ResourceContract = ResourceContract {
@@ -578,15 +585,16 @@ pub(crate) const EXECUTION_OUTPUT_CONTRACT: ResourceContract = ResourceContract 
     description: concat!(
         "Read retained output for a terminal or one process item in a batch. ",
         "The item is the zero-based index in the original command list. ",
+        "A batch captured before runs were addressed by their call keeps `batches/{request}` in place of `calls/{n}`; its page names the address. ",
         "Node and thread-session forms (including tasks): ",
         "`cairn://p/{project}/{number}/{exec}/{node}/terminal/{slug}/output`; ",
-        "`cairn://p/{project}/{number}/{exec}/{node}/batches/{request}/items/{item}/output`; ",
+        "`cairn://p/{project}/{number}/{exec}/{node}/calls/{n}/items/{item}/output`; ",
         "`cairn://p/{project}/{number}/{exec}/{node}/task/{task}/terminal/{slug}/output`; ",
-        "`cairn://p/{project}/{number}/{exec}/{node}/task/{task}/batches/{request}/items/{item}/output`; ",
+        "`cairn://p/{project}/{number}/{exec}/{node}/task/{task}/calls/{n}/items/{item}/output`; ",
         "`cairn://p/{project}/{thread}/terminal/{slug}/output`; ",
-        "`cairn://p/{project}/{thread}/batches/{request}/items/{item}/output`; ",
+        "`cairn://p/{project}/{thread}/calls/{n}/items/{item}/output`; ",
         "`cairn://p/{project}/{thread}/task/{task}/terminal/{slug}/output`; ",
-        "`cairn://p/{project}/{thread}/task/{task}/batches/{request}/items/{item}/output`.",
+        "`cairn://p/{project}/{thread}/task/{task}/calls/{n}/items/{item}/output`.",
     ),
     read_projections: &[
         ProjectionSpec {
@@ -621,7 +629,7 @@ pub(crate) const EXECUTION_OUTPUT_CONTRACT: ResourceContract = ResourceContract 
         optional: &[KeySpec::new("slot", KeyType::Int, "Zero-based pin slot; required for replace only")],
         authority: Authority::Anyone,
         label: "edit a batch item's chat chart pins",
-        example: "write({changes:[{target:\"cairn:~/batches/1/items/0/output\",mode:\"patch\",payload:{action:\"toggle\",key:\"loss\"}}]})",
+        example: "write({changes:[{target:\"cairn:~/calls/1/items/0/output\",mode:\"patch\",payload:{action:\"toggle\",key:\"loss\"}}]})",
     }],
 };
 

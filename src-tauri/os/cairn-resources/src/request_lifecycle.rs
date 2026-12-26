@@ -163,6 +163,7 @@ pub(crate) async fn read_request_as(
                     let own = lifecycle_uri(project, request_id);
                     let handle = handle.unwrap_or(&own);
                     page.push_str(&commands_section(&db, project, request_id, handle).await);
+                    page.push_str(&outputs_section(&db, request_id).await);
                 }
                 page
             }
@@ -197,12 +198,38 @@ fn fence_language(interpreter: &str) -> &'static str {
     }
 }
 
+// WHY: an output keeps the address it was registered under, which for an older batch, or for one
+// whose call could not be recorded, is not beneath its call.
+pub(crate) async fn stored_outputs(db: &LocalDb, request_id: &str) -> Result<Vec<String>, String> {
+    db.query_all(
+        "SELECT owner_uri FROM execution_outputs WHERE request_id=?1 ORDER BY length(owner_uri), owner_uri",
+        params![request_id.to_owned()],
+        |row| row.text(0),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+async fn outputs_section(db: &LocalDb, request_id: &str) -> String {
+    let mut out = String::from("\n## Captured output\n\n");
+    match stored_outputs(db, request_id).await {
+        Ok(outputs) if outputs.is_empty() => return String::new(),
+        Ok(outputs) => {
+            for uri in outputs {
+                out.push_str(&format!("- `{uri}`\n"));
+            }
+        }
+        Err(error) => out.push_str(&format!("It could not be listed: {error}\n")),
+    }
+    out
+}
+
 async fn commands_section(db: &LocalDb, project: &str, request_id: &str, handle: &str) -> String {
     use cairn_core::internal::runs::batches::ledger::{self, StoredPayload};
     let mut out = String::from("\n## Commands\n\n");
     let lineage = db
         .query_opt(
-            "SELECT b.replayed_from, b.commits, b.received_ms, s.number, s.job_id = b.job_id \
+            "SELECT b.replayed_from, b.commits, b.received_ms, s.number, s.job_id = b.job_id, s.call_number \
              FROM run_batch_requests b LEFT JOIN run_batch_requests s ON s.request_id = b.replayed_from \
              WHERE b.request_id=?1",
             params![request_id.to_owned()],
@@ -211,7 +238,7 @@ async fn commands_section(db: &LocalDb, project: &str, request_id: &str, handle:
                     row.opt_text(0)?,
                     row.i64(1)? != 0,
                     row.i64(2)?,
-                    row.opt_i64(3)?,
+                    detached::BatchNumber::of(row.opt_i64(5)?, row.opt_i64(3)?),
                     row.opt_i64(4)?.is_some_and(|same| same != 0),
                 ))
             },
@@ -314,8 +341,13 @@ async fn commands_section(db: &LocalDb, project: &str, request_id: &str, handle:
     });
     out.push_str(&format!("Options: {}.\n", options.join(", ")));
     if let Some(source) = replayed_from {
-        let source_handle = match (source_number, same_job, handle.rsplit_once("/batches/")) {
-            (Some(number), true, Some((home, _))) => format!("{home}/batches/{number}"),
+        let home = handle
+            .rsplit_once("/calls/")
+            .or_else(|| handle.rsplit_once("/batches/"));
+        let source_handle = match (source_number, same_job, home) {
+            (Some(number), true, Some((home, _))) => {
+                detached::batch_uri_under(home, Some(number), &source)
+            }
             _ => lifecycle_uri(project, &source),
         };
         out.push_str(&format!("\nRe-run of `{source_handle}`"));
@@ -595,7 +627,8 @@ struct LedgerRow {
     ended_ms: Option<i64>,
     end: Option<String>,
     end_detail: Option<String>,
-    number: Option<u64>,
+    number: Option<i64>,
+    call_number: Option<i64>,
     #[serde(skip)]
     progress_json: Option<String>,
 }
@@ -605,7 +638,7 @@ const LEDGER_COLUMNS: &str =
      incarnation, label, item_count, sequential, declared_timeout_ms, verdict_branch, cwd, \
      selector_json, attempt_id, executor_id, machine, generation, cell_id, pid, started_ms, \
      peak_cpu_milli, peak_resident_bytes, last_progress_ms, output_bytes, ended_ms, \"end\", \
-     end_detail, number, progress_json";
+     end_detail, number, progress_json, call_number";
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -803,8 +836,9 @@ async fn ledger_row(db: &LocalDb, request_id: &str) -> Result<Option<LedgerRow>,
                 ended_ms: row.opt_i64(26)?,
                 end: row.opt_text(27)?,
                 end_detail: row.opt_text(28)?,
-                number: row.opt_i64(29)?.and_then(|n| u64::try_from(n).ok()),
+                number: row.opt_i64(29)?,
                 progress_json: row.opt_text(30)?,
+                call_number: row.opt_i64(31)?,
             })
         },
     )
@@ -1965,9 +1999,12 @@ fn build(
             .as_ref()
             .filter(|home| detached::home_has_batches(home))
         {
+            let number = ledger
+                .as_ref()
+                .and_then(|row| detached::BatchNumber::of(row.call_number, row.number));
             actions.push(format!(
-                "Where it is held, and its cancel: `{node}/batches/{}`",
-                detached::batch_segment(ledger.as_ref().and_then(|row| row.number), request_id)
+                "Where it is held, and its cancel: `{}`",
+                detached::batch_uri_under(node, number, request_id)
             ));
         }
     }

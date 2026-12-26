@@ -929,7 +929,7 @@ mod adoption {
         let resolution = resolution(&orch).await;
         assert_eq!(
             resolution,
-            adopted::release_text(&detached::handle_for(&orch, "request-1").await, &[], false)
+            adopted::release_text(&detached::batch_handle(None, None, "request-1"), &[], false)
         );
         let (state, holds): (String, i64) = orch
             .db
@@ -1058,7 +1058,10 @@ async fn a_pending_host_run_batch_resolves_to_a_typed_host_restart() {
         resolution,
         adopted::host_restart_text(&detached::handle_for(&orch, "request-1").await)
     );
-    assert!(resolution.contains("cairn:~/batches/"));
+    assert!(
+        resolution.contains("/requests/request-1"),
+        "a run with no recorded call is named by its request: {resolution}"
+    );
     let detached: i64 = orch
         .db
         .local
@@ -3813,20 +3816,12 @@ async fn diverted_batch_waits_deliver_once_with_a_structured_transcript() {
         batch.job_id = owner.into();
         batch.run_id = base.run_id.clone();
         db.execute(
-                "INSERT INTO run_batch_requests (request_id,tool_use_id,job_id,run_id,project_id,received_ms) VALUES (?1,?2,?3,'run-1','p',1)",
+                "INSERT INTO run_batch_requests (request_id,tool_use_id,job_id,run_id,project_id,received_ms,call_number) VALUES (?1,?2,?3,'run-1','p',1,12)",
                 params![request, format!("batch-tool-{request}"), owner],
             ).await.unwrap();
         detached::insert(db, &batch).await.unwrap();
         let node = if owner == "other" { "other" } else { "builder" };
-        let number = db
-            .query_one(
-                "SELECT number FROM run_batch_requests WHERE request_id=?1",
-                (request,),
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap();
-        let uri = format!("cairn://p/prj/1/1/{node}/batches/{number}");
+        let uri = format!("cairn://p/prj/1/1/{node}/calls/12");
         let record = Record {
             id: format!("wait-{request}"),
             tool_use_id: format!("wait-tool-{request}"),

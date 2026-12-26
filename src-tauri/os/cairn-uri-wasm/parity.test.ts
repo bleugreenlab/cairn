@@ -43,7 +43,7 @@ describe("cairn-uri-wasm parity with the native grammar", () => {
     );
     expect(childTools.map((sample) => sample.kind)).toEqual(["thread-tools", "thread-tool"]);
     expect(sections.map((sample) => sample.uri)).toContain("cairn://settings/storage");
-    expect(output).toHaveLength(9);
+    expect(output).toHaveLength(13);
     expect(new Set(other.map((sample) => sample.kind)).size).toBe(other.length);
     expect(new Set(fixture.samples.map((sample) => sample.uri)).size).toBe(fixture.samples.length);
     expect(other.length).toBeGreaterThan(200);

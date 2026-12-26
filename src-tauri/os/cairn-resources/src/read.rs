@@ -3810,11 +3810,8 @@ async fn render_resource_body(
             exec_seq,
             node_id,
         } => off_frame(|| async move {
-            if let Some(error) = reject_query_params("node calls", &params) {
-                Err(error)
-            } else {
-                crate::calls::read(db, &project, number, exec_seq, &node_id, None, None).await
-            }
+            let asked = crate::calls::asked_of_collection("node calls", &params)?;
+            crate::calls::read(orch, db, &project, number, exec_seq, &node_id, None, asked).await
         }).await?,
         CairnResource::NodeCall {
             project,
@@ -3826,7 +3823,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("node call", &params) {
                 Err(error)
             } else {
-                crate::calls::read(db, &project, number, exec_seq, &node_id, None, Some(call)).await
+                crate::calls::read(orch, db, &project, number, exec_seq, &node_id, None, crate::calls::Asked::Number(call)).await
             }
         }).await?,
         CairnResource::TaskCalls {
@@ -3836,11 +3833,8 @@ async fn render_resource_body(
             node_id,
             task_name,
         } => off_frame(|| async move {
-            if let Some(error) = reject_query_params("task calls", &params) {
-                Err(error)
-            } else {
-                crate::calls::read(db, &project, number, exec_seq, &node_id, Some(&task_name), None).await
-            }
+            let asked = crate::calls::asked_of_collection("task calls", &params)?;
+            crate::calls::read(orch, db, &project, number, exec_seq, &node_id, Some(&task_name), asked).await
         }).await?,
         CairnResource::TaskCall {
             project,
@@ -3853,7 +3847,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("task call", &params) {
                 Err(error)
             } else {
-                crate::calls::read(db, &project, number, exec_seq, &node_id, Some(&task_name), Some(call)).await
+                crate::calls::read(orch, db, &project, number, exec_seq, &node_id, Some(&task_name), crate::calls::Asked::Number(call)).await
             }
         }).await?,
         CairnResource::NodeWrite {
@@ -3866,7 +3860,7 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("node write", &params) {
                 Err(error)
             } else {
-                read_job_write(db, &project, number, exec_seq, &node_id, None, &write_id).await
+                read_job_write(orch, db, &project, number, exec_seq, &node_id, None, &write_id).await
             }
         }).await?,
         CairnResource::TaskWrite {
@@ -3881,6 +3875,7 @@ async fn render_resource_body(
                 Err(error)
             } else {
                 read_job_write(
+                    orch,
                     db,
                     &project,
                     number,

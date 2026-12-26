@@ -358,6 +358,11 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ),
         ["batches", request_id] => at_thread!(NodeBatch, request_id: (*request_id).to_string()),
         ["calls"] => at_thread!(NodeCalls),
+        ["calls", call, "items", item, "output"] => at_thread!(
+            output NodeCallItem,
+            call: call_number(call)?,
+            item: crate::parse::parse_item_index(item).ok_or_else(|| format!("Invalid call item index: {item}"))?,
+        ),
         ["calls", call] => at_thread!(NodeCall, call: call_number(call)?),
         ["writes", write_id] if crate::is_valid_write_id(write_id) => {
             at_thread!(NodeWrite, write_id: (*write_id).to_string())
@@ -436,6 +441,12 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             request_id: (*request_id).to_string(),
         ),
         ["task", task, "calls"] => at_thread!(TaskCalls, task_name: (*task).to_string()),
+        ["task", task, "calls", call, "items", item, "output"] => at_thread!(
+            output TaskCallItem,
+            task_name: (*task).to_string(),
+            call: call_number(call)?,
+            item: crate::parse::parse_item_index(item).ok_or_else(|| format!("Invalid call item index: {item}"))?,
+        ),
         ["task", task, "calls", call] => at_thread!(
             TaskCall,
             task_name: (*task).to_string(),

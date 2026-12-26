@@ -577,7 +577,7 @@ fn each_kind_of_call_is_answered_with_what_the_restart_can_know() {
     let row = |report: &str| LedgerRow {
         report: report.to_string(),
         finalized: true,
-        outcome_id: Some("toolu_restart".to_string()),
+        outcome_path: Some("calls?sent=cb-restart".to_string()),
     };
     let write = "mcp__cairn__write";
     let none = serde_json::Value::Null;
@@ -598,11 +598,11 @@ fn each_kind_of_call_is_answered_with_what_the_restart_can_know() {
     assert!(
         pending
             .text
-            .contains("Its outcome record is at `cairn:~/writes/toolu_restart`."),
+            .contains("Its outcome record is at `cairn:~/calls?sent=cb-restart`."),
         "{}",
         pending.text
     );
-    assert!(!never_started.text.contains("cairn:~/writes/"));
+    assert!(!never_started.text.contains("cairn:~/calls?sent="));
     let sealed = pending
         .seal_report
         .as_deref()
@@ -627,7 +627,7 @@ fn each_kind_of_call_is_answered_with_what_the_restart_can_know() {
     let post_seal = LedgerRow {
         report: recorded.to_string(),
         finalized: false,
-        outcome_id: None,
+        outcome_path: None,
     };
     let unfinished = restart_answer(write, &file_write, Some(&post_seal), false);
     assert_eq!(unfinished.effect, CallEffect::Partial);
@@ -738,11 +738,24 @@ async fn a_write_that_landed_before_the_restart_is_answered_with_its_report() {
     .await;
     let report = r#"{"applied":[{"index":0}],"commit":{"status":"committed","sha":"abc"}}"#;
     seed_ledger_row(&db, "jl", "toolu_landed", report).await;
+    db.execute(
+        "INSERT INTO tool_calls(id, job_id, run_id, tool_use_id, number, verb, payload_bytes, status,
+                                received_ms, expires_ms)
+         VALUES('call-landed', 'jl', 'r-jl', 'toolu_landed', 9, 'write', 0, 'open', 1, 2)",
+        (),
+    )
+    .await
+    .unwrap();
 
     reconcile(&orch).await;
 
     let results = results_for(&db, "toolu_landed").await;
     assert_eq!(results.len(), 1, "{results:?}");
+    let answer = results[0]["toolResult"].as_str().unwrap();
+    assert!(
+        answer.contains("Its outcome record is at `cairn:~/calls/9`."),
+        "a write whose client sent no id is named by its call: {answer}"
+    );
     assert_eq!(results[0]["isError"], false);
     assert_eq!(results[0]["raw"]["effect"], "landed");
     assert!(results[0]["toolResult"].as_str().unwrap().contains(report));

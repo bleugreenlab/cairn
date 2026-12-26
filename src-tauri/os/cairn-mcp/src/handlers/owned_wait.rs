@@ -2376,7 +2376,7 @@ mod tests {
         else {
             panic!("a non-batch address must be refused");
         };
-        assert!(not_a_batch.contains("is not a run batch"), "{not_a_batch}");
+        assert!(not_a_batch.contains("is not a run."), "{not_a_batch}");
     }
 
     #[tokio::test]
@@ -2401,7 +2401,7 @@ mod tests {
         let beside = elapse().await;
         let note = beside["note"].as_str().expect("a running batch is named");
         assert!(
-            note.starts_with("`cairn:~/batches/req-f` is still running: `{waitFor:{kind:\"batch\",ref:\"cairn:~/batches/req-f\"}}`"),
+            note.starts_with("`cairn://p/prj/requests/req-f` is still running: `{waitFor:{kind:\"batch\",ref:\"cairn://p/prj/requests/req-f\"}}`"),
             "{note}"
         );
 

@@ -850,14 +850,15 @@ pub(super) async fn read_node_batches(
         }
     };
     if let Some(segment) = request_id {
-        use cairn_db::storage::address_numbers::{legacy_adjustment, resolve, Numbered};
-        let resolved = match resolve(db, Numbered::RunBatch, Some(&job_id), segment).await {
-            Ok(resolved) => resolved,
+        use cairn_db::storage::address_numbers::{resolve, Numbered};
+        let request_id = match resolve(db, Numbered::RunBatch, Some(&job_id), segment).await {
+            Ok(resolved) => resolved.map_or_else(|| segment.to_string(), |resolved| resolved.id),
             Err(error) => return Err(format!("Could not read run batch {segment}: {error}")),
         };
-        let (request_id, shown) = match &resolved {
-            Some(resolved) => (resolved.id.clone(), resolved.number.to_string()),
-            None => (segment.to_string(), segment.to_string()),
+        let received = format!("{home}/batches/{segment}");
+        let handle = match detached::number_of_batch(db, &request_id).await? {
+            Some(number) => detached::batch_uri_under(&home, Some(number), &request_id),
+            None => received.clone(),
         };
         let page = batch_page(
             orch,
@@ -865,19 +866,12 @@ pub(super) async fn read_node_batches(
             project_key,
             &home,
             &job_id,
-            (&request_id, &shown),
-            resolved.is_some(),
+            (&request_id, &handle),
             &in_flight,
         )
         .await?;
-        return Ok(match resolved.filter(|resolved| resolved.legacy) {
-            Some(resolved) => format!(
-                "{}\n\n{page}",
-                legacy_adjustment(
-                    &format!("{home}/batches/{segment}"),
-                    &format!("{home}/batches/{}", resolved.number),
-                )
-            ),
+        return Ok(match readdressed(&received, &handle) {
+            Some(adjusted) => format!("{adjusted}\n\n{page}"),
             None => page,
         });
     }
@@ -894,8 +888,8 @@ pub(super) async fn read_node_batches(
                         .map(|progress| format!("; {}", progress.describe(now_ms)))
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "- `{home}/batches/{}` '{}'{progress}{}\n",
-                        detached::batch_segment(wait.number, &wait.request_id),
+                        "- `{}` '{}'{progress}{}\n",
+                        detached::batch_uri_under(&home, wait.number, &wait.request_id),
                         wait.label.as_deref().unwrap_or("unnamed"),
                         cairn_core::internal::runs::batches::progress::brief_suffix(
                             &wait.request_id
@@ -914,7 +908,7 @@ pub(super) async fn read_node_batches(
                     detached::summary_line(&batch, &home, &live)
                 ));
             }
-            out.push_str("\nCancel one in flight with an `action:\"cancel\"` patch on its own `batches/<n>`.\n");
+            out.push_str("\nCancel one in flight with an `action:\"cancel\"` patch on its own address.\n");
             out
         }
         Err(error) => return Err(format!("Could not read this job's batches: {error}")),
@@ -923,8 +917,23 @@ pub(super) async fn read_node_batches(
 
 pub(super) const NO_WRITE_OUTCOME: &str = "No outcome record for this write in this job. Its effect is unknown: read the targets it named to establish what happened.";
 
+pub(super) fn readdressed(
+    received: &str,
+    canonical: &str,
+) -> Option<cairn_common::adjustment::Adjustment> {
+    (received != canonical).then(|| {
+        cairn_common::adjustment::Adjustment::new(
+            "address",
+            format!("`{received}`"),
+            format!("`{canonical}`"),
+            "a call has one address; the older one still resolves to it",
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_job_write(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
     db: &LocalDb,
     project_key: &str,
     number: i32,
@@ -933,7 +942,6 @@ pub(super) async fn read_job_write(
     task_name: Option<&str>,
     write_id: &str,
 ) -> Result<String, String> {
-    use cairn_core::internal::callback::write_replay as replay;
     let job_id = resolve_node_or_task_job_id_for_read(
         db,
         project_key,
@@ -954,7 +962,30 @@ pub(super) async fn read_job_write(
         ),
         None => cairn_uri::build_node_write_uri(project_key, number, exec_seq, node_name, write_id),
     };
-    let write_id = write_id.to_string();
+    let name = crate::calls::WriteName::SentOrToolUse;
+    if let Some((address, page)) =
+        crate::calls::write_named(orch, db, project_key, &job_id, write_id, name).await?
+    {
+        return Ok(match readdressed(&uri, &address) {
+            Some(adjusted) => format!("{adjusted}\n\n{page}"),
+            None => page,
+        });
+    }
+    match write_outcome(db, &job_id, write_id, name).await? {
+        Some(outcome) => Ok(format!("# {uri}\n\n{outcome}")),
+        None => Err(NO_WRITE_OUTCOME.to_string()),
+    }
+}
+
+pub(super) async fn write_outcome(
+    db: &LocalDb,
+    job_id: &str,
+    write_id: &str,
+    name: crate::calls::WriteName,
+) -> Result<Option<String>, String> {
+    use cairn_core::internal::callback::write_replay as replay;
+    let by_tool_use = name == crate::calls::WriteName::SentOrToolUse;
+    let (job_id, write_id) = (job_id.to_string(), write_id.to_string());
     let found = db
         .read(move |conn| {
             let (job_id, write_id) = (job_id.clone(), write_id.clone());
@@ -978,6 +1009,9 @@ pub(super) async fn read_job_write(
                     }
                     return Ok(None);
                 }
+                if !by_tool_use {
+                    return Ok(None);
+                }
                 let mut rows = conn
                     .query(
                         "SELECT l.report, l.descriptor
@@ -997,14 +1031,14 @@ pub(super) async fn read_job_write(
         .await
         .map_err(|error| format!("Could not read this write's outcome: {error}"))?;
     let Some((report, descriptor)) = found else {
-        return Err(NO_WRITE_OUTCOME.to_string());
+        return Ok(None);
     };
-    let mut out = format!("# {uri}\n\n");
+    let mut out = String::new();
     if !replay::is_pending(&report) {
         out.push_str("settled\n\n");
         out.push_str(&cairn_common::delivery::change_result_text(&report).text);
         out.push('\n');
-        return Ok(out);
+        return Ok(Some(out));
     }
     out.push_str(
         "in progress or interrupted: Cairn has recorded the call but not its final outcome. It may still be running, or it may have ended without recording one, so its effect is unknown and must not be assumed either way: read the targets below before repeating any part of it.\n",
@@ -1022,7 +1056,7 @@ pub(super) async fn read_job_write(
         out.push_str(&cairn_common::delivery::change_result_text(checkpoint).text);
         out.push('\n');
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn unconfirmed_items(
@@ -1071,11 +1105,19 @@ async fn batch_page(
     project_key: &str,
     home: &str,
     job_id: &str,
-    (request_id, shown): (&str, &str),
-    in_ledger: bool,
+    (request_id, handle): (&str, &str),
     in_flight: &[OpenBatchWait],
 ) -> Result<String, String> {
     use cairn_core::internal::runs::batches::detached;
+    let shown = format!("`{handle}`");
+    let in_ledger = db
+        .query_opt_text(
+            "SELECT job_id FROM run_batch_requests WHERE request_id = ?1",
+            (request_id.to_string(),),
+        )
+        .await
+        .map_err(|error| format!("Could not read run batch {shown}: {error}"))?
+        .is_some_and(|owner| owner == job_id);
     match detached::load(db, request_id).await {
         Ok(Some(batch)) if batch.job_id == job_id => {
             let cancellable = matches!(
@@ -1084,26 +1126,26 @@ async fn batch_page(
             ) && !in_flight
                 .iter()
                 .any(|wait| wait.request_id == request_id && wait.state == "resolving");
-            render_batch(orch, project_key, home, (request_id, shown), cancellable).await
+            render_batch(orch, project_key, (request_id, handle), cancellable).await
         }
         Ok(None) if in_flight.iter().any(|wait| wait.request_id == request_id) => {
             let cancellable = in_flight
                 .iter()
                 .any(|wait| wait.request_id == request_id && wait.state == "pending");
-            render_batch(orch, project_key, home, (request_id, shown), cancellable).await
+            render_batch(orch, project_key, (request_id, handle), cancellable).await
         }
         Ok(None)
             if detached::live_owner(request_id).is_some_and(|owner| owner.job_id == job_id) =>
         {
-            render_batch(orch, project_key, home, (request_id, shown), true).await
+            render_batch(orch, project_key, (request_id, handle), true).await
         }
         Ok(None) if in_ledger => {
-            render_batch(orch, project_key, home, (request_id, shown), false).await
+            render_batch(orch, project_key, (request_id, handle), false).await
         }
         Ok(Some(batch)) => Err(match cairn_core_base::jobs::queries::home_uri_for_job(db, &batch.job_id).await {
             Ok(Some(owner)) => format!(
-                "Run batch {shown} belongs to a different job. Read `{owner}/batches/{}`. This collection lists only batches owned by `{home}`, not its tasks.",
-                detached::batch_segment(batch.number, &batch.request_id)
+                "Run batch {shown} belongs to a different job. Read `{}`. This collection lists only batches owned by `{home}`, not its tasks.",
+                detached::batch_uri_under(&owner, batch.number, &batch.request_id)
             ),
             _ => format!("Run batch {shown} exists but belongs to a different job, not `{home}`."),
         }),
@@ -1114,17 +1156,40 @@ async fn batch_page(
     }
 }
 
+pub(super) async fn run_page(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    home: &str,
+    job_id: &str,
+    (request_id, handle): (&str, &str),
+) -> Result<String, String> {
+    let in_flight = open_batch_waits(db, job_id).await?;
+    batch_page(
+        orch,
+        db,
+        project_key,
+        home,
+        job_id,
+        (request_id, handle),
+        &in_flight,
+    )
+    .await
+}
+
 struct OpenBatchWait {
     request_id: String,
     label: Option<String>,
     state: String,
-    number: Option<u64>,
+    number: Option<cairn_core::internal::runs::batches::detached::BatchNumber>,
 }
 
 async fn open_batch_waits(db: &LocalDb, job_id: &str) -> Result<Vec<OpenBatchWait>, String> {
     db.query_all(
         "SELECT json_extract(w.condition_json, '$.request_id'), json_extract(w.condition_json, '$.label'), w.state,
                 (SELECT r.number FROM run_batch_requests r
+                  WHERE r.request_id = json_extract(w.condition_json, '$.request_id')),
+                (SELECT r.call_number FROM run_batch_requests r
                   WHERE r.request_id = json_extract(w.condition_json, '$.request_id'))
            FROM agent_waits w
           WHERE w.job_id = ?1 AND w.state IN ('pending', 'resolving')
@@ -1136,7 +1201,10 @@ async fn open_batch_waits(db: &LocalDb, job_id: &str) -> Result<Vec<OpenBatchWai
                 request_id: row.text(0)?,
                 label: row.opt_text(1)?,
                 state: row.text(2)?,
-                number: row.opt_i64(3)?.and_then(|n| u64::try_from(n).ok()),
+                number: cairn_core::internal::runs::batches::detached::BatchNumber::of(
+                    row.opt_i64(4)?,
+                    row.opt_i64(3)?,
+                ),
             })
         },
     )
@@ -1144,27 +1212,24 @@ async fn open_batch_waits(db: &LocalDb, job_id: &str) -> Result<Vec<OpenBatchWai
     .map_err(|error| error.to_string())
 }
 
-pub(super) fn unsettled_lines(home: &str, segment: &str) -> String {
-    let handle = format!("{home}/batches/{segment}");
+pub(super) fn unsettled_lines(handle: &str) -> String {
     format!(
         "\nCancel this batch only: `write({{changes:[{{target:\"{handle}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})`. A call waiting on it resumes with a cancelled result, and it releases its branch; a commit it is already writing stands. One that no runner task or machine holds (an earlier runner placed it) is settled as lost, with its outcome unknown.\n\n{}\n",
-        cairn_core::internal::runs::batches::detached::wait_line(&handle)
+        cairn_core::internal::runs::batches::detached::wait_line(handle)
     )
 }
 
 async fn render_batch(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     project: &str,
-    home: &str,
-    (request_id, shown): (&str, &str),
+    (request_id, handle): (&str, &str),
     cancellable: bool,
 ) -> Result<String, String> {
-    let handle = format!("{home}/batches/{shown}");
     let mut out =
-        super::request_lifecycle::read_request_as(orch, project, request_id, false, Some(&handle))
+        super::request_lifecycle::read_request_as(orch, project, request_id, false, Some(handle))
             .await?;
     if cancellable {
-        out.push_str(&unsettled_lines(home, shown));
+        out.push_str(&unsettled_lines(handle));
     }
     Ok(out)
 }

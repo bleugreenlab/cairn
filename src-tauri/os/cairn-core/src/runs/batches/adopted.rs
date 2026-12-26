@@ -799,7 +799,6 @@ async fn settle_captures(
     use cairn_core_base::execution_outputs::{
         finish_batch, live_batch_writers, CaptureEnd, CaptureSummary,
     };
-    use cairn_uri::OutputOwner;
 
     let owners = match live_batch_writers(db, request_id).await {
         Ok(owners) if !owners.is_empty() => owners,
@@ -819,11 +818,8 @@ async fn settle_captures(
         if writer_attempt.as_deref() != Some(attempt_id) {
             continue;
         }
-        let index = match &owner {
-            OutputOwner::NodeBatchItem { item, .. } | OutputOwner::TaskBatchItem { item, .. } => {
-                *item as usize
-            }
-            _ => continue,
+        let Some(index) = owner.item().map(|item| item as usize) else {
+            continue;
         };
         let end = CaptureEnd {
             exit_code: items
@@ -1474,17 +1470,18 @@ mod parked_cancel_tests {
         cairn_common::scratch::testing::pin_private_root();
         let root = tempfile::tempdir().unwrap();
         let (orch, db) = fixture(root.path()).await;
-        let owner = OutputOwner::NodeBatchItem {
+        let owner = OutputOwner::NodeCallItem {
             project: "prj".into(),
             number: 1,
             exec_seq: 1,
             node_id: "builder".into(),
-            request_id: "request-unenrolled".into(),
+            call: 7,
             item: 0,
         };
         let registration = BatchCapture::prepare(
             &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
             &owner,
+            "request-unenrolled",
             "p",
             "job-1",
         );

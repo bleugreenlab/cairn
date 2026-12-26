@@ -1794,7 +1794,7 @@ mod callback_surface {
             const oversized = await cairn.run([{command: OVERFLOW}]);
             if (!oversized.settled || oversized.succeeded || oversized.items[0].exitCode !== 0
                 || oversized.overCeiling?.ceiling_bytes !== 8388608
-                || !oversized.handle?.includes("/batches/"))
+                || !oversized.handle?.includes("/calls/"))
                 throw new Error("overflow was not recoverable: " + JSON.stringify(oversized));
             return bytes;
         "#
@@ -1836,7 +1836,7 @@ mod callback_surface {
         assert_eq!(result["overCeiling"]["items"][0]["index"], 1, "{result}");
         assert_eq!(result["items"][0]["exitCode"], 0, "{result}");
         assert_eq!(result["items"][1]["exitCode"], 0, "{result}");
-        assert!(result["handle"].as_str().unwrap().contains("/batches/"));
+        assert!(result["handle"].as_str().unwrap().contains("/calls/"));
     }
 
     #[tokio::test]
@@ -1863,7 +1863,7 @@ mod callback_surface {
             }
             return {bothSettled: branch.settled && main.settled,
                     bothSucceeded: branch.succeeded && main.succeeded,
-                    handles: [branch.handle, main.handle].every(handle => typeof handle === "string" && handle.includes("/batches/")) && branch.handle !== main.handle,
+                    handles: [branch.handle, main.handle].every(handle => typeof handle === "string" && handle.includes("/calls/")) && branch.handle !== main.handle,
                     distinct: !!branchCommit && !!mainCommit && branchCommit !== mainCommit,
                     refused, mainHandle: main.handle};
         "#;
@@ -1897,7 +1897,7 @@ mod callback_surface {
         let (project, request_id, verdict_branch) = db
             .query_one(
                 "SELECT p.key, b.request_id, b.verdict_branch FROM run_batch_requests b \
-                 JOIN projects p ON p.id = b.project_id WHERE b.run_id = ?1 AND b.number = ?2",
+                 JOIN projects p ON p.id = b.project_id WHERE b.run_id = ?1 AND b.call_number = ?2",
                 params![run_id, number],
                 |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
             )
@@ -1934,7 +1934,7 @@ mod callback_surface {
         let batches = || async {
             db.query_all(
                 "SELECT request_id, replayed_from, input_bytes FROM run_batch_requests \
-                 WHERE run_id=?1 ORDER BY number",
+                 WHERE run_id=?1 ORDER BY call_number",
                 params![run_id],
                 |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_i64(2)?)),
             )
@@ -1943,28 +1943,22 @@ mod callback_surface {
         };
 
         let failed = call(one_command("cat missing.txt")).await;
-        let (first, body) = failed.split_once('\n').unwrap();
-        let source = first
-            .strip_prefix("Batch ")
-            .and_then(|rest| rest.strip_suffix('.'))
-            .unwrap_or_else(|| panic!("the result opens with its handle: {failed}"));
-        assert!(source.ends_with("/batches/1"), "{failed}");
-        assert!(body.starts_with("1 of 1 item failed"), "{failed}");
+        assert!(failed.starts_with("1 of 1 item failed"), "{failed}");
+        assert_eq!(
+            failed.matches("Call cairn:~/calls/1.").count(),
+            1,
+            "one address, once: {failed}"
+        );
+        let source = "cairn:~/calls/1";
 
         let fixed = call(json!({
             "from": source,
             "patch": [{"old_string": "missing.txt", "new_string": "README.md"}]
         }))
         .await;
-        let (first, body) = fixed.split_once('\n').unwrap();
+        assert!(fixed.contains("Call cairn:~/calls/2."), "{fixed}");
         assert!(
-            first.ends_with(&format!(
-                "/batches/2 (re-run of {source}, 1 patch applied)."
-            )),
-            "{fixed}"
-        );
-        assert!(
-            body.starts_with("↳ read file:README.md") && body.contains("initial"),
+            fixed.starts_with("↳ read file:README.md") && fixed.contains("initial"),
             "the edited command ran: {fixed}"
         );
         let rows = batches().await;
@@ -2005,8 +1999,8 @@ mod callback_surface {
         }))
         .await;
         assert!(missed.starts_with("patch[0] did not apply"), "{missed}");
-        let unknown = call(json!({"from": source.replace("/batches/1", "/batches/99")})).await;
-        assert!(unknown.contains("No run batch 99"), "{unknown}");
+        let unknown = call(json!({"from": "cairn:~/calls/99"})).await;
+        assert!(unknown.contains("No call 99"), "{unknown}");
         assert_eq!(batches().await.len(), 2, "a refused re-run records nothing");
     }
 

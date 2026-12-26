@@ -417,7 +417,7 @@ fn held() -> Result<Option<InflightRunBatch>, String> {
         job_id: "job-builder".into(),
         holder: Some("cairn://p/cairn/5069/1/builder".into()),
         request_id: "ba0e0085".into(),
-        number: Some(3),
+        number: Some(cairn_core::runs::batches::detached::BatchNumber::Call(3)),
         label: Some("rust-tests on main".into()),
         parked_at_ms: 1_760_788_078_000,
         detached_because: None,
@@ -448,7 +448,7 @@ fn the_hold_names_the_running_item_and_offers_the_batch_cancel() {
     assert!(said.contains("now running item 3 of 5"), "{said}");
     assert!(
         said.contains(
-            "target:\"cairn://p/cairn/5069/1/builder/batches/3\",mode:\"patch\",payload:{action:\"cancel\"}"
+            "target:\"cairn://p/cairn/5069/1/builder/calls/3\",mode:\"patch\",payload:{action:\"cancel\"}"
         ),
         "offers the batch's own cancel: {said}"
     );
@@ -474,15 +474,12 @@ fn the_hold_names_the_running_item_and_offers_the_batch_cancel() {
     task.holder = Some("cairn://p/cairn/5069/1/builder/task/verify".into());
     assert_eq!(
         task.cancel_uri().as_deref(),
-        Some("cairn://p/cairn/5069/1/builder/task/verify/batches/3")
+        Some("cairn://p/cairn/5069/1/builder/task/verify/calls/3")
     );
     let mut unresolved = held().unwrap().unwrap();
     unresolved.holder = None;
     let said = mutation_boundary_hold(&Ok(Some(unresolved)), &[]);
-    assert!(
-        said.contains("`batches/3` under job `job-builder`"),
-        "{said}"
-    );
+    assert!(said.contains("`calls/3` under job `job-builder`"), "{said}");
     assert!(!said.contains("ba0e0085"), "{said}");
 }
 
@@ -680,7 +677,7 @@ async fn the_reported_hold_spans_every_live_job_sharing_the_branch() {
     );
     let said = mutation_boundary_hold(&hold, &[]);
     assert!(
-        said.contains("`batches/request-child`") && !said.contains("nothing holds"),
+        said.contains("`cairn:@/requests/request-child`") && !said.contains("nothing holds"),
         "{said}"
     );
 
@@ -800,7 +797,7 @@ async fn a_batch_running_detached_holds_its_branch_until_it_settles() {
         })
     );
     let said = mutation_boundary_hold(&hold, &[]);
-    assert!(said.contains("`batches/req-detached`"), "{said}");
+    assert!(said.contains("`cairn:@/requests/req-detached`"), "{said}");
     assert!(
         said.contains(
             "because its wait was abandoned while the batch ran, so no call is waiting for it"

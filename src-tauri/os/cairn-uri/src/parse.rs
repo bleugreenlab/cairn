@@ -1108,6 +1108,18 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 node_id: (*node_id).to_string(),
             })
         }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "calls", call, "items", item, "output"] => {
+            Some(CairnResource::ExecutionOutput {
+                owner: crate::OutputOwner::NodeCallItem {
+                    project: canonical_project(project),
+                    number: parse_positive_i32(number)?,
+                    exec_seq: parse_positive_i32(exec_seq)?,
+                    node_id: (*node_id).to_string(),
+                    call: parse_positive_i32(call)?,
+                    item: parse_item_index(item)?,
+                },
+            })
+        }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "calls", call] => {
             Some(CairnResource::NodeCall {
                 project: canonical_project(project),
@@ -1450,6 +1462,19 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 exec_seq: parse_positive_i32(exec_seq)?,
                 node_id: (*node_id).to_string(),
                 task_name: (*task_name).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "calls", call, "items", item, "output"] => {
+            Some(CairnResource::ExecutionOutput {
+                owner: crate::OutputOwner::TaskCallItem {
+                    project: canonical_project(project),
+                    number: parse_positive_i32(number)?,
+                    exec_seq: parse_positive_i32(exec_seq)?,
+                    node_id: (*node_id).to_string(),
+                    task_name: (*task_name).to_string(),
+                    call: parse_positive_i32(call)?,
+                    item: parse_item_index(item)?,
+                },
             })
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "calls", call] => {

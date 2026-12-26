@@ -908,7 +908,7 @@ async fn a_panicking_handler_answers_its_request_once_and_the_connection_serves_
     assert_eq!(panicked_write["isError"], true, "{panicked_write}");
     let text = panicked_write["content"][0]["text"].as_str().unwrap();
     assert!(
-        text.contains("Effect unknown") && text.contains(&format!("cairn:~/writes/{write_id}")),
+        text.contains("Effect unknown") && text.contains(&format!("cairn:~/calls?sent={write_id}")),
         "{text}"
     );
 }

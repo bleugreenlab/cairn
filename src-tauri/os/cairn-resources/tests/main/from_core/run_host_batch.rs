@@ -191,7 +191,7 @@ async fn the_owner_cancels_one_parked_batch_and_releases_its_branch() {
         said.contains("now running item 1 of 1 (`cargo nextest run`)"),
         "{said}"
     );
-    let a_uri = format!("{BUILDER}/batches/{}", a.request_id);
+    let a_uri = format!("cairn://p/prj/requests/{}", a.request_id);
     assert!(said.contains(&a_uri), "{said}");
 
     let answer = cancel_through_write(&orch, Some("run-1"), &a_uri, false)
@@ -284,6 +284,117 @@ async fn an_unrelated_issue_node_is_refused_but_owner_branch_sharer_and_operator
         .await
         .unwrap_or_else(|refusal| panic!("a node on the same branch may cancel: {refusal}"));
     assert!(!control.stop_placement.is_stopped());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_address_cancels_only_its_own_projects_run_and_reports_what_was_sent() {
+    use cairn_fleet::project_services::{rows, ServiceOwner};
+    let orch = env().await;
+    let db = &orch.db.local;
+    db.execute(
+        "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+           VALUES('q','w','Other','other','/tmp/other',1,1)",
+        (),
+    )
+    .await
+    .unwrap();
+    let control = BatchControl::new(false);
+    control.set_owner(detached::BatchOwner {
+        job_id: "job-1".into(),
+        home: Some(BUILDER.into()),
+    });
+    let _live = detached::LiveBatch::claim(&control);
+    let id = &control.request_id;
+    let relative = format!("cairn:@/requests/{id}");
+    let own = format!("cairn://p/prj/requests/{id}");
+
+    let unrecorded = cancel_through_write(&orch, Some("run-1"), &relative, true)
+        .await
+        .unwrap();
+    assert!(unrecorded.contains(&format!("`{own}`")), "{unrecorded}");
+    assert!(
+        !unrecorded.contains("batches/") && !unrecorded.contains("Adjusted"),
+        "{unrecorded}"
+    );
+
+    let elsewhere = format!("cairn://p/other/requests/{id}");
+    let refused = cancel_through_write(&orch, None, &elsewhere, false)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("different project") && refused.contains(&format!("`{own}`")),
+        "{refused}"
+    );
+    assert!(!control.stop_placement.is_stopped());
+
+    cairn_core::internal::runs::batches::ledger::testing::seed(
+        db, id, "tool-1", "job-1", "run-1", "p", 1_000,
+    )
+    .await;
+    let recorded = cancel_through_write(&orch, Some("run-1"), &relative, true)
+        .await
+        .unwrap();
+    assert!(
+        recorded.contains(&format!("`{own}`"))
+            && recorded.contains(&format!("`{BUILDER}/calls/1`"))
+            && !recorded.contains("batches/"),
+        "{recorded}"
+    );
+
+    let job = rows::ensure_service_job(db, "p", &ServiceOwner::Project, "echo")
+        .await
+        .unwrap();
+    let service = BatchControl::new(false);
+    service.set_owner(detached::BatchOwner {
+        job_id: job,
+        home: None,
+    });
+    let _service_live = detached::LiveBatch::claim(&service);
+    let target = format!("cairn://p/prj/requests/{}", service.request_id);
+    let refused = cancel_through_write(&orch, None, &target, false)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("belongs to a service call"), "{refused}");
+    assert!(!service.stop_placement.is_stopped());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_runs_answer_names_its_address_when_its_call_is_not_found_by_tool_id() {
+    for recorded in [true, false] {
+        let orch = env().await;
+        let db = &orch.db.local;
+        let control = BatchControl::new(true);
+        control.set_owner(detached::BatchOwner {
+            job_id: "job-1".into(),
+            home: Some(BUILDER.into()),
+        });
+        cairn_core::internal::runs::batches::ledger::testing::seed(
+            db,
+            &control.request_id,
+            "tool-1",
+            "job-1",
+            "run-1",
+            "p",
+            1_000,
+        )
+        .await;
+        let line = if recorded {
+            "Call cairn:~/calls/1.".to_string()
+        } else {
+            db.execute("UPDATE run_batch_requests SET call_number = NULL", ())
+                .await
+                .unwrap();
+            format!("Run `cairn:@/requests/{}`.", control.request_id)
+        };
+        let finish = park_simulated_batch(&orch, "tool-1", &control).await;
+        finish.send("the batch's output".into()).unwrap();
+        let answer = eventually(Duration::from_secs(10), || {
+            tool_result_containing(&orch, "the batch's output")
+        })
+        .await
+        .expect("the parked call is answered");
+        assert_eq!(answer.matches(&line).count(), 1, "{line}: {answer}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -475,9 +586,9 @@ async fn a_service_calls_batch_links_its_own_lifecycle_not_the_callers() {
         "{service_page}"
     );
     let own_page =
-        cairn_resources::testing::read_cairn_resource(&orch, &as_thread, "cairn:~/batches/1").await;
+        cairn_resources::testing::read_cairn_resource(&orch, &as_thread, "cairn:~/calls/1").await;
     assert!(
-        own_page.starts_with(&format!("# Request `{THREAD_BATCH}`")),
+        own_page.contains(&format!("# Request `{THREAD_BATCH}`")),
         "{own_page}"
     );
 }

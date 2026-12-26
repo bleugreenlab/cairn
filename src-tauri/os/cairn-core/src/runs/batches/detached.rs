@@ -57,7 +57,7 @@ pub struct DetachedBatch {
     pub late_report: Option<LateReport>,
     pub published_ms: Option<i64>,
     pub notice_undeliverable: Option<UndeliverableNotice>,
-    pub number: Option<u64>,
+    pub number: Option<BatchNumber>,
     pub owner_home: Option<String>,
 }
 
@@ -89,7 +89,7 @@ pub struct LateReport {
 
 const COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report";
 
-const SELECT_COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report,(SELECT r.number FROM run_batch_requests r WHERE r.request_id=run_batch_detached.request_id),published_ms,notice_undeliverable_ms,notice_undeliverable_reason";
+const SELECT_COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report,(SELECT r.number FROM run_batch_requests r WHERE r.request_id=run_batch_detached.request_id),published_ms,notice_undeliverable_ms,notice_undeliverable_reason,(SELECT r.call_number FROM run_batch_requests r WHERE r.request_id=run_batch_detached.request_id)";
 
 fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
     let published_ms = row.opt_i64(20)?;
@@ -121,7 +121,7 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
         late_report: row
             .opt_text(18)?
             .and_then(|json| serde_json::from_str(&json).ok()),
-        number: row.opt_i64(19)?.and_then(|n| u64::try_from(n).ok()),
+        number: BatchNumber::of(row.opt_i64(23)?, row.opt_i64(19)?),
         published_ms,
         notice_undeliverable: match (row.opt_i64(21)?, row.opt_text(22)?) {
             (Some(at_ms), Some(reason)) => Some(UndeliverableNotice { at_ms, reason }),
@@ -246,9 +246,8 @@ pub struct BatchOwner {
     pub home: Option<String>,
 }
 
-pub fn live_segment(request_id: &str) -> Option<String> {
-    live_control(request_id)
-        .map(|control| batch_segment(control.ledger.number(), &control.request_id))
+pub fn live_number(request_id: &str) -> Option<BatchNumber> {
+    live_control(request_id)?.ledger.number()
 }
 
 pub fn live_owner(request_id: &str) -> Option<BatchOwner> {
@@ -977,16 +976,116 @@ pub fn home_has_batches(home: &str) -> bool {
     )
 }
 
-pub fn batch_handle(owner_home: Option<&str>, number: Option<u64>, request_id: &str) -> String {
-    owner_home
-        .and_then(|home| request_address_beside(home, request_id))
-        .unwrap_or_else(|| format!("cairn:~/batches/{}", batch_segment(number, request_id)))
+// WHY: calls and batches count separately within a job, so `calls/5` and `batches/5` are different
+// things. A batch received before calls carried batches keeps the address it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchNumber {
+    Call(u64),
+    Legacy(u64),
+}
+
+impl BatchNumber {
+    pub fn of(call: Option<i64>, batch: Option<i64>) -> Option<Self> {
+        let positive = |number: Option<i64>| number.and_then(|number| u64::try_from(number).ok());
+        positive(call)
+            .map(Self::Call)
+            .or_else(|| positive(batch).map(Self::Legacy))
+    }
+
+    pub fn path(self) -> String {
+        match self {
+            Self::Call(number) => format!("calls/{number}"),
+            Self::Legacy(number) => format!("batches/{number}"),
+        }
+    }
+
+    pub fn call(self) -> Option<i32> {
+        match self {
+            Self::Call(number) => i32::try_from(number).ok(),
+            Self::Legacy(_) => None,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Call(number) => format!("call {number}"),
+            Self::Legacy(number) => format!("batch {number}"),
+        }
+    }
+}
+
+pub async fn number_of_batch(
+    db: &LocalDb,
+    request_id: &str,
+) -> Result<Option<BatchNumber>, String> {
+    db.query_opt(
+        "SELECT call_number, number FROM run_batch_requests WHERE request_id=?1",
+        params![request_id.to_string()],
+        |row| Ok(BatchNumber::of(row.opt_i64(0)?, row.opt_i64(1)?)),
+    )
+    .await
+    .map(Option::flatten)
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn closing_line(db: &LocalDb, request_id: &str) -> Option<String> {
+    let number = db
+        .query_opt(
+            "SELECT call_number, number FROM run_batch_requests WHERE request_id=?1",
+            params![request_id.to_string()],
+            |row| Ok(BatchNumber::of(row.opt_i64(0)?, row.opt_i64(1)?)),
+        )
+        .await
+        .ok()
+        .flatten()?;
+    let handle = batch_handle(None, number, request_id);
+    Some(match number {
+        Some(BatchNumber::Call(_)) => format!("Call {handle}."),
+        _ => format!("Run `{handle}`."),
+    })
+}
+
+pub(crate) async fn handle_in(
+    conn: &cairn_db::storage::TrackedConnection,
+    request_id: &str,
+) -> DbResult<String> {
+    let mut rows = conn
+        .query(
+            "SELECT call_number, number FROM run_batch_requests WHERE request_id=?1",
+            params![request_id],
+        )
+        .await?;
+    let number = match rows.next().await? {
+        Some(row) => BatchNumber::of(row.opt_i64(0)?, row.opt_i64(1)?),
+        None => None,
+    };
+    Ok(batch_handle(None, number, request_id))
+}
+
+pub fn batch_handle(
+    owner_home: Option<&str>,
+    number: Option<BatchNumber>,
+    request_id: &str,
+) -> String {
+    if let Some(address) = owner_home.and_then(|home| request_address_beside(home, request_id)) {
+        return address;
+    }
+    match number {
+        Some(number) => format!("cairn:~/{}", number.path()),
+        None => owner_home
+            .and_then(|home| project_request_address(home, request_id))
+            .unwrap_or_else(|| format!("cairn:@/requests/{request_id}")),
+    }
 }
 
 fn request_address_beside(home: &str, request_id: &str) -> Option<String> {
     if home_has_batches(home) {
         return None;
     }
+    project_request_address(home, request_id)
+}
+
+fn project_request_address(home: &str, request_id: &str) -> Option<String> {
     let home = cairn_uri::parse_uri(home)?;
     Some(cairn_uri::build_project_request_uri(
         home.project_key()?,
@@ -994,37 +1093,12 @@ fn request_address_beside(home: &str, request_id: &str) -> Option<String> {
     ))
 }
 
-pub fn batch_segment(number: Option<u64>, request_id: &str) -> String {
-    number.map_or_else(|| request_id.to_string(), |number| number.to_string())
-}
-
-pub fn batch_uri_under(home: &str, number: Option<u64>, request_id: &str) -> String {
-    if let Some(address) = request_address_beside(home, request_id) {
-        return address;
-    }
-    match (number, cairn_uri::parse_uri(home)) {
-        (
-            Some(batch),
-            Some(cairn_uri::CairnResource::Node {
-                project,
-                number,
-                exec_seq,
-                node_id,
-            }),
-        ) => cairn_uri::build_node_batch_uri(&project, number, exec_seq, &node_id, batch),
-        (
-            Some(batch),
-            Some(cairn_uri::CairnResource::Task {
-                project,
-                number,
-                exec_seq,
-                node_id,
-                task_name,
-            }),
-        ) => {
-            cairn_uri::build_task_batch_uri(&project, number, exec_seq, &node_id, &task_name, batch)
-        }
-        _ => format!("{home}/batches/{}", batch_segment(number, request_id)),
+pub fn batch_uri_under(home: &str, number: Option<BatchNumber>, request_id: &str) -> String {
+    match number {
+        Some(number) => request_address_beside(home, request_id)
+            .unwrap_or_else(|| format!("{home}/{}", number.path())),
+        None => project_request_address(home, request_id)
+            .unwrap_or_else(|| format!("cairn:@/requests/{request_id}")),
     }
 }
 
@@ -1033,9 +1107,14 @@ pub async fn handle_for(orch: &Orchestrator, request_id: &str) -> String {
     for db in orch.db.all_dbs().await {
         let row = db
             .query_opt(
-                "SELECT number, job_id FROM run_batch_requests WHERE request_id=?1",
+                "SELECT call_number, number, job_id FROM run_batch_requests WHERE request_id=?1",
                 params![request_id.to_string()],
-                |row| Ok((row.opt_i64(0)?, row.text(1)?)),
+                |row| {
+                    Ok((
+                        BatchNumber::of(row.opt_i64(0)?, row.opt_i64(1)?),
+                        row.text(2)?,
+                    ))
+                },
             )
             .await;
         if let Ok(Some((number, job_id))) = row {
@@ -1043,11 +1122,10 @@ pub async fn handle_for(orch: &Orchestrator, request_id: &str) -> String {
                 .await
                 .ok()
                 .flatten();
-            return batch_handle(
-                home.as_deref(),
-                number.and_then(|number| u64::try_from(number).ok()),
-                request_id,
-            );
+            return batch_handle(home.as_deref(), number, request_id);
+        }
+        if let Ok(Some(batch)) = load(&db, request_id).await {
+            return batch.handle();
         }
     }
     batch_handle(None, None, request_id)
@@ -1253,8 +1331,8 @@ pub fn summary_line(batch: &DetachedBatch, home: &str, live: &LiveState) -> Stri
         DetachedState::Lost => "lost".to_string(),
     };
     format!(
-        "`{home}/batches/{}` '{}': {state}",
-        batch_segment(batch.number, &batch.request_id),
+        "`{}` '{}': {state}",
+        batch_uri_under(home, batch.number, &batch.request_id),
         label_of(batch)
     )
 }
@@ -1876,8 +1954,10 @@ async fn queue_notice_as(
             detail_uri,
             tool_use_id,
             summary: format!(
-                "batch {} {verdict}",
-                batch_segment(batch.number, request_id)
+                "{} {verdict}",
+                batch
+                    .number
+                    .map_or_else(|| format!("run {request_id}"), BatchNumber::label)
             ),
             is_error: verdict != SUCCEEDED_VERDICT,
         })
@@ -1960,12 +2040,19 @@ async fn finish(
             let changed = c
                 .execute(
                     "UPDATE run_batch_detached SET state=?2,verdict=?3,output=?4,commit_id=?5,lost_evidence=?6,settled_ms=?7,waiting_on=NULL WHERE request_id=?1 AND state IN ('parked','running') AND (?8=0 OR NOT EXISTS (SELECT 1 FROM run_batch_adopted_outcomes WHERE request_id=?1 AND state<>'delivered'))",
-                    params![id.clone(), state, verdict, output, commit, evidence, now, lost as i64],
+                    params![id.clone(), state, verdict.clone(), output, commit, evidence, now, lost as i64],
                 )
                 .await?;
             if changed == 0 {
                 return Ok(None);
             }
+            use cairn_db::storage::tool_calls::{self, CallStatus};
+            let call_status = match verdict.as_deref() {
+                _ if lost => CallStatus::Interrupted,
+                Some(SUCCEEDED_VERDICT) => CallStatus::Succeeded,
+                _ => CallStatus::Failed,
+            };
+            tool_calls::settle_batch(c, &id, call_status, now).await?;
             let mut rows = c
                 .query(
                     &format!("SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE request_id=?1"),
@@ -2566,6 +2653,7 @@ mod tests {
 
     #[test]
     fn a_handle_is_relative_only_beneath_a_home_with_batches() {
+        let call = Some(BatchNumber::Call(496));
         for home in [
             "cairn://p/prj/2/1/builder",
             "cairn://p/prj/2/1/builder/task/explore",
@@ -2574,9 +2662,13 @@ mod tests {
         ] {
             assert!(home_has_batches(home), "{home}");
             assert_eq!(
-                batch_handle(Some(home), Some(496), "req-1"),
-                "cairn:~/batches/496",
+                batch_handle(Some(home), call, "req-1"),
+                "cairn:~/calls/496",
                 "{home}"
+            );
+            assert_eq!(
+                batch_uri_under(home, call, "req-1"),
+                format!("{home}/calls/496")
             );
         }
         for home in [
@@ -2585,22 +2677,39 @@ mod tests {
         ] {
             assert!(!home_has_batches(home), "{home}");
             assert_eq!(
-                batch_handle(Some(home), Some(496), "req-1"),
+                batch_handle(Some(home), call, "req-1"),
                 "cairn://p/prj/requests/req-1",
                 "{home}"
             );
             assert_eq!(
-                batch_uri_under(home, Some(496), "req-1"),
+                batch_uri_under(home, call, "req-1"),
                 "cairn://p/prj/requests/req-1",
                 "{home}"
             );
         }
-        assert_eq!(batch_handle(None, Some(3), "req-1"), "cairn:~/batches/3");
-        assert_eq!(batch_handle(None, None, "req-1"), "cairn:~/batches/req-1");
+    }
+
+    #[test]
+    fn a_batch_without_a_call_is_never_given_a_batch_address() {
+        let home = "cairn://p/prj/2/1/builder";
         assert_eq!(
-            batch_handle(Some("cairn://p/prj/2/1/builder"), None, "req-1"),
-            "cairn:~/batches/req-1"
+            BatchNumber::of(Some(12), Some(3)),
+            Some(BatchNumber::Call(12))
         );
+        assert_eq!(
+            batch_uri_under(home, BatchNumber::of(None, Some(3)), "req-1"),
+            format!("{home}/batches/3"),
+            "a batch numbered before calls carried batches keeps its address"
+        );
+        assert_eq!(
+            batch_handle(Some(home), None, "req-1"),
+            "cairn://p/prj/requests/req-1"
+        );
+        assert_eq!(
+            batch_uri_under(home, None, "req-1"),
+            "cairn://p/prj/requests/req-1"
+        );
+        assert_eq!(batch_handle(None, None, "req-1"), "cairn:@/requests/req-1");
     }
 
     #[test]
@@ -3432,7 +3541,7 @@ mod tests {
     fn the_notice_names_the_handle_the_verdict_and_what_it_committed() {
         assert_eq!(
             notice_sentence(&batch(DetachedState::Settled, false, None)),
-            "Your run batch 'cargo test' (cairn:~/batches/req-1) finished: succeeded, committed nothing."
+            "Your run batch 'cargo test' (cairn:@/requests/req-1) finished: succeeded, committed nothing."
         );
         assert_eq!(
             notice_sentence(&batch(
@@ -3440,11 +3549,11 @@ mod tests {
                 true,
                 Some("0123456789abcdef0123")
             )),
-            "Your run batch 'cargo test' (cairn:~/batches/req-1) finished: succeeded, commit 0123456789ab."
+            "Your run batch 'cargo test' (cairn:@/requests/req-1) finished: succeeded, commit 0123456789ab."
         );
         assert_eq!(
             notice_sentence(&batch(DetachedState::Lost, true, None)),
-            "Your run batch 'cargo test' (cairn:~/batches/req-1) can no longer report (its machine's enrolment is gone); its outcome is unknown, and the handle shows what was recorded."
+            "Your run batch 'cargo test' (cairn:@/requests/req-1) can no longer report (its machine's enrolment is gone); its outcome is unknown, and the handle shows what was recorded."
         );
     }
     #[test]
@@ -3455,14 +3564,17 @@ mod tests {
         let row = running("req-1");
         assert!(summary_line(&row, "cairn://p/x/1/1/builder", &queued)
             .ends_with("queued, not yet placed on any machine"));
-        let refusal = reissue_refusal_text(&batch_handle(None, Some(1), "req"), &queued);
+        let refusal = reissue_refusal_text(
+            &batch_handle(None, Some(BatchNumber::Call(1)), "req"),
+            &queued,
+        );
         assert!(
-            refusal.contains("already in flight as `cairn:~/batches/1`"),
+            refusal.contains("already in flight as `cairn:~/calls/1`"),
             "{refusal}"
         );
         assert!(refusal.contains("ProjectProvisioning"), "{refusal}");
         assert!(
-            refusal.contains("`cairn:~/batches/1` shows where it stands now"),
+            refusal.contains("`cairn:~/calls/1` shows where it stands now"),
             "{refusal}"
         );
         assert!(summary_line(
@@ -3476,9 +3588,12 @@ mod tests {
         let parked = LiveState::Parked {
             waiting: "waiting for the job's residency on bgsrv-mac: running `batch-1`".into(),
         };
-        let refusal = reissue_refusal_text(&batch_handle(None, Some(2), "req"), &parked);
+        let refusal = reissue_refusal_text(
+            &batch_handle(None, Some(BatchNumber::Call(2)), "req"),
+            &parked,
+        );
         assert!(
-            refusal.contains("already in flight as `cairn:~/batches/2`"),
+            refusal.contains("already in flight as `cairn:~/calls/2`"),
             "{refusal}"
         );
         assert!(refusal.contains("running `batch-1`"), "{refusal}");
@@ -3506,14 +3621,14 @@ mod tests {
     fn the_detach_answer_says_nothing_was_cancelled_and_names_the_handle() {
         assert_eq!(
             detach_answer_text(
-                &batch_handle(None, Some(1), "req"),
+                &batch_handle(None, Some(BatchNumber::Call(1)), "req"),
                 "the project store was busy past its answer deadline"
             ),
-            "This batch is still running. Cairn could not suspend this call (the project store was busy past its answer deadline), so the call answers now instead. Nothing was cancelled. When it settles, Cairn delivers its result to this job as a notice, and you can read it and its whole lifecycle any time at `cairn:~/batches/1`. Do not re-run it. To pause until it settles, wait on it: `run({commands:[{waitFor:{kind:\"batch\",ref:\"cairn:~/batches/1\"}}]})`."
+            "This batch is still running. Cairn could not suspend this call (the project store was busy past its answer deadline), so the call answers now instead. Nothing was cancelled. When it settles, Cairn delivers its result to this job as a notice, and you can read it and its whole lifecycle any time at `cairn:~/calls/1`. Do not re-run it. To pause until it settles, wait on it: `run({commands:[{waitFor:{kind:\"batch\",ref:\"cairn:~/calls/1\"}}]})`."
         );
         assert!(
             !crate::runs::batches::records::envelope_reports_run_failure(&detach_answer_text(
-                &batch_handle(None, Some(1), "req"),
+                &batch_handle(None, Some(BatchNumber::Call(1)), "req"),
                 "x"
             ))
         );

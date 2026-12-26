@@ -379,6 +379,184 @@ async fn a_credential_is_never_stored_even_when_scope_would_refuse_the_call() {
 }
 
 #[tokio::test]
+async fn a_run_answers_to_one_address_however_it_was_started_or_named() {
+    let (_temp, agent) = agent("run-one-address").await;
+    let db = &agent.orch.db.local;
+    let show = json!({"commands": [{"command": "cat README.md"}]});
+    let ran = agent.call("run", show).await;
+    assert!(ran.ends_with("Call cairn:~/calls/1."), "{ran}");
+    assert!(!ran.contains("batches/"), "{ran}");
+    let page = agent.read("cairn:~/calls/1").await;
+    for shown in ["run · succeeded", "Items: 0 succeeded.", "cat README.md"] {
+        assert!(page.contains(shown), "{shown}: {page}");
+    }
+    assert!(!page.contains("batches/"), "{page}");
+
+    let source = r#"const ran = await cairn.run([{command: "cat README.md"}]); return ran.handle;"#;
+    let cell = agent.call("run", json!({"js": source})).await;
+    assert!(cell.starts_with("cairn:~/calls/4"), "{cell}");
+    assert!(cell.ends_with("Call cairn:~/calls/3."), "{cell}");
+    let child = agent.read("cairn:~/calls/4").await;
+    assert!(
+        child.contains("Started from `") && child.contains("/calls/3`"),
+        "{child}"
+    );
+
+    db.execute(
+        "UPDATE run_batch_requests SET number = 7 WHERE call_number = 1",
+        (),
+    )
+    .await
+    .unwrap();
+    let old = agent.read("cairn:~/batches/7").await;
+    assert!(
+        old.contains("Adjusted: `address`") && old.contains("/calls/1`"),
+        "{old}"
+    );
+    let again = agent
+        .call("run", json!({"from": "cairn:~/batches/7"}))
+        .await;
+    let address = again
+        .rsplit_once("Call ")
+        .and_then(|(_, line)| line.strip_suffix('.'))
+        .unwrap_or_else(|| panic!("{again}"))
+        .to_string();
+    let page = agent.read(&address).await;
+    let from = page.split_once("Sent again from `").map(|(_, rest)| rest);
+    assert!(
+        from.is_some_and(|rest| rest.split('`').next().unwrap().ends_with("/calls/1")),
+        "an old handle replays the call it became: {page}"
+    );
+
+    let cancel = |target: &str| {
+        let change = json!({"target": target, "mode": "patch", "payload": {"action": "cancel"}});
+        agent.call("write", json!({"changes": [change]}))
+    };
+    let ended = cancel("cairn:~/calls/1").await;
+    assert!(ended.contains("Nothing was cancelled"), "{ended}");
+    let not_a_run = cancel("cairn:~/calls/2").await;
+    assert!(
+        not_a_run.contains("is a `read` call, not a run"),
+        "{not_a_run}"
+    );
+
+    db.execute("DELETE FROM tool_calls WHERE number = 1", ())
+        .await
+        .unwrap();
+    let expired = agent.read("cairn:~/calls/1").await;
+    assert!(
+        expired.contains("Call 1 has expired") && expired.contains("# Request"),
+        "{expired}"
+    );
+}
+
+#[tokio::test]
+async fn a_write_is_found_by_the_id_its_client_sent() {
+    let (_temp, agent) = agent("run-sent-write").await;
+    let write = json!({"changes": [todo("sent once")]});
+    agent.call_as("write", write, Some("cb-lost")).await;
+    let found = agent.read("cairn:~/calls?sent=cb-lost").await;
+    assert!(
+        found.contains("/calls/1") && found.contains("write · succeeded"),
+        "{found}"
+    );
+    let old = agent.read("cairn:~/writes/cb-lost").await;
+    assert!(
+        old.contains("Adjusted: `address`") && old.contains("write · succeeded"),
+        "{old}"
+    );
+    let unknown = agent.read("cairn:~/calls?sent=never").await;
+    assert!(unknown.contains("Its effect is unknown"), "{unknown}");
+    let malformed = agent.read("cairn:~/calls?sent=a.b").await;
+    assert!(
+        malformed.contains("is not the id a call was sent with"),
+        "{malformed}"
+    );
+    let misplaced = agent.read("cairn:~/calls/1?sent=cb-lost").await;
+    assert!(!misplaced.contains("write · succeeded"), "{misplaced}");
+
+    agent
+        .orch
+        .db
+        .local
+        .execute_script(
+            "UPDATE tool_calls SET tool_use_id = 'toolu_own' WHERE number = 1;
+             UPDATE write_replay_ledger SET tool_use_id = 'toolu_own' WHERE callback_id = 'cb-lost';
+             UPDATE tool_calls SET id = 'cb-read', tool_use_id = 'toolu_read' WHERE number = 2;",
+        )
+        .await
+        .unwrap();
+    for never_sent in ["toolu_own", "cb-read", "toolu_read"] {
+        let page = agent
+            .read(&format!("cairn:~/calls?sent={never_sent}"))
+            .await;
+        assert!(
+            page.contains("Its effect is unknown"),
+            "{never_sent}: {page}"
+        );
+    }
+    let older = agent.read("cairn:~/writes/toolu_own").await;
+    assert!(older.contains("write · succeeded"), "{older}");
+
+    agent
+        .orch
+        .db
+        .local
+        .execute_script(
+            "UPDATE tool_calls SET id = 'minted' WHERE number = 1;
+             UPDATE write_replay_ledger SET callback_id = NULL;",
+        )
+        .await
+        .unwrap();
+    let unsent = agent.read("cairn:~/calls?sent=toolu_own").await;
+    assert!(
+        unsent.contains("Its effect is unknown"),
+        "a write whose client sent no id is not found by its tool id: {unsent}"
+    );
+    for named in ["cairn:~/writes/toolu_own", "cairn:~/calls/1"] {
+        let page = agent.read(named).await;
+        assert!(
+            page.contains("write · succeeded") && page.contains("## Outcome"),
+            "{named}: {page}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_call_whose_output_kept_its_batch_address_names_it() {
+    let (_temp, agent) = agent("run-older-output").await;
+    let show = json!({"commands": [{"command": "cat README.md"}]});
+    agent.call("run", show).await;
+    let page = agent.read("cairn:~/calls/1").await;
+    let home = page
+        .split_once("\n# ")
+        .and_then(|(_, rest)| rest.split_once("/calls/1"))
+        .map(|(home, _)| home)
+        .unwrap_or_else(|| panic!("{page}"));
+    agent
+        .orch
+        .db
+        .local
+        .execute_script(format!(
+            "DELETE FROM execution_outputs;
+             INSERT INTO execution_outputs
+                (id, owner_uri, slug, job_id, project_id, expiry_basis, request_id, created_at, updated_at)
+             SELECT 'older', '{home}/batches/' || request_id || '/items/0/output', '', job_id,
+                    project_id, 'exit', request_id, 1, 1
+               FROM run_batch_requests WHERE call_number = 1;"
+        ))
+        .await
+        .unwrap();
+    let named = agent.read("cairn:~/calls/1/items/0/output").await;
+    assert!(
+        named.contains("captured under its earlier address")
+            && named.contains(&format!("`{home}/batches/"))
+            && named.contains("/items/0/output`"),
+        "{named}"
+    );
+}
+
+#[tokio::test]
 async fn an_append_to_calls_names_the_spawn_collection() {
     let (_temp, agent) = agent("run-call-append").await;
     let refused = agent

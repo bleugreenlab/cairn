@@ -533,6 +533,16 @@ async fn serve_tool(
         source.as_deref(),
     )
     .await;
+    // WHY: a call's page finds a write's outcome by the ids the request carried, so its number names
+    // the outcome only when the request carried one.
+    if request.tool == "write" && request.tool_use_id.is_some() {
+        if let (Some(call), Some(delivery)) = (
+            &call,
+            cairn_core::internal::callback::delivery::current_delivery(),
+        ) {
+            delivery.note_call(call.number);
+        }
+    }
     let js_profile = match request.tool.as_str() {
         "read_batch" => Some(crate::js_cell::Profile::ReadOnly),
         "run" => Some(crate::js_cell::Profile::Full),

@@ -221,21 +221,23 @@ async fn load(
             let recorded = tool_calls::by_batch(&db, &batch.request_id)
                 .await
                 .map_err(|error| format!("`{from}` could not be read: {error}. Nothing ran."))?;
-            return Ok(Source {
-                verb: Verb::Run,
-                payload: batch_payload(orch, request, &db, &batch.request_id, from).await?,
-                status: recorded
-                    .as_ref()
-                    .map_or(CallStatus::Open, |call| call.status),
-                items: recorded.map(|call| call.items).unwrap_or_default(),
-                changed_state: false,
-                batch: Some(batch.request_id),
-                canonical: batch.uri,
-            });
+            return match recorded {
+                Some(recorded) => source_of(orch, request, &db, recorded, from, batch.uri).await,
+                // WHY: a batch received before every run was a recorded call has only its payload.
+                None => Ok(Source {
+                    verb: Verb::Run,
+                    payload: batch_payload(orch, request, &db, &batch.request_id, from).await?,
+                    status: CallStatus::Open,
+                    items: Vec::new(),
+                    changed_state: false,
+                    batch: Some(batch.request_id),
+                    canonical: batch.uri,
+                }),
+            };
         }
         _ => {
             return Err(format!(
-                "`{from}` is not a recorded call. `from` takes a call's address, such as `cairn:~/calls/12` or another node's `.../calls/<n>`, or a run batch's handle. Nothing ran."
+                "`{from}` is not a recorded call. `from` takes a call's address, such as `cairn:~/calls/12` or another node's `.../calls/<n>`. Nothing ran."
             ))
         }
     };
@@ -266,16 +268,27 @@ async fn load(
             .await
             .map_err(unreadable)?;
         return Err(if i64::from(call) <= highest {
-            format!("`{from}` has expired: a call whose items all succeeded is kept 2 days, and any other 14. Make the call again in full. Nothing ran.")
+            format!("`{from}` has expired: a `run`, or a call with an item that did not succeed, is kept 14 days, and any other 2. Make the call again in full. Nothing ran.")
         } else {
             format!("No call {call} is recorded there; the newest is {highest}. Nothing ran.")
         });
     };
+    source_of(orch, request, &db, recorded, from, canonical).await
+}
+
+async fn source_of(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    db: &cairn_core_base::storage::LocalDb,
+    recorded: tool_calls::ToolCall,
+    from: &str,
+    canonical: String,
+) -> Result<Source, String> {
     let verb = Verb::of_tool(&recorded.verb).expect("the table checks its verbs");
     let payload = match recorded.payload {
         StoredPayload::Stored(payload) => payload,
         StoredPayload::OnBatch(ref request_id) => {
-            batch_payload(orch, request, &db, request_id, from).await?
+            batch_payload(orch, request, db, request_id, from).await?
         }
         StoredPayload::OverCap => {
             return Err(format!(

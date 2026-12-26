@@ -43,6 +43,7 @@ pub struct WriteSnapshot {
     pub details: Vec<Option<String>>,
     pub commit: Option<String>,
     pub recorded_key: Option<String>,
+    pub call_number: Option<i64>,
     pub in_flight: Vec<usize>,
     pub retransmission: bool,
 }
@@ -239,6 +240,10 @@ impl Delivery {
 
     pub fn note_recorded(&self, key: &str) {
         self.snapshot_lock().recorded_key = Some(key.to_string());
+    }
+
+    pub fn note_call(&self, number: i64) {
+        self.snapshot_lock().call_number = Some(number);
     }
 
     pub fn note_retransmission(&self, key: &str) {

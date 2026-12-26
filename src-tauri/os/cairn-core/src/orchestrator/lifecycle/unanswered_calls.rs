@@ -127,8 +127,12 @@ async fn write_ledger_row(
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT report, finalized, callback_id FROM write_replay_ledger
-                     WHERE run_id = ?1 AND tool_use_id = ?2",
+                    "SELECT report, finalized, callback_id,
+                            (SELECT number FROM tool_calls
+                              WHERE run_id = ?1 AND tool_use_id = ?2 AND +verb = 'write'
+                              ORDER BY number DESC LIMIT 1)
+                       FROM write_replay_ledger
+                      WHERE run_id = ?1 AND tool_use_id = ?2",
                     (run_id.as_str(), tool_use_id.as_str()),
                 )
                 .await?;
@@ -136,11 +140,11 @@ async fn write_ledger_row(
                 Some(row) => Some(LedgerRow {
                     report: row.text(0)?,
                     finalized: row.i64(1)? != 0,
-                    outcome_id: row
-                        .opt_text(2)?
-                        .into_iter()
-                        .chain(Some(tool_use_id.clone()))
-                        .find(|id| cairn_uri::is_valid_write_id(id)),
+                    outcome_path: crate::callback::calls::write_path(
+                        row.opt_text(2)?.as_deref(),
+                        row.opt_i64(3)?,
+                        &tool_use_id,
+                    ),
                 }),
                 None => None,
             })
@@ -189,7 +193,7 @@ async fn stopped_write_result(
 pub struct LedgerRow {
     pub report: String,
     pub finalized: bool,
-    pub outcome_id: Option<String>,
+    pub outcome_path: Option<String>,
 }
 
 const RESTART_OPENING: &str =
@@ -345,8 +349,8 @@ fn lost_write_answer(
             answer_saying(loss, RESTART_WRITE_NEVER_STARTED, CallEffect::None)
         };
     };
-    let detail = |text: &str| match &row.outcome_id {
-        Some(id) => format!("{text} Its outcome record is at `cairn:~/writes/{id}`."),
+    let detail = |text: &str| match &row.outcome_path {
+        Some(path) => format!("{text} Its outcome record is at `cairn:~/{path}`."),
         None => text.to_string(),
     };
     if write_replay::is_pending(&row.report) {
@@ -814,7 +818,10 @@ async fn turn_ended_answer(
             |row| row.text(0),
         )
         .await?;
-    let handle = detached::batch_handle(None, None, &request_id);
+    let number = detached::number_of_batch(db, &request_id)
+        .await
+        .map_err(cairn_db::storage::DbError::Row)?;
+    let handle = detached::batch_handle(None, number, &request_id);
     Ok(Some(match detached_state.as_deref() {
         Some("parked" | "running") => (
             detached::turn_ended_answer_text(&handle),

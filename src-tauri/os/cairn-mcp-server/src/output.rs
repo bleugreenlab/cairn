@@ -336,6 +336,15 @@ pub fn write_recovery_reads(submitted: &serde_json::Value) -> (Vec<String>, usiz
     (reads, omitted)
 }
 
+#[cfg(test)]
+#[test]
+fn the_tool_descriptions_name_a_call_only_by_its_own_address() {
+    let descriptions = include_str!("server.rs");
+    for retired in ["~/batches/", "~/writes/"] {
+        assert!(!descriptions.contains(retired), "{retired}");
+    }
+}
+
 pub fn write_transport_verdict(
     failure: Option<&CallbackFailure>,
     submitted: &serde_json::Value,
@@ -347,7 +356,7 @@ pub fn write_transport_verdict(
     let mut verdict = "Effect unknown. The host may have applied some, all, or none of this write before its answer was lost, and may still be applying it. Do not repeat this write until the recovery reads establish its outcome.".to_string();
     if let Some(id) = callback_id {
         verdict.push_str(&format!(
-            "\nlookup: read({{paths:[\"cairn:~/writes/{id}\"]}}) may show Cairn's outcome record for this call, and if this write outlived its answer Cairn sends this job one notice when it finishes. A record may not exist: if the lookup finds none, the effect is still unknown and the recovery reads below decide."
+            "\nlookup: read({{paths:[\"cairn:~/calls?sent={id}\"]}}) shows this call and its outcome if Cairn recorded it, and if this write outlived its answer Cairn sends this job one notice when it finishes. A record may not exist: if the lookup finds none, the effect is still unknown and the recovery reads below decide."
         ));
     }
     let (reads, omitted) = write_recovery_reads(submitted);
@@ -602,7 +611,7 @@ mod tests {
         assert!(
             write.contains("Effect unknown")
                 && write.contains(r#"recovery: read({paths:["cairn:~/todos"]})"#)
-                && !write.contains("cairn:~/writes/"),
+                && !write.contains("cairn:~/calls?sent="),
             "{write}"
         );
         let with_id = text(&handler_panic_result(
@@ -614,7 +623,7 @@ mod tests {
         ));
         assert!(
             with_id.contains("Effect unknown")
-                && with_id.contains(r#"read({paths:["cairn:~/writes/cb-7"]})"#)
+                && with_id.contains(r#"read({paths:["cairn:~/calls?sent=cb-7"]})"#)
                 && with_id.contains(r#"recovery: read({paths:["cairn:~/todos"]})"#),
             "{with_id}"
         );
@@ -626,7 +635,7 @@ mod tests {
             Some("cb-7"),
         ));
         assert!(
-            unsent.contains("Not sent") && !unsent.contains("cairn:~/writes/"),
+            unsent.contains("Not sent") && !unsent.contains("cairn:~/calls?sent="),
             "{unsent}"
         );
         let long = text(&handler_panic_result(

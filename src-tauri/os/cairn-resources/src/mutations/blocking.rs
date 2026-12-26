@@ -1765,7 +1765,7 @@ mod non_blocking_question_tests {
         assert_eq!(notices.len(), 1, "{notices:?}");
         let (address, text) = &notices[0];
         assert!(
-            address.starts_with("cairn://p/prj/") && address.ends_with("/writes/cb-parked"),
+            address.starts_with("cairn://p/prj/") && address.ends_with("/calls?sent=cb-parked"),
             "{address}"
         );
         assert!(text.contains(&format!("`{address}`")), "{text}");
@@ -1856,10 +1856,16 @@ mod non_blocking_question_tests {
         .expect("the host answers at the bound");
         let answer = deadline_answer(answer);
         assert_eq!(answer.action, DropAction::Finish);
-        assert_eq!(answer.handle.as_deref(), Some("cairn:~/writes/cb-deadline"));
+        assert_eq!(
+            answer.handle.as_deref(),
+            Some("cairn:~/calls?sent=cb-deadline")
+        );
         let shown = cairn_common::delivery::change_result_text(&answer.output.content);
         let first = shown.text.lines().next().unwrap();
-        assert!(first.contains("`cairn:~/writes/cb-deadline`"), "{first}");
+        assert!(
+            first.contains("`cairn:~/calls?sent=cb-deadline`"),
+            "{first}"
+        );
         assert!(first.ends_with("So far: 1 applied."), "{first}");
         assert!(
             !work.is_finished(),
@@ -1889,14 +1895,15 @@ mod non_blocking_question_tests {
         let notices = write_outcome_notices(&db).await;
         assert_eq!(notices.len(), 1, "{notices:?}");
         let (address, text) = &notices[0];
-        assert!(address.ends_with("/writes/cb-deadline"), "{address}");
+        assert!(address.ends_with("/calls?sent=cb-deadline"), "{address}");
         assert!(text.contains("when its answer bound passed"), "{text}");
         let reader = McpCallbackRequest {
             tool: "read".to_string(),
             ..request.clone()
         };
         let record =
-            crate::read::produce_cairn_resource(&orch, &reader, "cairn:~/writes/cb-deadline").await;
+            crate::read::produce_cairn_resource(&orch, &reader, "cairn:~/calls?sent=cb-deadline")
+                .await;
         assert!(!record.failed, "{}", record.content);
         assert!(
             record.content.contains("\n\nsettled\n"),
@@ -1938,7 +1945,10 @@ mod non_blocking_question_tests {
             .expect("the host answers at the bound"),
         );
         assert_eq!(answer.action, DropAction::Finish);
-        assert_eq!(answer.handle.as_deref(), Some("cairn:~/writes/cb-multi"));
+        assert_eq!(
+            answer.handle.as_deref(),
+            Some("cairn:~/calls?sent=cb-multi")
+        );
         let report: serde_json::Value = serde_json::from_str(&answer.output.content).unwrap();
         assert_eq!(
             report["applied"].as_array().map(Vec::len),
@@ -2209,7 +2219,7 @@ mod non_blocking_question_tests {
             started.elapsed()
         );
         assert!(answer.contains("did not settle within"), "{answer}");
-        assert!(answer.contains("`cairn:~/writes/cb-stuck`"), "{answer}");
+        assert!(answer.contains("`cairn:~/calls?sent=cb-stuck`"), "{answer}");
         assert_eq!(todo_count(&db).await, "0", "{answer}");
     }
 

@@ -291,6 +291,25 @@ pub enum OutputOwner {
         #[cfg_attr(feature = "schema", schemars(with = "i64"))]
         item: u32,
     },
+    NodeCallItem {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        call: i32,
+        #[cfg_attr(feature = "schema", schemars(with = "i64"))]
+        item: u32,
+    },
+    TaskCallItem {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        task_name: String,
+        call: i32,
+        #[cfg_attr(feature = "schema", schemars(with = "i64"))]
+        item: u32,
+    },
 }
 
 impl OutputOwner {
@@ -393,8 +412,83 @@ impl OutputOwner {
         }
     }
 
+    pub fn for_call_item(owner_home: &CairnResource, call: i32, item: u32) -> Option<Self> {
+        if call < 1 {
+            return None;
+        }
+        match Self::for_batch_item(owner_home, String::new(), item)? {
+            Self::NodeBatchItem {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                item,
+                ..
+            } => Some(Self::NodeCallItem {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                call,
+                item,
+            }),
+            Self::TaskBatchItem {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                item,
+                ..
+            } => Some(Self::TaskCallItem {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                call,
+                item,
+            }),
+            Self::ProjectTerminal { .. }
+            | Self::NodeTerminal { .. }
+            | Self::TaskTerminal { .. }
+            | Self::NodeCallItem { .. }
+            | Self::TaskCallItem { .. } => None,
+        }
+    }
+
     pub(crate) fn parent(&self) -> CairnResource {
         match self {
+            Self::NodeCallItem {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                call,
+                ..
+            } => CairnResource::NodeCall {
+                project: project.clone(),
+                number: *number,
+                exec_seq: *exec_seq,
+                node_id: node_id.clone(),
+                call: *call,
+            },
+            Self::TaskCallItem {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                call,
+                ..
+            } => CairnResource::TaskCall {
+                project: project.clone(),
+                number: *number,
+                exec_seq: *exec_seq,
+                node_id: node_id.clone(),
+                task_name: task_name.clone(),
+                call: *call,
+            },
             Self::ProjectTerminal { project, slug } => CairnResource::ProjectTerminal {
                 project: project.clone(),
                 slug: slug.clone(),
@@ -460,10 +554,15 @@ impl OutputOwner {
         }
     }
 
-    pub(crate) fn item(&self) -> Option<u32> {
+    pub fn item(&self) -> Option<u32> {
         match self {
-            Self::NodeBatchItem { item, .. } | Self::TaskBatchItem { item, .. } => Some(*item),
-            _ => None,
+            Self::NodeBatchItem { item, .. }
+            | Self::TaskBatchItem { item, .. }
+            | Self::NodeCallItem { item, .. }
+            | Self::TaskCallItem { item, .. } => Some(*item),
+            Self::ProjectTerminal { .. }
+            | Self::NodeTerminal { .. }
+            | Self::TaskTerminal { .. } => None,
         }
     }
 }

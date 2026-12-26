@@ -19,48 +19,47 @@ pub enum CancelReport {
 }
 
 impl CancelReport {
-    pub fn sentence(&self, request_id: &str) -> String {
-        let lifecycle = detached::batch_handle(None, None, request_id);
+    pub fn sentence(&self, handle: &str) -> String {
         let sentence = match self {
-            Self::CancelledBeforeGrant => before_grant_cancel_sentence(request_id),
+            Self::CancelledBeforeGrant => before_grant_cancel_sentence(handle),
             Self::Stopped { settled: true } => format!(
-                "Cancelled run batch `{request_id}`: it settled as cancelled and committed nothing, and its machine work has ended, so it no longer holds its branch. A call waiting on it resumes once with that result; a detached batch's result reaches its job as a notice."
+                "Cancelled run batch `{handle}`: it settled as cancelled and committed nothing, and its machine work has ended, so it no longer holds its branch. A call waiting on it resumes once with that result; a detached batch's result reaches its job as a notice."
             ),
             Self::Stopped { settled: false } => format!(
-                "Cancelling run batch `{request_id}`: its machine was told to stop it, and has not answered yet. If the cancel ended its commands it commits nothing; if its commands had already finished, it publishes its result and any commit stands. Its result says which, and it holds its branch until that result settles."
+                "Cancelling run batch `{handle}`: its machine was told to stop it, and has not answered yet. If the cancel ended its commands it commits nothing; if its commands had already finished, it publishes its result and any commit stands. Its result says which, and it holds its branch until that result settles."
             ),
             Self::FinishedFirst { verdict } => format!(
-                "Run batch `{request_id}` finished on its own before the cancel reached it ({verdict}); its own result stands, and any commit it made is on the branch."
+                "Run batch `{handle}` finished on its own before the cancel reached it ({verdict}); its own result stands, and any commit it made is on the branch."
             ),
             Self::AlreadySettling => format!(
-                "Run batch `{request_id}` left to publish; settles at result. Its commands had finished and it was publishing its result when the cancel arrived, so the cancel was recorded on it and not sent to its machine. If that result is a completion, its commit stands. It releases its branch when the result settles."
+                "Run batch `{handle}` left to publish; settles at result. Its commands had finished and it was publishing its result when the cancel arrived, so the cancel was recorded on it and not sent to its machine. If that result is a completion, its commit stands. It releases its branch when the result settles."
             ),
             Self::CheckWaitEnded => format!(
-                "Run batch `{request_id}` had already published its result, so its commit stands and it no longer held its branch. Its call was waiting only for the write checks that commit fired; the cancel ended that wait, so the call answers now. The checks keep running, and their summary reaches the job as a message when they finish."
+                "Run batch `{handle}` had already published its result, so its commit stands and it no longer held its branch. Its call was waiting only for the write checks that commit fired; the cancel ended that wait, so the call answers now. The checks keep running, and their summary reaches the job as a message when they finish."
             ),
             Self::Retracted => format!(
-                "Asked the machine running batch `{request_id}` to cancel it. No task in this runner holds it (an earlier runner placed it), so it settles from that machine's own report."
+                "Asked the machine running batch `{handle}` to cancel it. No task in this runner holds it (an earlier runner placed it), so it settles from that machine's own report."
             ),
             Self::SettledUnheld => format!(
-                "Cancelled run batch `{request_id}`: no runner task or machine held it, so it was settled as lost (outcome unknown) and no longer holds its branch. A result that arrives later is reported to the job and not published."
+                "Cancelled run batch `{handle}`: no runner task or machine held it, so it was settled as lost (outcome unknown) and no longer holds its branch. A result that arrives later is reported to the job and not published."
             ),
             Self::Unread { error } => format!(
-                "Nothing was cancelled: Cairn could not read whether a result for run batch `{request_id}` had already arrived ({error}). Try again."
+                "Nothing was cancelled: Cairn could not read whether a result for run batch `{handle}` had already arrived ({error}). Try again."
             ),
             Self::NotLive => format!(
-                "Nothing was cancelled: no task in this runner holds run batch `{request_id}`, no machine holds its request, and nothing durable waits on it."
+                "Nothing was cancelled: no task in this runner holds run batch `{handle}`, no machine holds its request, and nothing durable waits on it."
             ),
         };
-        format!("{sentence}\n\nLifecycle: `{lifecycle}`.")
+        format!("{sentence}\n\nLifecycle: `{handle}`.")
     }
 
     pub fn sentence_with_progress(
         &self,
-        request_id: &str,
+        handle: &str,
         progress: Option<&detached::BatchProgress>,
         now_ms: i64,
     ) -> String {
-        let mut sentence = self.sentence(request_id);
+        let mut sentence = self.sentence(handle);
         if matches!(self, Self::Stopped { .. } | Self::Retracted)
             && matches!(
                 progress,
@@ -354,15 +353,15 @@ struct OwnedBatch {
     never_granted: bool,
 }
 
-fn pending_diagnostic(report: &CancelReport, commits: bool, segment: &str) -> String {
+fn pending_diagnostic(report: &CancelReport, commits: bool, handle: &str) -> String {
     match report {
         CancelReport::Unread { error } if !commits => format!(
-            "Run batch `{segment}` is not confirmed stopped: {error}. It commits nothing and holds no branch."
+            "Run batch `{handle}` is not confirmed stopped: {error}. It commits nothing and holds no branch."
         ),
         _ if !commits => format!(
-            "Cancellation of run batch `{segment}` was requested and its result has not settled yet. It commits nothing and holds no branch."
+            "Cancellation of run batch `{handle}` was requested and its result has not settled yet. It commits nothing and holds no branch."
         ),
-        _ => report.sentence(segment),
+        _ => report.sentence(handle),
     }
 }
 
@@ -501,24 +500,15 @@ pub(crate) async fn settle_owned_batches(
             }
             _ => SettlementOutcome::CleanupPending,
         };
-        let segment = detached::batch_segment(
-            cairn_db::storage::address_numbers::number_of(
-                db,
-                cairn_db::storage::address_numbers::Numbered::RunBatch,
-                None,
-                &id,
-            )
-            .await
-            .ok()
-            .flatten(),
-            &id,
-        );
+        let number = detached::number_of_batch(db, &id).await.ok().flatten();
+        let uri = home.map(|home| detached::batch_uri_under(&home, number, &id));
+        let handle = uri
+            .clone()
+            .unwrap_or_else(|| detached::batch_handle(None, number, &id));
         let diagnostic = (outcome == SettlementOutcome::CleanupPending)
-            .then(|| pending_diagnostic(&report, owned.commits, &segment));
+            .then(|| pending_diagnostic(&report, owned.commits, &handle));
         reports.push(SettlementResource {
-            uri: home
-                .map(|home| format!("{home}/batches/{segment}"))
-                .unwrap_or_else(|| fallback_uri.into()),
+            uri: uri.unwrap_or_else(|| fallback_uri.into()),
             outcome,
             diagnostic,
         });

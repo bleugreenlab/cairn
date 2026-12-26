@@ -1060,8 +1060,8 @@ mod tests {
             .is_some_and(|d| d.contains("retention unavailable"))));
         for suffix in [
             "/terminal/watch",
-            "/batches/mutating",
-            "/batches/verdict-only",
+            "/requests/mutating",
+            "/requests/verdict-only",
         ] {
             let resource = first
                 .iter()

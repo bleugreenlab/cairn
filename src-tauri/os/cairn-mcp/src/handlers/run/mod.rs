@@ -49,6 +49,7 @@ use cairn_core::internal::runs::batches::PersistedSettlement;
 use cairn_core::internal::runs::batches::{call_batches, detached, BatchControl, PlacedOn};
 use cairn_core::internal::runs::inline_child::{InlineChild, InlineChildMark};
 use cairn_core::operator_requests::fenced_command::direct_run::NestedRun;
+use cairn_db::storage::tool_calls::Caller;
 #[cfg(test)]
 mod bucket_projection_tests;
 mod capture;
@@ -2647,6 +2648,19 @@ async fn handle_normalized_run(
     if let Some(fields) = input.as_object_mut() {
         fields.remove(cairn_common::protocol::CALLBACK_ORIGIN_KEY);
     }
+    let recorded_call = match recorded_call {
+        Some(call) => Some(call),
+        None => {
+            let caller = match nested {
+                Some(nested) if nested.inline.is_some() => Caller::Cell,
+                Some(_) => Caller::Model,
+                None if request.is_model_facing() => Caller::Model,
+                None => Caller::Script,
+            };
+            cairn_core::internal::callback::calls::open_run(orch, request, input.clone(), caller)
+                .await
+        }
+    };
     control
         .ledger
         .open(
@@ -2655,13 +2669,16 @@ async fn handle_normalized_run(
             &control.request_id,
             commit_present,
             control.arrived_ms,
-            ledger::Recorded::of(
-                &payload,
-                &input,
-                rerun
-                    .as_ref()
-                    .map(|rerun| (rerun.source_batch.as_deref(), rerun.patches.as_slice())),
-            ),
+            ledger::Recorded {
+                call_number: recorded_call.as_ref().map(|call| call.number),
+                ..ledger::Recorded::of(
+                    &payload,
+                    &input,
+                    rerun
+                        .as_ref()
+                        .map(|rerun| (rerun.source_batch.as_deref(), rerun.patches.as_slice())),
+                )
+            },
         )
         .await;
     if let Some(nested) = nested {
@@ -2692,7 +2709,7 @@ async fn handle_normalized_run(
     let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
     let (task_orch, task_request, task_control) =
         (orch.clone(), execution_request, control.clone());
-    let (task_adjustments, task_line) = (adjustments.clone(), line.clone());
+    let task_adjustments = adjustments.clone();
     let summary = timeout_summary(&payload);
     let resume_summary = summary.clone();
     log::info!(
@@ -2733,8 +2750,7 @@ async fn handle_normalized_run(
         if let Some(call) = &recorded_call {
             call.settle_from(&answer.envelope).await;
         }
-        // WHY: durable delivery bypasses `handle_run`'s wrapper, so this path applies the notes and
-        // the handle line.
+        // WHY: durable delivery bypasses `handle_run`'s wrapper, so this path applies the notes.
         if !answer.item_suspended {
             answer.resume_text =
                 cairn_common::adjustment::with_summary(answer.resume_text, &task_adjustments);
@@ -2742,9 +2758,6 @@ async fn handle_normalized_run(
                 &mut answer.resume_text,
                 (!resume_summary.is_empty()).then_some(resume_summary.as_str()),
             );
-            answer.handle_line = task_line
-                .as_ref()
-                .map(cairn_common::read::BatchHandle::line);
         }
         answer._result_ack = Some(result_ack);
         if let Err(answer) = answer_tx.send(answer) {
@@ -3625,7 +3638,13 @@ async fn prepare_and_run_batch(
                         request,
                         control.correlation_payload(&request.payload),
                         ctx,
-                        &control.request_id,
+                        (
+                            &control.request_id,
+                            control
+                                .ledger
+                                .number()
+                                .and_then(detached::BatchNumber::call),
+                        ),
                         &resolved,
                         inferred_tool_use,
                     )
@@ -5730,7 +5749,7 @@ fn spawn_parked_resolver(
             &orch,
             &db,
             &record,
-            durable_suspend::Answer::new(&answer.presented_resume_text(), answer.is_error),
+            durable_suspend::Answer::new(&answer.resume_text, answer.is_error),
             false,
         )
         .await;
@@ -9660,7 +9679,7 @@ pub(crate) mod host_batch_tests {
         assert!(
             answer
                 .text
-                .contains(&format!("`cairn:~/batches/{request_id}`")),
+                .contains(&format!("`cairn:@/requests/{request_id}`")),
             "{}",
             answer.text
         );
@@ -10461,7 +10480,7 @@ pub(crate) mod host_batch_tests {
                     .as_str()
             )
         );
-        assert!(refusal.unwrap().contains("cairn:~/batches/req-d"));
+        assert!(refusal.unwrap().contains("/requests/req-d"));
         let different = call_request(json!({"commands": [{"command": "cargo check"}]}));
         assert_eq!(reissue_refusal(&orch, &different).await, None);
         detached::settle_answered_inline(&orch, &orch.db.local, "req-d", "passed", "done").await;

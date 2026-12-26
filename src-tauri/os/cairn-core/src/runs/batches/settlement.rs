@@ -392,7 +392,6 @@ pub struct BatchAnswer {
     pub is_error: bool,
     pub item_suspended: bool,
     pub _result_ack: Option<crate::fleet::DeferredResultAck>,
-    pub handle_line: Option<String>,
 }
 
 impl BatchAnswer {
@@ -423,14 +422,6 @@ impl BatchAnswer {
             is_error,
             item_suspended,
             _result_ack: None,
-            handle_line: None,
-        }
-    }
-
-    pub fn presented_resume_text(&self) -> String {
-        match &self.handle_line {
-            Some(line) => format!("{line}\n{}", self.resume_text),
-            None => self.resume_text.clone(),
         }
     }
 

@@ -354,22 +354,91 @@ pub(crate) fn render_json(uri: &str, view: &OutputView, text: JsonText) -> Strin
         .unwrap_or_else(|error| serde_json::json!({ "error": error.to_string() }).to_string())
 }
 
-fn batch_item(owner: &OutputOwner) -> Option<(&str, u32)> {
+async fn batch_item(orch: &Orchestrator, owner: &OutputOwner) -> Option<(String, u32)> {
+    use cairn_core_base::storage::RowExt;
     match owner {
         OutputOwner::NodeBatchItem {
             request_id, item, ..
         }
         | OutputOwner::TaskBatchItem {
             request_id, item, ..
-        } => Some((request_id, *item)),
-        _ => None,
+        } => Some((request_id.clone(), *item)),
+        OutputOwner::NodeCallItem { item, .. } | OutputOwner::TaskCallItem { item, .. } => orch
+            .db
+            .for_project(owner_project(owner))
+            .await
+            .query_opt(
+                "SELECT request_id FROM execution_outputs WHERE owner_uri=?1 ORDER BY generation DESC LIMIT 1",
+                (owner.uri(),),
+                |row| row.opt_text(0),
+            )
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+            .map(|request_id| (request_id, *item)),
+        OutputOwner::ProjectTerminal { .. }
+        | OutputOwner::NodeTerminal { .. }
+        | OutputOwner::TaskTerminal { .. } => None,
     }
 }
 
-fn live_item_progress(owner: &OutputOwner) -> Option<cairn_common::batch_progress::ProgressView> {
-    let (request_id, item) = batch_item(owner)?;
+// WHY: a batch captured before runs were addressed by their call keeps the output address it was
+// given, though its call now has a number.
+async fn stored_elsewhere(orch: &Orchestrator, owner: &OutputOwner) -> Option<String> {
+    let (project, number, exec_seq, node_id, task_name, call, item) = match owner {
+        OutputOwner::NodeCallItem {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            call,
+            item,
+        } => (project, *number, *exec_seq, node_id, None, *call, *item),
+        OutputOwner::TaskCallItem {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            task_name,
+            call,
+            item,
+        } => (
+            project,
+            *number,
+            *exec_seq,
+            node_id,
+            Some(task_name.as_str()),
+            *call,
+            *item,
+        ),
+        _ => return None,
+    };
+    let db = orch.db.for_project(project).await;
+    let job_id =
+        cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id_for_read(
+            &db, project, number, exec_seq, node_id, task_name,
+        )
+        .await
+        .ok()?;
+    let request_id = cairn_db::storage::tool_calls::batch_of_call(&db, &job_id, i64::from(call))
+        .await
+        .ok()??;
+    let suffix = format!("/items/{item}/output");
+    crate::request_lifecycle::stored_outputs(&db, &request_id)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|uri| uri.ends_with(&suffix))
+}
+
+async fn live_item_progress(
+    orch: &Orchestrator,
+    owner: &OutputOwner,
+) -> Option<cairn_common::batch_progress::ProgressView> {
+    let (request_id, item) = batch_item(orch, owner).await?;
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    cairn_core::internal::runs::batches::progress::live(request_id)?
+    cairn_core::internal::runs::batches::progress::live(&request_id)?
         .into_iter()
         .find(|held| held.item == item && held.live)
         .map(|held| held.view(now_ms))
@@ -455,7 +524,10 @@ pub(crate) async fn patch_pins(
     use std::collections::BTreeMap;
 
     authorize(orch, request, owner).await?;
-    let (request_id, item) = batch_item(owner).ok_or("Only batch items have chart pins")?;
+    let (request_id, item) = batch_item(orch, owner)
+        .await
+        .ok_or("Only batch items with registered output have chart pins")?;
+    let request_id = request_id.as_str();
     if cairn_core_base::execution_outputs::read_owner(orch.output_access(), owner, Some(0))
         .await
         .map_err(|error| error.to_string())?
@@ -606,7 +678,9 @@ fn owner_project(owner: &OutputOwner) -> &str {
         | OutputOwner::NodeTerminal { project, .. }
         | OutputOwner::TaskTerminal { project, .. }
         | OutputOwner::NodeBatchItem { project, .. }
-        | OutputOwner::TaskBatchItem { project, .. } => project,
+        | OutputOwner::TaskBatchItem { project, .. }
+        | OutputOwner::NodeCallItem { project, .. }
+        | OutputOwner::TaskCallItem { project, .. } => project,
     }
 }
 
@@ -706,12 +780,18 @@ pub(crate) async fn produce(
     let view = match load(orch, owner, asked).await {
         Ok(Some(view)) => view,
         Ok(None) => {
+            if let Some(stored) = stored_elsewhere(orch, owner).await {
+                return RenderedResource::failed(
+                    format!("This run's output was captured under its earlier address. Read it at `{stored}`."),
+                    affordance,
+                );
+            }
             return RenderedResource::failed(
                 format!(
                     "No execution output is registered at {uri}. A terminal registers its output when it starts and a batch item when its batch is admitted; read the terminal or batch itself for its state."
                 ),
                 affordance,
-            )
+            );
         }
         Err(error) => return RenderedResource::failed(error, affordance),
     };
@@ -725,13 +805,14 @@ pub(crate) async fn produce(
                 (None, false) => JsonText::None,
             },
         );
-        let progress = matches!(view.state, OutputState::Pending | OutputState::Live)
-            .then(|| live_item_progress(owner))
-            .flatten();
+        let progress = match view.state {
+            OutputState::Pending | OutputState::Live => live_item_progress(orch, owner).await,
+            _ => None,
+        };
         let mut body = with_field(body, "progress", progress);
         if asked.series {
-            if let Some((request_id, item)) = batch_item(owner) {
-                let (series, pins) = item_chart_snapshot(orch, request_id, item).await;
+            if let Some((request_id, item)) = batch_item(orch, owner).await {
+                let (series, pins) = item_chart_snapshot(orch, &request_id, item).await;
                 body = with_field(body, "series", series);
                 body = with_field(body, "pinnedMetrics", Some(pins));
             } else {

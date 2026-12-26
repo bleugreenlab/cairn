@@ -84,9 +84,15 @@ impl BatchCapture {
                 let owner = owner.as_ref()?;
                 match owner {
                     OutputOwner::NodeBatchItem { request_id: id, .. }
-                    | OutputOwner::TaskBatchItem { request_id: id, .. }
-                        if id == request_id => {}
-                    _ => return None,
+                    | OutputOwner::TaskBatchItem { request_id: id, .. } => {
+                        if id != request_id {
+                            return None;
+                        }
+                    }
+                    OutputOwner::NodeCallItem { .. } | OutputOwner::TaskCallItem { .. } => {}
+                    OutputOwner::ProjectTerminal { .. }
+                    | OutputOwner::NodeTerminal { .. }
+                    | OutputOwner::TaskTerminal { .. } => return None,
                 }
                 Some((
                     cairn_common::run_contract::run_item_stream_id(tool_use_id, index),

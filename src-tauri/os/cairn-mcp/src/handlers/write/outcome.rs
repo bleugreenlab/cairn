@@ -24,24 +24,31 @@ pub(crate) async fn finish_late(
     let home = cairn_core_base::run_context::lookup_home_uri_by_run_id(&db, &run.run_id)
         .await
         .ok();
-    let address = outcome_address(request, &snapshot, home.as_deref());
-    let call_key = address
-        .as_ref()
-        .map(|(id, _)| id.clone())
+    let mut address = outcome_address(request, &snapshot, home.as_deref());
+    if let (Some(uri), Some(home), Some(id)) = (
+        &mut address,
+        home.as_deref(),
+        request.callback_id.as_deref(),
+    ) {
+        if let Ok(Some(call)) =
+            cairn_db::storage::tool_calls::write_by_sent_id(&db, &run.job_id, id).await
+        {
+            *uri = format!("{}/calls/{}", home.trim_end_matches('/'), call.number);
+        }
+    }
+    let call_key = request
+        .callback_id
+        .clone()
         .or_else(|| snapshot.recorded_key.clone())
-        .or_else(|| request.callback_id.clone())
         .or_else(|| request.tool_use_id.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let notice_id =
         cairn_core::internal::orchestrator::wakes::write_outcome_notice_id(&run.run_id, &call_key);
-    let source_ref = address
-        .as_ref()
-        .map(|(_, uri)| uri.clone())
-        .unwrap_or_else(|| call_key.clone());
+    let source_ref = address.clone().unwrap_or_else(|| call_key.clone());
     let text = notice_text(
         delivery.reply_owner(),
         &snapshot,
-        address.as_ref().map(|(_, uri)| uri.as_str()),
+        address.as_deref(),
         content,
     );
     let is_error = snapshot
@@ -49,7 +56,7 @@ pub(crate) async fn finish_late(
         .iter()
         .any(|item| *item != ItemState::Applied);
     let result = cairn_core::internal::orchestrator::wakes::LateToolResult {
-        detail_uri: address.map(|(_, uri)| uri),
+        detail_uri: address,
         tool_use_id: request.tool_use_id.clone(),
         summary: format!(
             "write outcome: {}",
@@ -105,24 +112,22 @@ fn outcome_address(
     request: &McpCallbackRequest,
     snapshot: &WriteSnapshot,
     home: Option<&str>,
-) -> Option<(String, String)> {
+) -> Option<String> {
     let home = home?;
-    let id = confirmed_write_id(request, snapshot)?;
-    let uri = format!("{}/writes/{id}", home.trim_end_matches('/'));
-    Some((id, uri))
+    let path = confirmed_write_path(request, snapshot)?;
+    Some(format!("{}/{path}", home.trim_end_matches('/')))
 }
 
-pub(crate) fn confirmed_write_id(
+pub(crate) fn confirmed_write_path(
     request: &McpCallbackRequest,
     snapshot: &WriteSnapshot,
 ) -> Option<String> {
     let key = snapshot.recorded_key.as_deref()?;
-    request
-        .callback_id
-        .as_deref()
-        .filter(|id| cairn_uri::is_valid_write_id(id))
-        .or_else(|| Some(key).filter(|key| cairn_uri::is_valid_write_id(key)))
-        .map(str::to_string)
+    cairn_core::internal::callback::calls::write_path(
+        request.callback_id.as_deref(),
+        snapshot.call_number,
+        key,
+    )
 }
 
 fn notice_text(
@@ -218,15 +223,19 @@ mod tests {
         };
         assert_eq!(
             outcome_address(&request(Some("cb-1"), Some("toolu_1")), &recorded, home),
-            Some((
-                "cb-1".into(),
-                "cairn://p/cairn/1/1/builder/writes/cb-1".into()
-            ))
+            Some("cairn://p/cairn/1/1/builder/calls?sent=cb-1".into())
         );
-        assert_eq!(
-            outcome_address(&request(None, Some("toolu_1")), &recorded, home).map(|(id, _)| id),
-            Some("toolu_1".into())
-        );
+        let numbered = WriteSnapshot {
+            call_number: Some(7),
+            ..recorded.clone()
+        };
+        for (snapshot, path) in [(&numbered, "calls/7"), (&recorded, "writes/toolu_1")] {
+            assert_eq!(
+                outcome_address(&request(None, Some("toolu_1")), snapshot, home),
+                Some(format!("cairn://p/cairn/1/1/builder/{path}")),
+                "`sent` never carries an id the client did not send"
+            );
+        }
         let fallback = WriteSnapshot {
             recorded_key: Some("cb:cb-1".into()),
             ..Default::default()
@@ -378,7 +387,7 @@ mod late_notice_tests {
         let queued = notices(&db).await;
         assert_eq!(queued.len(), 1, "{queued:?}");
         let (id, source_ref, delivered_at, content) = &queued[0];
-        let address = format!("{NODE}/writes/cb-late");
+        let address = format!("{NODE}/calls?sent=cb-late");
         assert_eq!(
             id,
             &cairn_core::internal::orchestrator::wakes::write_outcome_notice_id("run", "cb-late")

@@ -621,17 +621,6 @@ pub struct BatchHandle {
     pub patches: usize,
 }
 
-impl BatchHandle {
-    pub fn line(&self) -> String {
-        crate::run_contract::batch_line(
-            &self.uri,
-            self.rerun_of
-                .as_deref()
-                .map(|source| (source, self.patches)),
-        )
-    }
-}
-
 pub fn append_run_timeout(text: &mut String, timeout: Option<&str>) {
     if let Some(timeout) = timeout {
         text.push_str("\n\n<run-timeout>\n");
@@ -657,12 +646,13 @@ impl RunBatchEnvelope {
 
     pub fn presented(self) -> (String, Vec<ImageBlock>) {
         let mut text = self.text;
+        // WHY: a model's reply already ends in its call's address; a script's or a cell's does not.
+        let address = self
+            .handle
+            .and_then(|handle| crate::run_contract::with_batch_address(&text, &handle.uri));
         append_run_timeout(&mut text, self.timeout_summary.as_deref());
-        let mut anchored = AnchoredText::new(text, self.images);
-        if let Some(handle) = self.handle {
-            anchored.prepend(&format!("{}\n", handle.line()));
-        }
-        anchored.into_parts()
+        text.push_str(&address.unwrap_or_default());
+        AnchoredText::new(text, self.images).into_parts()
     }
 
     pub fn is_error(&self) -> bool {

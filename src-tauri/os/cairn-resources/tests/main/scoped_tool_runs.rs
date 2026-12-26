@@ -101,11 +101,9 @@ async fn scoped_tool_arguments_are_inert_through_public_and_js_runs_and_replay()
         json!({"0": ["fixture"]})
     );
     let handle = first
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("Batch "))
-        .and_then(|line| line.strip_suffix('.'))
-        .unwrap_or_else(|| panic!("missing batch handle: {first}"));
+        .rsplit_once("\n\nCall ")
+        .and_then(|(_, line)| line.strip_suffix('.'))
+        .unwrap_or_else(|| panic!("missing call address: {first}"));
 
     for payload in [
         json!({"commands": [invocation(&shell)]}),

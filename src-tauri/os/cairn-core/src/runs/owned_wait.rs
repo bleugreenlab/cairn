@@ -270,13 +270,43 @@ pub async fn resolve_batch_handle(
     let canonical = expanded.trim_end_matches('/').to_string();
     let not_a_batch = || {
         format!(
-            "`{reference}` is not a run batch. {takes} takes the handle a call answered with, such as `cairn:~/batches/3`, another node's `.../batches/<n>`, or a project request address `cairn://p/<project>/requests/<id>`."
+            "`{reference}` is not a run. {takes} takes a run's call address, such as `cairn:~/calls/3`, another node's `.../calls/<n>`, or a project request address `cairn://p/<project>/requests/<id>`."
         )
     };
     let resolved = cairn_uri::parse_uri(&canonical)
         .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
         .ok_or_else(not_a_batch)?;
+    let mut call = None;
     let (project, owner, segment) = match resolved {
+        cairn_uri::CairnResource::NodeCall {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            call: named,
+        } => {
+            call = Some(i64::from(named));
+            (
+                project,
+                Some((number, exec_seq, node_id, None)),
+                named.to_string(),
+            )
+        }
+        cairn_uri::CairnResource::TaskCall {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            task_name,
+            call: named,
+        } => {
+            call = Some(i64::from(named));
+            (
+                project,
+                Some((number, exec_seq, node_id, Some(task_name))),
+                named.to_string(),
+            )
+        }
         cairn_uri::CairnResource::NodeBatch {
             project,
             number,
@@ -317,9 +347,14 @@ pub async fn resolve_batch_handle(
                 task_name.as_deref(),
             )
             .await?;
-            let request_id = resolve(&db, Numbered::RunBatch, Some(&job_id), &segment)
-                .await?
-                .map_or_else(|| segment.clone(), |resolved| resolved.id);
+            let request_id = match call {
+                Some(call) => batch_of_call(&db, &job_id, call)
+                    .await?
+                    .map_err(|why| format!("`{reference}` {why}, so {nothing_done}."))?,
+                None => resolve(&db, Numbered::RunBatch, Some(&job_id), &segment)
+                    .await?
+                    .map_or_else(|| segment.clone(), |resolved| resolved.id),
+            };
             (request_id, Some(job_id))
         }
         None => (segment.clone(), None),
@@ -342,12 +377,48 @@ pub async fn resolve_batch_handle(
             "No run batch {segment} was found under `{collection}`, so {nothing_done}. Read `{collection}` for the batches it holds."
         ));
     };
+    let named_by_call = match canonical.rsplit_once("/batches/") {
+        Some((home, _)) => cairn_db::storage::tool_calls::call_of_batch(&db, &request_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|call| format!("{home}/calls/{call}")),
+        None => None,
+    };
     Ok(ResolvedBatch {
-        uri: canonical,
+        uri: named_by_call.unwrap_or(canonical),
         request_id,
         job_id,
         project,
     })
+}
+
+pub async fn batch_of_call(
+    db: &LocalDb,
+    job_id: &str,
+    call: i64,
+) -> Result<Result<String, String>, String> {
+    use cairn_db::storage::tool_calls;
+    let unreadable = |error: cairn_db::storage::DbError| error.to_string();
+    if let Some(request_id) = tool_calls::batch_of_call(db, job_id, call)
+        .await
+        .map_err(unreadable)?
+    {
+        return Ok(Ok(request_id));
+    }
+    let recorded = tool_calls::by_number(db, job_id, call)
+        .await
+        .map_err(unreadable)?;
+    let highest = tool_calls::highest_number(db, job_id)
+        .await
+        .map_err(unreadable)?;
+    Ok(Err(match recorded {
+        Some(recorded) if recorded.verb == "run" => {
+            "is a `run` that started no batch: it was answered on its own".to_string()
+        }
+        Some(recorded) => format!("is a `{}` call, not a run", recorded.verb),
+        None if call <= highest => "has expired, and no run is recorded under it".to_string(),
+        None => format!("names no recorded call; the newest is {highest}"),
+    }))
 }
 
 async fn batch_owner(db: &LocalDb, request_id: &str) -> Result<Option<String>, String> {

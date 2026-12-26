@@ -15,7 +15,81 @@ pub(super) async fn dispatch(
     dry_run: bool,
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
-    let (project, number, exec_seq, node_id, task_name, request_id) = match (resource, item.mode) {
+    if let (CairnResource::ProjectRequest { project, id }, ChangeMode::Patch) =
+        (resource, item.mode)
+    {
+        let db = orch.db.for_project(project).await;
+        let held = held_beneath_a_home(&db, project, id)
+            .await
+            .map_err(|error| build_failure(index, item, error))?;
+        return cancel_at(
+            orch,
+            request,
+            index,
+            item,
+            dry_run,
+            &held,
+            resource.to_uri(),
+        )
+        .await;
+    }
+    cancel_at(
+        orch,
+        request,
+        index,
+        item,
+        dry_run,
+        resource,
+        resource.to_uri(),
+    )
+    .await
+}
+
+async fn cancel_at(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    index: usize,
+    item: &ChangeItem,
+    dry_run: bool,
+    resource: &CairnResource,
+    received: String,
+) -> ResourceMutationResult<Option<String>> {
+    let mut call = None;
+    let mut segment = String::new();
+    let (project, number, exec_seq, node_id, task_name) = match (resource, item.mode) {
+        (
+            CairnResource::NodeCall {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                call: named,
+            },
+            ChangeMode::Patch,
+        ) => {
+            call = Some(i64::from(*named));
+            (project, *number, *exec_seq, node_id, None)
+        }
+        (
+            CairnResource::TaskCall {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                call: named,
+            },
+            ChangeMode::Patch,
+        ) => {
+            call = Some(i64::from(*named));
+            (
+                project,
+                *number,
+                *exec_seq,
+                node_id,
+                Some(task_name.as_str()),
+            )
+        }
         (
             CairnResource::NodeBatch {
                 project,
@@ -25,7 +99,10 @@ pub(super) async fn dispatch(
                 request_id,
             },
             ChangeMode::Patch,
-        ) => (project, *number, *exec_seq, node_id, None, request_id),
+        ) => {
+            segment.clone_from(request_id);
+            (project, *number, *exec_seq, node_id, None)
+        }
         (
             CairnResource::TaskBatch {
                 project,
@@ -36,14 +113,16 @@ pub(super) async fn dispatch(
                 request_id,
             },
             ChangeMode::Patch,
-        ) => (
-            project,
-            *number,
-            *exec_seq,
-            node_id,
-            Some(task_name.as_str()),
-            request_id,
-        ),
+        ) => {
+            segment.clone_from(request_id);
+            (
+                project,
+                *number,
+                *exec_seq,
+                node_id,
+                Some(task_name.as_str()),
+            )
+        }
         _ => return Ok(None),
     };
     let payload = item
@@ -71,59 +150,52 @@ pub(super) async fn dispatch(
         )
         .await
         .map_err(fail)?;
-    use cairn_db::storage::address_numbers::{number_of, resolve, Numbered};
-    let segment = request_id;
-    let resolved = resolve(&db, Numbered::RunBatch, Some(&addressed), segment)
-        .await
-        .map_err(fail)?;
-    let (request_id, legacy) = match &resolved {
-        Some(resolved) => (resolved.id.clone(), resolved.legacy),
-        None => (segment.clone(), false),
+    use cairn_db::storage::address_numbers::{resolve, Numbered};
+    let request_id = match call {
+        Some(call) => cairn_core::internal::runs::owned_wait::batch_of_call(&db, &addressed, call)
+            .await
+            .map_err(fail)?
+            .map_err(|why| {
+                fail(format!(
+                    "Nothing was cancelled: `{}` {why}.",
+                    resource.to_uri()
+                ))
+            })?,
+        None => resolve(&db, Numbered::RunBatch, Some(&addressed), &segment)
+            .await
+            .map_err(fail)?
+            .map_or(segment, |resolved| resolved.id),
     };
     let request_id = &request_id;
-    let shown = resolved
-        .as_ref()
-        .map_or_else(|| segment.clone(), |resolved| resolved.number.to_string());
-    let adjusted: Vec<_> = legacy
-        .then(|| {
-            let canonical = match resource {
-                CairnResource::NodeBatch { .. } => cairn_uri::build_node_batch_uri(
-                    project,
-                    number,
-                    exec_seq,
-                    node_id,
-                    resolved.as_ref().map_or(0, |r| r.number),
-                ),
-                _ => cairn_uri::build_task_batch_uri(
-                    project,
-                    number,
-                    exec_seq,
-                    node_id,
-                    task_name.unwrap_or_default(),
-                    resolved.as_ref().map_or(0, |r| r.number),
-                ),
-            };
-            cairn_db::storage::address_numbers::legacy_adjustment(&resource.to_uri(), &canonical)
-        })
+    let home = cairn_core_base::jobs::queries::home_uri_for_job(&db, &addressed)
+        .await
+        .map_err(|error| fail(error.to_string()))?
+        .unwrap_or_default();
+    let number = detached::number_of_batch(&db, request_id)
+        .await
+        .map_err(fail)?;
+    let owner = batch_owner(&db, request_id).await.map_err(fail)?;
+    let handle = if number.is_some() || owner.is_some() {
+        detached::batch_uri_under(&home, number, request_id)
+    } else {
+        received.clone()
+    };
+    let shown = format!("`{handle}`");
+    let adjusted: Vec<_> = crate::node::readdressed(&received, &handle)
         .into_iter()
         .collect();
-    let owner = batch_owner(&db, request_id).await.map_err(fail)?;
     let Some(owner) = owner else {
         return Err(fail(not_in_flight(&db, request_id, &shown).await));
     };
     if owner != addressed {
-        let theirs = number_of(&db, Numbered::RunBatch, None, request_id)
-            .await
-            .ok()
-            .flatten();
         let right = cairn_core_base::jobs::queries::home_uri_for_job(&db, &owner)
             .await
             .ok()
             .flatten()
             .map(|home| {
                 format!(
-                    " Address it at `{home}/batches/{}`.",
-                    detached::batch_segment(theirs, request_id)
+                    " Address it at `{}`.",
+                    detached::batch_uri_under(&home, number, request_id)
                 )
             })
             .unwrap_or_default();
@@ -155,17 +227,49 @@ pub(super) async fn dispatch(
     }
     let report = cancel::cancel_batch(orch, &db, request_id, &by, cancel::CANCEL_SETTLE_WAIT).await;
     if !report.reached() {
-        return Err(fail(report.sentence(&shown)));
+        return Err(fail(report.sentence(&handle)));
     }
     let progress = cairn_core::internal::runs::batches::detached::live_progress(orch, request_id);
     Ok(Some(cairn_common::adjustment::with_summary(
         report.sentence_with_progress(
-            &shown,
+            &handle,
             progress.as_ref(),
             chrono::Utc::now().timestamp_millis(),
         ),
         &adjusted,
     )))
+}
+
+// WHY: a run whose call could not be recorded is named only by its request address, and it may hold
+// its branch, so that address has to be able to stop it.
+async fn held_beneath_a_home(
+    db: &LocalDb,
+    project: &str,
+    request_id: &str,
+) -> Result<CairnResource, String> {
+    let Some(owner) = batch_owner(db, request_id).await? else {
+        return Err(not_in_flight(db, request_id, &format!("`{request_id}`")).await);
+    };
+    let home = cairn_core_base::jobs::queries::home_uri_for_job(db, &owner)
+        .await
+        .map_err(|error| error.to_string())?
+        .filter(|home| detached::home_has_batches(home))
+        .ok_or("Nothing was cancelled: this run belongs to a service call, and ends with the call that made it.")?;
+    let held = cairn_uri::parse_uri(&format!("{home}/batches/{request_id}"))
+        .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
+        .ok_or_else(|| format!("`{request_id}` does not name a run beneath `{home}`."))?;
+    // WHY: local projects share one database, so finding the run does not prove its project.
+    if held
+        .project_key()
+        .is_none_or(|owner| !owner.eq_ignore_ascii_case(project))
+    {
+        let number = detached::number_of_batch(db, request_id).await?;
+        return Err(format!(
+            "Refused: this run belongs to a different project than this address names. Address it at `{}`. Nothing was cancelled.",
+            detached::batch_uri_under(&home, number, request_id)
+        ));
+    }
+    Ok(held)
 }
 
 pub(super) async fn batch_owner(db: &LocalDb, request_id: &str) -> Result<Option<String>, String> {
