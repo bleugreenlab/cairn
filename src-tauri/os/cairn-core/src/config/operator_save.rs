@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cairn_common::identity::PrincipalRef;
 use cairn_config::agents::{AgentFenceGate, AgentFenceWidening};
-use cairn_config::library::LibraryRoots;
+use cairn_config::library::{LibraryRoots, Origin};
 
 use super::checkout_fs::{self, PathError};
 use super::project_source_context::ProjectSourceContext;
@@ -88,7 +88,7 @@ struct Staged {
     project: ProjectSourceContext,
     dir: tempfile::TempDir,
     before: BTreeMap<String, Vec<u8>>,
-    ignored_packages: Vec<String>,
+    packages: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -152,6 +152,26 @@ where
         }
         None => Err(effect),
     }
+}
+
+pub fn describe_reset(
+    id: &str,
+    resolve: impl FnOnce() -> Result<Option<Origin>, String> + Send + 'static,
+) {
+    let id = id.to_owned();
+    let _ = defer("determine which definition now applies", async move {
+        let note = match resolve()? {
+            Some(Origin::Workspace) => format!("The workspace definition of `{id}` now applies."),
+            Some(Origin::Pack { id: pack }) => {
+                format!("The definition of `{id}` from pack `{pack}` now applies.")
+            }
+            Some(Origin::Project { key }) => {
+                format!("Project `{key}` still defines `{id}`.")
+            }
+            None => format!("Nothing defines `{id}` anymore."),
+        };
+        Ok(Some(note))
+    });
 }
 
 pub fn staged_checkout(project: &ProjectSourceContext) -> Result<Option<PathBuf>, String> {
@@ -267,7 +287,7 @@ impl OperatorSave {
             project: project.clone(),
             dir,
             before,
-            ignored_packages: Vec::new(),
+            packages: BTreeSet::new(),
         });
         Ok(path)
     }
@@ -442,13 +462,19 @@ impl OperatorSave {
                                 })?,
                         )
                     } else {
-                        Some(commit_on_branch(
+                        let receipt = commit_on_branch(
                             &project, &root, &branch, &default, &versioned, &message,
-                        )?)
+                        )?;
+                        prune_emptied_folders(&root, &versioned, &receipt.files);
+                        Some(receipt)
                     };
                     let mut written = write_repo_files(&root, &local);
                     prune_emptied_folders(&root, &local, &written.done);
-                    written.left = staged.packages_left_behind(&written.done);
+                    let changed = written
+                        .done
+                        .iter()
+                        .chain(committed.iter().flat_map(|receipt| &receipt.files));
+                    written.left = staged.packages_left_behind(&root, changed);
                     local_receipt(committed, &local, written, &project)
                 }
             }
@@ -653,6 +679,13 @@ impl Staged {
             return Ok(());
         };
         let key = relative.to_string_lossy().replace('\\', "/");
+        let real = real_library.join(&relative);
+        let Ok(meta) = std::fs::symlink_metadata(&real) else {
+            return Ok(());
+        };
+        if meta.is_dir() {
+            self.packages.insert(key.clone());
+        }
         let inside = format!("{key}/");
         if self
             .before
@@ -661,10 +694,6 @@ impl Staged {
         {
             return Ok(());
         }
-        let real = real_library.join(&relative);
-        let Ok(meta) = std::fs::symlink_metadata(&real) else {
-            return Ok(());
-        };
         if git_text(&checkout, &["rev-parse", "--show-toplevel"]).is_none() {
             return Ok(());
         }
@@ -703,25 +732,61 @@ impl Staged {
                 .map_err(|error| format!("stage the project settings save: {error}"))?;
             self.before.insert(file.clone(), bytes);
         }
-        if meta.is_dir() {
-            self.ignored_packages.push(key);
-        }
         Ok(())
     }
 
-    fn packages_left_behind(&self, done: &[String]) -> Vec<String> {
-        let real = cairn_config::project_source::library_dir(&self.project.checkout);
+    fn packages_left_behind<'a>(
+        &self,
+        root: &Path,
+        changed: impl Iterator<Item = &'a String>,
+    ) -> Vec<String> {
+        let changed: BTreeSet<&Path> = changed.map(Path::new).collect();
+        let Ok(prefix) = repo_checkout_prefix(&self.project.checkout, root) else {
+            return Vec::new();
+        };
+        let project_dir = cairn_config::project_source::PROJECT_DIR;
         let staged = cairn_config::project_source::library_dir(self.dir.path());
-        self.ignored_packages
+        self.packages
             .iter()
-            .filter(|package| !staged.join(package).exists() && real.join(package).exists())
-            .map(|package| format!("{}/{package}", cairn_config::project_source::PROJECT_DIR))
-            .filter(|shown| {
-                let inside = format!("{shown}/");
-                done.iter().any(|path| path.contains(&inside))
+            .filter(|package| !staged.join(package).exists())
+            .filter_map(|package| {
+                let shown = format!("{project_dir}/{package}");
+                let relative = prefix.join(&shown);
+                if !changed.iter().any(|path| path.starts_with(&relative)) {
+                    return None;
+                }
+                checkout_fs::ensure_link_free(&self.project.checkout, &shown).ok()?;
+                let library = cairn_config::project_source::library_dir(&self.project.checkout);
+                if self.before.keys().any(|path| {
+                    Path::new(path).starts_with(package)
+                        && !matches!(
+                            std::fs::symlink_metadata(library.join(path)),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                        )
+                }) {
+                    return None;
+                }
+                holds_files(&self.project.checkout.join(&shown)).then_some(shown)
             })
             .collect()
     }
+}
+
+fn holds_files(folder: &Path) -> bool {
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+                Ok(_) => return true,
+                Err(_) => {}
+            }
+        }
+    }
+    false
 }
 
 pub const IGNORED_READ_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
@@ -1111,7 +1176,7 @@ impl LocalWrites {
         }
         warnings.extend(self.left.iter().map(|folder| {
             format!(
-                "{folder} still holds files this save did not read (links, or dependency folders such as node_modules), so the folder was left in place; remove it yourself if you no longer need it."
+                "{folder} still holds files this save did not read (such as ignored files or links), so the folder was left in place."
             )
         }));
         warnings
@@ -1246,21 +1311,25 @@ fn ignored_refusal(dir: &Path, project_key: &str, path: &str) -> String {
     )
 }
 
+fn repo_checkout_prefix(checkout: &Path, root: &Path) -> Result<PathBuf, String> {
+    let canonical = |path: &Path| {
+        path.canonicalize()
+            .map_err(|error| format!("resolve {}: {error}", path.display()))
+    };
+    canonical(checkout)?
+        .strip_prefix(canonical(root)?)
+        .map(Path::to_path_buf)
+        .map_err(|_| format!("{} is not inside its git work tree", checkout.display()))
+}
+
 fn repo_paths(
     checkout: &Path,
     root: &Path,
     effects: &[(String, Option<Vec<u8>>)],
     before: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<RepoFile>, String> {
-    let canonical = |path: &Path| {
-        path.canonicalize()
-            .map_err(|error| format!("resolve {}: {error}", path.display()))
-    };
-    let prefix = canonical(checkout)?
-        .strip_prefix(canonical(root)?)
-        .map(Path::to_path_buf)
-        .map_err(|_| format!("{} is not inside its git work tree", checkout.display()))?;
-    let library = prefix.join(cairn_config::project_source::PROJECT_DIR);
+    let library =
+        repo_checkout_prefix(checkout, root)?.join(cairn_config::project_source::PROJECT_DIR);
     Ok(effects
         .iter()
         .map(|(path, bytes)| RepoFile {

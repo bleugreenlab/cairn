@@ -374,8 +374,12 @@ impl Orchestrator {
         crate::config::ensure_project_config_write_allowed(
             project.as_ref().and_then(ProjectWrite::reviewed_checkout),
         )?;
-        if let (Some(pid), Some(ProjectWrite::Operator { .. })) = (project_id, &project) {
-            let real_path = addon_definition_path(&self.library_roots(Some(pid))?, &origin, id)?;
+        let live_roots = project_id
+            .filter(|_| project.as_ref().is_some_and(ProjectWrite::is_operator_save))
+            .map(|pid| self.library_roots(Some(pid)))
+            .transpose()?;
+        if let Some(live_roots) = &live_roots {
+            let real_path = addon_definition_path(live_roots, &origin, id)?;
             crate::config::operator_save::stage_ignored(&real_path)?;
         }
         if !create && !path.is_file() {
@@ -401,6 +405,16 @@ impl Orchestrator {
             }
             Some(ProjectWrite::Operator { .. }) => {}
             _ => crate::config::commit_and_maybe_push(&[path], &message, Some(&self.config_dir)),
+        }
+        if let Some(live_roots) = live_roots.filter(|_| content.is_none()) {
+            let name = id.to_owned();
+            crate::config::operator_save::describe_reset(id, move || {
+                match addons::resolve_addon(&live_roots, &name) {
+                    Ok(resolved) => Ok(Some(resolved.origin)),
+                    Err(error) if error.is_not_found() => Ok(None),
+                    Err(error) => Err(error.to_string()),
+                }
+            });
         }
         self.emit_addon_config_change(verb, id);
         Ok(result)

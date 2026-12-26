@@ -346,6 +346,13 @@ impl Orchestrator {
             }
         }
         let changed = config_workflows::delete_workflow(&roots, id, None)?;
+        if operator_save && deletes_project_package && changed.is_some() {
+            let name = id.to_owned();
+            crate::config::operator_save::describe_reset(id, move || {
+                config_workflows::get_workflow(&checkout_roots, &name)
+                    .map(|workflow| workflow.map(|workflow| workflow.origin))
+            });
+        }
         if let Some(changed) = changed.filter(|_| !(operator_save && deletes_project_package)) {
             let root: &Path = project_path.unwrap_or(self.config_dir.as_path());
             crate::config::commit_and_maybe_push(

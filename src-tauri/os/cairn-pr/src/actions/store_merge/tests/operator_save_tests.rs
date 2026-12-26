@@ -864,6 +864,161 @@ async fn an_agent_in_an_ignored_folder_is_edited_and_deleted_in_place() {
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn ignored_agent_reset_reports_the_live_library_origin() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = ignoring(&bin, "agents").await;
+    let config = &fx.orch.config_dir;
+    let project_agents = fx._proj.path().join(".cairn/agents");
+    let workspace_agents = config.join("agents");
+    let pack = config.join("packs/reset-fixture");
+    let pack_agents = pack.join("agents");
+    for dir in [&project_agents, &workspace_agents, &pack_agents] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(
+        pack.join("pack.yaml"),
+        "id: reset-fixture\nname: Reset fixture\nversion: '1'\ninstalledAt: now\ncontentHash: test\nsource:\n  kind: local\n",
+    )
+    .unwrap();
+    std::fs::write(workspace_agents.join("workspace-fallback.md"), AGENT).unwrap();
+    for name in ["workspace-fallback", "pack-fallback"] {
+        std::fs::write(pack_agents.join(format!("{name}.md")), AGENT).unwrap();
+    }
+
+    for (name, expected) in [
+        (
+            "workspace-fallback",
+            "The workspace definition of `workspace-fallback` now applies.",
+        ),
+        (
+            "pack-fallback",
+            "The definition of `pack-fallback` from pack `reset-fixture` now applies.",
+        ),
+        ("no-fallback", "Nothing defines `no-fallback` anymore."),
+    ] {
+        let path = project_agents.join(format!("{name}.md"));
+        std::fs::write(&path, AGENT).unwrap();
+        let (deleted, save) = operator_save::scope(operator(), async {
+            fx.orch
+                .delete_agent_config(name, Some("proj-1"), None, None)
+        })
+        .await;
+        deleted.unwrap();
+        let receipt = save
+            .finish(&fx.orch, "cairn: delete agent")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.outcome, operator_save::SaveOutcome::Written);
+        assert!(receipt.summary.contains(expected), "{receipt:?}");
+        assert!(!path.exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn deleting_a_tracked_skill_reports_the_folder_that_holds_ignored_files() {
+    let Some(bin) = jj_bin() else { return };
+    for (branch, ignored) in [("main", true), ("feature", true), ("feature", false)] {
+        let (fx, package) = tracked_skill_fixture(&bin).await;
+        if branch != "main" {
+            git(fx._proj.path(), &["checkout", "-b", branch]);
+        }
+        let cache = package.join("cache.txt");
+        if ignored {
+            std::fs::write(&cache, "keep me").unwrap();
+        }
+        let receipt = delete_tracked_skill(&fx).await;
+        assert_eq!(
+            receipt.outcome,
+            operator_save::SaveOutcome::Committed,
+            "{receipt:?}"
+        );
+        assert!(!package.join("SKILL.md").exists());
+        assert!(!package.join("references").exists());
+        assert_eq!(
+            receipt
+                .summary
+                .contains(".cairn/skills/mine still holds files"),
+            ignored,
+            "{receipt:?}"
+        );
+        assert_eq!(
+            receipt
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with(".cairn/skills/mine still holds files")),
+            ignored,
+            "{receipt:?}"
+        );
+        if ignored {
+            assert_eq!(std::fs::read_to_string(cache).unwrap(), "keep me");
+        } else {
+            assert!(!package.exists());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_landed_skill_delete_does_not_report_tracked_files_in_an_unmoved_checkout() {
+    let Some(bin) = jj_bin() else { return };
+    let (fx, package) = tracked_skill_fixture(&bin).await;
+    let manifest = package.join("SKILL.md");
+    let original = std::fs::read_to_string(&manifest).unwrap();
+    operator_save::before_landing::set(move || {
+        std::fs::write(&manifest, format!("{original}Local edit.")).unwrap();
+    });
+    let receipt = delete_tracked_skill(&fx).await;
+    operator_save::before_landing::clear();
+    assert_eq!(
+        receipt.outcome,
+        operator_save::SaveOutcome::Committed,
+        "{receipt:?}"
+    );
+    assert!(receipt.summary.contains("previous commit"), "{receipt:?}");
+    assert!(package.join("SKILL.md").is_file());
+    assert!(package.join("references/notes.md").is_file());
+    assert!(
+        !receipt.summary.contains("still holds files"),
+        "{receipt:?}"
+    );
+}
+
+async fn tracked_skill_fixture(bin: &str) -> (MergeFixture, std::path::PathBuf) {
+    let fx = setup_clean_merge_seeded(
+        bin,
+        cairn_core_base::services::RealGitClient,
+        &[
+            (".gitignore", ".cairn/skills/mine/cache.txt\n"),
+            (".cairn/skills/mine/references/notes.md", "notes\n"),
+            (
+                ".cairn/skills/mine/SKILL.md",
+                "---\nname: mine\ndescription: A test skill\n---\nInstructions.\n",
+            ),
+        ],
+    )
+    .await;
+    cairn_core::projects::library_trust::trust_for_test(&fx.orch.db.local, "proj-1").await;
+    let package = fx._proj.path().join(".cairn/skills/mine");
+    (fx, package)
+}
+
+async fn delete_tracked_skill(fx: &MergeFixture) -> operator_save::OperatorSaveReceipt {
+    let (deleted, save) = operator_save::scope(operator(), async {
+        fx.orch
+            .delete_skill_config("mine", Some("proj-1"), None, None)
+    })
+    .await;
+    deleted.unwrap();
+    save.finish(&fx.orch, "cairn: delete skill")
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]

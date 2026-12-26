@@ -895,8 +895,12 @@ pub(crate) fn delete_config<R: ConfigResource>(
     let roots = project
         .as_ref()
         .map_or(&workspace_roots, ProjectWrite::roots);
-    if let (Some(pid), Some(ProjectWrite::Operator { .. })) = (project_id, &project) {
-        if let Some(real) = R::get_file(&orch.library_roots(Some(pid))?, id)? {
+    let live_roots = project_id
+        .filter(|_| project.as_ref().is_some_and(ProjectWrite::is_operator_save))
+        .map(|pid| orch.library_roots(Some(pid)))
+        .transpose()?;
+    if let Some(live_roots) = &live_roots {
+        if let Some(real) = R::get_file(live_roots, id)? {
             if R::file_origin(&real).is_project() {
                 crate::config::operator_save::stage_ignored(&R::package_path(&real))?;
             }
@@ -917,7 +921,15 @@ pub(crate) fn delete_config<R: ConfigResource>(
             Some(ProjectWrite::Store(staging)) if existing_is_project => {
                 staging.commit(orch, &message)?;
             }
-            Some(ProjectWrite::Operator { .. }) if existing_is_project => {}
+            Some(ProjectWrite::Operator { .. }) if existing_is_project => {
+                if let Some(live_roots) = live_roots {
+                    let name = id.to_owned();
+                    crate::config::operator_save::describe_reset(id, move || {
+                        R::get_file(&live_roots, &name)
+                            .map(|file| file.as_ref().map(R::file_origin))
+                    });
+                }
+            }
             _ => crate::config::commit_and_maybe_push(
                 &R::stage_paths(&delete_root, &changed),
                 &message,
