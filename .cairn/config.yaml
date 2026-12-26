@@ -337,6 +337,9 @@ checks:
     - src-tauri/Cargo.toml
     - src-tauri/**/Cargo.toml
     - src-tauri/Cargo.lock
+    - bun.lock
+    - api/bun.lock
+    - infra/aws/package-lock.json
     # cargo's configuration and version, which decide what `cargo metadata`
     # accepts as locked.
     - src-tauri/.cargo/**
