@@ -4,7 +4,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::index::{EntryOrigin, IndexEntry, IndexSource, LibraryIndex, INDEX_FORMAT};
-use super::source::{LibrarySource, SourceTrust, TrustedKey};
+use cairn_common::pq::keyset::{self, DetachedSignatures, Purpose, TrustedKey};
+
+use super::source::{LibrarySource, SourceTrust};
 use super::{is_full_commit, is_safe_relative};
 use crate::manifest::{normalize_id, ItemRuns, PackItemKind};
 
@@ -110,27 +112,22 @@ fn verify_signature(
              cannot be trusted"
         ));
     }
-    let signature = minisign_verify::Signature::decode(signature_text)
+    let detached: DetachedSignatures = serde_json::from_str(signature_text)
         .map_err(|e| format!("the {label} index signature is unreadable: {e}"))?;
-    for key in keys {
-        let Ok(public) = minisign_verify::PublicKey::from_base64(&key.minisign_public_key) else {
-            log::error!("Trusted key `{}` for {label} is not a minisign key", key.id);
-            continue;
-        };
-        // WHY: CI signs the prehashed minisign form; a legacy raw-index signature is refused.
-        if public
-            .verify(bytes, &signature, ALLOW_LEGACY_SIGNATURES)
-            .is_ok()
-        {
-            return Ok(key.id.clone());
-        }
-    }
-    Err(format!(
-        "index signature does not verify against the {label}'s trusted keys"
-    ))
+    let mut verified = keyset::verify_detached(
+        keys,
+        Purpose::LibraryIndex,
+        &source.id,
+        INDEX_FORMAT,
+        bytes,
+        &detached,
+    )
+    .map_err(|e| {
+        format!("index signature does not verify against the {label}'s trusted keys: {e}")
+    })?;
+    verified.kids.sort_unstable();
+    Ok(verified.kids.join(", "))
 }
-
-const ALLOW_LEGACY_SIGNATURES: bool = false;
 
 fn check_entry(entry: &IndexEntry) -> Result<(), String> {
     let id = &entry.id;
@@ -394,9 +391,90 @@ mod tests {
         let source = signed_source(URL, &signer);
         let (bytes, signature) = signed(&signer, &index(3, vec![entry("linear")]));
         let verified = verify_index(&source, &bytes, &signature, 0).unwrap();
-        assert_eq!(verified.signer, "cairn-library-test");
+        assert_eq!(
+            verified.signer,
+            "cairn-library-test-ed25519, cairn-library-test-ml-dsa-65"
+        );
         assert!(verified.entry("linear").is_some());
         assert!(verified.refused.is_empty());
+    }
+
+    #[test]
+    fn each_algorithm_needs_a_valid_trusted_signature() {
+        let signer = TestSigner::new("trusted", 7);
+        let stranger = TestSigner::new("stranger", 8);
+        let source = signed_source(URL, &signer);
+        let (bytes, _) = signed(&signer, &index(3, vec![]));
+        let detached = signer.detached(&bytes);
+        let untrusted = stranger.detached(&bytes);
+        for i in 0..detached.signatures.len() {
+            let mut missing = detached.clone();
+            let alg = missing.signatures.remove(i).alg;
+            let error = verify_index(
+                &source,
+                &bytes,
+                &serde_json::to_string(&missing).unwrap(),
+                0,
+            )
+            .unwrap_err();
+            assert!(error.contains(&alg), "{error}");
+
+            let mut wrong_key = detached.clone();
+            wrong_key.signatures[i] = untrusted.signatures[i].clone();
+            assert!(verify_index(
+                &source,
+                &bytes,
+                &serde_json::to_string(&wrong_key).unwrap(),
+                0
+            )
+            .unwrap_err()
+            .contains(&alg));
+
+            let mut corrupt = detached.clone();
+            let mut bad = corrupt.signatures[i].clone();
+            let replacement = if bad.sig.starts_with('A') { "B" } else { "A" };
+            bad.sig.replace_range(..1, replacement);
+            corrupt.signatures.push(bad);
+            assert!(verify_index(
+                &source,
+                &bytes,
+                &serde_json::to_string(&corrupt).unwrap(),
+                0
+            )
+            .unwrap_err()
+            .contains(&detached.signatures[i].kid));
+        }
+    }
+
+    #[test]
+    fn overlapping_publication_verifies_with_either_keyset() {
+        let old = TestSigner::new("old", 7);
+        let new = TestSigner::new("new", 8);
+        let (bytes, _) = signed(&old, &index(3, vec![]));
+        let mut detached = old.detached(&bytes);
+        detached.signatures.extend(new.detached(&bytes).signatures);
+        let sidecar = serde_json::to_string(&detached).unwrap();
+        for (signer, id) in [(&old, "old"), (&new, "new")] {
+            assert_eq!(
+                verify_index(&signed_source(URL, signer), &bytes, &sidecar, 3)
+                    .unwrap()
+                    .signer,
+                format!("{id}-ed25519, {id}-ml-dsa-65")
+            );
+        }
+    }
+
+    #[test]
+    fn the_sidecar_must_name_the_library_subject_and_format() {
+        let signer = TestSigner::new("k", 7);
+        let source = signed_source(URL, &signer);
+        let (bytes, _) = signed(&signer, &index(3, vec![]));
+        for field in ["target", "version", "format", "purpose"] {
+            let mut detached = serde_json::to_value(signer.detached(&bytes)).unwrap();
+            detached[field] = "other".into();
+            let error = verify_index(&source, &bytes, &detached.to_string(), 0).unwrap_err();
+            assert!(error.contains("other"), "{error}");
+        }
     }
 
     #[test]
@@ -407,10 +485,7 @@ mod tests {
         let at = bytes.len() / 2;
         bytes[at] ^= 1;
         let error = verify_index(&source, &bytes, &signature, 0).unwrap_err();
-        assert_eq!(
-            error,
-            "index signature does not verify against the Test library's trusted keys"
-        );
+        assert!(error.contains("does not verify"), "{error}");
     }
 
     #[test]

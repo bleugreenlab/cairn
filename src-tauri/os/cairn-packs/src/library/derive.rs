@@ -411,7 +411,10 @@ mod tests {
                 stage_verified_entry(&source, &verified, &entry.id, work.path(), &fixture.fetch)
                     .unwrap_or_else(|e| panic!("{}: {e}", entry.id));
             assert_eq!(staged.manifest.id, entry.id);
-            assert_eq!(staged.source.signer.as_deref(), Some("k"));
+            assert_eq!(
+                staged.source.signer.as_deref(),
+                Some(verified.signer.as_str())
+            );
             assert_eq!(
                 staged.source.sha.as_deref(),
                 Some(FIXTURE_LIBRARY_COMMIT),

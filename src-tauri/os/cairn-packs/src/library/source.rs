@@ -1,15 +1,11 @@
+use cairn_common::pq::{keyset::TrustedKey, release_keys::CAIRN_LIBRARY_KEYS};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceTrust {
     SignedIndex {
         index_ref: String,
-        keys: Vec<TrustedKey>,
+        keys: &'static [TrustedKey],
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedKey {
-    pub id: String,
-    pub minisign_public_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +32,6 @@ impl LibrarySource {
 pub const CAIRN_LIBRARY_ID: &str = "cairn-library";
 pub const CAIRN_LIBRARY_URL: &str = "https://github.com/bleugreenlab/cairn-library";
 
-const CAIRN_LIBRARY_KEYS: &[(&str, &str)] = &[];
-
 pub fn cairn_library() -> LibrarySource {
     LibrarySource {
         id: CAIRN_LIBRARY_ID.to_string(),
@@ -46,13 +40,7 @@ pub fn cairn_library() -> LibrarySource {
         git_ref: "main".to_string(),
         trust: SourceTrust::SignedIndex {
             index_ref: "cairn-index".to_string(),
-            keys: CAIRN_LIBRARY_KEYS
-                .iter()
-                .map(|(id, key)| TrustedKey {
-                    id: (*id).to_string(),
-                    minisign_public_key: (*key).to_string(),
-                })
-                .collect(),
+            keys: CAIRN_LIBRARY_KEYS,
         },
     }
 }

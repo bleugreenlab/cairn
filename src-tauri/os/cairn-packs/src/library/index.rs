@@ -5,7 +5,7 @@ use crate::server_config::McpServerConfig;
 
 pub const INDEX_FORMAT: &str = "cairn-library-index/1";
 pub const INDEX_FILE: &str = "index.json";
-pub const SIGNATURE_FILE: &str = "index.json.minisig";
+pub const SIGNATURE_FILE: &str = "index.json.signatures";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

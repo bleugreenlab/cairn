@@ -1,66 +1,72 @@
-// WHY: the signer must emit minisign's prehashed layout, or the production verifier rejects
-// the fixture.
-
 use base64::Engine;
-use blake2::Digest;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use cairn_common::pq::{
+    keyset::{self, DetachedSignatures, Purpose, Subject, TrustedKey, DETACHED_FORMAT},
+    sig::{SigAlg, SigningKey},
+};
 
-use super::source::{LibrarySource, SourceTrust, TrustedKey};
+use super::index::{INDEX_FILE, INDEX_FORMAT, SIGNATURE_FILE};
+use super::source::{LibrarySource, SourceTrust, CAIRN_LIBRARY_ID};
+const PURPOSE: Purpose = Purpose::LibraryIndex;
 
 pub struct TestSigner {
-    id: String,
-    key_id: [u8; 8],
-    pair: Ed25519KeyPair,
+    keys: &'static [TrustedKey],
+    signing_keys: [SigningKey; 2],
 }
 
 impl TestSigner {
     pub fn new(id: &str, seed: u8) -> Self {
-        let pair = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).expect("valid seed");
-        TestSigner {
-            id: id.to_string(),
-            key_id: [seed; 8],
-            pair,
+        let signing_keys = SigAlg::ALL.map(|alg| SigningKey::from_seed(alg, &[seed; 32]).unwrap());
+        let keys = std::array::from_fn::<_, 2, _>(|i| {
+            let key = &signing_keys[i];
+            TrustedKey {
+                kid: Box::leak(
+                    format!("{id}-{}", key.alg().name().to_ascii_lowercase()).into_boxed_str(),
+                ),
+                alg: key.alg(),
+                purpose: PURPOSE,
+                public_key: Box::leak(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(key.public_key())
+                        .into_boxed_str(),
+                ),
+            }
+        });
+        Self {
+            keys: Box::leak(Box::new(keys)),
+            signing_keys,
         }
     }
 
-    pub fn trusted_key(&self) -> TrustedKey {
-        let mut bin = b"Ed".to_vec();
-        bin.extend_from_slice(&self.key_id);
-        bin.extend_from_slice(self.pair.public_key().as_ref());
-        TrustedKey {
-            id: self.id.clone(),
-            minisign_public_key: base64::engine::general_purpose::STANDARD.encode(bin),
+    pub fn detached(&self, bytes: &[u8]) -> DetachedSignatures {
+        let subject = Subject::for_artifact(CAIRN_LIBRARY_ID, INDEX_FORMAT, bytes);
+        DetachedSignatures {
+            format: DETACHED_FORMAT.into(),
+            purpose: PURPOSE.name().into(),
+            target: CAIRN_LIBRARY_ID.into(),
+            version: INDEX_FORMAT.into(),
+            signatures: self
+                .signing_keys
+                .iter()
+                .zip(self.keys)
+                .map(|(key, row)| keyset::sign(key, row.kid, PURPOSE, &subject).unwrap())
+                .collect(),
         }
     }
 
     pub fn sign(&self, bytes: &[u8]) -> String {
-        let digest = blake2::Blake2b512::digest(bytes);
-        let signature = self.pair.sign(&digest);
-        let mut bin = b"ED".to_vec();
-        bin.extend_from_slice(&self.key_id);
-        bin.extend_from_slice(signature.as_ref());
-        let trusted_comment = "cairn-library test fixture";
-        let mut global = signature.as_ref().to_vec();
-        global.extend_from_slice(trusted_comment.as_bytes());
-        let global_signature = self.pair.sign(&global);
-        let engine = base64::engine::general_purpose::STANDARD;
-        format!(
-            "untrusted comment: signature from test key\n{}\ntrusted comment: {trusted_comment}\n{}\n",
-            engine.encode(bin),
-            engine.encode(global_signature.as_ref())
-        )
+        serde_json::to_string(&self.detached(bytes)).unwrap()
     }
 }
 
 pub fn signed_source(url: &str, signer: &TestSigner) -> LibrarySource {
     LibrarySource {
-        id: "test-library".to_string(),
-        label: "Test library".to_string(),
-        url: url.to_string(),
-        git_ref: "main".to_string(),
+        id: CAIRN_LIBRARY_ID.into(),
+        label: "Test library".into(),
+        url: url.into(),
+        git_ref: "main".into(),
         trust: SourceTrust::SignedIndex {
-            index_ref: "cairn-index".to_string(),
-            keys: vec![signer.trusted_key()],
+            index_ref: "cairn-index".into(),
+            keys: signer.keys,
         },
     }
 }
@@ -123,9 +129,9 @@ impl FixtureRepo {
             self.git(&["rm", "-rq", "--cached", "."]);
             self.git(&["clean", "-fdq"]);
         }
-        self.write("index.json", index_json);
-        self.write("index.json.minisig", signature);
-        self.git(&["add", "index.json", "index.json.minisig"]);
+        self.write(INDEX_FILE, index_json);
+        self.write(SIGNATURE_FILE, signature);
+        self.git(&["add", INDEX_FILE, SIGNATURE_FILE]);
         self.git(&["commit", "-q", "-m", "index"]);
         let commit = self.git(&["rev-parse", "HEAD"]).trim().to_string();
         self.git(&["checkout", "-q", "-f", "main"]);

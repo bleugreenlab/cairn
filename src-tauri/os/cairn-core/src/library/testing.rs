@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use crate::config::pack::library::derive::{derive_index, PolicyFetch};
 use crate::config::pack::library::git::GitPolicy;
-use crate::config::pack::library::source::CAIRN_LIBRARY_ID;
 use crate::config::pack::library::test_support::{signed_source, FixtureRepo, TestSigner};
 use crate::config::pack::library::{IndexSource, LibrarySource};
 
@@ -101,7 +100,6 @@ impl LibraryFixture {
 
     pub fn source(&self) -> LibrarySource {
         let mut source = signed_source(&self.repo.url(), &self.signer);
-        source.id = CAIRN_LIBRARY_ID.to_string();
         source.label = "Cairn library".to_string();
         source
     }

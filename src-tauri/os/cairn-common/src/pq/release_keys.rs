@@ -1,6 +1,8 @@
 use super::keyset::{Purpose, TrustedKey};
 use super::sig::SigAlg;
 
+pub const CAIRN_LIBRARY_KEYS: &[TrustedKey] = &[];
+
 pub const KEYS: &[TrustedKey] = &[
     TrustedKey {
         kid: "cairn-release-pq-3",
@@ -20,15 +22,26 @@ mod tests {
 
     #[test]
     fn every_compiled_key_is_well_formed_and_named_once() {
-        for key in KEYS {
+        let keys = || KEYS.iter().chain(CAIRN_LIBRARY_KEYS);
+        for key in keys() {
             let bytes = key.public_key_bytes().unwrap();
             assert_eq!(bytes.len(), key.alg.public_key_len(), "{}", key.kid);
             assert_eq!(
-                KEYS.iter().filter(|other| other.kid == key.kid).count(),
+                keys().filter(|other| other.kid == key.kid).count(),
                 1,
                 "kid {} is listed twice",
                 key.kid
             );
+        }
+    }
+
+    #[test]
+    fn library_keys_are_purpose_scoped_and_hybrid_when_present() {
+        for key in CAIRN_LIBRARY_KEYS {
+            assert_eq!(key.purpose, Purpose::LibraryIndex, "{}", key.kid);
+            for alg in [SigAlg::Ed25519, SigAlg::MlDsa65] {
+                assert!(CAIRN_LIBRARY_KEYS.iter().any(|key| key.alg == alg));
+            }
         }
     }
 

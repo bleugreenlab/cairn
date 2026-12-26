@@ -11,7 +11,7 @@ pub mod verify;
 pub mod test_support;
 
 pub use index::{EntryOrigin, IndexEntry, IndexItem, IndexSource, LibraryIndex, INDEX_FORMAT};
-pub use source::{configured_sources, LibrarySource, SourceTrust, TrustedKey, MOVED_TO_LIBRARY};
+pub use source::{configured_sources, LibrarySource, SourceTrust, MOVED_TO_LIBRARY};
 pub use verify::{EntryRefusal, VerifiedIndex};
 
 pub fn is_full_commit(value: &str) -> bool {

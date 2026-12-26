@@ -8,15 +8,21 @@ use super::sig::{self, SigAlg, SigError};
 pub enum Purpose {
     Release,
     ExecutorManifest,
+    LibraryIndex,
 }
 
 impl Purpose {
-    pub const ALL: [Purpose; 2] = [Purpose::Release, Purpose::ExecutorManifest];
+    pub const ALL: [Purpose; 3] = [
+        Purpose::Release,
+        Purpose::ExecutorManifest,
+        Purpose::LibraryIndex,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
             Purpose::Release => "release",
             Purpose::ExecutorManifest => "executor-manifest",
+            Purpose::LibraryIndex => "library-index",
         }
     }
 
@@ -29,14 +35,17 @@ impl Purpose {
         match self {
             Purpose::Release => b"cairn.release.v1\0",
             Purpose::ExecutorManifest => b"cairn.executor-manifest.v1\0",
+            Purpose::LibraryIndex => b"cairn.library-index.v1\0",
         }
     }
 
-    // WHY: Tauri verifies the desktop's classical minisign half separately; executor manifests have no other verifier.
+    // WHY: Tauri verifies the desktop's classical minisign half separately.
     pub const fn required(self) -> &'static [SigAlg] {
         match self {
             Purpose::Release => &[SigAlg::MlDsa65],
-            Purpose::ExecutorManifest => &[SigAlg::Ed25519, SigAlg::MlDsa65],
+            Purpose::ExecutorManifest | Purpose::LibraryIndex => {
+                &[SigAlg::Ed25519, SigAlg::MlDsa65]
+            }
         }
     }
 }
@@ -450,6 +459,24 @@ pub(crate) mod tests {
             verify(&[trusted], Purpose::Release, &subject(), &[as_manifest]),
             Err(Refusal::BadSignature { .. })
         ));
+    }
+
+    #[test]
+    fn library_index_keys_cannot_cross_purposes() {
+        let subject = subject();
+        for other in [Purpose::Release, Purpose::ExecutorManifest] {
+            for (trusted, wanted) in [
+                (Purpose::LibraryIndex, other),
+                (other, Purpose::LibraryIndex),
+            ] {
+                let (signer, key) = test_key("test", SigAlg::MlDsa65, trusted);
+                let signature = sign(&signer, key.kid, trusted, &subject).unwrap();
+                assert!(matches!(
+                    verify(&[key], wanted, &subject, &[signature]),
+                    Err(Refusal::WrongPurpose { .. })
+                ));
+            }
+        }
     }
 
     #[test]

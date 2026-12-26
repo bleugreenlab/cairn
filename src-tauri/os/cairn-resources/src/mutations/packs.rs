@@ -2001,7 +2001,10 @@ mod tests {
         .expect("the library's entry is offered");
         assert_eq!(offered.state, PackState::Available);
         assert_eq!(offered.source.label, "Cairn library");
-        assert_eq!(offered.source.signer.as_deref(), Some("cairn-library-test"));
+        assert_eq!(
+            offered.source.signer.as_deref(),
+            Some("cairn-library-test-ed25519, cairn-library-test-ml-dsa-65")
+        );
         assert_eq!(
             offered.runs,
             pack::ItemRuns::Here,
@@ -2020,7 +2023,10 @@ mod tests {
             .sha
             .as_deref()
             .is_some_and(pack::library::is_full_commit));
-        assert_eq!(lock.source.signer.as_deref(), Some("cairn-library-test"));
+        assert_eq!(
+            lock.source.signer.as_deref(),
+            Some("cairn-library-test-ed25519, cairn-library-test-ml-dsa-65")
+        );
         assert!(stage_dirs(&ws).is_empty(), "the stage is dropped");
 
         let entry = pack_catalog(
