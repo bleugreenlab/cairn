@@ -90,7 +90,6 @@ pub struct ResourceReading {
     pub(crate) phys_footprint_bytes: Option<u64>,
     pub(crate) rss_bytes: u64,
     pub(crate) cpu_time_nanos: u64,
-    // WHY: Some macOS versions report zero billed energy when the metric is unavailable.
     pub(crate) energy_nanojoules: Option<u64>,
 }
 
@@ -110,29 +109,15 @@ impl ResourceReading {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn read_process_resources() -> ResourceReading {
-    // SAFETY: `proc_pid_rusage` fills a zeroed `rusage_info_v4` for our own pid;
-    // the cast matches the C `(rusage_info_t *)&buf` calling convention.
-    unsafe {
-        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
-        let rc = libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V4,
-            &mut info as *mut _ as *mut libc::rusage_info_t,
-        );
-        if rc != 0 {
-            return ResourceReading::default();
-        }
-        ResourceReading {
-            // WHY: Unlike RSS, the macOS physical footprint accounts for compressed memory.
-            phys_footprint_bytes: Some(info.ri_phys_footprint),
-            rss_bytes: info.ri_resident_size,
-            // WHY: The kernel reports these times in Mach ticks, which are not nanoseconds on Apple Silicon.
-            cpu_time_nanos: cairn_procmem::platform::mach_ticks_to_nanos(
-                info.ri_user_time.saturating_add(info.ri_system_time),
-                cairn_procmem::platform::mach_timebase(),
-            ),
-            energy_nanojoules: (info.ri_billed_energy > 0).then_some(info.ri_billed_energy),
-        }
+    let Some(usage) = cairn_procmem::platform::own_usage() else {
+        return ResourceReading::default();
+    };
+    ResourceReading {
+        // WHY: Unlike RSS, the macOS physical footprint accounts for compressed memory.
+        phys_footprint_bytes: Some(usage.physical_footprint_bytes),
+        rss_bytes: usage.resident_bytes,
+        cpu_time_nanos: usage.cpu_nanos,
+        energy_nanojoules: usage.cpu_energy_nanojoules,
     }
 }
 
@@ -205,29 +190,52 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn getrusage_nanos() -> u64 {
+        // SAFETY: getrusage fills a zeroed rusage for the calling process.
+        let usage = unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+            usage
+        };
+        [usage.ru_utime, usage.ru_stime]
+            .iter()
+            .map(|time| time.tv_sec as u64 * 1_000_000_000 + time.tv_usec as u64 * 1_000)
+            .sum()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn spin_cpu(nanos: u64) {
+        let wall_cap = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let spin_from = getrusage_nanos();
+        while getrusage_nanos() - spin_from < nanos {
+            assert!(
+                std::time::Instant::now() < wall_cap,
+                "{nanos} ns of CPU not reached within 10 s of wall time"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn macos_energy_rises_with_cpu_work() {
+        // WHY: efficiency cores measured about 125 mJ for this much CPU; the kernel can post the last few milliseconds late.
+        const MINIMUM_RISE_NANOJOULES: u64 = 10_000_000;
+        let before = read_process_resources().energy_nanojoules.unwrap_or(0);
+        spin_cpu(500_000_000);
+        let after = read_process_resources()
+            .energy_nanojoules
+            .expect("Apple Silicon reports per-process energy");
+        assert!(
+            after >= before + MINIMUM_RISE_NANOJOULES,
+            "energy went from {before} to {after} nJ over 500 ms of CPU"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_cpu_time_agrees_with_getrusage() {
         const GRANULARITY_NANOS: u64 = 20_000_000;
-        let getrusage_nanos = || {
-            // SAFETY: getrusage fills a zeroed rusage for the calling process.
-            let usage = unsafe {
-                let mut usage: libc::rusage = std::mem::zeroed();
-                assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
-                usage
-            };
-            [usage.ru_utime, usage.ru_stime]
-                .iter()
-                .map(|time| time.tv_sec as u64 * 1_000_000_000 + time.tv_usec as u64 * 1_000)
-                .sum::<u64>()
-        };
-        let wall_cap = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let spin_from = getrusage_nanos();
-        while getrusage_nanos() - spin_from < 200_000_000 {
-            assert!(
-                std::time::Instant::now() < wall_cap,
-                "200 ms of CPU not reached within 10 s of wall time"
-            );
-        }
+        spin_cpu(200_000_000);
         let before = getrusage_nanos();
         let read = read_process_resources().cpu_time_nanos;
         let after = getrusage_nanos();

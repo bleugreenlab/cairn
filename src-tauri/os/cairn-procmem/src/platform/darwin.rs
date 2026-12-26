@@ -122,7 +122,7 @@ fn mach_ticks_to_wide_nanos(ticks: u64, (numer, denom): (u32, u32)) -> u128 {
     u128::from(ticks) * u128::from(numer) / u128::from(denom.max(1))
 }
 
-pub fn mach_ticks_to_nanos(ticks: u64, timebase: (u32, u32)) -> u64 {
+fn mach_ticks_to_nanos(ticks: u64, timebase: (u32, u32)) -> u64 {
     u64::try_from(mach_ticks_to_wide_nanos(ticks, timebase)).unwrap_or(u64::MAX)
 }
 
@@ -532,7 +532,8 @@ struct RusageInfo {
     _ri_uuid: [u8; 16],
     ri_user_time: u64,
     ri_system_time: u64,
-    _pkg_idle_wkups_through_resident_size: [u64; 5],
+    _pkg_idle_wkups_through_wired_size: [u64; 4],
+    ri_resident_size: u64,
     ri_phys_footprint: u64,
     _proc_start_abstime_through_child_elapsed_abstime: [u64; 8],
     ri_diskio_bytesread: u64,
@@ -544,12 +545,22 @@ struct RusageInfo {
     _ri_flags: u64,
     ri_user_ptime: u64,
     ri_system_ptime: u64,
-    _pinstructions_through_reserved: [u64; 18],
+    _pinstructions_through_pcycles: [u64; 2],
+    ri_energy_nj: u64,
+    _penergy_nj_through_reserved: [u64; 15],
 }
 
 struct Rusage {
     info: RusageInfo,
-    performance_cores: bool,
+    v6: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OwnUsage {
+    pub physical_footprint_bytes: u64,
+    pub resident_bytes: u64,
+    pub cpu_nanos: u64,
+    pub cpu_energy_nanojoules: Option<u64>,
 }
 
 static RUSAGE_V6_UNSUPPORTED: std::sync::atomic::AtomicBool =
@@ -570,17 +581,14 @@ fn macos_rusage(pid: i32) -> Option<Rusage> {
         let status =
             unsafe { libc::proc_pid_rusage(pid, flavor, (&mut info as *mut RusageInfo).cast()) };
         if status == 0 {
-            return Some(Rusage {
-                info,
-                performance_cores: v6,
-            });
+            return Some(Rusage { info, v6 });
         }
         if !(v6 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)) {
             return None;
         }
         RUSAGE_V6_UNSUPPORTED.store(true, Ordering::Relaxed);
         tracing::info!(
-            "proc_pid_rusage refused RUSAGE_INFO_V6; reading V4, without performance-core time"
+            "proc_pid_rusage refused RUSAGE_INFO_V6; reading V4, without performance-core time or energy"
         );
     }
 }
@@ -593,7 +601,7 @@ fn rusage_scheduling(usage: &Rusage, timebase: (u32, u32)) -> SchedulingTimes {
             info.ri_user_time.saturating_add(info.ri_system_time),
             timebase,
         ),
-        performance_cpu_ms: usage.performance_cores.then(|| {
+        performance_cpu_ms: usage.v6.then(|| {
             mach_ticks_to_ms(
                 info.ri_user_ptime.saturating_add(info.ri_system_ptime),
                 timebase,
@@ -612,6 +620,21 @@ fn rusage_storage_bytes(usage: &Rusage) -> u64 {
 #[cfg(target_os = "macos")]
 pub fn macos_storage_io_bytes(pid: i32) -> Option<u64> {
     macos_rusage(pid).as_ref().map(rusage_storage_bytes)
+}
+
+pub fn own_usage() -> Option<OwnUsage> {
+    let Rusage { info, v6 } = macos_rusage(std::process::id() as i32)?;
+    Some(OwnUsage {
+        physical_footprint_bytes: info.ri_phys_footprint,
+        resident_bytes: info.ri_resident_size,
+        cpu_nanos: mach_ticks_to_nanos(
+            info.ri_user_time.saturating_add(info.ri_system_time),
+            mach_timebase(),
+        ),
+        // WHY: ri_billed_energy counts only work other processes do for this one. Kernels built
+        // without per-task energy accounting leave ri_energy_nj at zero.
+        cpu_energy_nanojoules: (v6 && info.ri_energy_nj > 0).then_some(info.ri_energy_nj),
+    })
 }
 
 pub fn process_footprint_bytes(pid: u32) -> Option<u64> {
@@ -699,6 +722,11 @@ mod tests {
         );
         assert_eq!(std::mem::offset_of!(RusageInfo, ri_runnable_time), 288);
         assert_eq!(std::mem::offset_of!(RusageInfo, ri_user_ptime), 304);
+        assert_eq!(std::mem::offset_of!(RusageInfo, ri_energy_nj), 336);
+        assert_eq!(
+            std::mem::offset_of!(RusageInfo, ri_resident_size),
+            std::mem::offset_of!(libc::rusage_info_v4, ri_resident_size)
+        );
         assert_eq!(std::mem::offset_of!(RusageInfo, ri_phys_footprint), 72);
         assert_eq!(
             std::mem::offset_of!(RusageInfo, ri_lifetime_max_phys_footprint),
