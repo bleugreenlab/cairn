@@ -49,7 +49,10 @@ pub(crate) const OPEN_WORK_SQL: &str = concat!(
     crate::pending_permission_card_sql!(),
     ")
        OR EXISTS (SELECT 1 FROM runs r JOIN prompts q ON q.run_id = r.id
-                  WHERE r.job_id = j.id AND q.response IS NULL))
+                  WHERE r.job_id = j.id AND q.response IS NULL)
+       OR ",
+    crate::job_owes_call_answers_sql!(),
+    ")
      LIMIT 1"
 );
 
@@ -76,7 +79,10 @@ pub(crate) const MARK_SQL: &str = concat!(
     crate::pending_permission_card_sql!(),
     ")
            OR EXISTS (SELECT 1 FROM runs r JOIN prompts q ON q.run_id = r.id
-                      WHERE r.job_id = j.id AND q.response IS NULL)))"
+                      WHERE r.job_id = j.id AND q.response IS NULL)
+           OR ",
+    crate::job_owes_call_answers_sql!(),
+    "))"
 );
 
 pub(crate) const RUN_ROWIDS: &str = "SELECT rowid FROM events WHERE run_id = ?1";
@@ -298,7 +304,9 @@ async fn hold(db: &LocalDb, candidate: &Candidate) -> DbResult<Option<String>> {
             row.i64(0)
         })
         .await?;
-    Ok(open.map(|_| "a run, wait, permission, question or publication is still open".into()))
+    Ok(open.map(|_| {
+        "a run, wait, permission, question, publication or call settlement is still open".into()
+    }))
 }
 
 async fn prove(db: &LocalDb, candidate: &Candidate) -> DbResult<Proven> {

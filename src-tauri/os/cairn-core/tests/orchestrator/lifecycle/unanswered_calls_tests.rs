@@ -1,7 +1,7 @@
 use cairn_core::internal::orchestrator::lifecycle::unanswered_calls::{
-    is_wait_call, lost_calls_note, render_lost_calls, resend_hint, CallEffect, LostCalls,
-    CALL_ANSWERS_SQL, HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ASSISTANT_EVENTS_SQL,
-    UNREADABLE_RESULT, USER_STOP_REASON,
+    is_wait_call, lost_calls_note, open_call_names, render_lost_calls, resend_hint, CallEffect,
+    LostCalls, CALL_ANSWERS_SQL, HOST_RESTART_REASON, PROCESS_LOST_REASON,
+    TURN_ASSISTANT_EVENTS_SQL, UNREADABLE_RESULT, USER_STOP_REASON,
 };
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::Value;
@@ -271,6 +271,57 @@ async fn an_archived_turn_keeps_its_lost_calls_note() {
         let after = lost_calls_note(&db, "run", "turn", reasons).await.unwrap();
         assert_eq!(&format!("{after:?}"), before, "evicted {reasons:?}");
     }
+}
+
+#[tokio::test]
+async fn an_archived_turn_still_names_its_open_calls() {
+    let db = cairn_core_base::storage::migrated_test_db("open-calls-archived.db").await;
+    seed_long_turn(&db, "run", "turn", 4).await;
+    db.execute("DELETE FROM events WHERE id = 'turn-lost'", ())
+        .await
+        .unwrap();
+    let before = db.read_statement_count();
+    assert_eq!(open_call_names(&db, "run", "turn").await.unwrap(), ["run"]);
+    assert_eq!(
+        db.read_statement_count() - before,
+        1,
+        "a turn nothing archived is one read"
+    );
+
+    archive_run(&db, "run").await;
+    assert_eq!(
+        open_call_names(&db, "run", "turn").await.unwrap(),
+        ["run"],
+        "archived"
+    );
+
+    let codec = |id: &'static str, codec: &'static str| {
+        let db = &db;
+        async move {
+            db.execute("UPDATE events SET codec = ?1 WHERE id = ?2", (codec, id))
+                .await
+                .unwrap();
+        }
+    };
+    codec("turn-r-0", "none").await;
+    assert_eq!(
+        open_call_names(&db, "run", "turn").await.unwrap(),
+        ["run"],
+        "an unreadable result still answers its call"
+    );
+    codec("turn-r-0", "zstd_v1").await;
+    codec("turn-a-2", "none").await;
+    let error = open_call_names(&db, "run", "turn").await.unwrap_err();
+    assert!(error.to_string().contains("turn-a-2"), "{error}");
+    codec("turn-a-2", "zstd_v1").await;
+
+    cairn_db::storage::history_pack::testing::publish_for_test(&db, "x").await;
+    cairn_db::storage::history_pack::testing::evict_all(&db).await;
+    assert_eq!(
+        open_call_names(&db, "run", "turn").await.unwrap(),
+        ["run"],
+        "evicted"
+    );
 }
 
 #[test]

@@ -610,6 +610,12 @@ async fn the_pass_statements_stay_on_their_indexes() {
         "{live}"
     );
     assert!(!live.contains("SCAN runs"), "{live}");
+    let owed = query_plan(&db, OWED_ANSWERS_SQL, vec!["x1".to_string().into()]).await;
+    assert!(
+        owed.contains("SEARCH j USING INDEX idx_jobs_execution_id (execution_id=?)"),
+        "{owed}"
+    );
+    assert!(!owed.contains("SCAN"), "{owed}");
 }
 
 async fn seed_thread(db: &LocalDb) {

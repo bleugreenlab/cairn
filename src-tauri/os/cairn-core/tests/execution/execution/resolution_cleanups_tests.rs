@@ -290,6 +290,114 @@ async fn the_sweep_retires_a_calls_entry_once_its_calls_are_answered() {
 }
 
 #[tokio::test]
+async fn an_archived_turn_s_open_call_is_answered_before_it_is_packed_and_evicted() {
+    use cairn_core_base::archival::pack::{run_pack_pass_at, PackBudget, PackPolicy};
+    use cairn_db::storage::history_pack::testing::{archive_for_test, ARCHIVE_NOW};
+    let policy = PackPolicy {
+        window_secs: 30 * 86_400,
+        bytes_per_row: Some(1_000),
+    };
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture("cleanups-archived-calls.db").await;
+    db.execute_script(
+        r#"INSERT INTO executions(id,recipe_id,status,started_at) VALUES('x','r','complete',1);
+         UPDATE jobs SET execution_id='x' WHERE id='done-job';
+         UPDATE issues SET completed_at=1 WHERE id='done';
+         INSERT INTO sessions(id,job_id,backend,status,created_at,updated_at)
+           VALUES('s','done-job','claude','closed',1,1);
+         INSERT INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
+           VALUES('r','p','done-job','s','exited',1,1);
+         INSERT INTO turns(id,session_id,job_id,run_id,sequence,state,start_reason,created_at,updated_at)
+           VALUES('t','s','done-job','r',1,'running','initial',1,1);
+         INSERT INTO events(id,run_id,turn_id,sequence,timestamp,event_type,data,created_at)
+           VALUES('call','r','t',1,1,'assistant',
+             '{"eventType":"assistant","isError":false,"toolUses":[{"id":"read-1","name":"read","input":{"paths":["file:a"]}}]}',1);
+         UPDATE turns SET state='cancelled', end_reason='issue_merged' WHERE id='t';"#,
+    )
+    .await
+    .unwrap();
+    let archived = cairn_core_base::archival::archive_execution(
+        &db,
+        cairn_core_base::archival::ArchiveTarget {
+            execution_id: "x".into(),
+            ranges: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(archived.zstd, 1);
+    db.execute("UPDATE events SET codec='none' WHERE id='call'", ())
+        .await
+        .unwrap();
+    let orch = orchestrator(db, root.path());
+    let db = &orch.db.local;
+
+    reconcile_resolved_resources_at(&orch, NOW).await;
+    let (attempts, _, reason) = schedule(db, "calls", "t").await;
+    assert_eq!(attempts, 1);
+    assert!(reason.unwrap().contains("cannot be read"));
+    let held = cairn_core::execution::teardown::release_settled_job_environments(
+        &orch,
+        db,
+        &["done-job".to_string(), "child".to_string()],
+        "cairn://p/p/2",
+    )
+    .await;
+    assert_eq!(
+        held.len(),
+        1,
+        "only the unreadable turn's own job: {held:?}"
+    );
+    assert!(held[0].diagnostic.as_ref().unwrap().contains("unreadable"));
+    let early = run_pack_pass_at(db, ARCHIVE_NOW, policy, PackBudget::PRODUCTION).await;
+    assert_eq!(early.packed, 0, "{early}");
+    assert!(
+        early.skipped[0].reason.contains("owed answers"),
+        "a pack made now would lack the answer: {early}"
+    );
+
+    db.execute("UPDATE events SET codec='zstd_v1' WHERE id='call'", ())
+        .await
+        .unwrap();
+    reconcile_resolved_resources_at(
+        &orch,
+        NOW + cairn_core::execution::resolution_cleanups::RETRY_CAP_MS,
+    )
+    .await;
+    assert!(entries(db).await.is_empty());
+    let answered = db
+        .query_all(
+            "SELECT json_extract(data,'$.toolUseId') FROM events
+             WHERE turn_id='t' AND event_type='tool_result'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered, ["read-1"]);
+
+    let packed = run_pack_pass_at(db, ARCHIVE_NOW, policy, PackBudget::PRODUCTION).await;
+    assert_eq!(packed.packed, 1, "{packed}");
+    let tallies = archive_for_test(db).await;
+    let hot = db
+        .query_one("SELECT COUNT(*) FROM events WHERE run_id='r'", (), |row| {
+            row.i64(0)
+        })
+        .await
+        .unwrap();
+    assert_eq!(hot, 0, "the answered execution is evicted: {tallies:?}");
+    assert!(
+        cairn_core::internal::orchestrator::lifecycle::unanswered_calls::open_call_names(
+            db, "r", "t"
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+        "the pack holds the answer"
+    );
+}
+
+#[tokio::test]
 async fn an_idle_sweep_is_one_read_per_database() {
     let root = tempfile::tempdir().unwrap();
     let orch = orchestrator(fixture("cleanups-idle.db").await, root.path());

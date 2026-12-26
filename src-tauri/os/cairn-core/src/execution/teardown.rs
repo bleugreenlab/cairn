@@ -637,11 +637,8 @@ async fn environments_pending(
             .entry(job_id.to_string())
             .or_insert_with(|| reason.to_string());
     };
-    for job_id in resolution_calls_pending(db, job_ids).await? {
-        note(
-            &job_id,
-            "cancelled turn tool-call settlement is not confirmed",
-        );
+    for (job_id, reason) in resolution_calls_pending(db, job_ids).await? {
+        note(&job_id, &reason);
     }
     let runs = job_runs(db, job_ids).await?;
     {
@@ -699,7 +696,10 @@ async fn environments_pending(
     Ok(pending)
 }
 
-async fn resolution_calls_pending(db: &LocalDb, job_ids: &[String]) -> Result<Vec<String>, String> {
+async fn resolution_calls_pending(
+    db: &LocalDb,
+    job_ids: &[String],
+) -> Result<Vec<(String, String)>, String> {
     let turns = rows_for_jobs(
         db,
         "SELECT t.job_id, t.id, t.run_id FROM turns t
@@ -712,17 +712,21 @@ async fn resolution_calls_pending(db: &LocalDb, job_ids: &[String]) -> Result<Ve
         |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
     )
     .await?;
-    let mut pending: Vec<String> = Vec::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
     for (job_id, turn, run) in turns {
-        if pending.contains(&job_id) {
+        if pending.iter().any(|(job, _)| *job == job_id) {
             continue;
         }
-        if !crate::orchestrator::lifecycle::open_call_names(db, &run, &turn)
-            .await
-            .map_err(|error| error.to_string())?
-            .is_empty()
-        {
-            pending.push(job_id);
+        match crate::orchestrator::lifecycle::open_call_names(db, &run, &turn).await {
+            Ok(open) if open.is_empty() => {}
+            Ok(_) => pending.push((
+                job_id,
+                "cancelled turn tool-call settlement is not confirmed".to_string(),
+            )),
+            Err(error) => pending.push((
+                job_id,
+                format!("cancelled turn tool calls are unreadable: {error}"),
+            )),
         }
     }
     Ok(pending)

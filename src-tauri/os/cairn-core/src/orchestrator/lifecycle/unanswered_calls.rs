@@ -463,7 +463,7 @@ struct RecordedCall {
 
 // WHY: Unary plus keeps Turso from scanning the type-first index across unrelated turns.
 #[doc(hidden)]
-pub const RECORDED_CALLS_SQL: &str = "SELECT data, created_at
+pub const RECORDED_CALLS_SQL: &str = "SELECT data, created_at, COALESCE(storage_mode, 'full')
      FROM events
      WHERE +run_id = ?1
        AND turn_id = ?2
@@ -475,57 +475,102 @@ pub(crate) async fn call_order(db: &LocalDb, run_id: &str, turn_id: &str) -> DbR
     Ok(calls.into_iter().map(|call| call.tool.id).collect())
 }
 
+#[derive(Default)]
+struct RecordedCalls {
+    calls: Vec<RecordedCall>,
+    completed: HashMap<String, i64>,
+    message_index: usize,
+    first_assistant_at: Option<i64>,
+}
+
+impl RecordedCalls {
+    fn record(&mut self, event: TranscriptEvent, at: i64) {
+        match event.event_type.as_str() {
+            "assistant" => {
+                self.message_index += 1;
+                let first_assistant_at = *self.first_assistant_at.get_or_insert(at);
+                for tool in event.tool_uses.unwrap_or_default() {
+                    self.calls.push(RecordedCall {
+                        tool,
+                        issued_at: at,
+                        first_assistant_at,
+                        message_index: self.message_index,
+                        session_id: event.session_id.clone(),
+                        parent_tool_use_id: event.parent_tool_use_id.clone(),
+                    });
+                }
+            }
+            "tool_result" => {
+                if let Some(tool_use_id) = event.tool_use_id {
+                    self.complete(tool_use_id, at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn complete(&mut self, tool_use_id: String, at: i64) {
+        self.completed.entry(tool_use_id).or_insert(at);
+    }
+}
+
 async fn recorded_calls(
     db: &LocalDb,
     run_id: &str,
     turn_id: &str,
 ) -> DbResult<(Vec<RecordedCall>, HashMap<String, i64>)> {
-    let run_id = run_id.to_string();
-    let turn_id = turn_id.to_string();
-    db.read(|conn| {
-        let run_id = run_id.clone();
-        let turn_id = turn_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(RECORDED_CALLS_SQL, (run_id.as_str(), turn_id.as_str()))
-                .await?;
-            let mut calls = Vec::new();
-            let mut completed = HashMap::new();
-            let mut message_index = 0;
-            let mut first_assistant_at = None;
-            while let Some(row) = rows.next().await? {
-                let data = row.text(0)?;
-                let at = row.i64(1)?;
-                let Ok(event) = serde_json::from_str::<TranscriptEvent>(&data) else {
-                    continue;
-                };
-                match event.event_type.as_str() {
-                    "assistant" => {
-                        message_index += 1;
-                        let first_assistant_at = *first_assistant_at.get_or_insert(at);
-                        for tool in event.tool_uses.unwrap_or_default() {
-                            calls.push(RecordedCall {
-                                tool,
-                                issued_at: at,
-                                first_assistant_at,
-                                message_index,
-                                session_id: event.session_id.clone(),
-                                parent_tool_use_id: event.parent_tool_use_id.clone(),
-                            });
-                        }
-                    }
-                    "tool_result" => {
-                        if let Some(tool_use_id) = event.tool_use_id {
-                            completed.entry(tool_use_id).or_insert(at);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok((calls, completed))
-        })
-    })
-    .await
+    let rows = db
+        .query_all(
+            RECORDED_CALLS_SQL,
+            (run_id.to_string(), turn_id.to_string()),
+            |row| Ok((row.text(0)?, row.i64(1)?, row.text(2)?)),
+        )
+        .await?;
+    // WHY: an evicted turn has no rows here, and an archived row holds a stub without its calls.
+    if rows.is_empty() || rows.iter().any(|(_, _, mode)| mode != "full") {
+        return archived_recorded_calls(db, run_id, turn_id).await;
+    }
+    let mut recorded = RecordedCalls::default();
+    for (data, at, _) in rows {
+        if let Ok(event) = serde_json::from_str::<TranscriptEvent>(&data) {
+            recorded.record(event, at);
+        }
+    }
+    Ok((recorded.calls, recorded.completed))
+}
+
+async fn archived_recorded_calls(
+    db: &LocalDb,
+    run_id: &str,
+    turn_id: &str,
+) -> DbResult<(Vec<RecordedCall>, HashMap<String, i64>)> {
+    use cairn_db::storage::events::history::{EventFilter, HistoryReader};
+    let page = HistoryReader::new(db)
+        .turn_events_matching(turn_id, EventFilter::types(&["assistant", "tool_result"]))
+        .await?;
+    let mut recorded = RecordedCalls::default();
+    for row in page.rows.iter().filter(|row| row.event.run_id == run_id) {
+        let at = row.event.created_at;
+        let event = serde_json::from_str::<TranscriptEvent>(&row.event.data)
+            .ok()
+            .filter(|_| !row.reconstruction.is_unreadable());
+        if let Some(event) = event {
+            recorded.record(event, at);
+        } else if row.event.event_type == "assistant" {
+            return Err(cairn_db::storage::DbError::internal(format!(
+                "archived event {} of turn {turn_id} cannot be read, so its calls are unknown",
+                row.event.id
+            )));
+        } else if let Some(tool_use_id) = stored_tool_use_id(&row.event.data) {
+            recorded.complete(tool_use_id, at);
+        }
+    }
+    Ok((recorded.calls, recorded.completed))
+}
+
+fn stored_tool_use_id(data: &str) -> Option<String> {
+    let stored = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    Some(stored.get("toolUseId")?.as_str()?.to_string())
 }
 
 #[doc(hidden)]

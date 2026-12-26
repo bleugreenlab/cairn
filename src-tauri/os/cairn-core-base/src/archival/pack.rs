@@ -631,6 +631,16 @@ async fn pack_unit(
                 standing: false,
             });
         }
+        // WHY: an owed answer is a hot row this pack would lack, and nothing repacks the execution
+        // at the same resolution, so eviction would refuse it forever.
+        if owes_call_answers(db, execution_id).await.map_err(|error| {
+            ExecutionError::Halt(format!("checking for owed call answers: {error}"))
+        })? {
+            return Err(ExecutionError::Skip {
+                reason: "a cancelled turn is still owed answers to its calls".into(),
+                standing: false,
+            });
+        }
     }
     ensure_online(store).await?;
     let mut packer = match HistoryPacker::start(db, unit).await {
@@ -919,6 +929,21 @@ pub(crate) const LIVE_RUN_SQL: &str = "SELECT 1 FROM jobs j
 async fn has_live_run(db: &LocalDb, execution_id: &str) -> DbResult<bool> {
     Ok(db
         .query_opt(LIVE_RUN_SQL, (execution_id.to_string(),), |row| row.i64(0))
+        .await?
+        .is_some())
+}
+
+pub(crate) const OWED_ANSWERS_SQL: &str = concat!(
+    "SELECT 1 FROM jobs j WHERE j.execution_id = ?1 AND ",
+    cairn_db::job_owes_call_answers_sql!(),
+    " LIMIT 1"
+);
+
+async fn owes_call_answers(db: &LocalDb, execution_id: &str) -> DbResult<bool> {
+    Ok(db
+        .query_opt(OWED_ANSWERS_SQL, (execution_id.to_string(),), |row| {
+            row.i64(0)
+        })
         .await?
         .is_some())
 }

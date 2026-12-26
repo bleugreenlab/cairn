@@ -243,6 +243,42 @@ async fn a_reopened_issue_a_live_run_or_a_held_pack_keeps_the_scope_hot() {
 }
 
 #[tokio::test]
+async fn an_owed_call_settlement_keeps_the_scope_hot_until_it_clears() {
+    let (_temp, db) = packed_and_resolved("owed-calls").await;
+    db.execute_script(
+        "INSERT INTO resolution_cleanups(kind, subject_id, run_id, resolution, recorded_at)
+         VALUES ('calls', 'turn-1', 'run-1', 'merged', 1)",
+    )
+    .await
+    .unwrap();
+    let tallies = archive_for_test(&db).await;
+    assert_eq!(hot_rows(&db).await, [8, 1, 1, 1]);
+    assert!(
+        passed(&tallies)
+            .iter()
+            .any(|note| note.contains("call settlement")),
+        "{tallies:?}"
+    );
+    let hash = db
+        .query_one("SELECT content_hash FROM history_tier", (), |row| {
+            row.text(0)
+        })
+        .await
+        .unwrap();
+    let marked = db
+        .execute(MARK_SQL, ("exec-1", hash, ARCHIVE_NOW))
+        .await
+        .unwrap();
+    assert_eq!(marked, 0, "the marking write re-checks the settlement");
+
+    db.execute("DELETE FROM resolution_cleanups", ())
+        .await
+        .unwrap();
+    archive_for_test(&db).await;
+    assert_eq!(hot_rows(&db).await, [0, 0, 0, 1]);
+}
+
+#[tokio::test]
 async fn a_narrowed_window_archives_sooner() {
     let (_temp, db) = packed_and_resolved("window").await;
     let now = 1 + 10 * DAY;

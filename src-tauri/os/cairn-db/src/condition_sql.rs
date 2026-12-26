@@ -251,6 +251,14 @@ macro_rules! pending_approval_artifact_sql {
 }
 
 #[macro_export]
+macro_rules! job_owes_call_answers_sql {
+    () => {
+        "EXISTS (SELECT 1 FROM resolution_cleanups c JOIN runs r ON r.id = c.run_id
+                 WHERE c.kind = 'calls' AND r.job_id = j.id)"
+    };
+}
+
+#[macro_export]
 macro_rules! pending_permission_card_sql {
     () => {
         "pr.status = 'pending'"
