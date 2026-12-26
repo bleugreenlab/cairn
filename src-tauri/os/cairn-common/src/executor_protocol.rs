@@ -12088,6 +12088,11 @@ pub struct LearnedResourceEstimate {
 /// command's existing memory charge and owed bytes. Older executors may
 /// announce less owed memory between peaks, but both peers still send and
 /// interpret those fields in the same way.
+///
+/// The runner qualifies Cargo class memory evidence using local command and
+/// compile-scope information and the executor's existing per-item measurements.
+/// The qualification and recent peak history never cross the wire; an older
+/// executor supplies the same measurements and receives the same request shape.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 223;
 
 #[cfg(test)]

@@ -22,6 +22,7 @@ use cairn_common::executor_protocol::{
 };
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const MIN_CONFIDENT_SAMPLES: u64 = MIN_CONFIDENT_RESERVATION_SAMPLES;
@@ -1533,11 +1534,15 @@ const MEMORY_EVIDENCE_STALE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 // WHY: twice the streak, because a warm reading speaks less than a cold one;
 // a busy week holds about fourteen whole compiles of the heaviest suite.
 const PEAK_AGED_AFTER_COMPILES: u32 = 10;
+const CLASS_PEAK_BUCKET_MS: u64 = 60 * 60 * 1_000;
+const CLASS_PEAK_HISTORY_MS: u64 = 5 * 24 * CLASS_PEAK_BUCKET_MS;
+const CLASS_PEAK_MIN_SPAN_MS: u64 = 3 * 24 * CLASS_PEAK_BUCKET_MS;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompletedSource {
     pub committed_at_unix_ms: Option<u64>,
     pub began_on_the_cell: bool,
+    pub representative_class_compile: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1545,6 +1550,7 @@ struct PeakSource {
     tree_committed_at_unix_ms: Option<u64>,
     built_from_nothing: bool,
     compiled: bool,
+    representative_class_compile: bool,
     finished_at_unix_ms: u64,
     killed: bool,
 }
@@ -1561,6 +1567,7 @@ impl PeakSource {
             built_from_nothing: source.began_on_the_cell
                 && built_from_nothing(metadata, class, kind),
             compiled: compiled_the_work(metadata, class, kind),
+            representative_class_compile: source.representative_class_compile,
             finished_at_unix_ms: metadata.finished_at_unix_ms,
             killed: matches!(metadata.stop, Some(CommandStop::OomKilled { .. })),
         }
@@ -1573,6 +1580,7 @@ impl PeakSource {
             tree_committed_at_unix_ms: self.tree_committed_at_unix_ms,
             built_from_nothing: self.built_from_nothing,
             compiled: self.compiled,
+            representative_class_compile: self.representative_class_compile,
             finished_at_unix_ms: self.finished_at_unix_ms,
             killed: self.killed,
         }
@@ -1620,6 +1628,7 @@ struct PeakReading {
     tree_committed_at_unix_ms: Option<u64>,
     built_from_nothing: bool,
     compiled: bool,
+    representative_class_compile: bool,
     finished_at_unix_ms: u64,
     killed: bool,
 }
@@ -1680,7 +1689,7 @@ impl PlatformPeak {
         self.lower_tree_at = self.lower_tree_at.max(row.lower_tree_at);
     }
 
-    fn step(&self, reading: &PeakReading, streak: bool) -> PeakStep {
+    fn step(&self, reading: &PeakReading, policy: PeakPolicy) -> PeakStep {
         if self
             .standing
             .is_none_or(|standing| reading.bytes >= standing)
@@ -1697,6 +1706,12 @@ impl PlatformPeak {
                 }
             };
         }
+        if matches!(policy, PeakPolicy::RollingClass { cutoff } if
+            !reading.representative_class_compile || !reading.compiled
+                || reading.finished_at_unix_ms < cutoff)
+        {
+            return PeakStep::Unrelated;
+        }
         let Some(tree_at) = reading.tree_committed_at_unix_ms else {
             return PeakStep::Unrelated;
         };
@@ -1706,8 +1721,14 @@ impl PlatformPeak {
         {
             return PeakStep::Unrelated;
         }
-        let from_nothing = self.from_nothing + u32::from(reading.built_from_nothing);
-        let compiled = self.compiled + u32::from(reading.compiled);
+        let (streak, min_span) = match policy {
+            PeakPolicy::Legacy { streak } => (streak, MEMORY_EVIDENCE_STALE_AFTER_MS),
+            PeakPolicy::RollingClass { .. } => (true, CLASS_PEAK_MIN_SPAN_MS),
+        };
+        let from_nothing = self
+            .from_nothing
+            .saturating_add(u32::from(reading.built_from_nothing));
+        let compiled = self.compiled.saturating_add(u32::from(reading.compiled));
         let finished = reading.finished_at_unix_ms;
         let since = match self.since {
             Some(since) if reading.compiled => Some(since.min(finished)),
@@ -1719,9 +1740,7 @@ impl PlatformPeak {
         } else if reading.compiled
             && compiled >= PEAK_AGED_AFTER_COMPILES
             && from_nothing >= 1
-            && since.is_some_and(|since| {
-                finished.saturating_sub(since) >= MEMORY_EVIDENCE_STALE_AFTER_MS
-            })
+            && since.is_some_and(|since| finished.saturating_sub(since) >= min_span)
         {
             Supersession::Aged
         } else {
@@ -1739,6 +1758,61 @@ impl PlatformPeak {
             name,
             tree_at: self.lower_tree_at.map_or(tree_at, |at| at.max(tree_at)),
             by,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PeakPolicy {
+    Legacy { streak: bool },
+    RollingClass { cutoff: u64 },
+}
+
+type ClassCompileBuckets = BTreeMap<u64, ClassCompileBucket>;
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct ClassCompileBucket {
+    first_finished: u64,
+    cold: u32,
+    compiled: u32,
+    bytes: u64,
+    name: Option<String>,
+    tree_at: u64,
+}
+
+impl ClassCompileBucket {
+    fn record(buckets: &mut ClassCompileBuckets, reading: &PeakReading) {
+        let finished = reading.finished_at_unix_ms;
+        let tree_at = reading.tree_committed_at_unix_ms.unwrap_or_default();
+        let bucket = buckets
+            .entry(finished / CLASS_PEAK_BUCKET_MS)
+            .or_insert_with(|| Self {
+                first_finished: finished,
+                cold: 0,
+                compiled: 0,
+                bytes: reading.bytes,
+                name: reading.name.clone(),
+                tree_at,
+            });
+        bucket.first_finished = bucket.first_finished.min(finished);
+        bucket.cold =
+            (bucket.cold + u32::from(reading.built_from_nothing)).min(PEAK_SUPERSEDED_AFTER);
+        bucket.compiled = (bucket.compiled + 1).min(PEAK_AGED_AFTER_COMPILES);
+        if reading.bytes > bucket.bytes {
+            bucket.bytes = reading.bytes;
+            bucket.name.clone_from(&reading.name);
+        }
+        bucket.tree_at = bucket.tree_at.max(tree_at);
+    }
+
+    fn into_peak(self) -> PlatformPeak {
+        PlatformPeak {
+            from_nothing: self.cold,
+            compiled: self.compiled,
+            since: Some(self.first_finished),
+            lower: Some((self.bytes, self.name)),
+            lower_tree_at: Some(self.tree_at),
+            ..PlatformPeak::default()
         }
     }
 }
@@ -1817,6 +1891,14 @@ impl PeakRows<'_> {
         }
     }
 
+    fn rolls_class_history(self) -> bool {
+        let Self::Suite(key) = self else { return false };
+        matches!(
+            key.split_once('/').map_or(key, |(_, suite)| suite),
+            "class:cargoClippy" | "class:cargoTest"
+        )
+    }
+
     fn streak_applies(self) -> bool {
         match self {
             Self::Suite(key) => !is_class_suite(key),
@@ -1836,6 +1918,15 @@ async fn fold_process_peak(
     let standing = rows.standing();
     let (platform, platform_values) = rows.platform(context);
     let mut held = PlatformPeak::default();
+    let rolls_class_history = rows.rolls_class_history();
+    let mut class_history = Vec::new();
+    let mut here_buckets = ClassCompileBuckets::new();
+    let mut latest = reading.finished_at_unix_ms;
+    let bucket_columns = if rolls_class_history {
+        ", lower_compile_buckets_json, updated_at_unix_ms, executor_class"
+    } else {
+        ""
+    };
     {
         let mut found = conn
             .query(
@@ -1843,7 +1934,7 @@ async fn fold_process_peak(
                     "SELECT {standing}, peak_tree_committed_at_unix_ms,
                             lower_from_nothing, lower_process_peak_bytes,
                             lower_process_peak_name, lower_tree_committed_at_unix_ms,
-                            lower_compiled, lower_since_unix_ms
+                            lower_compiled, lower_since_unix_ms{bucket_columns}
                      FROM {table} WHERE {platform}"
                 ),
                 platform_values.clone(),
@@ -1862,17 +1953,55 @@ async fn fold_process_peak(
                 compiled: count(row.get::<i64>(6)?),
                 since: unsigned(row.get::<Option<i64>>(7)?),
             });
+            if rolls_class_history {
+                latest = latest.max(row.get::<i64>(9)?.max(0) as u64);
+                if let Some(encoded) = row.get::<Option<String>>(8)? {
+                    let buckets =
+                        serde_json::from_str::<ClassCompileBuckets>(&encoded).unwrap_or_default();
+                    if row.get::<String>(10)? == context.executor_class {
+                        here_buckets = buckets;
+                    } else {
+                        class_history.push(buckets);
+                    }
+                }
+            }
         }
     }
-    let step = held.step(reading, rows.streak_applies());
+    let policy = if rolls_class_history {
+        let cutoff = latest.saturating_sub(CLASS_PEAK_HISTORY_MS);
+        // WHY: drop a straddling bucket as a unit rather than letting its expired maximum into the cohort.
+        here_buckets.retain(|_, bucket| bucket.first_finished >= cutoff);
+        for bucket in class_history
+            .iter()
+            .flat_map(|buckets| buckets.values())
+            .chain(here_buckets.values())
+            .filter(|bucket| bucket.first_finished >= cutoff)
+        {
+            held.fold(bucket.clone().into_peak());
+        }
+        PeakPolicy::RollingClass { cutoff }
+    } else {
+        PeakPolicy::Legacy {
+            streak: rows.streak_applies(),
+        }
+    };
+    let step = held.step(reading, policy);
     let (here, here_values) = rows.here(context);
     let at = |values: &Vec<Value>, offset: usize| values.len() + offset;
+    let (reset_buckets, has_buckets) = if rolls_class_history {
+        (
+            ", lower_compile_buckets_json = NULL",
+            " OR lower_compile_buckets_json IS NOT NULL",
+        )
+    } else {
+        ("", "")
+    };
     let restart = format!(
         "UPDATE {table} SET lower_from_nothing = 0, lower_process_peak_bytes = NULL,
              lower_process_peak_name = NULL, lower_tree_committed_at_unix_ms = NULL,
-             lower_compiled = 0, lower_since_unix_ms = NULL
+             lower_compiled = 0, lower_since_unix_ms = NULL{reset_buckets}
          WHERE {platform} AND (lower_from_nothing > 0 OR lower_process_peak_bytes IS NOT NULL
-             OR lower_compiled > 0 OR lower_since_unix_ms IS NOT NULL)"
+             OR lower_compiled > 0 OR lower_since_unix_ms IS NOT NULL{has_buckets})"
     );
     let stand_on = |tree_at: u64| {
         let mut values = here_values.clone();
@@ -1896,6 +2025,18 @@ async fn fold_process_peak(
                 let (sql, values) = stand_on(tree_at);
                 conn.execute(sql.as_str(), values).await?;
             }
+        }
+        PeakStep::Lower { .. } if rolls_class_history && !reading.killed => {
+            ClassCompileBucket::record(&mut here_buckets, reading);
+            let mut values = here_values.clone();
+            let sql = format!(
+                "UPDATE {table} SET lower_compile_buckets_json = ?{} WHERE {here}",
+                at(&values, 1)
+            );
+            values.push(Value::Text(
+                serde_json::to_string(&here_buckets).expect("compile buckets serialize"),
+            ));
+            conn.execute(sql.as_str(), values).await?;
         }
         PeakStep::Lower { counts, compiled } => {
             let mut values = here_values.clone();
@@ -4945,10 +5086,18 @@ mod process_peak_tests {
         }
     }
 
+    fn representative(committed_at_unix_ms: u64) -> CompletedSource {
+        CompletedSource {
+            representative_class_compile: true,
+            ..dated(committed_at_unix_ms)
+        }
+    }
+
     fn dated(committed_at_unix_ms: u64) -> CompletedSource {
         CompletedSource {
             committed_at_unix_ms: Some(committed_at_unix_ms),
             began_on_the_cell: true,
+            representative_class_compile: false,
         }
     }
 
@@ -5021,6 +5170,7 @@ mod process_peak_tests {
             tree_committed_at_unix_ms: tree_at,
             built_from_nothing,
             compiled: built_from_nothing,
+            representative_class_compile: false,
             finished_at_unix_ms: 0,
             killed: false,
         }
@@ -5033,6 +5183,7 @@ mod process_peak_tests {
             tree_committed_at_unix_ms: Some(DAY_MS + finished),
             built_from_nothing,
             compiled,
+            representative_class_compile: false,
             finished_at_unix_ms: finished,
             killed: false,
         }
@@ -5050,7 +5201,7 @@ mod process_peak_tests {
         let mut held = standing_at_30();
         let mut step = PeakStep::Unrelated;
         for reading in readings {
-            step = held.step(&reading, streak);
+            step = held.step(&reading, PeakPolicy::Legacy { streak });
             match step {
                 PeakStep::Lower { counts, compiled } => held.fold(PlatformPeak {
                     from_nothing: u32::from(counts),
@@ -5162,12 +5313,18 @@ mod process_peak_tests {
             ..PlatformPeak::default()
         };
         assert_eq!(
-            held.step(&reading(4 * GIB, None, true), true),
+            held.step(
+                &reading(4 * GIB, None, true),
+                PeakPolicy::Legacy { streak: true }
+            ),
             PeakStep::Unrelated,
             "an undated run says nothing about newer source"
         );
         assert_eq!(
-            held.step(&reading(4 * GIB, Some(DAY_MS), true), true),
+            held.step(
+                &reading(4 * GIB, Some(DAY_MS), true),
+                PeakPolicy::Legacy { streak: true }
+            ),
             PeakStep::Unrelated,
             "the figure's own source is not newer than itself"
         );
@@ -5182,7 +5339,10 @@ mod process_peak_tests {
             ..almost
         };
         assert!(matches!(
-            undated.step(&reading(4 * GIB, Some(1), true), true),
+            undated.step(
+                &reading(4 * GIB, Some(1), true),
+                PeakPolicy::Legacy { streak: true }
+            ),
             PeakStep::Superseded { .. }
         ));
     }
@@ -5661,78 +5821,98 @@ mod process_peak_tests {
     }
 
     #[tokio::test]
-    async fn a_class_suites_largest_process_falls_only_by_age() {
+    async fn heavy_cargo_class_peaks_follow_recent_representative_compiles() {
         let db = Arc::new(
             cairn_core_base::storage::migrated_test_db("process-peak-class-suite.db").await,
         );
-        let fedora = context("fedora:fedora");
-        let class = suite_key("cairn", None, CellCommandClass::CargoTest);
-        let observe = |meta: CellExecutionMeta, source| {
-            let (db, fedora, class) = (db.clone(), fedora.clone(), class.clone());
-            async move {
-                observe_suite(
-                    db,
-                    class.as_deref(),
-                    CellCommandClass::CargoTest,
-                    &fedora,
-                    &meta,
-                    CompletionKind::Succeeded,
-                    MachineAdmission::default(),
-                    source,
+        for class in [CellCommandClass::CargoTest, CellCommandClass::CargoClippy] {
+            let heavy = suite_key("cairn", None, class).unwrap();
+            let narrow = narrow_class_suite_key("cairn", class);
+            let observe = |key: &str, machine: &str, meta: CellExecutionMeta, source| {
+                let (db, key, machine) = (db.clone(), key.to_owned(), context(machine));
+                async move {
+                    observe_suite(
+                        db,
+                        Some(&key),
+                        class,
+                        &machine,
+                        &meta,
+                        CompletionKind::Succeeded,
+                        MachineAdmission::default(),
+                        source,
+                    )
+                    .await
+                }
+            };
+            let on = |meta, source| observe(&heavy, "fedora:fedora", meta, source);
+            let class_figure = || {
+                let (db, key) = (db.clone(), heavy.clone());
+                async move {
+                    let demand = resolve_process_demand(
+                        db,
+                        None,
+                        Some(&key),
+                        class,
+                        None,
+                        &context("fedora:fedora"),
+                    )
+                    .await
+                    .demand
+                    .unwrap();
+                    assert!(demand.basis.is_class_prior());
+                    demand.peak_bytes
+                }
+            };
+
+            on(from_nothing(30 * GIB, 1), dated(1)).await;
+            on(from_nothing(29 * GIB, DAY_MS), representative(2)).await;
+            for i in 0..u64::from(PEAK_AGED_AFTER_COMPILES) {
+                let at = 2 * DAY_MS + i * DAY_MS;
+                on(from_nothing(GIB, at), dated(3)).await;
+                on(warm_no_op(GIB, at + 1), representative(3)).await;
+                on(from_nothing(GIB, at + 2), representative(1)).await;
+                observe(
+                    &narrow,
+                    "fedora:fedora",
+                    from_nothing(GIB, at + 3),
+                    representative(3),
                 )
-                .await
+                .await;
             }
-        };
-        let class_figure = || {
-            let (db, fedora, class) = (db.clone(), fedora.clone(), class.clone());
-            async move {
-                resolve_process_demand(
-                    db,
-                    None,
-                    class.as_deref(),
-                    CellCommandClass::CargoTest,
-                    None,
-                    &fedora,
-                )
-                .await
-                .demand
-                .unwrap()
-                .peak_bytes
+            assert_eq!(class_figure().await, 30 * GIB);
+
+            let at = 13 * DAY_MS;
+            on(from_nothing(4 * GIB, at), representative(4)).await;
+            on(from_nothing(3 * GIB, at + 1), representative(4)).await;
+            observe(
+                &heavy,
+                "second:second",
+                from_nothing(3 * GIB, at + DAY_MS),
+                representative(4),
+            )
+            .await;
+            on(from_nothing(2 * GIB, at + 2 * DAY_MS), representative(4)).await;
+            assert_eq!(class_figure().await, 30 * GIB);
+            on(
+                from_nothing(2 * GIB, at + 2 * DAY_MS + 1),
+                representative(4),
+            )
+            .await;
+            assert_eq!(class_figure().await, 4 * GIB);
+
+            let at = 17 * DAY_MS;
+            on(from_nothing(3 * GIB, at), representative(5)).await;
+            for i in 1..u64::from(PEAK_AGED_AFTER_COMPILES) {
+                on(warm_compile(2 * GIB, at + i), representative(5)).await;
             }
-        };
-        observe(from_nothing(10 * GIB, 1), dated(DAY_MS)).await;
-        for at in 2..2 + u64::from(PEAK_SUPERSEDED_AFTER) {
-            observe(from_nothing(GIB, at), dated(2 * DAY_MS)).await;
+            assert_eq!(
+                class_figure().await,
+                4 * GIB,
+                "ten compiles still need a spread"
+            );
+            on(warm_compile(2 * GIB, at + 3 * DAY_MS), representative(5)).await;
+            assert_eq!(class_figure().await, 3 * GIB);
         }
-        assert_eq!(class_figure().await, 10 * GIB, "the streak never applies");
-        for at in 10..10 + u64::from(PEAK_AGED_AFTER_COMPILES - PEAK_SUPERSEDED_AFTER - 1) {
-            observe(warm_compile(3 * GIB, at), dated(2 * DAY_MS)).await;
-        }
-        assert_eq!(class_figure().await, 10 * GIB);
-        observe(warm_compile(2 * GIB, 8 * DAY_MS), dated(3 * DAY_MS)).await;
-        assert_eq!(class_figure().await, 3 * GIB, "a week of whole compiles");
-        let compile = ad_hoc_identity(
-            "cairn",
-            "cargo check -p cairn-core",
-            CellCommandClass::CargoCheck,
-        )
-        .unwrap();
-        let prior = resolve_process_demand(
-            db.clone(),
-            Some(&compile),
-            suite_key("cairn", Some(&compile), CellCommandClass::CargoCheck).as_deref(),
-            CellCommandClass::CargoCheck,
-            None,
-            &fedora,
-        )
-        .await
-        .demand
-        .unwrap();
-        assert_eq!(
-            (prior.peak_bytes, prior.suite.as_deref()),
-            (3 * GIB, Some("class:cargoTest")),
-            "the heavy prior follows the class suite down"
-        );
     }
 
     #[test]
@@ -5759,9 +5939,12 @@ mod process_peak_tests {
         for bytes in [30 * GIB, 31 * GIB] {
             let mut reading = whole(bytes, 2, true, true);
             reading.killed = true;
-            assert_eq!(held.step(&reading, false), PeakStep::Raised);
             assert_eq!(
-                PlatformPeak::default().step(&reading, false),
+                held.step(&reading, PeakPolicy::Legacy { streak: false }),
+                PeakStep::Raised
+            );
+            assert_eq!(
+                PlatformPeak::default().step(&reading, PeakPolicy::Legacy { streak: false }),
                 PeakStep::Raised
             );
         }
@@ -5784,7 +5967,7 @@ mod process_peak_tests {
                         &meta,
                         kind,
                         MachineAdmission::default(),
-                        dated(tree),
+                        representative(tree),
                     )
                     .await
                 }
@@ -5797,8 +5980,7 @@ mod process_peak_tests {
                             let mut rows = conn
                                 .query(
                                     "SELECT upper_process_peak_bytes, peak_tree_committed_at_unix_ms,
-                                            lower_from_nothing, lower_compiled, lower_since_unix_ms,
-                                            lower_process_peak_bytes
+                                            lower_process_peak_bytes, lower_compile_buckets_json
                                      FROM suite_memory_evidence
                                      WHERE suite_key='cairn/class:cargoTest' AND executor_class=?1",
                                     params![machine],
@@ -5808,10 +5990,8 @@ mod process_peak_tests {
                             Ok((
                                 row.get::<i64>(0)?,
                                 row.get::<Option<i64>>(1)?,
-                                row.get::<i64>(2)?,
-                                row.get::<i64>(3)?,
-                                row.get::<Option<i64>>(4)?,
-                                row.get::<Option<i64>>(5)?,
+                                row.get::<Option<i64>>(2)?,
+                                row.get::<Option<String>>(3)?,
                             ))
                         })
                     })
@@ -5829,15 +6009,15 @@ mod process_peak_tests {
             }
             let before = evidence(fedora).await;
             assert_eq!(
-                before,
-                (
-                    33 * GIB as i64,
-                    Some(1),
-                    1,
-                    9,
-                    Some(2),
-                    Some((clean * GIB) as i64)
-                )
+                (before.0, before.1, before.2),
+                (33 * GIB as i64, Some(1), None)
+            );
+            let buckets: ClassCompileBuckets =
+                serde_json::from_str(before.3.as_deref().unwrap()).unwrap();
+            let bucket = buckets.values().next().unwrap();
+            assert_eq!(
+                (bucket.cold, bucket.compiled, bucket.bytes),
+                (1, 9, clean * GIB)
             );
             observe(
                 small,
@@ -5850,26 +6030,19 @@ mod process_peak_tests {
                 assert_eq!(evidence(fedora).await, before);
                 assert_eq!(
                     evidence(small).await,
-                    (
-                        (kill * GIB) as i64,
-                        None,
-                        0,
-                        0,
-                        None,
-                        Some((kill * GIB) as i64)
-                    )
+                    ((kill * GIB) as i64, None, Some((kill * GIB) as i64), None)
                 );
             } else {
                 assert_eq!(
                     evidence(fedora).await,
-                    (33 * GIB as i64, Some(1), 0, 0, None, None)
+                    (33 * GIB as i64, Some(1), None, None)
                 );
                 assert_eq!(
                     evidence(small).await,
-                    (33 * GIB as i64, Some(4), 0, 0, None, None)
+                    (33 * GIB as i64, Some(4), None, None)
                 );
             }
-            observe(fedora, warm_compile(clean * GIB, 8 * DAY_MS), ok, 3).await;
+            observe(fedora, warm_compile(clean * GIB, 3 * DAY_MS + 2), ok, 3).await;
             assert_eq!(evidence(fedora).await.0, (expected * GIB) as i64);
             if kill < 33 {
                 assert_eq!(evidence(fedora).await.1, Some(4));
@@ -5902,9 +6075,9 @@ mod process_peak_tests {
         };
         let ok = CompletionKind::Succeeded;
         observe(from_nothing(10 * GIB, 1), ok, dated(DAY_MS)).await;
-        observe(from_nothing(3 * GIB, 2), ok, dated(2 * DAY_MS)).await;
-        for at in 3..2 + u64::from(PEAK_AGED_AFTER_COMPILES - 1) {
-            observe(warm_compile(3 * GIB, at), ok, dated(2 * DAY_MS)).await;
+        observe(from_nothing(3 * GIB, 2), ok, representative(2 * DAY_MS)).await;
+        for at in 3..=u64::from(PEAK_AGED_AFTER_COMPILES) {
+            observe(warm_compile(3 * GIB, at), ok, representative(2 * DAY_MS)).await;
         }
         let mut killed = oom_killed_for_test(GIB, Some(15 * GIB), 0, 3 * DAY_MS);
         if let Some(CommandStop::OomKilled { rss_bytes, .. }) = killed.stop.as_mut() {
@@ -5912,7 +6085,12 @@ mod process_peak_tests {
         }
         assert_eq!(killed.peak_process, None);
         observe(killed, CompletionKind::Failed, CompletedSource::default()).await;
-        observe(warm_compile(3 * GIB, 8 * DAY_MS), ok, dated(3 * DAY_MS)).await;
+        observe(
+            warm_compile(3 * GIB, 4 * DAY_MS),
+            ok,
+            representative(3 * DAY_MS),
+        )
+        .await;
         let demand = resolve_process_demand(
             db.clone(),
             None,
@@ -5927,7 +6105,7 @@ mod process_peak_tests {
         assert_eq!(
             demand.peak_bytes,
             10 * GIB,
-            "the week began before the kill, so it cannot lower the figure"
+            "the qualifying cohort began before the kill, so it cannot lower the figure"
         );
     }
 

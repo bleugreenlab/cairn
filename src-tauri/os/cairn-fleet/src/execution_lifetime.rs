@@ -4023,10 +4023,7 @@ pub struct CompletionObservation<'a> {
     pub profile_identity: Option<&'a cairn_common::executor_protocol::CommandResourceIdentity>,
     pub profile_context: &'a crate::resource_profiles::ProfileContext,
     pub request_suite: Option<&'a str>,
-    pub batch_suites: &'a [Option<String>],
-    pub batch_classes: &'a [cairn_common::executor_protocol::CellCommandClass],
-    pub batch_profile_identities:
-        &'a [Option<cairn_common::executor_protocol::CommandResourceIdentity>],
+    pub batch_suites: &'a [crate::reservation_plan::BatchSuite],
     pub batch_items_share_the_machine: bool,
 }
 
@@ -4045,8 +4042,6 @@ impl<H> FleetRuntime<H> {
             profile_context,
             request_suite,
             batch_suites,
-            batch_classes,
-            batch_profile_identities,
             batch_items_share_the_machine,
         } = input;
         let mut pace = None;
@@ -4067,9 +4062,11 @@ impl<H> FleetRuntime<H> {
                 &request.base_commit,
             ))
             .await;
-            let source = |began_on_the_cell| crate::resource_profiles::CompletedSource {
+            use crate::check_declaration::SuiteLearning;
+            let source = |began_on_the_cell, learning| crate::resource_profiles::CompletedSource {
                 committed_at_unix_ms,
                 began_on_the_cell,
+                representative_class_compile: learning == SuiteLearning::Representative,
             };
             if batch_suites.is_empty() {
                 if let Some(identity) = profile_identity {
@@ -4107,15 +4104,28 @@ impl<H> FleetRuntime<H> {
                     request.command_class,
                     output,
                 );
+                let learning = if learned_identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.suite.is_some())
+                {
+                    SuiteLearning::Attributable
+                } else {
+                    SuiteLearning::for_shell(
+                        &request.command,
+                        request.command_class,
+                        None,
+                        &request.env,
+                    )
+                };
                 crate::resource_profiles::observe_suite(
                     db.clone(),
-                    learned_suite.as_deref(),
+                    learning.suite(learned_suite.as_deref()),
                     request.command_class,
                     profile_context,
                     metadata,
                     kind,
                     self.machine_admission(&selected.executor_id, 0),
-                    source(true),
+                    source(true, learning),
                 )
                 .await;
                 crate::resource_profiles::observe_completed(
@@ -4125,7 +4135,7 @@ impl<H> FleetRuntime<H> {
                     profile_context,
                     metadata,
                     kind,
-                    source(true),
+                    source(true, SuiteLearning::Attributable),
                 )
                 .await;
             } else if let Ok(items) = serde_json::from_str::<
@@ -4134,8 +4144,8 @@ impl<H> FleetRuntime<H> {
             {
                 // WHY: Snapshot predictions before this completion can train their profiles.
                 let mut expected_ms = Vec::with_capacity(items.len());
-                for (identity, item) in batch_profile_identities.iter().zip(&items) {
-                    expected_ms.push(match identity {
+                for (suite, item) in batch_suites.iter().zip(&items) {
+                    expected_ms.push(match &suite.identity {
                         Some(identity) => {
                             crate::resource_profiles::learned_expectation(
                                 db.clone(),
@@ -4148,7 +4158,7 @@ impl<H> FleetRuntime<H> {
                         None => None,
                     });
                 }
-                if batch_profile_identities.iter().any(Option::is_some) {
+                if batch_suites.iter().any(|suite| suite.identity.is_some()) {
                     pace = Some(BatchPace {
                         lowered: selected.colocated,
                         expected_ms,
@@ -4165,25 +4175,26 @@ impl<H> FleetRuntime<H> {
                 let began_on_the_cell = |index: usize| index == 0 && !batch_items_share_the_machine;
                 let learned: Vec<_> = items
                     .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
+                    .zip(batch_suites)
+                    .map(|(item, suite)| {
                         crate::resource_profiles::learned_as(
                             &request.project_id,
-                            batch_profile_identities.get(index).and_then(Option::as_ref),
-                            batch_suites.get(index).and_then(|suite| suite.as_deref()),
-                            batch_classes[index],
+                            suite.identity.as_ref(),
+                            suite.suite.as_deref(),
+                            suite.class,
                             &item.body,
                         )
                     })
                     .collect();
-                for (index, item) in items.iter().enumerate() {
+                for (index, (item, suite)) in items.iter().zip(batch_suites).enumerate() {
                     if item.suspended {
                         continue;
                     }
+                    let learning = suite.learning;
                     crate::resource_profiles::observe_suite(
                         db.clone(),
-                        learned[index].1.as_deref(),
-                        batch_classes[index],
+                        learning.suite(learned[index].1.as_deref()),
+                        suite.class,
                         profile_context,
                         &metadata.for_batch_item(item),
                         crate::resource_profiles::CompletionKind::classify(
@@ -4191,14 +4202,12 @@ impl<H> FleetRuntime<H> {
                             &item.body,
                         ),
                         machine,
-                        source(began_on_the_cell(index)),
+                        source(began_on_the_cell(index), learning),
                     )
                     .await;
                 }
-                for (index, (identity, item)) in
-                    batch_profile_identities.iter().zip(items).enumerate()
-                {
-                    let Some(identity) = identity else {
+                for (index, (suite, item)) in batch_suites.iter().zip(items).enumerate() {
+                    let Some(identity) = &suite.identity else {
                         continue;
                     };
                     let item_meta = metadata.for_batch_item(&item);
@@ -4233,11 +4242,11 @@ impl<H> FleetRuntime<H> {
                     crate::resource_profiles::observe_completed(
                         db.clone(),
                         learned[index].0.as_ref(),
-                        batch_classes[index],
+                        suite.class,
                         profile_context,
                         &item_meta,
                         kind,
-                        source(began_on_the_cell(index)),
+                        source(began_on_the_cell(index), SuiteLearning::Attributable),
                     )
                     .await;
                 }
@@ -5096,15 +5105,8 @@ impl<H> FleetRuntime<H> {
         if let Some(outcome) = self.command_enqueue_refusal(&key, stop) {
             return outcome.into();
         }
-        let batch_profile_identities = plan.batch_identities.clone();
         let stated_admission = plan.admission.clone();
         let request_suite = plan.suite.clone();
-        let batch_suites: Vec<Option<String>> = plan
-            .batch_suites
-            .iter()
-            .map(|item| item.suite.clone())
-            .collect();
-        let batch_classes: Vec<_> = plan.batch_suites.iter().map(|item| item.class).collect();
         let batch_items_share_the_machine = plan.parallel_width > 1;
         let profile_identity = request.command_resource_identity.clone();
         let seat = join_host.seat_snapshot(&key);
@@ -5286,9 +5288,7 @@ impl<H> FleetRuntime<H> {
                     profile_identity: profile_identity.as_ref(),
                     profile_context: &profile_context,
                     request_suite: request_suite.as_deref(),
-                    batch_suites: &batch_suites,
-                    batch_classes: &batch_classes,
-                    batch_profile_identities: &batch_profile_identities,
+                    batch_suites: &plan.batch_suites,
                     batch_items_share_the_machine,
                 },
                 || observer.left_running_attempt(&key),

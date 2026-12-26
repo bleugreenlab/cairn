@@ -148,9 +148,9 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
         )
     };
     let identity = |item: ProcessBatchItem| {
-        ReservationPlan::new(db.clone(), &request, Some(&batch(true, vec![item]))).batch_identities
-            [0]
-        .clone()
+        ReservationPlan::new(db.clone(), &request, Some(&batch(true, vec![item]))).batch_suites[0]
+            .identity
+            .clone()
     };
     let release = identity(classed("build()", CellCommandClass::ReleaseBuild))
         .expect("a stated class earns an identity");

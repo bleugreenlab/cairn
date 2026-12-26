@@ -162,6 +162,321 @@ impl CompileClosure {
     }
 }
 
+const VALUED_FLAGS: &[&str] = &[
+    "--test",
+    "--bin",
+    "--example",
+    "--bench",
+    "--features",
+    "-F",
+    "--jobs",
+    "-j",
+    "--target",
+    "--target-dir",
+    "--message-format",
+    "--color",
+    "-E",
+    "--filterset",
+    "--filter-expr",
+    "--status-level",
+    "--final-status-level",
+    "--no-tests",
+    "--partition",
+    "--test-threads",
+    "--retries",
+    "--run-ignored",
+];
+
+const SWITCHES: &[&str] = &[
+    "--lib",
+    "--bins",
+    "--tests",
+    "--examples",
+    "--benches",
+    "--all-targets",
+    "--doc",
+    "--no-run",
+    "--no-fail-fast",
+    "--all-features",
+    "--no-default-features",
+    "--locked",
+    "--frozen",
+    "--offline",
+    "--quiet",
+    "-q",
+    "--verbose",
+    "-v",
+    "-vv",
+    "--keep-going",
+    "--no-capture",
+    "--nocapture",
+    "--ignore-default-filter",
+];
+
+const WORKSPACE_MANIFESTS: &[&str] = &[
+    "src-tauri/Cargo.toml",
+    "./src-tauri/Cargo.toml",
+    "Cargo.toml",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum Selection {
+    Packages(std::collections::BTreeSet<String>),
+    Workspace,
+}
+
+pub fn select_argv(words: &[&str]) -> Option<Selection> {
+    parse_selection(words, SelectionPurpose::Placement)
+}
+
+#[derive(Clone, Copy)]
+enum SelectionPurpose<'a> {
+    Placement,
+    ClassReplacement { heavy_package: Option<&'a str> },
+}
+
+fn parse_selection(words: &[&str], purpose: SelectionPurpose<'_>) -> Option<Selection> {
+    if words == ["bun", "run", "check:rust"] {
+        return Some(Selection::Workspace);
+    }
+    let cargo_test = words.starts_with(&["cargo", "test"]);
+    let words_for_clippy = words.starts_with(&["cargo", "clippy"]);
+    let build = words.starts_with(&["cargo", "build"]);
+    let flags: &[&str] = match words {
+        ["cargo", "build" | "test" | "check" | "clippy", rest @ ..] => rest,
+        ["bun", "run", "test:rust", "suite", rest @ ..] => rest,
+        ["bun", "run", "test:rust" | "test:rust:full", rest @ ..] => rest,
+        _ => return None,
+    };
+    let mut packages = std::collections::BTreeSet::new();
+    let mut workspace = false;
+    let mut integration_test = false;
+    let mut all_targets = false;
+    let mut words = flags.iter().copied();
+    while let Some(word) = words.next() {
+        if build && !word.starts_with('-') {
+            return None;
+        }
+        if word == "--" {
+            if build {
+                return None;
+            }
+            break;
+        }
+        if !word.starts_with('-') {
+            continue;
+        }
+        let (flag, attached) = match word.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => match word {
+                short
+                    if short.len() > 2
+                        && short.is_char_boundary(2)
+                        && !short.starts_with("--")
+                        && short != "-vv" =>
+                {
+                    (&short[..2], Some(&short[2..]))
+                }
+                _ => (word, None),
+            },
+        };
+        let mut value = || attached.or_else(|| words.next());
+        if matches!(purpose, SelectionPurpose::ClassReplacement { .. }) {
+            match flag {
+                "--test" if cargo_test => integration_test = true,
+                "--all-targets" if attached.is_none() => all_targets = true,
+                "--test"
+                | "--lib"
+                | "--bins"
+                | "--tests"
+                | "--examples"
+                | "--benches"
+                | "--bin"
+                | "--example"
+                | "--bench"
+                | "--doc"
+                | "--target"
+                | "--no-default-features" => return None,
+                _ => {}
+            }
+        }
+        match flag {
+            "-p" | "--package" => {
+                let name = value()?;
+                let plain = !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                if !plain {
+                    return None;
+                }
+                packages.insert(name.to_string());
+            }
+            "--workspace" | "--all" if attached.is_none() => workspace = true,
+            "--manifest-path" => {
+                if !WORKSPACE_MANIFESTS.contains(&value()?) {
+                    return None;
+                }
+            }
+            _ if VALUED_FLAGS.contains(&flag) => {
+                value()?;
+            }
+            _ if SWITCHES.contains(&flag) && attached.is_none() => {}
+            _ => return None,
+        }
+    }
+    if let SelectionPurpose::ClassReplacement { heavy_package } = purpose {
+        if words_for_clippy && !all_targets {
+            return None;
+        }
+        if integration_test
+            && (workspace
+                || packages.len() != 1
+                || !heavy_package.is_some_and(|heavy| packages.contains(heavy)))
+        {
+            return None;
+        }
+    }
+    if workspace {
+        Some(Selection::Workspace)
+    } else {
+        (!packages.is_empty()).then_some(Selection::Packages(packages))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SuiteLearning {
+    #[default]
+    Attributable,
+    Representative,
+    Ambiguous,
+}
+
+impl SuiteLearning {
+    pub(crate) fn for_item(
+        item: &ProcessBatchItem,
+        class: CellCommandClass,
+        closure: Option<&CompileClosure>,
+    ) -> Self {
+        if item
+            .command_resource_identity
+            .as_ref()
+            .is_some_and(|identity| identity.suite.is_some())
+            || !Self::is_cargo_class(class)
+        {
+            return Self::Attributable;
+        }
+        match item.execution {
+            ProcessBatchExecution::Direct => {
+                let args = std::iter::once(item.program.as_str())
+                    .chain(item.args.iter().map(String::as_str))
+                    .collect::<Vec<_>>();
+                Self::for_argv(&args, class, closure, Self::preserves_compile(&item.env))
+            }
+            ProcessBatchExecution::NativeShell if item.args.len() == 1 => {
+                Self::for_shell(&item_command(item), class, closure, &item.env)
+            }
+            ProcessBatchExecution::NativeShell => Self::Ambiguous,
+        }
+    }
+
+    pub(crate) fn for_shell(
+        command: &str,
+        class: CellCommandClass,
+        closure: Option<&CompileClosure>,
+        env: &[(String, String)],
+    ) -> Self {
+        use cairn_common::shell_words::{
+            command_line_without_redirects, is_assignment, Element, Operator, Piece,
+        };
+        if !Self::is_cargo_class(class) {
+            return Self::Attributable;
+        }
+        let Some(elements) = command_line_without_redirects(command) else {
+            return Self::Ambiguous;
+        };
+        let words = match elements.as_slice() {
+            [Element::Piece(Piece::Command(words))] => words,
+            [Element::Piece(Piece::Command(cd)), Element::Operator(Operator::And), Element::Piece(Piece::Command(words))]
+                if matches!(cd.as_slice(), [program, path] if program.literal && path.literal && program.text == "cd" && path.text == "src-tauri") =>
+            {
+                words
+            }
+            _ => return Self::Ambiguous,
+        };
+        if words.iter().any(|word| !word.literal || word.substituted) {
+            return Self::Ambiguous;
+        }
+        let assignments = words.iter().take_while(|word| is_assignment(word)).count();
+        let args = words[assignments..]
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>();
+        Self::for_argv(
+            &args,
+            class,
+            closure,
+            Self::preserves_compile(env) && assignments == 0,
+        )
+    }
+
+    fn preserves_compile(env: &[(String, String)]) -> bool {
+        env.iter().all(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "CAIRN_RUN_ID"
+                    | "CAIRN_HOME_URI"
+                    | "CAIRN_WORKTREE_BRANCH"
+                    | cairn_common::executor_protocol::BATCH_EXECUTOR_ENV
+            )
+        })
+    }
+
+    fn is_cargo_class(class: CellCommandClass) -> bool {
+        matches!(
+            class,
+            CellCommandClass::CargoClippy | CellCommandClass::CargoTest
+        )
+    }
+
+    fn for_argv(
+        args: &[&str],
+        class: CellCommandClass,
+        closure: Option<&CompileClosure>,
+        default_env: bool,
+    ) -> Self {
+        let verb = match class {
+            CellCommandClass::CargoClippy => "clippy",
+            CellCommandClass::CargoTest => "test",
+            _ => return Self::Attributable,
+        };
+        if !matches!(args, ["cargo", subcommand, ..] if *subcommand == verb) {
+            return Self::Ambiguous;
+        }
+        if !default_env || matches!(closure, Some(CompileClosure::Narrow)) {
+            return Self::Attributable;
+        }
+        let heavy_package = match closure {
+            Some(CompileClosure::Reaches(name)) => Some(name.as_str()),
+            _ => None,
+        };
+        match parse_selection(args, SelectionPurpose::ClassReplacement { heavy_package }) {
+            Some(Selection::Workspace) => Self::Representative,
+            Some(Selection::Packages(_)) if heavy_package.is_some() => Self::Representative,
+            _ => Self::Attributable,
+        }
+    }
+
+    pub(crate) fn suite(self, suite: Option<&str>) -> Option<&str> {
+        if self == Self::Ambiguous {
+            None
+        } else {
+            suite
+        }
+    }
+}
+
 pub fn item_command(item: &cairn_common::executor_protocol::ProcessBatchItem) -> String {
     std::iter::once(item.program.as_str())
         .chain(item.args.iter().map(String::as_str))
@@ -172,7 +487,8 @@ pub fn item_command(item: &cairn_common::executor_protocol::ProcessBatchItem) ->
 pub const CHECK_RUNNER_INPUTS_ENV: &str = "CAIRN_CHECK_RUNNER_INPUTS";
 
 use cairn_common::executor_protocol::{
-    CellRequest, ProcessBatch, ProcessBatchFile, ProcessBatchItem, ProcessSandboxMode,
+    CellRequest, ProcessBatch, ProcessBatchExecution, ProcessBatchFile, ProcessBatchItem,
+    ProcessSandboxMode,
 };
 
 pub const BASE_CONTENT_CONTENT_ENV: &str = "CAIRN_CHECK_BASE_CONTENT_CONTENT";
@@ -267,6 +583,119 @@ mod batch_contract_tests {
     use super::*;
     use crate::testing::{batch_envelope, provenance_request};
     use cairn_common::executor_protocol::{ExecutorSelector, ProcessBatchExecution};
+
+    #[test]
+    fn cargo_class_learning_tracks_single_invocations_and_heavy_targets() {
+        use CellCommandClass::{CargoClippy, CargoTest};
+        use SuiteLearning::{Ambiguous, Attributable, Representative};
+
+        let heavy = CompileClosure::Reaches("cairn-core".into());
+        for (command, class, closure, expected) in [
+            (
+                "cargo clippy -p cairn-core --all-targets",
+                CargoClippy,
+                Some(&heavy),
+                Representative,
+            ),
+            (
+                "cd src-tauri && cargo test -p cairn-core --test fleet -- one_test",
+                CargoTest,
+                Some(&heavy),
+                Representative,
+            ),
+            ("cargo clippy --workspace", CargoClippy, None, Attributable),
+            (
+                "cargo clippy -p cairn-core",
+                CargoClippy,
+                Some(&heavy),
+                Attributable,
+            ),
+            (
+                "cargo clippy --workspace -- --all-targets",
+                CargoClippy,
+                None,
+                Attributable,
+            ),
+            (
+                "cargo test --workspace --all-targets",
+                CargoTest,
+                None,
+                Representative,
+            ),
+            (
+                "cargo test --workspace --exclude cairn-core",
+                CargoTest,
+                Some(&heavy),
+                Attributable,
+            ),
+            (
+                "cargo test --workspace --doc",
+                CargoTest,
+                Some(&heavy),
+                Attributable,
+            ),
+            (
+                "cargo test -p carrier --test smoke",
+                CargoTest,
+                Some(&heavy),
+                Attributable,
+            ),
+            (
+                "cargo test -p leaf",
+                CargoTest,
+                Some(&CompileClosure::Narrow),
+                Attributable,
+            ),
+            (
+                "cargo clippy && cargo test",
+                CargoClippy,
+                Some(&heavy),
+                Ambiguous,
+            ),
+            (
+                "cargo clippy; cargo build",
+                CargoClippy,
+                Some(&heavy),
+                Ambiguous,
+            ),
+            (
+                "cargo clippy | tee output",
+                CargoClippy,
+                Some(&heavy),
+                Ambiguous,
+            ),
+            (
+                "cargo clippy $(printf -- --workspace)",
+                CargoClippy,
+                Some(&heavy),
+                Ambiguous,
+            ),
+            (
+                "cargo test -p cairn-core",
+                CargoClippy,
+                Some(&heavy),
+                Ambiguous,
+            ),
+        ] {
+            assert_eq!(
+                SuiteLearning::for_shell(command, class, closure, &[]),
+                expected,
+                "{command}"
+            );
+        }
+
+        let items = ["clippy", "test"].map(|verb| ProcessBatchItem {
+            args: vec![verb.into(), "--workspace".into(), "--all-targets".into()],
+            ..env_only_check_item(Vec::new())
+        });
+        for (item, class) in items.iter().zip([CargoClippy, CargoTest]) {
+            assert_eq!(item.command_class(), class);
+            assert_eq!(SuiteLearning::for_item(item, class, None), Representative);
+            let metadata = SuiteLearning::for_item(item, class, None);
+            let key = crate::resource_profiles::suite_key("cairn", None, class).unwrap();
+            assert_eq!(metadata.suite(Some(&key)), Some(key.as_str()));
+        }
+    }
 
     #[test]
     fn a_check_batch_carries_the_envelope_it_was_placed_on() {

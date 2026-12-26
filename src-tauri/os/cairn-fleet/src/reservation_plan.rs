@@ -1,5 +1,5 @@
 use crate::{
-    check_declaration::{item_command, CompileClosure},
+    check_declaration::{item_command, CompileClosure, SuiteLearning},
     eligibility::{aggregate_batch_learned_estimates, clamp_declared_concurrency},
     placement_facts::{prior_share_ceiling, MemoryFit},
     profile_reads,
@@ -15,7 +15,6 @@ pub struct ReservationPlan {
     pub db: Arc<cairn_db::storage::LocalDb>,
     pub admission: Option<StatedBatchAdmission>,
     pub command_class: cairn_common::executor_protocol::CellCommandClass,
-    pub batch_identities: Vec<Option<CommandResourceIdentity>>,
     pub request_identity: Option<CommandResourceIdentity>,
     pub declared_concurrency: Option<u32>,
     pub resolves: bool,
@@ -36,10 +35,17 @@ struct WorkedOutNeeds {
 }
 
 pub struct BatchSuite {
-    identity: Option<CommandResourceIdentity>,
+    pub(crate) identity: Option<CommandResourceIdentity>,
     pub suite: Option<String>,
     pub class: cairn_common::executor_protocol::CellCommandClass,
     proved: Option<String>,
+    pub(crate) learning: SuiteLearning,
+}
+
+impl BatchSuite {
+    pub fn is_representative_class_compile(&self) -> bool {
+        self.learning == SuiteLearning::Representative
+    }
 }
 
 impl ReservationPlan {
@@ -116,6 +122,7 @@ impl ReservationPlan {
                             suite,
                             class,
                             proved,
+                            learning: SuiteLearning::for_item(item, class, closure),
                         }
                     })
                     .collect()
@@ -153,10 +160,6 @@ impl ReservationPlan {
             db,
             admission,
             command_class: request.command_class,
-            batch_identities: batch_suites
-                .iter()
-                .map(|item| item.identity.clone())
-                .collect(),
             request_identity: request.command_resource_identity.clone(),
             declared_concurrency,
             resolves: (declared_concurrency.is_some()
@@ -185,7 +188,9 @@ impl ReservationPlan {
     }
 
     pub fn known_batch_identities(&self) -> impl Iterator<Item = &CommandResourceIdentity> {
-        self.batch_identities.iter().flatten()
+        self.batch_suites
+            .iter()
+            .filter_map(|item| item.identity.as_ref())
     }
 
     pub async fn process_evidence(
@@ -209,6 +214,7 @@ impl ReservationPlan {
             suite,
             class,
             proved,
+            ..
         } in &self.batch_suites
         {
             let item = resource_profiles::resolve_process_demand(
@@ -473,7 +479,7 @@ impl ReservationPlan {
         standing_units: u32,
     ) -> resource_profiles::ResolvedResourceProfile {
         let mut reservation = ResourceReservation::default();
-        let mut learned_estimates = Vec::with_capacity(self.batch_identities.len());
+        let mut learned_estimates = Vec::with_capacity(self.batch_suites.len());
         let mut rationale: Option<ReservationRationale> = None;
         let mut unreadable_memory = Vec::new();
         let mut memory_fits = Vec::with_capacity(self.batch_suites.len());
@@ -491,6 +497,7 @@ impl ReservationPlan {
             suite,
             class,
             proved,
+            ..
         } in &self.batch_suites
         {
             if self.parallel_width > 1 && identity.is_none() {

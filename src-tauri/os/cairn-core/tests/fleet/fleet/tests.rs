@@ -5571,15 +5571,17 @@ async fn capacity_policy_waits_for_current_revision_after_resize_and_reconnect()
     assert!(ack(new_generation, clear, None));
 }
 
-#[test]
-fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_checks() {
-    let env = vec![
-        ("CAIRN_RUN_ID".to_string(), "run-7".to_string()),
-        (
-            "CAIRN_WORKTREE_BRANCH".to_string(),
-            "agent/cairn-3381-builder-0".to_string(),
-        ),
-    ];
+#[tokio::test]
+async fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_checks() {
+    use cairn_core::runs::batches::process_env::placed_process_env;
+
+    let env = placed_process_env(
+        Some("run-7"),
+        Some("cairn:~"),
+        Some("agent/cairn-3381-builder-0"),
+        None,
+        None,
+    );
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(project.path().join(".cairn")).unwrap();
     std::fs::write(
@@ -5628,6 +5630,9 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
                     shell(&format!("{check}; curl https://example.com"), Vec::new()),
                     direct("bun", &["run", "test:rust", "x.rs"]),
                     shell(check, vec!["extra".to_string()]),
+                    shell("cargo clippy --workspace --all-targets", Vec::new()),
+                    direct("cargo", &["test", "--workspace"]),
+                    direct("cargo", &["clippy", "--workspace"]),
                 ],
                 tool_use_id: "tool-use".to_string(),
                 stop_on_error: true,
@@ -5667,12 +5672,27 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
             ProcessSandboxMode::Confined,
             ProcessSandboxMode::Confined,
             ProcessSandboxMode::Confined,
+            ProcessSandboxMode::Confined,
+            ProcessSandboxMode::Confined,
+            ProcessSandboxMode::Confined,
         ],
         "only the declared check leaves the batch's fence"
     );
 
-    let batch = serialize(None);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("placed-batch-env.db").await);
+    let request = provenance_request();
+    let plan = ReservationPlan::new(db.clone(), &request, Some(&batch));
+    assert!(plan.batch_suites[5].is_representative_class_compile());
+    assert!(plan.batch_suites[6].is_representative_class_compile());
+    assert!(!plan.batch_suites[7].is_representative_class_compile());
+
+    let mut batch = serialize(None);
     assert!(batch.items.iter().all(|item| item.sandbox_mode.is_none()));
+    batch.items[5]
+        .env
+        .push(("RUSTFLAGS".into(), "-C debuginfo=0".into()));
+    let plan = ReservationPlan::new(db, &request, Some(&batch));
+    assert!(!plan.batch_suites[5].is_representative_class_compile());
 }
 
 #[test]
