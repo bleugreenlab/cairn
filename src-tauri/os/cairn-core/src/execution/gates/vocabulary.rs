@@ -1795,12 +1795,14 @@ async fn gated_ref(
         .await
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod test_support {
     use super::*;
 
     #[derive(Debug)]
-    pub(crate) struct DecisionFact;
+    #[doc(hidden)]
+    pub struct DecisionFact;
 
     const DECISION_FIELDS: &[(&str, FieldKind)] = &[
         ("decision", FieldKind::Scalar),

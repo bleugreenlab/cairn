@@ -90,7 +90,8 @@ fn plain_job_event_line(event: &JobEvent, label: &str) -> String {
     }
 }
 
-struct CutEnding {
+#[doc(hidden)]
+pub struct CutEnding {
     cuts: cairn_db::job_head::CutTurns,
     has_artifact: bool,
     abandoned: bool,
@@ -99,7 +100,8 @@ struct CutEnding {
 }
 
 impl CutEnding {
-    fn sentence(&self, event: &JobEvent, label: &str) -> Option<String> {
+    #[doc(hidden)]
+    pub fn sentence(&self, event: &JobEvent, label: &str) -> Option<String> {
         use super::cut_turn::{cut_after_result, failed_on_cut, stopped_without_finishing};
         match event {
             JobEvent::Completed if self.has_artifact => Some(format!(
@@ -115,7 +117,8 @@ impl CutEnding {
     }
 
     // WHY: The watchdog's give-up notice skips a parent that already holds this cut's notice.
-    fn owes_parent(&self) -> Option<&str> {
+    #[doc(hidden)]
+    pub fn owes_parent(&self) -> Option<&str> {
         (!self.has_artifact && !self.packet_task)
             .then_some(self.parent_job_id.as_deref())
             .flatten()
@@ -137,7 +140,8 @@ fn read_cut_ending(db: Arc<LocalDb>, job_id: &str) -> Option<CutEnding> {
     .flatten()
 }
 
-async fn read_cut_ending_conn(
+#[doc(hidden)]
+pub async fn read_cut_ending_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> Result<Option<CutEnding>, DbError> {
@@ -266,11 +270,16 @@ fn tell_parent_of_cut(
     }
 }
 
-struct JobContext {
-    channel_id: String,
-    channel_type: ChannelType,
-    node_name: String,
-    uri: Option<String>,
+#[doc(hidden)]
+pub struct JobContext {
+    #[doc(hidden)]
+    pub channel_id: String,
+    #[doc(hidden)]
+    pub channel_type: ChannelType,
+    #[doc(hidden)]
+    pub node_name: String,
+    #[doc(hidden)]
+    pub uri: Option<String>,
 }
 
 fn owning_db_for_job(orch: &Orchestrator, job_id: &str) -> Option<Arc<LocalDb>> {
@@ -291,7 +300,8 @@ fn lookup_job_context(db: Arc<LocalDb>, job_id: &str) -> Option<JobContext> {
         .flatten()
 }
 
-async fn lookup_job_context_async(
+#[doc(hidden)]
+pub async fn lookup_job_context_async(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Option<JobContext>, String> {
@@ -538,160 +548,5 @@ mod tests {
         };
         assert!(told("t-cut").await.unwrap());
         assert!(!told("t-later-cut").await.unwrap());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_result_written_before_the_cut_stands() {
-        let db = migrated_db().await;
-        seed_cut_review(&db).await;
-        db.execute(
-            "INSERT INTO artifacts (id, job_id, artifact_type, output_name, data, created_at, updated_at)
-             VALUES ('a', 'job-review', 'review', 'review', '{\"approval\":\"approved\"}', 5, 5)",
-            (),
-        )
-        .await
-        .unwrap();
-        let ending = cut_ending(&db).await.unwrap();
-        assert_eq!(
-            ending.sentence(&JobEvent::Completed, "review").as_deref(),
-            Some(
-                "review finished successfully; its last turn after that was cut by the watchdog \
-                 and not continued"
-            )
-        );
-        assert_eq!(ending.owes_parent(), None);
-
-        db.execute_script(
-            "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
-                               started_at, ended_at, created_at, updated_at)
-               VALUES ('t-next', 'sess-review', 'run-review', 'job-review', 2, 'complete',
-                       'follow_up', 201, 210, 201, 210);
-             UPDATE jobs SET current_turn_id = 't-next' WHERE id = 'job-review';",
-        )
-        .await
-        .unwrap();
-        assert!(cut_ending(&db).await.is_none());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn job_context_uri_for_subtask_uses_task_form() {
-        let db = migrated_db().await;
-        let (_top, sub) = seed_node_and_subtask(&db).await;
-
-        let ctx = lookup_job_context_async(&db, &sub)
-            .await
-            .unwrap()
-            .expect("sub-task job context");
-
-        assert_eq!(ctx.node_name, "review");
-        assert_eq!(ctx.channel_id, "proj/42");
-        assert_eq!(
-            ctx.uri.as_deref(),
-            Some("cairn://p/proj/42/1/builder/task/review"),
-            "sub-task URI must nest under its parent (was the bug — it used to be cairn://p/proj/42/1/review)"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn job_context_uri_for_top_level_node_unchanged() {
-        let db = migrated_db().await;
-        let (top, _sub) = seed_node_and_subtask(&db).await;
-
-        let ctx = lookup_job_context_async(&db, &top)
-            .await
-            .unwrap()
-            .expect("top-level job context");
-
-        assert_eq!(ctx.node_name, "builder");
-        assert_eq!(
-            ctx.uri.as_deref(),
-            Some("cairn://p/proj/42/1/builder"),
-            "top-level job URI shape must not regress from the parent-join change"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn job_context_uri_round_trips_through_parse_uri() {
-        let db = migrated_db().await;
-        let (top, sub) = seed_node_and_subtask(&db).await;
-
-        let top_uri = lookup_job_context_async(&db, &top)
-            .await
-            .unwrap()
-            .and_then(|c| c.uri)
-            .expect("top-level URI");
-        assert!(
-            matches!(
-                cairn_uri::parse_uri(&top_uri),
-                Some(cairn_uri::CairnResource::Node { .. })
-            ),
-            "top-level URI should parse as Node: {top_uri}"
-        );
-
-        let sub_uri = lookup_job_context_async(&db, &sub)
-            .await
-            .unwrap()
-            .and_then(|c| c.uri)
-            .expect("sub-task URI");
-        assert!(
-            matches!(
-                cairn_uri::parse_uri(&sub_uri),
-                Some(cairn_uri::CairnResource::Task { .. })
-            ),
-            "sub-task URI should parse as Task: {sub_uri}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn thread_jobs_resolve_thread_channel_and_canonical_uris() {
-        let db = migrated_db().await;
-        let fixture = crate::test_support::seed_thread_session(&db).await;
-
-        let session = lookup_job_context_async(&db, fixture.session_job_id)
-            .await
-            .unwrap()
-            .expect("thread session context");
-        assert_eq!(session.channel_type, ChannelType::Thread);
-        assert_eq!(session.channel_id, fixture.thread_id);
-        assert_eq!(
-            session.uri.as_deref(),
-            Some("cairn://p/thread-project/design")
-        );
-
-        let task = lookup_job_context_async(&db, fixture.task_job_id)
-            .await
-            .unwrap()
-            .expect("thread task context");
-        assert_eq!(task.channel_type, ChannelType::Thread);
-        assert_eq!(task.channel_id, fixture.thread_id);
-        assert_eq!(
-            task.uri.as_deref(),
-            Some("cairn://p/thread-project/design/task/task")
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn job_context_uri_is_none_for_job_without_uri_segment() {
-        let db = migrated_db().await;
-        db.execute_script(
-            "
-            INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
-             VALUES ('proj-x', 'default', 'X', 'X', '/tmp/x', 1, 1);
-            INSERT INTO issues (id, project_id, number, title, created_at, updated_at)
-             VALUES ('issue-x', 'proj-x', 1, 't', 1, 1);
-            INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
-             VALUES ('exec-x', 'recipe-default', 'issue-x', 'proj-x', 'running', 1, 1);
-            INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, node_name, status, created_at, updated_at)
-             VALUES ('job-x', 'exec-x', 'legacy', 'issue-x', 'proj-x', 'legacy', 'complete', 1, 1);
-            ",
-        )
-        .await
-        .unwrap();
-
-        let ctx = lookup_job_context_async(&db, "job-x")
-            .await
-            .unwrap()
-            .expect("legacy job context");
-        assert_eq!(ctx.uri, None);
     }
 }

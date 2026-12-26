@@ -133,19 +133,25 @@ impl SideChannelOrigin {
 #[serde(rename_all = "camelCase")]
 pub struct SideChannelNotice {
     pub id: String,
-    pub(crate) parent_job_id: String,
-    pub(crate) child_uri: String,
-    pub(crate) content: String,
+    #[doc(hidden)]
+    pub parent_job_id: String,
+    #[doc(hidden)]
+    pub child_uri: String,
+    #[doc(hidden)]
+    pub content: String,
     #[serde(default)]
     #[doc(hidden)]
     pub origin: SideChannelOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[doc(hidden)]
     pub late_tool_result: Option<crate::orchestrator::wakes::LateToolResult>,
-    pub(crate) created_at: i64,
-    pub(crate) delivered_at: Option<i64>,
+    #[doc(hidden)]
+    pub created_at: i64,
+    #[doc(hidden)]
+    pub delivered_at: Option<i64>,
     #[serde(skip)]
-    pub(crate) replay_pending: bool,
+    #[doc(hidden)]
+    pub replay_pending: bool,
 }
 
 impl SideChannelNotice {
@@ -190,7 +196,8 @@ impl SideChannelNotice {
         }
     }
 
-    pub(crate) fn channel_type(&self) -> &'static str {
+    #[doc(hidden)]
+    pub fn channel_type(&self) -> &'static str {
         self.origin.channel_type_of()
     }
 }
@@ -264,7 +271,8 @@ fn parse_issue_notice_content(
     }
 }
 
-fn notice_from_wake(wake: crate::orchestrator::wakes::SuppressedWake) -> SideChannelNotice {
+#[doc(hidden)]
+pub fn notice_from_wake(wake: crate::orchestrator::wakes::SuppressedWake) -> SideChannelNotice {
     let rendered = wake.content.unwrap_or_default();
     let source_ref = wake.source_ref.clone();
     let child_uri = wake
@@ -736,55 +744,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn active_agent_job_ids_for_issue_returns_live_and_starting_deduped() {
-        let db = migrated_db().await;
-        seed_issue_job_run(&db, "job-live", "run-live", "live").await;
-        seed_issue_job_run(&db, "job-starting", "run-starting", "starting").await;
-        seed_issue_job_run(&db, "job-complete", "run-complete", "complete").await;
-        seed_issue_job_run(&db, "job-live", "run-live-2", "live").await;
-
-        let job_ids =
-            cairn_core_base::jobs::queries::active_agent_job_ids_for_issue(&db, "issue-1")
-                .await
-                .unwrap();
-        assert_eq!(
-            job_ids,
-            vec!["job-live".to_string(), "job-starting".to_string()]
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn record_issue_comment_side_channel_delivers_to_active_jobs() {
-        let db = migrated_db().await;
-        seed_issue_job_run(&db, "job-a", "run-a", "live").await;
-        seed_issue_job_run(&db, "job-b", "run-b", "starting").await;
-        let orch = test_orchestrator(db);
-
-        let delivered = record_issue_comment_side_channel_async(
-            &orch,
-            "issue-1",
-            "user",
-            "please consider this",
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(delivered, 2);
-
-        for job_id in ["job-a", "job-b"] {
-            let claimed = claim_pending_side_channel_for_job_async(&orch.db.local, job_id)
-                .await
-                .unwrap();
-            assert_eq!(claimed.len(), 1);
-            assert_eq!(
-                claimed[0].render(),
-                "[Side-channel] the user commented on this issue cairn://p/proj/42:\nplease consider this"
-            );
-            assert_eq!(claimed[0].channel_type(), "issue_comment");
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn record_issue_message_side_channel_delivers_and_excludes_author() {
         let db = migrated_db().await;
         seed_issue_job_run(&db, "job-a", "run-a", "live").await;
@@ -817,30 +776,6 @@ mod tests {
             "[Side-channel] an agent posted a message on this issue cairn://p/proj/42:\nmessage for siblings"
         );
         assert_eq!(claimed[0].channel_type(), "issue_message");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn issue_message_notice_round_trips_origin_and_bare_content() {
-        let db = migrated_db().await;
-        seed_parent_job(&db, "job-a").await;
-        let issue_uri = "cairn://p/proj/42";
-        let rendered = "[Side-channel] the user posted a message on this issue cairn://p/proj/42:\nmessage body";
-        let wake = crate::orchestrator::wakes::record_live_issue_message_side_channel_message(
-            &db, "job-a", issue_uri, rendered,
-        )
-        .await
-        .unwrap();
-
-        let notice = notice_from_wake(wake);
-        assert_eq!(
-            notice.origin,
-            SideChannelOrigin::IssueMessage {
-                source: "user".to_string()
-            }
-        );
-        assert_eq!(notice.content, "message body");
-        assert_eq!(notice.render(), rendered);
-        assert_eq!(notice.channel_type(), "issue_message");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -921,157 +856,6 @@ mod tests {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].render(), sentence);
         assert_eq!(pending_owed_result_count(&db, "job-a").await, 0);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn record_issue_comment_side_channel_no_active_jobs_is_noop() {
-        let db = migrated_db().await;
-        seed_issue_job_run(&db, "job-done", "run-done", "complete").await;
-        let orch = test_orchestrator(db);
-
-        let delivered = record_issue_comment_side_channel_async(
-            &orch,
-            "issue-1",
-            "user",
-            "no one is running",
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(delivered, 0);
-        let claimed = claim_pending_side_channel_for_job_async(&orch.db.local, "job-done")
-            .await
-            .unwrap();
-        assert!(claimed.is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn record_issue_comment_side_channel_excludes_authoring_job() {
-        let db = migrated_db().await;
-        seed_issue_job_run(&db, "job-a", "run-a", "live").await;
-        seed_issue_job_run(&db, "job-b", "run-b", "live").await;
-        seed_issue_job_run(&db, "job-c", "run-c", "live").await;
-        let orch = test_orchestrator(db);
-
-        let delivered = record_issue_comment_side_channel_async(
-            &orch,
-            "issue-1",
-            "agent",
-            "sibling update",
-            Some("job-b"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(delivered, 2);
-
-        assert_eq!(
-            claim_pending_side_channel_for_job_async(&orch.db.local, "job-b")
-                .await
-                .unwrap()
-                .len(),
-            0
-        );
-        for job_id in ["job-a", "job-c"] {
-            let claimed = claim_pending_side_channel_for_job_async(&orch.db.local, job_id)
-                .await
-                .unwrap();
-            assert_eq!(claimed.len(), 1);
-            assert_eq!(
-                claimed[0].render(),
-                "[Side-channel] an agent commented on this issue cairn://p/proj/42:\nsibling update"
-            );
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn issue_comment_notice_round_trips_origin_and_bare_content() {
-        let db = migrated_db().await;
-        seed_parent_job(&db, "job-a").await;
-        let issue_uri = "cairn://p/proj/42";
-        let rendered =
-            "[Side-channel] the user commented on this issue cairn://p/proj/42:\ncomment body";
-        let wake = crate::orchestrator::wakes::record_live_comment_side_channel_message(
-            &db, "job-a", issue_uri, rendered,
-        )
-        .await
-        .unwrap();
-
-        let notice = notice_from_wake(wake);
-        assert_eq!(
-            notice.origin,
-            SideChannelOrigin::IssueComment {
-                source: "user".to_string()
-            }
-        );
-        assert_eq!(notice.content, "comment body");
-        assert_eq!(notice.render(), rendered);
-        assert_eq!(notice.channel_type(), "issue_comment");
-
-        let child =
-            insert_notice_for_test(&db, "job-child", "cairn://p/proj/42/1/child", "child body")
-                .await;
-        assert_eq!(child.origin, SideChannelOrigin::UserChild);
-        assert_eq!(child.content, "child body");
-        assert_eq!(child.channel_type(), "child_side_channel");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn claim_pending_side_channel_marks_delivered_and_filters_by_parent_job() {
-        let db = migrated_db().await;
-        let first = insert_notice_for_test(&db, "parent-a", "cairn://p/p/1/1/child", "one").await;
-        let second = insert_notice_for_test(&db, "parent-a", "cairn://p/p/2/1/child", "two").await;
-        insert_notice_for_test(&db, "parent-b", "cairn://p/p/3/1/child", "three").await;
-
-        let claimed = claim_pending_side_channel_for_job_async(&db, "parent-a")
-            .await
-            .unwrap();
-        assert_eq!(claimed.len(), 2);
-        assert!(claimed.iter().all(|notice| notice.delivered_at.is_some()));
-        let ids: std::collections::HashSet<&str> =
-            claimed.iter().map(|notice| notice.id.as_str()).collect();
-        assert!(ids.contains(first.id.as_str()));
-        assert!(ids.contains(second.id.as_str()));
-
-        let again = claim_pending_side_channel_for_job_async(&db, "parent-a")
-            .await
-            .unwrap();
-        assert!(again.is_empty());
-
-        let other = claim_pending_side_channel_for_job_async(&db, "parent-b")
-            .await
-            .unwrap();
-        assert_eq!(other.len(), 1);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn peek_and_claim_agree_across_a_mixed_age_fixture() {
-        let db = migrated_db().await;
-        let now = chrono::Utc::now().timestamp();
-        let stale = insert_notice_at_for_test(
-            &db,
-            "parent-a",
-            "cairn://p/p/1/1/stale",
-            "stale",
-            now - 24 * 60 * 60 - 1,
-        )
-        .await;
-        insert_notice_at_for_test(&db, "parent-a", "cairn://p/p/1/1/older", "older", now - 60)
-            .await;
-        insert_notice_at_for_test(&db, "parent-a", "cairn://p/p/1/1/newer", "newer", now - 30)
-            .await;
-
-        let peeked = peek_pending_side_channel_for_job_async(&db, "parent-a")
-            .await
-            .unwrap();
-        let claimed = claim_pending_side_channel_for_job_async(&db, "parent-a")
-            .await
-            .unwrap();
-        assert_eq!(
-            peeked.iter().map(|notice| &notice.id).collect::<Vec<_>>(),
-            claimed.iter().map(|notice| &notice.id).collect::<Vec<_>>()
-        );
-        assert_eq!(peeked.len(), 2);
-        assert_eq!(delivered_at_for_test(&db, &stale.id).await, None);
     }
 
     #[tokio::test(flavor = "current_thread")]

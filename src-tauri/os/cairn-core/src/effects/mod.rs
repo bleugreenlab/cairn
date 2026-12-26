@@ -1,6 +1,4 @@
 pub mod checkpoint;
-#[cfg(test)]
-mod dag;
 pub mod executor;
 pub mod outbox;
 pub mod reduce;

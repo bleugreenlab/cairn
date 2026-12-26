@@ -12,7 +12,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct RecordedEvent {
-    pub(crate) id: String,
+    #[doc(hidden)]
+    pub id: String,
     pub(crate) sequence: i32,
 }
 
@@ -940,7 +941,7 @@ mod tests {
     use super::*;
     use crate::messages::queued::Delivery;
     use crate::messages::side_channel::SideChannelOrigin;
-    use crate::orchestrator::attention_push::{Boundary, Push, Wake};
+    use crate::orchestrator::attention_push::{Boundary, Wake};
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::services::EventEmitter;
@@ -1089,66 +1090,6 @@ mod tests {
         assert_eq!(delivery.session_id.as_deref(), Some("session-1"));
         let source: serde_json::Value = serde_json::from_str(&delivery.source_payload).unwrap();
         assert_eq!(source["text"], "follow up");
-    }
-
-    #[tokio::test]
-    async fn insert_side_channel_events_emits_scoped_events_change() {
-        let (orch, events) = orch_with_recorder().await;
-        seed_run(&orch.db.local, "run-1").await;
-
-        let notice = SideChannelNotice {
-            id: "notice-1".to_string(),
-            parent_job_id: "job-1".to_string(),
-            child_uri: "cairn://p/proj/42/1/child".to_string(),
-            content: "child says hi".to_string(),
-            origin: SideChannelOrigin::UserChild,
-            late_tool_result: None,
-            created_at: 1,
-            delivered_at: None,
-            replay_pending: false,
-        };
-        insert_side_channel_event(&orch, "run-1", Some("session-1"), &notice, false).await;
-
-        let marker = orch.db.local.query_opt_text(
-            "SELECT json_extract(data,'$.raw.late_tool_result') FROM events WHERE event_type='system:message'",
-            (),
-        ).await.unwrap();
-        assert!(marker.is_none());
-
-        let changes = events_changes(&events);
-        assert_eq!(changes.len(), 1);
-        assert_scoped_events_insert(&changes[0]);
-    }
-
-    #[tokio::test]
-    async fn insert_attention_push_events_emits_scoped_events_change() {
-        let (orch, events) = orch_with_recorder().await;
-        seed_run(&orch.db.local, "run-1").await;
-
-        let push = Push {
-            id: "push-1".to_string(),
-            recipient: "job-1".to_string(),
-            content_ref: "cairn://p/proj/42".to_string(),
-            wake: Wake::Passive,
-            boundary: Boundary::Event,
-            key: "k".to_string(),
-            created_at: 1,
-            delivered_event_id: None,
-            generation: 1,
-        };
-        insert_attention_push_events(
-            &orch,
-            "run-1",
-            Some("session-1"),
-            &[push],
-            &["resolved body".to_string().into()],
-            &[],
-        )
-        .await;
-
-        let changes = events_changes(&events);
-        assert_eq!(changes.len(), 1);
-        assert_scoped_events_insert(&changes[0]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1357,129 +1298,6 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn a_push_superseded_while_rendering_is_not_stamped_and_rides_the_next_drain() {
-        use crate::orchestrator::attention_push::{list_pending, push};
-        let (orch, _) = orch_with_recorder().await;
-        let db = orch.db.local.clone();
-        seed_run(&db, "run-1").await;
-        let key = "resolved:cairn://p/proj/42";
-        let (id, _) = push(
-            &db,
-            "job-1",
-            "cairn://p/proj/42?first",
-            Wake::Wake,
-            Boundary::Event,
-            key,
-        )
-        .await
-        .unwrap();
-
-        let rendered = list_pending(&db, "job-1").await.unwrap();
-        assert_eq!(rendered.len(), 1);
-        assert_eq!(rendered[0].generation, 1);
-
-        let (superseding_id, _) = push(
-            &db,
-            "job-1",
-            "cairn://p/proj/42?second",
-            Wake::Wake,
-            Boundary::Event,
-            key,
-        )
-        .await
-        .unwrap();
-        assert_eq!(superseding_id, id, "supersession keeps the coalescing row");
-
-        let carry = insert_attention_push_events(
-            &orch,
-            "run-1",
-            Some("session-1"),
-            &rendered,
-            &["the first text".to_string().into()],
-            &[],
-        )
-        .await;
-        assert_eq!(carry, PushCarry::Superseded);
-        assert_eq!(
-            push_rows(&db, key).await,
-            vec![(id.clone(), "cairn://p/proj/42?second".into(), 2, None)],
-            "generation 2 is still pending, not spent by the stale render"
-        );
-
-        let next = list_pending(&db, "job-1").await.unwrap();
-        assert_eq!(next[0].content_ref, "cairn://p/proj/42?second");
-        let PushCarry::Carried(event) = insert_attention_push_events(
-            &orch,
-            "run-1",
-            Some("session-1"),
-            &next,
-            &["the second text".to_string().into()],
-            &[],
-        )
-        .await
-        else {
-            panic!("the current generation carries");
-        };
-        assert_eq!(
-            push_rows(&db, key).await,
-            vec![(id, "cairn://p/proj/42?second".into(), 2, Some(event.id))]
-        );
-        assert!(list_pending(&db, "job-1").await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_supersession_after_the_stamp_starts_a_fresh_pending_row() {
-        use crate::orchestrator::attention_push::{list_pending, push};
-        let (orch, _) = orch_with_recorder().await;
-        let db = orch.db.local.clone();
-        seed_run(&db, "run-1").await;
-        let key = "resolved:cairn://p/proj/42";
-        let (id, _) = push(
-            &db,
-            "job-1",
-            "cairn://p/proj/42?first",
-            Wake::Wake,
-            Boundary::Event,
-            key,
-        )
-        .await
-        .unwrap();
-
-        let rendered = list_pending(&db, "job-1").await.unwrap();
-        let PushCarry::Carried(event) = insert_attention_push_events(
-            &orch,
-            "run-1",
-            Some("session-1"),
-            &rendered,
-            &["the first text".to_string().into()],
-            &[],
-        )
-        .await
-        else {
-            panic!("an unsuperseded render carries");
-        };
-
-        let (fresh, _) = push(
-            &db,
-            "job-1",
-            "cairn://p/proj/42?second",
-            Wake::Wake,
-            Boundary::Event,
-            key,
-        )
-        .await
-        .unwrap();
-        assert_ne!(fresh, id);
-        assert_eq!(
-            push_rows(&db, key).await,
-            vec![
-                (fresh, "cairn://p/proj/42?second".into(), 1, None),
-                (id, "cairn://p/proj/42?first".into(), 1, Some(event.id)),
-            ]
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_opening_boundary_keeps_the_runs_stamp_and_sorts_before_its_seed() {
         use crate::transcripts::history::{load_job_history, HistoryMode};
@@ -1613,29 +1431,5 @@ mod tests {
             assert_eq!(raw["summary"], "write outcome: applied");
             assert_eq!(raw["is_error"], false);
         }
-    }
-
-    #[tokio::test]
-    async fn insert_side_channel_events_sync_emits_scoped_events_change() {
-        let (orch, events) = orch_with_recorder().await;
-        seed_run(&orch.db.local, "run-1").await;
-
-        let notice = SideChannelNotice {
-            id: "notice-sync-1".to_string(),
-            parent_job_id: "job-1".to_string(),
-            child_uri: "cairn://p/proj/42/1/child".to_string(),
-            content: "resume-time notice".to_string(),
-            origin: SideChannelOrigin::UserChild,
-            late_tool_result: None,
-            created_at: 1,
-            delivered_at: None,
-            replay_pending: false,
-        };
-        insert_side_channel_events_sync(&orch, "run-1", Some("session-1"), None, &[notice])
-            .unwrap();
-
-        let changes = events_changes(&events);
-        assert_eq!(changes.len(), 1);
-        assert_scoped_events_insert(&changes[0]);
     }
 }

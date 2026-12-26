@@ -135,8 +135,8 @@ pub(crate) use lifecycle::{
     resume_job_from_digest_attributed, warn_native_thread_compaction, GoalReconciliation,
     JobRunnable,
 };
-#[cfg(test)]
-pub(crate) use lifecycle::{select_job_coordinate, CoordinateRequest, ParentCoordinate};
+#[cfg(any(test, feature = "test-utils"))]
+pub use lifecycle::{select_job_coordinate, CoordinateRequest, ParentCoordinate};
 pub use persistence::live_run_for_job;
 pub use persistence::load_job_conn;
 pub(crate) use slash_commands::resolve_skill_slash_command;

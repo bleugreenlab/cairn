@@ -72,7 +72,8 @@ pub(crate) const MERGE_QUEUE: Reporter = Reporter {
     urgency_reason: "Recorded notices were delivered when a queued landing needed attention.",
 };
 
-pub(crate) const ONBOARDING: Reporter = Reporter {
+#[doc(hidden)]
+pub const ONBOARDING: Reporter = Reporter {
     name: "onboarding",
     uri: cairn_domain::ONBOARDING_REPORTER_URI,
     reports: "The first-run kickoff to the workspace's general thread, once, when the operator finishes adding providers: it gives the Thread agent first-conversation context and points to cairn://skills/onboarding for guidance.",

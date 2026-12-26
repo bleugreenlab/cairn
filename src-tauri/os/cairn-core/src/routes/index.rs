@@ -79,10 +79,14 @@ impl RouteSet {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ThreadConsumer {
-    pub(crate) job_id: String,
-    pub(crate) project_id: Option<String>,
-    pub(crate) project_key: Option<String>,
+#[doc(hidden)]
+pub struct ThreadConsumer {
+    #[doc(hidden)]
+    pub job_id: String,
+    #[doc(hidden)]
+    pub project_id: Option<String>,
+    #[doc(hidden)]
+    pub project_key: Option<String>,
     pub(crate) clause_ref: String,
     pub(crate) clause: TriggerClause,
 }
@@ -174,7 +178,8 @@ impl TriggerIndex {
         Ok(set)
     }
 
-    pub(crate) async fn threads(
+    #[doc(hidden)]
+    pub async fn threads(
         &self,
         db: &cairn_core_base::storage::LocalDb,
     ) -> Result<Arc<ThreadConsumers>, String> {

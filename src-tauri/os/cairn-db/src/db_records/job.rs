@@ -312,7 +312,6 @@ mod jobs_base_commit_sql_reach {
 
     const SANCTIONED_SQL_SITES: &[&str] = &[
         "os/cairn-core/src/execution/seeding.rs",
-        "os/cairn-core/src/effects/dag/delegation.rs",
         "os/cairn-workflow/src/advancement/job_creation.rs",
         "os/cairn-workflow/src/effects/dag/delegation.rs",
         "os/cairn-core/src/execution/jobs/persistence.rs",

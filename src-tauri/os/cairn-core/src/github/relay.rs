@@ -98,7 +98,8 @@ pub(crate) fn comment_context(
     format!("Repository: {repository}\nGitHub {kind}: #{number}\nAuthor: @{author}\nURL: {url}\n\n{text}")
 }
 
-pub(crate) fn comment_fact(
+#[doc(hidden)]
+pub fn comment_fact(
     comment: &CommentTrigger,
     project: &str,
     origin: cairn_core_base::issues::authorship::IssueAuthorship,

@@ -17,26 +17,42 @@ ctor::declarative::ctor! {
     }
 }
 
+mod agent_process;
+mod approvals_client;
 mod attached_executor;
 mod backup;
+mod browser_lifecycle;
 mod buckets;
 mod build_center;
 mod common;
+mod companion_projection;
 mod config;
+mod effects;
+mod gateway;
 mod issues;
 mod messages;
 mod node_scratch;
 mod notifications;
+mod notify;
 mod pages;
 mod project_services;
 mod projects;
 #[cfg(target_os = "macos")]
 mod rebuilds;
+mod resource_notices;
 mod resource_support;
+mod responses;
 mod routes;
+mod runtime;
+mod runtime_admission;
 mod scratch;
+mod sessions;
+mod skills;
+mod startup;
+mod storage_settings;
 mod teardown;
 mod tenets;
 mod threads;
 mod upstream_contributions;
 mod vcs_maintenance;
+mod workspace;

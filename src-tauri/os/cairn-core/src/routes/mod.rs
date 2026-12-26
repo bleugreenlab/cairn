@@ -6,10 +6,12 @@ pub mod feedback;
 pub mod file_changes;
 mod graph;
 mod index;
-mod lifecycle;
+#[doc(hidden)]
+pub mod lifecycle;
 pub mod log;
 mod mentions;
-mod predicate;
+#[doc(hidden)]
+pub mod predicate;
 mod references;
 pub mod worker;
 

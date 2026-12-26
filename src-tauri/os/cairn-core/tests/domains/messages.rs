@@ -1,1 +1,9 @@
+mod cut_turn;
+mod pending;
+mod queued;
+mod replacement;
+mod replacement_effects;
 mod replacement_lifecycle_tests;
+mod side_channel;
+mod system;
+mod transcript;
