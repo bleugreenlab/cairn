@@ -14,6 +14,9 @@ pub struct PrOpened {
 }
 
 pub trait PrPort: Send + Sync {
+    // WHY: Publication and settlement may hold branch or launch locks; implementations only enqueue.
+    fn merge_inputs_changed(&self, _orch: &Orchestrator, _job_id: &str) {}
+
     fn handle_pr_node<'a>(
         &'a self,
         orch: &'a Orchestrator,

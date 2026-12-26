@@ -686,6 +686,12 @@ pub async fn pr_snapshot_for_job(
                 }
             }
             settle_landing_follow_up(orch, job_id, &snapshot).await;
+            if snapshot.observed.is_some()
+                || snapshot.cache.mergeable == MergeableState::Conflicting
+                || snapshot.heads.divergence().is_some()
+            {
+                crate::armed_merge::signal(orch, job_id);
+            }
             Ok(snapshot)
         }
         None => Err(failure
@@ -1316,10 +1322,7 @@ fn render_unbound_section(
         out.push('\n');
     }
     match cache.state {
-        PrState::Open => out.push_str(&format!(
-            "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). {MERGE_PRACTICE}\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed and retires its branch, stopping the issue's live work; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it.\n- [refresh]({uri}): patch with action:\"refresh\".",
-            uri = artifact_uri
-        )),
+        PrState::Open => out.push_str(&open_pr_actions(artifact_uri, false)),
         PrState::Unpublished => out.push_str(&format!(
             "\n## actions\n- [refresh]({uri}): patch with action:\"refresh\" to re-check GitHub and bind the pull request if one now exists.\n- [close]({uri}): patch with action:\"close\" to abandon this change: it resolves the issue as closed, stopping its live work, and retires its branch, which is then the only copy of its commits; continuing takes a successor issue.",
             uri = artifact_uri
@@ -1679,11 +1682,11 @@ pub async fn render_live_pr_section(
     Some(out)
 }
 
-const MERGE_PRACTICE: &str = "An agent merges a head only once each branch lane that applies to the change has a verdict on it (tenet 1586): wait with run({commands:[{waitFor:{kind:\"checks\",ref:\"<node>/checks\",on:\"settled\"}}]}) first; a fix for a main red may merge on targeted evidence its merge note names.";
+const MERGE_PRACTICE: &str = "Agents should use merge_when_ready to wait for all applicable checks and canonical review on the submitted head. A fix for a main red may merge on targeted evidence its merge note names.";
 
 fn open_pr_actions(uri: &str, offer_publish: bool) -> String {
     let mut actions = format!(
-        "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). {MERGE_PRACTICE} e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"merge\",method:\"squash\"}}}}]}})\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed (stopping its live work) and retires its branch; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"close\"}}}}]}})\n- [refresh]({uri}): patch with action:\"refresh\" to re-fetch live PR state. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"refresh\"}}}}]}})"
+        "\n## actions\n- [merge_when_ready]({uri}): patch with action:\"merge_when_ready\" to arm the submitted head until its applicable checks pass and canonical review approves. Optional method defaults to squash; optional precondition:\"pinBump\" requires a verified upstream tool-pin bump. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"merge_when_ready\"}}}}]}})\n- [cancel_merge]({uri}): patch with action:\"cancel_merge\" to disarm a waiting merge. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"cancel_merge\"}}}}]}})\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). {MERGE_PRACTICE} e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"merge\",method:\"squash\"}}}}]}})\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed (stopping its live work) and retires its branch; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"close\"}}}}]}})\n- [refresh]({uri}): patch with action:\"refresh\" to re-fetch live PR state. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"refresh\"}}}}]}})"
     );
     if offer_publish {
         actions.push_str(&format!(

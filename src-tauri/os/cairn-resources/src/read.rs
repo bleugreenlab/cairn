@@ -3358,6 +3358,9 @@ async fn render_resource_body(
                 })
                 .await?;
                 overview.push_str(
+                    &crate::issue::armed_merge_section(orch, db, &project, number).await,
+                );
+                overview.push_str(
                     &super::vcs::branch_summaries(
                         orch,
                         db,
@@ -7361,7 +7364,7 @@ mod transcript_grep_tests {
     const COMMAND_TOKEN: &str = "force-with-lease";
     const RESULT_TOKEN: &str = "10992";
 
-    async fn orch() -> Orchestrator {
+    async fn orch(with_prior_launch: bool) -> Orchestrator {
         let local = LocalDb::open_migrated_for_test(
             tempfile::tempdir()
                 .unwrap()
@@ -7376,6 +7379,16 @@ mod transcript_grep_tests {
             "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i','p',2,'T','active',1,1)",
             "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('e','recipe','i','p','running',1,1)",
             "INSERT INTO jobs (id, execution_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('j','e','i','p','running','builder','Builder',1,1)",
+        ] {
+            local.execute(sql, ()).await.unwrap();
+        }
+        if with_prior_launch {
+            local.execute(
+                "INSERT INTO runs (id, job_id, issue_id, session_id, created_at, updated_at) VALUES ('run-0','j','i','sess',0,0)",
+                (),
+            ).await.unwrap();
+        }
+        for sql in [
             "INSERT INTO runs (id, job_id, issue_id, session_id, created_at, updated_at) VALUES ('run','j','i','sess',1,1)",
             "INSERT INTO turns (id, session_id, run_id, sequence, created_at, updated_at) VALUES ('turn-1','sess','run',1,1,1)",
         ] {
@@ -7439,7 +7452,7 @@ mod transcript_grep_tests {
 
     #[tokio::test]
     async fn grep_on_a_transcript_finds_what_a_call_ran_and_received_under_its_row() {
-        let orch = orch().await;
+        let orch = orch(false).await;
         let request = request();
 
         let digest = produce_cairn_resource(&orch, &request, &format!("{NODE}/chat")).await;
@@ -7523,7 +7536,7 @@ mod transcript_grep_tests {
 
     #[tokio::test]
     async fn a_transcript_grep_counts_every_match_and_never_reports_a_failure_as_zero() {
-        let orch = orch().await;
+        let orch = orch(false).await;
         let request = request();
 
         let capped = produce_cairn_resource(
@@ -7547,15 +7560,7 @@ mod transcript_grep_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turnless_launch_error_renders_in_sequence_position() {
         const CAUSE: &str = "Failed to start Claude: spawn refused by fixture";
-        let orch = orch().await;
-        orch.db
-            .local
-            .execute(
-                "INSERT INTO runs (id, job_id, issue_id, session_id, created_at, updated_at) VALUES ('run-0','j','i','sess',0,0)",
-                (),
-            )
-            .await
-            .unwrap();
+        let orch = orch(true).await;
         let writer = orch.clone();
         tokio::task::spawn_blocking(move || {
             cairn_core::internal::orchestrator::session::insert_error_event(
@@ -7567,14 +7572,6 @@ mod transcript_grep_tests {
         })
         .await
         .unwrap();
-        orch.db
-            .local
-            .execute(
-                "UPDATE events SET created_at=0, timestamp=0 WHERE run_id='run-0'",
-                (),
-            )
-            .await
-            .unwrap();
         assert_eq!(
             orch.db
                 .local
@@ -7612,7 +7609,7 @@ mod transcript_grep_tests {
     async fn a_warm_runs_admission_failure_is_not_stamped_onto_its_completed_turn() {
         const CAUSE: &str =
             "Codex native goal turn p2 could not enter Cairn's turn lifecycle: fixture refusal";
-        let orch = orch().await;
+        let orch = orch(false).await;
         orch.db
             .local
             .execute("UPDATE turns SET state='complete' WHERE id='turn-1'", ())

@@ -2261,22 +2261,21 @@ mod tests {
         assert_eq!(&runs[..3], ["run"; 3]);
         assert_eq!(&runs[3..13], ["run-c"; 10]);
         assert_eq!(&runs[13..], ["run-a"; 2]);
-        assert!(rows[0].data.contains("ALPHA"));
-        assert!(!rows[0]
+        assert!(rows[0].data.contains("from the archive"));
+        assert!(rows[1].data.contains("ALPHA"));
+        assert!(!rows[1]
             .data
             .contains(cairn_core_base::storage::events::reconstruct::STUB_PREFIX));
-        assert!(rows[1].data.contains("from the archive"));
         assert!(!rows[2].data.contains("sk-paged-secret"));
         let run_c: Vec<String> = rows[3..13].iter().map(|row| row.data.clone()).collect();
-        let expected: Vec<String> = [8, 9, 6, 7, 4, 5, 2, 3, 0, 1]
-            .iter()
+        let expected: Vec<String> = (0..10)
             .map(|index| format!("{{\"content\":\"run-c event {index}\"}}"))
             .collect();
         assert_eq!(run_c, expected);
     }
 
     #[tokio::test]
-    async fn tool_name_stops_at_first_chronological_matching_page() {
+    async fn tool_name_stops_at_first_matching_page_in_run_sequence() {
         use cairn_core_base::storage::history_pack::testing::{
             evict_all, publish_for_test, seed_fixture_execution,
         };
@@ -2301,7 +2300,7 @@ mod tests {
             }
             let before = (db.read_statement_count(), db.read_checkout_count());
             let found = resolve_tool_name(&mut HistoryReader::new(&db), "run-1", "needle").await;
-            assert_eq!(found.as_deref(), Some("tool-1199"));
+            assert_eq!(found.as_deref(), Some("tool-0"));
             assert_eq!(
                 (
                     db.read_statement_count() - before.0,
@@ -2326,7 +2325,7 @@ mod tests {
             resolve_tool_name(&mut HistoryReader::new(&db), "run-1", "needle")
                 .await
                 .as_deref(),
-            Some("tool-1199")
+            Some("tool-0")
         );
     }
 

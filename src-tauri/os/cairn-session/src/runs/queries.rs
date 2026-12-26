@@ -7,7 +7,7 @@ use crate::transcripts::stream_store::{
 };
 use cairn_db::error::CairnError;
 use cairn_db::storage::events::history::{
-    sort_chat_order, BodyProjection, EventFilter, HistoryError, HistoryReader,
+    statements::JOB_RUN_ORDINALS, BodyProjection, EventFilter, HistoryError, HistoryReader,
 };
 use cairn_db::storage::message_replacements::{
     derived_item_id, effects_notice_event, effects_notice_id, installed_history,
@@ -153,12 +153,18 @@ async fn read_job_transcript_window(
     job_id: &str,
     window: TranscriptWindow,
 ) -> Result<JobTranscriptWindow, CairnError> {
-    let echoed_cursor = match window {
-        TranscriptWindow::After { rowid } => Some(rowid),
-        _ => None,
+    let mut reader = HistoryReader::new(db);
+    // WHY: Capture the arrival ceiling before membership, so a newly inserted run cannot
+    // contribute a row below the ceiling but be absent from this read's run list.
+    let mut run_watermarks = if matches!(window, TranscriptWindow::Before { .. }) {
+        HashMap::new()
+    } else {
+        reader
+            .hot_job_run_watermarks(job_id)
+            .await
+            .map_err(history_error)?
     };
     let job_runs = load_job_run_ordinals(db, job_id).await?;
-    let mut reader = HistoryReader::new(db);
     let (history, history_notice) =
         match resolve_active_history(db, &mut reader, job_id, &job_runs).await? {
             Ok(history) => (history, None),
@@ -167,45 +173,35 @@ async fn read_job_transcript_window(
                 Some(HISTORY_FALLBACK_NOTICE.to_string()),
             ),
         };
-    let Some(session_id) = resolve_job_transcript_session(db, job_id.to_string()).await? else {
-        return Ok(JobTranscriptWindow {
-            events: Vec::new(),
-            run_ordinals: std::collections::HashMap::new(),
-            last_rowid: echoed_cursor,
-            older: None,
-            streaming: None,
-            history_revision: history.revision,
-            logical_positions: std::collections::HashMap::new(),
-            history_notice,
-            rollovers: Vec::new(),
-        });
-    };
+    let runs: Vec<_> = job_runs
+        .iter()
+        .map(|run| (run.id.as_str(), run.ordinal))
+        .collect();
+    let run_ids: Vec<_> = job_runs.iter().map(|run| run.id.clone()).collect();
+    reader.prime_runs(&run_ids).await.map_err(history_error)?;
+    if !matches!(window, TranscriptWindow::Before { .. }) {
+        reader
+            .overlay_packed_run_watermarks(&run_ids, &mut run_watermarks)
+            .await
+            .map_err(history_error)?;
+    }
+    let watermark = run_watermarks.values().copied().max();
 
     let (page, last_rowid, older, read_stream) = match window {
         TranscriptWindow::Tail { limit } => {
-            let lineage = load_session_lineage_ids(db, &session_id).await?;
-            let runs = lineage_runs(&job_runs, &lineage);
-            prime_transcript_sources(&mut reader, &lineage, &runs).await?;
-            let last_rowid = max_event_rowid_for_lineage(&mut reader, &lineage).await?;
             let (page, older) =
                 load_transcript_page(&mut reader, &runs, None, limit, &history).await?;
-            (page, last_rowid, older, true)
+            (page, watermark, older, true)
         }
         TranscriptWindow::Before { position, limit } => {
-            let lineage = load_session_lineage_ids(db, &session_id).await?;
-            let runs = lineage_runs(&job_runs, &lineage);
-            prime_transcript_sources(&mut reader, &lineage, &runs).await?;
             let (page, older) =
                 load_transcript_page(&mut reader, &runs, Some(position), limit, &history).await?;
             (page, None, older, false)
         }
         TranscriptWindow::After { rowid } => {
-            let sessions = [session_id.clone()];
-            let runs = lineage_runs(&job_runs, &sessions);
-            prime_transcript_sources(&mut reader, &sessions, &runs).await?;
-            let (events, last_rowid) =
-                load_session_events_after(&mut reader, &session_id, rowid).await?;
-            (history.project_delta(events), last_rowid, None, true)
+            let last_rowid = watermark.map_or(rowid, |watermark| watermark.max(rowid));
+            let events = load_job_events_after(&mut reader, &run_watermarks, rowid).await?;
+            (history.project_delta(events), Some(last_rowid), None, true)
         }
     };
 
@@ -219,7 +215,12 @@ async fn read_job_transcript_window(
     }
     apply_lean_read_projection(db, &mut reader, &mut events).await?;
     let streaming = if read_stream {
-        active_stream_event_for_session(db, &session_id).await?
+        match resolve_job_transcript_session(db, job_id.to_string()).await? {
+            Some(session_id) => active_stream_event_for_session(db, &session_id)
+                .await?
+                .filter(|event| run_ids.contains(&event.run_id)),
+            None => None,
+        }
     } else {
         None
     };
@@ -627,52 +628,18 @@ pub async fn active_stream_event_for_session(
 
 struct JobRun {
     id: String,
-    session_id: Option<String>,
     ordinal: i64,
 }
 
-// WHY: This query and address_lookup::RUN_BY_SEQ must read the same run_seq column,
-// or a chat/{runSeq} URI and the position it reports could disagree.
-const JOB_RUN_ORDINALS_SQL: &str = "SELECT id, session_id, run_seq
-     FROM runs
-     WHERE job_id = ?1 AND run_seq IS NOT NULL
-     ORDER BY run_seq ASC";
-
 async fn load_job_run_ordinals(db: &LocalDb, job_id: &str) -> Result<Vec<JobRun>, CairnError> {
-    db.query_all(JOB_RUN_ORDINALS_SQL, params![job_id], |row| {
+    db.query_all(JOB_RUN_ORDINALS, params![job_id], |row| {
         Ok(JobRun {
             id: row.text(0)?,
-            session_id: row.opt_text(1)?,
-            ordinal: row.i64(2)?,
+            ordinal: row.i64(1)?,
         })
     })
     .await
     .map_err(CairnError::from)
-}
-
-fn lineage_runs<'a>(job_runs: &'a [JobRun], lineage: &[String]) -> Vec<(&'a str, i64)> {
-    let lineage: HashSet<&str> = lineage.iter().map(String::as_str).collect();
-    job_runs
-        .iter()
-        .filter(|run| {
-            run.session_id
-                .as_deref()
-                .is_some_and(|session| lineage.contains(session))
-        })
-        .map(|run| (run.id.as_str(), run.ordinal))
-        .collect()
-}
-
-async fn prime_transcript_sources(
-    reader: &mut HistoryReader<'_>,
-    sessions: &[String],
-    runs: &[(&str, i64)],
-) -> Result<(), CairnError> {
-    let run_ids: Vec<String> = runs.iter().map(|(id, _)| (*id).to_string()).collect();
-    reader
-        .prime_sessions_and_runs(sessions, &run_ids)
-        .await
-        .map_err(history_error)
 }
 
 async fn load_transcript_page(
@@ -870,7 +837,7 @@ async fn resolve_job_transcript_session(
         "SELECT session_id
          FROM runs
          WHERE job_id = ?1 AND session_id IS NOT NULL
-         ORDER BY created_at DESC, rowid DESC
+         ORDER BY run_seq DESC
          LIMIT 1",
         params![job_id.as_str()],
         |row| row.opt_text(0),
@@ -1088,6 +1055,64 @@ pub struct SkylineEdge {
 pub struct SkylineEvents {
     pub events: Vec<Event>,
     pub edge: Option<SkylineEdge>,
+}
+
+pub async fn active_stream_event_for_job_skyline(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<Option<Event>, CairnError> {
+    let Some(session) = resolve_job_transcript_session(db, job_id.to_string()).await? else {
+        return Ok(None);
+    };
+    let Some(event) = active_stream_event_for_session(db, &session).await? else {
+        return Ok(None);
+    };
+    let owned = db
+        .query_opt(
+            "SELECT 1 FROM runs WHERE id = ?1 AND job_id = ?2",
+            params![event.run_id.as_str(), job_id],
+            |row| row.i64(0),
+        )
+        .await
+        .map_err(CairnError::from)?
+        .is_some();
+    Ok(owned.then_some(event))
+}
+
+const JOB_SKYLINE_RUNS_SQL: &str = "SELECT id, run_seq FROM runs
+    WHERE job_id = ?1 AND run_seq >= ?2 ORDER BY run_seq";
+
+pub async fn list_job_skyline_events(
+    db: &LocalDb,
+    job_id: &str,
+    after: Option<(i64, i64)>,
+) -> Result<(Vec<Event>, Option<(i64, i64)>), CairnError> {
+    let floor = after.map_or(i64::MIN, |(run_seq, _)| run_seq);
+    let runs = db
+        .query_all(JOB_SKYLINE_RUNS_SQL, params![job_id, floor], |row| {
+            Ok((row.text(0)?, row.i64(1)?))
+        })
+        .await
+        .map_err(CairnError::from)?;
+    let mut reader = HistoryReader::new(db);
+    let ids: Vec<String> = runs.iter().map(|(id, _)| id.clone()).collect();
+    reader.prime_runs(&ids).await.map_err(history_error)?;
+    let mut events = Vec::new();
+    let mut last = after;
+    for (run_id, run_seq) in runs {
+        let sequence = after
+            .filter(|(edge_run, _)| *edge_run == run_seq)
+            .map_or(i64::MIN, |(_, sequence)| sequence);
+        for row in reader
+            .run_events_after_sequence(&run_id, sequence)
+            .await
+            .map_err(history_error)?
+        {
+            last = Some((run_seq, i64::from(row.event.sequence)));
+            events.push(row.event);
+        }
+    }
+    Ok((events, last))
 }
 
 pub fn list_skyline_events_after_count(
@@ -1422,22 +1447,6 @@ async fn load_events_for_session(
     load_events_for_lineage(db, &lineage).await
 }
 
-async fn max_event_rowid_for_lineage(
-    reader: &mut HistoryReader<'_>,
-    lineage: &[String],
-) -> Result<Option<i64>, CairnError> {
-    for session_id in lineage.iter().rev() {
-        let newest = reader
-            .session_max_rowid(session_id)
-            .await
-            .map_err(history_error)?;
-        if newest.is_some() {
-            return Ok(newest);
-        }
-    }
-    Ok(None)
-}
-
 fn text_in_list(values: &[String]) -> (String, Vec<Value>) {
     let placeholders = vec!["?"; values.len()].join(", ");
     let params = values
@@ -1667,13 +1676,11 @@ async fn load_lineage_events_after_edge(
 }
 
 async fn load_events_for_turn(db: &LocalDb, turn_id: String) -> Result<Vec<Event>, CairnError> {
-    let mut rows = HistoryReader::new(db)
+    Ok(HistoryReader::new(db)
         .turn_events(&turn_id)
         .await
         .map_err(history_error)?
-        .rows;
-    sort_chat_order(&mut rows);
-    Ok(rows.into_iter().map(|row| row.event).collect())
+        .into_events())
 }
 
 pub fn load_event_by_id(
@@ -1897,22 +1904,30 @@ fn strip_read_body(data: &str) -> String {
     }
 }
 
-async fn load_session_events_after(
+async fn load_job_events_after(
     reader: &mut HistoryReader<'_>,
-    session_id: &str,
+    run_watermarks: &HashMap<String, i64>,
     cursor: i64,
-) -> Result<(Vec<Event>, Option<i64>), CairnError> {
-    let page = reader
-        .session_events_after(
-            session_id,
-            None,
-            cursor,
-            EventFilter::projecting(list_bodies()),
-        )
-        .await
-        .map_err(history_error)?;
-    let last_rowid = page.last_rowid.or(Some(cursor));
-    Ok((page.into_events(), last_rowid))
+) -> Result<Vec<Event>, CairnError> {
+    let mut rows = Vec::new();
+    for (run_id, &through) in run_watermarks
+        .iter()
+        .filter(|(_, through)| **through > cursor)
+    {
+        rows.extend(
+            reader
+                .run_arrivals(
+                    run_id,
+                    cursor,
+                    through,
+                    EventFilter::projecting(list_bodies()),
+                )
+                .await
+                .map_err(history_error)?,
+        );
+    }
+    rows.sort_unstable_by_key(|row| row.rowid);
+    Ok(rows.into_iter().map(|row| row.event).collect())
 }
 
 fn message_streams_for_turn(
@@ -3246,9 +3261,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_delta_followup_succeeds_with_archival_columns() {
+    async fn transcript_delta_followup_succeeds_with_archival_columns() {
         let db = cairn_db::storage::migrated_test_db("session-delta-followup.db").await;
-        seed_run(&db, "sess-1").await;
+        seed_job_run(&db, "sess-1").await;
         insert_event(
             &db,
             "event-1",
@@ -3258,11 +3273,10 @@ mod tests {
             assistant_event(Some("first"), None, None),
         )
         .await;
-        let cursor =
-            max_event_rowid_for_lineage(&mut HistoryReader::new(&db), &["sess-1".to_string()])
-                .await
-                .unwrap()
-                .expect("the lineage has a newest event");
+        let cursor = page(&db, TranscriptWindow::Tail { limit: 1 })
+            .await
+            .last_rowid
+            .unwrap();
 
         insert_event(
             &db,
@@ -3274,13 +3288,45 @@ mod tests {
         )
         .await;
 
-        let (delta, next) =
-            load_session_events_after(&mut HistoryReader::new(&db), "sess-1", cursor)
-                .await
-                .expect("delta query must not error on archival columns");
-        assert_eq!(delta.len(), 1, "delta returns only the new event");
-        assert_eq!(delta[0].id, "event-2");
-        assert!(next.unwrap() > cursor, "cursor advances past the new event");
+        let baseline = db.statement_count();
+        let delta = page(&db, TranscriptWindow::After { rowid: cursor }).await;
+        let baseline_cost = db.statement_count() - baseline;
+        assert_eq!(window_ids(&delta), ["event-2"]);
+        assert!(delta.last_rowid.unwrap() > cursor);
+
+        db.execute_script(
+            "WITH RECURSIVE series(n) AS (
+                 SELECT 1 UNION ALL SELECT n + 1 FROM series WHERE n < 64
+             )
+             INSERT INTO runs(id, job_id, status, created_at, updated_at)
+             SELECT 'quiet-' || n, 'job-1', 'exited', 1, 1 FROM series;
+             INSERT INTO events(id, run_id, sequence, timestamp, event_type, data, created_at)
+             SELECT 'event-' || id, id, 0, 1, 'assistant', '{}', 1
+             FROM runs WHERE job_id = 'job-1' AND id LIKE 'quiet-%';",
+        )
+        .await
+        .unwrap();
+        let cursor = page(&db, TranscriptWindow::Tail { limit: 1 })
+            .await
+            .last_rowid
+            .unwrap();
+        insert_event(
+            &db,
+            "event-3",
+            "sess-1",
+            3,
+            None,
+            assistant_event(Some("new"), None, None),
+        )
+        .await;
+        let before = db.statement_count();
+        let delta = page(&db, TranscriptWindow::After { rowid: cursor }).await;
+        assert_eq!(window_ids(&delta), ["event-3"]);
+        assert_eq!(
+            db.statement_count() - before,
+            baseline_cost,
+            "quiet runs must not add event reads"
+        );
     }
 
     #[tokio::test]
@@ -3739,10 +3785,7 @@ mod tests {
         let full = load_job_history(&db, "job-1", HistoryMode::Active)
             .await
             .unwrap();
-        let mut full_ids: Vec<_> = full.into_iter().map(|event| event.id).collect();
-        assert_eq!(full_ids, ["seed", "correction", "boundary"]);
-        pane_ids.sort_unstable();
-        full_ids.sort_unstable();
+        let full_ids: Vec<_> = full.into_iter().map(|event| event.id).collect();
         assert_eq!(pane_ids, full_ids);
     }
 
@@ -3872,7 +3915,7 @@ mod tests {
 
         let delta = page(&db, TranscriptWindow::After { rowid: 0 }).await;
         assert_eq!(delta.history_revision, 1);
-        assert_eq!(window_ids(&delta), vec!["C", "C-ans"]);
+        assert_eq!(window_ids(&delta), vec!["A", "C", "C-ans"]);
         assert_eq!(delta.logical_positions["C"], slot(2));
     }
 
@@ -3925,7 +3968,7 @@ mod tests {
 
             let delta = page(&db, TranscriptWindow::After { rowid: 0 }).await;
             assert_eq!(delta.history_revision, 1, "{case}");
-            assert_eq!(window_ids(&delta), vec!["C", "C-ans"], "{case}");
+            assert_eq!(window_ids(&delta), physical, "{case}");
 
             for (event, expected) in [("A", position(1, 1)), ("B", position(1, 3))] {
                 assert_eq!(
@@ -4233,6 +4276,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn job_skyline_seeks_by_ordinal_and_ignores_session_membership() {
+        let db = cairn_db::storage::migrated_test_db("job-skyline-edge").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','proj','/nonexistent',1,1);
+             INSERT INTO jobs(id,project_id,status,created_at,updated_at)
+               VALUES('parent','p','complete',1,1),('child','p','complete',2,2);
+             INSERT INTO sessions(id,chat_id,backend,status,sequence,created_at,updated_at)
+               VALUES('parent-session','parent-chat','claude','closed',1,1,1);
+             INSERT INTO sessions(id,chat_id,backend,status,sequence,created_at,updated_at,parent_session_id)
+               VALUES('child-session','child-chat','claude','open',1,2,2,'parent-session');
+             INSERT INTO runs(id,job_id,session_id,status,created_at,updated_at)
+               VALUES('parent-run','parent','parent-session','exited',1,1),
+                     ('missing-run','child','missing','exited',30,1),
+                     ('null-run','child',NULL,'exited',20,1),
+                     ('current-run','child','child-session','exited',10,1);
+             INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,created_at)
+               VALUES('parent-event','parent-run',0,1,'assistant','{}',1),
+                     ('missing-event','missing-run',0,30,'assistant','{}',30),
+                     ('null-event','null-run',0,20,'system:error','{}',20),
+                     ('later','current-run',2,10,'assistant','{}',10),
+                     ('finalized-late','current-run',1,11,'assistant','{}',11);",
+        )
+        .await
+        .unwrap();
+
+        let (full, edge) = list_job_skyline_events(&db, "child", None).await.unwrap();
+        let ids: Vec<_> = full.iter().map(|event| event.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["missing-event", "null-event", "finalized-late", "later"]
+        );
+        assert_eq!(edge, Some((3, 2)));
+
+        let (tail, tail_edge) = list_job_skyline_events(&db, "child", Some((3, 1)))
+            .await
+            .unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].id, "later");
+        assert_eq!(tail_edge, edge);
+
+        let plan = cairn_db::storage::query_plan(
+            &db,
+            JOB_SKYLINE_RUNS_SQL,
+            vec![Value::Text("child".to_string()), Value::Integer(3)],
+        )
+        .await;
+        assert!(
+            plan.contains("SEARCH runs USING INDEX idx_runs_job_id"),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    #[tokio::test]
     async fn skyline_tail_after_an_edge_reads_only_what_follows_it() {
         use cairn_db::storage::events::history::statements;
         let db = cairn_db::storage::migrated_test_db("skyline-edge").await;
@@ -4343,9 +4442,174 @@ mod tests {
 
     #[tokio::test]
     async fn every_app_read_is_the_same_through_a_pack() {
+        use crate::agent_process::stream::TokenCounts;
+        use crate::transcripts::stream_store::{finalize_stream, open_stream};
         use cairn_db::storage::history_pack::testing::{evict_all, publish_for_test, read_both};
         let (db, events) = parity_db("app-parity").await;
+        db.execute(
+            "UPDATE events SET turn_id = 'turn-2' WHERE id = ?1",
+            (events.read_result.clone(),),
+        )
+        .await
+        .unwrap();
+        let stream = open_stream(
+            db.clone(),
+            "run-2",
+            Some("sess-2"),
+            Some("turn-2"),
+            "claude",
+        )
+        .unwrap();
+        let reserved = i64::from(stream.stream.sequence);
+        insert_row(
+            &db,
+            "same-second",
+            "run-2",
+            "sess-2",
+            reserved + 1,
+            &message("user", "steer"),
+        )
+        .await;
+        insert_row(
+            &db,
+            "clock-inverted",
+            "run-2",
+            "sess-2",
+            reserved + 2,
+            &message("user", "later"),
+        )
+        .await;
+        let created_at = i64::from(stream.stream.created_at);
+        db.execute(
+            "UPDATE events SET created_at = ?1 WHERE id = 'same-second'",
+            (created_at,),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE events SET created_at = ?1 WHERE id = 'clock-inverted'",
+            (created_at - 1,),
+        )
+        .await
+        .unwrap();
+        db.execute_script(
+            "INSERT INTO runs(id,project_id,job_id,status,session_id,created_at,updated_at)
+             VALUES ('missing-session','p','job-1','exited','gone',1,1),
+                    ('no-session','p','job-1','crashed',NULL,1,1);
+             INSERT INTO jobs(id,execution_id,project_id,status,current_session_id,created_at,updated_at)
+             VALUES ('child','exec-1','p','complete','fork',3,3);
+             INSERT INTO sessions(id,job_id,parent_session_id,status,created_at,updated_at)
+             VALUES ('fork','child','sess-2','active',3,3);
+             INSERT INTO runs(id,project_id,job_id,status,session_id,created_at,updated_at)
+             VALUES ('child-run','p','child','exited','fork',3,3);",
+        ).await.unwrap();
+        insert_row(
+            &db,
+            "missing-session-event",
+            "missing-session",
+            "gone",
+            1,
+            &message("user", "older session"),
+        )
+        .await;
+        insert_row(
+            &db,
+            "child-event",
+            "child-run",
+            "fork",
+            1,
+            &message("user", "child only"),
+        )
+        .await;
+        let live = page(&db, TranscriptWindow::Tail { limit: 500 }).await;
+        assert_eq!(live.streaming.unwrap().id, stream.stream_id());
+        let cursor = live.last_rowid.unwrap();
+        let finished = finalize_stream(
+            db.clone(),
+            db.clone(),
+            stream.stream_id(),
+            stream.version(),
+            Some(assistant_event(Some("streamed"), None, None)),
+            TokenCounts::default(),
+        )
+        .unwrap();
+        db.execute_script(
+            "INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,created_at)
+             VALUES ('no-session-error','no-session',1,1,'system:error','{}',1);",
+        )
+        .await
+        .unwrap();
+        let delta = page(&db, TranscriptWindow::After { rowid: cursor }).await;
+        assert_eq!(
+            window_ids(&delta),
+            [finished.event_id.as_str(), "no-session-error"]
+        );
+        assert!(delta.streaming.is_none());
+        assert!(page(
+            &db,
+            TranscriptWindow::After {
+                rowid: delta.last_rowid.unwrap()
+            }
+        )
+        .await
+        .events
+        .is_empty());
         publish_for_test(&db, "exec-1").await;
+        let (hot_order, packed_order) = read_both(&db, || async {
+            use cairn_db::storage::events::job_history::{load_job_history, HistoryMode};
+            let full = load_job_history(&db, "job-1", HistoryMode::Active)
+                .await
+                .unwrap();
+            let ids: Vec<_> = full.into_iter().map(|event| event.id).collect();
+            let turn = load_events_for_turn(&db, "turn-2".to_string())
+                .await
+                .unwrap();
+            assert_eq!(turn[0].id, events.read_result);
+            assert_eq!(turn[1].id, events.second_run);
+            let mut window = page(&db, TranscriptWindow::Tail { limit: 2 }).await;
+            let mut pages = Vec::new();
+            loop {
+                pages.push(
+                    window
+                        .events
+                        .into_iter()
+                        .map(|event| event.id)
+                        .collect::<Vec<_>>(),
+                );
+                let Some(position) = window.older else { break };
+                window = page(&db, TranscriptWindow::Before { position, limit: 2 }).await;
+            }
+            assert_eq!(ids, pages.into_iter().rev().flatten().collect::<Vec<_>>());
+            assert!(ids
+                .windows(3)
+                .any(|rows| rows == [finished.event_id.as_str(), "same-second", "clock-inverted"]));
+            assert_eq!(
+                &ids[ids.len() - 2..],
+                ["missing-session-event", "no-session-error"]
+            );
+            assert_eq!(
+                locate_job_event(&db, "job-1", "no-session-error")
+                    .await
+                    .unwrap(),
+                Some(position(4, 1))
+            );
+            assert!(locate_job_event(&db, "job-1", "child-event")
+                .await
+                .unwrap()
+                .is_none());
+            assert!(locate_job_event(&db, "child", "clock-inverted")
+                .await
+                .unwrap()
+                .is_none());
+            let child =
+                list_job_transcript_window(&db, "child", TranscriptWindow::Tail { limit: 500 })
+                    .await
+                    .unwrap();
+            assert_eq!(window_ids(&child), ["child-event"]);
+            ids
+        })
+        .await;
+        assert_eq!(hot_order, packed_order);
 
         let (hot, forced) = read_both(&db, || every_app_read(&db)).await;
         assert_eq!(hot, forced);
@@ -4511,21 +4775,21 @@ mod tests {
         );
         let delta_plan = explain(
             &db,
-            &statements::session_page(&EventFilter::projecting(list_bodies()), false),
-            vec![text("session-1"), Value::Integer(1000), Value::Integer(-1)],
+            &statements::run_arrivals(&EventFilter::projecting(list_bodies())),
+            vec![text("run-1"), Value::Integer(1000)],
         )
         .await;
         assert!(
             delta_plan
                 .iter()
-                .any(|step| step.contains("idx_events_session_id"))
+                .any(|step| step.contains("idx_events_run_id"))
                 && !delta_plan
                     .iter()
                     .any(|step| step.contains("SCAN") || cairn_db::storage::plan_has_sort(step)),
-            "delta must seek its session and rowid cursor: {delta_plan:?}"
+            "delta must seek its run and rowid cursor: {delta_plan:?}"
         );
 
-        let runs_plan = explain(&db, JOB_RUN_ORDINALS_SQL, vec![text("job-1")]).await;
+        let runs_plan = explain(&db, JOB_RUN_ORDINALS, vec![text("job-1")]).await;
         assert!(
             runs_plan
                 .iter()

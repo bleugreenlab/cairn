@@ -333,6 +333,7 @@ pub(crate) async fn request_revision_conn(
 
 pub(crate) fn notify_revision(orch: &crate::orchestrator::Orchestrator, reviewer: Option<String>) {
     if let Some(reviewer) = reviewer {
+        orch.pr().merge_inputs_changed(orch, &reviewer);
         orch.notifier.emit_change("messages");
         orch.notifier.emit_change("attention_pushes");
         let orch = orch.clone();

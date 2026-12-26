@@ -249,3 +249,48 @@ pub async fn deliver_direct(orch: &Orchestrator, request: DeliveryRequest<'_>) -
         job_id: job_id.to_string(),
     }
 }
+
+#[doc(hidden)]
+pub async fn deliver_system_notice(
+    orch: &Orchestrator,
+    job_id: &str,
+    message_id: &str,
+    message: &str,
+) -> Result<(), String> {
+    use crate::models::DeliveryUrgency;
+
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    db.write(|conn| {
+        let (job, id, message) = (job_id.to_owned(), message_id.to_owned(), message.to_owned());
+        Box::pin(async move {
+            cairn_attention::direct::settle_direct_for_job_conn(
+                conn,
+                &job,
+                None,
+                "system",
+                &message,
+                DeliveryUrgency::Queue,
+                &id,
+                None,
+                cairn_domain::WakeCause::System,
+            )
+            .await
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    orch.notifier.emit_change("messages");
+    orch.notifier.emit_change("attention_pushes");
+    let orch = orch.clone();
+    let job_id = job_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) =
+            crate::messages::delivery::nudge_job_for_urgency(&orch, &job_id, DeliveryUrgency::Queue)
+        {
+            log::warn!("System notice for {job_id} could not nudge its recipient: {error}");
+        }
+    });
+    Ok(())
+}

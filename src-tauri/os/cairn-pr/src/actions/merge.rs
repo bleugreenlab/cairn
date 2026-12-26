@@ -276,6 +276,102 @@ async fn submitted_landing_head(
     })
 }
 
+async fn read_landing_policy(
+    db: &LocalDb,
+    context: &MergeMrContext,
+    resolved_default: &str,
+) -> Result<(String, HumanBaseMergePolicyReadState, BaseMergeGate), String> {
+    let stored = load_stored_base_merge_policy(db, &context.project_id).await?;
+    let policy = HumanBaseMergePolicyReadState::from_stored(&stored);
+    let gate = enforce_human_base_merge_policy(&policy, context.target_branch == resolved_default);
+    Ok((stored, policy, gate))
+}
+
+fn deferred_policy_holds(gate: &BaseMergeGate) -> Result<(), String> {
+    match gate {
+        BaseMergeGate::Unavailable(refusal) => Err(refusal.clone()),
+        BaseMergeGate::RequiresHumanApproval { .. } => Err(
+            "This target requires human approval. Use action: \"merge\" to start the approval flow."
+                .to_string(),
+        ),
+        BaseMergeGate::NotApplicable | BaseMergeGate::Disabled => Ok(()),
+    }
+}
+
+pub async fn refuse_deferred_merge_policy(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let context = resolve_merge_mr_context_for_job(&db, job_id).await?;
+    let default =
+        resolve_project_default_branch(orch, &context.project_id, &context.default_branch).await?;
+    let (_, _, gate) = read_landing_policy(&db, &context, &default).await?;
+    deferred_policy_holds(&gate)
+}
+
+async fn expected_merge_head_holds(
+    db: &LocalDb,
+    context: &MergeMrContext,
+    (mr_id, head): (&str, &str),
+) -> Result<(), String> {
+    if context.mr.mr_id != mr_id {
+        return Err("The pull request that was armed for merging was replaced.".to_string());
+    }
+    let matching = db
+        .query_opt_i64(
+            "SELECT 1 FROM merge_requests WHERE id = ?1 AND status = 'open' AND head_sha = ?2",
+            params![mr_id, head],
+        )
+        .await
+        .map_err(|error| format!("The armed pull request's head could not be verified: {error}"))?;
+    if matching.is_none() {
+        return Err(format!(
+            "The pull request is no longer open at the armed head `{}`.",
+            short_oid(head)
+        ));
+    }
+    Ok(())
+}
+
+async fn refuse_active_agent_review(db: &LocalDb, context: &MergeMrContext) -> Result<(), String> {
+    use cairn_core::execution::review_verdicts::{review_readiness, ReviewReadiness};
+    use cairn_core_base::storage::RowExt;
+
+    let Some((execution, head)) = db
+        .query_opt(
+            "SELECT j.execution_id, mr.head_sha
+               FROM merge_requests mr JOIN jobs j ON j.id = mr.job_id
+              WHERE mr.id = ?1 AND mr.status = 'open'
+                AND j.execution_id IS NOT NULL AND mr.head_sha IS NOT NULL AND mr.head_sha != ''",
+            params![context.mr.mr_id.as_str()],
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .map_err(|error| {
+            format!("The submitted head's review target could not be read: {error}")
+        })?
+    else {
+        return Ok(());
+    };
+    if matches!(
+        review_readiness(
+            db,
+            &execution,
+            &context.project_id,
+            &context.source_branch,
+            &head
+        )
+        .await?,
+        ReviewReadiness::Active
+    ) {
+        return Err(
+            "Review is still running on the submitted head. Use action: \"merge_when_ready\" to merge after review and checks."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub async fn merge_pr_for_operator(
     orch: &Orchestrator,
     job_id: &str,
@@ -304,12 +400,20 @@ pub async fn merge_pr_for_job_preserving_run(
     attribution: Option<super::PrResolutionAttribution>,
     precondition: Option<MergePrecondition>,
     response_run_id: Option<&str>,
+    expected: Option<(&str, &str)>,
 ) -> Result<String, String> {
     cairn_core::execution::pacing::refuse_paced_actor(orch, response_run_id).await?;
     cairn_core::merge_requests::resolution::preserve_merge_response(
         orch,
         response_run_id,
-        merge_pr_for_job(orch, job_id, merge_method, attribution, precondition),
+        merge_pr_with_expected_head(
+            orch,
+            job_id,
+            merge_method,
+            attribution,
+            precondition,
+            expected,
+        ),
     )
     .await
 }
@@ -321,11 +425,29 @@ pub async fn merge_pr_for_job(
     attribution: Option<super::PrResolutionAttribution>,
     precondition: Option<MergePrecondition>,
 ) -> Result<String, String> {
+    merge_pr_with_expected_head(orch, job_id, merge_method, attribution, precondition, None).await
+}
+
+async fn merge_pr_with_expected_head(
+    orch: &Orchestrator,
+    job_id: &str,
+    merge_method: Option<String>,
+    attribution: Option<super::PrResolutionAttribution>,
+    precondition: Option<MergePrecondition>,
+    expected: Option<(&str, &str)>,
+) -> Result<String, String> {
     let attempt = super::merge_metrics::MergeAttempt::begin(job_id);
     let result = super::merge_metrics::measured(
         Arc::clone(&attempt),
         cairn_platform::stack::off_frame(|| {
-            merge_pr_for_job_measured(orch, job_id, merge_method, attribution, precondition)
+            merge_pr_for_job_measured(
+                orch,
+                job_id,
+                merge_method,
+                attribution,
+                precondition,
+                expected,
+            )
         }),
     )
     .await;
@@ -339,6 +461,7 @@ async fn merge_pr_for_job_measured(
     merge_method: Option<String>,
     attribution: Option<super::PrResolutionAttribution>,
     precondition: Option<MergePrecondition>,
+    expected: Option<(&str, &str)>,
 ) -> Result<String, String> {
     let gates = super::merge_metrics::time(super::merge_metrics::Phase::Gates);
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
@@ -373,6 +496,7 @@ async fn merge_pr_for_job_measured(
             merge_method.clone(),
             attribution.clone(),
             precondition,
+            expected,
             timer,
         ));
         let judged: std::pin::Pin<
@@ -427,6 +551,7 @@ async fn merge_pr_for_job_past_barrier(
     merge_method: Option<String>,
     attribution: Option<super::PrResolutionAttribution>,
     precondition: Option<MergePrecondition>,
+    expected: Option<(&str, &str)>,
     gates: super::merge_metrics::PhaseTimer,
 ) -> Result<String, String> {
     let replies_with_lanes = attribution
@@ -436,6 +561,12 @@ async fn merge_pr_for_job_past_barrier(
         .await
         .map_err(|e| e.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
+    if let Some(expected) = expected {
+        expected_merge_head_holds(&db, &merge_context, expected).await?;
+    }
+    if replies_with_lanes && expected.is_none() {
+        refuse_active_agent_review(&db, &merge_context).await?;
+    }
     let resolution_context = capture_landing_resolution(&db, &merge_context).await?;
     let repo_path = merge_context.mr.repo_path.clone();
 
@@ -448,10 +579,12 @@ async fn merge_pr_for_job_past_barrier(
         &merge_context.default_branch,
     )
     .await?;
-    let stored_policy = load_stored_base_merge_policy(&db, &merge_context.project_id).await?;
-    let policy = HumanBaseMergePolicyReadState::from_stored(&stored_policy);
-    let crosses_base = merge_context.target_branch == resolved_default;
-    let gate = enforce_human_base_merge_policy(&policy, crosses_base);
+    let (stored_policy, policy, gate) =
+        read_landing_policy(&db, &merge_context, &resolved_default).await?;
+    if let Some((mr_id, _)) = expected {
+        deferred_policy_holds(&gate)?;
+        crate::armed_merge::require_ready(orch, &db, mr_id).await?;
+    }
     let (journal_state, detail) = gate.journal();
     let attempt_id = journal_policy_gate_event(
         &db,
@@ -504,14 +637,21 @@ async fn merge_pr_for_job_past_barrier(
     let verified_head = pin_bump
         .as_ref()
         .map(|evidence| evidence.head_commit.clone());
-    let mut submitted_head = None;
-    if replies_with_lanes {
+    let mut submitted_head = expected.map(|(_, head)| head.to_string());
+    if replies_with_lanes || expected.is_some() {
         if let Some(submitted) =
             submitted_landing_head(orch, &db, &merge_context.mr.job_id, &merge_context.mr.mr_id)
                 .await
         {
             let refusal = match submitted {
                 Err(refusal) => Some(refusal),
+                Ok(head)
+                    if submitted_head
+                        .as_ref()
+                        .is_some_and(|expected| *expected != head) =>
+                {
+                    Some("the submitted head no longer matches the armed head".to_string())
+                }
                 Ok(head) => {
                     submitted_head = Some(head);
                     None

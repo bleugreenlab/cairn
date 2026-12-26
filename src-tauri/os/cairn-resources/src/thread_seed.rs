@@ -82,6 +82,7 @@ pub(crate) async fn compose_thread_seed(
     now: i64,
 ) -> Result<ThreadSeed, String> {
     compose_thread_seed_with_policy(
+        None,
         db,
         job_id,
         now,
@@ -91,7 +92,10 @@ pub(crate) async fn compose_thread_seed(
     .await
 }
 
+type Orchestrator = cairn_core::internal::orchestrator::Orchestrator;
+
 pub(crate) async fn compose_thread_seed_with_policy(
+    orch: Option<&Orchestrator>,
     db: &LocalDb,
     job_id: &str,
     now: i64,
@@ -136,9 +140,10 @@ pub(crate) async fn compose_thread_seed_with_policy(
             })
         })
         .await?;
-    let children = load_children(db, thread_id.as_deref(), observer)
+    let mut children = load_children(db, thread_id.as_deref(), observer)
         .await
         .map_err(|error| format!("Failed to resolve this thread's children: {error}"))?;
+    hydrate_armed_merges(orch, db, &mut children).await;
     let place = match thread_id.as_deref() {
         Some(id) => format!(
             "{}{}",
@@ -534,6 +539,7 @@ impl ReplacementSourceCut<'_> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn compose_replacement_thread_seed(
+    orch: Option<&Orchestrator>,
     db: &LocalDb,
     job_id: &str,
     cut: ReplacementSourceCut<'_>,
@@ -586,6 +592,7 @@ pub(crate) async fn compose_replacement_thread_seed(
         .map_err(|error| format!("Failed to resolve this thread's children: {error}"))?;
     let later = children_created_since(db, thread_id.as_deref(), cut_at).await?;
     children.retain(|child| !later.contains(&child.uri));
+    hydrate_armed_merges(orch, db, &mut children).await;
 
     let chat_uri = format!("{}/chat", coordinates.base_uri);
     let meta = DigestMeta {
@@ -2503,15 +2510,15 @@ const CHILD_NODES_SQL: &str = concat!("SELECT child.id, COALESCE(j.node_name, j.
       ORDER BY j.created_at ASC");
 
 const CHILD_PRS_SQL: &str = concat!(
-    "SELECT child.id, m.github_pr_number, m.status
+    "SELECT child.id, m.github_pr_number, m.status, m.id
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN merge_requests m ON m.issue_id = child.id
       WHERE child.parent_thread_id = ?1
         AND child.status NOT IN (",
     cairn_db::resolved_issue_statuses_sql!(),
     ")
-        AND m.github_pr_number > 0
-      ORDER BY m.opened_at ASC"
+        AND (m.github_pr_number > 0 OR m.status = 'open')
+      ORDER BY m.opened_at ASC, m.id"
 );
 
 const CHILD_QUESTIONS_SQL: &str = concat!(
@@ -2721,6 +2728,8 @@ struct ChildStatus {
     nodes: Vec<(String, String)>,
     failures: Vec<String>,
     pr: Option<(i64, String)>,
+    open_merge_requests: Vec<String>,
+    armed_merges: Vec<String>,
     checks: Vec<(
         String,
         cairn_core::internal::execution::checks_status::VerdictState,
@@ -2871,6 +2880,7 @@ impl ChildStatus {
         if let Some((number, status)) = &self.pr {
             facets.push(format!("PR #{number} {status}"));
         }
+        facets.extend(self.armed_merges.iter().cloned());
         if let Some(checks) = self.check_summary() {
             facets.push(checks);
         }
@@ -3085,6 +3095,26 @@ fn render_root_census(
     out
 }
 
+async fn hydrate_armed_merges(
+    orch: Option<&Orchestrator>,
+    db: &LocalDb,
+    children: &mut [ChildStatus],
+) {
+    if let Some(orch) = orch {
+        for child in children {
+            for mr_id in &child.open_merge_requests {
+                match cairn_pr::armed_merge::read_status(orch, db, mr_id).await {
+                    Ok(Some(status)) => child.armed_merges.push(status.to_string()),
+                    Ok(None) => {}
+                    Err(error) => child
+                        .armed_merges
+                        .push(format!("Merge readiness unavailable: {error}")),
+                }
+            }
+        }
+    }
+}
+
 async fn load_children(
     db: &LocalDb,
     thread_id: Option<&str>,
@@ -3142,6 +3172,8 @@ async fn load_children(
             nodes: Vec::new(),
             failures: Vec::new(),
             pr: None,
+            open_merge_requests: Vec::new(),
+            armed_merges: Vec::new(),
             checks: Vec::new(),
             unanswered_questions: 0,
             last_activity_at: None,
@@ -3269,16 +3301,23 @@ async fn load_children(
     }
 
     let prs = thread_rows(db, CHILD_PRS_SQL, thread_id, |row| {
-        Ok(match (row.text(0), row.opt_i64(1), row.text(2)) {
-            (Ok(issue_id), Ok(Some(number)), Ok(status)) => Some((issue_id, number, status)),
-            _ => None,
-        })
+        Ok(Some((
+            row.text(0)?,
+            row.opt_i64(1)?,
+            row.text(2)?,
+            row.text(3)?,
+        )))
     })
     .await
     .unwrap_or_default();
-    for (issue_id, number, status) in prs {
+    for (issue_id, number, status, mr_id) in prs {
         if let Some(child) = at.get(&issue_id).map(|index| &mut children[*index]) {
-            child.pr = Some((number, status));
+            if status == "open" {
+                child.open_merge_requests.push(mr_id);
+            }
+            if let Some(number) = number.filter(|number| *number > 0) {
+                child.pr = Some((number, status));
+            }
         }
     }
 
@@ -4530,6 +4569,7 @@ mod tests {
         append_journal(&db, "question", "Who owns lease renewal?").await;
 
         let seed = compose_thread_seed_with_policy(
+            None,
             &db,
             THREAD_JOB,
             NOW,
@@ -4983,6 +5023,8 @@ mod tests {
             nodes: vec![],
             failures: vec![],
             pr: None,
+            open_merge_requests: Vec::new(),
+            armed_merges: Vec::new(),
             checks: vec![
                 ("typecheck".into(), VerdictState::Passed),
                 ("rust-lint".into(), VerdictState::Unverified),
@@ -5028,6 +5070,8 @@ mod tests {
             nodes: vec![],
             failures: vec![],
             pr: None,
+            open_merge_requests: Vec::new(),
+            armed_merges: Vec::new(),
             checks: vec![],
             unanswered_questions: 0,
             last_activity_at: None,
@@ -5300,10 +5344,16 @@ mod tests {
             budget_tokens: 1_500,
             inline_eras: 3,
         };
-        let seed =
-            compose_thread_seed_with_policy(&db, THREAD_JOB, NOW, policy, &WorkObserver::nothing())
-                .await
-                .unwrap();
+        let seed = compose_thread_seed_with_policy(
+            None,
+            &db,
+            THREAD_JOB,
+            NOW,
+            policy,
+            &WorkObserver::nothing(),
+        )
+        .await
+        .unwrap();
         let body = body_below_record(&seed.content);
 
         assert!(
@@ -5319,6 +5369,7 @@ mod tests {
         }
 
         let generous = compose_thread_seed_with_policy(
+            None,
             &db,
             THREAD_JOB,
             NOW,
@@ -5355,10 +5406,16 @@ mod tests {
             budget_tokens: 800,
             inline_eras: 3,
         };
-        let seed =
-            compose_thread_seed_with_policy(&db, THREAD_JOB, NOW, policy, &WorkObserver::nothing())
-                .await
-                .unwrap();
+        let seed = compose_thread_seed_with_policy(
+            None,
+            &db,
+            THREAD_JOB,
+            NOW,
+            policy,
+            &WorkObserver::nothing(),
+        )
+        .await
+        .unwrap();
         let body = body_below_record(&seed.content);
 
         assert!(
@@ -5384,6 +5441,7 @@ mod tests {
 
         for budget in [seed_tokens(""), 12, 30, 60, 120, 240] {
             let seed = compose_thread_seed_with_policy(
+                None,
                 &db,
                 THREAD_JOB,
                 NOW,
@@ -5586,6 +5644,7 @@ mod tests {
         install_turn_ten_replacement(&db).await;
 
         let seed = compose_thread_seed_with_policy(
+            None,
             &db,
             THREAD_JOB,
             NOW,
@@ -5643,6 +5702,7 @@ mod tests {
         .unwrap();
 
         let seed = compose_replacement_thread_seed(
+            None,
             &db,
             THREAD_JOB,
             ReplacementSourceCut::Before {
@@ -5694,6 +5754,7 @@ mod tests {
         };
 
         let seed = compose_replacement_thread_seed(
+            None,
             &db,
             THREAD_JOB,
             ReplacementSourceCut::ActiveTip { revision: 1 },
@@ -5711,6 +5772,7 @@ mod tests {
             assert!(!seed.contains(canary), "{canary}: {seed}");
         }
         let stale = compose_replacement_thread_seed(
+            None,
             &db,
             THREAD_JOB,
             ReplacementSourceCut::ActiveTip { revision: 0 },

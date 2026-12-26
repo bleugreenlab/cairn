@@ -43,7 +43,8 @@ pub use landing_record::{
 };
 pub use merge::{
     merge_pr_for_job, merge_pr_for_job_preserving_run, merge_pr_for_operator,
-    parse_merge_precondition, reconcile_after_merge, MergePrecondition, MergeReply,
+    parse_merge_precondition, reconcile_after_merge, refuse_deferred_merge_policy,
+    MergePrecondition, MergeReply,
 };
 pub use readiness::{landing_readiness, LandingReadiness};
 pub use refresh::{refresh_pr_for_job, refresh_pr_for_job_live, render_live_pr_section};

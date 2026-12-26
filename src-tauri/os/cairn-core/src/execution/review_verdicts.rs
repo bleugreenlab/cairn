@@ -217,12 +217,23 @@ async fn recipe_review_conn(
     if verdict_node_conn(conn, snapshot).await?.is_some() {
         return Ok(RecipeReview::Reviewed);
     }
+    Ok(if has_verdict_producer_conn(conn, snapshot).await? {
+        RecipeReview::Ambiguous
+    } else {
+        RecipeReview::Reviewless
+    })
+}
+
+async fn has_verdict_producer_conn(
+    conn: &TrackedConnection,
+    snapshot: &crate::models::ExecutionSnapshot,
+) -> DbResult<bool> {
     for node in &snapshot.recipe.nodes {
         if produces_verdict_conn(conn, snapshot, &node.id).await? {
-            return Ok(RecipeReview::Ambiguous);
+            return Ok(true);
         }
     }
-    Ok(RecipeReview::Reviewless)
+    Ok(false)
 }
 
 pub async fn recipe_review(db: &LocalDb, execution_id: &str) -> Result<RecipeReview, String> {
@@ -243,6 +254,7 @@ pub async fn recipe_review(db: &LocalDb, execution_id: &str) -> Result<RecipeRev
 enum Gate {
     Approved(Approval),
     Refused(String),
+    Rejected { commit: String, reason: String },
     Stale(Approval, String),
 }
 
@@ -334,15 +346,26 @@ fn no_verdict_recipe(head: &str) -> Gate {
     ))
 }
 
+struct RoundReview {
+    job_id: String,
+    reviewer_node: String,
+    stopped: bool,
+    status: crate::models::JobStatus,
+    head: Option<String>,
+}
+
 async fn round_review_conn(
     conn: &TrackedConnection,
     execution_id: &str,
     node: &crate::models::RecipeNode,
     branch: &str,
-) -> Result<Option<(String, bool)>, DbError> {
+) -> DbResult<Option<RoundReview>> {
     let mut rows = conn
         .query(
-            "SELECT id, rounds_stopped_at IS NOT NULL FROM jobs
+            "SELECT id, rounds_stopped_at IS NOT NULL, status,
+                    CASE WHEN review_anchor_round = COALESCE(rounds_run, 1)
+                         THEN review_anchor_head END
+               FROM jobs
               WHERE execution_id = ?1 AND recipe_node_id = ?2 AND branch = ?3
               ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (execution_id, node.id.as_str(), branch),
@@ -352,11 +375,19 @@ async fn round_review_conn(
         return Ok(None);
     };
     let (job_id, stopped) = (row.text(0)?, row.i64(1)? != 0);
+    let status = row.text(2)?.parse().map_err(DbError::internal)?;
+    let head = row.opt_text(3)?.filter(|head| !head.is_empty());
     drop(rows);
     let reviewer_node = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id)
         .await?
         .unwrap_or_else(|| node.name.clone());
-    Ok(Some((reviewer_node, stopped)))
+    Ok(Some(RoundReview {
+        job_id,
+        reviewer_node,
+        stopped,
+        status,
+        head,
+    }))
 }
 
 pub async fn round_reviewer(
@@ -378,7 +409,7 @@ pub async fn round_reviewer(
             };
             Ok(round_review_conn(conn, &execution_id, &node, &branch)
                 .await?
-                .map(|(reviewer, _)| reviewer))
+                .map(|round| round.reviewer_node))
         })
     })
     .await
@@ -392,10 +423,8 @@ async fn missing_verdict(
     branch: &str,
     head: &str,
 ) -> Result<Gate, DbError> {
-    let next = if let Some((reviewer_node, stopped)) =
-        round_review_conn(conn, execution_id, node, branch).await?
-    {
-        next_round(&reviewer_node, stopped)
+    let next = if let Some(round) = round_review_conn(conn, execution_id, node, branch).await? {
+        next_round(&round.reviewer_node, round.stopped)
     } else {
         format!(
             "Hand off to the recipe's {} node and wait for it to review this head, then file again.",
@@ -565,6 +594,246 @@ async fn require_review_verdict_conn(
     Ok(())
 }
 
+#[derive(Debug)]
+pub enum ReviewReadiness {
+    Active,
+    Approved(Approval),
+    Disabled,
+    TerminalNonapproval(String),
+    Pending,
+}
+
+pub async fn review_readiness(
+    db: &LocalDb,
+    execution_id: &str,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+) -> Result<ReviewReadiness, String> {
+    let (execution_id, project_id, branch, requested_head) = (
+        execution_id.to_string(),
+        project_id.to_string(),
+        branch.to_string(),
+        head.to_string(),
+    );
+    db.read(|conn| {
+        let (execution_id, project_id, branch, head) = (
+            execution_id.clone(),
+            project_id.clone(),
+            branch.clone(),
+            requested_head.clone(),
+        );
+        Box::pin(async move {
+            review_readiness_conn(conn, &execution_id, &project_id, &branch, &head).await
+        })
+    })
+    .await
+    .map_err(|error| format!("Could not read review readiness of head `{head}`: {error}."))
+}
+
+async fn review_readiness_conn(
+    conn: &TrackedConnection,
+    execution_id: &str,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+) -> DbResult<ReviewReadiness> {
+    use crate::models::JobStatus;
+    use ReviewReadiness::*;
+
+    let Some(snapshot) =
+        cairn_workflow::inputs::load_execution_snapshot_conn(conn, execution_id).await?
+    else {
+        return Ok(TerminalNonapproval(
+            "The submitting execution has no recipe snapshot to establish review readiness.".into(),
+        ));
+    };
+    let Some(node) = verdict_node_conn(conn, &snapshot).await? else {
+        return Ok(if has_verdict_producer_conn(conn, &snapshot).await? {
+            TerminalNonapproval("The submitting recipe has no single canonical reviewer.".into())
+        } else {
+            Disabled
+        });
+    };
+
+    let round = round_review_conn(conn, execution_id, &node, branch).await?;
+    let anchor = round.as_ref().and_then(|round| round.head.as_deref());
+    let anchored_here = match anchor {
+        Some(anchor) => head_matches_review_conn(conn, project_id, branch, head, anchor).await?,
+        None => false,
+    };
+    if round.as_ref().is_some_and(|round| {
+        round.status == JobStatus::Running && (anchor.is_none() || anchored_here)
+    }) {
+        return Ok(Active);
+    }
+
+    match verdict_gate_conn(conn, execution_id, project_id, branch, head, &node).await? {
+        Gate::Approved(approval) => return Ok(Approved(approval)),
+        Gate::Rejected { commit, reason } if commit == head => {
+            return Ok(TerminalNonapproval(reason));
+        }
+        _ => {}
+    }
+
+    if let Some(round) = &round {
+        let stopped_turn = if anchored_here && round.status == JobStatus::Pending {
+            let turn =
+                cairn_workflow::advancement::recompute::turn_facts(conn, &round.job_id).await?;
+            matches!(
+                turn.work_state,
+                Some(crate::models::TurnState::Interrupted | crate::models::TurnState::Cancelled)
+            ) && turn.work_end_reason == Some(crate::models::TurnEndReason::UserStop)
+        } else {
+            false
+        };
+        if round.stopped || stopped_turn {
+            return Ok(TerminalNonapproval(format!(
+                "Review at {} stopped without approving head `{head}`.",
+                round.reviewer_node
+            )));
+        }
+        if anchored_here && (round.status.is_terminal() || round.status == JobStatus::Idle)
+            || anchor.is_none() && matches!(round.status, JobStatus::Failed | JobStatus::Cancelled)
+        {
+            return Ok(TerminalNonapproval(format!(
+                "Review at {} ended without approving head `{head}`.",
+                round.reviewer_node
+            )));
+        }
+    }
+
+    Ok(Pending)
+}
+
+async fn head_matches_review_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+    reviewed_head: &str,
+) -> DbResult<bool> {
+    Ok(head == reviewed_head
+        || walk_replays_conn(
+            conn,
+            project_id,
+            branch,
+            head.to_string(),
+            Some(reviewed_head),
+            ReplayTolerance::ProvenUnchanged,
+        )
+        .await?
+        .last()
+        .is_some_and(|step| step.head == reviewed_head))
+}
+
+async fn verdict_gate_conn(
+    conn: &TrackedConnection,
+    execution_id: &str,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+    node: &crate::models::RecipeNode,
+) -> DbResult<Gate> {
+    let mut rows = conn
+        .query(
+            "SELECT a.version, a.written_at_commit, a.output_name, a.data, j.id,
+                        j.rounds_stopped_at IS NOT NULL, j.recipe_node_id, a.reviewed_artifact_id,
+                        payload.written_at_commit
+                   FROM jobs j JOIN artifacts a ON a.job_id = j.id
+                   LEFT JOIN artifacts payload ON payload.id = a.reviewed_artifact_id
+                  WHERE j.execution_id = ?1 AND j.project_id = ?2 AND a.artifact_type = ?3
+                    AND a.written_by_job_id = j.id AND j.recipe_node_id = ?4 AND j.branch = ?5
+                  ORDER BY a.created_at DESC, a.version DESC, a.rowid DESC LIMIT 1",
+            (
+                execution_id,
+                project_id,
+                VERDICT_TYPE,
+                node.id.as_str(),
+                branch,
+            ),
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        drop(rows);
+        return missing_verdict(conn, execution_id, node, branch, head).await;
+    };
+    drop(rows);
+    let job_id = row.text(4)?;
+    let output_name = row.opt_text(2)?;
+    let declared_output = match row.opt_text(6)? {
+        Some(node_id) => {
+            super::review_rounds::verdict_output_conn(conn, &node_id, execution_id).await?
+        }
+        None => None,
+    };
+    if declared_output.is_none() || declared_output != output_name {
+        return Err(DbError::internal(format!(
+            "Review node {job_id} does not declare the stored verdict output"
+        )));
+    }
+    let reviewer_node = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id)
+        .await?
+        .ok_or_else(|| DbError::internal(format!("Review node {job_id} has no URI")))?;
+    let verdict_uri = crate::embeddings::resources::artifact_embed_uri_at(
+        &reviewer_node,
+        output_name.as_deref(),
+        VERDICT_TYPE,
+    );
+    let next = next_round(&reviewer_node, row.i64(5)? != 0);
+    let Some(commit) = row.opt_text(1)?.filter(|commit| !commit.is_empty()) else {
+        return Ok(Gate::Refused(format!(
+            "Review verdict {verdict_uri} has no recorded commit for head `{head}`. {next}"
+        )));
+    };
+    if let Some(input) = artifact_review_input_conn(conn, execution_id, &node.id).await? {
+        let current =
+            current_reviewed_artifact_conn(conn, execution_id, &input.producer, &input.name)
+                .await?;
+        if current.is_none()
+            || current != row.opt_text(7)?
+            || (input.needs_head && row.opt_text(8)?.as_deref() != Some(commit.as_str()))
+        {
+            return Ok(Gate::Refused(format!(
+                "Review has not approved the current revision of '{}'. {next}",
+                input.name
+            )));
+        }
+    }
+    let data: serde_json::Value = serde_json::from_str(&row.text(3)?)
+        .map_err(|error| DbError::internal(error.to_string()))?;
+    match data.get("verdict").and_then(serde_json::Value::as_str) {
+        Some("approved") => {
+            let approved =
+                head_matches_review_conn(conn, project_id, branch, head, &commit).await?;
+            let approval = Approval {
+                verdict_uri,
+                version: row.i64(0)?,
+                commit,
+                reviewer_node,
+            };
+            Ok(if approved {
+                Gate::Approved(approval)
+            } else {
+                Gate::Stale(approval, next)
+            })
+        }
+        Some("changes_requested") => {
+            let findings = data
+                .get("findings")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            let reason = format!(
+                        "The latest review requested changes at `{commit}` ({findings} open findings; {verdict_uri}); head `{head}` is not approved. {next}"
+                    );
+            Ok(Gate::Rejected { commit, reason })
+        }
+        _ => Err(DbError::internal(format!(
+            "Unrecognized verdict at {verdict_uri}"
+        ))),
+    }
+}
+
 pub async fn require_approval(
     db: &LocalDb,
     store: &Path,
@@ -579,95 +848,32 @@ pub async fn require_approval(
         branch.to_string(),
         head.to_string(),
     );
-    let gate = db.read(|conn| {
-        let (execution_id, project_id, branch, head) = (
-            execution_id.clone(), project_id.clone(), branch.clone(), requested_head.clone(),
-        );
-        Box::pin(async move {
-            let Some(snapshot) =
-                cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await?
-            else {
-                return Ok(no_verdict_recipe(&head));
-            };
-            let Some(node) = verdict_node_conn(conn, &snapshot).await? else {
-                return Ok(no_verdict_recipe(&head));
-            };
-            let mut rows = conn.query(
-                "SELECT a.version, a.written_at_commit, a.output_name, a.data, j.id,
-                        j.rounds_stopped_at IS NOT NULL, j.recipe_node_id, a.reviewed_artifact_id,
-                        payload.written_at_commit
-                   FROM jobs j JOIN artifacts a ON a.job_id = j.id
-                   LEFT JOIN artifacts payload ON payload.id = a.reviewed_artifact_id
-                  WHERE j.execution_id = ?1 AND j.project_id = ?2 AND a.artifact_type = ?3
-                    AND a.written_by_job_id = j.id AND j.recipe_node_id = ?4 AND j.branch = ?5
-                  ORDER BY a.created_at DESC, a.version DESC, a.rowid DESC LIMIT 1",
-                (execution_id.as_str(), project_id.as_str(), VERDICT_TYPE, node.id.as_str(), branch.as_str()),
-            ).await?;
-            let Some(row) = rows.next().await? else {
-                drop(rows);
-                return missing_verdict(conn, &execution_id, &node, &branch, &head).await;
-            };
-            drop(rows);
-            let job_id = row.text(4)?;
-            let output_name = row.opt_text(2)?;
-            let declared_output = match row.opt_text(6)? {
-                Some(node_id) => {
-                    super::review_rounds::verdict_output_conn(conn, &node_id, &execution_id).await?
-                }
-                None => None,
-            };
-            if declared_output.is_none() || declared_output != output_name {
-                return Err(DbError::internal(format!(
-                    "Review node {job_id} does not declare the stored verdict output"
-                )));
-            }
-            let reviewer_node = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id)
-                .await?
-                .ok_or_else(|| DbError::internal(format!("Review node {job_id} has no URI")))?;
-            let verdict_uri = crate::embeddings::resources::artifact_embed_uri_at(
-                &reviewer_node, output_name.as_deref(), VERDICT_TYPE,
+    let gate = db
+        .read(|conn| {
+            let (execution_id, project_id, branch, head) = (
+                execution_id.clone(),
+                project_id.clone(),
+                branch.clone(),
+                requested_head.clone(),
             );
-            let next = next_round(&reviewer_node, row.i64(5)? != 0);
-            let Some(commit) = row.opt_text(1)?.filter(|commit| !commit.is_empty()) else {
-                return Ok(Gate::Refused(format!(
-                    "Review verdict {verdict_uri} has no recorded commit for head `{head}`. {next}"
-                )));
-            };
-            if let Some(input) = artifact_review_input_conn(conn, &execution_id, &node.id).await? {
-                let current = current_reviewed_artifact_conn(conn, &execution_id, &input.producer, &input.name).await?;
-                if current.is_none() || current != row.opt_text(7)?
-                    || (input.needs_head && row.opt_text(8)?.as_deref() != Some(commit.as_str()))
-                {
-                    return Ok(Gate::Refused(format!("Review has not approved the current revision of '{}'. {next}", input.name)));
-                }
-            }
-            let data: serde_json::Value = serde_json::from_str(&row.text(3)?)
-                .map_err(|error| DbError::internal(error.to_string()))?;
-            match data.get("verdict").and_then(serde_json::Value::as_str) {
-                Some("approved") => {
-                    let approved = head == commit || walk_replays_conn(
-                        conn, &project_id, &branch, head, Some(&commit),
-                        ReplayTolerance::ProvenUnchanged,
-                    ).await?.last().is_some_and(|step| step.head == commit);
-                    let approval = Approval { verdict_uri, version: row.i64(0)?, commit, reviewer_node };
-                    Ok(if approved { Gate::Approved(approval) } else { Gate::Stale(approval, next) })
-                }
-                Some("changes_requested") => {
-                    let findings = data.get("findings").and_then(serde_json::Value::as_array)
-                        .map_or(0, Vec::len);
-                    Ok(Gate::Refused(format!(
-                        "The latest review requested changes at `{commit}` ({findings} open findings; {verdict_uri}); head `{head}` is not approved. {next}"
-                    )))
-                }
-                _ => Err(DbError::internal(format!("Unrecognized verdict at {verdict_uri}"))),
-            }
+            Box::pin(async move {
+                let Some(snapshot) =
+                    cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id)
+                        .await?
+                else {
+                    return Ok(no_verdict_recipe(&head));
+                };
+                let Some(node) = verdict_node_conn(conn, &snapshot).await? else {
+                    return Ok(no_verdict_recipe(&head));
+                };
+                verdict_gate_conn(conn, &execution_id, &project_id, &branch, &head, &node).await
+            })
         })
-    })
-    .await
-    .map_err(|error| format!("Could not verify approval of head `{head}`: {error}."))?;
+        .await
+        .map_err(|error| format!("Could not verify approval of head `{head}`: {error}."))?;
     match gate {
         Gate::Approved(approval) => Ok(approval),
-        Gate::Refused(reason) => Err(reason),
+        Gate::Refused(reason) | Gate::Rejected { reason, .. } => Err(reason),
         Gate::Stale(approval, next) => {
             let count = cairn_vcs::history::ancestry(
                 store,

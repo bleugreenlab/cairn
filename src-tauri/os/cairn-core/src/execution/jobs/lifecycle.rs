@@ -2420,7 +2420,7 @@ pub(crate) fn compose_replacement_seed_at(
         run_db(async move {
             let observer = crate::execution::jobs::liveness::WorkObserver::read(&orch).await?;
             orch.resources()
-                .compose_replacement_seed(&db, &job, &cut, now, policy, &observer)
+                .compose_replacement_seed(&orch, &db, &job, &cut, now, policy, &observer)
                 .await
         })?
     };
@@ -7224,7 +7224,7 @@ fn compose_thread_seed_blocking(
         }
         let observer = crate::execution::jobs::liveness::WorkObserver::read(&orch).await?;
         orch.resources()
-            .compose_thread_seed_with_policy(&db, &job_id, now, policy, &observer)
+            .compose_thread_seed_with_policy(&orch, &db, &job_id, now, policy, &observer)
             .await
     })
 }

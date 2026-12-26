@@ -291,6 +291,9 @@ impl WorkflowHost for CoreWorkflowHost {
 }
 fn publish_projection(orch: &Orchestrator, execution_id: &str, outcome: &RecomputeOutcome) {
     for change in &outcome.changes {
+        if change.to.is_terminal() || change.to == JobStatus::Idle {
+            orch.pr().merge_inputs_changed(orch, &change.job_id);
+        }
         let _ = orch.services.emitter.emit(
             "db-change",
             crate::notify::job_db_change_ids(

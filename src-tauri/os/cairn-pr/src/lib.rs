@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 mod action_node;
 pub mod actions;
+pub mod armed_merge;
 pub mod close;
 #[cfg(test)]
 mod landed_wave_tests;
@@ -28,11 +29,16 @@ pub fn spawn_approved_merge_reconcile(orch: &Orchestrator) {
             interval.tick().await;
             crate::actions::reconcile_approved_merges(&orch).await;
             crate::actions::reconcile_pending_landings(&orch).await;
+            crate::armed_merge::reconcile_all(&orch).await;
         }
     });
 }
 
 impl PrPort for PrHost {
+    fn merge_inputs_changed(&self, orch: &Orchestrator, job_id: &str) {
+        armed_merge::signal(orch, job_id);
+    }
+
     fn handle_pr_node<'a>(
         &'a self,
         orch: &'a Orchestrator,

@@ -99,26 +99,11 @@ async fn write_event_updates(db: &LocalDb, updates: Vec<EventUpdate>) -> Result<
                             ),
                         )
                         .await?;
-                    // WHY: Skyline bars read `data`, so a rewrite resets the session's
-                    // cached skyline.
                     if rewritten > 0 {
-                        let mut rows = conn
-                            .query(
-                                "SELECT session_id FROM events WHERE id = ?1",
-                                (id.as_str(),),
-                            )
-                            .await?;
-                        let session = match rows.next().await? {
-                            Some(row) => row.opt_text(0)?,
-                            None => None,
-                        };
-                        drop(rows);
-                        if let Some(session) = session.as_deref() {
-                            cairn_db::storage::skyline_watermarks::record_event_change(
-                                conn, session, 0, true,
-                            )
-                            .await?;
-                        }
+                        cairn_db::storage::skyline_watermarks::record_event_data_change(
+                            conn, id, true,
+                        )
+                        .await?;
                     }
                 }
                 Ok(())

@@ -67,6 +67,7 @@ pub struct Delivery {
     direct: Option<DirectWake>,
     comment: Option<CommentNotice>,
     approved_cut: Option<String>,
+    canonical_reviewer: Option<String>,
 }
 
 struct DirectWake {
@@ -85,6 +86,9 @@ struct CommentNotice {
 impl Delivery {
     #[doc(hidden)]
     pub async fn notify(self, orch: &Orchestrator) {
+        if let Some(reviewer) = self.canonical_reviewer {
+            orch.pr().merge_inputs_changed(orch, &reviewer);
+        }
         if let Some(direct) = self.direct {
             orch.notifier.emit_change("messages");
             orch.notifier.emit_change("attention_pushes");
@@ -201,7 +205,8 @@ pub async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> DbResul
     let builder_uri = node_uri(conn, &builder).await?;
     let mut content = verdict.render(&reviewer_uri, &name, version, round, &target);
     let approved = matches!(verdict.verdict, VerdictKind::Approved);
-    if !approved && reviewer_uri == format!("{builder_uri}/task/review") {
+    let is_canonical = reviewer_uri == format!("{builder_uri}/task/review");
+    if !approved && is_canonical {
         let revision = match row.opt_text(14)? {
             Some(name) => format!("Patch `cairn:~/{name}` with a revised deliverable"),
             None => "Patch `cairn:~/create-pr` to submit the revised head".to_string(),
@@ -260,6 +265,7 @@ pub async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> DbResul
     )
     .await?;
 
+    let canonical_reviewer = is_canonical.then(|| reviewer.clone());
     let comment = if approved {
         let content = format!("{content}\n\n[Reviewer]({reviewer_uri})");
         let comment_id = cairn_common::ids::mint_child(&issue);
@@ -289,6 +295,7 @@ pub async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> DbResul
         }),
         comment,
         approved_cut: (approved && cut).then_some(execution_id).flatten(),
+        canonical_reviewer,
     })
 }
 

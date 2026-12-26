@@ -396,6 +396,43 @@ pub(super) async fn read_issue_with_sections(
     ))
 }
 
+pub(super) async fn armed_merge_section(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    number: i32,
+) -> String {
+    let ids = db
+        .query_all(
+            "SELECT mr.id FROM projects p
+             JOIN issues i ON i.project_id = p.id
+             JOIN merge_requests mr ON mr.issue_id = i.id
+             WHERE p.key = ?1 COLLATE NOCASE AND i.number = ?2 AND mr.status = 'open'
+             ORDER BY mr.opened_at DESC, mr.id",
+            (cairn_uri::canonical_project(project_key), i64::from(number)),
+            |row| row.text(0),
+        )
+        .await;
+    let mut lines = Vec::new();
+    match ids {
+        Ok(ids) => {
+            for id in ids {
+                match cairn_pr::armed_merge::read_status(orch, db, &id).await {
+                    Ok(Some(status)) => lines.push(format!("- {status}")),
+                    Ok(None) => {}
+                    Err(error) => lines.push(format!("- Merge readiness unavailable: {error}")),
+                }
+            }
+        }
+        Err(error) => lines.push(format!("- Merge readiness unavailable: {error}")),
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n## Armed merge\n\n{}\n", lines.join("\n"))
+    }
+}
+
 pub(super) async fn upstream_pr_section(db: &LocalDb, project_key: &str, number: i32) -> String {
     use cairn_db::storage::upstream_contributions as store;
     let issue = db

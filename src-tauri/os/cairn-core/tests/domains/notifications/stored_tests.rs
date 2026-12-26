@@ -913,7 +913,7 @@ async fn the_open_view_skips_the_resolved_statements() {
     );
 }
 
-const OPEN_VIEW_STATEMENTS: usize = 5;
+const OPEN_VIEW_STATEMENTS: usize = 6;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_random_sequence_of_writers_keeps_stored_equal_to_derived() {
@@ -2651,4 +2651,53 @@ async fn an_unwritable_ledger_never_refuses_the_operators_message_or_close() {
         Some("closed"),
         "the close stands"
     );
+}
+
+#[tokio::test]
+async fn armed_merge_operator_outcome_is_a_durable_notice() {
+    use cairn_core_base::merge_intents::{self, MergeIntentState, NewMergeIntent};
+
+    let db = migrated_test_db("armed-merge-operator-notice").await;
+    db.execute_script(SEED).await.unwrap();
+    db.execute(
+        "INSERT INTO merge_requests
+            (id, job_id, project_id, issue_id, title, source_branch, target_branch,
+             status, opened_at, updated_at, head_sha)
+         VALUES ('pr', 'j', 'p', 'i', 'T', 'feature', 'main', 'open', 1, 1, 'submitted')",
+        (),
+    )
+    .await
+    .unwrap();
+    let request = NewMergeIntent {
+        id: "attempt".into(),
+        merge_request_id: "pr".into(),
+        head_sha: "submitted".into(),
+        actor_kind: "operator-ui".into(),
+        actor_identity: None,
+        surface: "operator-ui".into(),
+        notification_destination: String::new(),
+        method: "squash".into(),
+        precondition: None,
+    };
+    assert!(merge_intents::arm(&db, &request).await.unwrap());
+    assert!(merge_intents::settle(
+        &db,
+        "pr",
+        "attempt",
+        MergeIntentState::Armed,
+        "Merge cancelled."
+    )
+    .await
+    .unwrap());
+    let orch = test_orchestrator(Arc::new(db));
+    let notices = list_operator_notifications(&orch, NotificationView::Open, None)
+        .await
+        .unwrap();
+    let notice = notices
+        .iter()
+        .find(|entry| entry.key == "armed-merge:attempt")
+        .unwrap();
+    assert_eq!(notice.kind, NotificationKind::Notice);
+    assert_eq!(notice.summary, "Armed PR merge: Merge cancelled.");
+    assert_eq!(notice.source_uri, "cairn://p/prj/7/1/builder/create-pr");
 }

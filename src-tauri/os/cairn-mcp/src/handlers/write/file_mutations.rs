@@ -1646,6 +1646,7 @@ pub(super) async fn finalize_file_commit(
     match publication {
         Ok(mut result) => {
             result.export = cairn_core::internal::runs::publication::record_accepted_branch_head(
+                orch,
                 &publication_db,
                 &logical_resolution.project_id,
                 &logical_resolution.rev,

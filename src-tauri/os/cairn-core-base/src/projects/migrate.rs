@@ -285,6 +285,8 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("run_batch_adopted_outcomes", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("run_batch_detached", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("agent_waits", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR run_id IN (SELECT id FROM runs WHERE project_id = ?1) OR session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
+    owned("job_skyline_vibe_mutations", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
+    owned("job_skyline_cache", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     spec("session_skyline_cache", "session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR chat_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
     spec("resource_surfacings", "session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("execution_trigger_sources", "source_job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR triggered_execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
@@ -423,6 +425,7 @@ const SWEEP_EXCLUDED: &[(&str, &str)] = &[
     ("upstream_contribution_field_supplies", "install-local operator authorization evidence (field text, principal, appearance, verification) that an `open`, `update` or `comment` acceptance names as authors; kept with the request, which is not deleted with a project"),
     ("upstream_contribution_stack_choices", "install-local: the operator's stack or wait choice an `open` acceptance binds, keyed by request only and kept with the request, which is not deleted with a project"),
     ("outbound_calls", "install-local egress evidence retained independently of the originating run and expired by retention"),
+    ("job_skyline_watermarks", "a removed job's mutation identity survives a sweep"),
     ("session_skyline_watermarks", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),
     ("skyline_vibe_mutations", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),
     ("main_cadence_interruptions", "this runner's own cancelled main-cadence pass, consumed and deleted by its next boot"),
@@ -613,6 +616,18 @@ async fn sweep_project_rows(
             "event_vibes" => crate::jobs::cleanup::delete_counted_vibes(conn, &where_sql, bound())
                 .await
                 .map(drop),
+            "jobs" => {
+                cairn_db::storage::skyline_watermarks::retire_job_skyline_watermarks(
+                    conn,
+                    &format!("SELECT id FROM jobs WHERE {where_sql}"),
+                    project_id,
+                )
+                .await?;
+                conn.execute(&format!("DELETE FROM jobs WHERE {where_sql}"), bound())
+                    .await
+                    .map(drop)
+                    .map_err(DbError::from)
+            }
             table => conn
                 .execute(&format!("DELETE FROM {table} WHERE {where_sql}"), bound())
                 .await

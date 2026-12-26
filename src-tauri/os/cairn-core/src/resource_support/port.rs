@@ -168,14 +168,17 @@ pub trait ResourcePort: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<NodeSeed>, String>>;
     fn compose_thread_seed_with_policy<'a>(
         &'a self,
+        orch: &'a Orchestrator,
         db: &'a LocalDb,
         job_id: &'a str,
         now: i64,
         policy: SeedPolicy,
         observer: &'a WorkObserver,
     ) -> BoxFuture<'a, Result<ThreadSeed, String>>;
+    #[allow(clippy::too_many_arguments)]
     fn compose_replacement_seed<'a>(
         &'a self,
+        orch: &'a Orchestrator,
         db: &'a LocalDb,
         job: &'a DbJob,
         cut: &'a crate::resource_support::values::ReplacementCut,

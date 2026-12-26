@@ -376,7 +376,7 @@ pub async fn publish_released(
                             } else {
                                 &heads[..1]
                             };
-                            project_landing_heads(&db, &merge_context.project_id, heads)
+                            project_landing_heads(orch, &db, &merge_context.project_id, heads)
                                 .await
                                 .err()
                         }
@@ -707,13 +707,14 @@ pub fn landed_heads<'a>(
 }
 
 pub async fn project_landing_heads(
+    orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
     heads: &[(&str, &str)],
 ) -> Result<(), String> {
     for &(branch, head) in heads {
         crate::merge_requests::queries::synchronize_accepted_branch_head(
-            db, project_id, branch, head,
+            orch, db, project_id, branch, head,
         )
         .await
         .map_err(|error| {
@@ -1634,7 +1635,7 @@ pub async fn judge_origin_target(
         )]);
     }
     if let Some(head) = judged.settled_head() {
-        project_landing_heads(&db, &merge_context.project_id, &[(target, head)])
+        project_landing_heads(orch, &db, &merge_context.project_id, &[(target, head)])
             .await
             .map_err(refuse)?;
     }
@@ -1985,7 +1986,9 @@ async fn land_if_unchanged(
             &merge_context.source_branch,
             &prospect.prepared.head_after,
         );
-        if let Err(error) = project_landing_heads(&db, &merge_context.project_id, &heads).await {
+        if let Err(error) =
+            project_landing_heads(orch, &db, &merge_context.project_id, &heads).await
+        {
             log::warn!("landing: {error}");
         }
         if let Err(error) = repoint_landed_children(orch, merge_context, &guard).await {

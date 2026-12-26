@@ -115,7 +115,7 @@ impl Page {
     fn hot(rows: Vec<HistoryRow>, fetched: usize, last_rowid: Option<i64>) -> Page {
         let last_chat_key = rows
             .iter()
-            .map(|row| (row.event.created_at, row.rowid))
+            .map(|row| (i64::from(row.event.sequence), row.rowid))
             .max();
         Page {
             rows,
@@ -127,7 +127,7 @@ impl Page {
     }
 
     fn sorted_for_chat(mut self) -> Page {
-        sort_chat_order(&mut self.rows);
+        sort_run_events(&mut self.rows);
         self
     }
 
@@ -136,8 +136,8 @@ impl Page {
     }
 }
 
-pub fn sort_chat_order(rows: &mut [HistoryRow]) {
-    rows.sort_by_key(|row| (row.event.created_at, row.rowid));
+pub(super) fn sort_run_events(rows: &mut [HistoryRow]) {
+    rows.sort_by_key(|row| (row.event.sequence, row.rowid));
 }
 
 pub struct BodyProjection {
@@ -337,7 +337,7 @@ pub mod statements {
     pub fn run_chat_page(filter: &EventFilter<'_>) -> String {
         let (types, _) = filter.type_clause(5);
         format!(
-            "SELECT {} FROM events WHERE run_id = ?1 AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3)){types} ORDER BY created_at ASC, rowid ASC LIMIT ?4",
+            "SELECT {} FROM events WHERE run_id = ?1 AND sequence >= ?2 AND (sequence > ?2 OR rowid > ?3) AND typeof(sequence) = 'integer'{types} ORDER BY sequence ASC LIMIT ?4",
             filter.columns()
         )
     }
@@ -454,6 +454,20 @@ pub mod statements {
     // WHY: the + keeps the planner off the run's indexes, which would walk the whole run.
     pub const TURN_START: &str =
         "SELECT MIN(sequence) FROM events WHERE turn_id = ?1 AND +run_id = ?2";
+    pub const JOB_RUN_ORDINALS: &str =
+        "SELECT id, run_seq FROM runs WHERE job_id = ?1 ORDER BY run_seq ASC";
+    pub const HOT_JOB_RUN_WATERMARKS: &str =
+        "SELECT runs.id, (SELECT rowid FROM events WHERE run_id = runs.id ORDER BY rowid DESC LIMIT 1)
+         FROM runs WHERE job_id = ?1";
+
+    pub fn run_arrivals(filter: &EventFilter<'_>) -> String {
+        let (types, _) = filter.type_clause(3);
+        format!(
+            "SELECT {} FROM events WHERE run_id = ?1 AND rowid <= ?2{types} ORDER BY rowid DESC",
+            filter.columns()
+        )
+    }
+
     pub const SESSION_MAX_ROWID: &str = "SELECT MAX(rowid) FROM events WHERE session_id = ?1";
     pub fn run_sources(count: usize) -> String {
         let placeholders = vec!["?"; count].join(", ");
@@ -757,7 +771,7 @@ impl<'db> HistoryReader<'db> {
             .collect())
     }
 
-    // WHY: the predicate must be pure: hot pages visit chronologically, while a pack visits in
+    // WHY: the predicate must be pure: hot pages visit in sequence order, while a pack visits in
     // rowid order and keeps the earliest match.
     pub async fn find_run_event(
         &mut self,
@@ -790,10 +804,10 @@ impl<'db> HistoryReader<'db> {
                     if !filter.wants(&row.event.event_type) {
                         continue;
                     }
-                    let key = (row.event.created_at, row.rowid);
+                    let key = (i64::from(row.event.sequence), row.rowid);
                     if best
                         .as_ref()
-                        .is_some_and(|best| key >= (best.event.created_at, best.rowid))
+                        .is_some_and(|best| key >= (i64::from(best.event.sequence), best.rowid))
                     {
                         continue;
                     }
@@ -820,10 +834,10 @@ impl<'db> HistoryReader<'db> {
         match self.source_of_run(run_id).await? {
             Source::Hot => {
                 let (_, type_binds) = filter.type_clause(5);
-                let (created_at, rowid) = after.unwrap_or((i64::MIN, i64::MIN));
+                let (sequence, rowid) = after.unwrap_or((i64::MIN, i64::MIN));
                 let mut binds = vec![
                     Value::Text(run_id.to_string()),
-                    Value::Integer(created_at),
+                    Value::Integer(sequence),
                     Value::Integer(rowid),
                     Value::Integer(limit_bind(limit)),
                 ];
@@ -836,7 +850,7 @@ impl<'db> HistoryReader<'db> {
                 let mut selected = BTreeMap::new();
                 for row in pack_rows(&pack, run_id, i64::MIN) {
                     let row = row?;
-                    let key = (row.event.created_at, row.rowid);
+                    let key = (i64::from(row.event.sequence), row.rowid);
                     if after.is_some_and(|after| key <= after)
                         || !filter.wants(&row.event.event_type)
                     {
@@ -923,7 +937,7 @@ impl<'db> HistoryReader<'db> {
         let last_rowid = all.iter().map(|row| row.rowid).max();
         let last_chat_key = all
             .iter()
-            .map(|row| (row.event.created_at, row.rowid))
+            .map(|row| (i64::from(row.event.sequence), row.rowid))
             .max();
         Ok(Page {
             rows: all,
@@ -1327,7 +1341,7 @@ impl<'db> HistoryReader<'db> {
                 pack_page(rows, filter, source)
             }
         };
-        page.rows.sort_by_key(|row| (row.event.sequence, row.rowid));
+        self.sort_across_runs(&mut page.rows).await?;
         page.last_rowid = page.rows.iter().map(|row| row.rowid).max();
         Ok(page)
     }
@@ -1444,7 +1458,7 @@ impl<'db> HistoryReader<'db> {
         let last_rowid = all.iter().map(|row| row.rowid).max();
         let last_chat_key = all
             .iter()
-            .map(|row| (row.event.created_at, row.rowid))
+            .map(|row| (i64::from(row.event.sequence), row.rowid))
             .max();
         Ok(Page {
             rows: all,
@@ -1461,10 +1475,11 @@ impl<'db> HistoryReader<'db> {
         except_run: Option<&str>,
         filter: EventFilter<'_>,
     ) -> Result<Page, HistoryError> {
-        Ok(self
+        let mut page = self
             .session_events_after(session_id, except_run, i64::MIN, filter)
-            .await?
-            .sorted_for_chat())
+            .await?;
+        self.sort_across_runs(&mut page.rows).await?;
+        Ok(page)
     }
 
     pub async fn session_tail(
@@ -1492,6 +1507,150 @@ impl<'db> HistoryReader<'db> {
         };
         page.rows.sort_by_key(|row| row.rowid);
         Ok(page)
+    }
+
+    async fn sort_across_runs(&self, rows: &mut [HistoryRow]) -> Result<(), HistoryError> {
+        let mut first_rowids = HashMap::new();
+        for row in rows.iter() {
+            let first = first_rowids
+                .entry(row.event.run_id.as_str())
+                .or_insert(row.rowid);
+            *first = (*first).min(row.rowid);
+        }
+        if first_rowids.len() <= 1 {
+            sort_run_events(rows);
+            return Ok(());
+        }
+        let runs: Vec<_> = first_rowids.keys().copied().collect();
+        let mut positions = HashMap::new();
+        for chunk in runs.chunks(RECONSTRUCT_BATCH_ROWS) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            positions.extend(self.db.query_all(
+                format!("SELECT id, job_id, run_seq, created_at, rowid FROM runs WHERE id IN ({placeholders})"),
+                chunk.iter().map(|id| Value::Text((*id).to_string())).collect::<Vec<_>>(),
+                |row| Ok((row.text(0)?, (row.opt_text(1)?, row.opt_i64(2)?, row.i64(3)?, row.i64(4)?))),
+            ).await?);
+        }
+        let unknown_runs: HashMap<String, i64> = first_rowids
+            .into_iter()
+            .map(|(id, first)| (id.to_string(), first))
+            .collect();
+        rows.sort_by(|left, right| {
+            let key = |row: &HistoryRow| {
+                let run = row.event.run_id.as_str();
+                let position = positions.get(run);
+                (
+                    position.and_then(|p| p.0.as_deref()),
+                    position.and_then(|p| p.1),
+                    position.map_or(i64::MAX, |p| p.2),
+                    position.map_or(unknown_runs[run], |p| p.3),
+                    row.event.sequence,
+                    row.rowid,
+                )
+            };
+            key(left).cmp(&key(right))
+        });
+        Ok(())
+    }
+
+    pub async fn run_arrivals(
+        &mut self,
+        run_id: &str,
+        after: i64,
+        through: i64,
+        filter: EventFilter<'_>,
+    ) -> Result<Vec<HistoryRow>, HistoryError> {
+        if after >= through || filter.event_types.is_some_and(<[_]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        match self.source_of_run(run_id).await? {
+            Source::Hot => {
+                let sql = statements::run_arrivals(&filter);
+                let mut binds = vec![Value::Text(run_id.to_string()), Value::Integer(through)];
+                binds.extend(filter.type_clause(3).1);
+                // WHY: Turso seeks into the run's index but cannot seek its implicit rowid suffix.
+                // Walk from the newest row and stop directly instead of filtering the old prefix.
+                let raw = self
+                    .db
+                    .read(move |conn| {
+                        Box::pin(async move {
+                            let mut rows = conn.query(sql, binds).await?;
+                            let mut selected = Vec::new();
+                            while let Some(row) = rows.next().await? {
+                                if row.i64(HotRow::COLUMN_COUNT - 1)? <= after {
+                                    break;
+                                }
+                                if let Some(row) = select_hot_row(&row)?.2 {
+                                    selected.push(row);
+                                }
+                            }
+                            Ok(selected)
+                        })
+                    })
+                    .await?;
+                Ok(reconstruct_hot_rows(self.db, raw, filter).await)
+            }
+            Source::Pack(source) => {
+                let pack = self.pack(&source.content_hash).await?;
+                let mut rows = Vec::new();
+                for row in pack_rows(&pack, run_id, after) {
+                    let row = row?;
+                    if row.rowid > through {
+                        break;
+                    }
+                    if filter.wants(&row.event.event_type) {
+                        rows.push(row);
+                    }
+                }
+                Ok(pack_page(rows, filter, source).rows)
+            }
+        }
+    }
+
+    pub async fn hot_job_run_watermarks(
+        &self,
+        job_id: &str,
+    ) -> Result<HashMap<String, i64>, HistoryError> {
+        let rows = self
+            .db
+            .query_all(
+                statements::HOT_JOB_RUN_WATERMARKS,
+                (job_id.to_string(),),
+                |row| Ok((row.text(0)?, row.opt_i64(1)?)),
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(run, rowid)| Some((run, rowid?)))
+            .collect())
+    }
+
+    pub async fn overlay_packed_run_watermarks(
+        &mut self,
+        run_ids: &[String],
+        watermarks: &mut HashMap<String, i64>,
+    ) -> Result<(), HistoryError> {
+        let mut groups = HashMap::<String, HashSet<&str>>::new();
+        for run_id in run_ids {
+            if let Source::Pack(source) = self.source_of_run(run_id).await? {
+                watermarks.remove(run_id);
+                groups
+                    .entry(source.content_hash)
+                    .or_default()
+                    .insert(run_id);
+            }
+        }
+        for (content_hash, runs) in groups {
+            let pack = self.pack(&content_hash).await?;
+            watermarks.extend(
+                pack.manifest()
+                    .runs
+                    .iter()
+                    .filter(|run| runs.contains(run.id.as_str()))
+                    .filter_map(|run| Some((run.id.clone(), run.max_rowid?))),
+            );
+        }
+        Ok(())
     }
 
     pub async fn session_max_rowid(
@@ -1621,10 +1780,12 @@ pub struct HotPage {
 }
 
 impl HotPage {
-    fn push(&mut self, (rowid, created_at, row): (i64, i64, Option<HotRow>)) {
+    fn push(&mut self, (rowid, sequence, row): (i64, Option<i64>, Option<HotRow>)) {
         self.fetched += 1;
-        let key = (created_at, rowid);
-        self.last_chat_key = Some(self.last_chat_key.map_or(key, |last| last.max(key)));
+        if let Some(sequence) = sequence {
+            let key = (sequence, rowid);
+            self.last_chat_key = Some(self.last_chat_key.map_or(key, |last| last.max(key)));
+        }
         self.last_rowid = Some(self.last_rowid.map_or(rowid, |last| last.max(rowid)));
         if let Some(row) = row {
             self.rows.push(row);
@@ -1698,7 +1859,7 @@ pub async fn gather_hot_page(
     Ok(page)
 }
 
-fn select_hot_row(row: &turso::Row) -> DbResult<(i64, i64, Option<HotRow>)> {
+fn select_hot_row(row: &turso::Row) -> DbResult<(i64, Option<i64>, Option<HotRow>)> {
     let rowid = row.i64(EVENT_COLUMN_COUNT + EXTRA_COLUMN_COUNT)?;
     let hot = match event_from_row(row) {
         Ok(event) => Some(HotRow {
@@ -1708,7 +1869,7 @@ fn select_hot_row(row: &turso::Row) -> DbResult<(i64, i64, Option<HotRow>)> {
         }),
         Err(_) => None,
     };
-    Ok((rowid, row.i64(8)?, hot))
+    Ok((rowid, row.i64(3).ok(), hot))
 }
 
 fn extras_from_row(row: &turso::Row) -> DbResult<EventExtras> {
@@ -1930,7 +2091,7 @@ fn pack_page(mut rows: Vec<HistoryRow>, filter: EventFilter<'_>, source: PackRef
     let last_rowid = rows.iter().map(|row| row.rowid).max();
     let last_chat_key = rows
         .iter()
-        .map(|row| (row.event.created_at, row.rowid))
+        .map(|row| (i64::from(row.event.sequence), row.rowid))
         .max();
     Page {
         rows,

@@ -1952,6 +1952,7 @@ async fn recover_prior_publication(
                     .await
                     {
                         Ok(db) => record_accepted_branch_head(
+                            orch,
                             &db,
                             publication.project_id,
                             branch,
@@ -2094,8 +2095,15 @@ pub(crate) async fn publish_available_delta(
     if let Some(trace) = trace {
         trace.record_publication(&timings);
     }
-    let export =
-        record_accepted_branch_head(db, publication.project_id, branch, &landed.head, export).await;
+    let export = record_accepted_branch_head(
+        orch,
+        db,
+        publication.project_id,
+        branch,
+        &landed.head,
+        export,
+    )
+    .await;
     // WHY: Once the bookmark moves, later failures cannot report an unpublished commit.
     if let Some(job_id) = job_id {
         orch.invalidate_node_check_status(job_id, "logical-head-tree-or-contract-change");
@@ -2181,6 +2189,7 @@ impl SlotPublicationOutcome {
 // WHY: The object store and database cannot share a transaction. If projection fails,
 // retain the accepted commit and report pending bookkeeping.
 pub async fn record_accepted_branch_head(
+    orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
     branch: &str,
@@ -2188,7 +2197,7 @@ pub async fn record_accepted_branch_head(
     export: Result<(), String>,
 ) -> Result<(), String> {
     match crate::merge_requests::queries::synchronize_accepted_branch_head(
-        db, project_id, branch, head,
+        orch, db, project_id, branch, head,
     )
     .await
     {

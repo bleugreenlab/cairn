@@ -3,19 +3,45 @@ use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 pub(crate) async fn synchronize_accepted_branch_head(
+    orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
     project_id: &str,
     branch: &str,
     head: &str,
 ) -> DbResult<()> {
-    db.execute(
-        "UPDATE merge_requests SET head_sha = ?1, updated_at = ?4
-         WHERE project_id = ?2 AND source_branch = ?3 AND status = 'open'
-           AND head_sha IS NOT ?1",
-        params![head, project_id, branch, chrono::Utc::now().timestamp()],
-    )
-    .await?;
+    for job_id in update_accepted_branch_head(db, project_id, branch, head).await? {
+        orch.pr().merge_inputs_changed(orch, &job_id);
+    }
     Ok(())
+}
+
+async fn update_accepted_branch_head(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+) -> DbResult<Vec<String>> {
+    let coordinates = (project_id.to_owned(), branch.to_owned(), head.to_owned());
+    db.write(move |conn| {
+        let (project_id, branch, head) = coordinates.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "UPDATE merge_requests SET head_sha = ?1, updated_at = ?4
+                     WHERE project_id = ?2 AND source_branch = ?3 AND status = 'open'
+                       AND head_sha IS NOT ?1
+                     RETURNING job_id",
+                    params![head, project_id, branch, chrono::Utc::now().timestamp()],
+                )
+                .await?;
+            let mut jobs = Vec::new();
+            while let Some(row) = rows.next().await? {
+                jobs.push(row.text(0)?);
+            }
+            Ok(jobs)
+        })
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +108,7 @@ mod publication_requirement_tests {
 
     use super::{
         classify_publication_rows, publication_requirement_for_managed_branch,
-        PublicationRequirement,
+        update_accepted_branch_head, PublicationRequirement,
     };
 
     #[test]
@@ -145,15 +171,16 @@ mod publication_requirement_tests {
              ('mr-child', 'job-child', 'p-a', 'Child', 'child', 'agent/shared', 'open', 1, 1, 1)",
             (),
         ).await.unwrap();
-        let export = crate::runs::publication::record_accepted_branch_head(
-            &db,
-            "p-a",
-            "agent/shared",
-            "accepted",
-            Err("export pending".to_string()),
-        )
-        .await;
-        assert_eq!(export, Err("export pending".to_string()));
+        let affected = update_accepted_branch_head(&db, "p-a", "agent/shared", "accepted")
+            .await
+            .unwrap();
+        assert_eq!(affected, ["job-a"]);
+        assert!(
+            update_accepted_branch_head(&db, "p-a", "agent/shared", "accepted")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             db.query_opt_text("SELECT head_sha FROM merge_requests WHERE id = 'mr-a'", ())
                 .await

@@ -1071,6 +1071,8 @@ pub fn stop_job(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
         format!("Failed to recompute job {job_id} after job-level stop: {error}")
     })?;
 
+    orch.pr().merge_inputs_changed(orch, job_id);
+
     let (prompt_change, turn_change) = run_db_blocking({
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
@@ -2211,6 +2213,11 @@ fn stop_session_with_pause_intent(
         }
     }
 
+    if reason == StopReason::OperatorStop {
+        if let Some(job_id) = job_id_for_run(orch, run_id) {
+            orch.pr().merge_inputs_changed(orch, &job_id);
+        }
+    }
     Ok(())
 }
 

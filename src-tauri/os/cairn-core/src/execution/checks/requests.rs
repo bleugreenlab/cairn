@@ -567,6 +567,25 @@ pub async fn requests_of_cadence(
     .map_err(|error| format!("read the {cadence} requests of job {requester_job_id}: {error}"))
 }
 
+pub(crate) async fn requests_of_cadence_at(
+    db: &LocalDb,
+    job_id: &str,
+    cadence: &str,
+    head: &str,
+) -> Result<Vec<CheckRequestRow>, String> {
+    db.query_all(
+        format!(
+            "SELECT {ROW_COLUMNS} FROM check_requests
+              WHERE requester_job_id=?1 AND cadence=?2 AND commit_sha=?3
+              ORDER BY number DESC"
+        ),
+        (job_id.to_string(), cadence.to_string(), head.to_string()),
+        CheckRequestRow::from_row,
+    )
+    .await
+    .map_err(|error| format!("read the {cadence} requests of job {job_id} at {head}: {error}"))
+}
+
 #[doc(hidden)]
 pub async fn open_cadence_requests_of_issue(
     db: &LocalDb,
@@ -2149,10 +2168,16 @@ pub async fn settle_row(
     SETTLED.send_modify(|generation| *generation += 1);
     if row.cadence.as_deref() == Some(PIN_BUMP_CADENCE) {
         if let Some(job_id) = row.requester_job_id.as_deref() {
+            orch.pr().merge_inputs_changed(orch, job_id);
             let _ = crate::orchestrator::wakes::route_checks_settled_edge(orch, job_id).await;
         }
     }
     super::handoff::on_settled(orch, row, &answer).await;
+    if row.cadence.as_deref() == Some(super::handoff::HANDOFF) {
+        if let Some(job_id) = row.requester_job_id.as_deref() {
+            orch.pr().merge_inputs_changed(orch, job_id);
+        }
+    }
     delivery::announce(orch, db, row, &answer, requester_parked).await;
     true
 }

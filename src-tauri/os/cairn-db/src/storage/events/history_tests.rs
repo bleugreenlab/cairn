@@ -96,8 +96,8 @@ async fn run_events_keep_chat_order_with_same_second_ties() {
         order[..3],
         [
             events.plain.as_str(),
-            events.tied.as_str(),
-            events.restored.as_str()
+            events.restored.as_str(),
+            events.tied.as_str()
         ]
     );
 }
@@ -1771,7 +1771,7 @@ async fn selected_hot_projection_offset_and_connection_gather_share_reconstructi
         .unwrap();
     assert_eq!(rows.len(), expected.rows.len());
     let mut rows = rows;
-    sort_chat_order(&mut rows);
+    sort_run_events(&mut rows);
     assert_eq!(fingerprint(&rows), fingerprint(&expected.rows));
     assert_read_cost(&db, before, reconstruction_cost);
 
@@ -1823,7 +1823,7 @@ async fn chat_pages_match_sources_and_preserve_chronological_ties() {
             after = page
                 .rows
                 .last()
-                .map(|row| (row.event.created_at, row.rowid));
+                .map(|row| (i64::from(row.event.sequence), row.rowid));
             let exhausted = page.fetched < 2;
             all.extend(page.rows);
             if exhausted {
@@ -1836,8 +1836,8 @@ async fn chat_pages_match_sources_and_preserve_chronological_ties() {
     assert_eq!(fingerprint(&hot), fingerprint(&pack));
     assert!(hot
         .windows(2)
-        .all(|rows| (rows[0].event.created_at, rows[0].rowid)
-            < (rows[1].event.created_at, rows[1].rowid)));
+        .all(|rows| (rows[0].event.sequence, rows[0].rowid)
+            < (rows[1].event.sequence, rows[1].rowid)));
 }
 
 #[tokio::test]
@@ -1937,13 +1937,11 @@ async fn full_hot_scopes_use_one_cursor_across_reconstruction_batches() {
 }
 
 #[tokio::test]
-async fn chronological_cursor_advances_past_a_fully_malformed_page() {
+async fn sequence_cursor_advances_past_a_fully_malformed_page() {
     let db = crate::storage::migrated_test_db("seam-chat-malformed-cursor").await;
     let events = seed_fixture_execution(&db, "seam-chat-malformed-cursor").await;
-    // WHY: SQLite integer affinity lets a historic row hold a non-integer sequence; the
-    // chronological key stays valid while decoding the Event fails.
     db.execute(
-        "UPDATE events SET sequence = 'malformed' WHERE id = ?1",
+        "UPDATE events SET timestamp = 'malformed' WHERE id = ?1",
         (events.second_run,),
     )
     .await

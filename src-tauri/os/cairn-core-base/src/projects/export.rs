@@ -74,6 +74,7 @@ const EXPORT_ONLY: &[TableCopySpec] = &[
 const EXPORT_KEYED: &[(&str, &str)] = &[];
 
 const EXPORT_EXCLUDED: &[(&str, &str)] = &[
+    ("merge_intents", "this install's deferred landing authorization and pending delivery destination must not be replayed by an importing host"),
     ("thread_store_imports", "this install's receipt that a thread's old database file was copied in; the copied rows are exported themselves"),
     ("search_source_cursors", "this install's search-index state: what its index last ingested from each source; a destination indexes from scratch"),
     ("outbound_calls", "install-local egress audit, evicted after 90 days"),
@@ -102,6 +103,10 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("queue_turn_stops", "this runner's ledger of turns its queue stopped; a destination runner's queue keeps its own"),
     ("session_skyline_cache", "derived skyline data stamped with the source database clock; rebuild from imported events and vibes"),
     ("session_skyline_cache_chunks", "derived skyline data stamped with the source database clock; rebuild from imported events and vibes"),
+    ("job_skyline_cache", "rebuildable job skyline header"),
+    ("job_skyline_cache_chunks", "rebuildable job skyline chunks"),
+    ("job_skyline_vibe_mutations", "database-local color change journal for a derived skyline"),
+    ("job_skyline_watermarks", "database-local job event summary; destination inserts maintain their own summary"),
     ("session_skyline_watermarks", "database-local event/vibe summaries and ABA tombstones; destination inserts maintain their own summaries"),
     ("skyline_vibe_mutations", "database-local vibe mutation journal including deletion tombstones; destination vibe inserts maintain their own journal"),
     ("requests", "install-local operator authorization/runtime evidence; must not export or delete with project"),

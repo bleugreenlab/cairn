@@ -627,7 +627,7 @@ async fn apply_batch(
                                             );
                                         }
                                         Ok(event_db) => {
-                                            let (session_id, issue_id, thread_id) =
+                                            let (session_id, issue_id, thread_id, job_id) =
                                                 match queries::skyline_scope_for_event_async(
                                                     &event_db, event_id,
                                                 )
@@ -640,7 +640,7 @@ async fn apply_batch(
                                                         event_id,
                                                         e
                                                     );
-                                                        (None, None, None)
+                                                        (None, None, None, None)
                                                     }
                                                 };
                                             let _ = emitter.emit(
@@ -650,6 +650,7 @@ async fn apply_batch(
                                                     "action": "upsert",
                                                     "eventId": event_id,
                                                     "event_id": event_id,
+                                                    "jobId": job_id,
                                                     "sessionId": session_id,
                                                     "session_id": session_id,
                                                     "issueId": issue_id,

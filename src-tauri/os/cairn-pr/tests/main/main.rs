@@ -1,3 +1,4 @@
+mod armed_merge;
 #[path = "../../../cairn-core/tests/main/common/repo.rs"]
 #[allow(dead_code)]
 mod common;

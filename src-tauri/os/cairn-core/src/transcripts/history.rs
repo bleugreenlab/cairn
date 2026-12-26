@@ -27,7 +27,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(audit.events[0].id, fixture.plain);
-        assert_eq!(audit.events[1].id, fixture.tied);
+        assert_eq!(audit.events[1].id, fixture.restored);
         assert_eq!(
             audit.reconstruction[&fixture.degraded],
             Reconstruction::Degraded
@@ -68,8 +68,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 fixture.plain.as_str(),
-                "corrected",
-                fixture.restored.as_str()
+                fixture.restored.as_str(),
+                "corrected"
             ]
         );
         assert_eq!(
@@ -110,8 +110,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 fixture.plain.as_str(),
-                "corrected",
-                fixture.restored.as_str()
+                fixture.restored.as_str(),
+                "corrected"
             ]
         );
         let late_audit = load_job_history(&db, "job-1", HistoryMode::Audit)

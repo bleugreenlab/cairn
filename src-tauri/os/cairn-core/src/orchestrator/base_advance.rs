@@ -525,6 +525,7 @@ impl Publisher<'_> {
             format!("`{branch}` was not published: the store has no bookmark of that name")
         })?;
         crate::merge_requests::queries::synchronize_accepted_branch_head(
+            self.orch,
             &self.owner.db,
             &self.owner.project_id,
             branch,
@@ -696,6 +697,7 @@ impl Publisher<'_> {
                 ) = &taken
                 {
                     crate::merge_requests::queries::synchronize_accepted_branch_head(
+                        self.orch,
                         &self.owner.db,
                         &self.owner.project_id,
                         branch,
@@ -3346,7 +3348,7 @@ async fn take_origin_copy(
         .await?;
     if let Some(head) = outcome.settled_head() {
         crate::merge_requests::queries::synchronize_accepted_branch_head(
-            db, project_id, branch, head,
+            orch, db, project_id, branch, head,
         )
         .await
         .map_err(|error| {

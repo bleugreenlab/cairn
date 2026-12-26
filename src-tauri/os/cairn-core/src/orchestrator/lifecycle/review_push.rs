@@ -403,6 +403,9 @@ fn withdrawn_turn_end_wave(orch: &Orchestrator, job_id: &str) -> Option<String> 
 
 // WHY: Settlement before the wave claims its slot would report its pending lanes as absent.
 pub(crate) fn spawn_checks_settled_edge(orch: &Orchestrator, job_id: &str) {
+    if !orch.turn_end_checks_in_flight(job_id) {
+        orch.pr().merge_inputs_changed(orch, job_id);
+    }
     let edge_orch = orch.clone();
     let job_id = job_id.to_string();
     orch.spawn_detached(async move {

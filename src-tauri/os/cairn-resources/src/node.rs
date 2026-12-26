@@ -4454,6 +4454,19 @@ pub(super) async fn dated_artifact_rows(
     Ok(out)
 }
 
+fn with_armed_merge_json(
+    body: &str,
+    status: &cairn_pr::armed_merge::ArmedMergeStatus,
+) -> Result<String, String> {
+    let mut fields: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(body).map_err(|error| format!("Invalid PR artifact JSON: {error}"))?;
+    fields.insert(
+        "armed_merge".into(),
+        serde_json::to_value(status).map_err(|error| error.to_string())?,
+    );
+    serde_json::to_string(&fields).map_err(|error| error.to_string())
+}
+
 pub(super) async fn read_node_artifact(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     coordinates: ArtifactCoordinates<'_>,
@@ -4545,14 +4558,26 @@ pub(super) async fn read_node_artifact(
         }
     };
 
-    if format == ArtifactFormat::Json {
-        return Ok(body);
-    }
-
     let resolved_name = artifact
         .as_ref()
         .and_then(|a| a.schema_name())
         .or(artifact_name);
+    let armed_merge = if resolved_name == Some("create-pr") {
+        match cairn_core::merge_requests::context::try_resolve_mr_context_for_job(db, &job.id).await
+        {
+            Ok(Some(pr)) => cairn_pr::armed_merge::read_status(orch, db, &pr.mr_id).await,
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        }
+    } else {
+        Ok(None)
+    };
+    if format == ArtifactFormat::Json {
+        return match armed_merge? {
+            Some(status) if artifact.is_some() => with_armed_merge_json(&body, &status),
+            _ => Ok(body),
+        };
+    }
     let artifact_uri =
         build_node_artifact_uri_named(project_key, number, exec_seq, node_name, resolved_name);
 
@@ -4572,6 +4597,13 @@ pub(super) async fn read_node_artifact(
         Some(state) => with_review_line(&body, &state.line()),
         None => body,
     };
+    match armed_merge {
+        Ok(Some(status)) => output = with_review_line(&output, &status.to_string()),
+        Err(error) => {
+            output = with_review_line(&output, &format!("Merge readiness unavailable: {error}"));
+        }
+        Ok(None) => {}
+    }
     if let Some(plan) = artifact.as_ref().filter(|_| resolved_name == Some("plan")) {
         let overlaps =
             super::active_overlap::lookup(orch, db, project_key, number, &job.id, Some(&plan.data))

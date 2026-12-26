@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::models::Event;
-use crate::storage::events::history::{sort_chat_order, EventFilter, HistoryReader};
+use crate::storage::events::history::{sort_run_events, statements, EventFilter, HistoryReader};
 use crate::storage::events::{Reconstruction, RECONSTRUCT_BATCH_ROWS};
 use crate::storage::message_replacements::{installed_history, project_events, HistoryReplacement};
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
@@ -86,17 +86,12 @@ async fn load_job_history_paged(
     let page_rows = page_rows.max(1);
     let changes = installed_history(db, job_id).await?;
     let runs = db
-        .query_all(
-            "SELECT id, run_seq FROM runs WHERE job_id = ?1 ORDER BY created_at ASC, rowid ASC",
-            (job_id.to_string(),),
-            |row| Ok((row.text(0)?, row.opt_i64(1)?)),
-        )
+        .query_all(statements::JOB_RUN_ORDINALS, (job_id.to_string(),), |row| {
+            Ok((row.text(0)?, row.i64(1)?))
+        })
         .await?;
     let run_ids: Vec<_> = runs.iter().map(|(id, _)| id.clone()).collect();
-    let run_sequences = runs
-        .into_iter()
-        .filter_map(|(id, seq)| Some((id, seq?)))
-        .collect();
+    let run_sequences = runs.into_iter().collect();
     let mut reader = HistoryReader::new(db);
     reader.prime_runs(&run_ids).await?;
     let mut ordered = Vec::new();
@@ -125,7 +120,7 @@ async fn load_job_history_paged(
                 break;
             }
         }
-        sort_chat_order(&mut events);
+        sort_run_events(&mut events);
         for row in events {
             source_rowids.insert(row.event.id.clone(), row.rowid);
             reconstruction.insert(row.event.id.clone(), row.reconstruction);
@@ -325,11 +320,11 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "r-plain", "r-zstd", "r-secret", "a-0", "a-1", "c-8", "c-9", "c-6", "c-7", "c-4",
-                "c-5", "c-2", "c-3", "c-0", "c-1"
+                "r-zstd", "r-plain", "r-secret", "c-0", "c-1", "c-2", "c-3", "c-4", "c-5", "c-6",
+                "c-7", "c-8", "c-9", "a-0", "a-1"
             ]
         );
-        assert!(paged.events[1].data.contains("from the archive"));
+        assert!(paged.events[0].data.contains("from the archive"));
         assert!(!paged.events[2].data.contains("sk-paged-secret"));
         assert!(
             live_between_pages.len() >= 6,

@@ -593,11 +593,11 @@ pub(super) async fn rearm(orch: &Orchestrator) {
                         None,
                     )
                     .await;
-                    drop(guard);
                     if let Err(error) = complete(&db, &id, result.as_deref()).await {
                         log::error!("write-wave {id} completion checkpoint failed: {error}");
                         return;
                     }
+                    drop(guard);
                     result
                 };
                 if let Some(summary) = summary {

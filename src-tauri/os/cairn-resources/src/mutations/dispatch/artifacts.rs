@@ -259,15 +259,18 @@ pub(super) async fn dispatch(
                     build_failure(
                         index,
                         item,
-                        "payload.action must be a string (merge|close|refresh|publish)",
+                        "payload.action must be a string (merge|merge_when_ready|cancel_merge|close|refresh|publish)",
                     )
                 })?;
-                if !matches!(action, "merge" | "close" | "refresh" | "publish") {
+                if !matches!(
+                    action,
+                    "merge" | "merge_when_ready" | "cancel_merge" | "close" | "refresh" | "publish"
+                ) {
                     return Err(build_failure(
                         index,
                         item,
                         format!(
-                            "unknown PR action '{action}'; expected merge|close|refresh|publish"
+                            "unknown PR action '{action}'; expected merge|merge_when_ready|cancel_merge|close|refresh|publish"
                         ),
                     ));
                 }
@@ -288,11 +291,14 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
                 let db = orch.db.for_project(project).await;
-                let (mr_context, waited) =
-                    cairn_pr::resolve_artifact_pr_context(&db, &job_id, !dry_run)
-                        .await
-                        .map_err(|error| build_failure(index, item, error))?;
-                let job_id = mr_context.job_id;
+                let (mr_context, waited) = cairn_pr::resolve_artifact_pr_context(
+                    &db,
+                    &job_id,
+                    !dry_run && action != "cancel_merge",
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+                let job_id = mr_context.job_id.clone();
                 let forge_refusal = |error: String| {
                     let job_id = job_id.clone();
                     async move {
@@ -338,6 +344,7 @@ pub(super) async fn dispatch(
                                 resolution_attribution(orch, request).await,
                                 precondition,
                                 request.run_id.as_deref(),
+                                None,
                             )
                             .await
                             {
@@ -346,6 +353,47 @@ pub(super) async fn dispatch(
                                     return Err(action_failure(forge_refusal(error).await))
                                 }
                             }
+                        }
+                    }
+                    "merge_when_ready" => {
+                        let caller = writer(orch, request).await.map_err(action_failure)?;
+                        let (attribution, subscriber_job_id) = match caller {
+                            Writer::Operator => (
+                                cairn_pr::actions::PrResolutionAttribution::operator_ui(),
+                                None,
+                            ),
+                            Writer::Run { home, job_id } => (
+                                cairn_pr::actions::PrResolutionAttribution::agent(home),
+                                Some(job_id),
+                            ),
+                        };
+                        if dry_run {
+                            format!("Would arm a head-pinned merge for {node_id}/{artifact_label}")
+                        } else {
+                            cairn_pr::armed_merge::arm(
+                                orch,
+                                &db,
+                                &mr_context,
+                                cairn_pr::armed_merge::ArmMerge {
+                                    method: payload_str(payload, "method", &[]).map(str::to_owned),
+                                    precondition,
+                                    attribution,
+                                    subscriber_job_id,
+                                    response_run_id: request.run_id.as_deref(),
+                                },
+                            )
+                            .await
+                            .map_err(action_failure)?
+                        }
+                    }
+                    "cancel_merge" => {
+                        writer(orch, request).await.map_err(action_failure)?;
+                        if dry_run {
+                            format!("Would cancel the armed merge for {node_id}/{artifact_label}")
+                        } else {
+                            cairn_pr::armed_merge::cancel(orch, &db, &mr_context.mr_id)
+                                .await
+                                .map_err(action_failure)?
                         }
                     }
                     "close" => {
@@ -406,7 +454,7 @@ pub(super) async fn dispatch(
                             index,
                             item,
                             format!(
-                                "unknown PR action '{other}'; expected merge|close|refresh|publish"
+                                "unknown PR action '{other}'; expected merge|merge_when_ready|cancel_merge|close|refresh|publish"
                             ),
                         ))
                     }

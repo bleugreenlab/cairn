@@ -1170,6 +1170,9 @@ impl WriteChecksInFlightGuard {
 impl Drop for WriteChecksInFlightGuard {
     fn drop(&mut self) {
         self.orch.end_write_checks(&self.job_id);
+        self.orch
+            .pr()
+            .merge_inputs_changed(&self.orch, &self.job_id);
         let _ = self.orch.services.emitter.emit(
             "db-change",
             crate::notify::check_result_cache_db_change("update", Some(&self.job_id), None, true),

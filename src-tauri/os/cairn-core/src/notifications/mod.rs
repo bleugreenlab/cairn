@@ -233,8 +233,48 @@ async fn read_project_entries(
     let mut entries = derive::stored(db, project, view, since, now).await?;
     entries.extend(derive::holds(holds, project));
     entries.extend(derive::release_failures(local, project, view, since).await?);
+    entries.extend(armed_merge_outcomes(db, project, since).await?);
     derive::attach_headlines(db, project, &mut entries).await;
     Ok(entries)
+}
+
+async fn armed_merge_outcomes(
+    db: &LocalDb,
+    project: &ProjectRef,
+    since: i64,
+) -> Result<Vec<OperatorNotification>, String> {
+    let rows = db
+        .query_all(
+            "SELECT i.intent_id, i.outcome, i.settled_at, m.job_id
+           FROM merge_requests m JOIN merge_intents i ON i.merge_request_id = m.id
+          WHERE m.project_id = ?1 AND i.actor_kind = 'operator-ui'
+            AND i.state = 'settled' AND i.settled_at >= ?2
+          ORDER BY i.settled_at DESC, i.intent_id LIMIT ?3",
+            params![project.id.as_str(), since, ALL_VIEW_CAP_PER_PROJECT as i64],
+            |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.text(3)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut notices = Vec::with_capacity(rows.len());
+    for (id, outcome, at, job_id) in rows {
+        let Some(home) = cairn_db::lineage::home_uri_for_job(db, &job_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        notices.push(derive::entry(
+            project,
+            format!("armed-merge:{id}"),
+            NotificationKind::Notice,
+            at,
+            format!("Armed PR merge: {outcome}"),
+            format!("{home}/create-pr"),
+            None,
+            None,
+        ));
+    }
+    Ok(notices)
 }
 
 #[doc(hidden)]

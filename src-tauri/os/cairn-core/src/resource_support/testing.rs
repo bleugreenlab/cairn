@@ -194,6 +194,7 @@ impl ResourcePort for ResourceTripwire {
     }
     fn compose_thread_seed_with_policy<'a>(
         &'a self,
+        _: &'a Orchestrator,
         _: &'a LocalDb,
         _: &'a str,
         _: i64,
@@ -204,6 +205,7 @@ impl ResourcePort for ResourceTripwire {
     }
     fn compose_replacement_seed<'a>(
         &'a self,
+        _: &'a Orchestrator,
         _: &'a LocalDb,
         _: &'a DbJob,
         _: &'a crate::resource_support::values::ReplacementCut,
@@ -458,16 +460,18 @@ impl ResourcePort for EventSeedResourcePort {
     }
     fn compose_thread_seed_with_policy<'a>(
         &'a self,
+        orch: &'a Orchestrator,
         db: &'a LocalDb,
         job_id: &'a str,
         now: i64,
         policy: SeedPolicy,
         observer: &'a WorkObserver,
     ) -> BoxFuture<'a, Result<ThreadSeed, String>> {
-        ResourceTripwire.compose_thread_seed_with_policy(db, job_id, now, policy, observer)
+        ResourceTripwire.compose_thread_seed_with_policy(orch, db, job_id, now, policy, observer)
     }
     fn compose_replacement_seed<'a>(
         &'a self,
+        orch: &'a Orchestrator,
         db: &'a LocalDb,
         job: &'a DbJob,
         cut: &'a crate::resource_support::values::ReplacementCut,
@@ -475,7 +479,7 @@ impl ResourcePort for EventSeedResourcePort {
         policy: SeedPolicy,
         observer: &'a WorkObserver,
     ) -> BoxFuture<'a, Result<String, String>> {
-        ResourceTripwire.compose_replacement_seed(db, job, cut, now, policy, observer)
+        ResourceTripwire.compose_replacement_seed(orch, db, job, cut, now, policy, observer)
     }
     fn reseed_verbatim_baseline_bytes<'a>(
         &'a self,

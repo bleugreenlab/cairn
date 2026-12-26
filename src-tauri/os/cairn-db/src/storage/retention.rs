@@ -192,6 +192,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     tiered("turn_embeddings").budget(1_024),
     tiered("session_skyline_cache").budget(64),
     owned("session_skyline_cache_chunks", "session_skyline_cache").budget(704),
+    tiered("job_skyline_cache").budget(64),
+    owned("job_skyline_cache_chunks", "job_skyline_cache").budget(704),
+    owned("job_skyline_vibe_mutations", "jobs"),
+    keep("job_skyline_watermarks", "persistent job mutation identity, including deletion tombstones"),
     keep("session_skyline_watermarks", "persistent session mutation identity, including deletion tombstones"),
     keep("skyline_vibe_mutations", "last vibe mutation per session/event, including deletion tombstones"),
     keep(
@@ -536,6 +540,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("pr_node_port_fires", "executions"),
     owned("pr_publish_attempts", "action_runs"),
     owned("merge_attempt_events", "merge_requests"),
+    owned("merge_intents", "merge_requests"),
     owned("pr_resolution_attributions", "merge_requests").budget(32),
     owned("pr_submissions", "merge_requests"),
     owned("human_base_merge_policy_events", "projects"),

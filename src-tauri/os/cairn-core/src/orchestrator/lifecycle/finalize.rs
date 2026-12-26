@@ -1566,6 +1566,9 @@ fn finalize_run_inner(
         );
     }
 
+    if let Some(job_id) = job_id.as_deref() {
+        orch.pr().merge_inputs_changed(orch, job_id);
+    }
     try_resume_delegated_parent(orch, run_id);
 
     let _ = orch

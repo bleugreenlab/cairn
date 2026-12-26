@@ -23,7 +23,65 @@ pub async fn record_event_change(
     Ok(())
 }
 
+pub async fn record_job_event_change(
+    conn: &TrackedConnection,
+    job_id: &str,
+    count_delta: i64,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE job_skyline_watermarks
+         SET event_count = event_count + ?2, event_revision = event_revision + 1,
+             event_reset_revision = event_revision + 1
+         WHERE job_id = ?1",
+        turso::params![job_id, count_delta],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn retire_job_skyline_watermarks(
+    conn: &TrackedConnection,
+    jobs: &str,
+    owner_id: &str,
+) -> DbResult<()> {
+    conn.execute(
+        &format!(
+            "UPDATE job_skyline_watermarks
+             SET event_count = 0, event_revision = event_revision + 1,
+                 event_reset_revision = event_revision + 1, edge_run_seq = 0, edge_sequence = 0
+             WHERE job_id IN ({jobs})"
+        ),
+        [owner_id],
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn record_event_insert(conn: &TrackedConnection, event_id: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO job_skyline_watermarks
+            (job_id, event_count, event_revision, edge_run_seq, edge_sequence)
+         SELECT r.job_id, 1, 1, r.run_seq, e.sequence
+         FROM events e JOIN runs r ON r.id = e.run_id
+         WHERE e.id = ?1 AND r.job_id IS NOT NULL
+         ON CONFLICT(job_id) DO UPDATE SET
+            event_count = event_count + 1,
+            event_revision = event_revision + 1,
+            event_reset_revision = CASE
+                WHEN (excluded.edge_run_seq, excluded.edge_sequence) <= (edge_run_seq, edge_sequence)
+                THEN event_revision + 1 ELSE event_reset_revision END,
+            edge_run_seq = MAX(edge_run_seq, excluded.edge_run_seq),
+            edge_sequence = CASE
+                WHEN excluded.edge_run_seq > edge_run_seq THEN excluded.edge_sequence
+                WHEN excluded.edge_run_seq = edge_run_seq THEN MAX(edge_sequence, excluded.edge_sequence)
+                ELSE edge_sequence END",
+        [event_id],
+    )
+    .await?;
+    record_session_event_insert(conn, event_id).await
+}
+
+async fn record_session_event_insert(conn: &TrackedConnection, event_id: &str) -> DbResult<()> {
     let mut rows = conn.query(
         "SELECT e.session_id, r.session_id, CASE WHEN r.session_id = e.session_id THEN 0 ELSE 1 END,
                 CASE WHEN r.session_id = e.session_id THEN r.created_at ELSE 0 END,
@@ -82,6 +140,29 @@ pub async fn record_event_insert(conn: &TrackedConnection, event_id: &str) -> Db
     Ok(())
 }
 
+pub async fn record_job_vibe_change(conn: &TrackedConnection, event_id: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO job_skyline_watermarks (job_id, vibe_revision)
+         SELECT r.job_id, 1 FROM events e JOIN runs r ON r.id = e.run_id
+         WHERE e.id = ?1 AND r.job_id IS NOT NULL
+         ON CONFLICT(job_id) DO UPDATE SET vibe_revision = vibe_revision + 1",
+        [event_id],
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO job_skyline_vibe_mutations (job_id, event_id, revision, css_color)
+         SELECT r.job_id, e.id, w.vibe_revision, v.css_color
+         FROM events e JOIN runs r ON r.id = e.run_id
+         JOIN job_skyline_watermarks w ON w.job_id = r.job_id
+         LEFT JOIN event_vibes v ON v.event_id = e.id WHERE e.id = ?1
+         ON CONFLICT(job_id, event_id) DO UPDATE SET
+             revision = excluded.revision, css_color = excluded.css_color",
+        [event_id],
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn record_vibe_change(
     conn: &TrackedConnection,
     session_id: &str,
@@ -116,6 +197,7 @@ pub struct EventMutationSnapshot {
     pub event_id: String,
     pub session_id: Option<String>,
     pub vibe_session_id: Option<String>,
+    pub job_id: Option<String>,
 }
 
 pub async fn snapshot_event(
@@ -124,8 +206,9 @@ pub async fn snapshot_event(
 ) -> DbResult<Option<EventMutationSnapshot>> {
     let mut rows = conn
         .query(
-            "SELECT e.session_id, v.session_id FROM events e
-         LEFT JOIN event_vibes v ON v.event_id = e.id WHERE e.id = ?1",
+            "SELECT e.session_id, v.session_id, r.job_id FROM events e
+         LEFT JOIN event_vibes v ON v.event_id = e.id
+         LEFT JOIN runs r ON r.id = e.run_id WHERE e.id = ?1",
             [event_id],
         )
         .await?;
@@ -136,6 +219,7 @@ pub async fn snapshot_event(
                 event_id: event_id.to_owned(),
                 session_id: row.opt_text(0)?,
                 vibe_session_id: row.opt_text(1)?,
+                job_id: row.opt_text(2)?,
             })
         })
         .transpose()
@@ -145,6 +229,9 @@ pub async fn record_event_delete(
     conn: &TrackedConnection,
     previous: &EventMutationSnapshot,
 ) -> DbResult<()> {
+    if let Some(job) = previous.job_id.as_deref() {
+        record_job_event_change(conn, job, -1).await?;
+    }
     if let Some(session) = previous.session_id.as_deref() {
         record_event_change(conn, session, -1, true).await?;
     }
@@ -162,7 +249,26 @@ pub async fn record_event_rewrite(
     if let Some(session) = previous_session_id {
         record_event_change(conn, session, -1, true).await?;
     }
-    record_event_insert(conn, event_id).await
+    record_event_data_change(conn, event_id, false).await?;
+    record_session_event_insert(conn, event_id).await
+}
+
+pub async fn record_event_data_change(
+    conn: &TrackedConnection,
+    event_id: &str,
+    notify_session: bool,
+) -> DbResult<()> {
+    if let Some(snapshot) = snapshot_event(conn, event_id).await? {
+        if let Some(job) = snapshot.job_id.as_deref() {
+            record_job_event_change(conn, job, 0).await?;
+        }
+        if notify_session {
+            if let Some(session) = snapshot.session_id.as_deref() {
+                record_event_change(conn, session, 0, true).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn delete_vibe(conn: &TrackedConnection, event_id: &str) -> DbResult<u64> {
@@ -181,6 +287,7 @@ pub async fn delete_vibe(conn: &TrackedConnection, event_id: &str) -> DbResult<u
         .execute("DELETE FROM event_vibes WHERE event_id = ?1", [event_id])
         .await?;
     if deleted > 0 {
+        record_job_vibe_change(conn, event_id).await?;
         if let Some(session) = session {
             record_vibe_change(conn, &session, event_id, -1).await?;
         }
@@ -193,6 +300,47 @@ mod tests {
     use super::*;
     use crate::storage::{DbError, LocalDb, MigrationRunner, TURSO_MIGRATIONS};
 
+    #[tokio::test]
+    async fn job_color_journal_distinguishes_an_eviction_from_a_deletion() {
+        let (_temp, db) = fixture().await;
+        db.execute_script(
+            "INSERT INTO jobs VALUES ('job');
+             UPDATE runs SET job_id = 'job', run_seq = 1 WHERE id = 'r';",
+        )
+        .await
+        .unwrap();
+        db.write(|conn| {
+            Box::pin(async move {
+                record_job_vibe_change(conn, "e").await?;
+                conn.execute("DELETE FROM event_vibes WHERE event_id = 'e'", ())
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        let journal = || {
+            db.query_one(
+                "SELECT revision, css_color FROM job_skyline_vibe_mutations
+                 WHERE job_id = 'job' AND event_id = 'e'",
+                (),
+                |row| Ok((row.i64(0)?, row.opt_text(1)?)),
+            )
+        };
+        assert_eq!(journal().await.unwrap(), (1, Some("red".to_string())));
+        db.write(|conn| {
+            Box::pin(async move {
+                conn.execute("INSERT INTO event_vibes VALUES('e',501,'a','red')", ())
+                    .await?;
+                delete_vibe(conn, "e").await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(journal().await.unwrap(), (2, None));
+    }
+
     async fn fixture() -> (tempfile::TempDir, LocalDb) {
         let temp = tempfile::tempdir().unwrap();
         let db = LocalDb::open(temp.path().join("skyline-hints.db"))
@@ -200,21 +348,28 @@ mod tests {
             .unwrap();
         db.execute_batch(
             "CREATE TABLE sessions(id TEXT PRIMARY KEY);
-             CREATE TABLE runs(id TEXT PRIMARY KEY, session_id TEXT, created_at INTEGER);
+             CREATE TABLE runs(id TEXT PRIMARY KEY, session_id TEXT, created_at INTEGER, job_id TEXT, run_seq INTEGER);
+             CREATE TABLE jobs(id TEXT PRIMARY KEY);
+             CREATE TABLE history_tier_runs(run_id TEXT, scope_id TEXT, event_rows INTEGER);
+             CREATE TABLE history_tier(scope_id TEXT, evicted_at INTEGER);
              CREATE TABLE events(id TEXT PRIMARY KEY, session_id TEXT, run_id TEXT, sequence INTEGER);
-             CREATE TABLE event_vibes(event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE, revision INTEGER, session_id TEXT);
+             CREATE TABLE event_vibes(event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE, revision INTEGER, session_id TEXT, css_color TEXT);
              CREATE TABLE session_skyline_cache(session_id TEXT, latest_event_created_at INTEGER);
              INSERT INTO sessions VALUES('a'),('b');
-             INSERT INTO runs VALUES('r','a',10),('other','b',20);
+             INSERT INTO runs VALUES('r','a',10,NULL,NULL),('other','b',20,NULL,NULL);
              INSERT INTO events VALUES('e','a','r',1);
-             INSERT INTO event_vibes VALUES('e',500,'a');
+             INSERT INTO event_vibes VALUES('e',500,'a','red');
              INSERT INTO session_skyline_cache VALUES('a',123);"
         ).await.unwrap();
         let migration = *TURSO_MIGRATIONS
             .iter()
             .find(|migration| migration.name() == "session_skyline_watermarks")
             .unwrap();
-        MigrationRunner::new(vec![migration])
+        let job_migration = *TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == "job_skyline_watermarks")
+            .unwrap();
+        MigrationRunner::new(vec![migration, job_migration])
             .run(&db)
             .await
             .unwrap();
@@ -339,7 +494,7 @@ mod tests {
         assert!(reinserted[2] > before[2]);
         db.write(|conn| {
             Box::pin(async move {
-                conn.execute("INSERT INTO event_vibes VALUES('again',501,'b')", ())
+                conn.execute("INSERT INTO event_vibes VALUES('again',501,'b','blue')", ())
                     .await?;
                 record_vibe_change(conn, "b", "again", 1).await?;
                 assert_eq!(delete_vibe(conn, "again").await?, 1);

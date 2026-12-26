@@ -875,7 +875,7 @@ async fn recover_recorded_bookmarks(
         .iter()
         .map(|(branch, head)| (*branch, head.as_str()))
         .collect();
-    super::default_landing::project_landing_heads(db, &pending.project_id, &heads).await?;
+    super::default_landing::project_landing_heads(orch, db, &pending.project_id, &heads).await?;
     drop(guard);
     Ok(())
 }

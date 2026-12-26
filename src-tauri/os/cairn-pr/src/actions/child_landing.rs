@@ -421,7 +421,7 @@ async fn land_if_unchanged(
             advance_landing_bookmarks(store, &moves)
         })?;
         if let Err(error) =
-            project_landing_heads(&db, &merge_context.project_id, &[(target, head)]).await
+            project_landing_heads(orch, &db, &merge_context.project_id, &[(target, head)]).await
         {
             log::warn!("landing: {error}");
         }

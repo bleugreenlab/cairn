@@ -967,7 +967,7 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
     let observer = cairn_core::internal::execution::jobs::liveness::WorkObserver::nothing();
     let rebuilt = orch
         .resources()
-        .compose_thread_seed_with_policy(&db, &job.id, now, Default::default(), &observer)
+        .compose_thread_seed_with_policy(&orch, &db, &job.id, now, Default::default(), &observer)
         .await
         .unwrap();
     assert!(
@@ -978,6 +978,138 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
         rebuilt.content
     );
     assert_census(&rebuilt.content, "2/3 resolved", &updated);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn armed_merge_status_reaches_artifact_issue_and_thread_seed() {
+    use crate::callback_fixtures::read_resource;
+    use cairn_core_base::merge_intents::{self, MergeIntentState, NewMergeIntent};
+
+    const HEAD: &str = "ddeedd112233445566778899aabbccddeeff0011";
+    const ARTIFACT: &str = "cairn://p/p/77/1/builder/create-pr";
+    const JSON_URI: &str = "cairn://p/p/77/1/builder/create-pr?format=json";
+    const STORED: &str = r#"{ "title": "Child PR", "body": "Ready for review" }"#;
+
+    let (orch, db) = thread_with_foldable_history("armed-merge-surfaces").await;
+    db.execute_script(format!(
+        "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at, parent_thread_id)
+           VALUES('child','p',77,'Child','active','none',1,1,'t');
+         INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+           VALUES('child-exec','ship','child','p','running',1,1);
+         INSERT INTO jobs(id, execution_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at)
+           VALUES('child-job','child-exec','child','p','complete','builder','builder',1,1);
+         INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at, is_local, head_sha)
+           VALUES('child-pr','child-job','p','child','Child PR','child','main','open',1,1,1,'{HEAD}');
+         INSERT INTO artifacts(id, job_id, artifact_type, output_name, data, confirmed, created_at, updated_at)
+           VALUES('child-artifact','child-job','create-pr','create-pr','{STORED}',1,1,1);"
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(read_resource(&orch, JSON_URI).await, STORED);
+    let intent = NewMergeIntent {
+        id: "intent".into(),
+        merge_request_id: "child-pr".into(),
+        head_sha: HEAD.into(),
+        actor_kind: "operator".into(),
+        actor_identity: None,
+        surface: "artifact".into(),
+        notification_destination: String::new(),
+        method: "squash".into(),
+        precondition: None,
+    };
+    let write = |action, preview| cairn_core::internal::callback::types::McpCallbackRequest {
+        callback_id: None,
+        answer_bound_ms: None,
+        thread_id: None,
+        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        run_id: None,
+        tool: "write".into(),
+        payload: serde_json::json!({
+            "preview": preview,
+            "changes": [{
+                "target": ARTIFACT,
+                "mode": "patch",
+                "payload": {"action": action}
+            }]
+        }),
+        tool_use_id: None,
+        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+    };
+    let preview =
+        cairn_mcp::handlers::write::handle_write(&orch, &write("merge_when_ready", true)).await;
+    assert!(
+        preview.contains("Would arm a head-pinned merge"),
+        "{preview}"
+    );
+    assert!(merge_intents::get(&db, "child-pr").await.unwrap().is_none());
+
+    let cancelled = NewMergeIntent {
+        id: "cancelled-intent".into(),
+        ..intent.clone()
+    };
+    assert!(merge_intents::arm(&db, &cancelled).await.unwrap());
+    let reply =
+        cairn_mcp::handlers::write::handle_write(&orch, &write("cancel_merge", false)).await;
+    assert!(reply.contains("cancelled"), "{reply}");
+    let settled = merge_intents::get(&db, "child-pr").await.unwrap().unwrap();
+    assert_eq!(settled.state, MergeIntentState::Settled);
+    assert!(settled.notified);
+
+    assert!(merge_intents::arm(&db, &intent).await.unwrap());
+    assert!(merge_intents::claim(&db, "child-pr", "intent")
+        .await
+        .unwrap());
+
+    let json: serde_json::Value =
+        serde_json::from_str(&read_resource(&orch, JSON_URI).await).unwrap();
+    assert_eq!(json["title"], "Child PR");
+    assert_eq!(json["body"], "Ready for review");
+    assert_eq!(json["armed_merge"]["head_sha"], HEAD);
+    assert_eq!(
+        json["armed_merge"]["waiting_on"],
+        serde_json::json!(["the landing result"])
+    );
+
+    let artifact = read_resource(&orch, ARTIFACT).await;
+    assert!(artifact.contains("[merge_when_ready]"), "{artifact}");
+    assert!(artifact.contains("[cancel_merge]"), "{artifact}");
+
+    let expected = format!("Merge armed for `{HEAD}`; waiting on the landing result");
+    for uri in [ARTIFACT, "cairn://p/p/77"] {
+        let body = read_resource(&orch, uri).await;
+        assert!(body.contains(&expected), "{uri}: {body}");
+    }
+
+    let observer = cairn_core::internal::execution::jobs::liveness::WorkObserver::nothing();
+    let seed = orch
+        .resources()
+        .compose_thread_seed_with_policy(
+            &orch,
+            &db,
+            "j",
+            orch.services.clock.now(),
+            Default::default(),
+            &observer,
+        )
+        .await
+        .unwrap();
+    let children = seed.content.split("## Children").nth(1).unwrap();
+    assert!(children.contains(&expected), "{children}");
+
+    assert!(merge_intents::settle(
+        &db,
+        "child-pr",
+        "intent",
+        MergeIntentState::Landing,
+        "cancelled",
+    )
+    .await
+    .unwrap());
+    assert_eq!(read_resource(&orch, JSON_URI).await, STORED);
+    assert!(!read_resource(&orch, "cairn://p/p/77")
+        .await
+        .contains("Merge armed"));
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -267,6 +267,7 @@ async fn upsert_event_vibe_conn(
             None => None,
         }
     };
+    cairn_db::storage::skyline_watermarks::record_job_vibe_change(conn, event_id).await?;
     if old_session == new_session {
         if let Some(session) = new_session.as_deref() {
             cairn_db::storage::skyline_watermarks::record_vibe_change(conn, session, event_id, 0)
@@ -288,13 +289,18 @@ async fn upsert_event_vibe_conn(
 pub(crate) async fn skyline_scope_for_event_async(
     db: &LocalDb,
     event_id: &str,
-) -> DbResult<(Option<String>, Option<String>, Option<String>)> {
+) -> DbResult<(
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
     let event_id = event_id.to_string();
     db.read(move |conn| {
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT ev.session_id, r.issue_id, j.thread_id
+                    "SELECT ev.session_id, r.issue_id, j.thread_id, r.job_id
                      FROM events e
                      INNER JOIN event_vibes ev ON ev.event_id = e.id
                      INNER JOIN runs r ON r.id = e.run_id
@@ -305,8 +311,13 @@ pub(crate) async fn skyline_scope_for_event_async(
                 )
                 .await?;
             match rows.next().await? {
-                Some(row) => Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
-                None => Ok((None, None, None)),
+                Some(row) => Ok((
+                    row.opt_text(0)?,
+                    row.opt_text(1)?,
+                    row.opt_text(2)?,
+                    row.opt_text(3)?,
+                )),
+                None => Ok((None, None, None, None)),
             }
         })
     })

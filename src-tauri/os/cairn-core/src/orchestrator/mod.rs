@@ -1853,7 +1853,7 @@ impl Orchestrator {
     }
 
     #[track_caller]
-    pub(crate) fn spawn_detached_or(
+    pub fn spawn_detached_or(
         &self,
         task: impl std::future::Future<Output = ()> + Send + 'static,
         on_spawn_failure: impl FnOnce() + Send + 'static,

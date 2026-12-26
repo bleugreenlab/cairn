@@ -853,14 +853,14 @@ async fn the_scope_migration_keeps_a_populated_catalog() {
         .unwrap();
     let before: Vec<_> = TURSO_MIGRATIONS
         .iter()
-        // WHY: these migrations alter the table the scope migration rebuilds, so they
-        // replay after it, as on every real database.
+        // WHY: these migrations depend on the post-scope catalog schema.
         .filter(|migration| {
             ![
                 "history_tier_scopes",
                 "history_tier_reconstruction",
                 "history_eviction",
                 "cut_resume_ledger",
+                "job_skyline_watermarks",
             ]
             .contains(&migration.name())
         })

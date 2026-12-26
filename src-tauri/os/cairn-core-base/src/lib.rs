@@ -18,6 +18,7 @@ pub mod jj;
 pub mod jobs;
 pub mod labels;
 pub mod landing;
+pub mod merge_intents;
 pub mod messages;
 pub mod navigation;
 pub mod node_scratch;

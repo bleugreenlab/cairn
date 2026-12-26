@@ -342,6 +342,7 @@ impl ResourcePort for ResourcesHost {
 
     fn compose_thread_seed_with_policy<'a>(
         &'a self,
+        orch: &'a Orchestrator,
         db: &'a LocalDb,
         job_id: &'a str,
         now: i64,
@@ -349,12 +350,18 @@ impl ResourcePort for ResourcesHost {
         observer: &'a WorkObserver,
     ) -> BoxFuture<'a, Result<ThreadSeed, String>> {
         Box::pin(crate::compose_thread_seed_with_policy(
-            db, job_id, now, policy, observer,
+            Some(orch),
+            db,
+            job_id,
+            now,
+            policy,
+            observer,
         ))
     }
 
     fn compose_replacement_seed<'a>(
         &'a self,
+        orch: &'a Orchestrator,
         db: &'a LocalDb,
         job: &'a DbJob,
         cut: &'a cairn_core::internal::resource_support::values::ReplacementCut,
@@ -385,8 +392,16 @@ impl ResourcePort for ResourcesHost {
                 }
             };
             if cut.thread {
-                crate::compose_replacement_thread_seed(db, &job.id, source, now, policy, observer)
-                    .await
+                crate::compose_replacement_thread_seed(
+                    Some(orch),
+                    db,
+                    &job.id,
+                    source,
+                    now,
+                    policy,
+                    observer,
+                )
+                .await
             } else {
                 crate::compose_replacement_node_seed(db, job, source, policy.budget_tokens).await
             }

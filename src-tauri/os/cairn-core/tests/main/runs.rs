@@ -465,7 +465,7 @@ async fn job_transcript_delta_resolves_the_newest_run_before_a_session_is_stampe
 }
 
 #[tokio::test]
-async fn transcript_pages_stitch_to_the_session_order_and_deltas_continue_it() {
+async fn transcript_pages_stitch_job_history_and_deltas_continue_it() {
     let (_temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     let project_id = common::create_project(&db, "stitch").await;
@@ -530,12 +530,14 @@ async fn transcript_pages_stitch_to_the_session_order_and_deltas_continue_it() {
         pages += 1;
         assert!(pages < 10, "paging must reach the head");
     }
-    assert_eq!(stitched, expected);
+    let mut job_order = expected;
+    job_order.insert(3, "stray");
+    assert_eq!(stitched, job_order);
     assert_eq!(ordinals.get("r1"), Some(&1));
     assert_eq!(ordinals.get("r2"), Some(&3));
     assert_eq!(ordinals.get("r3"), Some(&4));
     assert_eq!(ordinals.get("r4"), Some(&5));
-    assert!(!ordinals.contains_key("r-stray"));
+    assert_eq!(ordinals.get("r-stray"), Some(&2));
 
     session_event(&db, "d5", "r4", "s3", 5, "assistant").await;
     let delta = transcript(
@@ -549,7 +551,7 @@ async fn transcript_pages_stitch_to_the_session_order_and_deltas_continue_it() {
 }
 
 #[tokio::test]
-async fn list_events_for_turn_preserves_same_second_insertion_order() {
+async fn list_events_for_turn_uses_sequence_for_same_second_events() {
     let (_temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     insert_run(
@@ -620,7 +622,7 @@ async fn list_events_for_turn_preserves_same_second_insertion_order() {
             .iter()
             .map(|event| event.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["user-ev", "asst-0", "asst-1"]
+        vec!["asst-0", "asst-1", "user-ev"]
     );
 }
 

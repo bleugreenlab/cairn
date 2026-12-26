@@ -360,12 +360,12 @@ pub(crate) const DEFER: KeySpec = KeySpec::new(
 pub(crate) const PR_METHOD: KeySpec = KeySpec::new(
     "method",
     KeyType::Str,
-    "merge method for action:merge (default squash)",
+    "merge method for action:merge or action:merge_when_ready (default squash)",
 );
 pub(crate) const PR_PRECONDITION: KeySpec = KeySpec::new(
     "precondition",
     KeyType::Str,
-    "pinBump — action:merge only: land only if the change is exactly an upstream tool-pin bump the base revision's `pinBumps` config describes, verified by its required checks on every required platform at this head (see docs/checks.md); any other value is refused",
+    "pinBump — action:merge or action:merge_when_ready: land only if the change is exactly an upstream tool-pin bump the base revision's `pinBumps` config describes, verified by its required checks on every required platform at this head (see docs/checks.md); any other value is refused",
 );
 pub(crate) const NODE_DEFER_UNTIL: KeySpec = KeySpec::new(
     "until",
@@ -375,7 +375,7 @@ pub(crate) const NODE_DEFER_UNTIL: KeySpec = KeySpec::new(
 pub(crate) const PR_ARTIFACT_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
-    "PR artifact only: merge|close|refresh|publish.",
+    "PR artifact only: merge|merge_when_ready|cancel_merge|close|refresh|publish. merge_when_ready pins the submitted head and waits for its applicable branch checks and canonical review. cancel_merge disarms it and notifies the armer.",
 );
 pub(crate) const NODE_ACTION: KeySpec = KeySpec::new(
     "action",

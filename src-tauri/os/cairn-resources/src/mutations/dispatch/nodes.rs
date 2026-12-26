@@ -189,6 +189,7 @@ pub(super) async fn dispatch(
                                 resolution_attribution(orch, request).await,
                                 precondition,
                                 request.run_id.as_deref(),
+                                None,
                             )
                             .await
                             .map_err(|error| build_failure(index, item, error))?

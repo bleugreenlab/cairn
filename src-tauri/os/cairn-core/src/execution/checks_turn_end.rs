@@ -1442,6 +1442,7 @@ pub(crate) async fn settle_released_turn_end_slot(
     if let Some(issue_id) = issue_id_for_job(&orch.db.local, job_id).await {
         crate::orchestrator::lifecycle::evaluate_review_readiness(orch, &issue_id).await;
     }
+    orch.pr().merge_inputs_changed(orch, job_id);
     let _ = crate::orchestrator::wakes::route_checks_settled_edge(orch, job_id).await;
 }
 

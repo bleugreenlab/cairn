@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::storage::{DbError, DbResult, RowExt};
 use cairn_db::storage::skyline_watermarks::{
-    record_event_change, record_vibe_change, snapshot_event,
+    record_event_change, record_job_event_change, record_job_vibe_change, record_vibe_change,
+    retire_job_skyline_watermarks, snapshot_event,
 };
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::{params, Value};
@@ -62,12 +63,16 @@ pub async fn delete_counted_events(
     }
     drop(rows);
     let mut removed_events = BTreeMap::<String, i64>::new();
+    let mut removed_job_events = BTreeMap::<String, i64>::new();
     let mut removed_vibes = Vec::new();
     for id in &ids {
         let _ = cairn_db::stored_status::threads::thread_event_deleting(conn, id).await?;
         let Some(snapshot) = snapshot_event(conn, id).await? else {
             continue;
         };
+        if let Some(job) = snapshot.job_id {
+            *removed_job_events.entry(job).or_default() += 1;
+        }
         if let Some(session) = snapshot.session_id {
             *removed_events.entry(session).or_default() += 1;
         }
@@ -83,6 +88,9 @@ pub async fn delete_counted_events(
             "counted event delete removed {deleted} rows but captured {}",
             ids.len()
         )));
+    }
+    for (job, count) in removed_job_events {
+        record_job_event_change(conn, &job, -count).await?;
     }
     for (session, count) in removed_events {
         record_event_change(conn, &session, -count, true).await?;
@@ -122,6 +130,7 @@ pub async fn delete_counted_vibes(
         )));
     }
     for (event_id, session) in captured {
+        record_job_vibe_change(conn, &event_id).await?;
         if let Some(session) = session {
             record_vibe_change(conn, &session, &event_id, -1).await?;
         }
@@ -163,17 +172,39 @@ async fn forget_archived_history(
     for (run_id, job_id) in &removed {
         let mut rows = conn
             .query(
-                "SELECT m.scope_id, h.evicted_at FROM history_tier_runs m
+                "SELECT m.scope_id, h.evicted_at, m.event_rows FROM history_tier_runs m
                  JOIN history_tier h ON h.scope_id = m.scope_id
                  WHERE m.run_id = ?1",
                 params![run_id.as_str()],
             )
             .await?;
-        if let Some(row) = rows.next().await? {
+        let packed_count = if let Some(row) = rows.next().await? {
             scopes.insert(row.text(0)?);
             if row.opt_i64(1)?.is_some() {
                 archived_jobs.extend(job_id.clone());
+                row.opt_i64(2)?.unwrap_or_default()
+            } else {
+                0
             }
+        } else {
+            0
+        };
+        drop(rows);
+        if let Some(job) = job_id.as_deref().filter(|_| packed_count > 0) {
+            let mut counts = conn
+                .query(
+                    "SELECT COUNT(*) FROM events WHERE run_id = ?1",
+                    [run_id.as_str()],
+                )
+                .await?;
+            let hot_count = counts
+                .next()
+                .await?
+                .map(|row| row.i64(0))
+                .transpose()?
+                .unwrap_or(0);
+            drop(counts);
+            record_job_event_change(conn, job, -packed_count.saturating_sub(hot_count)).await?;
         }
     }
 
@@ -334,6 +365,7 @@ pub async fn delete_owned_jobs(
         )
         .await?;
     }
+    retire_job_skyline_watermarks(conn, &jobs, owner_id).await?;
     conn.execute(
         &format!("DELETE FROM jobs WHERE {column} = ?1"),
         params![owner_id],

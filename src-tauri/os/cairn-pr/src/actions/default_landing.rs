@@ -474,7 +474,7 @@ impl LandingWorld for GatedLanding<'_> {
             }
             let heads = landed_heads(target, &commit, source, &prospect.prepared.head_after);
             if let Err(error) =
-                project_landing_heads(&db, &self.merge_context.project_id, &heads).await
+                project_landing_heads(self.orch, &db, &self.merge_context.project_id, &heads).await
             {
                 log::warn!("approval landing: {error}");
             }

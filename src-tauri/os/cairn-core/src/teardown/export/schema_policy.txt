@@ -243,6 +243,7 @@ posts id:0v project_id:0v title:0v content:0v author_principal_json:0p appearanc
 pr_conflict_probes project_id:0o branch:0o source_head:0o base_head:0o result_json:0o
 pr_node_port_fires id:0o execution_id:0o recipe_node_id:0o port:0o fired_at:0o
 pr_publish_attempts id:0o action_run_id:0o cycle:0o attempt:0o input_revision:0o outcome:0o detail:0o started_at:0o settled_at:0o dispatched_at:0o
+merge_intents merge_request_id:0o intent_id:0o head_sha:0o actor_kind:0o actor_identity:0o surface:0o notification_destination:0o method:0o precondition:0o state:0o outcome:0o settled_at:0o notified:0o
 pr_resolution_attributions id:0o merge_request_id:0o action:0o actor_kind:0o actor_identity:0o surface:0o lane_snapshot:0o created_at:0o
 pr_submissions id:0o project_id:0o issue_id:0o execution_id:0o job_id:0o node_id:0o merge_request_id:0o pr_number:0o branch:0o head_oid:0o base_oid:0o generation:0o artifact_id:0o artifact_version:0o publish_attempt_id:0o carried_from:0o submitted_at_ms:0o superseded_at_ms:0o superseded_by:0o
 prepared_ordinary_launches request_id:0o job_id:0o run_id:0o session_id:0o turn_id:0o execution_id:0o prompt:0o reason:0o session_start_json:0o model:0o agent_config_json:0o output_schema_json:0o runtime_capability_json:0o provider_account_id:0o identity_override_json:0o created_at:0o origin:0o resume_json:0o launch_branch_json:0o route:0o pool_ineligible_reason:0o initial_input_is_operator:0o
@@ -333,6 +334,10 @@ service_schedules project_id:0o owner_thread:0o service:0o entry_key:0o method:0
 session_positions session_id:0o embedding:0o model:0o dims:0o updated_at:0o
 session_skyline_cache session_id:0o event_count:0o event_revision:0o event_reset_revision:0o vibe_count:0o vibe_revision:0o event_positions:0o bar_count:0o generation:0o updated_at:0o
 session_skyline_cache_chunks session_id:0o chunk:0o generation:0o bars_json:0o
+job_skyline_cache job_id:0o event_count:0o event_revision:0o event_reset_revision:0o vibe_count:0o vibe_revision:0o event_positions:0o bar_count:0o generation:0o updated_at:0o
+job_skyline_cache_chunks job_id:0o chunk:0o generation:0o bars_json:0o
+job_skyline_vibe_mutations job_id:0o event_id:0o revision:0o css_color:0o
+job_skyline_watermarks job_id:0o event_count:0o event_revision:0o event_reset_revision:0o vibe_revision:0o edge_run_seq:0o edge_sequence:0o
 session_rollovers id:0o job_id:0o source_session_id:0o successor_session_id:0o status:0o trigger:0o from_run_seq:0o from_sequence:0o from_event_id:0o through_run_seq:0o through_sequence:0o through_event_id:0o through_turn_id:0o history_revision:0o summary:0o failure:0o backend:0o model:0o account_id:0o latency_ms:0o input_tokens:0o cached_tokens:0o output_tokens:0o cost_usd:0o created_at:0o settled_at:0o applied_at:0o retired_at:0o idle_secs:0o measure_only:0o refused_calls:0o
 session_skyline_watermarks session_id:0o event_count:0o event_revision:0o event_reset_revision:0o vibe_count:0o vibe_revision:0o edge_present:0o edge_run_unknown:0o edge_run_created_at:0o edge_run_rowid:0o edge_sequence:0o edge_event_rowid:0o
 sessions id:0v job_id:0v chat_id:0v backend:0v status:0v replaced_by_id:0v terminal_reason:0v sequence:0v created_at:0v closed_at:0v updated_at:0v backend_id:0o parent_session_id:0v current_pos:0v channel_cursor_rowid:0v account_id:0v host_id:0v usage_baseline:0o last_model_request_at:0v

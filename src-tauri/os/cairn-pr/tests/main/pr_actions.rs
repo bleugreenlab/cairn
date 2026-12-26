@@ -1484,6 +1484,180 @@ async fn merge_pr_for_job_advances_producing_execution() {
         "in-app merge must persist an advance_dag outbox row"
     );
 }
+#[tokio::test]
+async fn landing_refuses_a_moved_pin_or_changed_policy_and_preserves_active_review_for_agents() {
+    let Some(bin) = common::jj_bin() else {
+        return;
+    };
+    let (_temp, db) = common::migrated_db().await;
+    let repo = temp_jj_project();
+    let project = create_project(&db, "deferred-safety", repo.path().to_str().unwrap()).await;
+    let issue = create_issue(&db, &project, 1).await;
+    let execution = "exec-deferred-safety";
+    insert_execution(&db, execution, &project, &issue).await;
+    let job = create_job_with_execution(&db, &project, &issue, Some(execution)).await;
+    let mr = create_local_merge_request(&db, &job, &project, &issue).await;
+    let (cfg, orch, _rx) = orchestrator_with_effect_channel(db, MockHttpClient::new()).await;
+    let config = cfg.path().join("config");
+    provision_jj_merge(&config, repo.path());
+
+    let db = &orch.db.local;
+    let base = jj_bookmark_commit(&bin, &config, repo.path(), "main");
+    let source = jj_bookmark_commit(&bin, &config, repo.path(), "feature");
+    assert_ne!(base, source);
+    db.execute(
+        "UPDATE merge_requests SET head_sha = ?1 WHERE id = ?2",
+        params![base.as_str(), mr.as_str()],
+    )
+    .await
+    .unwrap();
+    let land = |id| {
+        actions::merge_pr_for_job_preserving_run(
+            &orch,
+            &job,
+            None,
+            Some(actions::PrResolutionAttribution::operator_ui()),
+            None,
+            None,
+            Some((id, base.as_str())),
+        )
+    };
+    assert!(land("replaced").await.unwrap_err().contains("replaced"));
+
+    actions::refuse_deferred_merge_policy(&orch, &job)
+        .await
+        .unwrap();
+    db.execute(
+        "UPDATE projects SET human_base_merge_policy = ?1 WHERE id = ?2",
+        params![
+            r#"{"version":1,"state":"enabled","approval_enrollment_id":"cae_test"}"#,
+            project.as_str()
+        ],
+    )
+    .await
+    .unwrap();
+    let policy = actions::refuse_deferred_merge_policy(&orch, &job)
+        .await
+        .unwrap_err();
+    assert!(policy.contains("approval flow"), "{policy}");
+    let error = land(mr.as_str()).await.unwrap_err();
+    assert!(error.contains(&policy), "{error}");
+    db.execute(
+        "UPDATE projects SET human_base_merge_policy = ?1 WHERE id = ?2",
+        params![r#"{"version":1,"state":"disabled"}"#, project.as_str()],
+    )
+    .await
+    .unwrap();
+
+    db.execute(
+        "UPDATE merge_requests SET head_sha = ?1 WHERE id = ?2",
+        params![source.as_str(), mr.as_str()],
+    )
+    .await
+    .unwrap();
+    let error = land(mr.as_str()).await.unwrap_err();
+    assert!(error.contains("armed head"), "{error}");
+    assert_eq!(mr_status(db, &mr).await, "open");
+    assert_eq!(jj_bookmark_commit(&bin, &config, repo.path(), "main"), base);
+
+    let review = seed_active_review(db, &project, &issue, execution, &source).await;
+
+    let refused = actions::merge_pr_for_job_preserving_run(
+        &orch,
+        &job,
+        None,
+        Some(actions::PrResolutionAttribution::agent(
+            "cairn://p/deferred-safety/1/1/builder".to_string(),
+        )),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("merge_when_ready"), "{refused}");
+    assert_eq!(
+        text_column(db, "SELECT status FROM jobs WHERE id = ?1", &review)
+            .await
+            .as_deref(),
+        Some("running")
+    );
+    assert_eq!(mr_status(db, &mr).await, "open");
+
+    actions::merge_pr_for_operator(
+        &orch,
+        &job,
+        None,
+        Some(actions::PrResolutionAttribution::operator_ui()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mr_status(db, &mr).await, "merged");
+}
+
+pub(super) async fn seed_active_review(
+    db: &LocalDb,
+    project: &str,
+    issue: &str,
+    execution: &str,
+    head: &str,
+) -> String {
+    use cairn_core::models::{
+        ExecutionSnapshot, RecipeFile, RecipeSnapshot, TriggerContext, TriggerType,
+    };
+    let recipe = RecipeFile::from_yaml(include_str!(
+        "../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
+    ))
+    .unwrap()
+    .into_recipe(Some("default".into()), None);
+    let reviewer = recipe
+        .nodes
+        .iter()
+        .find(|node| {
+            node.agent_config
+                .as_ref()
+                .and_then(|config| config.agent_config_id.as_deref())
+                == Some("pr-review")
+        })
+        .unwrap()
+        .id
+        .clone();
+    let snapshot = ExecutionSnapshot::new(
+        RecipeSnapshot {
+            id: recipe.id,
+            name: recipe.name,
+            description: recipe.description,
+            trigger: recipe.trigger,
+            nodes: recipe.nodes,
+            edges: recipe.edges,
+        },
+        Default::default(),
+        Default::default(),
+        TriggerContext {
+            issue_id: Some(issue.to_string()),
+            project_id: project.to_string(),
+            trigger_type: TriggerType::Manual,
+            event_payload: None,
+            initiated_via: None,
+        },
+    );
+    db.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
+        params![snapshot.to_json().unwrap(), execution],
+    )
+    .await
+    .unwrap();
+    let job = create_job_with_execution(db, project, issue, Some(execution)).await;
+    db.execute(
+        "UPDATE jobs SET recipe_node_id = ?1, node_name = 'review', status = 'running',
+             review_anchor_round = 1, review_anchor_head = ?2 WHERE id = ?3",
+        params![reviewer.as_str(), head, job.as_str()],
+    )
+    .await
+    .unwrap();
+    job
+}
+
 const SLOW_LANE_CONFIG: &str = "checks:
   slow-lane:
     command: \"true\"
@@ -1513,6 +1687,7 @@ async fn merge_attributed(key: &str, agent: bool) -> (String, Vec<String>, Strin
             Some(attribution),
             None,
             Some("run-merging"),
+            None,
         )
         .await
         .unwrap();

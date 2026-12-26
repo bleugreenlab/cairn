@@ -86,7 +86,7 @@ async fn an_answered_message_is_replaced_once_and_the_launch_adopts_the_installe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn editing_an_opening_message_keeps_the_late_boundary_and_seed() {
+async fn editing_an_opening_message_keeps_the_boundary_and_seed_despite_inverted_timestamps() {
     use cairn_core::runs::queries::restart_resume_tests::{seed_node_job, seed_turn};
     use cairn_core::runs::queries::{list_job_transcript_window, TranscriptWindow};
     use cairn_db::storage::events::job_history::{load_job_history, HistoryMode};
@@ -141,7 +141,7 @@ async fn editing_an_opening_message_keeps_the_late_boundary_and_seed() {
             .iter()
             .map(|event| event.id.as_str())
             .collect::<Vec<_>>(),
-        [seed.as_str(), original.as_str(), "opening-boundary"]
+        ["opening-boundary", seed.as_str(), original.as_str()]
     );
 
     let outcome = replace(&orch, edit_request(&orch, job, "k").await)

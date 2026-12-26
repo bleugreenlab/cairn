@@ -76,7 +76,9 @@ impl Section {
     }
 }
 
-pub const NOT_PACKED: [(&str, &str); 4] = [
+pub const NOT_PACKED: [(&str, &str); 6] = [
+    ("job_skyline_cache", "a rebuildable cache"),
+    ("job_skyline_cache_chunks", "a rebuildable cache"),
     ("session_skyline_cache", "a rebuildable cache"),
     ("session_skyline_cache_chunks", "a rebuildable cache"),
     (

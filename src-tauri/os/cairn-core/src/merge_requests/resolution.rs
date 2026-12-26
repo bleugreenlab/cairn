@@ -170,8 +170,11 @@ pub fn parse_merge_precondition(
     let Some(value) = precondition else {
         return Ok(None);
     };
-    if action != "merge" {
-        return Err("payload.precondition is only accepted with action='merge'".to_string());
+    if !matches!(action, "merge" | "merge_when_ready") {
+        return Err(
+            "payload.precondition is only accepted with action='merge' or 'merge_when_ready'"
+                .to_string(),
+        );
     }
     let Some(text) = value.as_str() else {
         return Err(format!(
@@ -189,4 +192,23 @@ pub enum LandingRecovery {
     NotLanded(String),
     Undetermined(String),
     Busy,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_merge_precondition, MergePrecondition};
+    use serde_json::json;
+
+    #[test]
+    fn merge_preconditions_apply_to_immediate_and_armed_merges_only() {
+        let value = json!("pinBump");
+        for action in ["merge", "merge_when_ready"] {
+            assert!(matches!(
+                parse_merge_precondition(Some(&value), action),
+                Ok(Some(MergePrecondition::PinBump))
+            ));
+        }
+        assert!(parse_merge_precondition(Some(&value), "cancel_merge").is_err());
+        assert!(parse_merge_precondition(Some(&json!("unknown")), "merge_when_ready").is_err());
+    }
 }

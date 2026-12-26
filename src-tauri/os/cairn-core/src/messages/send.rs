@@ -1792,6 +1792,18 @@ async fn deliver_to_live(
         .await
         .map_err(|error| format!("Failed to send message: {error}"))?;
     for (plan, rounds) in planned.iter_mut().zip(settled) {
+        use crate::execution::review_rounds::Rounds;
+        match rounds {
+            Rounds::Stopped { now: true, .. } => {
+                orch.pr().merge_inputs_changed(orch, &plan.recipient.job_id);
+            }
+            Rounds::HandedOff => {
+                if let Some(job_id) = sender_job.as_deref() {
+                    orch.pr().merge_inputs_changed(orch, job_id);
+                }
+            }
+            _ => {}
+        }
         plan.wake = rounds.wake(plan.wake);
         plan.rounds = rounds;
     }
