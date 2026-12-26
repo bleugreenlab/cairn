@@ -281,13 +281,26 @@ pub fn gate_targets(
     address: &PageAddress,
     paths: &[String],
 ) -> Result<Vec<PageTarget>, Vec<String>> {
-    let home = address.home_uri();
-    let owner_project = canonical_project(&address.project);
+    gate_targets_at(
+        &address.home_uri(),
+        &address.project,
+        address.thread_home().is_some(),
+        paths,
+    )
+}
+
+fn gate_targets_at(
+    home: &str,
+    project: &str,
+    has_thread: bool,
+    paths: &[String],
+) -> Result<Vec<PageTarget>, Vec<String>> {
+    let owner_project = canonical_project(project);
     let mut allowed = Vec::with_capacity(paths.len());
     let mut refusals = Vec::new();
     for path in paths {
         let target = path.trim();
-        match gate_target(address, &home, &owner_project, target) {
+        match gate_target(home, &owner_project, has_thread, target) {
             Ok(target) => allowed.push(target),
             Err(why) => refusals.push(format!("{target}: {why}")),
         }
@@ -300,13 +313,13 @@ pub fn gate_targets(
 }
 
 fn gate_target(
-    address: &PageAddress,
     home: &str,
     owner_project: &str,
+    has_thread: bool,
     target: &str,
 ) -> Result<PageTarget, String> {
     let resolved = if crate::resource_support::home::is_home_relative_target(target) {
-        if address.thread_home().is_none() && target.starts_with("cairn:~/db") {
+        if !has_thread && target.starts_with("cairn:~/db") {
             return Err(
                 "a draft page has no thread database; its thread adopts it first, and then cairn:~/db is that thread's"
                     .to_string(),
@@ -546,64 +559,28 @@ pub async fn page_read(
     let verb = request.purpose.verb();
     let reader_actor = request.reader.actor();
     let actor = reader_actor.as_ref().unwrap_or(actor);
-    let gated = gate_targets(&page.address, &request.paths)
-        .and_then(|targets| request.reader.narrow(&targets).map(|()| targets));
-    let mut scopes = Vec::new();
-    let scoped = match gated {
-        Ok(targets) => {
-            let mut outcome = Ok(());
-            for target in &targets {
-                match target_scope(orch, target).await {
-                    Ok(scope) => scopes.push(scope),
-                    Err(error) => {
-                        outcome = Err(error);
-                        break;
-                    }
-                }
+    let gated = gate_targets(&page.address, &request.paths);
+    let (raw, envelope, scopes, targets) =
+        match read_rows(orch, gated, &request.reader, request.include_bodies).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                let outcome = match error {
+                    PageCallError::Refused(_) => PageCallOutcome::Refused,
+                    _ => PageCallOutcome::Error,
+                };
+                log_call(
+                    orch,
+                    &page,
+                    actor,
+                    verb,
+                    &request.paths,
+                    outcome,
+                    &error.to_string(),
+                )
+                .await;
+                return Err(error);
             }
-            outcome.map(|()| targets)
-        }
-        Err(refusals) => Err(PageCallError::Refused(refusals.join("\n"))),
-    };
-    let targets = match scoped {
-        Ok(targets) => targets,
-        Err(error) => {
-            let outcome = match error {
-                PageCallError::Refused(_) => PageCallOutcome::Refused,
-                _ => PageCallOutcome::Error,
-            };
-            log_call(
-                orch,
-                &page,
-                actor,
-                verb,
-                &request.paths,
-                outcome,
-                &error.to_string(),
-            )
-            .await;
-            return Err(error);
-        }
-    };
-    let targets: Vec<String> = targets.into_iter().map(|target| target.uri).collect();
-
-    let raw = dispatch_as_owner(orch, &targets, request.include_bodies).await;
-    let envelope = match envelope_or_error(&raw) {
-        Ok(envelope) => envelope,
-        Err(message) => {
-            log_call(
-                orch,
-                &page,
-                actor,
-                verb,
-                &targets,
-                PageCallOutcome::Error,
-                &message,
-            )
-            .await;
-            return Err(PageCallError::Failed(message));
-        }
-    };
+        };
 
     if request.purpose != PageReadPurpose::SubscribeRefresh {
         let errors = segment_errors(&envelope);
@@ -620,6 +597,71 @@ pub async fn page_read(
         };
         log_call(orch, &page, actor, verb, &targets, outcome, &detail).await;
     }
+    Ok(json!({ "result": raw, "reminders": [], "scopes": scopes }))
+}
+
+async fn read_rows(
+    orch: &Orchestrator,
+    gated: Result<Vec<PageTarget>, Vec<String>>,
+    reader: &PageReader,
+    include_bodies: bool,
+) -> Result<(String, ReadBatchEnvelope, Vec<Value>, Vec<String>), PageCallError> {
+    let targets = gated
+        .and_then(|targets| reader.narrow(&targets).map(|()| targets))
+        .map_err(|refusals| PageCallError::Refused(refusals.join("\n")))?;
+    let mut scopes = Vec::with_capacity(targets.len());
+    for target in &targets {
+        scopes.push(target_scope(orch, target).await?);
+    }
+    let targets: Vec<_> = targets.into_iter().map(|target| target.uri).collect();
+    let raw = dispatch_as_owner(orch, &targets, include_bodies).await;
+    let envelope = envelope_or_error(&raw).map_err(PageCallError::Failed)?;
+    Ok((raw, envelope, scopes, targets))
+}
+
+pub(super) async fn resolve_inline_thread(
+    orch: &Orchestrator,
+    project_id: &str,
+    thread: &str,
+) -> Result<(String, cairn_uri::ThreadHome), PageCallError> {
+    let (project, home) = parse_uri(thread)
+        .as_ref()
+        .and_then(cairn_uri::thread_root)
+        .filter(|(project, home)| cairn_uri::build_thread_uri(project, home) == thread)
+        .ok_or_else(|| PageCallError::BadRequest("expected a canonical thread URI".into()))?;
+    let db = orch.db.for_project(&project).await;
+    let owning_project = cairn_core_base::run_context::project_id_by_key(&db, &project)
+        .await
+        .map_err(PageCallError::BadRequest)?;
+    if owning_project != project_id {
+        return Err(PageCallError::BadRequest(format!(
+            "{thread} does not belong to the project this call names"
+        )));
+    }
+    let resolved = cairn_core_base::threads::address::resolve_thread_home(&db, &project, &home)
+        .await
+        .map_err(|error| PageCallError::Failed(error.to_string()))?
+        .ok_or_else(|| PageCallError::BadRequest(format!("No thread found at {thread}")))?;
+    Ok((project, resolved.canonical_home))
+}
+
+pub async fn inline_page_read(
+    orch: &Orchestrator,
+    project_id: &str,
+    thread: &str,
+    paths: &[String],
+    include_bodies: bool,
+    reader: &PageReader,
+) -> Result<Value, PageCallError> {
+    if paths.is_empty() {
+        return Err(PageCallError::BadRequest(
+            "inline_page_read requires a non-empty `paths` array".into(),
+        ));
+    }
+    let (project, home) = resolve_inline_thread(orch, project_id, thread).await?;
+    let thread = cairn_uri::build_thread_uri(&project, &home);
+    let gated = gate_targets_at(&thread, &project, true, paths);
+    let (raw, _, scopes, _) = read_rows(orch, gated, reader, include_bodies).await?;
     Ok(json!({ "result": raw, "reminders": [], "scopes": scopes }))
 }
 

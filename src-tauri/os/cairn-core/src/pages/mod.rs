@@ -151,11 +151,11 @@ pub use badge::{page_badge_state, PageBadgeRequest, PageBadgeState};
 pub use index::{list_project_pages, PageIndexFilter, PageSummary};
 pub use log::{PageCallOutcome, PageCallVerb};
 pub use read::{
-    page_log_event, page_read, AgentReader, PageCallError, PageLogEvent, PageReadPurpose,
-    PageReadRequest, PageReader, UnattributedReader,
+    inline_page_read, page_log_event, page_read, AgentReader, PageCallError, PageLogEvent,
+    PageReadPurpose, PageReadRequest, PageReader, UnattributedReader,
 };
 pub use render::{read_page, read_page_log, read_pages, read_project_pages};
 pub use service::{page_service, pages_declaring_service, PageServiceRequest};
 pub use store::named_artifact_for_job;
-pub use store::{delete_page, write_page, PageAddress, PageWriter};
+pub use store::{delete_page, inline_page_save, write_page, PageAddress, PageWriter};
 pub use write::{page_write, PageOperator, PageWriteRequest};

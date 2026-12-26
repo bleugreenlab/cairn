@@ -343,22 +343,48 @@ struct StoredPage {
     draft: bool,
 }
 
+#[derive(Clone, Copy)]
+enum PageStoreIntent<'a> {
+    Agent {
+        writer: &'a PageWriter,
+        is_patch: bool,
+    },
+    OperatorCreate(&'a super::PageOperator),
+}
+
 async fn store_conn(
     conn: &cairn_db::storage::TrackedConnection,
     address: &PageAddress,
-    writer: &PageWriter,
+    intent: PageStoreIntent<'_>,
     payload: &Value,
-    is_patch: bool,
     written_at_commit: Option<&str>,
 ) -> DbResult<Result<StoredPage, String>> {
     let owner = match resolve_owner_conn(conn, address).await? {
         Ok(owner) => owner,
         Err(message) => return Ok(Err(message)),
     };
-    if !may_write_conn(conn, &owner, writer).await? {
-        return Ok(Err(not_the_owner(address)));
-    }
+    let is_patch = match intent {
+        PageStoreIntent::Agent { writer, is_patch } => {
+            if !may_write_conn(conn, &owner, writer).await? {
+                return Ok(Err(not_the_owner(address)));
+            }
+            is_patch
+        }
+        PageStoreIntent::OperatorCreate(_) => false,
+    };
     let latest = page_row_conn(conn, &owner, &address.name, None).await?;
+    if let PageStoreIntent::OperatorCreate(operator) = intent {
+        if latest.is_some() {
+            return Ok(Err(format!(
+                "A page named `{}` already exists in this thread. Choose another title.",
+                address.name
+            )));
+        }
+        if !matches!(owner, PageOwner::Thread { .. }) {
+            return Ok(Err("An inline page can only be saved to its thread.".into()));
+        }
+        log::debug!("Inline page create requested by {:?}", operator.actor);
+    }
     let page = match compose(
         latest.as_ref().map(|row| &row.data),
         payload,
@@ -596,9 +622,11 @@ pub async fn write_page(
                 store_conn(
                     conn,
                     &address,
-                    &writer,
+                    PageStoreIntent::Agent {
+                        writer: &writer,
+                        is_patch,
+                    },
                     &payload,
-                    is_patch,
                     written_at_commit.as_deref(),
                 )
                 .await
@@ -608,6 +636,28 @@ pub async fn write_page(
         .map_err(|error| format!("Failed to store page: {error}"))??;
 
     let row = &stored.row;
+    notify_page_written(orch, &db, address, row).await;
+
+    let verb = if is_patch { "patched" } else { "wrote" };
+    let mut summary = format!(
+        "Page {verb} ({uri}, version {}). An open facet remounts on this version; runtime errors and refusals its frames report land at {uri}/log.",
+        row.version
+    );
+    if stored.draft {
+        summary.push_str(
+            " This page is a draft on an issue node: it renders on the node and is never listed in the project's Pages index.",
+        );
+    }
+    Ok(summary)
+}
+
+async fn notify_page_written(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    address: &PageAddress,
+    row: &PageRow,
+) {
+    let uri = address.uri();
     let artifact = crate::models::Artifact {
         id: row.id.clone(),
         job_id: Some(row.job_id.clone()),
@@ -622,22 +672,64 @@ pub async fn write_page(
         seen_at: None,
         confirmed: true,
     };
-    orch.notifier.artifact(&db, &artifact).await;
+    orch.notifier.artifact(db, &artifact).await;
     log::info!(
         "Page written: uri={uri}, job_id={}, version={}",
         row.job_id,
         row.version
     );
+}
 
-    let verb = if is_patch { "patched" } else { "wrote" };
-    let mut summary = format!(
-        "Page {verb} ({uri}, version {}). An open facet remounts on this version; runtime errors and refusals its frames report land at {uri}/log.",
-        row.version
-    );
-    if stored.draft {
-        summary.push_str(
-            " This page is a draft on an issue node: it renders on the node and is never listed in the project's Pages index.",
-        );
+pub async fn inline_page_save(
+    orch: &Orchestrator,
+    project_id: &str,
+    thread: &str,
+    title: &str,
+    source: &str,
+    operator: &super::PageOperator,
+) -> Result<String, super::PageCallError> {
+    use super::PageCallError;
+
+    let (project, home) = super::read::resolve_inline_thread(orch, project_id, thread).await?;
+    let thread = cairn_uri::build_thread_uri(&project, &home);
+    let normalized = crate::config::slugify_resource_segment(title);
+    let name = normalized
+        .get(..normalized.len().min(63))
+        .unwrap_or("")
+        .trim_end_matches('-');
+    if name.is_empty() {
+        return Err(PageCallError::BadRequest(
+            "Enter a title containing at least one letter A–Z or digit.".into(),
+        ));
     }
-    Ok(summary)
+    validate_page_name(name).map_err(PageCallError::BadRequest)?;
+    let address =
+        PageAddress::parse(&format!("{thread}/pages/{name}")).map_err(PageCallError::BadRequest)?;
+    let db = orch.db.for_project(&project).await;
+    let payload = serde_json::json!({
+        "title": title.trim(),
+        "files": { (DEFAULT_ENTRY): source },
+    });
+    let address_in = address.clone();
+    let operator = operator.clone();
+    let stored = db
+        .write(move |conn| {
+            let (address, payload, operator) =
+                (address_in.clone(), payload.clone(), operator.clone());
+            Box::pin(async move {
+                store_conn(
+                    conn,
+                    &address,
+                    PageStoreIntent::OperatorCreate(&operator),
+                    &payload,
+                    None,
+                )
+                .await
+            })
+        })
+        .await
+        .map_err(|error| PageCallError::Failed(format!("Failed to store page: {error}")))?
+        .map_err(PageCallError::BadRequest)?;
+    notify_page_written(orch, &db, &address, &stored.row).await;
+    Ok(address.uri())
 }

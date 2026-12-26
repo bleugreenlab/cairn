@@ -607,6 +607,18 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Imports a desktop-staged attachment into a conversation",
     ),
     fixed(
+        "inline_page_read",
+        OperatorCredential,
+        Evidence::Any,
+        "Lets the desktop operator read an inline page's rows",
+    ),
+    fixed(
+        "inline_page_save",
+        OperatorCredential,
+        Evidence::Any,
+        "Creates a thread page at the desktop operator's request",
+    ),
+    fixed(
         "install_pack",
         OperatorCredential,
         Evidence::Any,

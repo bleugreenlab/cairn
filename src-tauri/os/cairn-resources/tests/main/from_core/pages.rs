@@ -631,6 +631,174 @@ async fn page_read_answers_rows_as_the_owner_with_scopes_and_logs_each_call() {
 }
 
 #[tokio::test]
+async fn an_inline_page_queries_rows_with_live_scopes_without_storing_a_page() {
+    let (orch, _) = seeded().await;
+    let thread = "cairn://p/prj/roadmap";
+    write(
+        &orch,
+        "cairn://p/prj/roadmap/db",
+        ChangeMode::Patch,
+        json!({"sql": "CREATE TABLE attempts(id INTEGER PRIMARY KEY, problem TEXT)"}),
+    )
+    .await
+    .unwrap();
+    write(
+        &orch,
+        "cairn://p/prj/roadmap/db/attempts",
+        ChangeMode::Append,
+        json!({"problem": "two-sum"}),
+    )
+    .await
+    .unwrap();
+
+    let response = inline_page_read(
+        &orch,
+        "p",
+        thread,
+        &["cairn:~/db?sql=SELECT problem FROM attempts".into()],
+        true,
+        &PageReader::Operator,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response["scopes"],
+        json!([{"store":"thread","thread":"roadmap","tables":["attempts"]}])
+    );
+    let envelope = envelope_or_error(response["result"].as_str().unwrap()).unwrap();
+    assert!(envelope.bodies.unwrap()[0].contains("two-sum"));
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt(
+                "SELECT count(*) FROM artifacts WHERE artifact_type = 'page'",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap(),
+        Some(0)
+    );
+
+    for target in [
+        "cairn://p/prj/roadmap/chat",
+        "cairn://p/other/roadmap/db/attempts",
+        "cairn://db?sql=SELECT * FROM runs",
+    ] {
+        assert!(
+            matches!(
+                inline_page_read(
+                    &orch,
+                    "p",
+                    thread,
+                    &[target.into()],
+                    false,
+                    &PageReader::Operator
+                )
+                .await,
+                Err(PageCallError::Refused(_))
+            ),
+            "{target}"
+        );
+    }
+    for (project, home) in [
+        ("other", thread),
+        ("p", "cairn://p/prj/missing"),
+        ("p", "cairn://p/prj/roadmap/db"),
+    ] {
+        assert!(
+            matches!(
+                inline_page_read(
+                    &orch,
+                    project,
+                    home,
+                    &["cairn://db/issues".into()],
+                    false,
+                    &PageReader::Operator
+                )
+                .await,
+                Err(PageCallError::BadRequest(_))
+            ),
+            "{project}, {home}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_inline_page_save_is_atomic_create_only_and_reopens_as_a_thread_page() {
+    let (orch, _) = seeded().await;
+    let operator = operator();
+    let parent = orch
+        .db
+        .local
+        .query_opt("SELECT id FROM threads WHERE name = 'roadmap'", (), |row| {
+            row.text(0)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    cairn_core::threads::crud::create(
+        &orch.db.local,
+        cairn_core::models::CreateThread {
+            parent_thread_id: Some(parent),
+            project_id: "p".into(),
+            name: Some("release-notes".into()),
+            jurisdiction: None,
+            definition: None,
+            model: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let thread = "cairn://p/prj/roadmap/release-notes";
+    let preview = inline_page_read(
+        &orch,
+        "p",
+        thread,
+        &["cairn:~/db?sql=SELECT kind FROM journal".into()],
+        true,
+        &PageReader::Operator,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        preview["scopes"],
+        json!([{"store":"thread","thread":"roadmap/release-notes","tables":["journal"]}])
+    );
+    let envelope = envelope_or_error(preview["result"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        envelope.segments[0].kind,
+        cairn_common::read::SegmentKind::Resource
+    );
+
+    let first = "  export default () => null;\n";
+    let second = "export default () => 2;\n";
+    let (a, b) = tokio::join!(
+        inline_page_save(&orch, "p", thread, "Release Board", first, &operator),
+        inline_page_save(&orch, "p", thread, "Release board!", second, &operator)
+    );
+    let (uri, source, collision) = match (a, b) {
+        (Ok(uri), Err(error)) => (uri, first, error),
+        (Err(error), Ok(uri)) => (uri, second, error),
+        other => panic!("expected one saved page and one collision, got {other:?}"),
+    };
+    assert_eq!(uri, format!("{thread}/pages/release-board"));
+    assert!(collision.to_string().contains("already exists"));
+    let reopened: Value =
+        serde_json::from_str(&read(&orch, &format!("{uri}?format=json")).await).unwrap();
+    assert_eq!(reopened["entry"], "index.js");
+    assert_eq!(reopened["files"], json!({"index.js": source}));
+    let address = PageAddress::parse(&uri).unwrap();
+    let (_, row) = store::load_page(&orch.db.local, &address, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.version, 1);
+    assert!(reopened.get("manifest").is_none_or(Value::is_null));
+}
+
+#[tokio::test]
 async fn a_sql_read_is_scoped_to_the_tables_it_reads() {
     let (orch, _) = seeded_for_writes().await;
     let viewer = json!({"kind": "anonymous"});
