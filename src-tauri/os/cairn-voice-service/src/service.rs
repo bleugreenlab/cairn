@@ -4,7 +4,7 @@ use super::{
     InstallEvent, ManagedComponent, ModelPurpose, ProtocolCommand, ProtocolEvent, Transcript,
     VoiceError, VoiceEvent, VoiceFailure, VoiceModel, VoiceProcess, VoiceResult, VoiceStatus,
 };
-use cairn_core_base::services::EventEmitter;
+use cairn_platform::services::emitter::EventEmitter;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -123,7 +123,7 @@ impl VoiceService {
         engine_override: Option<PathBuf>,
     ) -> Self {
         let app_version = app_version.into();
-        let preferences = crate::config::settings::load_voice_preferences(&data_dir);
+        let preferences = cairn_config::settings::load_voice_preferences(&data_dir);
         let install_emitter = emitter.clone();
         let installer = ComponentInstaller::new(
             data_dir.clone(),
@@ -765,7 +765,7 @@ impl VoiceServiceHandle {
     }
 
     fn persist_preferences(&self, preferences: super::VoicePreferences) -> VoiceResult<()> {
-        crate::config::settings::set_voice_preferences(&self.0.config_dir, &preferences)
+        cairn_config::settings::set_voice_preferences(&self.0.config_dir, &preferences)
             .map_err(VoiceError::Install)
     }
 
@@ -1018,7 +1018,7 @@ fn forward_protocol_event(emitter: &dyn EventEmitter, event: ProtocolEvent) {
 mod tests {
     use super::super::catalog::TEST_TARGET;
     use super::*;
-    use cairn_core_base::services::testing::CapturingEmitter;
+    use cairn_platform::services::emitter::CapturingEmitter;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
 
@@ -1230,7 +1230,7 @@ done
         PREAMBLE
             .replace("@LOG@", &log.display().to_string())
             .replace("@VERSION@", APP_VERSION)
-            .replace("@PROTOCOL@", &crate::voice::PROTOCOL_VERSION.to_string())
+            .replace("@PROTOCOL@", &crate::PROTOCOL_VERSION.to_string())
             .replace("@PARAKEET@", provenance)
             .replace("@SCRIPT@", script)
     }
@@ -1358,7 +1358,7 @@ done
         ) -> Harness {
             let root = directory.path().to_path_buf();
             std::fs::write(
-                crate::config::settings::get_settings_path(&root),
+                cairn_config::settings::get_settings_path(&root),
                 serde_yaml::to_string(&serde_json::json!({ "voice": preferences })).unwrap(),
             )
             .unwrap();

@@ -262,3 +262,11 @@ mod tests {
         assert_eq!(partial["windowEndMs"], 500);
     }
 }
+
+#[cfg(test)]
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn seal_test_process() {
+        cairn_common::test_seal::seal_process();
+    }
+}

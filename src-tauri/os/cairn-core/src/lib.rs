@@ -132,7 +132,6 @@ mod surface_ports;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod surface_testing;
 mod vcs_maintenance;
-mod voice;
 mod workspace;
 
 #[cfg(feature = "internal-api")]

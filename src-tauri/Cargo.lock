@@ -2103,6 +2103,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-voice-service"
+version = "0.14.13"
+dependencies = [
+ "cairn-common",
+ "cairn-config",
+ "cairn-platform",
+ "cairn-tls",
+ "ctor",
+ "filetime",
+ "futures-util",
+ "log",
+ "nix 0.29.0",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cairn-web"
 version = "0.14.13"
 dependencies = [

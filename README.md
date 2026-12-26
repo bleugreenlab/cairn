@@ -29,6 +29,7 @@ the dependency versions Cairn ships.
 | [`cairn-db`](src-tauri/os/cairn-db/README.md) | Database records, domain conversions, and Turso + Tantivy storage |
 | [`cairn-domain`](src-tauri/os/cairn-domain/README.md) | Domain values, serialization, and pure transformations |
 | [`cairn-workflow-core`](src-tauri/os/cairn-workflow-core/README.md) | Pure workflow lifecycle decisions |
+| `cairn-voice-service` | Voice component installation, speech engine supervision, and transcription and dictation sessions |
 | [`cairn-config`](src-tauri/os/cairn-config/README.md) | Configuration files, defaults, validation, and preset resolution |
 | [`cairn-packs`](src-tauri/os/cairn-packs/README.md) | Pack schemas, ownership, and filesystem installation |
 | [`cairn-channels`](src-tauri/os/cairn-channels/README.md) | Channel message contracts and the Telegram transport adapter |

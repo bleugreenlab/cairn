@@ -1695,7 +1695,7 @@ mod tests {
             async fn new() -> Fixture {
                 let directory = tempfile::tempdir().unwrap();
                 let root = directory.path();
-                let target = crate::voice::catalog::TEST_TARGET;
+                let target = crate::catalog::TEST_TARGET;
                 let asset = engine_asset_name(VERSION, target);
                 let installer = ComponentInstaller::new(
                     root.to_path_buf(),

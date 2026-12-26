@@ -1,0 +1,36 @@
+[package]
+name = "cairn-voice-service"
+version.workspace = true
+edition = "2021"
+description = "Cairn voice component installation and speech engine supervision"
+license = "BUSL-1.1"
+
+[dependencies]
+cairn-common = { path = "../cairn-common" }
+cairn-config = { path = "../cairn-config" }
+cairn-platform = { path = "../cairn-platform" }
+cairn-tls = { path = "../cairn-tls" }
+futures-util = "0.3"
+log = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+uuid = { version = "1.0", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["signal"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
+[dev-dependencies]
+cairn-common = { path = "../cairn-common", features = ["test-utils"] }
+cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }
+ctor = { version = "1", default-features = false }
+filetime = "0.2"
+serde_yaml = "0.9"
+tempfile = "3"
+tokio = { version = "1", features = ["net"] }
