@@ -247,6 +247,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Issues recovery material for the secret store",
     ),
     fixed(
+        "secret_store_recovery_confirm",
+        OperatorCredential,
+        Evidence::Any,
+        "Records the operator's acknowledgment that the current recovery code was saved",
+    ),
+    fixed(
         "secret_store_recovery_code_dismissed",
         OperatorCredential,
         Evidence::Any,

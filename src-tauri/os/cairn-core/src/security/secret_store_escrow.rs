@@ -1,14 +1,15 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cairn_common::identity::{
     AppearanceSnapshot, AppearanceTransport, PrincipalRef, SecretActPurpose, SignedCoverage,
     VerificationLevel, VerificationStatus,
 };
 use cairn_db::storage::secret_store_events::{self, EscrowAct};
+use cairn_db::storage::LocalDb;
 use cairn_secret_store::restore::{
     open_backup, RestoreKind, RestoreOptions, RestoreRefusal, Unlock,
 };
-use cairn_secret_store::{IssuedBy, SealedFileStore, SecretBackend, StoreState};
+use cairn_secret_store::{EscrowStatus, IssuedBy, SealedFileStore, SecretBackend, StoreState};
 use serde::Serialize;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -30,6 +31,8 @@ use cairn_common::security::shown::{recovery_code_forms, ShownHold, SHOWN_FOR};
 const SHOWN_ID: &str = "secret-store/recovery-code";
 
 static SHOWN: ShownHold = ShownHold::new();
+static RECOVERY_ACT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CONFIRMATION: Mutex<Option<(String, RecoveryCodeConfirmation)>> = Mutex::new(None);
 
 pub fn dismiss_recovery_code(issuance: u64) -> bool {
     SHOWN.release(issuance)
@@ -100,6 +103,142 @@ async fn journal(
     .map_err(|error| format!("the act was done but could not be journaled: {error}"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryCodeConfirmation {
+    Missing,
+    Pending,
+    NotRecorded,
+    Confirmed,
+}
+
+fn ready_status(store: &SealedFileStore) -> Option<EscrowStatus> {
+    (store.state() == StoreState::Ready)
+        .then(|| store.escrow_status().ok())
+        .flatten()
+}
+
+fn code_id(status: &EscrowStatus) -> Option<&str> {
+    status
+        .recovery_code
+        .as_ref()
+        .map(|code| code.code_id.as_str())
+}
+
+pub async fn recovery_code_confirmation(
+    db: &LocalDb,
+    id: Option<&str>,
+) -> Result<RecoveryCodeConfirmation, String> {
+    use RecoveryCodeConfirmation::*;
+    let Some(id) = id else { return Ok(Missing) };
+    let events = secret_store_events::recovery_code_events(db, id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(if events.confirmed.is_some() {
+        Confirmed
+    } else if events.issued.is_some_and(|event| {
+        event
+            .detail
+            .get("confirmationRequired")
+            .and_then(Value::as_bool)
+            != Some(true)
+    }) {
+        NotRecorded
+    } else {
+        Pending
+    })
+}
+
+fn cache_confirmation(id: &str, confirmation: RecoveryCodeConfirmation) {
+    *CONFIRMATION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some((id.to_owned(), confirmation));
+}
+
+pub(super) fn cached_confirmation(status: &EscrowStatus) -> Option<RecoveryCodeConfirmation> {
+    let Some(id) = code_id(status) else {
+        return Some(RecoveryCodeConfirmation::Missing);
+    };
+    CONFIRMATION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .filter(|(cached_id, _)| cached_id == id)
+        .map(|(_, confirmation)| *confirmation)
+}
+
+pub(super) async fn refresh_confirmation(db: &LocalDb, store: &SealedFileStore) {
+    let _act = RECOVERY_ACT.lock().await;
+    if let Some(status) = ready_status(store) {
+        if let Some(id) = code_id(&status) {
+            match recovery_code_confirmation(db, Some(id)).await {
+                Ok(confirmation) => cache_confirmation(id, confirmation),
+                Err(error) => log::warn!("cannot read recovery code confirmation: {error}"),
+            }
+        }
+    }
+}
+
+pub async fn confirm_recovery_code(
+    orch: &Orchestrator,
+    id: &str,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<(), String> {
+    confirm_on(
+        &orch.db.local,
+        &*secret_store::sealed()?,
+        id,
+        principal,
+        appearance,
+    )
+    .await
+}
+
+async fn confirm_on(
+    db: &LocalDb,
+    store: &SealedFileStore,
+    id: &str,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<(), String> {
+    crate::operator_requests::validate_operator(principal, appearance)?;
+    if appearance.evidence().transport != AppearanceTransport::AuthenticatedDesktop {
+        return Err("Recovery code confirmation requires the authenticated desktop".into());
+    }
+    let _act = RECOVERY_ACT.lock().await;
+    record_confirmation(db, store, id, principal, appearance, "dialog").await?;
+    secret_store::announce_change();
+    Ok(())
+}
+
+async fn record_confirmation(
+    db: &LocalDb,
+    store: &SealedFileStore,
+    id: &str,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    source: &'static str,
+) -> Result<(), String> {
+    if ready_status(store).as_ref().and_then(code_id) != Some(id) {
+        return Err("That recovery code is no longer current".into());
+    }
+    if recovery_code_confirmation(db, Some(id)).await? != RecoveryCodeConfirmation::Confirmed {
+        secret_store_events::record(
+            db,
+            EscrowAct::RecoveryCodeConfirmed,
+            principal,
+            appearance,
+            &json!({ "codeId": id, "source": source }),
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .map_err(|error| format!("Could not record recovery code confirmation: {error}"))?;
+    }
+    cache_confirmation(id, RecoveryCodeConfirmation::Confirmed);
+    Ok(())
+}
+
 pub async fn issue_recovery_code(
     orch: &Orchestrator,
     replacing: Option<String>,
@@ -132,6 +271,7 @@ async fn issue(
         SecretActPurpose::Issue,
         claim.is_some(),
     )?;
+    let _act = RECOVERY_ACT.lock().await;
     let issued_by = IssuedBy {
         principal: principal.clone(),
         appearance: appearance.clone(),
@@ -140,6 +280,8 @@ async fn issue(
         blocking(move || store.issue_recovery_code(&issued_by, replacing.as_deref())).await?;
     settle_claim(orch, claim, code.is_ok()).await;
     let code = code.map_err(|error| error.to_string())?;
+    cache_confirmation(code.code_id(), RecoveryCodeConfirmation::Pending);
+    secret_store::announce_change();
     let shown = Zeroizing::new(code.display().to_string());
     let issuance = SHOWN.hold(
         SHOWN_ID,
@@ -158,13 +300,12 @@ async fn issue(
         tokio::time::sleep(SHOWN_FOR).await;
         SHOWN.release(issuance);
     });
-    secret_store::announce_change();
     journal(
         orch,
         EscrowAct::RecoveryCodeIssued,
         principal,
         appearance,
-        json!({ "codeId": issued.code_id }),
+        json!({ "codeId": issued.code_id, "confirmationRequired": true }),
     )
     .await?;
     Ok(issued)
@@ -253,10 +394,11 @@ async fn restore_claimed(
         message,
         needs: None,
     })?;
+    let _act = RECOVERY_ACT.lock().await;
     let file_name = request.file_name.clone();
     // WHY: only a typed refusal says the store was left as it was; a restore task that died
     // mid-way leaves the claim open, outcome unknown, and is not journaled as refused.
-    let attempt = attempt_restore(orch, store, request)
+    let attempt = attempt_restore(orch, store.clone(), request)
         .await
         .map_err(|message| RestoreRefused {
             reason: "outcomeUnknown",
@@ -266,8 +408,8 @@ async fn restore_claimed(
     orch.anon_device_manager.invalidate_installation_cache();
     settle_claim(orch, claim, attempt.is_ok()).await;
     match attempt {
-        Ok(report) => {
-            journal(
+        Ok((report, unlocked_id)) => {
+            let journaled = journal(
                 orch,
                 EscrowAct::Restored,
                 principal,
@@ -288,8 +430,33 @@ async fn restore_claimed(
                 reason: "journal",
                 message,
                 needs: None,
-            })?;
+            });
+            let status = ready_status(&store);
+            let current_id = status.as_ref().and_then(code_id);
+            let confirmed = if report.recovery_code_kept && current_id == Some(unlocked_id.as_str())
+            {
+                record_confirmation(
+                    &orch.db.local,
+                    &store,
+                    &unlocked_id,
+                    principal,
+                    appearance,
+                    "restore",
+                )
+                .await
+                .map_err(|message| RestoreRefused {
+                    reason: "journal",
+                    message: format!(
+                        "The store was restored, but its code could not be acknowledged: {message}"
+                    ),
+                    needs: None,
+                })
+            } else {
+                Ok(())
+            };
             secret_store::announce_change();
+            journaled?;
+            confirmed?;
             Ok(report)
         }
         Err(refusal) => {
@@ -314,7 +481,7 @@ async fn attempt_restore(
     orch: &Orchestrator,
     store: Arc<SealedFileStore>,
     request: RestoreRequest,
-) -> Result<Result<RestoreReport, RestoreRefusal>, String> {
+) -> Result<Result<(RestoreReport, String), RestoreRefusal>, String> {
     let _typed = registry()
         .register(
             SecretId::new("secret-store/recovery-code-typed"),
@@ -344,7 +511,10 @@ async fn attempt_restore(
         grant_generations,
     };
     let backup = request.backup;
-    blocking(move || apply(&store, &backup, &unlock, options)).await
+    let Unlock::RecoveryCode(key) = &unlock;
+    let unlocked_id = key.code_id();
+    blocking(move || apply(&store, &backup, &unlock, options).map(|report| (report, unlocked_id)))
+        .await
 }
 
 fn apply(
@@ -403,6 +573,7 @@ async fn reset_claimed(
         SecretActPurpose::Reset,
         claim.is_some(),
     )?;
+    let _act = RECOVERY_ACT.lock().await;
     let orphan = blocking(move || secret_store::reset_after_key_loss(&store)).await?;
     orch.anon_device_manager.invalidate_installation_cache();
     settle_claim(orch, claim, orphan.is_ok()).await;
@@ -613,6 +784,7 @@ pub struct EscrowSummary {
 pub struct RecoveryCodeSummary {
     pub issued: bool,
     pub issued_at: Option<i64>,
+    pub confirmation: RecoveryCodeConfirmation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -642,18 +814,28 @@ fn state_name(state: &StoreState) -> &'static str {
 // WHY: OpenBao escrow and scheduled backup are not built yet, so both read as not configured.
 pub fn summary() -> EscrowSummary {
     let store = secret_store::sealed().ok();
-    let state = store
+    let status = store.as_deref().and_then(ready_status);
+    let confirmation = status
         .as_ref()
-        .map_or("starting", |store| state_name(&store.state()));
-    let code = store
-        .filter(|store| store.state() == StoreState::Ready)
-        .and_then(|store| store.escrow_status().ok())
-        .and_then(|status| status.recovery_code);
+        .map_or(RecoveryCodeConfirmation::Missing, |status| {
+            cached_confirmation(status).unwrap_or(RecoveryCodeConfirmation::Pending)
+        });
+    summary_from(store.as_deref(), status.as_ref(), confirmation)
+}
+
+fn summary_from(
+    store: Option<&SealedFileStore>,
+    status: Option<&EscrowStatus>,
+    confirmation: RecoveryCodeConfirmation,
+) -> EscrowSummary {
+    let state = store.map_or("starting", |store| state_name(&store.state()));
+    let code = status.and_then(|status| status.recovery_code.as_ref());
     EscrowSummary {
         state,
         recovery_code: RecoveryCodeSummary {
             issued: code.is_some(),
             issued_at: code.map(|code| code.issued_at),
+            confirmation,
         },
         openbao: OpenbaoSummary {
             configured: false,
@@ -668,12 +850,12 @@ pub fn summary() -> EscrowSummary {
 }
 
 pub async fn detail(orch: &Orchestrator) -> Result<Value, String> {
-    let summary = summary();
+    let _act = RECOVERY_ACT.lock().await;
     let store = secret_store::sealed().ok();
-    let status = store
-        .as_ref()
-        .filter(|store| store.state() == StoreState::Ready)
-        .and_then(|store| store.escrow_status().ok());
+    let status = store.as_deref().and_then(ready_status);
+    let confirmation =
+        recovery_code_confirmation(&orch.db.local, status.as_ref().and_then(code_id)).await?;
+    let summary = summary_from(store.as_deref(), status.as_ref(), confirmation);
     let events = secret_store_events::list(&orch.db.local, 20)
         .await
         .map_err(|error| error.to_string())?;
@@ -692,4 +874,169 @@ pub async fn detail(orch: &Orchestrator) -> Result<Value, String> {
             "detail": event.detail,
         })).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_common::identity::{
+        Address, AppearanceEvidence, CredentialRef, VerificationMethod, VerificationRecord,
+        VerificationStrength,
+    };
+    use cairn_secret_store::{custody::MemoryCustody, DEFAULT_DEADLINE};
+
+    fn issuer() -> IssuedBy {
+        let device_id = "recovery-test".to_owned();
+        let principal = PrincipalRef::Machine {
+            device_id: device_id.clone(),
+        };
+        let verification = VerificationRecord::new(
+            VerificationMethod::DesktopCredential,
+            VerificationStatus::Verified,
+            None,
+            None,
+            None,
+            Some(CredentialRef::new("desktop_operator_credential").unwrap()),
+            VerificationStrength::new("desktop_credential").unwrap(),
+            1,
+            Vec::new(),
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::AuthenticatedDesktop,
+            Address::Desktop { device_id },
+            verification,
+            1,
+            None,
+        )
+        .unwrap();
+        let appearance =
+            AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap();
+        IssuedBy {
+            principal,
+            appearance,
+        }
+    }
+
+    #[tokio::test]
+    async fn current_recovery_acknowledgment_survives_reopen_and_does_not_follow_replacement() {
+        use RecoveryCodeConfirmation::*;
+        let home = tempfile::tempdir().unwrap();
+        let db_path = home.path().join("escrow.db");
+        let mut db = LocalDb::open_migrated_for_test(&db_path).await.unwrap();
+        let custody = Arc::new(MemoryCustody::new());
+        let open = || SealedFileStore::open(home.path(), custody.clone(), DEFAULT_DEADLINE);
+        let issued_by = issuer();
+        let mut store = open();
+        assert_eq!(
+            recovery_code_confirmation(&db, code_id(&ready_status(&store).unwrap()))
+                .await
+                .unwrap(),
+            Missing
+        );
+        let old = store
+            .issue_recovery_code(&issued_by, None)
+            .unwrap()
+            .code_id()
+            .to_owned();
+        secret_store_events::record(
+            &db,
+            EscrowAct::RecoveryCodeIssued,
+            &issued_by.principal,
+            &issued_by.appearance,
+            &json!({ "codeId": old }),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            recovery_code_confirmation(&db, Some(&old)).await.unwrap(),
+            NotRecorded
+        );
+
+        let current = loop {
+            let next = store
+                .issue_recovery_code(&issued_by, Some(&old))
+                .unwrap()
+                .code_id()
+                .to_owned();
+            if next != old {
+                break next;
+            }
+        };
+        drop(store);
+        drop(db);
+        store = open();
+        db = LocalDb::open_migrated_for_test(&db_path).await.unwrap();
+        let status = ready_status(&store).unwrap();
+        assert_eq!(code_id(&status), Some(current.as_str()));
+        assert_eq!(
+            recovery_code_confirmation(&db, code_id(&status))
+                .await
+                .unwrap(),
+            Pending
+        );
+        assert!(confirm_on(
+            &db,
+            &store,
+            &old,
+            &issued_by.principal,
+            &issued_by.appearance
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            recovery_code_confirmation(&db, Some(&old)).await.unwrap(),
+            NotRecorded
+        );
+        secret_store_events::record(
+            &db,
+            EscrowAct::RecoveryCodeIssued,
+            &issued_by.principal,
+            &issued_by.appearance,
+            &json!({ "codeId": current, "confirmationRequired": true }),
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            recovery_code_confirmation(&db, Some(&current))
+                .await
+                .unwrap(),
+            Pending
+        );
+
+        for _ in 0..2 {
+            confirm_on(
+                &db,
+                &store,
+                &current,
+                &issued_by.principal,
+                &issued_by.appearance,
+            )
+            .await
+            .unwrap();
+        }
+        drop(store);
+        drop(db);
+        let store = open();
+        let db = LocalDb::open_migrated_for_test(&db_path).await.unwrap();
+        let status = ready_status(&store).unwrap();
+        assert_eq!(
+            recovery_code_confirmation(&db, code_id(&status))
+                .await
+                .unwrap(),
+            Confirmed
+        );
+        let events = secret_store_events::list(&db, 20).await.unwrap();
+        let confirmations: Vec<_> = events
+            .iter()
+            .filter(|event| event.act == EscrowAct::RecoveryCodeConfirmed)
+            .collect();
+        assert_eq!(confirmations.len(), 1);
+        assert_eq!(
+            confirmations[0].detail,
+            json!({ "codeId": current, "source": "dialog" })
+        );
+    }
 }

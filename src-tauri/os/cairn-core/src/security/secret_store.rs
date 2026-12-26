@@ -7,6 +7,9 @@ use cairn_secret_store::{
 
 use crate::notifications::{ExpectedRelease, Hold, HoldSource, HOLDS_TABLE, RECENT_WINDOW_SECS};
 use cairn_core_base::services::EventEmitter;
+use cairn_db::storage::LocalDb;
+
+use super::secret_store_escrow::{self, RecoveryCodeConfirmation};
 
 const SOURCE: &str = "secret_store_key";
 const HOLD_PREFIX: &str = "secret-store:";
@@ -84,16 +87,22 @@ pub(crate) fn announce_change() {
 
 // WHY: opened on a thread of its own, because a keychain that waits on the operator must never
 // hold up startup.
-pub fn start(emitter: Arc<dyn EventEmitter>) -> Arc<dyn HoldSource> {
+pub fn start(emitter: Arc<dyn EventEmitter>, db: Arc<LocalDb>) -> Arc<dyn HoldSource> {
     let _ = ANNOUNCER.set(emitter.clone());
-    let announcer = emitter.clone();
+    let runtime = tokio::runtime::Handle::current();
     let opened = std::thread::Builder::new()
         .name("secret-store-open".into())
         .spawn(move || {
             let store = STORE.get_or_init(|| Arc::new(open()));
-            let listener = announcer.clone();
-            store.set_health_listener(move || announce(&*listener));
-            announce(&*announcer);
+            let refresh = move || {
+                let db = db.clone();
+                cairn_common::task::spawn_on(&runtime, async move {
+                    secret_store_escrow::refresh_confirmation(&db, store).await;
+                    announce_change();
+                });
+            };
+            store.set_health_listener(refresh.clone());
+            refresh();
         });
     if let Err(error) = opened {
         log::error!("the secret store could not be opened: {error}");
@@ -164,18 +173,18 @@ impl HoldSource for Health {
         };
         let now = chrono::Utc::now().timestamp();
         let health = store.health().and_then(|record| hold_for(&record, now));
-        let missing_code = match store.state() {
+        let confirmation = match store.state() {
             StoreState::Ready => store
                 .escrow_status()
                 .ok()
-                .map(|status| status.recovery_code.is_none()),
+                .and_then(|status| secret_store_escrow::cached_confirmation(&status)),
             _ => None,
         };
-        let notice = missing_code.and_then(|missing| {
+        let notice = confirmation.and_then(|confirmation| {
             let mut state = RECOVERY_NOTICE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            recovery_notice(&mut state, missing, now)
+            recovery_notice(&mut state, confirmation, now)
         });
         health.into_iter().chain(notice).collect()
     }
@@ -189,16 +198,29 @@ impl HoldSource for Health {
 struct Notice {
     opened_at: i64,
     released_at: Option<i64>,
+    pending_confirmation: bool,
 }
 
-fn recovery_notice(state: &mut Option<Notice>, missing: bool, now: i64) -> Option<Hold> {
+fn recovery_notice(
+    state: &mut Option<Notice>,
+    confirmation: RecoveryCodeConfirmation,
+    now: i64,
+) -> Option<Hold> {
+    let pending = confirmation == RecoveryCodeConfirmation::Pending;
+    let owed = pending || confirmation == RecoveryCodeConfirmation::Missing;
     let open = state.is_some_and(|notice| notice.released_at.is_none());
-    match (missing, open) {
+    match (owed, open) {
         (true, false) => {
             *state = Some(Notice {
                 opened_at: now,
                 released_at: None,
+                pending_confirmation: pending,
             })
+        }
+        (true, true) => {
+            if let Some(notice) = state.as_mut() {
+                notice.pending_confirmation = pending;
+            }
         }
         (false, true) => {
             if let Some(notice) = state.as_mut() {
@@ -215,11 +237,17 @@ fn recovery_notice(state: &mut Option<Notice>, missing: bool, now: i64) -> Optio
     Some(Hold {
         id: RECOVERY_HOLD.into(),
         project_id: None,
-        reason: "Your secret store has no recovery code. Set one up so its secrets can be restored if this machine is lost.".into(),
+        reason: if notice.pending_confirmation {
+            "The current recovery code was issued but not confirmed as saved. Issuing a new code replaces it."
+        } else {
+            "Your secret store has no recovery code. Set one up so its secrets can be restored if this machine is lost."
+        }.into(),
         expected_release: Some(ExpectedRelease::Text(
-            "After a recovery code is set up in Settings, Secret store".into(),
+            "After the current recovery code is confirmed in Settings, Secret store".into(),
         )),
-        override_label: notice.released_at.is_none().then(|| RECOVERY_LABEL.to_string()),
+        override_label: notice.released_at.is_none().then(|| {
+            if notice.pending_confirmation { "Issue a new recovery code" } else { RECOVERY_LABEL }.to_string()
+        }),
         source_uri: None,
         opened_at: notice.opened_at,
         released_at: notice.released_at,
@@ -352,21 +380,25 @@ mod tests {
     #[test]
     fn the_recovery_notice_opens_releases_and_reopens() {
         let mut state = None;
-        let opened = recovery_notice(&mut state, true, 100).unwrap();
+        use RecoveryCodeConfirmation::*;
+        let opened = recovery_notice(&mut state, Missing, 100).unwrap();
         assert_eq!(opened.id, RECOVERY_HOLD);
         assert_eq!(opened.override_label.as_deref(), Some(RECOVERY_LABEL));
         assert_eq!(
-            recovery_notice(&mut state, true, 150).unwrap().opened_at,
+            recovery_notice(&mut state, Pending, 150).unwrap().opened_at,
             100,
             "stays one notice while open"
         );
-        let released = recovery_notice(&mut state, false, 200).unwrap();
+        let pending = recovery_notice(&mut state, Pending, 160).unwrap();
+        assert!(pending.reason.contains("not confirmed as saved"));
+        assert!(pending.released_at.is_none());
+        let released = recovery_notice(&mut state, Confirmed, 200).unwrap();
         assert_eq!(released.released_at, Some(200));
         assert_eq!(released.override_label, None);
-        assert!(recovery_notice(&mut state, false, 201 + RECENT_WINDOW_SECS).is_none());
-        let reopened = recovery_notice(&mut state, true, 300 + RECENT_WINDOW_SECS).unwrap();
+        assert!(recovery_notice(&mut state, Confirmed, 201 + RECENT_WINDOW_SECS).is_none());
+        let reopened = recovery_notice(&mut state, Pending, 300 + RECENT_WINDOW_SECS).unwrap();
         assert_eq!(reopened.opened_at, 300 + RECENT_WINDOW_SECS);
-        assert!(recovery_notice(&mut None, false, 1).is_none());
+        assert!(recovery_notice(&mut None, NotRecorded, 1).is_none());
     }
 
     #[test]

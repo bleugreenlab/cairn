@@ -808,6 +808,7 @@ mod tests {
             recovery_code: RecoveryCodeSummary {
                 issued: true,
                 issued_at: Some(1_764_979_200),
+                confirmation: RecoveryCodeConfirmation::Pending,
             },
             openbao: OpenbaoSummary {
                 configured: false,

@@ -3724,6 +3724,7 @@ impl Orchestrator {
         ));
         self.register_hold_source(crate::security::secret_store::start(
             self.services.emitter.clone(),
+            self.db.local.clone(),
         ));
         self.spawn_pipe_floor();
         {

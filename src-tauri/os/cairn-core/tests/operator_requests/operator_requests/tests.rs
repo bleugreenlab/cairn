@@ -11673,9 +11673,9 @@ mod keyed_secret_store_acts {
                 },
                 None,
             )
-            .unwrap()
-            .display()
-            .to_string();
+            .unwrap();
+        let code_id = code.code_id().to_owned();
+        let code = code.display().to_string();
         let backup = source.snapshot_bytes().unwrap();
         let cases = [
             (
@@ -11687,8 +11687,17 @@ mod keyed_secret_store_acts {
             (Act::Reset, ready(), ClaimOutcome::Refused, "reset"),
             (Act::Reset, lost(), ClaimOutcome::Done, "reset"),
             (
-                Act::Restore { backup, code },
+                Act::Restore {
+                    backup: backup.clone(),
+                    code: code.clone(),
+                },
                 ready(),
+                ClaimOutcome::Done,
+                "restore",
+            ),
+            (
+                Act::Restore { backup, code },
+                lost(),
                 ClaimOutcome::Done,
                 "restore",
             ),
@@ -11718,6 +11727,26 @@ mod keyed_secret_store_acts {
                 outcome == ClaimOutcome::Done,
                 "{name}: {result:?}"
             );
+            if matches!(act, Act::Restore { .. }) {
+                let current = store.escrow_status().unwrap().recovery_code;
+                let events = secret_store_events::recovery_code_events(&orch.db.local, &code_id)
+                    .await
+                    .unwrap();
+                assert!(
+                    events.issued.is_none(),
+                    "the receiving journal did not issue this code"
+                );
+                match current {
+                    None => assert!(
+                        events.confirmed.is_none(),
+                        "a dropped code is not confirmed"
+                    ),
+                    Some(current) => {
+                        assert_eq!(current.code_id, code_id);
+                        assert_eq!(events.confirmed.unwrap().detail["source"], "restore");
+                    }
+                }
+            }
             let settled = Some((outcome, name.to_string()));
             assert_eq!(claim_of(&orch, &challenge).await, settled, "{name}");
             let after = on_disk(&store);
@@ -11727,7 +11756,11 @@ mod keyed_secret_store_acts {
             assert_eq!(claim_of(&orch, &challenge).await, settled, "{name}");
         }
         let journaled = secret_store_events::list(&orch.db.local, 20).await.unwrap();
-        assert_eq!(journaled.len(), 3, "one entry per act done");
+        assert_eq!(
+            journaled.len(),
+            5,
+            "four completed acts and one restore confirmation"
+        );
         for event in journaled {
             assert_eq!(
                 event.appearance.evidence().verification.method(),
