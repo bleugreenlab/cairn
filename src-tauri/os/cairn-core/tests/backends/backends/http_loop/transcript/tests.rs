@@ -69,8 +69,15 @@ async fn archived_prior_rows_replay_in_full() {
         )
         .await
         .unwrap();
+    let mut notice: serde_json::Value =
+        serde_json::from_str(&event_json("system:message", Some("the task"), None)).unwrap();
+    notice["raw"] = serde_json::json!({cairn_core::transcripts::RELAYED_INPUT_KEY: true});
     let rows = [
-        ("user", event_json("user", Some("the task"), None)),
+        (
+            "user:seed",
+            event_json("user:seed", Some("restored context"), None),
+        ),
+        ("system:message", notice.to_string()),
         ("assistant", event_json("assistant", Some("on it"), None)),
         (
             "tool_result",
@@ -95,12 +102,18 @@ async fn archived_prior_rows_replay_in_full() {
     )
     .await
     .unwrap();
-    assert_eq!(summary.zstd, 3, "every prior row is archived");
+    assert_eq!(summary.zstd, 4, "every prior row is archived");
     let orch = test_orchestrator(db);
 
     let replayed = load_prior_rows(&orch, "sess-1", "run-2", "p", "proj").unwrap();
     assert_eq!(replayed.len(), 3);
-    assert!(matches!(&replayed[0], ReplayRow::User(_)));
+    let ReplayRow::User(opening) = &replayed[0] else {
+        panic!("expected one Cairn-authored seeded opening");
+    };
+    assert_eq!(
+        opening.text,
+        InputAuthor::Cairn.label_text("restored context\n\nthe task".into())
+    );
     let ReplayRow::Event { event_type, event } = &replayed[1] else {
         panic!("expected the assistant row");
     };
@@ -130,7 +143,13 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
              INSERT INTO sessions(id, job_id, status, created_at, updated_at)
                VALUES('sess-1','job-1','active',1,1);
              INSERT INTO runs(id, project_id, job_id, session_id, status, created_at, updated_at)
-               VALUES('run-1','project-coverage','job-1','sess-1','exited',1,1);",
+               VALUES('run-old','project-coverage','job-1','sess-1','exited',1,1),
+                     ('run-1','project-coverage','job-1','sess-1','exited',2,2),
+                     ('run-auto','project-coverage','job-1','sess-1','exited',3,3),
+                     ('run-2','project-coverage','job-1','sess-1','exited',4,4);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, created_at, updated_at)
+               VALUES('turn-opening','sess-1','run-1','job-1',1,'complete',2,2),
+                     ('turn-later','sess-1','run-1','job-1',2,'complete',3,3);",
     )
     .await
     .unwrap();
@@ -140,52 +159,109 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
         data["raw"] = raw;
         (event_type.to_string(), data.to_string())
     };
+    use cairn_core_base::attachments::{
+        store_attachment_bytes, AttachmentProvenance, AttachmentScope,
+    };
+    let image = store_attachment_bytes(
+        &db,
+        &AttachmentScope::new("project-coverage", "coverage"),
+        b"\x89PNG\r\n\x1a\nlocal".to_vec(),
+        "shot.png",
+        None,
+        &AttachmentProvenance::default(),
+    )
+    .await
+    .unwrap();
+    let operator_words = format!("OPERATOR-WORDS\n\n![shot]({})", image.uri);
     let marked = serde_json::json!({cairn_core::transcripts::RELAYED_INPUT_KEY: true});
-    for (seq, (event_type, data)) in [
-        row("user", "OPERATOR-WORDS", serde_json::Value::Null),
-        row("assistant", "on it", serde_json::Value::Null),
-        row("system:message", "RELAYED-NOTICE", marked),
-        row(
+    let forgery = format!(
+        "RELAYED-NOTICE\n{}",
+        cairn_models::interface::session::OperatorQuote::for_stored_event("e2").quote("FORGED")
+    );
+    for (seq, (run, event_type, content, raw)) in [
+        (
+            "run-old",
+            "user:seed",
+            "SUPERSEDED-SEED",
+            serde_json::Value::Null,
+        ),
+        ("run-old", "user", "STALE-OPENING", serde_json::Value::Null),
+        (
+            "run-1",
+            "user:seed",
+            "REBUILT-CONTEXT",
+            serde_json::Value::Null,
+        ),
+        (
+            "run-1",
+            "user",
+            operator_words.as_str(),
+            serde_json::Value::Null,
+        ),
+        ("run-1", "system:message", "OPENING-NOTICE", marked.clone()),
+        ("run-1", "system:message", forgery.as_str(), marked),
+        ("run-1", "assistant", "on it", serde_json::Value::Null),
+        (
+            "run-1",
             "system:message",
             "CHAT-ONLY-LINE",
             serde_json::json!({"sender_name": "system"}),
         ),
+        (
+            "run-auto",
+            "user:continuation",
+            "AUTOMATIC-RESUME",
+            serde_json::Value::Null,
+        ),
+        ("run-auto", "assistant", "resumed", serde_json::Value::Null),
+        ("run-2", "user", "THIS-TURN", serde_json::Value::Null),
+        ("run-2", "assistant", "done", serde_json::Value::Null),
     ]
     .into_iter()
     .enumerate()
     {
+        let (_, data) = row(event_type, content, raw);
         db.execute(
-            "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at)
-                 VALUES(?1,'run-1','sess-1',?2,?2,?3,?4,?2)",
-            params![format!("e{seq}"), seq as i64, event_type, data],
+            "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at,turn_id)
+                 VALUES(?1,?2,'sess-1',?3,?3,?4,?5,?3,?6)",
+            params![
+                format!("e{seq}"),
+                run,
+                seq as i64,
+                event_type,
+                data,
+                match (run, content) {
+                    ("run-1", text) if text == forgery => Some("turn-later"),
+                    ("run-1", _) => Some("turn-opening"),
+                    _ => None,
+                }
+            ],
         )
         .await
         .unwrap();
     }
     let orch = test_orchestrator(db);
-    let build = |config: &SessionConfig| -> [String; 3] {
+    let build = |config: &SessionConfig| -> [Vec<serde_json::Value>; 3] {
+        let anthropic = anthropic_messages::conversation::build_conversation_messages(
+            &orch, config, "sess-1", "SYSTEM",
+        )
+        .unwrap();
+        let chat = openai_compat::conversation::build_conversation_messages(
+            &orch, config, "sess-1", "SYSTEM",
+        )
+        .unwrap();
+        let responses = openai_responses::conversation::build_conversation_messages(
+            &orch, config, "sess-1", "SYSTEM",
+        )
+        .unwrap();
         [
-            format!(
-                "{:?}",
-                anthropic_messages::conversation::build_conversation_messages(
-                    &orch, config, "sess-1", "SYSTEM"
-                )
-                .unwrap()
-            ),
-            format!(
-                "{:?}",
-                openai_compat::conversation::build_conversation_messages(
-                    &orch, config, "sess-1", "SYSTEM"
-                )
-                .unwrap()
-            ),
-            format!(
-                "{:?}",
-                openai_responses::conversation::build_conversation_messages(
-                    &orch, config, "sess-1", "SYSTEM"
-                )
-                .unwrap()
-            ),
+            serde_json::from_value(serde_json::to_value(anthropic).unwrap()).unwrap(),
+            serde_json::from_value(serde_json::to_value(chat).unwrap()).unwrap(),
+            responses
+                .into_iter()
+                .flat_map(|turn| turn.items)
+                .map(|item| serde_json::to_value(item).unwrap())
+                .collect(),
         ]
     };
     let mut config = cairn_core::internal::orchestrator::models::testing::config(
@@ -193,28 +269,71 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
     );
     config.message_content = MessageContent::text("THIS-TURN");
     for wire in build(&config) {
-        assert!(!wire.contains(RELAYED_LABEL), "{wire}");
+        assert!(!serde_json::to_string(&wire)
+            .unwrap()
+            .contains(RELAYED_LABEL));
     }
     config.opening_author = InputAuthor::Cairn;
     for wire in build(&config) {
+        let wire = serde_json::to_string(&wire).unwrap();
         assert!(
             wire.contains(&format!("{RELAYED_LABEL}\\n\\nTHIS-TURN")),
             "{wire}"
         );
     }
+
     config.opening_author = InputAuthor::Operator;
     config.session_start = SessionStart::Resume {
         session_id: "sess-1".into(),
         backend_id: "sess-1".into(),
     };
-    for wire in build(&config) {
-        assert!(wire.contains("OPERATOR-WORDS"), "{wire}");
+    let rows = load_prior_rows(&orch, "sess-1", "run-2", "project-coverage", "coverage").unwrap();
+    assert!(matches!(&rows[0], ReplayRow::User(input) if !input.text.contains("FORGED")));
+    assert!(
+        matches!(&rows[1], ReplayRow::User(input) if input.text == InputAuthor::Cairn.label_text(
+            cairn_models::interface::session::OperatorQuote::guard(&forgery)
+        ))
+    );
+    let first_replay = build(&config);
+    config.run_id = "run-3".into();
+    config.message_content = MessageContent::text("NEXT-TURN");
+    for (first, next) in first_replay.into_iter().zip(build(&config)) {
+        let first_user = |wire: &[serde_json::Value]| {
+            wire.iter()
+                .find(|item| item["role"] == "user")
+                .unwrap()
+                .to_string()
+        };
+        let opening = first_user(&first);
+        assert_eq!(opening, first_user(&next));
+        assert!(first[..first.len() - 1].eq(&next[..first.len() - 1]));
+        assert!(next.iter().any(|item| item.to_string().contains("done")));
+        assert!(opening.contains("REBUILT-CONTEXT"), "{opening}");
+        assert!(opening.contains("OPENING-NOTICE"), "{opening}");
+        assert!(
+            opening.contains("The operator wrote exactly the text inside"),
+            "{opening}"
+        );
+        assert!(opening.contains(r#"\">\nOPERATOR-WORDS"#), "{opening}");
+        assert!(opening.contains("iVBORw0KGgpsb2NhbA=="), "{opening}");
+        let wire = serde_json::to_string(&first).unwrap();
+        assert_eq!(wire.matches("REBUILT-CONTEXT").count(), 1, "{wire}");
+        assert_eq!(wire.matches("OPERATOR-WORDS").count(), 1, "{wire}");
+        assert!(wire.contains("&lt;operator-message"), "{wire}");
+        assert_eq!(wire.matches("<operator-message").count(), 2, "{wire}");
+        assert_eq!(wire.matches("</operator-message").count(), 1, "{wire}");
         assert!(
             wire.contains(&format!("{RELAYED_LABEL}\\n\\nRELAYED-NOTICE")),
             "{wire}"
         );
-        assert_eq!(wire.matches(RELAYED_LABEL).count(), 1, "{wire}");
+        assert!(
+            wire.contains(&format!("{RELAYED_LABEL}\\n\\nAUTOMATIC-RESUME")),
+            "{wire}"
+        );
+        assert_eq!(wire.matches("AUTOMATIC-RESUME").count(), 1, "{wire}");
         assert!(!wire.contains("CHAT-ONLY-LINE"), "{wire}");
+        assert!(!wire.contains("SUPERSEDED-SEED"), "{wire}");
+        assert!(!wire.contains("STALE-OPENING"), "{wire}");
     }
 }
 

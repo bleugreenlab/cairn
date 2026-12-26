@@ -476,6 +476,12 @@ impl OperatorQuote {
         Self { token }
     }
 
+    pub fn for_stored_event(event_id: &str) -> Self {
+        Self {
+            token: hex::encode(event_id),
+        }
+    }
+
     pub fn declaration(&self) -> String {
         let token = &self.token;
         format!(
