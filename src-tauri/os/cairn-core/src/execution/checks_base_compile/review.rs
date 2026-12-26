@@ -69,6 +69,7 @@ pub struct ReviewCompileGate {
     pub repository: PathBuf,
     pub head: String,
     pub proofs: HashMap<String, LaneProof>,
+    pub evidence_lanes: BTreeSet<String>,
 }
 
 impl ReviewCompileGate {
@@ -146,6 +147,7 @@ impl ReviewCompileGate {
                     db: &self.db,
                     project: &self.project,
                     project_key: &self.project_key,
+                    evidence_lanes: &self.evidence_lanes,
                     jj: &self.jj,
                     repository: &self.repository,
                     head: &self.head,
@@ -200,9 +202,10 @@ pub(crate) async fn attribute_review_compile(
     let worktree = PathBuf::from(coords.repository_path);
     let snapshot_jj = jj.clone();
     let commit = head.to_string();
+    let object_repository = worktree.clone();
     let (repository, signature) = tokio::task::spawn_blocking(move || {
         let repository =
-            cairn_core_base::jj::coordinate_repository(&snapshot_jj, &config, &worktree)?;
+            cairn_core_base::jj::coordinate_repository(&snapshot_jj, &config, &object_repository)?;
         let entries = cairn_core_base::jj::tree_entries(&snapshot_jj, &repository, &commit)?;
         let blobs = crate::execution::inputs::TreeBlobs {
             jj: &snapshot_jj,
@@ -217,6 +220,10 @@ pub(crate) async fn attribute_review_compile(
     .ok()?
     .ok()?;
     let signature = signature?;
+    let evidence_lanes =
+        super::evidence_lanes_at_commit(&db, &orch.config_dir, project, &worktree, head)
+            .await
+            .ok()?;
     let gate = ReviewCompileGate {
         db,
         project: project.into(),
@@ -224,6 +231,7 @@ pub(crate) async fn attribute_review_compile(
         jj,
         repository,
         head: head.into(),
+        evidence_lanes,
         proofs: HashMap::from([(
             name.into(),
             LaneProof::observed(BTreeSet::from([platform.into()]), &signature.crates),
@@ -314,8 +322,9 @@ pub async fn recheck_compile_holds(
         let read_jj = jj.clone();
         let config = orch.config_dir.clone();
         let worktree = PathBuf::from(&coords.repository_path);
+        let object_repository = worktree.clone();
         let repository = match tokio::task::spawn_blocking(move || {
-            cairn_core_base::jj::coordinate_repository(&read_jj, &config, &worktree)
+            cairn_core_base::jj::coordinate_repository(&read_jj, &config, &object_repository)
         })
         .await
         {
@@ -359,7 +368,23 @@ pub async fn recheck_compile_holds(
         let [base] = bases.as_slice() else {
             continue;
         };
+        let evidence_lanes = match super::evidence_lanes_at_commit(
+            db,
+            &orch.config_dir,
+            &coords.project_id,
+            &worktree,
+            &head,
+        )
+        .await
+        {
+            Ok(lanes) => lanes,
+            Err(error) => {
+                failed.push(format!("{job}'s checks contract: {error:?}"));
+                continue;
+            }
+        };
         let gate = ReviewCompileGate {
+            evidence_lanes,
             db: db.clone(),
             project: coords.project_id.clone(),
             project_key: coords.project_key,
@@ -517,6 +542,7 @@ pub(super) async fn default_tip_lifts_hold(
                     db: &gate.db,
                     project: &gate.project,
                     project_key: &gate.project_key,
+                    evidence_lanes: &gate.evidence_lanes,
                     jj: &gate.jj,
                     repository: &gate.repository,
                     head: tip,

@@ -2576,6 +2576,7 @@ impl CheckContractSnapshot {
             placement,
             plan: CheckPlan {
                 workspace_inputs_reusable: true,
+                compile_evidence: false,
                 name: "rust-tests".into(),
                 applies: true,
                 command: "echo checked".into(),

@@ -213,7 +213,7 @@ async fn a_link_needs_an_eligible_open_incident_and_an_open_fix_in_its_project()
 }
 
 #[tokio::test]
-async fn a_recorded_compile_red_on_a_macos_lane_accepts_a_fix() {
+async fn a_recorded_compile_red_on_a_custom_cargo_lane_accepts_a_fix() {
     use cairn_core::execution::placement::head_of_line::{
         main_break_conn, BreakClass, FixLink, HeadOfLine,
     };
@@ -229,14 +229,16 @@ note: function defined here
     |
 error: could not compile `cairn-core` (lib) due to 1 previous error
 ";
+    let check: cairn_core::config::project_settings::CheckCommand =
+        serde_yaml::from_str("command: cargo check --workspace").unwrap();
     let evidence = cairn_checks::failure::main_compile_evidence(
-        "rust-lint-macos",
-        "CAIRN_CHECK_RAW=1 bun run check:rust",
+        check.compile_evidence_enabled(),
+        &check.command,
         Some(1),
         None,
         output,
     )
-    .expect("a rust-lint-macos compile red records evidence");
+    .expect("a workspace-build compile red records evidence");
     for (issue, number, evidence) in [("mac", 20, Some(evidence)), ("bare", 21, None)] {
         let evidence = evidence.map_or_else(
             || "NULL".to_string(),
@@ -246,11 +248,11 @@ error: could not compile `cairn-core` (lib) due to 1 previous error
             "INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at)
                VALUES('{issue}','p',{number},'Incident','backlog','t',1,1);
              INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
-               VALUES('p','fp-{issue}',1,'rust-lint-macos','sig','lane-failure','{issue}',1);
+               VALUES('p','fp-{issue}',1,'workspace-build','sig','lane-failure','{issue}',1);
              INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
                  environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,
                  ran_at,duration_ms,cadence,output_tail,compile_diagnostic_json)
-               VALUES('o-{issue}','p','c','t','rust-lint-macos','in-{issue}','env',1,'failed',0,0,1,1,1,1,'main','err',{evidence});
+               VALUES('o-{issue}','p','c','t','workspace-build','in-{issue}','env',1,'failed',0,0,1,1,1,1,'main','err',{evidence});
              INSERT INTO main_incident_evidence(project_id,fingerprint,event_key,draft_json,body,observation_id,
                  author_principal_json,appearance_snapshot_json,created_at,issue_id,issue_uri,generation,comment_id,filed_at)
                VALUES('p','fp-{issue}','e','{{}}','body','o-{issue}','{{}}','{{}}',1,'{issue}','cairn://p/cairn/{number}',1,'c-{issue}',1);"
@@ -279,7 +281,7 @@ error: could not compile `cairn-core` (lib) due to 1 previous error
             &[HeadOfLine::MainBreakFix {
                 incident: "cairn/20".into(),
                 class: BreakClass::CompileBreak,
-                lane: "rust-lint-macos".into(),
+                lane: "workspace-build".into(),
                 link: FixLink::Stamped,
             }][..]
         )

@@ -2093,6 +2093,7 @@ fn check(command: &str, impact: Option<&[&str]>, when: CheckWhen) -> CheckComman
         main_cadence: None,
         tree: Default::default(),
         narrow_memory_class: None,
+        compile_evidence: None,
     }
 }
 
@@ -4014,6 +4015,7 @@ fn plan(name: &str, command: &str) -> CheckPlan {
         name: name.to_string(),
         applies: true,
         workspace_inputs_reusable: true,
+        compile_evidence: false,
         command: command.to_string(),
         scope: CheckScope::Full,
         resource_class: CheckResourceClass::Shared,
@@ -5894,6 +5896,88 @@ async fn count_rows(db: &LocalDb, sql: &'static str) -> i64 {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn custom_cargo_lane_settlement_records_main_compile_failure_and_pass() {
+    let db = cache_db().await;
+    let command = "cargo check --workspace";
+    let mut lane = runtime_plan(
+        "command: cargo check --workspace\nwhen: main",
+        test_expected_toolchain(),
+    );
+    lane.name = "workspace-build".into();
+    let plans = vec![(lane, "ih-workspace-build".into())];
+    let diagnostic = "error[E0308]: mismatched types\n   --> src/lib.rs:1:3\nerror: could not compile `workspace_lib` (lib) due to 1 previous error";
+
+    for (commit, exit, output) in [("red", 101, diagnostic), ("green", 0, "")] {
+        let revision = ConfigRevision::InTreeCommit(commit.into());
+        let context = CheckRunCommit {
+            evaluated: commit,
+            governing_revision: &revision,
+        };
+        let coordinates = sealed_coordinates(context, commit, &plans);
+        let outcomes = run_planned_checks_with_board(
+            db.clone(),
+            "project-a",
+            context,
+            commit,
+            "job-a",
+            &plans,
+            &coordinates,
+            &head_infra_scopes(plans.len(), "job-a", commit),
+            "main-cadence:workspace-build",
+            &CheckProducer::new(CheckConsumer::MainCadence, "custom-cadence"),
+            CheckExecMode::Shared,
+            None,
+            None,
+            &[],
+            true,
+            |_, executed, _| async move {
+                assert_eq!(executed, command);
+                exec_ok(Some(exit), output)
+            },
+            |_| {},
+        )
+        .await;
+        assert!(outcomes[0].recorded.is_some());
+        assert_eq!(outcomes[0].passed, exit == 0);
+    }
+
+    let rows = db
+        .read(|conn| {
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT commit_sha, compile_diagnostic_json
+                     FROM check_result_observations
+                     WHERE project_id = 'project-a' AND cadence = 'main'
+                       AND check_name = 'workspace-build'
+                     ORDER BY commit_sha",
+                        (),
+                    )
+                    .await?;
+                let mut evidence = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    evidence.push((row.text(0)?, row.text(1)?));
+                }
+                Ok(evidence)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    use cairn_checks::failure::StoredCompileEvidence::{Failed, Passed};
+    assert_eq!(rows[0].0, "green");
+    assert!(matches!(
+        serde_json::from_str(&rows[0].1).unwrap(),
+        Passed { command: observed, .. } if observed == command
+    ));
+    assert_eq!(rows[1].0, "red");
+    assert!(matches!(
+        serde_json::from_str(&rows[1].1).unwrap(),
+        Failed { command: observed, fingerprint: Some(_), .. } if observed == command
+    ));
 }
 
 #[tokio::test]

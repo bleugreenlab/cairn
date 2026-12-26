@@ -119,6 +119,7 @@ mod tests {
     fn measured(commit: &str, platform: &'static str, passed: bool) -> Candidate {
         Candidate {
             id: format!("{commit}-{platform}"),
+            lane: "compile".into(),
             handle: None,
             number: 0,
             commit: commit.into(),

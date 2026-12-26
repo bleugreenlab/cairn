@@ -2439,6 +2439,7 @@ where
                         );
                         observation.publication_id = publication_id;
                         let mut compile_command = plan.command.clone();
+                        let mut compile_evidence = plan.compile_evidence;
                         if let Some((request, attempt)) = &request_identity {
                             observation.id =
                                 format!("remote-check:{request}:{attempt}:{}", plan.name);
@@ -2482,6 +2483,7 @@ where
                                 observation.cadence =
                                     physical.producer.consumer.cadence().to_string();
                                 compile_command = physical.plan.command;
+                                compile_evidence = physical.plan.compile_evidence;
                                 if physical.plan.scope == CheckScope::Partial {
                                     observation.selection = Some("partial".to_string());
                                 }
@@ -2489,7 +2491,7 @@ where
                         }
                         if failure_kind.is_none() {
                             observation.compile_diagnostic_json = failure::main_compile_evidence(
-                                &plan.name,
+                                compile_evidence,
                                 &compile_command,
                                 exit_code,
                                 parsed.as_ref(),

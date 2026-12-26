@@ -2502,6 +2502,7 @@ fn uncached_plan(name: &str) -> (CheckPlan, String) {
     (
         CheckPlan {
             workspace_inputs_reusable: true,
+            compile_evidence: false,
             name: name.to_string(),
             applies: true,
             command: format!("bun run {name}"),

@@ -226,6 +226,7 @@ async fn settle_target(
             return Ok(false);
         };
         let lane = super::CadenceLane {
+            compile_evidence: entry.compile_evidence_enabled(),
             check,
             platform,
             notify: String::new(),
@@ -368,6 +369,7 @@ mod tests {
             independent: false,
         };
         let lane = super::super::CadenceLane {
+            compile_evidence: false,
             check: check.into(),
             platform: platform.into(),
             notify: String::new(),
@@ -467,6 +469,7 @@ mod tests {
         .await
         .unwrap();
         let lane = CadenceLane {
+            compile_evidence: false,
             check: "unit".into(),
             platform: platform.into(),
             notify: String::new(),
@@ -696,6 +699,7 @@ mod tests {
         .await
         .unwrap();
         let lane = CadenceLane {
+            compile_evidence: false,
             check: "unit".into(),
             platform: platform.into(),
             notify: String::new(),
@@ -1166,6 +1170,7 @@ mod tests {
         let names = |executor: &str| executor.to_string();
         for check in ["direct-main", "write-only", "review-only"] {
             let lane = super::super::CadenceLane {
+                compile_evidence: false,
                 check: check.into(),
                 platform: "linux".into(),
                 notify: String::new(),
@@ -1352,6 +1357,7 @@ mod tests {
                     independent: false,
                 };
                 let lane = super::super::CadenceLane {
+                    compile_evidence: false,
                     check: "unit".into(),
                     platform: "linux".into(),
                     notify: String::new(),
@@ -1440,6 +1446,7 @@ mod tests {
             independent: false,
         };
         let lane = super::super::CadenceLane {
+            compile_evidence: false,
             check: "unit".into(),
             platform: "linux".into(),
             notify: String::new(),

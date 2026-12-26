@@ -27,6 +27,7 @@ use std::sync::Arc;
 fn request() -> PlannedCheckRequest {
     let plan = cairn_core::execution::selection::CheckPlan {
         workspace_inputs_reusable: true,
+        compile_evidence: false,
         name: "fix".into(),
         applies: true,
         command: "echo ok".into(),

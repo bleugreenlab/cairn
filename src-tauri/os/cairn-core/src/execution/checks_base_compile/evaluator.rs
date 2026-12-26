@@ -84,6 +84,7 @@ pub struct Evaluation<'a> {
     pub db: &'a LocalDb,
     pub project: &'a str,
     pub project_key: &'a str,
+    pub evidence_lanes: &'a BTreeSet<String>,
     pub jj: &'a JjEnv,
     pub repository: &'a Path,
     pub head: &'a str,
@@ -142,9 +143,15 @@ pub async fn evaluate(
     })
     .await
     .map_err(|error| error.to_string())??;
-    let observations = candidates(context.db, context.project, &ancestry, context.now_ms)
-        .await
-        .map_err(|error| error.to_string())?;
+    let observations = candidates(
+        context.db,
+        context.project,
+        context.evidence_lanes,
+        &ancestry,
+        context.now_ms,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let repository = context.repository.to_owned();
     let jj = context.jj.clone();
     let (comparison_tree, signature) = match mode {
@@ -387,9 +394,10 @@ pub(super) fn pass_covers(
     crates: &BTreeSet<String>,
     pass_crates: &HashMap<String, BTreeSet<String>>,
 ) -> bool {
-    pass_crates
-        .get(&pass.id)
-        .is_some_and(|built| crates.is_subset(built))
+    pass.lane == failed.lane
+        && pass_crates
+            .get(&pass.id)
+            .is_some_and(|built| crates.is_subset(built))
         && matches!((&pass.evidence, &failed.evidence),
             (Some(super::StoredCompileEvidence::Passed { command: pass, .. }),
              Some(super::StoredCompileEvidence::Failed { command: failed, .. })) if pass == failed)

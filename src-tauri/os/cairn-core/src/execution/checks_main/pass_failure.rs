@@ -449,6 +449,7 @@ mod tests {
 
     fn lane(check: &str, notify: &str) -> CadenceLane {
         CadenceLane {
+            compile_evidence: false,
             check: check.into(),
             platform: "linux".into(),
             notify: notify.into(),

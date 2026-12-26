@@ -1295,6 +1295,7 @@ async fn fleet_loss_recovery(pending_bind: bool, removed: bool, before_boot_scan
     let mut claim = adoption_claim("awaiting_adoption");
     let plan = CheckPlan {
         workspace_inputs_reusable: true,
+        compile_evidence: false,
         name: "rust-tests".into(),
         applies: true,
         command: "echo passed".into(),
@@ -2005,12 +2006,14 @@ fn lanes_come_only_from_checks_that_declare_a_main_cadence() {
         lanes,
         vec![
             CadenceLane {
+                compile_evidence: true,
                 check: "rust-tests".into(),
                 platform: "linux".into(),
                 notify: "testing".into(),
                 verdict: LaneVerdict::PerTest,
             },
             CadenceLane {
+                compile_evidence: true,
                 check: "rust-tests".into(),
                 platform: "macos".into(),
                 notify: "testing".into(),
@@ -2259,6 +2262,7 @@ async fn store(db: &LocalDb, row: Stored<'_>) {
 
 fn typecheck_lane() -> CadenceLane {
     CadenceLane {
+        compile_evidence: false,
         check: "typecheck".into(),
         platform: "linux".into(),
         notify: "testing".into(),

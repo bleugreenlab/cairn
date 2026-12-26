@@ -569,6 +569,7 @@ fn plan(member: &str, head: &str) -> (CheckPlan, String) {
     (
         CheckPlan {
             workspace_inputs_reusable: true,
+            compile_evidence: false,
             name: member.to_string(),
             applies: true,
             command: "true".into(),

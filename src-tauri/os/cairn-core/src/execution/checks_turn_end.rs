@@ -2691,6 +2691,7 @@ async fn run_turn_end_checks_inner(
         repository: logical_repository.clone(),
         head: sealed_commit.clone(),
         proofs: compile_proofs,
+        evidence_lanes: crate::execution::checks_base_compile::evidence_lanes(&checks),
     };
     let mut early_gate = compile_gate.clone();
     early_gate

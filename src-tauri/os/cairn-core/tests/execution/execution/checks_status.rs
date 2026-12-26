@@ -480,6 +480,7 @@ pub(crate) mod complete_input_projection_tests {
                 (
                     cairn_core::execution::selection::CheckPlan {
                         workspace_inputs_reusable: true,
+                        compile_evidence: false,
                         name: name.to_string(),
                         applies: true,
                         command: configured.command.clone(),

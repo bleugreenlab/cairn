@@ -150,6 +150,7 @@ fn project_checks_section_lists_check_contract() {
                 main_cadence: None,
                 tree: Default::default(),
                 narrow_memory_class: None,
+                compile_evidence: None,
             },
         ),
         (
@@ -173,6 +174,7 @@ fn project_checks_section_lists_check_contract() {
                 main_cadence: None,
                 tree: Default::default(),
                 narrow_memory_class: None,
+                compile_evidence: None,
             },
         ),
     ]);

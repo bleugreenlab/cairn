@@ -282,6 +282,7 @@ async fn prepare(
         }
     };
     let lane = CadenceLane {
+        compile_evidence: false,
         check: draft.check_name.clone(),
         platform: draft.platform.clone(),
         notify: notify.clone(),
@@ -519,6 +520,7 @@ mod tests {
             cache_capture: None,
         };
         let lane = CadenceLane {
+            compile_evidence: false,
             check: "rust-tests".into(),
             platform: "linux".into(),
             notify: "testing".into(),
@@ -1080,6 +1082,7 @@ mod tests {
         )
         .await;
         let lane = CadenceLane {
+            compile_evidence: false,
             check: "rust-tests".into(),
             platform: "linux".into(),
             notify: "testing".into(),
@@ -1119,6 +1122,7 @@ mod tests {
     ) {
         let (_temp, db, orch, _repo) = fixture().await;
         let lane = CadenceLane {
+            compile_evidence: false,
             check: "rust-tests".into(),
             platform: "linux".into(),
             notify: "testing".into(),

@@ -231,6 +231,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
         },
         plan: CheckPlan {
             workspace_inputs_reusable: true,
+            compile_evidence: false,
             name: "smoke".into(),
             applies: true,
             command: "echo smoke".into(),
@@ -1321,6 +1322,7 @@ fn recording_plan(
 ) -> serde_json::Value {
     let plan = CheckPlan {
         workspace_inputs_reusable: true,
+        compile_evidence: false,
         name: name.into(),
         applies: true,
         command: format!("echo {name}"),
@@ -2383,6 +2385,7 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
     .unwrap();
     let plan = CheckPlan {
         workspace_inputs_reusable: true,
+        compile_evidence: false,
         name: "smoke".into(),
         applies: true,
         command: "echo smoke".into(),

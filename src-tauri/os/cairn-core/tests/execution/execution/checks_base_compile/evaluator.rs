@@ -24,10 +24,18 @@ note: function defined here
     const MAIN_COMPILE_COMMAND: &str =
         "cargo check --manifest-path src-tauri/Cargo.toml -p cairn-core";
 
+    fn evidence_lanes(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
     fn commit_broken_main(repo: &Path) -> String {
         cairn_core_base::jj::tests::init_project(repo);
         let git = |args: &[&str]| cairn_core_base::jj::tests::git_stdout(repo, args);
         for (file, content) in [
+            (
+                ".cairn/config.yaml",
+                "checks:\n  macos-compile:\n    command: cargo check\n  external-host:\n    command: cargo test\n",
+            ),
             (
                 "src-tauri/Cargo.toml",
                 "[workspace]\nmembers=['os/cairn-core']",
@@ -132,6 +140,12 @@ note: function defined here
                         db,
                         project: "p",
                         project_key: "cairn",
+                        evidence_lanes: &evidence_lanes(&[
+                            "workspace-build",
+                            "secondary-build",
+                            "rust-lint",
+                            "rust-tests",
+                        ]),
                         jj,
                         repository: repo,
                         head: &head,
@@ -162,7 +176,7 @@ note: function defined here
                 .unwrap();
             }
         };
-        insert("mac-fixture", "macos-compile", "macos").await;
+        insert("mac-fixture", "workspace-build", "macos").await;
         let with_no_incident = &place(&untouched, lane(&["macos"])).await["rust-tests"];
         assert_eq!(with_no_incident.observed_commit, base);
         assert!(with_no_incident.repair.is_none());
@@ -191,7 +205,7 @@ note: function defined here
         assert!(place(&untouched, lane(&["macos", "linux"]))
             .await
             .is_empty());
-        insert("linux-fixture", "external-host", "linux").await;
+        insert("linux-fixture", "workspace-build", "linux").await;
         assert!(place(&untouched, lane(&["macos", "linux"]))
             .await
             .contains_key("rust-tests"));
@@ -209,6 +223,12 @@ note: function defined here
                         db,
                         project: "p",
                         project_key: "cairn",
+                        evidence_lanes: &evidence_lanes(&[
+                            "workspace-build",
+                            "secondary-build",
+                            "rust-lint",
+                            "rust-tests",
+                        ]),
                         jj,
                         repository: repo,
                         head,
@@ -235,6 +255,12 @@ note: function defined here
                 db: &db,
                 project: "p",
                 project_key: "cairn",
+                evidence_lanes: &evidence_lanes(&[
+                    "workspace-build",
+                    "secondary-build",
+                    "rust-lint",
+                    "rust-tests",
+                ]),
                 jj: &jj,
                 repository: &repo,
                 head: &repaired,
@@ -257,6 +283,12 @@ note: function defined here
                         db,
                         project: "p",
                         project_key: "cairn",
+                        evidence_lanes: &evidence_lanes(&[
+                            "workspace-build",
+                            "secondary-build",
+                            "rust-lint",
+                            "rust-tests",
+                        ]),
                         jj,
                         repository: repo,
                         head: tip,
@@ -270,33 +302,45 @@ note: function defined here
                 .unwrap()
             }
         };
-        let insert_pass = |id: &'static str, command: &str, crates: BTreeSet<String>| {
-            let (db, commit) = (&db, untouched.as_str());
-            let evidence =
-                serde_json::to_string(&cairn_checks::failure::StoredCompileEvidence::Passed {
-                    command: command.into(),
-                    compiled_crates: crates,
-                })
-                .unwrap();
-            async move {
-                db.execute(
-                    "INSERT INTO check_result_observations
+        let insert_pass =
+            |id: &'static str, check: &'static str, command: &str, crates: BTreeSet<String>| {
+                let (db, commit) = (&db, untouched.as_str());
+                let evidence =
+                    serde_json::to_string(&cairn_checks::failure::StoredCompileEvidence::Passed {
+                        command: command.into(),
+                        compiled_crates: crates,
+                    })
+                    .unwrap();
+                async move {
+                    db.execute(
+                        "INSERT INTO check_result_observations
                      (id, project_id, commit_sha, tree_hash, check_name, input_hash,
                       environment_fingerprint, exit_code, verdict, complete, reusable,
                       parser_version, result_schema_version, ran_at, duration_ms, cadence,
                       output_tail, verdict_platform, compile_diagnostic_json)
-                     VALUES(?1,'p',?2,'new-tree','executor-windows-check',?1,'env',0,
-                            'passed',1,1,1,1,1500,5,'main','','windows',?3)",
-                    cairn_db::turso::params![id, commit, evidence],
-                )
-                .await
-                .unwrap();
-            }
-        };
+                     VALUES(?1,'p',?2,'new-tree',?3,?1,'env',0,
+                            'passed',1,1,1,1,1500,5,'main','','windows',?4)",
+                        cairn_db::turso::params![id, commit, check, evidence],
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
         insert_pass(
             "unrelated-pass",
+            "workspace-build",
             "cargo check -p unrelated",
-            BTreeSet::from(["unrelated".into()]),
+            BTreeSet::from(["cairn-core".into()]),
+        )
+        .await;
+        assert!(evaluate_advanced(&["macos", "windows"])
+            .await
+            .contains_key("rust-tests"));
+        insert_pass(
+            "same-command-other-lane",
+            "secondary-build",
+            command,
+            BTreeSet::from(["cairn-core".into()]),
         )
         .await;
         assert!(evaluate_advanced(&["macos", "windows"])
@@ -304,6 +348,7 @@ note: function defined here
             .contains_key("rust-tests"));
         insert_pass(
             "covering-pass",
+            "workspace-build",
             command,
             BTreeSet::from(["cairn-core".into()]),
         )
@@ -419,6 +464,12 @@ note: function defined here
             db: db.clone(),
             project: "p".into(),
             project_key: "cairn".into(),
+            evidence_lanes: evidence_lanes(&[
+                "macos-compile",
+                "external-host",
+                "rust-lint",
+                "rust-tests",
+            ]),
             jj,
             repository,
             head: head.clone(),
@@ -435,6 +486,7 @@ note: function defined here
         let revision = ConfigRevision::InTreeCommit(head.clone());
         let plan = |name: &str, platform: &str| CheckPlan {
             workspace_inputs_reusable: true,
+            compile_evidence: true,
             name: name.into(),
             applies: true,
             command: format!("run {name}"),
@@ -741,6 +793,7 @@ note: function defined here
         )
         .await
         .unwrap();
+        cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
         let search = Arc::new(
             cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
                 .unwrap(),
@@ -759,6 +812,7 @@ note: function defined here
         let plans = vec![(
             CheckPlan {
                 workspace_inputs_reusable: true,
+                compile_evidence: true,
                 name: "rust-tests".into(),
                 applies: true,
                 command: "run rust-tests".into(),
@@ -970,6 +1024,7 @@ note: function defined here
         )
         .await
         .unwrap();
+        cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
         let search = Arc::new(
             cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
                 .unwrap(),
@@ -992,6 +1047,12 @@ note: function defined here
             db: db.clone(),
             project: "p".into(),
             project_key: "cairn".into(),
+            evidence_lanes: evidence_lanes(&[
+                "macos-compile",
+                "external-host",
+                "rust-lint",
+                "rust-tests",
+            ]),
             jj,
             repository,
             head: head.clone(),
@@ -1235,6 +1296,7 @@ error: script \"test:rust:full\" exited with code 101
     ) -> cairn_core::execution::selection::CheckPlan {
         cairn_core::execution::selection::CheckPlan {
             workspace_inputs_reusable: true,
+            compile_evidence: true,
             name: name.into(),
             applies: true,
             command: command.into(),
@@ -1396,6 +1458,10 @@ error: script \"test:rust:full\" exited with code 101
         ] {
             write(file, content);
         }
+        write(
+            ".cairn/config.yaml",
+            "checks:\n  rust-tests:\n    command: cargo test\n  rust-lint:\n    command: bun run check:rust\n",
+        );
         let c1 = commit("main breaks cairn-core's lib test");
         write(web, "// caller with four arguments");
         write(node, "// calls a removed issue::read_issue");
@@ -1446,6 +1512,7 @@ error: script \"test:rust:full\" exited with code 101
         ))
         .await
         .unwrap();
+        cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
         let search = Arc::new(
             cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
                 .unwrap(),
@@ -1499,6 +1566,12 @@ error: script \"test:rust:full\" exited with code 101
                 db: db.clone(),
                 project: "p".into(),
                 project_key: "cairn".into(),
+                evidence_lanes: evidence_lanes(&[
+                    "macos-compile",
+                    "external-host",
+                    "rust-lint",
+                    "rust-tests",
+                ]),
                 jj: jj.clone(),
                 repository: repository.clone(),
                 head: head.into(),
@@ -1861,6 +1934,12 @@ error: script \"test:rust:full\" exited with code 101
                         db,
                         project: "p",
                         project_key: "cairn",
+                        evidence_lanes: &evidence_lanes(&[
+                            "workspace-build",
+                            "secondary-build",
+                            "rust-lint",
+                            "rust-tests",
+                        ]),
                         jj,
                         repository,
                         head: tip,
@@ -2007,6 +2086,7 @@ error: script \"test:rust:full\" exited with code 101
         )
         .await;
 
+        cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
         let search = Arc::new(
             cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
                 .unwrap(),
@@ -2036,6 +2116,12 @@ error: script \"test:rust:full\" exited with code 101
             db: db.clone(),
             project: "p".into(),
             project_key: "cairn".into(),
+            evidence_lanes: evidence_lanes(&[
+                "macos-compile",
+                "external-host",
+                "rust-lint",
+                "rust-tests",
+            ]),
             jj,
             repository,
             head: head.clone(),

@@ -372,19 +372,6 @@ pub struct CompileFailure {
     pub targets: CompileTargets,
 }
 
-pub const MAIN_COMPILE_LANES: &[&str] = &[
-    "rust-tests",
-    "rust-lint",
-    "rust-lint-macos",
-    "macos-compile",
-    "macos-tests",
-    "windows-tests",
-    "windows-app-tests",
-    "external-host",
-    "executor-windows-check",
-    "macos-app-compile",
-];
-
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StoredCompileEvidence {
@@ -451,13 +438,13 @@ impl StoredCompileEvidence {
 }
 
 pub fn main_compile_evidence(
-    name: &str,
+    enabled: bool,
     command: &str,
     exit: Option<i32>,
     parsed: Option<&crate::check_parsers::ParsedCheckResult>,
     output: &str,
 ) -> Option<String> {
-    if !MAIN_COMPILE_LANES.contains(&name) || command.len() > 4096 {
+    if !enabled || command.len() > 4096 {
         return None;
     }
     let evidence = match exit? {
@@ -1062,7 +1049,7 @@ note: function defined here
         let diagnostics = cascade_diagnostics();
         let command = "bun run test:rust";
         let with = main_compile_evidence(
-            "rust-tests",
+            true,
             command,
             Some(101),
             Some(&parsed_with("nextest", &diagnostics)),
@@ -1070,7 +1057,7 @@ note: function defined here
         )
         .unwrap();
         let without =
-            main_compile_evidence("rust-tests", command, Some(101), None, NEXTEST_CASCADE).unwrap();
+            main_compile_evidence(true, command, Some(101), None, NEXTEST_CASCADE).unwrap();
         let (with, without) = (stored(&with), stored(&without));
         let failure = with
             .failure()
@@ -1095,49 +1082,11 @@ note: function defined here
     }
 
     #[test]
-    fn every_configured_rust_compile_lane_records_main_compile_evidence() {
-        use cairn_common::executor_protocol::CellCommandClass;
-
-        let config = include_str!("../../../../.cairn/config.yaml");
-        let (settings, _) = cairn_config::project_settings::parse_project_settings(config)
-            .expect("repository project config must parse");
-        let contract = cairn_config::project_settings::checks_contract_from(settings)
-            .expect("repository must declare checks");
-        let script_lane = "external-host";
-        assert!(
-            contract.checks.contains_key(script_lane),
-            "{script_lane} is no longer a configured check"
-        );
-        let expected: std::collections::BTreeSet<&str> = contract
-            .checks
-            .iter()
-            .filter(|(_, check)| {
-                std::iter::once(&check.command)
-                    .chain(check.full_command.as_ref())
-                    .any(|command| CellCommandClass::classify(command).compiles_rust())
-            })
-            .map(|(name, _)| name.as_str())
-            .chain([script_lane])
-            .collect();
-        let listed: std::collections::BTreeSet<&str> = MAIN_COMPILE_LANES.iter().copied().collect();
-        if let Some(lane) = expected.difference(&listed).next() {
-            panic!(
-                "{lane} compiles Rust and must be in MAIN_COMPILE_LANES: otherwise its compile reds on main store no evidence and cannot be fixed with fixedBy"
-            );
-        }
-        if let Some(lane) = listed.difference(&expected).next() {
-            panic!(
-                "{lane} is in MAIN_COMPILE_LANES but is not a configured check whose command compiles Rust; {script_lane} is the one listed script lane, because it builds the mirror behind a command the classifier cannot see into"
-            );
-        }
-    }
-
-    #[test]
-    fn the_macos_and_windows_lanes_record_main_compile_evidence() {
+    fn compile_evidence_distinguishes_build_errors_from_failing_tests() {
         let lint = "CAIRN_CHECK_RAW=1 bun run check:rust";
         let failed = stored(
             &main_compile_evidence(
-                "rust-lint-macos",
+                true,
                 lint,
                 Some(1),
                 Some(&parsed_with("rust-lint", &cascade_diagnostics())),
@@ -1151,7 +1100,7 @@ note: function defined here
                 if diagnostics == &cascade_diagnostics() && command == lint
         ));
         let passed = stored(
-            &main_compile_evidence("rust-lint-macos", lint, Some(0), None, "")
+            &main_compile_evidence(true, lint, Some(0), None, "")
                 .expect("a rust-lint-macos pass records evidence"),
         );
         assert!(matches!(
@@ -1164,23 +1113,25 @@ note: function defined here
             "parser": "nextest", "passed": 3, "failed": 1, "skipped": 0, "failures": [],
         }))
         .unwrap();
-        for lane in ["macos-tests", "windows-tests", "windows-app-tests"] {
-            let failed = main_compile_evidence(lane, suite, Some(101), None, NEXTEST_CASCADE)
-                .unwrap_or_else(|| panic!("a {lane} compile red records evidence"));
-            assert!(stored(&failed).failure().is_some(), "{lane}");
-            assert_eq!(
-                main_compile_evidence(lane, suite, Some(101), Some(&tests_failed), NEXTEST_CASCADE),
-                None,
-                "{lane}: a failing test is not a compile break"
-            );
-        }
+        let failed = main_compile_evidence(true, suite, Some(101), None, NEXTEST_CASCADE)
+            .expect("a compile red records evidence");
+        assert!(stored(&failed).failure().is_some());
+        assert_eq!(
+            main_compile_evidence(true, suite, Some(101), Some(&tests_failed), NEXTEST_CASCADE),
+            None
+        );
+        assert_eq!(main_compile_evidence(false, lint, Some(0), None, ""), None);
+        assert_eq!(
+            main_compile_evidence(false, suite, Some(101), None, NEXTEST_CASCADE),
+            None
+        );
     }
 
     #[test]
     fn a_failure_with_only_structured_diagnostics_is_recorded_but_never_a_signature() {
         assert!(compile_failure(HUMAN_CASCADE, |path| Some(path.into())).is_none());
         let json = main_compile_evidence(
-            "rust-lint",
+            true,
             "bun run check:rust",
             Some(1),
             Some(&parsed_with("rust-lint", &cascade_diagnostics())),
@@ -1198,7 +1149,7 @@ note: function defined here
         ));
         assert_eq!(
             main_compile_evidence(
-                "rust-lint",
+                true,
                 "bun run check:rust",
                 Some(1),
                 Some(&parsed_with("rust-lint", &[])),
@@ -1210,14 +1161,8 @@ note: function defined here
 
     #[test]
     fn a_plain_text_lane_records_exactly_the_fields_it_always_did() {
-        let json = main_compile_evidence(
-            "macos-compile",
-            "cargo check",
-            Some(101),
-            None,
-            NEXTEST_CASCADE,
-        )
-        .unwrap();
+        let json =
+            main_compile_evidence(true, "cargo check", Some(101), None, NEXTEST_CASCADE).unwrap();
         let mut keys = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&json)
             .unwrap()
             .keys()
@@ -1247,7 +1192,7 @@ note: function defined here
             })
             .collect::<Vec<_>>();
         let json = main_compile_evidence(
-            "rust-lint",
+            true,
             "bun run check:rust",
             Some(1),
             Some(&parsed_with("rust-lint", &many)),
@@ -1290,7 +1235,7 @@ note: function defined here
         big.message = "x".repeat(MAX_COMPILE_EVIDENCE_BYTES);
         assert_eq!(
             main_compile_evidence(
-                "rust-lint",
+                true,
                 "bun run check:rust",
                 Some(1),
                 Some(&parsed_with("rust-lint", &[big])),

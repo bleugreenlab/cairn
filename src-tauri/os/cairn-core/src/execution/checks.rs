@@ -65,7 +65,7 @@ pub(crate) use failure::{
     human_compile_errors, reported_cargo_packages, rust_error_code, CheckExecutionFailure,
     CompileErrorRecord, CompileFailure, CompileFingerprint, CompileSite, CompileTarget,
     CompileTargets, HostEnding, RustcSpan, StopEnding, StoredCompileEvidence, SubstrateFailure,
-    SubstrateFailureShape, MAIN_COMPILE_LANES, OUTPUT_TAIL_CHARS,
+    SubstrateFailureShape, OUTPUT_TAIL_CHARS,
 };
 pub(crate) use manual::{
     attach_integration_cache_capture, classify_manual_check_revision, execute_check_contract,

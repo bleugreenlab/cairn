@@ -568,6 +568,7 @@ pub struct FiledCompileObservation {
     pub(super) platform: String,
     pub(super) ran_at: i64,
     pub(super) evidence: super::checks::StoredCompileEvidence,
+    pub(super) lane: String,
 }
 
 #[doc(hidden)]
@@ -590,16 +591,16 @@ macro_rules! failed_compile_observation_sql {
 
 #[doc(hidden)]
 pub const FILED_COMPILE_OBSERVATION_SQL: &str = concat!(
-    "SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json FROM check_result_observations
+    "SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json,check_name FROM check_result_observations
      WHERE id=?2 AND project_id=?1 AND ",
     failed_compile_observation_sql!(),
-    " UNION ALL SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json FROM check_result_observations
+    " UNION ALL SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json,check_name FROM check_result_observations
      WHERE project_id=?1 AND number=?4 AND ",
     failed_compile_observation_sql!(),
-    " UNION ALL SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json FROM check_result_observations
+    " UNION ALL SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json,check_name FROM check_result_observations
      WHERE project_id=?1 AND public_handle=?3 AND (number IS NULL OR number<=0) AND ",
     failed_compile_observation_sql!(),
-    " UNION ALL SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json FROM check_result_observations
+    " UNION ALL SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json,check_name FROM check_result_observations
      WHERE id=?3 AND project_id=?1 AND (number IS NULL OR number<=0) AND public_handle IS NULL AND ",
     failed_compile_observation_sql!(),
 );
@@ -678,6 +679,7 @@ pub async fn filed_compile_observations(
                         }
                         let (id, platform, ran_at, json) =
                             (row.text(0)?, row.text(2)?, row.i64(3)?, row.text(4)?);
+                        let lane = row.text(5)?;
                         for issue_id in issues {
                             found.insert((
                                 std::cmp::Reverse(ran_at),
@@ -686,14 +688,15 @@ pub async fn filed_compile_observations(
                                 commit.clone(),
                                 platform.clone(),
                                 json.clone(),
+                                lane.clone(),
                             ));
                         }
                     }
                 }
                 Ok(found
                     .into_iter()
-                    .map(|(ran_at, id, issue_id, commit, platform, json)| {
-                        (issue_id, id, commit, platform, ran_at.0, json)
+                    .map(|(ran_at, id, issue_id, commit, platform, json, lane)| {
+                        (issue_id, id, commit, platform, ran_at.0, json, lane)
                     })
                     .collect::<Vec<_>>())
             })
@@ -706,7 +709,7 @@ pub async fn filed_compile_observations(
     }
     Ok(rows
         .into_iter()
-        .filter_map(|(issue_id, id, commit, platform, ran_at, json)| {
+        .filter_map(|(issue_id, id, commit, platform, ran_at, json, lane)| {
             let evidence = serde_json::from_str(&json).ok()?;
             if !matches!(
                 evidence,
@@ -715,6 +718,7 @@ pub async fn filed_compile_observations(
                 return None;
             }
             Some(FiledCompileObservation {
+                lane,
                 issue_id,
                 id,
                 commit,

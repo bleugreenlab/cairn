@@ -302,7 +302,10 @@ async fn evaluate(
     if filed.is_empty() {
         return None;
     }
-    let observations = candidates(db, project, &all_commits, now_ms).await.ok()?;
+    let evidence_lanes = filed.iter().map(|row| row.lane.clone()).collect();
+    let observations = candidates(db, project, &evidence_lanes, &all_commits, now_ms)
+        .await
+        .ok()?;
     let read = coords.clone();
     let matches = tokio::task::spawn_blocking(move || {
         prove_matches(&read, &chain, filed, &observations, item)
@@ -582,6 +585,7 @@ fn build_witness(
         issue: row.issue_id,
         row: Candidate {
             id: row.id,
+            lane: row.lane,
             commit: row.commit,
             ran_at: row.ran_at,
             platform,
@@ -812,6 +816,7 @@ mod tests {
             issue: "incident".into(),
             row: Candidate {
                 id: "row".into(),
+                lane: "compile".into(),
                 handle: None,
                 number: 0,
                 commit: String::new(),
@@ -937,7 +942,7 @@ mod tests {
                    (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
                     exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
                     duration_ms,cadence,output_tail,verdict_platform,compile_diagnostic_json)
-                 VALUES(?1,'p',?2,'tree','rust-tests',?1,'env',?3,?4,1,1,1,1,1000,5,'main','',?5,?6)",
+                 VALUES(?1,'p',?2,'tree',CASE WHEN ?1='other-lane' THEN 'secondary-build' ELSE 'workspace-build' END,?1,'env',?3,?4,1,1,1,1,1000,5,'main','',?5,?6)",
                 cairn_db::turso::params![id,commit,if passed { 0 } else { 101 },
                     if passed {"passed"} else {"failed"},platform,evidence],
             ).await.unwrap();
@@ -1110,6 +1115,8 @@ mod tests {
         db.execute_script("UPDATE main_incident_fixes SET cleared_at=4 WHERE id='new-link';")
             .await
             .unwrap();
+        observe(&db, "other-lane", &later, "linux", &pass(COMMAND), true).await;
+        assert!(evaluate(&db, "p", &bound, None, 2000).await.is_some());
         observe(&db, "covering-pass", &later, "linux", &pass(COMMAND), true).await;
         assert!(evaluate(&db, "p", &bound, None, 2000).await.is_none());
         assert!(evaluate(&db, "p", &coords(&broken, &broken), None, 2000)

@@ -681,6 +681,7 @@ fn configured_check(command: &str, impact: Option<&[&str]>, when: CheckWhen) -> 
         main_cadence: None,
         tree: Default::default(),
         narrow_memory_class: None,
+        compile_evidence: None,
     }
 }
 

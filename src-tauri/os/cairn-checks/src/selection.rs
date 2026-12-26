@@ -100,6 +100,8 @@ pub struct CheckPlan {
     pub memory_class: MemoryClass,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fixes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compile_evidence: bool,
 }
 
 impl CheckPlan {
@@ -165,6 +167,7 @@ fn unexpandable_plan(
         config_error: Some(error),
         memory_class: MemoryClass::Heavy,
         fixes: check.fixes,
+        compile_evidence: check.compile_evidence_enabled(),
     }
 }
 
@@ -208,6 +211,7 @@ fn plan_one(
             config_error,
             memory_class: MemoryClass::Heavy,
             fixes: check.fixes,
+            compile_evidence: check.compile_evidence_enabled(),
         }
     };
 
@@ -260,6 +264,7 @@ fn plan_one(
             config_error: None,
             memory_class: inputs.memory_class(check, &matched),
             fixes: check.fixes,
+            compile_evidence: check.compile_evidence_enabled(),
         }
     } else if check.command.contains(TARGETS_PLACEHOLDER) {
         if !placeholder_is_expandable(&check.command, TARGETS_PLACEHOLDER) {
@@ -291,6 +296,7 @@ fn plan_one(
                     config_error: None,
                     memory_class: MemoryClass::Heavy,
                     fixes: check.fixes,
+                    compile_evidence: check.compile_evidence_enabled(),
                 }
             }
             _ => {
@@ -314,6 +320,7 @@ fn plan_one(
                     config_error: None,
                     memory_class: MemoryClass::Heavy,
                     fixes: check.fixes,
+                    compile_evidence: check.compile_evidence_enabled(),
                 }
             }
         }
@@ -647,6 +654,7 @@ mod tests {
             main_cadence: None,
             tree: Default::default(),
             narrow_memory_class: None,
+            compile_evidence: None,
         }
     }
 

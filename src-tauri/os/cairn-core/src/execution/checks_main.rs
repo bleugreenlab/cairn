@@ -1762,6 +1762,7 @@ impl LaneVerdict {
 pub struct CadenceLane {
     #[doc(hidden)]
     pub check: String,
+    pub compile_evidence: bool,
     #[doc(hidden)]
     pub platform: String,
     #[doc(hidden)]
@@ -1782,14 +1783,19 @@ pub fn cadence_lanes(checks: &HashMap<String, CheckCommand>) -> Vec<CadenceLane>
     let mut lanes: Vec<CadenceLane> = checks
         .iter()
         .filter_map(|(name, check)| {
-            check
-                .main_cadence
-                .as_ref()
-                .map(|cadence| (name, LaneVerdict::of(check), cadence))
+            check.main_cadence.as_ref().map(|cadence| {
+                (
+                    name,
+                    LaneVerdict::of(check),
+                    check.compile_evidence_enabled(),
+                    cadence,
+                )
+            })
         })
-        .flat_map(|(name, verdict, cadence)| {
+        .flat_map(|(name, verdict, compile_evidence, cadence)| {
             cadence.platforms.iter().map(move |platform| CadenceLane {
                 check: name.clone(),
+                compile_evidence,
                 platform: platform.trim().to_ascii_lowercase(),
                 notify: cadence.notify.clone(),
                 verdict,
@@ -3254,9 +3260,7 @@ pub async fn try_report_lane(
             "main incident source capture failed: {error}; outcome: {verdict:?}"
         ));
     }
-    if verdict.row().is_some()
-        && crate::execution::checks::MAIN_COMPILE_LANES.contains(&lane.check.as_str())
-    {
+    if verdict.row().is_some() && lane.compile_evidence {
         let orch = orch.clone();
         let project = project_id.to_string();
         cairn_common::task::spawn(async move {
@@ -5521,6 +5525,7 @@ pub(crate) async fn row_at_base(
     names: ExecutorNames<'_>,
 ) -> Result<BaseRowRead, String> {
     let lane = |platform: &str| CadenceLane {
+        compile_evidence: false,
         check: check.to_string(),
         platform: platform.to_string(),
         notify: String::new(),
@@ -7973,6 +7978,7 @@ pub fn tip(project_id: &str, commit: &str) -> Tip {
 #[doc(hidden)]
 pub fn linux_lane() -> CadenceLane {
     CadenceLane {
+        compile_evidence: false,
         check: "rust-tests".into(),
         platform: "linux".into(),
         notify: "testing".into(),

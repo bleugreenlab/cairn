@@ -2363,6 +2363,7 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
     .build();
     let plan = cairn_core::execution::selection::CheckPlan {
         workspace_inputs_reusable: true,
+        compile_evidence: false,
         name: "rust-tests".into(),
         applies: true,
         command: "true".into(),

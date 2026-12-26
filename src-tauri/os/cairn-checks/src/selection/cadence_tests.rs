@@ -35,6 +35,7 @@ fn check(command: &str, impact: Option<&[&str]>, when: CheckWhen) -> CheckComman
         main_cadence: None,
         tree: Default::default(),
         narrow_memory_class: None,
+        compile_evidence: None,
     }
 }
 
@@ -926,6 +927,7 @@ fn main_health_full_tree_planning_uses_explicit_full_command() {
         name: "rust-tests".to_string(),
         applies: true,
         workspace_inputs_reusable: true,
+        compile_evidence: false,
         command: "bun run test:rust src-tauri/os/cairn-core/src/lib.rs".to_string(),
         scope: CheckScope::Partial,
         resource_class: CheckResourceClass::Shared,

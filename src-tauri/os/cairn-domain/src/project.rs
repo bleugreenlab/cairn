@@ -1,5 +1,5 @@
 use cairn_common::duration::parse_duration_ms;
-use cairn_common::executor_protocol::ExecutorSelector;
+use cairn_common::executor_protocol::{CellCommandClass, ExecutorSelector};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -264,6 +264,8 @@ pub struct CheckCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_evidence: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<CheckScopeSelector>,
@@ -319,6 +321,13 @@ pub struct CheckCommand {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrow_memory_class: Option<NarrowMemoryClass>,
+}
+
+impl CheckCommand {
+    pub fn compile_evidence_enabled(&self) -> bool {
+        self.compile_evidence
+            .unwrap_or_else(|| CellCommandClass::classify(&self.command).compiles_rust())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -746,6 +755,42 @@ mod check_vocabulary_tests {
 
     fn entry(yaml: &str) -> serde_yaml::Value {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn compile_evidence_defaults_to_the_declared_command_and_accepts_boolean_overrides() {
+        let vocabulary = CheckVocabulary::this_build();
+        for (yaml, declared, enabled) in [
+            ("command: cargo check\n", None, true),
+            (
+                "command: bun run build\nfullCommand: cargo check\n",
+                None,
+                false,
+            ),
+            (
+                "command: bun run opaque\ncompileEvidence: true\n",
+                Some(true),
+                true,
+            ),
+            (
+                "command: cargo test\ncompileEvidence: false\n",
+                Some(false),
+                false,
+            ),
+        ] {
+            let DeclaredCheck::Supported(check) =
+                read_declared_check(entry(yaml), &vocabulary).unwrap()
+            else {
+                panic!("{yaml} must be supported");
+            };
+            assert_eq!(check.compile_evidence, declared, "{yaml}");
+            assert_eq!(check.compile_evidence_enabled(), enabled, "{yaml}");
+            assert_eq!(
+                serde_json::to_value(&check).unwrap().get("compileEvidence"),
+                declared.map(serde_json::Value::Bool).as_ref(),
+                "{yaml}"
+            );
+        }
     }
 
     #[test]
