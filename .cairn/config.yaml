@@ -1288,6 +1288,8 @@ checks:
     scope: rust:cairn
     impact:
     - scripts/ensure-sidecar.ts
+    - scripts/stage-resource-bundle.ts
+    - scripts/lib/tar.ts
     - scripts/main-checkout.ts
     - scripts/rust-cache-env.ts
     - scripts/build-cmd.ts
@@ -1402,6 +1404,8 @@ checks:
     impact:
     - scripts/test-rust-nextest.ts
     - scripts/ensure-sidecar.ts
+    - scripts/stage-resource-bundle.ts
+    - scripts/lib/tar.ts
     - scripts/main-checkout.ts
     - scripts/rust-cache-env.ts
     - scripts/build-cmd.ts
@@ -1560,6 +1564,8 @@ checks:
     # The runner's closure (rustRunnerInputs). scripts/lib/extra-inputs.ts and
     # scripts/lib/pinned-download.ts are also declared inputs.
     - scripts/ensure-sidecar.ts
+    - scripts/stage-resource-bundle.ts
+    - scripts/lib/tar.ts
     - scripts/main-checkout.ts
     - scripts/rust-cache-env.ts
     - scripts/test-rust-nextest.ts
