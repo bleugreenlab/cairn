@@ -721,8 +721,8 @@ fn logprobs_report_the_cached_part_of_every_prompt() {
         assert_eq!(decision.input_tokens(), Some(3000));
         assert_eq!(
             decision.cost_usd(),
-            None,
-            "the door prices from the catalog"
+            Some(0.002),
+            "both requests stated 0.001"
         );
         decision.cached_input_tokens()
     };
@@ -735,6 +735,33 @@ fn logprobs_report_the_cached_part_of_every_prompt() {
     assert_eq!(cached_of([usage(Some(0)), usage(Some(1024))]), Some(1024));
     assert_eq!(cached_of([usage(None), usage(None)]), None);
     assert_eq!(cached_of([usage(Some(0)), usage(Some(0))]), Some(0));
+}
+
+#[test]
+fn logprobs_state_a_cost_only_when_every_request_stated_one() {
+    let cost_of = |costs: [Option<f64>; 2]| {
+        let replies = costs
+            .into_iter()
+            .map(|cost| {
+                let mut usage = json!({"prompt_tokens": 100, "completion_tokens": 1});
+                if let Some(cost) = cost {
+                    usage["cost"] = json!(cost);
+                }
+                vllm_reply_with_usage(&[("Yes", -0.2), ("No", -2.0)], usage)
+            })
+            .collect();
+        let complete = Scripted::answering(replies);
+        let route = logprobs_route();
+        let questions = [predicate("urgent"), predicate("bug")];
+        let decision = decide(&complete, call(&route, &questions)).unwrap();
+        assert_eq!(decision.input_tokens(), Some(200));
+        decision.cost_usd()
+    };
+    assert_eq!(cost_of([Some(0.25), Some(0.5)]), Some(0.75));
+    assert_eq!(cost_of([None, Some(0.5)]), None);
+    assert_eq!(cost_of([Some(0.25), None]), None);
+    assert_eq!(cost_of([None, None]), None);
+    assert_eq!(cost_of([Some(0.0), Some(0.0)]), Some(0.0));
 }
 
 #[test]

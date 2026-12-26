@@ -455,6 +455,53 @@ async fn a_decision_whose_provider_reports_no_cost_is_priced_from_the_catalog() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_logprobs_decision_carries_the_stated_cost_only_when_every_request_stated_one() {
+    use cairn_core::internal::orchestrator::decide::{DecisionAccounting, DecisionBudget};
+    use cairn_models::interface::retention::CostSource;
+    let costing = |mut reply: Value, cost: Option<f64>| {
+        reply["usage"] = json!({"prompt_tokens": 100, "completion_tokens": 1});
+        if let Some(cost) = cost {
+            reply["usage"]["cost"] = json!(cost);
+        }
+        reply
+    };
+    for (second, expected) in [(Some(0.5), Some(0.75)), (None, None)] {
+        let (orch, _) = workspace_with_chat_server(vec![
+            costing(with_logprobs(), Some(8.0)),
+            costing(choosing_b(), Some(0.25)),
+            costing(choosing_b(), second),
+        ])
+        .await;
+        let mut questions = scale();
+        let mut other = questions[0].clone();
+        other["name"] = json!("risk");
+        questions.as_array_mut().unwrap().push(other);
+        let accounting = DecisionAccounting::default();
+        let outcome = orch
+            .decide_named_bounded(
+                None,
+                named_request(Some("qwen3"), questions),
+                DecisionBudget::new(
+                    std::time::Instant::now() + Duration::from_secs(5),
+                    "fixture",
+                    accounting.clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.decision.cost_usd(), expected);
+        assert_eq!(outcome.cost_source, expected.map(|_| CostSource::Provider));
+        let recorded: Vec<Option<f64>> = accounting
+            .snapshot()
+            .iter()
+            .filter(|record| record.category != "probe")
+            .map(|record| record.cost_usd)
+            .collect();
+        assert_eq!(recorded, [Some(0.25), second]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cached_input_is_priced_at_the_cache_read_rate_or_left_unpriced() {
     let (orch, recorder) = openrouter_decisions().await;
     recorder

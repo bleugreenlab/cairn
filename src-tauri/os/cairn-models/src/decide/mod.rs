@@ -17,6 +17,7 @@ use cairn_models_types::usage::{BillingUnit, Charge, MeteredUsage};
 
 use crate::interface::complete::{Complete, CompletionCall, CompletionError, CompletionReply};
 use crate::interface::decide::{read_from_chat, DecideError, DecisionCall, DecisionRoute};
+use crate::tally::Tally;
 use crate::wire::decisions::http::{build_body, DecisionsEndpoint};
 use crate::wire::merge_extras;
 use crate::wire::systemone::adapters::{self, AdapterListing, AdapterReload};
@@ -305,6 +306,7 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
         DecisionRoute::Logprobs(endpoint) => {
             let mut answers = Vec::with_capacity(call.questions.len());
             let mut usage = ReplyUsage::default();
+            let mut cost = Tally::default();
             let mut model = None;
             for question in call.questions {
                 let ask = logprobs::Ask::new(call.model, call.input, question)?;
@@ -313,7 +315,9 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                     ask.body(),
                     call.request_timeout()?,
                 ))?;
-                usage = usage.combine(reply_usage(&reply));
+                let reported = reply_usage(&reply);
+                cost.add(reported.metered.cost_usd);
+                usage = usage.combine(reported);
                 let reply = reply.into_chat()?;
                 if model.is_none() {
                     model = reply.model.clone().filter(|model| !model.is_empty());
@@ -337,7 +341,7 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 model: model.unwrap_or_else(|| call.model.to_string()),
                 answers,
                 prompt_tokens: usage.prompt_tokens,
-                usage: usage.metered.with_cost(None),
+                usage: usage.metered.with_cost(cost.total()),
             })
         }
     }

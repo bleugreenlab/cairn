@@ -15,6 +15,7 @@ use cairn_models_types::usage::{Charge, Measure, Meter, MeteredUsage};
 
 use crate::interface::complete::{Complete, CompletionCall, CompletionError};
 use crate::interface::embed::{EmbedCall, EmbedError, EmbedRoute, Embeddings, Purpose};
+use crate::tally::Tally;
 use crate::wire::embeddings::{gateway as gateway_wire, openai as openai_wire};
 
 pub fn local_server_limits(max_input_tokens: Option<u32>) -> BatchLimits {
@@ -271,33 +272,6 @@ struct Reply {
     vectors: Vec<Vec<f32>>,
     input_tokens: Option<u64>,
     cost_usd: Option<f64>,
-}
-
-struct Tally<T> {
-    sum: Option<T>,
-    complete: bool,
-}
-
-impl<T> Default for Tally<T> {
-    fn default() -> Self {
-        Self {
-            sum: None,
-            complete: true,
-        }
-    }
-}
-
-impl<T: std::ops::Add<Output = T> + Copy> Tally<T> {
-    fn add(&mut self, part: Option<T>) {
-        match part {
-            Some(part) => self.sum = Some(self.sum.map_or(part, |sum| sum + part)),
-            None => self.complete = false,
-        }
-    }
-
-    fn total(&self) -> Option<T> {
-        self.sum.filter(|_| self.complete)
-    }
 }
 
 fn with_purpose(texts: &[String], purpose: Purpose, handling: &PurposeHandling) -> Vec<String> {
