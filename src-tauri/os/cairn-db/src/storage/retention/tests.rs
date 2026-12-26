@@ -2640,7 +2640,49 @@ async fn markers(db: &LocalDb) -> Vec<String> {
 
 #[tokio::test]
 async fn settled_queue_entries_go_a_week_after_they_end_and_live_ones_never_do() {
+    use crate::storage::log_census::{attribute, LogDecoder, Pending, SchemaMap, SchemaRow};
+
     let (_temp, db) = private_db().await;
+    let fold = db
+        .checkpoint(
+            4,
+            Duration::ZERO,
+            crate::storage::DrainBudget::fixed(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    assert!(fold.succeeded(), "{fold}");
+    let schema = {
+        let conn = db.connect().await.unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT type, name, tbl_name, rootpage FROM sqlite_schema
+                 WHERE tbl_name = 'execution_queue' AND rootpage <> 0",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut schema = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            schema.push(SchemaRow(
+                row.get::<String>(0).unwrap(),
+                row.get::<String>(1).unwrap(),
+                row.get::<String>(2).unwrap(),
+                row.get::<i64>(3).unwrap(),
+            ));
+        }
+        SchemaMap::new([schema])
+    };
+    let queue_log = || {
+        let mut decoder = LogDecoder::new();
+        let bytes = std::fs::read(db.logical_log_path()).unwrap();
+        assert_eq!(decoder.feed(&bytes, 0).unwrap(), Pending::None);
+        attribute(&decoder.into_tally(), &schema, 0)
+            .tables
+            .into_iter()
+            .find(|table| table.table == "execution_queue")
+            .unwrap()
+    };
     let old = NOW_MS - 8 * DAY_MS;
     let recent = NOW_MS - 2 * DAY_MS;
     close_incarnation(&db, "runner-1", "runner-2").await;
@@ -2669,11 +2711,32 @@ async fn settled_queue_entries_go_a_week_after_they_end_and_live_ones_never_do()
     )
     .await;
 
+    assert!(db
+        .execute(
+            "INSERT INTO execution_queue (event_id, entry_id, sequence, runner_incarnation,
+                 request_id, attempt_id, project_id, state, constraints_json, scoring_json,
+                 horizon_unix_ms, created_at)
+             SELECT 'different-event', entry_id, sequence, runner_incarnation, request_id,
+                 attempt_id, project_id, state, constraints_json, scoring_json,
+                 horizon_unix_ms, created_at
+             FROM execution_queue WHERE event_id = 'r1-completed:0'",
+            (),
+        )
+        .await
+        .is_err());
+
+    let appended = queue_log();
+    assert_eq!((appended.upserts, appended.deletes), (17, 0));
+    assert_eq!(appended.index_ops, 5 * appended.upserts);
+
     let report = run(&db, UNBOUNDED, &[Eviction::SettledQueueEntries]).await;
 
     let rule = &report.rules[0];
     assert!(rule.finished, "{rule:?}");
     assert_eq!(rule.rows, 4 + 2 + 1 + 3, "{rule:?}");
+    let pruned = queue_log();
+    assert_eq!((pruned.upserts, pruned.deletes), (17, 10));
+    assert_eq!(pruned.index_ops - appended.index_ops, 5 * pruned.deletes);
     assert_eq!(
         queue_entries(&db).await,
         vec!["r1-open", "r2-live", "r2-recent"]
