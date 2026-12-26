@@ -1,6 +1,7 @@
 use super::{admit_resolved_invocation, CheckedInvocation, Crossing, ObservedSafe};
 use cairn_core::internal::callback::calls;
 use cairn_db::storage::tool_calls::{ItemOutcome, Verb};
+use cairn_js_cell::djs_embed;
 
 async fn note_cell_change() {
     if let Some(call) = calls::current() {
@@ -11,12 +12,12 @@ async fn note_cell_change() {
 pub(super) async fn execute_js_cell(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     checked: &CheckedInvocation<'_, cairn_core::internal::callback::types::McpCallbackRequest>,
-    profile: crate::js_cell::Profile,
+    profile: cairn_js_cell::Profile,
     source: &str,
 ) -> String {
     let parent = checked.request();
     let ask = super::js_ask::AskCell::new();
-    let output = crate::js_cell::execute(
+    let output = cairn_js_cell::execute(
         source,
         profile,
         |binding, args, deadline| {
@@ -86,78 +87,7 @@ pub(super) fn js_safe_text(text: String) -> String {
 }
 
 pub(super) fn js_data(value: serde_json::Value) -> Result<djs_embed::Data, String> {
-    use djs_embed::Data;
-    use serde_json::Value;
-    fn convert(value: Value) -> Result<Data, String> {
-        match value {
-            Value::Null => Ok(Data::Null),
-            Value::Bool(value) => Ok(Data::Bool(value)),
-            Value::Number(value) => value
-                .as_f64()
-                .map(Data::Number)
-                .ok_or_else(|| "JSON number is outside the JavaScript number range.".into()),
-            Value::String(value) => Ok(Data::String(value)),
-            Value::Array(values) => values
-                .into_iter()
-                .map(convert)
-                .collect::<Result<_, _>>()
-                .map(Data::Array),
-            Value::Object(entries) => entries
-                .into_iter()
-                .map(|(key, value)| Ok((key, convert(value)?)))
-                .collect::<Result<_, _>>()
-                .map(Data::Object),
-        }
-    }
-    convert(ObservedSafe::observe(value, Crossing::FinalResponse).into_inner())
-}
-
-fn js_search_target(query: &str, options: Option<&djs_embed::Data>) -> Result<String, String> {
-    use cairn_common::query::{encode_query_params, QueryParam};
-    if query.trim().is_empty() {
-        return Err("cairn.search requires a non-empty query.".into());
-    }
-    let mut target = "cairn:@/search";
-    let mut params = vec![QueryParam {
-        key: "q".into(),
-        value: query.into(),
-    }];
-    if let Some(options) = options.filter(|options| !options.is_undefined()) {
-        let Some(entries) = options.as_object() else {
-            return Err("cairn.search options must be an object.".into());
-        };
-        for (key, value) in entries {
-            if key == "scope" {
-                target = match value.as_str() {
-                    Some("here") => "cairn:~/search",
-                    Some("project") => "cairn:@/search",
-                    Some("workspace") => "cairn://search",
-                    _ => {
-                        return Err("cairn.search scope must be here, project, or workspace.".into())
-                    }
-                };
-                continue;
-            }
-            let value = match (key.as_str(), value) {
-                (
-                    "kind" | "since" | "until" | "issue" | "thread" | "role" | "in" | "authored",
-                    djs_embed::Data::String(s),
-                ) => s.clone(),
-                ("offset" | "limit", djs_embed::Data::Number(n))
-                    if n.fract() == 0.0 && *n >= 0.0 && *n <= f64::from(u32::MAX) =>
-                {
-                    (*n as u32).to_string()
-                }
-                ("semantic" | "local", djs_embed::Data::Bool(b)) => b.to_string(),
-                _ => return Err(format!("Invalid cairn.search option: {key}.")),
-            };
-            params.push(QueryParam {
-                key: key.clone(),
-                value,
-            });
-        }
-    }
-    Ok(format!("{target}?{}", encode_query_params(&params)))
+    cairn_js_cell::from_json(ObservedSafe::observe(value, Crossing::FinalResponse).into_inner())
 }
 
 fn js_run_result(
@@ -190,10 +120,10 @@ fn js_run_result(
 }
 
 fn mutation_payload(
-    binding: crate::js_cell::Binding,
+    binding: cairn_js_cell::Binding,
     args: Vec<djs_embed::Data>,
 ) -> Result<(&'static str, serde_json::Value), String> {
-    use crate::js_cell::{to_json, Binding};
+    use cairn_js_cell::{to_json, Binding};
     use djs_embed::Data;
     use serde_json::{json, Value};
 
@@ -264,43 +194,16 @@ async fn execute_js_binding(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     parent: &cairn_core::internal::callback::types::McpCallbackRequest,
     ask: &super::js_ask::AskCell,
-    binding: crate::js_cell::Binding,
+    binding: cairn_js_cell::Binding,
     args: Vec<djs_embed::Data>,
     deadline: tokio::time::Instant,
-) -> Result<crate::js_cell::BindingResult, String> {
-    use crate::js_cell::{Binding, BindingResult};
+) -> Result<cairn_js_cell::BindingResult, String> {
+    use cairn_js_cell::{Binding, BindingResult};
     match binding {
         Binding::Ask => super::js_ask::ask(orch, parent, ask, args, deadline).await,
         Binding::Read | Binding::ReadMany | Binding::Search => {
             use crate::handlers::read::{compose_program_read, ProgramReadLimits};
-            let paths = match (binding, args.as_slice()) {
-                (Binding::Read, [djs_embed::Data::String(uri)]) => vec![uri.clone()],
-                (Binding::ReadMany, [djs_embed::Data::Array(items)]) => items
-                    .iter()
-                    .map(|item| {
-                        item.as_str().map(str::to_owned).ok_or_else(|| {
-                            "cairn.readMany requires an array of URI strings.".to_string()
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-                (Binding::Search, [djs_embed::Data::String(query)]) => {
-                    vec![js_search_target(query, None)?]
-                }
-                (Binding::Search, [djs_embed::Data::String(query), options]) => {
-                    vec![js_search_target(query, Some(options))?]
-                }
-                (Binding::Read, _) => return Err("cairn.read(uri) requires one URI string.".into()),
-                (Binding::ReadMany, _) => {
-                    return Err("cairn.readMany(uris) requires an array of URI strings.".into())
-                }
-                _ => return Err("cairn.search(query, options?) requires a query string.".into()),
-            };
-            if paths
-                .iter()
-                .any(|path| path.is_empty() || path.len() > 8192)
-            {
-                return Err("Each JavaScript read target must be between 1 and 8192 bytes.".into());
-            }
+            let paths = cairn_js_cell::read_targets(binding, &args)?;
             let child =
                 js_child_request(parent, "read_batch", serde_json::json!({"paths": paths}))?;
             let checked = admit_js_child(orch, &child).await?;
@@ -346,8 +249,8 @@ async fn execute_js_binding(
                 (Binding::Store, [djs_embed::Data::String(key), value])
                     if !value.is_undefined() =>
                 {
-                    let value = crate::js_cell::to_json(value.clone())
-                        .map_err(|error| error.to_string())?;
+                    let value =
+                        cairn_js_cell::to_json(value.clone()).map_err(|error| error.to_string())?;
                     check_state_input(parent, serde_json::json!({ "key": key, "value": value }))?;
                     js_cell_state::store(
                         &db,
@@ -540,7 +443,7 @@ mod tests {
             let mut envelope = cairn_common::read::RunBatchEnvelope::text("output".into());
             envelope.timeout_summary = Some("Timeout: 0.9 s.".into());
             let result = js_run_result(envelope, detached).unwrap();
-            let json = crate::js_cell::to_json(result).unwrap();
+            let json = cairn_js_cell::to_json(result).unwrap();
             assert_eq!(json["text"], "output");
             assert_eq!(json["timeoutSummary"], "Timeout: 0.9 s.");
         }
@@ -652,7 +555,7 @@ mod tests {
         async fn cell(
             orch: &cairn_core::internal::orchestrator::Orchestrator,
             tool: &str,
-            profile: crate::js_cell::Profile,
+            profile: cairn_js_cell::Profile,
             source: &str,
         ) -> cairn_common::js_call::CellEnvelope {
             let request = cairn_core::internal::callback::types::McpCallbackRequest {
@@ -672,7 +575,7 @@ mod tests {
         let read = cell(
             &orch,
             "read_batch",
-            crate::js_cell::Profile::ReadOnly,
+            cairn_js_cell::Profile::ReadOnly,
             r#"
             const r = await cairn.ask("which?", {
                 views: [{label: "diff", content: "+ fn a()"}],
@@ -719,7 +622,7 @@ mod tests {
         let run = cell(
             &orch,
             "run",
-            crate::js_cell::Profile::Full,
+            cairn_js_cell::Profile::Full,
             r#"const slow = cairn.ask("slow"); await cairn.ask("fast"); exit();"#,
         )
         .await;
@@ -748,7 +651,7 @@ mod tests {
         let inline = cell(
             &orch,
             "read_batch",
-            crate::js_cell::Profile::ReadOnly,
+            cairn_js_cell::Profile::ReadOnly,
             &format!(r#"return (await cairn.ask("inline", {{views: [{{uri: {uri}}}]}})).ok;"#),
         )
         .await;
@@ -801,7 +704,7 @@ mod tests {
         let mounted = cell(
             &orch,
             "read_batch",
-            crate::js_cell::Profile::ReadOnly,
+            cairn_js_cell::Profile::ReadOnly,
             &format!(
                 r#"
                 const ref = {uri};
@@ -879,7 +782,7 @@ mod tests {
             let branch = cell(
                 &orch,
                 "read_batch",
-                crate::js_cell::Profile::ReadOnly,
+                cairn_js_cell::Profile::ReadOnly,
                 &format!(
                     r#"
                     const result = await cairn.ask("branch", {{views: [{{uri: {target}}}, {{uri: {uri}}}]}});
@@ -903,14 +806,5 @@ mod tests {
             let worktree_label = format!("<mounted-view label=\"file:{}\" />", path.display());
             assert!(system.find(&branch_label).unwrap() < system.find(&worktree_label).unwrap());
         }
-    }
-
-    #[test]
-    fn search_values_cannot_add_query_keys() {
-        let target = js_search_target("r&limit=0 + x", None).unwrap();
-        let parsed = cairn_common::query::split_target_query(&target).unwrap();
-        assert_eq!(parsed.params.len(), 1);
-        assert_eq!(parsed.params[0].key, "q");
-        assert_eq!(parsed.params[0].value, "r&limit=0 + x");
     }
 }

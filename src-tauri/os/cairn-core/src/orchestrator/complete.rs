@@ -114,14 +114,7 @@ fn complete_offers_named(catalog: &Catalog) -> String {
     named
 }
 
-pub fn check_output_schema(schema: &Value) -> Result<(), String> {
-    if !schema.is_object() {
-        return Err("`output` must be a JSON Schema object.".to_string());
-    }
-    jsonschema::validator_for(schema)
-        .map(|_| ())
-        .map_err(|error| format!("`output` is not a valid JSON Schema: {error}"))
-}
+pub use cairn_domain::output_contract::check_schema as check_output_schema;
 
 fn conversation(request: &CompleteDoorRequest) -> Result<Vec<CompletionMessage>, String> {
     let messages = match (&request.prompt, &request.messages) {

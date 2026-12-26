@@ -1,6 +1,13 @@
 #[cfg(not(panic = "unwind"))]
 compile_error!("In-process JavaScript cells require an unwind-enabled native build.");
 
+pub mod ask;
+mod targets;
+
+pub use targets::read_targets;
+
+pub use djs_embed;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,8 +20,8 @@ use tokio::{
 use cairn_common::js_call::MAX_SOURCE_BYTES as SOURCE_LIMIT;
 const ARENA_BYTES: usize = 64 * 1024 * 1024;
 const CELL_FUEL: u64 = 50_000_000;
-pub(super) const ENTRY_MODULE: &str = "cell.ts";
-pub(super) const ENTRY_FUNCTION: &str = "cell";
+const ENTRY_MODULE: &str = "cell.ts";
+const ENTRY_FUNCTION: &str = "cell";
 const CELL_TIME: Duration = Duration::from_secs(90);
 const LIVE_CELLS: usize = 16;
 const LIVE_WAITERS: usize = 16;
@@ -150,12 +157,12 @@ const TOTAL_CROSSING_BYTES: usize = 16 * VALUE_BYTES;
 const ARGUMENT_LIMIT: usize = 8;
 const END_DRAIN: Duration = Duration::from_secs(2);
 
-pub(super) struct Invocation {
-    pub function: u32,
-    pub args: Vec<djs_embed::Data>,
+struct Invocation {
+    function: u32,
+    args: Vec<djs_embed::Data>,
 }
 
-pub(super) enum HostReply {
+enum HostReply {
     Value(djs_embed::Data),
     Throw(djs_embed::Throw),
     Abort(Error),
@@ -419,14 +426,14 @@ where
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Profile {
+pub enum Profile {
     ReadOnly,
     Full,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
-pub(super) enum Binding {
+pub enum Binding {
     Text = 1,
     Exit,
     Image,
@@ -489,12 +496,12 @@ impl Binding {
     }
 }
 
-pub(super) enum BindingResult {
+pub enum BindingResult {
     Data(djs_embed::Data),
     Image(cairn_common::read::ImageBlock),
 }
 
-pub(super) async fn execute<F>(
+pub async fn execute<F>(
     body: &str,
     profile: Profile,
     call: impl FnMut(Binding, Vec<djs_embed::Data>, Instant) -> F,
@@ -612,7 +619,7 @@ const OUTPUT_IMAGE_LIMIT: usize = 8;
 const OUTPUT_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
-pub(super) struct Output {
+struct Output {
     result: cairn_common::js_call::CellEnvelope,
     image_bytes: usize,
 }
@@ -680,7 +687,31 @@ impl Output {
     }
 }
 
-pub(super) fn to_json(value: djs_embed::Data) -> Result<serde_json::Value, Error> {
+pub fn from_json(value: serde_json::Value) -> Result<djs_embed::Data, String> {
+    use djs_embed::Data;
+    use serde_json::Value;
+    match value {
+        Value::Null => Ok(Data::Null),
+        Value::Bool(value) => Ok(Data::Bool(value)),
+        Value::Number(value) => value
+            .as_f64()
+            .map(Data::Number)
+            .ok_or_else(|| "JSON number is outside the JavaScript number range.".into()),
+        Value::String(value) => Ok(Data::String(value)),
+        Value::Array(values) => values
+            .into_iter()
+            .map(from_json)
+            .collect::<Result<_, _>>()
+            .map(Data::Array),
+        Value::Object(entries) => entries
+            .into_iter()
+            .map(|(key, value)| Ok((key, from_json(value)?)))
+            .collect::<Result<_, _>>()
+            .map(Data::Object),
+    }
+}
+
+pub fn to_json(value: djs_embed::Data) -> Result<serde_json::Value, Error> {
     use djs_embed::Data;
     use serde_json::Value;
     match value {

@@ -57,13 +57,7 @@ fn check_key(key: &str) -> Result<(), JsCellStateError> {
     }
 }
 
-pub async fn store(
-    db: &LocalDb,
-    owner: &JsCellStateOwner,
-    key: &str,
-    value: &serde_json::Value,
-    now_ms: i64,
-) -> Result<(), JsCellStateError> {
+pub fn encode(key: &str, value: &serde_json::Value) -> Result<String, JsCellStateError> {
     check_key(key)?;
     let value_json = serde_json::to_string(value)
         .map_err(|error| DbError::internal(format!("unencodable state value: {error}")))?;
@@ -72,6 +66,33 @@ pub async fn store(
             bytes: value_json.len(),
         });
     }
+    Ok(value_json)
+}
+
+pub fn admit(
+    keys: usize,
+    held: usize,
+    existing: Option<usize>,
+    bytes: usize,
+) -> Result<(), JsCellStateError> {
+    if existing.is_none() && keys >= MAX_KEYS_PER_OWNER {
+        return Err(JsCellStateError::TooManyKeys);
+    }
+    let total = held - existing.unwrap_or(0) + bytes;
+    if total > MAX_OWNER_BYTES {
+        return Err(JsCellStateError::OwnerFull { bytes: total });
+    }
+    Ok(())
+}
+
+pub async fn store(
+    db: &LocalDb,
+    owner: &JsCellStateOwner,
+    key: &str,
+    value: &serde_json::Value,
+    now_ms: i64,
+) -> Result<(), JsCellStateError> {
+    let value_json = encode(key, value)?;
     let bytes = key.len() + value_json.len();
     let column = owner.column();
     let owner_id = owner.id().to_string();
@@ -105,18 +126,9 @@ pub async fn store(
                 .ok_or_else(|| DbError::internal("state usage returned no row"))?;
             let (keys, held, existing) = (row.i64(0)?, row.i64(1)?, row.i64(2)?);
             drop(rows);
-            let (keys, held) = (keys as usize, held as usize);
-            let total = match existing {
-                -1 => {
-                    if keys >= MAX_KEYS_PER_OWNER {
-                        return Ok(Err(JsCellStateError::TooManyKeys));
-                    }
-                    held + bytes
-                }
-                existing => held - existing as usize + bytes,
-            };
-            if total > MAX_OWNER_BYTES {
-                return Ok(Err(JsCellStateError::OwnerFull { bytes: total }));
+            let existing = usize::try_from(existing).ok();
+            if let Err(refusal) = admit(keys as usize, held as usize, existing, bytes) {
+                return Ok(Err(refusal));
             }
             // WHY: rewriting the owner's guard row makes concurrent stores conflict, so a
             // race cannot exceed a quota.

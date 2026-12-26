@@ -1145,9 +1145,9 @@ async fn execute_completion(
                             content: outcome.text,
                         });
                         request.messages.push(CompletionMessage {
-                        role: CompletionRole::User,
-                        content: format!("Your previous answer violated the required output contract: {error}. Return a corrected answer only."),
-                    });
+                            role: CompletionRole::User,
+                            content: cairn_domain::output_contract::correction(&error),
+                        });
                         terminal_error = Some(AttemptFailure {
                             error: ResponseError::ContractViolation(error),
                             account_id: outcome.account_id,
@@ -1504,14 +1504,7 @@ impl ResponseDefinition {
             }
             OutputContract::Schema(schema) => schema,
         };
-        let value: Value =
-            serde_json::from_str(text).map_err(|e| format!("Output is not valid JSON: {e}"))?;
-        let validator = jsonschema::validator_for(schema)
-            .map_err(|e| format!("Invalid output JSON Schema: {e}"))?;
-        validator
-            .validate(&value)
-            .map_err(|e| format!("Output contract violation: {e}"))?;
-        Ok(ValidatedOutput::Json(value))
+        cairn_domain::output_contract::parse_answer(schema, text).map(ValidatedOutput::Json)
     }
 }
 

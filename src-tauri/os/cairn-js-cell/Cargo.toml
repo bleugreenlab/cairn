@@ -1,0 +1,21 @@
+[package]
+name = "cairn-js-cell"
+version.workspace = true
+edition = "2021"
+description = "The sandboxed JavaScript cell and its bounded sub-model question budget, independent of the host that answers its calls"
+license = "BUSL-1.1"
+repository = "https://github.com/bleugreenlab/cairn"
+homepage = "https://cairn.computer"
+
+[dependencies]
+cairn-common = { path = "../cairn-common" }
+cairn-domain = { path = "../cairn-domain" }
+cairn-models-types = { path = "../cairn-models-types" }
+djs-embed = { git = "https://github.com/earendil-works/djs.git", rev = "21eda41a0258f8a9501971e0ecf0936f5e5fecdc" }
+futures-util = "0.3"
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

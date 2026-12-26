@@ -1452,6 +1452,7 @@ dependencies = [
  "cairn-common",
  "cairn-models-types",
  "chrono",
+ "jsonschema",
  "regex",
  "serde",
  "serde_json",
@@ -1578,6 +1579,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-js-cell"
+version = "0.14.13"
+dependencies = [
+ "cairn-common",
+ "cairn-domain",
+ "cairn-models-types",
+ "djs-embed",
+ "futures-util",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "cairn-llm-wire"
 version = "0.14.13"
 dependencies = [
@@ -1608,6 +1623,7 @@ dependencies = [
  "cairn-core-base",
  "cairn-db",
  "cairn-fleet",
+ "cairn-js-cell",
  "cairn-models",
  "cairn-packs",
  "cairn-platform",
@@ -1621,7 +1637,6 @@ dependencies = [
  "cairn-web",
  "chrono",
  "ctor",
- "djs-embed",
  "futures-util",
  "globset",
  "grep-matcher",
@@ -2146,7 +2161,6 @@ dependencies = [
 name = "cairn-workspace-hack"
 version = "0.14.13"
 dependencies = [
- "ahash",
  "aho-corasick",
  "axum",
  "axum-core",

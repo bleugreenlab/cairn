@@ -544,8 +544,8 @@ async fn serve_tool(
         }
     }
     let js_profile = match request.tool.as_str() {
-        "read_batch" => Some(crate::js_cell::Profile::ReadOnly),
-        "run" => Some(crate::js_cell::Profile::Full),
+        "read_batch" => Some(cairn_js_cell::Profile::ReadOnly),
+        "run" => Some(cairn_js_cell::Profile::Full),
         _ => None,
     };
     let js = match js_profile {

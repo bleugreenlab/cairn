@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: 4cb215ffad2e7e4cfeeaffbd5450ca4d973333a7ad728e369916d724fe8f9174
+# inputs-fingerprint: 446a8e02edd41b61c25c170520d9eb1fedf626bfd528dc7e7e53e0aebac45f66
 
 [package]
 name = "cairn-workspace-hack"
@@ -77,7 +77,6 @@ cairn-vcs = { path = "../cairn-vcs", optional = true, default-features = false }
 cairn-workflow = { path = "../cairn-workflow", optional = true, default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
-ahash = { version = "=0.8.12", default-features = true, features = ["getrandom", "runtime-rng", "serde", "std"] }
 aho-corasick = { version = "=1.1.4", default-features = true, features = ["perf-literal", "std"] }
 axum = { version = "=0.8.8", default-features = true, features = ["form", "http1", "json", "matched-path", "original-uri", "query", "tokio", "tower-log", "tracing", "ws"] }
 axum-core = { version = "=0.5.6", default-features = false, features = ["tracing"] }
