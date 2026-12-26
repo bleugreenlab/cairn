@@ -116,11 +116,21 @@ impl CodexAuthState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct CodexRefreshRequest {
     pub cairn_account_id: Option<String>,
     pub chatgpt_account_id: Option<String>,
     pub spending: Option<String>,
+}
+
+impl std::fmt::Debug for CodexRefreshRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexRefreshRequest")
+            .field("cairn_account_id", &self.cairn_account_id)
+            .field("chatgpt_account_id", &self.chatgpt_account_id)
+            .field("has_spending_token", &self.spending.is_some())
+            .finish()
+    }
 }
 
 pub fn refresh_session_tokens(
@@ -368,6 +378,24 @@ mod tests {
 
     fn unsigned_jwt(payload: &str) -> String {
         format!("header.{}.signature", URL_SAFE_NO_PAD.encode(payload))
+    }
+
+    #[test]
+    fn refresh_request_debug_never_prints_the_token() {
+        let token = "fixture-refresh-secret";
+        let mut request = CodexRefreshRequest {
+            cairn_account_id: Some("cairn-123".to_string()),
+            chatgpt_account_id: Some("chatgpt-456".to_string()),
+            spending: Some(token.to_string()),
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains(token));
+        assert!(debug.contains("cairn-123"));
+        assert!(debug.contains("chatgpt-456"));
+        assert!(debug.contains("has_spending_token: true"));
+
+        request.spending = None;
+        assert!(format!("{request:?}").contains("has_spending_token: false"));
     }
 
     #[test]
