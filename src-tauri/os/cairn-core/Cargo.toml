@@ -235,7 +235,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 
 [features]
 internal-api = ["cairn-fleet/internal-api"]
-test-utils = ["cairn-checks/test-utils", "cairn-core-base/test-utils", "cairn-fleet/test-utils", "cairn-packs/test-support", "cairn-models/test-utils", "cairn-attention/test-utils", "cairn-workflow/test-utils", "cairn-session/test-utils", "cairn-platform/test-utils", "cairn-vcs/test-utils", "dep:mockall", "internal-api", "cairn-db/test-utils", "cairn-common/test-utils", "cairn-secret-store/test-utils", "cairn-storage/test-utils"]
+test-utils = ["cairn-checks/test-utils", "cairn-config/test-utils", "cairn-core-base/test-utils", "cairn-fleet/test-utils", "cairn-packs/test-support", "cairn-models/test-utils", "cairn-attention/test-utils", "cairn-workflow/test-utils", "cairn-session/test-utils", "cairn-platform/test-utils", "cairn-vcs/test-utils", "dep:mockall", "internal-api", "cairn-db/test-utils", "cairn-common/test-utils", "cairn-secret-store/test-utils", "cairn-storage/test-utils"]
 
 [[example]]
 name = "compute_vibe_axes"
