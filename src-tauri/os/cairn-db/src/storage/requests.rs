@@ -1082,6 +1082,13 @@ pub async fn file_request_from_issue(
     .await
 }
 fn validate_run_filing(input: &NormalizedRequest) -> DbResult<()> {
+    let c = &input.contribution;
+    let appearance_allowed = c.filer_appearance.as_ref().is_none_or(|appearance| {
+        input.kind == RequestKind::SettingsChange
+            && appearance.principal() == &c.principal
+            && matches!(&c.principal, PrincipalRef::Agent { run_id: Some(run_id), .. } if run_id == &c.run_id)
+            && appearance.validate().is_ok()
+    });
     if !nonblank(&input.workspace_id)
         || !nonblank(&input.target_identity)
         || !nonblank(&input.contribution.origin_uri)
@@ -1089,7 +1096,7 @@ fn validate_run_filing(input: &NormalizedRequest) -> DbResult<()> {
         || !nonblank(&input.contribution.wake_destination)
         || !nonblank(&input.contribution.owner_uri)
         || !nonblank(&input.contribution.rationale)
-        || input.contribution.filer_appearance.is_some()
+        || !appearance_allowed
         || input.contribution.origin_uri == STORAGE_SETTINGS_ORIGIN
     {
         return Err(error(
@@ -1624,12 +1631,21 @@ async fn replace_settings_drafts(
         ));
     }
     drop(rows);
-    let attribution = RequestWithdrawal {
-        withdrawer_home: Some(filer.wake_destination.clone()),
-        withdrawer_uri: filer.origin_uri.clone(),
-        reason: Some("Replaced by a newer settings draft".into()),
-        at: now,
-    };
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    let attribution = RequestWithdrawal::new(
+        filer.origin_uri.clone(),
+        Some(filer.wake_destination.clone()),
+        Some("Replaced by a newer settings draft".into()),
+        now,
+        filer.principal.clone(),
+        filer
+            .filer_appearance
+            .clone()
+            .ok_or_else(|| error("the replacing settings draft has no authenticated appearance"))?,
+    )
+    .map_err(error)?;
     close_settings_drafts(conn, replaced, attribution, "replaced", now).await
 }
 
@@ -1639,6 +1655,7 @@ pub async fn stale_settings_drafts(
     target_identity: &str,
     digest: &str,
     now: i64,
+    appearance: AppearanceSnapshot,
 ) -> DbResult<()> {
     let workspace = workspace.to_owned();
     let target_identity = target_identity.to_owned();
@@ -1647,6 +1664,7 @@ pub async fn stale_settings_drafts(
         let workspace = workspace.clone();
         let target_identity = target_identity.clone();
         let digest = digest.clone();
+        let appearance = appearance.clone();
         Box::pin(async move {
             let mut rows = conn
                 .query(
@@ -1666,12 +1684,15 @@ pub async fn stale_settings_drafts(
             close_settings_drafts(
                 conn,
                 stale,
-                RequestWithdrawal {
-                    withdrawer_home: None,
-                    withdrawer_uri: target_identity,
-                    reason: Some("Settings changed".into()),
-                    at: now,
-                },
+                RequestWithdrawal::new(
+                    target_identity,
+                    None,
+                    Some("Settings changed".into()),
+                    now,
+                    appearance.principal().clone(),
+                    appearance,
+                )
+                .map_err(error)?,
                 "stale",
                 now,
             )
@@ -1686,10 +1707,12 @@ pub async fn stale_account_draft(
     request_id: &str,
     revision: i64,
     now: i64,
+    appearance: AppearanceSnapshot,
 ) -> DbResult<()> {
     let request_id = request_id.to_owned();
     db.exclusive(move |conn| {
         let request_id = request_id.clone();
+        let appearance = appearance.clone();
         Box::pin(async move {
             let mut rows = conn
                 .query(
@@ -1708,12 +1731,15 @@ pub async fn stale_account_draft(
             close_settings_drafts(
                 conn,
                 stale,
-                RequestWithdrawal {
-                    withdrawer_home: None,
-                    withdrawer_uri: "cairn://settings/accounts".into(),
-                    reason: Some("Provider accounts changed".into()),
-                    at: now,
-                },
+                RequestWithdrawal::new(
+                    "cairn://settings/accounts".into(),
+                    None,
+                    Some("Provider accounts changed".into()),
+                    now,
+                    appearance.principal().clone(),
+                    appearance,
+                )
+                .map_err(error)?,
                 "stale",
                 now,
             )
@@ -1835,6 +1861,11 @@ pub async fn withdraw_selected_request(
     request: &str,
     selection: WithdrawalSelection,
 ) -> DbResult<OperatorRequest> {
+    if !selection.attribution.has_recorded_actor() {
+        return Err(error(
+            "withdrawal requires a matching principal and appearance",
+        ));
+    }
     let request = request.to_owned();
     db.exclusive(move |conn| {
         let request = request.clone();
@@ -1972,12 +2003,7 @@ async fn withdraw_request(
                 .filter(|c| c.active && c.request_id == request && c.origin_uri == origin)
                 .map(|c| c.id)
                 .collect(),
-            attribution: RequestWithdrawal {
-                withdrawer_uri: origin.into(),
-                withdrawer_home: Some(by.into()),
-                reason: None,
-                at: now,
-            },
+            attribution: tests::withdrawal_fixture(origin, Some(by.into()), None, now),
             parent: None,
             interrupted: None,
         },
@@ -5559,6 +5585,54 @@ mod tests {
     async fn db() -> LocalDb {
         super::super::migrated_test_db("operator-requests.db").await
     }
+    fn fixture_appearance(
+        principal: PrincipalRef,
+        transport: AppearanceTransport,
+        method: VerificationMethod,
+        status: VerificationStatus,
+        at: i64,
+    ) -> AppearanceSnapshot {
+        let (session, address) = match &principal {
+            PrincipalRef::Agent { node, run_id } => {
+                (run_id.clone(), Address::Resource { node: node.clone() })
+            }
+            _ => (None, Address::None),
+        };
+        let verification = VerificationRecord::new(
+            method,
+            status,
+            None,
+            None,
+            session,
+            None,
+            VerificationStrength::new("fixture").unwrap(),
+            at,
+            vec![],
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(transport, address, verification, at, None).unwrap();
+        AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap()
+    }
+
+    pub(super) fn withdrawal_fixture(
+        address: &str,
+        home: Option<String>,
+        reason: Option<String>,
+        at: i64,
+    ) -> RequestWithdrawal {
+        let principal = PrincipalRef::Machine {
+            device_id: "test-install".into(),
+        };
+        let appearance = fixture_appearance(
+            principal.clone(),
+            AppearanceTransport::LocalInvoke,
+            VerificationMethod::DesktopCredential,
+            VerificationStatus::None,
+            at,
+        );
+        RequestWithdrawal::new(address.into(), home, reason, at, principal, appearance).unwrap()
+    }
+
     #[tokio::test]
     async fn settings_drafts_replace_revise_and_expire_without_mutating_other_runs() {
         let db = db().await;
@@ -5570,6 +5644,14 @@ mod tests {
         let mut other = draft.clone();
         other.contribution.run_id = "another-run".into();
         let other = file_request(&db, &other, 2).await.unwrap().request;
+        let replacement = fixture_appearance(
+            draft.contribution.principal.clone(),
+            AppearanceTransport::ResourcePatch,
+            VerificationMethod::NodeSession,
+            VerificationStatus::Verified,
+            3,
+        );
+        draft.contribution.filer_appearance = Some(replacement.clone());
         let new = file_request(&db, &draft, 3).await.unwrap().request;
 
         let read = |id: &str| {
@@ -5577,7 +5659,11 @@ mod tests {
             let db = &db;
             async move { get_request(db, &id).await.unwrap().unwrap() }
         };
-        assert_eq!(read(&old.id).await.state, RequestState::Withdrawn);
+        let old = read(&old.id).await;
+        assert_eq!(old.state, RequestState::Withdrawn);
+        let withdrawal = old.requesters[0].withdrawal.as_ref().unwrap();
+        assert_eq!(withdrawal.principal.as_ref(), Some(replacement.principal()));
+        assert_eq!(withdrawal.appearance.as_ref(), Some(&replacement));
         assert_eq!(read(&other.id).await.state, RequestState::Open);
         let revised = json!({"fromDigest": "initial", "revision": 2}).to_string();
         revise_settings_draft(&db, &new.id, new.revision, revised.clone(), 4)
@@ -5591,11 +5677,103 @@ mod tests {
                 .await
                 .is_err()
         );
-        stale_settings_drafts(&db, "default", "cairn://settings/storage", "changed", 6)
+        let machine = withdrawal_fixture("cairn://settings/storage", None, None, 6)
+            .appearance
+            .unwrap();
+        stale_settings_drafts(
+            &db,
+            "default",
+            "cairn://settings/storage",
+            "changed",
+            6,
+            machine.clone(),
+        )
+        .await
+        .unwrap();
+        for id in [&new.id, &other.id] {
+            let stale = read(id).await;
+            assert_eq!(stale.state, RequestState::Withdrawn);
+            let withdrawal = stale.requesters[0].withdrawal.as_ref().unwrap();
+            assert_eq!(withdrawal.principal.as_ref(), Some(machine.principal()));
+            assert_eq!(withdrawal.appearance.as_ref(), Some(&machine));
+        }
+
+        draft.target_identity = "cairn://settings/accounts".into();
+        let account = file_request(&db, &draft, 7).await.unwrap().request;
+        stale_account_draft(&db, &account.id, account.revision, 8, machine.clone())
             .await
             .unwrap();
-        assert_eq!(read(&new.id).await.state, RequestState::Withdrawn);
-        assert_eq!(read(&other.id).await.state, RequestState::Withdrawn);
+        let account = read(&account.id).await;
+        assert_eq!(account.state, RequestState::Withdrawn);
+        let withdrawal = account.requesters[0].withdrawal.as_ref().unwrap();
+        assert_eq!(withdrawal.principal.as_ref(), Some(machine.principal()));
+        assert_eq!(withdrawal.appearance.as_ref(), Some(&machine));
+    }
+
+    #[tokio::test]
+    async fn request_read_leaves_legacy_and_inconsistent_withdrawal_provenance_unrecorded() {
+        let db = db().await;
+        let filed = file_request(&db, &input(RequestKind::Rebuild, "legacy", None), 1)
+            .await
+            .unwrap();
+        let recorded = withdrawal_fixture("legacy", None, Some("obsolete".into()), 2);
+        let mut invalid = recorded.clone();
+        invalid.principal = Some(PrincipalRef::Machine {
+            device_id: "another-install".into(),
+        });
+        let refused = withdraw_selected_request(
+            &db,
+            &filed.request.id,
+            WithdrawalSelection {
+                origin: "legacy".into(),
+                contribution_ids: vec![filed.contribution_id.clone()],
+                attribution: invalid,
+                parent: None,
+                interrupted: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(refused
+            .to_string()
+            .contains("matching principal and appearance"));
+        let encoded = serde_json::to_value(recorded).unwrap();
+        let legacy = json!({"withdrawer_uri": "legacy", "reason": "obsolete", "at": 2});
+        let mut principal_only = legacy.clone();
+        principal_only["principal"] = encoded["principal"].clone();
+        let mut appearance_only = legacy.clone();
+        appearance_only["appearance"] = encoded["appearance"].clone();
+        let mut mismatch = encoded;
+        mismatch["principal"] = json!({"kind": "machine", "device_id": "another-install"});
+        for wire in [legacy, principal_only, appearance_only, mismatch] {
+            let contribution_id = filed.contribution_id.clone();
+            let payload = wire.to_string();
+            db.exclusive(move |conn| {
+                let contribution_id = contribution_id.clone();
+                let payload = payload.clone();
+                Box::pin(async move {
+                    conn.execute(
+                        "UPDATE request_requesters SET active=0, withdrawal_json=?1 WHERE id=?2",
+                        params![payload, contribution_id],
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+            let request = get_request(&db, &filed.request.id).await.unwrap().unwrap();
+            let withdrawal = request.requesters[0].withdrawal.as_ref().unwrap();
+            assert_eq!(withdrawal.withdrawer_uri, "legacy");
+            assert_eq!(withdrawal.reason.as_deref(), Some("obsolete"));
+            assert_eq!(
+                (
+                    withdrawal.principal.as_ref(),
+                    withdrawal.appearance.as_ref()
+                ),
+                (None, None)
+            );
+        }
     }
 
     fn input(kind: RequestKind, origin: &str, minimum: Option<&str>) -> NormalizedRequest {
@@ -6153,12 +6331,15 @@ mod tests {
             WithdrawalSelection {
                 origin: asker.origin_uri.clone(),
                 contribution_ids: vec![asker.id.clone()],
-                attribution: RequestWithdrawal {
-                    withdrawer_uri: asker.origin_uri.clone(),
-                    withdrawer_home: None,
-                    reason: None,
-                    at: 5,
-                },
+                attribution: RequestWithdrawal::new(
+                    asker.origin_uri.clone(),
+                    None,
+                    None,
+                    5,
+                    asker.principal.clone(),
+                    asker.filer_appearance.clone().unwrap(),
+                )
+                .unwrap(),
                 parent: None,
                 interrupted: None,
             },
@@ -6513,6 +6694,7 @@ mod tests {
                 "file_operator_slot",
                 "settings_slot",
                 "file_address_request",
+                "replace_settings_drafts",
             ]
         );
     }
@@ -7037,12 +7219,7 @@ mod tests {
         let selection = WithdrawalSelection {
             origin: "a".into(),
             contribution_ids: vec![filed.contribution_id],
-            attribution: RequestWithdrawal {
-                withdrawer_uri: "a".into(),
-                withdrawer_home: None,
-                reason: None,
-                at: 5,
-            },
+            attribution: withdrawal_fixture("a", None, None, 5),
             parent: None,
             interrupted: None,
         };
@@ -7124,6 +7301,30 @@ mod tests {
                 .filter(|i| i.payload["phase"] == "run_retained")
                 .count()
         }
+        const OWNER: &str = "cairn://p/cairn/devops";
+        fn owner_attribution() -> RequestWithdrawal {
+            let principal = PrincipalRef::Agent {
+                node: OWNER.into(),
+                run_id: Some("owner-run".into()),
+            };
+            let appearance = fixture_appearance(
+                principal.clone(),
+                AppearanceTransport::ResourcePatch,
+                VerificationMethod::NodeSession,
+                VerificationStatus::Verified,
+                9,
+            );
+            RequestWithdrawal::new(
+                OWNER.into(),
+                None,
+                Some("no longer wanted".into()),
+                9,
+                principal,
+                appearance,
+            )
+            .unwrap()
+        }
+
         fn by_owner(r: &OperatorRequest, attempt: &RequestAttempt) -> WithdrawalSelection {
             WithdrawalSelection {
                 origin: ISSUE.into(),
@@ -7133,12 +7334,7 @@ mod tests {
                     .filter(|c| c.active)
                     .map(|c| c.id.clone())
                     .collect(),
-                attribution: RequestWithdrawal {
-                    withdrawer_uri: "cairn://p/cairn/devops".into(),
-                    withdrawer_home: None,
-                    reason: Some("no longer wanted".into()),
-                    at: 9,
-                },
+                attribution: owner_attribution(),
                 parent: Some(WithdrawalParent {
                     thread_id: "devops".into(),
                     local_issue: None,
@@ -7190,11 +7386,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(withdrawn.state, RequestState::Failed);
-        let c = &withdrawn.requesters[0];
+        let persisted = get_request(&db, &id).await.unwrap().unwrap();
+        let c = &persisted.requesters[0];
         assert!(!c.active);
-        let withdrawal = c.withdrawal.as_ref().unwrap();
-        assert_eq!(withdrawal.withdrawer_uri, "cairn://p/cairn/devops");
-        assert_eq!(withdrawal.reason.as_deref(), Some("no longer wanted"));
+        assert_eq!(c.withdrawal.as_ref(), Some(&owner_attribution()));
         assert!(mark_attempt_granted(&db, &attempt.id, "claim", 10)
             .await
             .is_err());

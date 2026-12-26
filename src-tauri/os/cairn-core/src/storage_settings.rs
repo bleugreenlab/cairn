@@ -402,12 +402,11 @@ pub async fn apply(
 
 pub async fn notify_saved(orch: &crate::internal::orchestrator::Orchestrator) {
     let storage = config::load_saved_storage(&orch.config_dir);
-    if let Err(error) = cairn_db::storage::requests::stale_settings_drafts(
-        &orch.db.local,
+    if let Err(error) = crate::operator_requests::settings_change::close_stale_settings_drafts(
+        orch,
         crate::authorization::WORKSPACE_ID,
         "cairn://settings/storage",
         storage.digest(),
-        chrono::Utc::now().timestamp(),
     )
     .await
     {

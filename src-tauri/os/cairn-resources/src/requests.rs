@@ -369,6 +369,24 @@ fn render_request_text(request: &OperatorRequest, top: Option<&str>) -> String {
         out.push_str("Withdrawn contributions cannot be accepted again. Earlier attempts are listed separately below.\n\n");
     }
     for requester in &request.requesters {
+        if let Some(withdrawal) = &requester.withdrawal {
+            let principal = withdrawal.principal.as_ref().map_or_else(
+                || "unrecorded".to_owned(),
+                |principal| {
+                    cairn_common::identity::display::PrincipalAliases::default()
+                        .display(Some(principal), withdrawal.appearance.as_ref())
+                        .inline()
+                },
+            );
+            out.push_str("Withdrawal attribution (address and principal):\n");
+            out.push_str(&quoted_json(&serde_json::json!({
+                "address": withdrawal.withdrawer_uri,
+                "principal": principal,
+            })));
+            if withdrawal.reason.is_some() {
+                out.push_str("\nThe withdrawal reason can contain caller-provided text.\n\n");
+            }
+        }
         out.push_str(&quoted_json(requester));
         out.push('\n');
     }
@@ -1317,6 +1335,106 @@ mod tests {
         assert!(render_request(&filed).contains(
             "Command (bash, in the operator's login-shell environment, with no sandbox):"
         ));
+    }
+
+    #[tokio::test]
+    async fn stored_request_read_distinguishes_recorded_and_legacy_withdrawals() {
+        use cairn_common::requests::RequestWithdrawal;
+        use cairn_core_base::run_context::AuthenticatedAgent;
+        use cairn_db::storage::requests::{
+            file_request, withdraw_selected_request, NormalizedRequest, WithdrawalSelection,
+        };
+
+        let db = cairn_core_base::storage::migrated_test_db("withdrawal-request-read.db").await;
+        let orch = crate::test_support::test_orchestrator(db);
+        let fixture = profile_request();
+        let mut contribution = fixture.requesters[0].clone();
+        let agent = AuthenticatedAgent {
+            home: contribution.origin_uri.clone(),
+            run_id: contribution.run_id.clone(),
+            job_id: "job".into(),
+        };
+        let origin = "cairn://p/p/1";
+        contribution.origin_uri = origin.into();
+        let filed = file_request(
+            &orch.db.local,
+            &NormalizedRequest {
+                workspace_id: "default".into(),
+                kind: fixture.kind,
+                target: fixture.target,
+                target_identity: "withdrawal-request-read".into(),
+                coalescing_key: None,
+                contribution,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        let request = filed.request;
+        let contribution_id = request.requesters[0].id.clone();
+        let reason = "# withdrawal-reason-canary\n````";
+        let (principal, appearance) = agent.appearance(2).unwrap();
+        withdraw_selected_request(
+            &orch.db.local,
+            &request.id,
+            WithdrawalSelection {
+                origin: origin.into(),
+                contribution_ids: vec![contribution_id.clone()],
+                attribution: RequestWithdrawal::new(
+                    origin.into(),
+                    Some(agent.home.clone()),
+                    Some(reason.into()),
+                    2,
+                    principal,
+                    appearance,
+                )
+                .unwrap(),
+                parent: None,
+                interrupted: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let id = request.uri.rsplit('/').next().unwrap();
+        let body = read_request(&orch, id, &[]).await.unwrap();
+        assert!(
+            body.contains(&format!(">   \"address\": \"{origin}\"")),
+            "{body}"
+        );
+        assert!(
+            body.lines().any(|line| {
+                line.starts_with(">   \"principal\": \"") && line.contains(&agent.home)
+            }),
+            "{body}"
+        );
+        assert!(!body.contains("\"principal\": \"unrecorded\""), "{body}");
+        assert!(body.contains("caller-provided text"), "{body}");
+        let reason_lines = body
+            .lines()
+            .filter(|line| line.contains("withdrawal-reason-canary"))
+            .collect::<Vec<_>>();
+        assert_eq!(reason_lines.len(), 1, "{body}");
+        assert!(reason_lines[0].starts_with("> "), "{body}");
+
+        let legacy = serde_json::json!({
+            "withdrawer_uri": origin, "withdrawer_home": agent.home, "reason": null, "at": 2
+        });
+        orch.db
+            .local
+            .execute(
+                "UPDATE request_requesters SET withdrawal_json=?1 WHERE id=?2",
+                (legacy.to_string(), contribution_id),
+            )
+            .await
+            .unwrap();
+        let body = read_request(&orch, id, &[]).await.unwrap();
+        assert!(
+            body.contains(&format!(">   \"address\": \"{origin}\"")),
+            "{body}"
+        );
+        assert!(body.contains(">   \"principal\": \"unrecorded\""), "{body}");
+        assert!(!body.contains("caller-provided text"), "{body}");
     }
 
     #[test]

@@ -1405,7 +1405,13 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
         .expect("the failed round's adopt card");
     let card = get(orch, &withdrawn).await.unwrap().unwrap();
     assert_eq!(card.state, RequestState::Withdrawn);
-    assert!(card.requesters.iter().all(|asker| !asker.active));
+    let [contribution] = card.requesters.as_slice() else {
+        panic!("expected the operator's adopt contribution");
+    };
+    assert!(!contribution.active);
+    let withdrawal = contribution.withdrawal.as_ref().unwrap();
+    assert_eq!(withdrawal.principal.as_ref(), Some(&principal));
+    assert_eq!(withdrawal.appearance.as_ref(), Some(&appearance));
     assert_eq!(
         db.query_opt_i64(
             "SELECT COUNT(*) FROM request_outbox WHERE request_id=?1 AND kind IN ('wake','reference')",

@@ -40,6 +40,14 @@ pub fn installation_machine_authorship(
     device_id: impl Into<String>,
     decided_at: i64,
 ) -> DbResult<IssueAuthorship> {
+    let appearance = installation_machine_appearance(device_id, decided_at)?;
+    IssueAuthorship::new(appearance.principal().clone(), appearance)
+}
+
+pub fn installation_machine_appearance(
+    device_id: impl Into<String>,
+    at: i64,
+) -> DbResult<AppearanceSnapshot> {
     let author = PrincipalRef::Machine {
         device_id: device_id.into(),
     };
@@ -52,7 +60,7 @@ pub fn installation_machine_authorship(
         None,
         VerificationStrength::new("local_process")
             .map_err(|e| db_internal(format!("invalid installation verification: {e}")))?,
-        decided_at,
+        at,
         Vec::new(),
     )
     .map_err(|e| db_internal(format!("invalid installation verification: {e}")))?;
@@ -60,13 +68,12 @@ pub fn installation_machine_authorship(
         AppearanceTransport::LocalInvoke,
         Address::None,
         verification,
-        decided_at,
+        at,
         None,
     )
     .map_err(|e| db_internal(format!("invalid installation appearance evidence: {e}")))?;
-    let appearance = AppearanceSnapshot::new(author.clone(), evidence, vec![], None)
-        .map_err(|e| db_internal(format!("invalid installation appearance snapshot: {e}")))?;
-    IssueAuthorship::new(author, appearance)
+    AppearanceSnapshot::new(author, evidence, vec![], None)
+        .map_err(|e| db_internal(format!("invalid installation appearance snapshot: {e}")))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

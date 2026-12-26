@@ -973,6 +973,22 @@ async fn unsettled_failure_retains_the_fence_until_positive_settlement() {
     assert!(accept_card(&orch, &reopened).await.is_ok());
 }
 
+async fn assert_withdrawing_agent(
+    orch: &Orchestrator,
+    contribution: &RequestContribution,
+    run: &str,
+) {
+    assert!(!contribution.active);
+    let withdrawal = contribution.withdrawal.as_ref().unwrap();
+    let appearance = withdrawal.appearance.as_ref().unwrap();
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, &callback(run))
+        .await
+        .unwrap();
+    let (principal, expected_appearance) = agent.appearance(appearance.evidence().at).unwrap();
+    assert_eq!(withdrawal.principal.as_ref(), Some(&principal));
+    assert_eq!(appearance, &expected_appearance);
+}
+
 #[tokio::test]
 async fn parent_withdrawal_uses_current_issue_lineage_and_selects_only_one_origin() {
     let orch = fixture().await;
@@ -1087,7 +1103,7 @@ async fn parent_withdrawal_uses_current_issue_lineage_and_selects_only_one_origi
         .iter()
         .find(|c| c.origin_uri == nested)
         .unwrap();
-    assert!(!contribution.active);
+    assert_withdrawing_agent(&orch, contribution, "thread-task-run").await;
     let withdrawal = contribution.withdrawal.as_ref().unwrap();
     assert_eq!(withdrawal.withdrawer_uri, parent);
     assert_eq!(
@@ -1123,6 +1139,13 @@ async fn withdrawal_and_decline_do_not_grant_or_cancel_an_accepted_act() {
     let remaining = withdraw(&orch, &callback("run"), &first.id).await.unwrap();
     assert_eq!(remaining.state, RequestState::Open);
     assert_eq!(remaining.requesters.iter().filter(|r| r.active).count(), 1);
+    let persisted = get(&orch, &first.id).await.unwrap().unwrap();
+    let withdrawn = persisted
+        .requesters
+        .iter()
+        .find(|r| r.run_id == "run")
+        .unwrap();
+    assert_withdrawing_agent(&orch, withdrawn, "run").await;
     let (p, a) = operator();
     assert!(
         decline(&orch, &remaining.id, remaining.revision, "  ", &p, &a)
@@ -1205,6 +1228,97 @@ async fn settled_failure_preserves_attempt_and_joins_late_successor_before_fresh
         .requesters
         .iter()
         .all(|c| c.satisfied_by_attempt.is_none()));
+}
+
+fn assert_installation_staled_settings_draft(orch: &Orchestrator, stale: &OperatorRequest) {
+    assert_eq!(stale.state, RequestState::Withdrawn);
+    assert_eq!(stale.report.as_ref().unwrap()["decision"], "stale");
+    let [contribution] = stale.requesters.as_slice() else {
+        panic!("expected exactly one settings draft contribution");
+    };
+    assert!(!contribution.active);
+    let withdrawal = contribution.withdrawal.as_ref().unwrap();
+    assert_eq!(withdrawal.withdrawer_uri, stale.target_identity);
+    assert_eq!(withdrawal.withdrawer_home, None);
+    let expected = cairn_core_base::issues::authorship::installation_machine_appearance(
+        orch.anon_device_manager.device_id(),
+        withdrawal.at * 1000,
+    )
+    .unwrap();
+    assert_eq!(withdrawal.principal.as_ref(), Some(expected.principal()));
+    assert_eq!(withdrawal.appearance.as_ref(), Some(&expected));
+}
+
+async fn wait_for_stale_settings_draft(orch: &Orchestrator, id: &str) -> OperatorRequest {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let request = require_request(orch, id).await.unwrap();
+            if request.state != RequestState::Open {
+                return request;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("settings save did not close the stale draft")
+}
+
+async fn propose_bug_reports_draft(
+    orch: &Orchestrator,
+    value: bool,
+    rationale: &str,
+) -> OperatorRequest {
+    settings_change::propose(
+        orch,
+        &callback("run"),
+        cairn_uri::SettingsSection::BugReports,
+        &json!({"value": value, "rationale": rationale, "wait": false}),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .request
+}
+
+#[tokio::test]
+async fn replacing_a_settings_draft_attributes_withdrawal_to_the_proposing_run() {
+    let orch = fixture().await;
+    let value = !orch.get_settings().bug_reports;
+    let first = propose_bug_reports_draft(&orch, value, "First proposal").await;
+    assert_eq!(first.state, RequestState::Open);
+    let second = propose_bug_reports_draft(&orch, value, "Replacement proposal").await;
+    assert_ne!(first.id, second.id);
+    assert_eq!(second.state, RequestState::Open);
+
+    let replaced = require_request(&orch, &first.id).await.unwrap();
+    assert_eq!(replaced.state, RequestState::Withdrawn);
+    assert_eq!(replaced.report.as_ref().unwrap()["decision"], "replaced");
+    let contribution = &replaced.requesters[0];
+    assert_withdrawing_agent(&orch, contribution, "run").await;
+    let withdrawal = contribution.withdrawal.as_ref().unwrap();
+    let proposer = &second.requesters[0];
+    assert_eq!(withdrawal.withdrawer_uri, proposer.origin_uri);
+    assert_eq!(withdrawal.appearance, proposer.filer_appearance);
+}
+
+#[tokio::test]
+async fn saving_document_settings_attributes_stale_draft_withdrawal_to_the_installation() {
+    let orch = fixture().await;
+    let value = !orch.get_settings().bug_reports;
+    let draft = propose_bug_reports_draft(&orch, value, "Change bug reporting").await;
+    assert_eq!(draft.state, RequestState::Open);
+
+    orch.update_settings(cairn_core::models::UpdateSettings {
+        bug_reports: Some(value),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let stale = wait_for_stale_settings_draft(&orch, &draft.id).await;
+    assert_installation_staled_settings_draft(&orch, &stale);
 }
 
 #[tokio::test]
@@ -1721,8 +1835,7 @@ async fn github_connect_stays_acting_until_credentials_then_reports_done_once() 
     runner.await.unwrap().unwrap();
     assert_eq!(github_reports(&orch, &context).await.len(), 1);
     let stale = require_request(&orch, &other.id).await.unwrap();
-    assert_eq!(stale.state, RequestState::Withdrawn);
-    assert_eq!(stale.report.unwrap()["decision"], "stale");
+    assert_installation_staled_settings_draft(&orch, &stale);
     assert!(settings_change::pending_github_connect(&orch, &draft.id).is_none());
 }
 
@@ -2126,8 +2239,11 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
     .unwrap()
     .unwrap()
     .request;
+    assert_eq!(stale.state, RequestState::Open);
     orch.update_account(&account.id, Some("Renamed outside the draft".into()))
         .unwrap();
+    let closed = wait_for_stale_settings_draft(&orch, &stale.id).await;
+    assert_installation_staled_settings_draft(&orch, &closed);
     match confirm_accounts_settings_change(
         &orch,
         &stale.id,
@@ -2654,9 +2770,29 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
     )
     .unwrap();
     assert!(!marker.exists());
+    let other = settings_change::propose(
+        &orch,
+        &callback("thread-run"),
+        cairn_uri::SettingsSection::Storage,
+        &json!({
+            "value": {"destination": destination},
+            "fromDigest": storage.digest(),
+            "wait": false
+        }),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .request;
+    assert_ne!(other.id, approved.id);
+    assert_eq!(other.state, RequestState::Open);
+
     dispatch_accepted(&orch, &approved.attempts[0].authorization_event_id)
         .await
         .unwrap();
+    let stale = require_request(&orch, &other.id).await.unwrap();
+    assert_installation_staled_settings_draft(&orch, &stale);
 
     assert_eq!(
         require_request(&orch, &revised.id).await.unwrap().state,
@@ -5837,8 +5973,16 @@ mod restart_carry {
             Some(parent.id.as_str())
         );
         assert!(attempt(&unchanged, &parent.id).outcome.is_none());
-        let withdrawn = withdraw(&orch, &callback("run"), &card.id).await.unwrap();
+        assert!(unchanged.requesters.iter().all(|r| r.withdrawal.is_none()));
+        withdraw(&orch, &callback("run"), &card.id).await.unwrap();
+        let withdrawn = get(&orch, &card.id).await.unwrap().unwrap();
         assert_eq!(withdrawn.state, RequestState::Withdrawn);
+        let contribution = withdrawn
+            .requesters
+            .iter()
+            .find(|r| r.run_id == "run")
+            .unwrap();
+        assert_withdrawing_agent(&orch, contribution, "run").await;
         let old = attempt(&withdrawn, &parent.id);
         assert_eq!(old.outcome, Some(RequestAttemptOutcome::Failed));
         let error = old.report.as_ref().unwrap()["error"].as_str().unwrap();
@@ -10725,6 +10869,22 @@ mod outcome_delivery {
                 .unwrap();
             assert_eq!(filed.request.id, same_home.request.id);
             assert_eq!(filed.request.id, other.request.id);
+            let agent = cairn_core_base::run_context::authenticated_agent(
+                &orch.db,
+                &callback("thread-run"),
+            )
+            .await
+            .unwrap();
+            let (principal, appearance) = agent.appearance(2_000).unwrap();
+            let attribution = RequestWithdrawal::new(
+                THREAD.into(),
+                None,
+                Some("obsolete".into()),
+                2,
+                principal,
+                appearance,
+            )
+            .unwrap();
             let withdraw = || {
                 store::withdraw_selected_request(
                     &orch.db.local,
@@ -10735,12 +10895,7 @@ mod outcome_delivery {
                             filed.contribution_id.clone(),
                             same_home.contribution_id.clone(),
                         ],
-                        attribution: cairn_common::requests::RequestWithdrawal {
-                            withdrawer_uri: THREAD.into(),
-                            withdrawer_home: None,
-                            reason: Some("obsolete".into()),
-                            at: 2,
-                        },
+                        attribution: attribution.clone(),
                         parent: None,
                         interrupted: None,
                     },

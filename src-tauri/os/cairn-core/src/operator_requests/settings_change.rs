@@ -42,9 +42,7 @@ pub(crate) async fn close_stale_document_drafts(orch: &Orchestrator) -> Result<(
     for section in sections {
         let (_, digest) = document_snapshot(orch, section)?;
         let address = format!("cairn://settings/{}", section.as_str());
-        store::stale_settings_drafts(&orch.db.local, workspace, &address, &digest, super::now())
-            .await
-            .map_err(|error| error.to_string())?;
+        close_stale_settings_drafts(orch, workspace, &address, &digest).await?;
     }
     super::delivery::kick();
     Ok(())
@@ -52,17 +50,35 @@ pub(crate) async fn close_stale_document_drafts(orch: &Orchestrator) -> Result<(
 
 pub async fn close_stale_github_drafts(orch: &Orchestrator) -> Result<(), String> {
     let (_, digest) = github_snapshot(orch).await?;
-    cairn_db::storage::requests::stale_settings_drafts(
-        &orch.db.local,
+    close_stale_settings_drafts(
+        orch,
         crate::authorization::WORKSPACE_ID,
         "cairn://settings/github",
         &digest,
-        super::now(),
     )
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     super::delivery::kick();
     Ok(())
+}
+
+pub(crate) async fn close_stale_settings_drafts(
+    orch: &Orchestrator,
+    workspace: &str,
+    address: &str,
+    digest: &str,
+) -> Result<(), String> {
+    let at = super::now();
+    let appearance = super::installation_appearance(orch, at)?;
+    cairn_db::storage::requests::stale_settings_drafts(
+        &orch.db.local,
+        workspace,
+        address,
+        digest,
+        at,
+        appearance,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) async fn close_stale_account_drafts(orch: &Orchestrator) -> Result<(), String> {
@@ -89,9 +105,17 @@ pub(crate) async fn close_stale_account_drafts(orch: &Orchestrator) -> Result<()
         let frozen = draft(request.target.as_deref())?;
         let proposal = AccountsDraft::parse(frozen.value)?;
         if !matches!(proposal.changes(&rows), Ok((digest, _)) if digest == frozen.from_digest) {
-            store::stale_account_draft(&orch.db.local, &request.id, request.revision, super::now())
-                .await
-                .map_err(|error| error.to_string())?;
+            let at = super::now();
+            let appearance = super::installation_appearance(orch, at)?;
+            store::stale_account_draft(
+                &orch.db.local,
+                &request.id,
+                request.revision,
+                at,
+                appearance,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
         }
     }
     super::delivery::kick();
@@ -1471,7 +1495,7 @@ async fn prepare_draft(
         satisfied_by_attempt: None,
         withdrawal: None,
         created_at: 0,
-        filer_appearance: None,
+        filer_appearance: Some(origin.appearance),
     };
     Ok(store::NormalizedRequest {
         workspace_id: crate::authorization::WORKSPACE_ID.into(),

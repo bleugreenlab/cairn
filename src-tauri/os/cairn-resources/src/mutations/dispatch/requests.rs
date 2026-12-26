@@ -268,6 +268,8 @@ mod tests {
             json!({"withdraw":true,"status":"done"}),
             json!({"withdraw":true,"facts":{}}),
             json!({"withdraw":true,"requested_by":"another"}),
+            json!({"withdraw":true,"principal":{"kind":"machine","device_id":"other"}}),
+            json!({"withdraw":true,"appearance":{}}),
         ] {
             assert!(WithdrawalInput::parse(&payload).is_err());
         }

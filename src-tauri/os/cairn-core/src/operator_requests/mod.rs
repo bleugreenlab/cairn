@@ -285,7 +285,7 @@ pub struct Origin {
     acting_thread_id: Option<String>,
     pub run_id: String,
     pub principal: PrincipalRef,
-    appearance: Option<AppearanceSnapshot>,
+    appearance: AppearanceSnapshot,
 }
 
 #[derive(Clone, Copy)]
@@ -331,7 +331,7 @@ fn settings_filing_origin(operator: &OperatorOrigin) -> Origin {
         acting_thread_id: None,
         run_id: String::new(),
         principal: operator.principal().clone(),
-        appearance: Some(operator.appearance().clone()),
+        appearance: operator.appearance().clone(),
     }
 }
 
@@ -365,7 +365,7 @@ async fn operator_filing_origin(
         acting_thread_id: None,
         run_id: String::new(),
         principal: operator.principal().clone(),
-        appearance: Some(operator.appearance().clone()),
+        appearance: operator.appearance().clone(),
     })
 }
 
@@ -406,7 +406,7 @@ pub async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Or
             Ok((uri.clone(), uri, Some(thread.thread_id)))
         })
     }).await.map_err(|error| error.to_string())?;
-    let (principal, _) = agent.appearance(now().saturating_mul(1000))?;
+    let (principal, appearance) = agent.appearance(now().saturating_mul(1000))?;
     Ok(Origin {
         uri,
         home: agent.home,
@@ -414,7 +414,7 @@ pub async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Or
         acting_thread_id,
         run_id: agent.run_id,
         principal,
-        appearance: None,
+        appearance,
     })
 }
 
@@ -966,7 +966,7 @@ async fn file_inner(
         satisfied_by_attempt: None,
         withdrawal: None,
         created_at: 0,
-        filer_appearance: appearance,
+        filer_appearance: matches!(filer, Filer::Operator { .. }).then_some(appearance),
     };
     let normalized = store::NormalizedRequest {
         workspace_id: crate::authorization::WORKSPACE_ID.into(),
@@ -1273,12 +1273,15 @@ async fn withdraw_as(
         store::WithdrawalSelection {
             origin: selected,
             contribution_ids: contribution_ids.clone(),
-            attribution: RequestWithdrawal {
-                withdrawer_home: (actor.home != actor.uri).then_some(actor.home),
+            attribution: RequestWithdrawal::new(
                 withdrawer_uri,
-                reason: input.reason.map(scrub_text),
-                at: now(),
-            },
+                (actor.home != actor.uri).then_some(actor.home),
+                input.reason.map(scrub_text),
+                now(),
+                actor.principal,
+                actor.appearance,
+            )
+            .map_err(|error| format!("{error}; nothing was withdrawn"))?,
             parent,
             interrupted,
         },
@@ -1315,9 +1318,20 @@ pub async fn withdraw(
     Ok(withdraw_as(orch, actor, id, input).await?.request)
 }
 
+pub(crate) fn installation_appearance(
+    orch: &Orchestrator,
+    at: i64,
+) -> Result<AppearanceSnapshot, String> {
+    cairn_core_base::issues::authorship::installation_machine_appearance(
+        orch.anon_device_manager.device_id(),
+        at.saturating_mul(1000),
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) async fn withdraw_operator_filing(
     orch: &Orchestrator,
-    _operator: &OperatorOrigin,
+    operator: &OperatorOrigin,
     filed: &FiledOperatorRequest,
 ) -> Result<OperatorRequest, String> {
     let withdrawn = store::withdraw_selected_request(
@@ -1326,12 +1340,14 @@ pub(crate) async fn withdraw_operator_filing(
         store::WithdrawalSelection {
             origin: filed.origin_uri.clone(),
             contribution_ids: vec![filed.contribution_id.clone()],
-            attribution: RequestWithdrawal {
-                withdrawer_uri: filed.origin_uri.clone(),
-                withdrawer_home: None,
-                reason: None,
-                at: now(),
-            },
+            attribution: RequestWithdrawal::new(
+                filed.origin_uri.clone(),
+                None,
+                None,
+                now(),
+                operator.principal().clone(),
+                operator.appearance().clone(),
+            )?,
             parent: None,
             interrupted: None,
         },

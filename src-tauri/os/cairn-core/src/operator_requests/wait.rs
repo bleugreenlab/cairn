@@ -231,7 +231,12 @@ pub fn withdrawal_reply(
     data["withdrawals"] = serde_json::json!(affected
         .iter()
         .map(|(c, w)| serde_json::json!({
-            "contributionId": c.id, "origin": c.origin_uri, "withdrawal": w,
+            "contributionId": c.id, "origin": c.origin_uri, "withdrawal": {
+                "withdrawer_uri": w.withdrawer_uri,
+                "withdrawer_home": w.withdrawer_home,
+                "reason": w.reason,
+                "at": w.at,
+            },
         }))
         .collect::<Vec<_>>());
     let (contribution, withdrawal) = affected

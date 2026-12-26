@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cairn_common::identity::PrincipalRef;
 use cairn_common::requests::*;
 use cairn_db::storage::requests as store;
 use serde_json::{json, Value};
@@ -95,14 +94,14 @@ pub(crate) async fn ensure_filed(orch: &Orchestrator) -> Result<Option<OperatorR
     let target = DbState::SEARCH_UPGRADE_TARGET;
     let adapter = super::consumer(orch, RequestKind::SearchUpgrade).await?;
     adapter.facts(orch, None, Some(target)).await?;
+    let at = super::now();
+    let appearance = super::installation_appearance(orch, at)?;
     let contribution = RequestContribution {
         id: String::new(),
         request_id: String::new(),
         origin_uri: ORIGIN.into(),
         run_id: String::new(),
-        principal: PrincipalRef::Machine {
-            device_id: orch.anon_device_manager.device_id(),
-        },
+        principal: appearance.principal().clone(),
         wake_destination: ORIGIN.into(),
         owner_uri: ORIGIN.into(),
         answered_by_call: false,
@@ -127,7 +126,7 @@ pub(crate) async fn ensure_filed(orch: &Orchestrator) -> Result<Option<OperatorR
             coalescing_key: Some(coalescing_key(target)),
             contribution,
         },
-        super::now(),
+        at,
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -142,6 +141,8 @@ async fn withdraw_stale(orch: &Orchestrator) -> Result<(), String> {
     for request in unsettled(orch).await? {
         let stale = request.target_identity != DbState::SEARCH_UPGRADE_TARGET || !pending;
         if request.state == RequestState::Open && stale {
+            let at = super::now();
+            let appearance = super::installation_appearance(orch, at)?;
             store::withdraw_selected_request(
                 &orch.db.local,
                 &request.id,
@@ -155,12 +156,14 @@ async fn withdraw_stale(orch: &Orchestrator) -> Result<(), String> {
                         })
                         .map(|c| c.id.clone())
                         .collect(),
-                    attribution: RequestWithdrawal {
-                        withdrawer_uri: ORIGIN.into(),
-                        withdrawer_home: None,
-                        reason: None,
-                        at: super::now(),
-                    },
+                    attribution: RequestWithdrawal::new(
+                        ORIGIN.into(),
+                        None,
+                        None,
+                        at,
+                        appearance.principal().clone(),
+                        appearance,
+                    )?,
                     parent: None,
                     interrupted: None,
                 },
@@ -415,6 +418,7 @@ impl RequestConsumer for SearchUpgradeConsumer {
 mod tests {
     use super::*;
     use crate::orchestrator::OrchestratorBuilder;
+    use cairn_common::identity::PrincipalRef;
     use cairn_common::protocol::CallbackRequest;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::{LocalDb, SearchIndex};
@@ -493,6 +497,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(after.state, RequestState::Withdrawn);
+        let [contribution] = after.requesters.as_slice() else {
+            panic!("expected the stale card's contribution");
+        };
+        let withdrawal = contribution.withdrawal.as_ref().unwrap();
+        assert_eq!(withdrawal.withdrawer_uri, ORIGIN);
+        assert_eq!(
+            withdrawal.principal,
+            Some(PrincipalRef::Machine {
+                device_id: orch.anon_device_manager.device_id(),
+            })
+        );
+        assert_eq!(
+            withdrawal.appearance,
+            Some(super::super::installation_appearance(&orch, withdrawal.at).unwrap())
+        );
         assert!(current(&orch).await.unwrap().is_none());
     }
 

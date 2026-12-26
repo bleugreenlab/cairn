@@ -543,6 +543,49 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn owning_thread_withdraws_a_retained_unsent_act_as_its_own_run() {
+    let q = queued().await;
+    let db = &q.orch.db.local;
+    q.resolve(Resolution::Merged, TeardownReason::Merged).await;
+    assert_eq!(
+        store::retained_unsent_attempt(db, &q.request.id)
+            .await
+            .unwrap(),
+        Some(q.attempt.id.clone())
+    );
+
+    let issue = "cairn://p/project/1";
+    let thread = "cairn://p/project/devops";
+    let reason = "the evaluation is no longer needed";
+    let input =
+        WithdrawalInput::parse(&json!({"withdraw":true, "origin":issue, "reason":reason})).unwrap();
+    withdraw_with(&q.orch, &callback("thread-run"), &q.request.id, input)
+        .await
+        .unwrap();
+
+    let settled = get(&q.orch, &q.request.id).await.unwrap().unwrap();
+    assert_eq!(settled.state, RequestState::Failed);
+    assert_eq!(settled.attempts.len(), 1);
+    let attempt = &settled.attempts[0];
+    assert_eq!(attempt.id, q.attempt.id);
+    assert_eq!(attempt.outcome, Some(RequestAttemptOutcome::Failed));
+    let report = attempt.report.as_ref().unwrap();
+    assert_eq!(report["phase"], "before_dispatch");
+    assert_eq!(report["not_run_reason"], "withdrawn_by_owner");
+    assert!(!store::attempt_granted(db, &attempt.id).await.unwrap());
+
+    assert_eq!(settled.requesters.len(), 1);
+    let contribution = &settled.requesters[0];
+    assert_eq!(contribution.origin_uri, issue);
+    assert_withdrawing_agent(&q.orch, contribution, "thread-run").await;
+    let withdrawal = contribution.withdrawal.as_ref().unwrap();
+    assert_eq!(withdrawal.withdrawer_uri, thread);
+    assert_eq!(withdrawal.reason.as_deref(), Some(reason));
+    q.replay_owner_notice("settled", "passive", "withdrawn by you before it was sent")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_kept_act_whose_scratch_is_lost_is_refused_as_missing_before_any_command() {
     let q = queued().await;
     q.resolve(Resolution::Done, TeardownReason::Done).await;

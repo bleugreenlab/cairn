@@ -398,9 +398,18 @@ async fn withdraw_unrelated_run_request(
     request: &cairn_common::requests::OperatorRequest,
     at: i64,
 ) {
+    use cairn_common::requests::RequestWithdrawal;
+    use cairn_core_base::run_context::AuthenticatedAgent;
     use cairn_db::storage::requests::{withdraw_selected_request, WithdrawalSelection};
 
-    let origin = request.requesters[0].origin_uri.as_str();
+    let requester = &request.requesters[0];
+    let origin = requester.origin_uri.as_str();
+    let agent = AuthenticatedAgent {
+        home: requester.wake_destination.clone(),
+        run_id: requester.run_id.clone(),
+        job_id: "unrelated-filer-job".into(),
+    };
+    let (principal, appearance) = agent.appearance(at).unwrap();
     withdraw_selected_request(
         db,
         &request.id,
@@ -412,12 +421,15 @@ async fn withdraw_unrelated_run_request(
                 .filter(|c| c.active && c.request_id == request.id && c.origin_uri == origin)
                 .map(|c| c.id.clone())
                 .collect(),
-            attribution: cairn_common::requests::RequestWithdrawal {
-                withdrawer_uri: origin.into(),
-                withdrawer_home: None,
-                reason: None,
+            attribution: RequestWithdrawal::new(
+                origin.into(),
+                Some(agent.home),
+                None,
                 at,
-            },
+                principal,
+                appearance,
+            )
+            .unwrap(),
             parent: None,
             interrupted: None,
         },

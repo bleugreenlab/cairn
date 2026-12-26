@@ -100,10 +100,10 @@ async fn file_watch_fixture(
                 origin_uri: origin.into(),
                 run_id: "filer-run".into(),
                 principal: PrincipalRef::Agent {
-                    node: "cairn://p/proj/99/1/builder".into(),
+                    node: format!("{origin}/1/builder"),
                     run_id: Some("filer-run".into()),
                 },
-                wake_destination: "cairn://p/proj/99/1/builder".into(),
+                wake_destination: format!("{origin}/1/builder"),
                 owner_uri: "cairn://p/proj/99".into(),
                 answered_by_call: false,
                 rationale: "RATIONALE_CANARY".into(),
@@ -131,6 +131,12 @@ async fn withdraw_watch_fixture(
     origin: &str,
     at: i64,
 ) -> cairn_common::requests::OperatorRequest {
+    let agent = cairn_core_base::run_context::AuthenticatedAgent {
+        home: format!("{origin}/1/builder"),
+        run_id: "filer-run".into(),
+        job_id: "filer-job".into(),
+    };
+    let (principal, appearance) = agent.appearance(at * 1000).unwrap();
     requests::withdraw_selected_request(
         db,
         &request.id,
@@ -142,12 +148,15 @@ async fn withdraw_watch_fixture(
                 .filter(|c| c.active && c.request_id == request.id && c.origin_uri == origin)
                 .map(|c| c.id.clone())
                 .collect(),
-            attribution: cairn_common::requests::RequestWithdrawal {
-                withdrawer_uri: origin.into(),
-                withdrawer_home: None,
-                reason: None,
+            attribution: cairn_common::requests::RequestWithdrawal::new(
+                origin.into(),
+                Some(agent.home),
+                None,
                 at,
-            },
+                principal,
+                appearance,
+            )
+            .unwrap(),
             parent: None,
             interrupted: None,
         },

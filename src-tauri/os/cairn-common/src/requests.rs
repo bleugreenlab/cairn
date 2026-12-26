@@ -225,11 +225,83 @@ pub fn same_run(a: &str, b: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RequestWithdrawalWire")]
 pub struct RequestWithdrawal {
     pub withdrawer_uri: String,
     pub withdrawer_home: Option<String>,
     pub reason: Option<String>,
     pub at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<PrincipalRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<AppearanceSnapshot>,
+}
+
+#[derive(Deserialize)]
+struct RequestWithdrawalWire {
+    withdrawer_uri: String,
+    withdrawer_home: Option<String>,
+    reason: Option<String>,
+    at: i64,
+    principal: Option<serde_json::Value>,
+    appearance: Option<serde_json::Value>,
+}
+
+impl From<RequestWithdrawalWire> for RequestWithdrawal {
+    fn from(wire: RequestWithdrawalWire) -> Self {
+        let recorded = wire
+            .principal
+            .zip(wire.appearance)
+            .and_then(|(principal, appearance)| {
+                let principal = serde_json::from_value(principal).ok()?;
+                let appearance: AppearanceSnapshot = serde_json::from_value(appearance).ok()?;
+                (appearance.principal() == &principal).then_some((principal, appearance))
+            });
+        let (principal, appearance) = recorded.unzip();
+        Self {
+            withdrawer_uri: wire.withdrawer_uri,
+            withdrawer_home: wire.withdrawer_home,
+            reason: wire.reason,
+            at: wire.at,
+            principal,
+            appearance,
+        }
+    }
+}
+
+impl RequestWithdrawal {
+    pub fn new(
+        withdrawer_uri: String,
+        withdrawer_home: Option<String>,
+        reason: Option<String>,
+        at: i64,
+        principal: PrincipalRef,
+        appearance: AppearanceSnapshot,
+    ) -> Result<Self, &'static str> {
+        appearance
+            .validate()
+            .map_err(|_| "the withdrawing principal's appearance is invalid")?;
+        if appearance.principal() != &principal {
+            return Err("the withdrawal principal does not match its appearance");
+        }
+        Ok(Self {
+            withdrawer_uri,
+            withdrawer_home,
+            reason,
+            at,
+            principal: Some(principal),
+            appearance: Some(appearance),
+        })
+    }
+
+    pub fn has_recorded_actor(&self) -> bool {
+        self.principal
+            .as_ref()
+            .zip(self.appearance.as_ref())
+            .is_some_and(|(principal, appearance)| {
+                appearance.principal() == principal && appearance.validate().is_ok()
+            })
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestFacts {
