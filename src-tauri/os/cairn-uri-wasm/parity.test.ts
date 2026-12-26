@@ -17,36 +17,20 @@ interface Sample {
   home: string | null;
 }
 interface Fixture {
+  kinds: string[];
   named: string;
   samples: Sample[];
   unresolved: string[];
   queries: { query: string; keys: string; result: { Ok: string } | { Err: string } }[];
-  threadUris: { project: string; home: string; result: { Ok: string } | { Err: string } }[];
+  builds: { operation: string; args: string; uri: string | null }[];
+  queryBuilds: { base: string; params: string; keys: string; uri: string | null }[];
 }
 const fixture: Fixture = JSON.parse(readFileSync(join(dir, "samples.json"), "utf8"));
 
 describe("cairn-uri-wasm parity with the native grammar", () => {
-  test("the fixture covers each kind and all execution output address shapes", () => {
-    const output = fixture.samples.filter((sample) => sample.kind === "execution-output");
-    const sections = fixture.samples.filter((sample) => sample.kind === "settings-section");
-    const childScratch = fixture.samples.find(
-      (sample) => sample.uri === "cairn://p/cairn/design-review/child-x/scratch/logs/%252e%252e/run%20%231.txt",
-    );
-    expect(childScratch?.kind).toBe("thread-scratch");
-    const childToolRoutes = [
-      "cairn://p/cairn/design-review/child-x/tools",
-      "cairn://p/cairn/design-review/child-x/tools/probe",
-    ];
-    const childTools = fixture.samples.filter((sample) => childToolRoutes.includes(sample.uri));
-    const other = fixture.samples.filter(
-      (sample) => !output.includes(sample) && !sections.includes(sample) && !childTools.includes(sample) && sample !== childScratch,
-    );
-    expect(childTools.map((sample) => sample.kind)).toEqual(["thread-tools", "thread-tool"]);
-    expect(sections.map((sample) => sample.uri)).toContain("cairn://settings/storage");
-    expect(output).toHaveLength(13);
-    expect(new Set(other.map((sample) => sample.kind)).size).toBe(other.length);
+  test("the fixture covers every Rust resource kind with unique sample addresses", () => {
+    expect(new Set(fixture.samples.map((sample) => sample.kind))).toEqual(new Set(fixture.kinds));
     expect(new Set(fixture.samples.map((sample) => sample.uri)).size).toBe(fixture.samples.length);
-    expect(other.length).toBeGreaterThan(200);
   });
 
   test.each(fixture.samples.map((sample) => [sample.uri, sample] as const))("%s", (uri, sample) => {
@@ -91,13 +75,21 @@ test("query parsing agrees with the native grammar, including failures", () => {
   }
 });
 
-test("thread addresses build as the native grammar builds them, including refusals", () => {
-  expect(fixture.threadUris.length).toBeGreaterThan(0);
-  for (const { project, home, result } of fixture.threadUris) {
-    if ("Ok" in result) expect(grammar.threadUri(project, home)).toBe(result.Ok);
-    else expect(() => grammar.threadUri(project, home)).toThrow();
-  }
-});
+test.each(fixture.builds.map((sample) => [sample.operation, sample.args, sample.uri] as const))(
+  "build %s %s",
+  (operation, args, expected) => {
+    const uri = grammar.buildUri(operation, args) ?? null;
+    expect(uri).toBe(expected);
+    if (uri !== null) expect(grammar.canonical(uri)).toBe(uri);
+  },
+);
+
+test.each(fixture.queryBuilds.map((sample) => [sample.base, sample] as const))(
+  "build query for %s",
+  (_base, { base, params, keys, uri }) => {
+    expect(grammar.withQuery(base, params, keys) ?? null).toBe(uri);
+  },
+);
 
 test("the generated read keys split symbol and preserve escaped grep text", () => {
   const keys = readFileSync(join(dir, "..", "generated", "query-keys.json"), "utf8");
@@ -109,4 +101,12 @@ test("the generated read keys split symbol and preserve escaped grep text", () =
   expect(JSON.parse(grammar.parseQuery("grep=%26symbol=Foo::bar", keys))).toEqual([
     { key: "grep", value: "&symbol=Foo::bar" },
   ]);
+});
+
+test("legacy route drafts recover their project without becoming addresses", () => {
+  const draft = "cairn://p/CAIRN/0";
+  expect(grammar.legacyIssueDraftProject(draft)).toBe("cairn");
+  expect(grammar.parse(draft)).toBeUndefined();
+  expect(grammar.buildUri("issue", '["CAIRN",0]')).toBeUndefined();
+  expect(grammar.legacyIssueDraftProject("cairn://p/CAIRN/42/0")).toBeUndefined();
 });

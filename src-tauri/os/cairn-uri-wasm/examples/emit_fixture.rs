@@ -1,7 +1,7 @@
 use cairn_uri::samples::{every_resource_variant, execution_output_variants};
-use cairn_uri::{CairnResource, ThreadHome};
+use cairn_uri::{CairnResource, ResourceKind, ThreadHome};
 use cairn_uri_wasm::{
-    canonical, home, label_with, parse, parse_query_with, resolve, surface, thread_uri_with,
+    build_uri, canonical, home, label_with, parse, parse_query_with, resolve, surface, with_query,
 };
 use serde_json::json;
 
@@ -90,27 +90,62 @@ fn main() {
         })
     })
     .collect();
-    let thread_uris: Vec<_> = [
-        r#"{"name":"design-review","child":null}"#,
-        r#"{"name":"design-review","child":"child-x"}"#,
-        r#"{"name":"design-review","child":"chat"}"#,
-        "not json",
+    let builds: Vec<_> = [
+        ("project", r#"["CAIRN"]"#),
+        ("issue", r#"["CAIRN",42]"#),
+        ("project-metric", r#"["CAIRN","running #1"]"#),
+        ("thread", r#"["CAIRN",{"name":"design-review","child":null}]"#),
+        ("thread", r#"["CAIRN",{"name":"design-review","child":"child-x"}]"#),
+        ("thread", r#"["CAIRN",{"name":"design-review","child":"chat"}]"#),
+        ("thread", "not json"),
+        ("task", r#"["cairn://p/CAIRN/design-review/child-x","probe"]"#),
+        (
+            "task",
+            r#"["cairn://p/CAIRN/design-review/child-x","probe/task/check"]"#,
+        ),
+        ("family-chat", r#"["cairn://p/CAIRN/design-review/child-x/task/probe"]"#),
+        ("chat-event", r#"["cairn://p/CAIRN/design-review/child-x/task/probe/chat",1,2]"#),
+        ("family-terminal", r#"["cairn://p/CAIRN/42/1/builder","dev"]"#),
+        ("terminal-output", r#"["cairn://p/CAIRN/terminal/dev"]"#),
+        ("node", r#"["CAIRN",42,2,"builder/chat"]"#),
+        (
+            "family-artifact",
+            r#"["cairn://p/CAIRN/42/2/builder","pages/pulse"]"#,
+        ),
+        ("executor", r#"["Mac Mini"]"#),
+        ("library", r#"["action","CAIRN","create-pr"]"#),
     ]
     .into_iter()
-    .map(|home| {
-        json!({
-            "project": "CAIRN",
-            "home": home,
-            "result": thread_uri_with("CAIRN", home),
-        })
+    .map(|(operation, args)| {
+        json!({ "operation": operation, "args": args, "uri": build_uri(operation, args) })
     })
     .collect();
+    let query_builds: Vec<_> = [
+        (
+            "cairn://p/cairn/vcs/log",
+            r#"[{"key":"to","value":"topic&limit=9"},{"key":"limit","value":"1"}]"#,
+            r#"["to","limit"]"#,
+        ),
+        (
+            "cairn://db?sql=SELECT '%25&limit=9'",
+            r#"[{"key":"limit","value":"1"}]"#,
+            r#"["sql","limit"]"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(base, params, keys)| {
+        json!({ "base": base, "params": params, "keys": keys, "uri": with_query(base, params, keys) })
+    })
+    .collect();
+    let kinds: Vec<_> = ResourceKind::ALL.iter().map(|kind| kind.slug()).collect();
     let fixture = json!({
+        "kinds": kinds,
         "named": NAMED,
         "samples": samples,
         "unresolved": UNRESOLVED,
         "queries": queries,
-        "threadUris": thread_uris,
+        "builds": builds,
+        "queryBuilds": query_builds,
     });
     println!("{}", serde_json::to_string_pretty(&fixture).unwrap());
 }

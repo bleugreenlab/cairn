@@ -880,6 +880,7 @@ checks:
     - tsconfig*.json
     - package.json
     - bun.lock
+    - tools/uri-guard/shipped-addresses.test.ts
     # check-lint.ts and its import closure, held whole by input-reads.test.ts.
     - scripts/check-lint.ts
     - scripts/lib/adapters/eslint.ts

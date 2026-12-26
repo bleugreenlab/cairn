@@ -127,5 +127,24 @@ pub fn resolve_relative(base: &str, input: &str) -> Result<String, String> {
     })
 }
 
+pub fn anchor_address(uri: &str, home: Option<&str>, project: Option<&str>) -> Option<String> {
+    let absolute = if uri.starts_with(ROOT_URI) {
+        uri.to_owned()
+    } else if let Some(suffix) = uri.strip_prefix(HOME_PREFIX) {
+        home_relative_suffix(uri)?;
+        format!("{}{suffix}", home?.trim_end_matches('/'))
+    } else {
+        let suffix = project_relative_suffix(uri)?;
+        let base = crate::build_project_uri(project?);
+        if suffix.is_empty() || suffix.starts_with('?') {
+            format!("{base}{suffix}")
+        } else {
+            format!("{base}/{suffix}")
+        }
+    };
+    crate::delegate_thread_descendant(parse_uri(&absolute)?).ok()?;
+    Some(absolute)
+}
+
 #[cfg(test)]
 mod tests;

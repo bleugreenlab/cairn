@@ -401,12 +401,16 @@ fn thread_uri_is_the_inverse_of_thread_home() {
         r#"{"name":"design-review","child":null}"#,
         r#"{"name":"design-review","child":"child-x"}"#,
     ] {
-        let uri = thread_uri_with("CAIRN", home).unwrap();
+        let uri = build_uri("thread", &format!(r#"["CAIRN",{home}]"#)).unwrap();
         assert_eq!(thread_home(&uri).as_deref(), Some(home), "{uri}");
         assert_eq!(canonical(&uri).as_deref(), Some(uri.as_str()));
     }
     assert_eq!(
-        thread_uri_with("CAIRN", r#"{"name":"design-review","child":"child-x"}"#).unwrap(),
+        build_uri(
+            "thread",
+            r#"["CAIRN",{"name":"design-review","child":"child-x"}]"#
+        )
+        .unwrap(),
         "cairn://p/cairn/design-review/child-x"
     );
     for refused in [
@@ -415,6 +419,103 @@ fn thread_uri_is_the_inverse_of_thread_home() {
         r#"{"name":"a/b","child":null}"#,
         r#"{"name":"design-review","child":null,"extra":1}"#,
     ] {
-        assert!(thread_uri_with("CAIRN", refused).is_err(), "{refused}");
+        assert!(
+            build_uri("thread", &format!(r#"["CAIRN",{refused}]"#)).is_none(),
+            "{refused}"
+        );
     }
+}
+
+#[test]
+fn built_queries_round_trip_through_the_resource_codec() {
+    let uri = "cairn://p/cairn/vcs/log";
+    assert_eq!(
+        with_query(
+            uri,
+            r#"[{"key":"to","value":"branch&limit=9"},{"key":"limit","value":"1"}]"#,
+            r#"["to","limit"]"#,
+        )
+        .as_deref(),
+        Some("cairn://p/cairn/vcs/log?to=branch%26limit%3D9&limit=1")
+    );
+    assert_eq!(
+        with_query(
+            "cairn://db",
+            r#"[{"key":"sql","value":"SELECT '%25&limit=9'"}]"#,
+            r#"["sql","limit"]"#,
+        )
+        .as_deref(),
+        Some("cairn://db?sql=SELECT '%25&limit=9'")
+    );
+    let db = "cairn://db?sql=SELECT '%25&limit=9'";
+    assert_eq!(
+        with_query(db, r#"[{"key":"limit","value":"1"}]"#, r#"["sql","limit"]"#).as_deref(),
+        Some("cairn://db?sql=SELECT '%25&limit=9'&limit=1")
+    );
+    assert_eq!(
+        canonical_target("cairn://p/CAIRN/vcs/log?grep=a%26limit=9").as_deref(),
+        Some("cairn://p/cairn/vcs/log?grep=a%26limit=9")
+    );
+    let external = "cairn://mcp/remote/custom://catalog?filter=online";
+    assert_eq!(canonical_target(external).as_deref(), Some(external));
+}
+
+#[test]
+fn built_resources_match_the_grammar_after_normalization() {
+    let cases = [
+        ("project", r#"["CAIRN"]"#, Some("cairn://p/cairn")),
+        (
+            "project-metric",
+            r#"["CAIRN","queue #1"]"#,
+            Some("cairn://p/cairn/metrics/queue%20%231"),
+        ),
+        (
+            "thread",
+            r#"["CAIRN",{"name":"design-review","child":null}]"#,
+            Some("cairn://p/cairn/design-review"),
+        ),
+        (
+            "task",
+            r#"["cairn://p/CAIRN/design-review/child-x","probe"]"#,
+            Some("cairn://p/cairn/design-review/child-x/task/probe"),
+        ),
+        (
+            "task",
+            r#"["cairn://p/CAIRN/design-review/child-x","probe/task/check"]"#,
+            Some("cairn://p/cairn/design-review/child-x/task/probe/task/check"),
+        ),
+        (
+            "task",
+            r#"["cairn://p/CAIRN/design-review/child-x","probe/chat"]"#,
+            None,
+        ),
+        (
+            "family-chat",
+            r#"["cairn://p/CAIRN/design-review/child-x/task/probe"]"#,
+            Some("cairn://p/cairn/design-review/child-x/task/probe/chat"),
+        ),
+        ("node", r#"["CAIRN",42,2,"builder/chat"]"#, None),
+        (
+            "family-artifact",
+            r#"["cairn://p/CAIRN/42/2/builder","pages/pulse"]"#,
+            Some("cairn://p/cairn/42/2/builder/pages/pulse"),
+        ),
+        (
+            "thread",
+            r#"["CAIRN",{"name":"design-review","child":"chat"}]"#,
+            None,
+        ),
+    ];
+    for (operation, args, expected) in cases {
+        assert_eq!(build_uri(operation, args).as_deref(), expected, "{args}");
+    }
+}
+
+#[test]
+fn legacy_issue_drafts_name_a_project_but_not_a_resource() {
+    let draft = "cairn://p/CAIRN/0";
+    assert_eq!(legacy_issue_draft_project(draft).as_deref(), Some("cairn"));
+    assert!(resolve(draft).is_none());
+    assert!(build_uri("issue", r#"["CAIRN",0]"#).is_none());
+    assert!(legacy_issue_draft_project("cairn://p/CAIRN/42/0").is_none());
 }
