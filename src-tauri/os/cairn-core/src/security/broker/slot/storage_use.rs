@@ -991,14 +991,18 @@ fn spawn_idle_close(session: &Arc<StorageUse>) {
 pub enum CoalescedS3Purpose {
     Archive,
     Bucket,
+    Attachment,
 }
 
 impl CoalescedS3Purpose {
     fn purposes(self) -> (StorageUsePurpose, StorageUsePurpose) {
-        use StorageUsePurpose::{ArchiveRead, ArchiveWrite, BucketRead, BucketWrite};
+        use StorageUsePurpose::{
+            ArchiveRead, ArchiveWrite, AttachmentRead, AttachmentWrite, BucketRead, BucketWrite,
+        };
         match self {
             Self::Archive => (ArchiveRead, ArchiveWrite),
             Self::Bucket => (BucketRead, BucketWrite),
+            Self::Attachment => (AttachmentRead, AttachmentWrite),
         }
     }
 }

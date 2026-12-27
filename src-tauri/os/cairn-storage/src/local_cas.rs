@@ -512,9 +512,10 @@ impl BlobBackend for LocalCasBackend {
         self.loose().await?.put_stream(key, stream, length).await
     }
 
-    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+    async fn delete(&self, key: &str) -> Result<Deletion, StorageError> {
         if canonical_hash(key).is_some() {
-            return self.delete_batch(&[key.to_owned()]).await;
+            self.delete_batch(&[key.to_owned()]).await?;
+            return Ok(Deletion::default());
         }
         validate_key(key)?;
         self.loose().await?.delete(key).await

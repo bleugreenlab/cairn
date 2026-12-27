@@ -1,5 +1,5 @@
 pub mod offload;
-mod pacing;
+pub(crate) mod pacing;
 pub mod pack;
 pub mod progress;
 pub mod remote;

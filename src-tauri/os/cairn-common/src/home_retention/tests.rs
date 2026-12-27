@@ -13,6 +13,7 @@ fn the_registry_is_well_formed() {
         crate::executor_paths::CACHE_HOME_DIR,
         crate::executor_paths::BUILD_ROOT_MARKER,
         crate::imports::IMPORTS_ROOT_DIR,
+        ATTACHMENT_CACHE_DIR,
         BUCKET_BLOBS_DIR,
         SEGMENT_IDS_DIR,
     ] {
@@ -102,6 +103,7 @@ const PRODUCTION_HOME: &[&str] = &[
     "addons",
     "agents",
     "archive",
+    "attachment-cache",
     "backups",
     "bin",
     "blob-cache",

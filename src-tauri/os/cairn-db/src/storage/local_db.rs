@@ -574,6 +574,7 @@ pub struct LocalDb {
     instance: u64,
     mutation_generation: AtomicU64,
     private_content_store: OnceLock<Arc<dyn ContentStore>>,
+    attachment_store: OnceLock<Arc<dyn crate::storage::content_store::AttachmentStore>>,
     archived_file_renderer: OnceLock<&'static dyn crate::storage::render::ArchivedFileRenderer>,
     idle: Mutex<Vec<Connection>>,
     gate: Arc<ConnectionGate>,
@@ -666,6 +667,7 @@ impl LocalDb {
             instance: next_instance(),
             mutation_generation: AtomicU64::new(0),
             private_content_store: OnceLock::new(),
+            attachment_store: OnceLock::new(),
             archived_file_renderer: OnceLock::new(),
             idle: Mutex::new(Vec::new()),
             gate,
@@ -762,6 +764,19 @@ impl LocalDb {
         store: Arc<dyn ContentStore>,
     ) -> Result<(), Arc<dyn ContentStore>> {
         self.private_content_store.set(store)
+    }
+
+    pub fn attachment_store(
+        &self,
+    ) -> Option<&Arc<dyn crate::storage::content_store::AttachmentStore>> {
+        self.attachment_store.get()
+    }
+
+    pub fn set_attachment_store(
+        &self,
+        store: Arc<dyn crate::storage::content_store::AttachmentStore>,
+    ) -> Result<(), Arc<dyn crate::storage::content_store::AttachmentStore>> {
+        self.attachment_store.set(store)
     }
 
     pub fn has_evicted_history(&self) -> bool {

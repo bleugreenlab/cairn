@@ -513,11 +513,10 @@ enum Outcome {
     Halt(String),
 }
 
-fn classify(error: StorageError, doing: &str) -> Outcome {
-    let reason = format!("{doing}: {error}");
+pub(crate) fn halts(error: &StorageError) -> bool {
     match error {
         StorageError::InvalidInput(_) | StorageError::Integrity | StorageError::InputStream => {
-            Outcome::Failed(reason)
+            false
         }
         StorageError::Offline
         | StorageError::Authentication
@@ -525,7 +524,16 @@ fn classify(error: StorageError, doing: &str) -> Outcome {
         | StorageError::AmbiguousOutcome
         | StorageError::RemoteStatus { .. }
         | StorageError::Protocol(_)
-        | StorageError::CleanupFailed { .. } => Outcome::Halt(reason),
+        | StorageError::CleanupFailed { .. } => true,
+    }
+}
+
+fn classify(error: StorageError, doing: &str) -> Outcome {
+    let reason = format!("{doing}: {error}");
+    if halts(&error) {
+        Outcome::Halt(reason)
+    } else {
+        Outcome::Failed(reason)
     }
 }
 

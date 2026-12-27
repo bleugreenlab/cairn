@@ -611,11 +611,17 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     .budget(16),
     keep(
         "attachments",
-        "authored attachments; their bytes live in cas_cache",
+        "authored attachments; their bytes live in cas_cache or where attachment_objects says",
     ),
     keep(
         "image_refs",
-        "authored images; their bytes live in cas_cache",
+        "authored images; their bytes live in cas_cache or where attachment_objects says",
+    ),
+    owned_by(
+        "attachment_objects",
+        "attachment_objects::run_maintenance",
+        "a row goes once its object is confirmed deleted, 30 days after its last reference or \
+         at once on removal; a location that is no longer configured keeps its rows",
     ),
     keep("labels", CONFIG),
     keep("action_configs", CONFIG),

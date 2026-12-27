@@ -275,6 +275,86 @@ pub async fn remote_objects_stranded(local: &LocalDb) -> Option<i64> {
     }
 }
 
+pub async fn install_attachment_store(
+    local: &Arc<LocalDb>,
+    config_dir: &Path,
+    storage: &Result<StorageSettings, String>,
+) {
+    use cairn_core_base::attachment_objects::held_elsewhere;
+    match open_attachment_store(local, config_dir, storage).await {
+        Ok(Some(store)) => {
+            log::info!(
+                "attachments: bytes move from the database to {}",
+                cairn_core_base::storage::content_store::AttachmentStore::location(&store)
+            );
+            if local.set_attachment_store(Arc::new(store)).is_err() {
+                log::warn!("attachments: the database already has an attachment store; keeping it");
+            }
+        }
+        Ok(None) => {}
+        Err(reason) => log::error!(
+            "attachments: storage.backend unusable ({reason}); new attachments stay in the \
+             database and offloaded ones are unreadable until the storage settings are fixed"
+        ),
+    }
+    let current = local.attachment_store().map(|store| store.location());
+    match held_elsewhere(local, current).await {
+        Ok(held) => {
+            for (location, count) in held {
+                log::error!(
+                    "attachments: {count} attachment object(s) are held only in {location}, which \
+                     is not the storage backend in use, and cannot be read; set storage.backend \
+                     back to it to read them"
+                );
+            }
+        }
+        Err(error) => log::warn!("attachments: counting offloaded attachments failed: {error}"),
+    }
+}
+
+async fn open_attachment_store(
+    local: &Arc<LocalDb>,
+    config_dir: &Path,
+    storage: &Result<StorageSettings, String>,
+) -> Result<Option<cairn_core_base::attachment_objects::RemoteAttachments>, String> {
+    use cairn_core_base::object_storage::{location_bucket_prefix, location_target, s3_origin};
+    let settings = storage.as_ref().map_err(Clone::clone)?;
+    let StorageBackendSettings::S3 {
+        location,
+        local_cache_max_bytes,
+    } = &settings.backend
+    else {
+        return Ok(None);
+    };
+    let (bucket, prefix) = location_bucket_prefix(location)?;
+    let origin = s3_origin(&location_target(location)?)?;
+    let cache_root = config_dir
+        .canonicalize()
+        .map_err(|error| format!("resolving {}: {error}", config_dir.display()))?
+        .join(cairn_common::home_retention::ATTACHMENT_CACHE_DIR);
+    let device_id = cairn_core_base::account::device::installation_device_id(local)
+        .await
+        .map_err(|error| format!("this installation's machine id: {error}"))?;
+    let cause = crate::security::broker::slot::storage_use::StorageCause::orchestrator(&device_id);
+    let (backend, signer) =
+        crate::object_storage::attachment_backend(local.clone(), settings, cause)
+            .await?
+            .ok_or_else(|| "storage.backend is not S3".to_string())?;
+    cairn_core_base::attachment_objects::RemoteAttachments::open(
+        Arc::new(backend),
+        cache_root,
+        *local_cache_max_bytes,
+        &prefix,
+        &format!("{origin}/{bucket}"),
+        Some(Box::new(move || {
+            let signer = signer.clone();
+            Box::pin(async move { signer.finish().await })
+        })),
+    )
+    .await
+    .map(Some)
+}
+
 pub async fn install_bucket_store(
     local: &Arc<LocalDb>,
     config_dir: &Path,

@@ -469,21 +469,21 @@ impl BlobBackend for FileBackend {
         self.publish(key, stream, length).await
     }
 
-    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+    async fn delete(&self, key: &str) -> Result<Deletion, StorageError> {
         let path = self.path(key)?;
         match tokio::fs::metadata(&path).await {
             Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Ok(()),
-            Err(error) if absent(&error) => return Ok(()),
+            Ok(_) => return Ok(Deletion::default()),
+            Err(error) if absent(&error) => return Ok(Deletion::default()),
             Err(error) => return Err(io(error)),
         }
         match tokio::fs::remove_file(&path).await {
             Ok(()) => {}
-            Err(error) if absent(&error) => return Ok(()),
+            Err(error) if absent(&error) => return Ok(Deletion::default()),
             Err(error) => return Err(io(error)),
         }
         self.prune(&path).await;
-        Ok(())
+        Ok(Deletion::default())
     }
 
     async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError> {

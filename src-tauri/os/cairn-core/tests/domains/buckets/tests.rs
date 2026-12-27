@@ -306,7 +306,7 @@ impl BlobBackend for Interposed {
     ) -> Result<(), StorageError> {
         self.inner.put_stream(key, stream, length).await
     }
-    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+    async fn delete(&self, key: &str) -> Result<cairn_storage::backend::Deletion, StorageError> {
         self.inner.delete(key).await
     }
     async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError> {

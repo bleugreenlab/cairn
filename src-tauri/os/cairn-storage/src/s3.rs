@@ -699,7 +699,7 @@ impl BlobBackend for S3Backend {
             .map_err(|_| StorageError::Offline)?;
         self.upload(key, stream, length).await
     }
-    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+    async fn delete(&self, key: &str) -> Result<Deletion, StorageError> {
         object_key(key)?;
         let response = self
             .request(
@@ -711,8 +711,17 @@ impl BlobBackend for S3Backend {
                 true,
             )
             .await?;
-        self.optional(response, StorageOperation::Delete).await?;
-        Ok(())
+        let response = self.optional(response, StorageOperation::Delete).await?;
+        // WHY: a versioned bucket answers a plain DELETE by adding a marker over
+        // the bytes it keeps; compatible servers may not send the header.
+        Ok(Deletion {
+            version_retained: response.is_some_and(|response| {
+                response
+                    .headers()
+                    .get("x-amz-delete-marker")
+                    .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"))
+            }),
+        })
     }
     async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError> {
         let _permit = self

@@ -162,6 +162,17 @@ impl Local {
         }
     }
 
+    fn evict(&mut self, hash: &str) -> Result<(), ContentStoreError> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| ContentStoreError::Io("the local content cache is unavailable".into()))?
+            .remove(hash)?;
+        if let Some(entry) = self.entries.remove(hash) {
+            self.total -= entry.bytes;
+        }
+        Ok(())
+    }
+
     fn admit(&mut self, hash: &str, bytes: &[u8]) {
         let len = bytes.len() as u64;
         if !self.admission || len > self.budget || self.budget == 0 {
@@ -237,6 +248,13 @@ impl TieredContentStore {
 
     pub fn backend(&self) -> &Arc<dyn BlobBackend> {
         &self.backend
+    }
+
+    pub async fn evict(&self, hash: &str) -> Result<(), ContentStoreError> {
+        let hash = hash.to_owned();
+        self.local(move |local| local.evict(&hash))
+            .await
+            .unwrap_or_else(|| Err(ContentStoreError::Io("content cache worker failed".into())))
     }
 
     fn key(&self, hash: &str) -> Result<String, ContentStoreError> {
@@ -349,9 +367,9 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn delete(&self, _: &str) -> Result<(), StorageError> {
+        async fn delete(&self, _: &str) -> Result<crate::backend::Deletion, StorageError> {
             self.deletes.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(Default::default())
         }
         async fn copy(&self, _: &str, _: &str) -> Result<(), StorageError> {
             unimplemented!()
@@ -455,6 +473,11 @@ mod tests {
         assert!(path(&root, &c).exists());
         store.put(&a, b"aaa").await.unwrap();
         assert_eq!(store.local.lock().await.total, 6);
+        store.evict(&c).await.unwrap();
+        store.evict(&c).await.unwrap();
+        assert!(!path(&root, &c).exists());
+        assert_eq!(store.local.lock().await.total, 3);
+        store.put(&c, b"ccc").await.unwrap();
         let big = content_hash(b"oversize");
         store.put(&big, b"oversize").await.unwrap();
         assert!(!path(&root, &big).exists());
@@ -498,6 +521,10 @@ mod tests {
         assert!(root.join("tmp/inflight").exists());
         assert!(bypass.local.lock().await.store.is_none());
         let hash = content_hash(b"hello");
+        assert!(
+            bypass.evict(&hash).await.is_err(),
+            "a bypassed cache cannot vouch for what is on disk"
+        );
         bypass.put(&hash, b"hello").await.unwrap();
         assert!(!path(&root, &hash).exists());
         std::fs::rename(root.join("objects"), root.join("moved")).unwrap();

@@ -697,7 +697,7 @@ async fn sweep_strays(
                 match open {
                     Ok(Some(_)) => {}
                     Ok(None) => match store.backend().delete(&entry.key).await {
-                        Ok(()) => report.strays_deleted += 1,
+                        Ok(_) => report.strays_deleted += 1,
                         Err(error) => report
                             .errors
                             .push(format!("deleting staging {upload_id}: {error}")),

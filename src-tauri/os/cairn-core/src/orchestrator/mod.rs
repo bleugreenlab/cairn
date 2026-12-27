@@ -3193,6 +3193,7 @@ impl Orchestrator {
             }
         }
         crate::buckets::gc::spawn(self);
+        self.spawn_attachment_maintenance();
         use cairn_db::storage::retention::{evictor_enabled, EVICTOR_ENV};
         let setting = std::env::var(EVICTOR_ENV).ok();
         if !evictor_enabled(setting.as_deref()) {
@@ -3214,6 +3215,51 @@ impl Orchestrator {
             loop {
                 interval.tick().await;
                 orch.run_retention_maintenance(&mut state).await;
+            }
+        });
+    }
+
+    fn spawn_attachment_maintenance(&self) {
+        use cairn_core_base::attachment_objects::{
+            run_maintenance, DrainBudget, MaintenanceCursor, DRAIN_ENV, MAINTENANCE_INTERVAL,
+        };
+        let Some(store) = self.db.local.attachment_store().cloned() else {
+            return;
+        };
+        let setting = std::env::var(DRAIN_ENV).ok();
+        let drain = cairn_core_base::archival::switch_enabled(setting.as_deref());
+        if drain {
+            log::info!("attachment drain: on ({DRAIN_ENV}={setting:?})");
+        } else {
+            log::warn!(
+                "attachment drain: off ({DRAIN_ENV}={setting:?}); inline attachments stay in the \
+                 database, and recorded deletions still run"
+            );
+        }
+        let db = self.db.local.clone();
+        let gate = self.quiesce.clone();
+        cairn_common::task::spawn(async move {
+            let mut cursor = MaintenanceCursor::default();
+            loop {
+                tokio::time::sleep(MAINTENANCE_INTERVAL).await;
+                let Some(pass) = gate.admit() else {
+                    continue;
+                };
+                let report = run_maintenance(
+                    &db,
+                    store.as_ref(),
+                    &mut cursor,
+                    DrainBudget::PRODUCTION,
+                    drain,
+                    chrono::Utc::now().timestamp(),
+                )
+                .await;
+                drop(pass);
+                if report.needs_attention() {
+                    log::warn!("attachment maintenance: {report}");
+                } else if !report.is_quiet() {
+                    log::info!("attachment maintenance: {report}");
+                }
             }
         });
     }

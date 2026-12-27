@@ -90,6 +90,15 @@ pub(crate) async fn bucket_backend(
     coalesced_backend(db, settings, cause, CoalescedS3Purpose::Bucket).await
 }
 
+#[doc(hidden)]
+pub async fn attachment_backend(
+    db: Arc<LocalDb>,
+    settings: &StorageSettings,
+    cause: StorageCause,
+) -> Result<Option<(S3Backend, Arc<CoalescedS3Signer>)>, String> {
+    coalesced_backend(db, settings, cause, CoalescedS3Purpose::Attachment).await
+}
+
 async fn coalesced_backend(
     db: Arc<LocalDb>,
     settings: &StorageSettings,

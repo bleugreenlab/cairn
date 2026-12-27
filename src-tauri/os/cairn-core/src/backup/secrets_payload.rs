@@ -394,14 +394,17 @@ mod tests {
             Ok(())
         }
 
-        async fn delete(&self, key: &str) -> Result<(), StorageError> {
+        async fn delete(
+            &self,
+            key: &str,
+        ) -> Result<cairn_storage::backend::Deletion, StorageError> {
             let mut state = self.0.lock().unwrap();
             state.mutations.push(format!("delete {key}"));
             if state.fail_delete {
                 return Err(StorageError::Offline);
             }
             state.objects.remove(key);
-            Ok(())
+            Ok(Default::default())
         }
 
         async fn get_bytes(&self, _: &str) -> Result<Option<Bytes>, StorageError> {

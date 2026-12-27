@@ -544,6 +544,8 @@ pub enum StorageUsePurpose {
     ArchiveDrain,
     BucketRead,
     BucketWrite,
+    AttachmentRead,
+    AttachmentWrite,
     BackupPass,
     Catalog,
     Check,
@@ -560,6 +562,8 @@ impl StorageUsePurpose {
             Self::ArchiveDrain => "archive_drain",
             Self::BucketRead => "bucket_read",
             Self::BucketWrite => "bucket_write",
+            Self::AttachmentRead => "attachment_read",
+            Self::AttachmentWrite => "attachment_write",
             Self::BackupPass => "backup_pass",
             Self::Catalog => "catalog",
             Self::Check => "check",
@@ -577,6 +581,8 @@ impl StorageUsePurpose {
                 | Self::ArchiveDrain
                 | Self::BucketRead
                 | Self::BucketWrite
+                | Self::AttachmentRead
+                | Self::AttachmentWrite
                 | Self::BackupPass
                 | Self::Catalog
         )

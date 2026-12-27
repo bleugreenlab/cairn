@@ -152,6 +152,11 @@ pub struct ListPage {
     pub next_token: Option<ContinuationToken>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Deletion {
+    pub version_retained: bool,
+}
+
 #[async_trait]
 pub trait BlobBackend: Send + Sync {
     async fn head(&self, key: &str) -> Result<Option<BlobMeta>, StorageError>;
@@ -177,7 +182,7 @@ pub trait BlobBackend: Send + Sync {
         stream: ByteStream,
         length: Option<u64>,
     ) -> Result<(), StorageError>;
-    async fn delete(&self, key: &str) -> Result<(), StorageError>;
+    async fn delete(&self, key: &str) -> Result<Deletion, StorageError>;
     // WHY: An error can leave some keys deleted. Callers retain every claim
     // until success; deleting a missing key on retry must succeed.
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {

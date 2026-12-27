@@ -37,10 +37,10 @@ pub fn file_store(root: std::path::PathBuf) -> BucketBlobStore {
     )
 }
 
-pub async fn s3_store(db: &Arc<LocalDb>, endpoint: &url::Url) -> BucketBlobStore {
+pub fn s3_settings(endpoint: &url::Url) -> StorageSettings {
     crate::config::secrets::mock_keychain::install();
     crate::security::secret_store::open_for_test();
-    let settings = StorageSettings {
+    StorageSettings {
         backend: StorageBackendSettings::S3 {
             location: S3Location {
                 endpoint: endpoint.as_str().trim_end_matches('/').to_string(),
@@ -56,7 +56,11 @@ pub async fn s3_store(db: &Arc<LocalDb>, endpoint: &url::Url) -> BucketBlobStore
             local_cache_max_bytes: 0,
         },
         ..Default::default()
-    };
+    }
+}
+
+pub async fn s3_store(db: &Arc<LocalDb>, endpoint: &url::Url) -> BucketBlobStore {
+    let settings = s3_settings(endpoint);
     let mut store = super::install_store(db, std::path::Path::new(""), &Ok(settings))
         .await
         .expect("an S3 bucket store over the mock");

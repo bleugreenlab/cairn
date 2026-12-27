@@ -21,6 +21,8 @@ pub const LEGACY_TERMINAL_OUTPUT_DIR: &str = "terminal-output";
 
 pub const BLOB_CACHE_DIR: &str = "blob-cache";
 
+pub const ATTACHMENT_CACHE_DIR: &str = "attachment-cache";
+
 pub const BUCKET_BLOBS_DIR: &str = "bucket-blobs";
 
 pub const HOST_MOVE_DIR: &str = ".host-move";
@@ -422,6 +424,16 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         Budget {
             enforcer: "TieredContentStore's LRU under storage.backend.localCacheMaxBytes \
                        (default 1 GiB, at most 1 TiB); disposable, refetched from the remote",
+        },
+    ),
+    dir(
+        ATTACHMENT_CACHE_DIR,
+        "cairn-core-base attachment_objects: the read cache for attachments held in S3",
+        "storage",
+        Budget {
+            enforcer: "TieredContentStore's LRU under the smaller of \
+                       storage.backend.localCacheMaxBytes and 256 MiB; disposable, refetched \
+                       from the remote",
         },
     ),
     dir(

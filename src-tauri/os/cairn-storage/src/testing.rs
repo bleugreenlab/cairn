@@ -15,8 +15,8 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 
 use crate::backend::{
-    blob_hash, BlobBackend, BlobMeta, ByteRange, ByteStream, ContinuationToken, ListEntry,
-    ListPage, StorageError, StorageOperation,
+    blob_hash, BlobBackend, BlobMeta, ByteRange, ByteStream, ContinuationToken, Deletion,
+    ListEntry, ListPage, StorageError, StorageOperation,
 };
 use crate::s3::{S3Backend, S3Options};
 use crate::signing::StaticCredentialsSigner;
@@ -193,11 +193,11 @@ impl BlobBackend for MemoryBackend {
         self.store(key, body.freeze())
     }
 
-    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+    async fn delete(&self, key: &str) -> Result<Deletion, StorageError> {
         self.deletes.fetch_add(1, Ordering::SeqCst);
         self.fault(StorageOperation::Delete)?;
         self.objects.lock().unwrap().remove(key);
-        Ok(())
+        Ok(Deletion::default())
     }
 
     async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError> {
@@ -290,6 +290,8 @@ pub struct Faults {
     pub fail_get_containing: Option<String>,
     pub copy_error_body: bool,
     pub copy_part_error_body: bool,
+    pub refuse_delete: bool,
+    pub versioned: bool,
 }
 
 #[derive(Default)]
@@ -837,8 +839,17 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
             respond(StatusCode::NO_CONTENT, &[], Body::empty())
         }
         Op::Delete => {
+            if inner.faults.refuse_delete {
+                return error(StatusCode::BAD_REQUEST, "InvalidRequest");
+            }
             inner.objects.remove(&key);
-            respond(StatusCode::NO_CONTENT, &[], Body::empty())
+            let marker = [("x-amz-delete-marker", "true".to_string())];
+            let headers = if inner.faults.versioned {
+                &marker[..]
+            } else {
+                &[]
+            };
+            respond(StatusCode::NO_CONTENT, headers, Body::empty())
         }
         Op::List => {
             let prefix = query.get("prefix").cloned().unwrap_or_default();

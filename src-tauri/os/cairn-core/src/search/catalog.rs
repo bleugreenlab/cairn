@@ -472,7 +472,8 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         Reason::Derived,
         &[
             t("archival_blobs", "One row per archived history segment blob, keyed by the sha-256 of its bytes and holding them zstd-compressed; archive offload reads and deletes these rows once their bytes move into packs, and nothing writes it any more.").time(TimeUnit::Unwritten),
-            t("cas_cache", "One row per content-store object cached locally, keyed by its sha-256 hash, holding the object bytes and when they were fetched; written by the content store when an object is cached and deleted when it is evicted.").secs(),
+            t("attachment_objects", "One row per attachment content hash and object-store location that may hold its bytes, with whether it is uploading, present or deleting, any failed deletion attempts and when it was first seen unreferenced; written by cairn-core-base attachment_objects.rs as attachment bytes move to S3 or are deleted from it.").secs(),
+            t("cas_cache", "One row per attachment or image stored in the database, keyed by its sha-256 hash, holding the bytes and when they were stored; written on upload and deleted on removal, by orphan eviction, or once S3 verifiably holds the bytes.").secs(),
             t("checkpoint_command_cache", "One row per job's cached checkpoint command result (command, normalized form, exit code, commit, dirty flag and the time it ran); replaced by the execution cache each time the checkpoint command runs.").secs(),
             t("ci_logs_cache", "One row per cached GitHub Actions job log, keyed by run and job name; nothing writes it any more.").time(TimeUnit::Unwritten),
             t("codemap_cache", "One row per project and base commit holding its computed code map (file and edge counts and JSON) and when it was computed or invalidated; written by the code map module when a map is stored or a project is invalidated.").secs(),

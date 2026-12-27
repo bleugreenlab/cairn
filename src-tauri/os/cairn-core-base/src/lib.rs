@@ -1,6 +1,7 @@
 pub mod account;
 pub mod api;
 pub mod archival;
+pub mod attachment_objects;
 pub mod attachments;
 pub mod browser_network;
 pub mod browsers;

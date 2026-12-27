@@ -45,6 +45,31 @@ pub trait ContentStore: Send + Sync {
     async fn get(&self, hash: &str) -> Result<Option<Vec<u8>>, ContentStoreError>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AttachmentStoreError {
+    #[error("{0}")]
+    Backend(String),
+    #[error("{0}")]
+    Object(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentDeletion {
+    pub version_retained: bool,
+}
+
+// WHY: callers hold `lock` across every other call for a hash, so a cache fill, an
+// upload and a deletion of the same bytes never interleave.
+#[async_trait]
+pub trait AttachmentStore: Send + Sync {
+    fn location(&self) -> &str;
+    async fn lock(&self, hash: &str) -> tokio::sync::OwnedMutexGuard<()>;
+    async fn get(&self, hash: &str) -> Result<Option<Vec<u8>>, ContentStoreError>;
+    async fn put_verified(&self, hash: &str, bytes: Vec<u8>) -> Result<(), AttachmentStoreError>;
+    async fn delete(&self, hash: &str) -> Result<AttachmentDeletion, AttachmentStoreError>;
+    async fn finish_journal(&self);
+}
+
 const INLINE_REFERENCE_PROBES: &[(&str, &str)] = &[
     (
         "attachments.content_hash",
@@ -168,6 +193,7 @@ mod tests {
         let db = crate::storage::migrated_test_db("cas-inventory.db").await;
         const NOT_INLINE_REFERENCES: &[&str] = &[
             "archival_blobs.hash",
+            "attachment_objects.hash",
             "bucket_blobs.sha256",
             "bucket_objects.sha256",
             "bucket_projection_pins.sha256",
@@ -221,6 +247,7 @@ mod tests {
             "node_scratch_blob_refs.sha256",
             "node_scratches.manifest_blob_sha256",
             "node_scratches.manifest_digest",
+            "project_config_boot_observations.config_digest",
             "queue_comparisons.archive_hash",
             "queue_comparisons.text_hash_a",
             "queue_comparisons.text_hash_b",

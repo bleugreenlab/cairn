@@ -1,3 +1,7 @@
+use crate::attachment_objects::{
+    intend_deletion, pending_locations, present_locations, restart_orphan_grace, settle_deletion,
+    RemoteRemoval, RemoteRemovalState,
+};
 use crate::storage::content_store::{
     content_hash, delete_inline_content, get_inline_content, has_live_content_reference,
     put_inline_content,
@@ -206,6 +210,20 @@ pub enum AttachmentError {
     SharedContent { uri: String, others: Vec<String> },
     #[error("attachment {hash} failed its content hash integrity check")]
     Corrupt { hash: String },
+    #[error(
+        "attachment {hash} is stored in {location}, which could not be read: {message}. The \
+         attachment is not lost; read it again once that storage is reachable"
+    )]
+    Unavailable {
+        hash: String,
+        location: String,
+        message: String,
+    },
+    #[error(
+        "attachment {hash} is stored in {location}, which is not the storage backend in use; set \
+         storage.backend back to it to read the attachment"
+    )]
+    HeldElsewhere { hash: String, location: String },
     #[error("content store {operation} failed: {message}")]
     Store {
         operation: &'static str,
@@ -437,6 +455,11 @@ async fn scope_key_of(
     })
 }
 
+fn store_location(db: &LocalDb) -> Option<String> {
+    db.attachment_store()
+        .map(|store| store.location().to_owned())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn mint_reference(
     db: &LocalDb,
@@ -462,8 +485,10 @@ async fn mint_reference(
     let byte_size = bytes.len() as i64;
     let bytes: std::sync::Arc<[u8]> = bytes.into();
     let provenance = provenance.clone();
+    let store_location = store_location(db);
 
     db.exclusive(move |conn| {
+        let store_location = store_location.clone();
         let project_id = project_id.clone();
         let scope_key = scope_key.clone();
         let thread_id = thread_id.clone();
@@ -474,7 +499,14 @@ async fn mint_reference(
         let provenance = provenance.clone();
         let bytes = bytes.clone();
         Box::pin(async move {
-            put_inline_content(conn, &hash, &bytes).await?;
+            let offloaded = match &store_location {
+                Some(location) => present_locations(conn, &hash).await?.contains(location),
+                None => false,
+            };
+            if !offloaded {
+                put_inline_content(conn, &hash, &bytes).await?;
+            }
+            restart_orphan_grace(conn, &hash).await?;
             let mut rows = conn
                 .query(
                     "SELECT COALESCE(MAX(ordinal), 0) FROM attachments
@@ -736,12 +768,19 @@ pub struct FetchedAttachment {
     pub row: Option<AttachmentRow>,
 }
 
-pub async fn fetch_attachment(
+struct Located {
+    row: Option<AttachmentRow>,
+    hash: String,
+    inline: Option<Vec<u8>>,
+    remote: Vec<String>,
+}
+
+async fn locate(
     db: &LocalDb,
     project_id: &str,
     project_key: &str,
     reference: &AttachmentRef,
-) -> Result<FetchedAttachment, AttachmentError> {
+) -> Result<Located, AttachmentError> {
     let scope_key = match reference {
         AttachmentRef::Hash(_) => None,
         AttachmentRef::Scoped { scope, ordinal } => Some(
@@ -753,47 +792,101 @@ pub async fn fetch_attachment(
     let project = project_id.to_owned();
     let key = project_key.to_owned();
     let reference = reference.clone();
-    let (row, hash, bytes) = db
-        .read(move |conn| {
-            Box::pin(async move {
-                let (row, hash) = match reference {
-                    AttachmentRef::Hash(hash) => {
-                        if let Some(removal) = removal_of_hash(conn, &hash).await? {
-                            let uri =
-                                build_project_attachment_uri(&key, &AttachmentRef::Hash(hash));
-                            return Ok(Err(removal.refusal(uri)));
-                        }
-                        (None, hash)
+    db.read(move |conn| {
+        Box::pin(async move {
+            let (row, hash) = match reference {
+                AttachmentRef::Hash(hash) => {
+                    if let Some(removal) = removal_of_hash(conn, &hash).await? {
+                        let uri = build_project_attachment_uri(&key, &AttachmentRef::Hash(hash));
+                        return Ok(Err(removal.refusal(uri)));
                     }
-                    AttachmentRef::Scoped { scope, ordinal } => {
-                        let (scope_name, scope_key) = scope_key.expect("scoped attachment key");
-                        let Some(row) =
-                            attachment_row(conn, &project, &scope, scope_name, &scope_key, ordinal)
-                                .await?
-                        else {
-                            return Ok(Err(unregistered_attachment(&key, &scope, ordinal)));
-                        };
-                        if let Some(removal) = &row.removal {
-                            return Ok(Err(removal.refusal(row.canonical_uri(&key))));
-                        }
-                        if row.retired_at.is_some() {
-                            return Ok(Err(AttachmentError::Retired {
-                                uri: row.attachment_uri(&key),
-                            }));
-                        }
-                        let hash = row.content_hash.clone();
-                        (Some(row), hash)
+                    (None, hash)
+                }
+                AttachmentRef::Scoped { scope, ordinal } => {
+                    let (scope_name, scope_key) = scope_key.expect("scoped attachment key");
+                    let Some(row) =
+                        attachment_row(conn, &project, &scope, scope_name, &scope_key, ordinal)
+                            .await?
+                    else {
+                        return Ok(Err(unregistered_attachment(&key, &scope, ordinal)));
+                    };
+                    if let Some(removal) = &row.removal {
+                        return Ok(Err(removal.refusal(row.canonical_uri(&key))));
                     }
-                };
-                let bytes = get_inline_content(conn, &hash).await?;
-                Ok(Ok((row, hash, bytes)))
-            })
+                    if row.retired_at.is_some() {
+                        return Ok(Err(AttachmentError::Retired {
+                            uri: row.attachment_uri(&key),
+                        }));
+                    }
+                    let hash = row.content_hash.clone();
+                    (Some(row), hash)
+                }
+            };
+            let inline = get_inline_content(conn, &hash).await?;
+            let remote = match inline {
+                Some(_) => Vec::new(),
+                None => present_locations(conn, &hash).await?,
+            };
+            Ok(Ok(Located {
+                row,
+                hash,
+                inline,
+                remote,
+            }))
         })
-        .await
-        .map_err(|error| AttachmentError::Store {
-            operation: "read",
-            message: error.to_string(),
-        })??;
+    })
+    .await
+    .map_err(|error| AttachmentError::Store {
+        operation: "read",
+        message: error.to_string(),
+    })?
+}
+
+async fn located_bytes(
+    db: &LocalDb,
+    located: &mut Located,
+) -> Result<Option<Vec<u8>>, AttachmentError> {
+    if let Some(bytes) = located.inline.take() {
+        return Ok(Some(bytes));
+    }
+    let hash = &located.hash;
+    match db.attachment_store() {
+        Some(store) if located.remote.iter().any(|at| at == store.location()) => {
+            let _guard = store.lock(hash).await;
+            store
+                .get(hash)
+                .await
+                .map_err(|error| AttachmentError::Unavailable {
+                    hash: hash.clone(),
+                    location: store.location().to_owned(),
+                    message: error.to_string(),
+                })
+        }
+        _ => match located.remote.first() {
+            Some(location) => Err(AttachmentError::HeldElsewhere {
+                hash: hash.clone(),
+                location: location.clone(),
+            }),
+            None => Ok(None),
+        },
+    }
+}
+
+pub async fn fetch_attachment(
+    db: &LocalDb,
+    project_id: &str,
+    project_key: &str,
+    reference: &AttachmentRef,
+) -> Result<FetchedAttachment, AttachmentError> {
+    let mut located = locate(db, project_id, project_key, reference).await?;
+    let mut bytes = located_bytes(db, &mut located).await?;
+    if bytes.is_none() && !located.remote.is_empty() {
+        // WHY: a removal can finish between the row read and the fetch; reading the
+        // row again answers with its tombstone instead of a missing object.
+        located = locate(db, project_id, project_key, reference).await?;
+        bytes = located_bytes(db, &mut located).await?;
+    }
+    let Located { row, hash, .. } = located;
     let bytes = checked_bytes(&hash, bytes)?;
     let file_name = row
         .as_ref()
@@ -1045,13 +1138,19 @@ pub struct RemovalOutcome {
     pub tombstoned: Vec<String>,
     pub already_removed: bool,
     pub bytes_deleted: bool,
+    pub inline_deleted: bool,
+    pub remote: Vec<RemoteRemoval>,
     pub unreached: Vec<String>,
 }
 
 impl RemovalOutcome {
     pub fn summary(&self) -> String {
         if self.already_removed {
-            return format!("{} was already removed; nothing changed.", self.uri);
+            let mut out = format!("{} was already removed; nothing changed.", self.uri);
+            for remote in &self.remote {
+                out.push_str(&format!(" {remote}"));
+            }
+            return out;
         }
         let mut out = format!("Removed {}.", self.uri);
         if self.tombstoned.len() > 1 {
@@ -1060,11 +1159,14 @@ impl RemovalOutcome {
                 self.tombstoned[1..].join(", ")
             ));
         }
-        out.push_str(if self.bytes_deleted {
-            " Its stored bytes were deleted from this machine."
-        } else {
-            " No stored bytes were deleted from this machine."
-        });
+        if self.inline_deleted {
+            out.push_str(" Its stored bytes were deleted from this machine.");
+        } else if self.remote.is_empty() {
+            out.push_str(" No stored bytes were deleted from this machine.");
+        }
+        for remote in &self.remote {
+            out.push_str(&format!(" {remote}"));
+        }
         out.push_str(" The removed attachment addresses now answer with the tombstone.");
         if !self.unreached.is_empty() {
             out.push_str("\n\nThis removal could not reach:\n");
@@ -1083,6 +1185,9 @@ pub const REMOVAL_LIMITS: &[&str] = &[
     "project exports already written out",
     "freed database pages, until the database is compacted",
 ];
+
+const REMOTE_REMOVAL_LIMIT: &str =
+    "copies the storage bucket keeps by its own versioning, object lock, replication or backup";
 
 #[derive(Debug, Clone)]
 pub struct RemovalPreflight {
@@ -1190,86 +1295,154 @@ pub async fn remove_attachment(
     let project_key = project_key.to_owned();
     let scope = scope.clone();
     let request = request.clone();
-    db.exclusive(move |conn| {
-        let (project_id, project_key, scope, scope_key, request) = (
-            project_id.clone(),
-            project_key.clone(),
-            scope.clone(),
-            scope_key.clone(),
-            request.clone(),
-        );
-        Box::pin(async move {
-            let RemovalPreflight {
-                row,
-                uri,
-                others,
-                retired,
-            } = match inspect_removal(
-                conn,
-                &project_id,
-                &project_key,
-                &scope,
-                scope_name,
-                &scope_key,
-                ordinal,
-                request.include_shared,
-            )
-            .await?
-            {
-                Ok(preflight) => preflight,
-                Err(error) => return Ok(Err(error)),
-            };
-            if row.removal.is_some() {
-                return Ok(Ok(RemovalOutcome {
-                    uri: uri.clone(),
-                    tombstoned: vec![uri],
-                    already_removed: true,
-                    bytes_deleted: false,
-                    unreached: Vec::new(),
-                }));
-            }
-            let hash = row.content_hash;
-            conn.execute(
-                "UPDATE attachments
+    let current = store_location(db);
+    let (hash, mut outcome) = db
+        .exclusive(move |conn| {
+            let current = current.clone();
+            let (project_id, project_key, scope, scope_key, request) = (
+                project_id.clone(),
+                project_key.clone(),
+                scope.clone(),
+                scope_key.clone(),
+                request.clone(),
+            );
+            Box::pin(async move {
+                let RemovalPreflight {
+                    row,
+                    uri,
+                    others,
+                    retired,
+                } = match inspect_removal(
+                    conn,
+                    &project_id,
+                    &project_key,
+                    &scope,
+                    scope_name,
+                    &scope_key,
+                    ordinal,
+                    request.include_shared,
+                )
+                .await?
+                {
+                    Ok(preflight) => preflight,
+                    Err(error) => return Ok(Err(error)),
+                };
+                let hash = row.content_hash;
+                let unsettled = |locations: Vec<String>| -> Vec<RemoteRemoval> {
+                    locations
+                        .into_iter()
+                        .map(|location| RemoteRemoval {
+                            state: if current.as_ref() == Some(&location) {
+                                RemoteRemovalState::Pending("it has not been attempted yet".into())
+                            } else {
+                                RemoteRemovalState::NotConfigured
+                            },
+                            location,
+                        })
+                        .collect()
+                };
+                if row.removal.is_some() {
+                    let remote = unsettled(pending_locations(conn, &hash).await?);
+                    return Ok(Ok((
+                        hash,
+                        RemovalOutcome {
+                            uri: uri.clone(),
+                            tombstoned: vec![uri],
+                            already_removed: true,
+                            bytes_deleted: false,
+                            inline_deleted: false,
+                            remote,
+                            unreached: Vec::new(),
+                        },
+                    )));
+                }
+                conn.execute(
+                    "UPDATE attachments
                  SET removed_at = unixepoch(), removed_by = ?2, removal_reason = ?3,
                      removal_decision_id = ?4, retired_at = COALESCE(retired_at, unixepoch())
                  WHERE content_hash = ?1 AND removed_at IS NULL",
-                cairn_db::turso::params![
-                    hash.clone(),
-                    request.removed_by,
-                    request.reason.trim().to_string(),
-                    request.decision_id,
-                ],
-            )
-            .await?;
-            let still_referenced = has_live_content_reference(conn, &hash).await?;
-            let bytes_deleted = !still_referenced && delete_inline_content(conn, &hash).await?;
-            let mut unreached: Vec<_> = REMOVAL_LIMITS
-                .iter()
-                .map(|limit| limit.to_string())
-                .collect();
-            if still_referenced {
-                unreached
-                    .push("bytes retained for an independent legacy image reference".to_string());
-            }
-            let mut tombstoned = vec![uri.clone()];
-            tombstoned.extend(others);
-            tombstoned.extend(retired);
-            Ok(Ok(RemovalOutcome {
-                uri,
-                tombstoned,
-                already_removed: false,
-                bytes_deleted,
-                unreached,
-            }))
+                    cairn_db::turso::params![
+                        hash.clone(),
+                        request.removed_by,
+                        request.reason.trim().to_string(),
+                        request.decision_id,
+                    ],
+                )
+                .await?;
+                let still_referenced = has_live_content_reference(conn, &hash).await?;
+                let inline_deleted =
+                    !still_referenced && delete_inline_content(conn, &hash).await?;
+                let remote = if still_referenced {
+                    Vec::new()
+                } else {
+                    unsettled(intend_deletion(conn, &hash, current.as_deref()).await?)
+                };
+                let mut unreached: Vec<_> = REMOVAL_LIMITS
+                    .iter()
+                    .map(|limit| limit.to_string())
+                    .collect();
+                if still_referenced {
+                    unreached.push(
+                        "bytes retained for an independent legacy image reference".to_string(),
+                    );
+                }
+                if !remote.is_empty() {
+                    unreached.push(REMOTE_REMOVAL_LIMIT.to_string());
+                }
+                let mut tombstoned = vec![uri.clone()];
+                tombstoned.extend(others);
+                tombstoned.extend(retired);
+                Ok(Ok((
+                    hash,
+                    RemovalOutcome {
+                        uri,
+                        tombstoned,
+                        already_removed: false,
+                        bytes_deleted: false,
+                        inline_deleted,
+                        remote,
+                        unreached,
+                    },
+                )))
+            })
         })
-    })
-    .await
-    .map_err(|error| AttachmentError::Reference {
-        operation: "remove",
-        message: error.to_string(),
-    })?
+        .await
+        .map_err(|error| AttachmentError::Reference {
+            operation: "remove",
+            message: error.to_string(),
+        })??;
+
+    // WHY: the tombstones and the intent are committed, so whatever the backend
+    // answers from here is reported, never turned into a failed removal.
+    if let Some(store) = db.attachment_store() {
+        for remote in &mut outcome.remote {
+            if remote.location == store.location() {
+                remote.state = tokio::time::timeout(
+                    REMOVAL_WAIT,
+                    settle_deletion(db, store.as_ref(), &hash, chrono::Utc::now().timestamp()),
+                )
+                .await
+                .map_or_else(
+                    |_| {
+                        RemoteRemovalState::Pending(format!(
+                            "no answer within {} s",
+                            REMOVAL_WAIT.as_secs()
+                        ))
+                    },
+                    |settlement| settlement.state,
+                );
+            }
+        }
+    }
+    if !outcome.already_removed {
+        let deleted = |remote: &RemoteRemoval| remote.state == RemoteRemovalState::Deleted;
+        outcome.bytes_deleted = outcome.remote.iter().all(deleted)
+            && (outcome.inline_deleted || !outcome.remote.is_empty());
+    }
+    Ok(outcome)
 }
+
+const REMOVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 #[cfg(test)]
 mod tests {
