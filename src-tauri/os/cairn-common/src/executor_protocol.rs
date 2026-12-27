@@ -12249,6 +12249,11 @@ pub struct LearnedResourceEstimate {
 /// quiescence it used to grant. It says so with the existing occupancy rules,
 /// survivor evidence and unadopted counts. An older executor sends the same
 /// messages and can only miss such a process, as it already does.
+///
+/// An executor keeps a job home whose uncommitted work refused an alignment in
+/// its existing `Quarantined` lifecycle, says so in the existing diagnostic, and
+/// reports a held Git lock with the existing `contended` flag. The runner reads
+/// each as it did before; an older executor still deletes such a home.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]
