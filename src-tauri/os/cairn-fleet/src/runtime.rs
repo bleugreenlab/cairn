@@ -45,6 +45,8 @@ pub struct FleetRuntime<H = ()> {
     home_grant_observers: Arc<Mutex<Vec<HomeGrantObserver>>>,
     enrollment_gate_changed: Arc<tokio::sync::Notify>,
     enrollment_admission: ExecutorEnrollmentAdmission,
+    announced_addresses: AnnouncedAddresses,
+    remote_client_checks: Arc<tokio::sync::Mutex<()>>,
     pub executor_listener: Arc<ExecutorListenerPublication>,
     pub(crate) operator_adoptions: Arc<Mutex<crate::operator_adoptions::OperatorAdoptions>>,
     request_publication: Arc<Mutex<HashMap<String, ObservedPublication>>>,
@@ -186,6 +188,8 @@ impl<H> Default for FleetRuntime<H> {
             home_grant_observers: Default::default(),
             enrollment_gate_changed: Default::default(),
             enrollment_admission: Default::default(),
+            announced_addresses: Default::default(),
+            remote_client_checks: Default::default(),
             executor_listener: Default::default(),
             enrolled_remotes: Default::default(),
             connections: Default::default(),
@@ -849,6 +853,53 @@ impl<H> FleetRuntime<H> {
 
     pub async fn runner_stopped(&self) {
         self.runner_stop.stopped().await;
+    }
+}
+
+type AnnouncedAddresses = Arc<Mutex<BTreeMap<uuid::Uuid, (String, std::net::IpAddr)>>>;
+
+pub struct AnnouncedExecutorAddress {
+    id: uuid::Uuid,
+    announced: AnnouncedAddresses,
+}
+
+impl Drop for AnnouncedExecutorAddress {
+    fn drop(&mut self) {
+        self.announced.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl<H> FleetRuntime<H> {
+    pub fn announce_executor_address(
+        &self,
+        executor_id: &str,
+        address: std::net::IpAddr,
+    ) -> AnnouncedExecutorAddress {
+        let id = uuid::Uuid::new_v4();
+        self.announced_addresses
+            .lock()
+            .unwrap()
+            .insert(id, (executor_id.to_owned(), address));
+        AnnouncedExecutorAddress {
+            id,
+            announced: self.announced_addresses.clone(),
+        }
+    }
+
+    pub fn announced_executor_addresses(&self) -> Vec<(String, std::net::IpAddr)> {
+        self.announced_addresses
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    // WHY: a check of a remote GUI client reads the known executor hosts and then writes the
+    // client's enrollment. Holding this across both, and announcing an executor before its sweep
+    // takes it, means the sweep sees the enrollment or the check sees the executor.
+    pub async fn remote_client_check_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.remote_client_checks.clone().lock_owned().await
     }
 }
 

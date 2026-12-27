@@ -49,6 +49,7 @@ pub mod link_transport;
 pub mod lock_proof;
 pub mod logging;
 pub mod mac_key;
+pub mod machine;
 pub mod maintenance;
 pub mod mcp_readiness;
 pub mod memory;

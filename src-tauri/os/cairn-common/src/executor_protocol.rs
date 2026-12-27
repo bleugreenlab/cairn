@@ -12221,6 +12221,11 @@ pub struct LearnedResourceEstimate {
 /// defaulted capability field. No placement or admission decision reads it. An
 /// older executor omits it and the runner shows that no profile was reported.
 ///
+/// When an executor attaches, the runner compares the executor's name and link
+/// address, which it already held, with its enrolled remote GUI devices. No
+/// message, field or reply to the executor changes, so a runner talking to an
+/// older executor gets nothing wrong.
+///
 /// The runner refuses a requested check at admission when its branch has moved
 /// past the commit it captured. The refusal comes before the check can be
 /// offered, so no executor hears of it, and every check that is admitted sends

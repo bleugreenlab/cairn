@@ -7,8 +7,8 @@ use base64::Engine;
 use bytes::Bytes;
 use cairn_common::pinned_tls::{self, Pins};
 use cairn_common::remote_gui::{
-    signed_message, Manifest, AUTHORIZATION_SCHEME, EXPORTER_LABEL, NONCE_HEADER, RESUME_HEADER,
-    SIGNATURE_HEADER,
+    signed_message, HostReport, Manifest, Refusal, RefusalBody, AUTHORIZATION_SCHEME,
+    EXPORTER_LABEL, NONCE_HEADER, RESUME_HEADER, SIGNATURE_HEADER,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -119,6 +119,23 @@ fn classify(status: StatusCode) -> Result<(), Error> {
         401 | 403 => Err(Error::Revoked),
         other => Err(Error::Http(other)),
     }
+}
+
+fn stated_refusal(body: &[u8]) -> Option<Error> {
+    let RefusalBody { reason } = serde_json::from_slice(body).ok()?;
+    Some(match reason {
+        Refusal::Expired => Error::Expired,
+        Refusal::Revoked => Error::Revoked,
+        Refusal::MissingHostFacts => Error::MissingHostFacts,
+        Refusal::ExecutorHost => Error::ExecutorHost,
+        Refusal::WrongMachine => Error::WrongMachine,
+    })
+}
+
+fn refusal(status: StatusCode, body: &[u8]) -> Error {
+    stated_refusal(body)
+        .or_else(|| classify(status).err())
+        .unwrap_or(Error::Http(status.as_u16()))
 }
 
 fn is_token(value: &str) -> bool {
@@ -381,6 +398,7 @@ impl GuiClient {
         material: KeyMaterial,
         store: DeviceStore,
         grant: &str,
+        host: &HostReport,
     ) -> Result<Self, Error> {
         if !is_token(grant) {
             return Err(Error::Protocol("the enrollment grant is malformed".into()));
@@ -391,13 +409,14 @@ impl GuiClient {
         let body = serde_json::to_vec(&serde_json::json!({
             "publicKey": public_key,
             "assertedKeyBacking": backing.as_str(),
+            "host": host,
         }))
         .map_err(|error| Error::Protocol(error.to_string()))?;
         let reply = link
             .request(grant, &Spec::post(ENROLL, body), MAX_SMALL_BODY)
             .await?;
         if reply.status != StatusCode::OK {
-            return Err(Error::Http(reply.status.as_u16()));
+            return Err(stated_refusal(&reply.body).unwrap_or(Error::Http(reply.status.as_u16())));
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -483,18 +502,23 @@ impl GuiClient {
     // current credential while the pending one already works.
     async fn authed(&self, spec: &Spec) -> Result<(Response<Incoming>, Connection), Error> {
         let mut tried = Vec::new();
+        let mut refused = Error::Revoked;
         loop {
             let Some(credential) = self.untried(&tried).await else {
-                return Err(Error::Revoked);
+                return Err(refused);
             };
             let (response, connection) = self.link.exchange(&credential, spec).await?;
             if response.status() != StatusCode::UNAUTHORIZED {
                 return Ok((response, connection));
             }
-            tried.push(credential);
-            if self.untried(&tried).await.is_none() {
-                return Ok((response, connection));
+            let reply = self
+                .link
+                .collect(response, connection, MAX_SMALL_BODY)
+                .await?;
+            if matches!(refused, Error::Revoked) {
+                refused = refusal(reply.status, &reply.body);
             }
+            tried.push(credential);
         }
     }
 
@@ -541,9 +565,6 @@ impl GuiClient {
             .map_err(|error| Error::Protocol(error.to_string()))?;
         let spec = Spec::post(INVOKE, body).header("accept-encoding", "gzip");
         let reply = self.call(&spec, MAX_INVOKE_BODY).await?;
-        if reply.status == StatusCode::UNAUTHORIZED {
-            return Err(Error::Revoked);
-        }
         Ok(InvokeResponse {
             status: reply.status.as_u16(),
             content_type: text_header(&reply.headers, hyper::header::CONTENT_TYPE),
@@ -568,9 +589,10 @@ impl GuiClient {
             spec = spec.header(RESUME_HEADER, token);
         }
         let mut tried = Vec::new();
+        let mut refused = Error::Revoked;
         let mut response = loop {
             let Some(credential) = self.untried(&tried).await else {
-                return Err(Error::Revoked);
+                return Err(refused);
             };
             let mut connection = self.link.connect().await?;
             let nonce = self.link.challenge(&mut connection).await?;
@@ -580,6 +602,14 @@ impl GuiClient {
                 .await?;
             if response.status() != StatusCode::UNAUTHORIZED {
                 break response;
+            }
+            let status = response.status();
+            let body = self
+                .link
+                .read_body(response.into_body(), MAX_SMALL_BODY)
+                .await?;
+            if matches!(refused, Error::Revoked) {
+                refused = refusal(status, &body);
             }
             tried.push(credential);
         };
@@ -615,10 +645,7 @@ impl GuiClient {
         match reply.status.as_u16() {
             200 => {}
             409 => return Ok(Rotation::NotDue),
-            _ => {
-                classify(reply.status)?;
-                return Err(Error::Http(reply.status.as_u16()));
-            }
+            _ => return Err(refusal(reply.status, &reply.body)),
         }
         #[derive(Deserialize)]
         struct Staged {
@@ -672,7 +699,8 @@ impl GuiClient {
                     .request(&pending, &probe, MAX_MANIFEST_BODY)
                     .await?;
                 match probed.status.as_u16() {
-                    401 | 403 => Err(Error::Revoked),
+                    401 | 403 => Err(stated_refusal(&reply.body)
+                        .unwrap_or_else(|| refusal(probed.status, &probed.body))),
                     200..=299 | 304 | 404 => {
                         self.promote().await?;
                         Ok(Rotation::Recovered)

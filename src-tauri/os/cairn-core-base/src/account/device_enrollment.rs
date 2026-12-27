@@ -846,8 +846,9 @@ pub async fn revoke_with_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::executor_host::HostFacts;
+    use crate::account::executor_host::{ExecutorHostEvidence, ExecutorHosts, HostRefusal};
     use cairn_common::identity::KeyBacking;
+    use cairn_common::remote_gui::{HostReport, Refusal};
 
     async fn db() -> LocalDb {
         let dir = tempfile::tempdir().unwrap().keep();
@@ -881,8 +882,9 @@ mod tests {
         db.execute(
             "INSERT INTO executor_enrollment_grants
              (token_hash, device_kind, runner_device_id, expires_at, created_at,
-              enrolling_principal, remote_display_name, remote_key_fingerprint)
-             VALUES (?1, 'remote_client', ?2, ?3, ?4, 'human', 'tablet', ?5)",
+              enrolling_principal, remote_display_name, remote_key_fingerprint,
+              remote_host_identifiers)
+             VALUES (?1, 'remote_client', ?2, ?3, ?4, 'human', 'tablet', ?5, json_array('tablet'))",
             params![hash(grant), runner, now + 30, now, fingerprint],
         )
         .await
@@ -931,9 +933,15 @@ mod tests {
         .await
         .unwrap();
         let remote_client::StagedRotation::Replacement(replacement) =
-            remote_client::stage_rotation(&db, runner, &credential, &HostFacts::default())
-                .await
-                .unwrap()
+            remote_client::stage_rotation(
+                &db,
+                runner,
+                &credential,
+                None,
+                &ExecutorHosts::default(),
+            )
+            .await
+            .unwrap()
         else {
             panic!("a credential inside its rotation window stages a replacement");
         };
@@ -990,8 +998,8 @@ mod tests {
             db.execute(
                 "INSERT INTO executor_enrollment_grants
                  (token_hash, device_kind, runner_device_id, expires_at, created_at,
-                  enrolling_principal, remote_display_name)
-                 VALUES (?1, 'remote_client', ?2, ?3, ?4, 'owner', ?5)",
+                  enrolling_principal, remote_display_name, remote_host_identifiers)
+                 VALUES (?1, 'remote_client', ?2, ?3, ?4, 'owner', ?5, json_array('tablet'))",
                 params![hash(grant), runner, now + 60, now, name],
             )
             .await
@@ -1042,7 +1050,7 @@ mod tests {
             grant,
             key,
             KeyBacking::OsBacked,
-            &HostFacts::default(),
+            &ExecutorHosts::default(),
         )
         .await
         .ok()
@@ -1054,9 +1062,46 @@ mod tests {
         grant: &str,
         key: &[u8],
         asserted: KeyBacking,
-        executors: &HostFacts,
+        executors: &ExecutorHosts,
     ) -> Result<(String, String), remote_client::Redemption> {
-        match remote_client::redeem_verified_grant(db, runner, grant, key, asserted, executors)
+        let approved: Vec<Option<String>> = db
+            .query_all(
+                "SELECT remote_host_identifiers FROM executor_enrollment_grants WHERE token_hash=?1",
+                (hash(grant),),
+                |row| row.opt_text(0),
+            )
+            .await
+            .unwrap();
+        let machine = approved
+            .into_iter()
+            .flatten()
+            .find_map(|json| serde_json::from_str::<Vec<String>>(&json).unwrap().pop())
+            .unwrap_or_else(|| "unapproved".into());
+        redeem_on(db, runner, grant, key, asserted, &machine, None, executors).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn redeem_on(
+        db: &LocalDb,
+        runner: &str,
+        grant: &str,
+        key: &[u8],
+        asserted: KeyBacking,
+        machine: &str,
+        peer: Option<&str>,
+        executors: &ExecutorHosts,
+    ) -> Result<(String, String), remote_client::Redemption> {
+        let host = HostReport {
+            machine_id: machine.into(),
+            ..Default::default()
+        };
+        let device = remote_client::EnrollingDevice {
+            public_key: key,
+            asserted,
+            host: &host,
+            peer: peer.map(|address| address.parse().unwrap()),
+        };
+        match remote_client::redeem_verified_grant(db, runner, grant, device, executors)
             .await
             .unwrap()
         {
@@ -1101,10 +1146,29 @@ mod tests {
             == 1
     }
 
-    fn executor_hosts(host: &str) -> HostFacts {
-        let mut facts = HostFacts::default();
-        facts.add_identifier(host);
-        facts
+    fn executor_hosts(host: &str) -> ExecutorHosts {
+        let mut hosts = ExecutorHosts::default();
+        hosts.host("executor lab").add_identifier(host);
+        hosts
+    }
+
+    fn named(host: &str) -> HostRefusal {
+        HostRefusal::ExecutorHost(ExecutorHostEvidence::Name {
+            name: host.into(),
+            executor: "executor lab".into(),
+        })
+    }
+
+    async fn forget_host_facts(db: &LocalDb, table: &str) {
+        db.execute(
+            format!(
+                "UPDATE {table} SET remote_host_key_fingerprints=NULL, remote_host_identifiers=NULL
+                 WHERE device_kind='remote_client'"
+            ),
+            (),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1120,7 +1184,7 @@ mod tests {
                 "os-grant",
                 key,
                 KeyBacking::PrivateFile,
-                &HostFacts::default()
+                &ExecutorHosts::default()
             )
             .await,
             Err(remote_client::Redemption::BackingBelowPermitted)
@@ -1138,9 +1202,7 @@ mod tests {
                 &executor_hosts("gpu-box")
             )
             .await,
-            Err(remote_client::Redemption::ExecutorHost(
-                crate::account::executor_host::ExecutorHostEvidence::Identifier("gpu-box".into())
-            ))
+            Err(remote_client::Redemption::Host(named("gpu-box")))
         );
         assert!(
             grant_is_unspent(&db, "file-grant").await,
@@ -1172,7 +1234,7 @@ mod tests {
             "os-key-on-file-grant",
             key,
             KeyBacking::OsBacked,
-            &HostFacts::default(),
+            &ExecutorHosts::default(),
         )
         .await
         .unwrap();
@@ -1195,7 +1257,7 @@ mod tests {
             "grant",
             key,
             KeyBacking::OsBacked,
-            &HostFacts::default(),
+            &ExecutorHosts::default(),
         )
         .await
         .unwrap();
@@ -1207,9 +1269,15 @@ mod tests {
         .await
         .unwrap();
         let remote_client::StagedRotation::Replacement(replacement) =
-            remote_client::stage_rotation(&db, "runner", &credential, &HostFacts::default())
-                .await
-                .unwrap()
+            remote_client::stage_rotation(
+                &db,
+                "runner",
+                &credential,
+                None,
+                &ExecutorHosts::default(),
+            )
+            .await
+            .unwrap()
         else {
             panic!("a credential inside its rotation window stages a replacement");
         };
@@ -1275,7 +1343,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_os_backed_client_with_host_facts_is_held_off_every_executor_host() {
-        use crate::account::executor_host::ExecutorHostEvidence;
         let db = db().await;
         remote_grant(&db, "os-grant", "os_backed", "gpu-box").await;
         assert_eq!(
@@ -1288,9 +1355,7 @@ mod tests {
                 &executor_hosts("gpu-box")
             )
             .await,
-            Err(remote_client::Redemption::ExecutorHost(
-                ExecutorHostEvidence::Identifier("gpu-box".into())
-            ))
+            Err(remote_client::Redemption::Host(named("gpu-box")))
         );
         assert!(grant_is_unspent(&db, "os-grant").await);
 
@@ -1311,12 +1376,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            remote_client::stage_rotation(&db, "runner", &credential, &executor_hosts("gpu-box"))
-                .await
-                .unwrap(),
-            remote_client::StagedRotation::Revoked(ExecutorHostEvidence::Identifier(
-                "gpu-box".into()
-            ))
+            remote_client::stage_rotation(
+                &db,
+                "runner",
+                &credential,
+                None,
+                &executor_hosts("gpu-box")
+            )
+            .await
+            .unwrap(),
+            remote_client::StagedRotation::Revoked(named("gpu-box"))
         );
         assert!(remote_client::current(&db, "runner", &credential)
             .await
@@ -1330,30 +1399,10 @@ mod tests {
             "tablet-grant",
             b"key two",
             KeyBacking::OsBacked,
-            &HostFacts::default(),
+            &ExecutorHosts::default(),
         )
         .await
         .unwrap();
-        remote_grant(&db, "manual-grant", "os_backed", "tablet").await;
-        db.execute(
-            "UPDATE executor_enrollment_grants
-             SET remote_host_key_fingerprints=NULL, remote_host_identifiers=NULL
-             WHERE token_hash=?1",
-            (hash("manual-grant"),),
-        )
-        .await
-        .unwrap();
-        let (_, manual) = redeem_as(
-            &db,
-            "runner",
-            "manual-grant",
-            b"key three",
-            KeyBacking::OsBacked,
-            &executor_hosts("tablet"),
-        )
-        .await
-        .expect("a client with no host facts is not matched against executors");
-
         let client = remote_client::current(&db, "runner", &credential)
             .await
             .unwrap()
@@ -1364,22 +1413,266 @@ mod tests {
             remote_client::revoke_on_executor_hosts(&db, "runner", &executor_hosts("tablet"))
                 .await
                 .unwrap();
-        assert_eq!(
-            revoked,
-            vec![(
-                tablet.clone(),
-                ExecutorHostEvidence::Identifier("tablet".into())
-            )]
-        );
+        assert_eq!(revoked, vec![(tablet.clone(), named("tablet"))]);
         tokio::time::timeout(std::time::Duration::from_secs(1), &mut cutoff)
             .await
             .expect("an executor attaching on the client's host cuts its live link");
-        assert!(remote_client::current(&db, "runner", &manual)
+        let reason = revocation_reason(&db, &tablet).await.unwrap();
+        assert!(
+            reason.contains("executor host") && reason.contains("executor lab"),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_without_host_facts_is_refused_everywhere_and_told_why() {
+        let db = db().await;
+        let nobody = ExecutorHosts::default();
+        remote_grant(&db, "factless", "os_backed", "tablet").await;
+        forget_host_facts(&db, "executor_enrollment_grants").await;
+        assert_eq!(
+            redeem_as(
+                &db,
+                "runner",
+                "factless",
+                b"key",
+                KeyBacking::OsBacked,
+                &nobody
+            )
+            .await,
+            Err(remote_client::Redemption::Host(HostRefusal::MissingFacts))
+        );
+        assert!(grant_is_unspent(&db, "factless").await);
+
+        let mut credentials = Vec::new();
+        for grant in ["rotating", "attached"] {
+            remote_grant(&db, grant, "os_backed", grant).await;
+            credentials.push(
+                redeem_as(
+                    &db,
+                    "runner",
+                    grant,
+                    grant.as_bytes(),
+                    KeyBacking::OsBacked,
+                    &nobody,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        forget_host_facts(&db, "executor_enrollments").await;
+        db.execute("DELETE FROM executor_enrollment_grants", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_client::stage_rotation(&db, "runner", &credentials[0].1, None, &nobody)
+                .await
+                .unwrap(),
+            remote_client::StagedRotation::Revoked(HostRefusal::MissingFacts)
+        );
+        assert_eq!(
+            remote_client::revoke_on_executor_hosts(&db, "runner", &executor_hosts("gpu-box"))
+                .await
+                .unwrap(),
+            vec![(credentials[1].0.clone(), HostRefusal::MissingFacts)]
+        );
+        for (_, credential) in &credentials {
+            assert!(remote_client::current(&db, "runner", credential)
+                .await
+                .unwrap()
+                .is_none());
+            let (_, refusal) = remote_client::lapsed(&db, "runner", credential)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(refusal, Refusal::MissingHostFacts);
+        }
+        assert!(
+            remote_client::demand_until(&db, "runner")
+                .await
+                .unwrap()
+                .is_some(),
+            "the listener stays open to say why the last device was refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn facts_first_seen_at_redemption_are_kept_for_later_checks() {
+        let db = db().await;
+        let host = HostReport {
+            machine_id: "tablet".into(),
+            addresses: vec!["100.64.0.7".parse().unwrap()],
+            host_key_fingerprints: vec!["SHA256:rotated".into()],
+            ..Default::default()
+        };
+        let mut credentials = Vec::new();
+        for grant in ["rotating", "attached"] {
+            remote_grant(&db, grant, "os_backed", "tablet").await;
+            let device = remote_client::EnrollingDevice {
+                public_key: grant.as_bytes(),
+                asserted: KeyBacking::OsBacked,
+                host: &host,
+                peer: None,
+            };
+            let remote_client::Redemption::Enrolled { credential, .. } =
+                remote_client::redeem_verified_grant(
+                    &db,
+                    "runner",
+                    grant,
+                    device,
+                    &ExecutorHosts::default(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("an ordinary host enrolls");
+            };
+            credentials.push(credential);
+        }
+        assert!(matches!(
+            remote_client::stage_rotation(
+                &db,
+                "runner",
+                &credentials[0],
+                None,
+                &executor_hosts("100.64.0.7")
+            )
+            .await
+            .unwrap(),
+            remote_client::StagedRotation::Revoked(HostRefusal::ExecutorHost(_))
+        ));
+        let mut executors = ExecutorHosts::default();
+        executors
+            .host("executor lab")
+            .add_host_key("SHA256:rotated");
+        assert_eq!(
+            remote_client::revoke_on_executor_hosts(&db, "runner", &executors)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let approved = db
+            .query_all(
+                "SELECT remote_host_identifiers FROM executor_enrollment_grants",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approved, [r#"["tablet"]"#, r#"["tablet"]"#]);
+    }
+
+    #[tokio::test]
+    async fn a_code_redeems_only_on_the_machine_it_was_approved_for() {
+        let db = db().await;
+        let nobody = ExecutorHosts::default();
+        remote_grant(&db, "grant", "os_backed", "tablet").await;
+        assert_eq!(
+            redeem_on(
+                &db,
+                "runner",
+                "grant",
+                b"key",
+                KeyBacking::OsBacked,
+                "laptop",
+                None,
+                &nobody
+            )
+            .await,
+            Err(remote_client::Redemption::WrongMachine)
+        );
+        assert!(grant_is_unspent(&db, "grant").await);
+        redeem_as(
+            &db,
+            "runner",
+            "grant",
+            b"key",
+            KeyBacking::OsBacked,
+            &nobody,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_observed_address_alone_refuses_or_revokes_only_when_it_is_a_tailscale_one() {
+        let db = db().await;
+        let nobody = ExecutorHosts::default();
+        let (tailnet, home) = ("100.64.0.7", "192.168.1.20");
+        let redeem = |grant: &'static str, peer: &'static str, executors: ExecutorHosts| {
+            let db = &db;
+            async move {
+                redeem_on(
+                    db,
+                    "runner",
+                    grant,
+                    grant.as_bytes(),
+                    KeyBacking::OsBacked,
+                    grant,
+                    Some(peer),
+                    &executors,
+                )
+                .await
+            }
+        };
+        for grant in ["refused", "attached", "moved", "at-home"] {
+            remote_grant(&db, grant, "os_backed", grant).await;
+        }
+        assert!(matches!(
+            redeem("refused", tailnet, executor_hosts(tailnet)).await,
+            Err(remote_client::Redemption::Host(HostRefusal::ExecutorHost(
+                ExecutorHostEvidence::ObservedAddress { .. }
+            )))
+        ));
+        assert!(grant_is_unspent(&db, "refused").await);
+
+        let (at_home, home_credential) = redeem("at-home", home, executor_hosts(home))
+            .await
+            .expect("a home address does not say which machine it is");
+        assert_eq!(
+            remote_client::stage_rotation(
+                &db,
+                "runner",
+                &home_credential,
+                Some(home.parse().unwrap()),
+                &executor_hosts(home)
+            )
+            .await
+            .unwrap(),
+            remote_client::StagedRotation::NotDue
+        );
+
+        let (attached, _) = redeem("attached", tailnet, nobody.clone()).await.unwrap();
+        let (moved, moved_credential) = redeem("moved", tailnet, nobody.clone()).await.unwrap();
+        remote_client::stage_rotation(
+            &db,
+            "runner",
+            &moved_credential,
+            Some("100.64.0.8".parse().unwrap()),
+            &nobody,
+        )
+        .await
+        .unwrap();
+        let mut executors = executor_hosts(tailnet);
+        executors.host("executor lab").add_identifier(home);
+        let revoked = remote_client::revoke_on_executor_hosts(&db, "runner", &executors)
+            .await
+            .unwrap();
+        assert_eq!(
+            revoked.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            [attached]
+        );
+        let mut left: Vec<_> = remote_client::unrevoked(&db, "runner")
             .await
             .unwrap()
-            .is_some());
-        let reason = revocation_reason(&db, &tablet).await.unwrap();
-        assert!(reason.contains("executor host") && !reason.contains("file-backed"));
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        left.sort();
+        let mut expected = vec![at_home, moved];
+        expected.sort();
+        assert_eq!(left, expected);
     }
 
     #[tokio::test]
@@ -1412,7 +1705,7 @@ mod tests {
                     grant,
                     key,
                     KeyBacking::OsBacked,
-                    &HostFacts::default(),
+                    &ExecutorHosts::default(),
                 )
                 .await
                 .unwrap(),

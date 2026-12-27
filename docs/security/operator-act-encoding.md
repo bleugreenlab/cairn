@@ -65,6 +65,10 @@ string fields are displayed.
 | `storage.backup.destination.remove` | `destination`, `from`, `to` |
 | `remote_client.enroll` | `device_kind`, `display_name`, optional `key_fingerprint`, `grant_expiry`, `principal`, `key_backing`, optional `host_key_fingerprints`, optional `host_identifiers` |
 
+The runner encodes a `remote_client.enroll` act only when `host_identifiers`
+includes the device's machine id; see
+[host facts](../cairn-orch.md#host-facts-and-executor-hosts).
+
 The `mac_key.*` acts are signed by a security key or by the Mac key itself;
 `mac_key.enroll` is signed only by a security key, since the key it enrolls
 does not yet exist. A `mac_key.*` `key_id` is the key's bare `mk_` record id.

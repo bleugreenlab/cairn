@@ -8,8 +8,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use bytes::Bytes;
 use cairn_common::remote_gui::{
-    bundle_digest, signed_message, Asset, Manifest, Protocol, EXPORTER_LABEL, GUI_PROTOCOL,
-    MANIFEST_VERSION, MIN_BRIDGE,
+    bundle_digest, signed_message, Asset, HostReport, Manifest, Protocol, EXPORTER_LABEL,
+    GUI_PROTOCOL, MANIFEST_VERSION, MIN_BRIDGE,
 };
 use cairn_gui_client::{
     create_key, BundleCache, DeviceStore, Error, GuiClient, KeyBacking, Rotation, RunnerIdentity,
@@ -282,6 +282,7 @@ async fn enroll(runner: &Runner, store: &DeviceStore) -> GuiClient {
         material,
         store.clone(),
         GRANT,
+        &HostReport::default(),
     )
     .await
     .unwrap()
@@ -408,6 +409,7 @@ async fn a_runner_presenting_another_certificate_is_refused_and_named() {
         material,
         DeviceStore::new(home.path().join("device")),
         GRANT,
+        &HostReport::default(),
     )
     .await
     .err()

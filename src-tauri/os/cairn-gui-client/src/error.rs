@@ -4,6 +4,14 @@ use std::io;
 pub enum Error {
     #[error("this device is no longer enrolled with the runner")]
     Revoked,
+    #[error("this device's enrollment expired; enroll it again")]
+    Expired,
+    #[error("this device was enrolled without host details; enroll it again")]
+    MissingHostFacts,
+    #[error("this device is on a machine that runs Cairn executor work, so it cannot be a remote GUI device")]
+    ExecutorHost,
+    #[error("this enrollment code was approved for a different machine")]
+    WrongMachine,
     #[error("{0}")]
     Offline(Offline),
     #[error("the runner answered HTTP {0}")]

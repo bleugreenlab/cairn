@@ -120,9 +120,12 @@ pub(super) fn state_for(error: &Error) -> (LinkState, String) {
     match error {
         Error::Revoked => (
             LinkState::Revoked,
-            "this device is no longer enrolled; re-provision this device".into(),
+            "its access was revoked on the runner".into(),
         ),
-        Error::DeviceKeyChanged => (LinkState::Revoked, "re-provision this device".into()),
+        Error::DeviceKeyChanged => (LinkState::Revoked, "its device key changed".into()),
+        Error::Expired | Error::MissingHostFacts | Error::ExecutorHost => {
+            (LinkState::Revoked, error.to_string())
+        }
         other => (LinkState::Offline, other.to_string()),
     }
 }
@@ -1426,7 +1429,10 @@ mod tests {
             .await;
         let session: Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(session["state"], "revoked");
-        assert!(session["reason"].as_str().unwrap().contains("re-provision"));
+        assert!(session["reason"]
+            .as_str()
+            .unwrap()
+            .contains("device key changed"));
     }
 
     #[tokio::test]

@@ -1,59 +1,71 @@
-use crate::fleet::Fleet;
-use crate::fleet::*;
 use cairn_common::authorization::AuthorityPlace;
 use cairn_common::standing_grant::SSH_PROVIDER;
 use cairn_core_base::account::device_enrollment::remote_client;
-use cairn_core_base::account::executor_host::HostFacts;
-use std::net::IpAddr;
+use cairn_core_base::account::executor_host::ExecutorHosts;
 
 use crate::orchestrator::Orchestrator;
 
-pub(crate) trait ExecutorHostsFleetInternal {
-    fn executor_link_addresses(&self) -> Vec<IpAddr>;
+fn executor_name(executor_id: &str) -> String {
+    format!("executor {executor_id}")
 }
 
-impl ExecutorHostsFleetInternal for Fleet {
-    fn executor_link_addresses(&self) -> Vec<IpAddr> {
-        self.lock_connections()
-            .values()
-            .filter(|entry| !entry.colocated)
-            .filter_map(|entry| entry.link_path.as_ref())
-            .map(|path| path.executor.ip().to_canonical())
-            .filter(|address| !address.is_loopback())
-            .collect()
-    }
+const RUNNER: &str = "this runner";
+
+pub struct HostCheck {
+    pub hosts: ExecutorHosts,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
 }
 
-pub async fn executor_hosts(orch: &Orchestrator) -> Result<HostFacts, String> {
-    let mut facts = HostFacts::default();
+pub async fn host_check(orch: &Orchestrator) -> Result<HostCheck, String> {
+    let turn = orch.fleet.remote_client_check_turn().await;
+    Ok(HostCheck {
+        hosts: executor_hosts(orch).await?,
+        _turn: turn,
+    })
+}
+
+pub async fn executor_hosts(orch: &Orchestrator) -> Result<ExecutorHosts, String> {
+    let mut hosts = ExecutorHosts::default();
     let config = crate::config::settings::load_fleet(&orch.config_dir);
-    for remote in config.remote_executors.values() {
+    for (id, remote) in &config.remote_executors {
+        let keys = known_host_keys(&remote.host).await;
+        let facts = hosts.host(&executor_name(id));
         facts.add_identifier(&remote.host);
-        for key in known_host_keys(&remote.host).await {
+        for key in keys {
             facts.add_host_key(&key);
         }
     }
-    for identity in config.remote_host_identities.values() {
-        facts.add_identifier(identity);
+    for (id, identity) in &config.remote_host_identities {
+        hosts.host(&executor_name(id)).add_identifier(identity);
     }
     for binding in config.inference_host_bindings.values() {
-        facts.add_identifier(&binding.host_identity);
+        hosts
+            .host(&executor_name(&binding.inference_executor_id))
+            .add_identifier(&binding.host_identity);
     }
-    for address in orch.fleet.executor_link_addresses() {
-        facts.add_address(address);
+    for (id, address) in orch.fleet.announced_executor_addresses() {
+        hosts.host(&executor_name(&id)).add_address(address);
+    }
+    let machine = tokio::task::spawn_blocking(cairn_common::machine::machine_id)
+        .await
+        .ok()
+        .flatten();
+    let runner = hosts.host(RUNNER);
+    if let Some(machine) = machine {
+        runner.add_identifier(&machine);
     }
     for address in cairn_common::net::interface_ipv4_addresses() {
         if !address.is_loopback() {
-            facts.add_address(address.into());
+            runner.add_address(address.into());
         }
     }
     if let Some(name) = hostname::get()
         .ok()
         .and_then(|name| name.into_string().ok())
     {
-        facts.add_identifier(&name);
+        runner.add_identifier(&name);
         if let Some((short, _)) = name.split_once('.') {
-            facts.add_identifier(short);
+            runner.add_identifier(short);
         }
     }
     let grants = cairn_db::storage::authority::reach_grants(
@@ -69,11 +81,13 @@ pub async fn executor_hosts(orch: &Orchestrator) -> Result<HostFacts, String> {
         } = &row.grant.scope.place
         {
             if provider == SSH_PROVIDER {
-                facts.add_identifier(account_id);
+                hosts
+                    .host(&format!("the machine standing grant {} reaches", row.label))
+                    .add_identifier(account_id);
             }
         }
     }
-    Ok(facts)
+    Ok(hosts)
 }
 
 async fn known_host_keys(host: &str) -> Vec<String> {
@@ -94,24 +108,26 @@ async fn known_host_keys(host: &str) -> Vec<String> {
     }
 }
 
-pub async fn revoke_remote_clients_on_executor_hosts(orch: &Orchestrator, link: Option<IpAddr>) {
-    let mut facts = match executor_hosts(orch).await {
-        Ok(facts) => facts,
+pub async fn revoke_remote_clients_on_executor_hosts(orch: &Orchestrator) {
+    let runner = orch.anon_device_manager.device_id().to_string();
+    let _turn = orch.fleet.remote_client_check_turn().await;
+    if remote_client::unrevoked(&orch.db.local, &runner)
+        .await
+        .is_ok_and(|clients| clients.is_empty())
+    {
+        return;
+    }
+    let hosts = match executor_hosts(orch).await {
+        Ok(hosts) => hosts,
         Err(error) => {
             log::warn!("could not gather executor hosts to check remote GUI devices: {error}");
             return;
         }
     };
-    if let Some(address) = link.filter(|address| !address.is_loopback()) {
-        facts.add_address(address);
-    }
-    let runner = orch.anon_device_manager.device_id().to_string();
-    match remote_client::revoke_on_executor_hosts(&orch.db.local, &runner, &facts).await {
+    match remote_client::revoke_on_executor_hosts(&orch.db.local, &runner, &hosts).await {
         Ok(revoked) => {
-            for (enrollment_id, evidence) in revoked {
-                log::warn!(
-                    "revoked remote GUI device {enrollment_id}: its host runs Cairn executor work ({evidence})"
-                );
+            for (enrollment_id, refusal) in revoked {
+                log::warn!("revoked remote GUI device {enrollment_id} because {refusal}");
             }
         }
         Err(error) => {

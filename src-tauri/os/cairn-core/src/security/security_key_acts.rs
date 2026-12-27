@@ -9,7 +9,7 @@ use cairn_common::identity::{
 };
 use cairn_common::mac_key;
 use cairn_common::security_key::{ActAssertion, ActChallenge, KeyAlgorithm};
-use cairn_core_base::account::executor_host::HostFacts;
+use cairn_core_base::account::executor_host::{admit, ExecutorHosts, HostFacts, MAX_HOST_FACTS};
 use cairn_db::storage::mac_keys;
 use cairn_db::storage::security_key_ceremonies::{
     self as ceremonies, Burn, Ceremony, CeremonyContext, CeremonyId, CeremonyPurpose,
@@ -426,9 +426,23 @@ pub struct RemoteClientEnrollmentIntent {
     pub host_identifiers: Vec<String>,
 }
 
+const MAX_HOST_IDENTIFIER_BYTES: usize = 1024;
+
 impl RemoteClientEnrollmentIntent {
+    pub fn refuse_executor_host(&self, executors: &ExecutorHosts) -> Result<(), String> {
+        admit(&self.host_facts()?, None, &Default::default(), executors)
+            .map_err(|refusal| format!("{} cannot be enrolled: {refusal}", self.display_name))
+    }
+
     fn host_facts(&self) -> Result<HostFacts, String> {
         use cairn_core_base::account::executor_host::{host_identifier, host_key_fingerprint};
+        if self.host_key_fingerprints.len() > MAX_HOST_FACTS
+            || self.host_identifiers.len() > MAX_HOST_FACTS
+            || self.host_identifiers.iter().map(String::len).sum::<usize>()
+                > MAX_HOST_IDENTIFIER_BYTES
+        {
+            return Err("Too many remote GUI host facts".into());
+        }
         let mut facts = HostFacts::default();
         for key in &self.host_key_fingerprints {
             facts.host_key_fingerprints.insert(
@@ -440,8 +454,8 @@ impl RemoteClientEnrollmentIntent {
                 .identifiers
                 .insert(host_identifier(identifier).ok_or("Invalid remote GUI host identifier")?);
         }
-        if facts.host_key_fingerprints.len() > 16 || facts.identifiers.len() > 16 {
-            return Err("Too many remote GUI host facts".into());
+        if !facts.names_machine() {
+            return Err("A remote GUI device needs its host details, including its machine id. Run `cairn gui enroll --request` on the device".into());
         }
         if self.key_backing == KeyBacking::PrivateFile && facts.host_key_fingerprints.is_empty() {
             return Err("A file-backed remote GUI key needs the probed host's keys".into());
@@ -516,8 +530,8 @@ impl RemoteClientEnrollmentIntent {
                     KeyBacking::OsBacked => "OS-backed key required",
                     KeyBacking::PrivateFile => "private file key accepted",
                 },
-                host_keys.as_deref().unwrap_or("not probed"),
-                host_identifiers.as_deref().unwrap_or("not named"),
+                host_keys.as_deref().unwrap_or("not readable"),
+                host_identifiers.as_deref().unwrap_or_default(),
             ),
         )
         .map_err(|error| error.to_string())
@@ -556,13 +570,7 @@ pub async fn mint_remote_client_grant(
     let scope = scope.clone();
     let intent = intent.clone();
     let host = intent.host_facts().map_err(Refusal::Refused)?;
-    let stored = |values: &std::collections::BTreeSet<String>| {
-        (!values.is_empty()).then(|| serde_json::json!(values).to_string())
-    };
-    let (host_keys, host_identifiers) = (
-        stored(&host.host_key_fingerprints),
-        stored(&host.identifiers),
-    );
+    let (host_keys, host_identifiers) = host.to_stored();
     let created = db
         .exclusive(move |conn| {
             let (scope, proof, context) = (scope.clone(), verified.proof.clone(), context.clone());
@@ -1001,3 +1009,72 @@ pub mod test_authenticator;
 #[cfg(any(test, feature = "test-utils"))]
 #[path = "security_key_acts/test_mac_key.rs"]
 pub mod test_mac_key;
+
+#[cfg(test)]
+mod remote_client_intent_tests {
+    use super::*;
+
+    const MACHINE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn intent(keys: &[&str], identifiers: &[&str]) -> RemoteClientEnrollmentIntent {
+        RemoteClientEnrollmentIntent {
+            display_name: "Tablet".into(),
+            key_fingerprint: None,
+            grant_expires_at: now_ms() / 1000 + 300,
+            key_backing: KeyBacking::OsBacked,
+            host_key_fingerprints: keys.iter().map(|key| (*key).into()).collect(),
+            host_identifiers: identifiers.iter().map(|id| (*id).into()).collect(),
+        }
+    }
+
+    fn summary(intent: &RemoteClientEnrollmentIntent) -> Result<String, String> {
+        let scope = SecurityKeyScope::new(
+            "install-1",
+            cairn_common::requests::DESKTOP_OPERATOR_CREDENTIAL_REF,
+        )
+        .unwrap();
+        let principal = PrincipalRef::Machine {
+            device_id: "runner".into(),
+        };
+        let now = now_ms();
+        intent
+            .encode(&scope, &principal, &CeremonyId::mint(), now, now + 1000)
+            .map(|encoded| encoded.summary)
+    }
+
+    #[test]
+    fn an_enrollment_cannot_be_signed_without_bounded_host_facts() {
+        let shown = summary(&intent(&["SHA256:abc"], &[MACHINE, "tablet.local"])).unwrap();
+        for fact in ["SHA256:abc", MACHINE, "tablet.local"] {
+            assert!(shown.contains(fact), "{shown}");
+        }
+        let many = vec!["tablet"; 17];
+        let long = format!("{}.local", "a".repeat(1100));
+        for (keys, identifiers) in [
+            (vec![], vec![]),
+            (vec!["SHA256:abc"], vec!["tablet.local"]),
+            (vec![], vec![MACHINE, "tablet\nApproved"]),
+            (vec!["SHA256:abc\u{202e}"], vec![MACHINE]),
+            (vec![], many),
+            (vec![], vec![MACHINE, long.as_str()]),
+        ] {
+            assert!(
+                summary(&intent(&keys, &identifiers)).is_err(),
+                "{identifiers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_enrollment_for_an_executor_host_is_refused_before_it_is_signed() {
+        let mut executors = ExecutorHosts::default();
+        executors.host("executor lab").add_identifier(MACHINE);
+        let refused = intent(&[], &[MACHINE])
+            .refuse_executor_host(&executors)
+            .unwrap_err();
+        assert!(refused.contains("executor lab"), "{refused}");
+        intent(&[], &[&"f".repeat(32)])
+            .refuse_executor_host(&executors)
+            .unwrap();
+    }
+}

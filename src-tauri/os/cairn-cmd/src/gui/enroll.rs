@@ -2,7 +2,8 @@ use std::io::Read;
 use std::sync::Arc;
 
 use cairn_gui_client::{
-    create_key, verify_dir, Bootstrap, DeviceStore, GuiClient, ManifestReply, TailnetTcp,
+    create_key, host_report, verify_dir, Bootstrap, DeviceStore, GuiClient, ManifestReply,
+    TailnetTcp,
 };
 use serde_json::json;
 
@@ -24,18 +25,32 @@ fn read_grant() -> Result<String, String> {
 }
 
 async fn enroll(args: EnrollArgs) -> Result<String, String> {
+    let host = tokio::task::spawn_blocking(host_report)
+        .await
+        .map_err(|error| error.to_string())??;
+    if let Some(found) = host.executor.describe() {
+        return Err(format!(
+            "this machine cannot be a remote GUI device because {found}"
+        ));
+    }
+    let (Some(bootstrap_path), Some(state), Some(bundle)) =
+        (args.bootstrap, args.state, args.bundle)
+    else {
+        return serde_json::to_string(&host).map_err(|error| error.to_string());
+    };
     let grant = read_grant()?;
-    let bootstrap = Bootstrap::load(&args.bootstrap)
-        .map_err(|error| format!("bootstrap {}: {error}", args.bootstrap.display()))?;
-    verify_dir(&args.bundle, Some(&bootstrap.bundle)).map_err(|error| error.to_string())?;
+    let bootstrap = Bootstrap::load(&bootstrap_path)
+        .map_err(|error| format!("bootstrap {}: {error}", bootstrap_path.display()))?;
+    verify_dir(&bundle, Some(&bootstrap.bundle)).map_err(|error| error.to_string())?;
     let (key, material) = create_key(bootstrap.key_backing).map_err(|error| error.to_string())?;
     let client = GuiClient::enroll(
         Arc::new(TailnetTcp),
         bootstrap.runner(),
         key,
         material,
-        DeviceStore::new(&args.state),
+        DeviceStore::new(&state),
         &grant,
+        &host,
     )
     .await
     .map_err(|error| error.to_string())?;

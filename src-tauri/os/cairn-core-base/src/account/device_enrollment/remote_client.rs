@@ -1,11 +1,14 @@
 use super::{hash, token, CREDENTIAL_LIFETIME_SECONDS};
 use crate::account::executor_host::{
-    executor_host_evidence, ExecutorHostEvidence, HostFacts, ProbeIndicators,
+    admit, host_identifier, ExecutorHosts, HostFacts, HostRefusal, EXECUTOR_HOST_REASON,
+    MISSING_FACTS_REASON,
 };
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::identity::KeyBacking;
+use cairn_common::remote_gui::{ExecutorIndicators, HostReport, Refusal};
 use cairn_db::turso::params;
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 
 const FILE_KEY_LIFETIME_SECONDS: i64 = 3 * 24 * 60 * 60;
 
@@ -43,17 +46,31 @@ pub enum Redemption {
     },
     NoGrant,
     BackingBelowPermitted,
-    ExecutorHost(ExecutorHostEvidence),
+    Host(HostRefusal),
+    WrongMachine,
+}
+
+pub struct EnrollingDevice<'a> {
+    pub public_key: &'a [u8],
+    pub asserted: KeyBacking,
+    pub host: &'a HostReport,
+    pub peer: Option<IpAddr>,
 }
 
 pub async fn redeem_verified_grant(
     db: &LocalDb,
     runner: &str,
     grant: &str,
-    public_key: &[u8],
-    asserted: KeyBacking,
-    executors: &HostFacts,
+    device: EnrollingDevice<'_>,
+    executors: &ExecutorHosts,
 ) -> DbResult<Redemption> {
+    let EnrollingDevice {
+        public_key,
+        asserted,
+        host: report,
+        peer,
+    } = device;
+    let report = report.clone();
     let fingerprint = format!("{:x}", Sha256::digest(public_key));
     let enrollment_id = uuid::Uuid::new_v4().to_string();
     let credential = token();
@@ -67,7 +84,7 @@ pub async fn redeem_verified_grant(
         .exclusive(move |conn| {
             let (grant, runner, fingerprint) = (grant.clone(), runner.clone(), fingerprint.clone());
             let (id, credential_hash, key) = (id.clone(), credential_hash.clone(), key.clone());
-            let executors = executors.clone();
+            let (executors, report) = (executors.clone(), report.clone());
             Box::pin(async move {
                 let now = chrono::Utc::now().timestamp();
                 let mut rows = conn
@@ -87,25 +104,35 @@ pub async fn redeem_verified_grant(
                 let Some(permitted) = KeyBacking::parse(&row.text(0)?) else {
                     return Ok(Redemption::NoGrant);
                 };
-                let host = HostFacts::from_stored(row.opt_text(1)?, row.opt_text(2)?);
+                let approved = HostFacts::from_stored(row.opt_text(1)?, row.opt_text(2)?);
                 drop(rows);
                 if !permits(permitted, asserted) {
                     return Ok(Redemption::BackingBelowPermitted);
                 }
-                if let Some(evidence) = on_executor_host(&host, &executors) {
-                    return Ok(Redemption::ExecutorHost(evidence));
+                if approved.is_empty() {
+                    return Ok(Redemption::Host(HostRefusal::MissingFacts));
                 }
+                let mut host = approved.clone();
+                host.extend(&HostFacts::from_report(&report));
+                if let Err(refusal) = admit(&host, peer, &report.executor, &executors) {
+                    return Ok(Redemption::Host(refusal));
+                }
+                if !host_identifier(&report.machine_id)
+                    .is_some_and(|machine| approved.identifiers.contains(&machine))
+                {
+                    return Ok(Redemption::WrongMachine);
+                }
+                let (host_keys, host_identifiers) = host.to_stored();
                 conn.execute(
                     "INSERT INTO executor_enrollments
                      (device_kind, enrolled_endpoint_id, device_id, runner_device_id,
                       credential_hash, enrolled_at, updated_at, expires_at, enrolling_principal,
                       remote_display_name, remote_public_key, remote_asserted_key_backing,
                       remote_enrollment_approval, remote_permitted_key_backing,
-                      remote_host_key_fingerprints, remote_host_identifiers)
+                      remote_host_key_fingerprints, remote_host_identifiers, remote_peer_address)
                      SELECT 'remote_client', ?1, ?1, runner_device_id, ?2, ?3, ?3, ?4,
                             enrolling_principal, remote_display_name, ?5, ?6, remote_enrollment_approval,
-                            remote_permitted_key_backing, remote_host_key_fingerprints,
-                            remote_host_identifiers
+                            remote_permitted_key_backing, ?9, ?10, ?8
                      FROM executor_enrollment_grants WHERE token_hash=?7",
                     params![
                         id.clone(),
@@ -114,7 +141,10 @@ pub async fn redeem_verified_grant(
                         now + lifetime_seconds(permitted),
                         key,
                         asserted.as_str(),
-                        grant.clone()
+                        grant.clone(),
+                        peer.map(|address| address.to_canonical().to_string()),
+                        host_keys,
+                        host_identifiers
                     ],
                 )
                 .await?;
@@ -141,13 +171,6 @@ pub async fn redeem_verified_grant(
         }
         refused => refused,
     })
-}
-
-fn on_executor_host(host: &HostFacts, executors: &HostFacts) -> Option<ExecutorHostEvidence> {
-    if host.is_empty() {
-        return None;
-    }
-    executor_host_evidence(host, &ProbeIndicators::default(), executors)
 }
 
 pub const PROVISIONING_FAILED: &str = "provisioning_failed";
@@ -255,6 +278,49 @@ pub async fn current(
     .await
 }
 
+fn refusal_for(revocation_reason: Option<&str>) -> Refusal {
+    match revocation_reason {
+        Some(MISSING_FACTS_REASON) => Refusal::MissingHostFacts,
+        Some(reason) if reason.starts_with(EXECUTOR_HOST_REASON) => Refusal::ExecutorHost,
+        _ => Refusal::Revoked,
+    }
+}
+
+pub async fn lapsed(
+    db: &LocalDb,
+    runner: &str,
+    credential: &str,
+) -> DbResult<Option<(Vec<u8>, Refusal)>> {
+    let (runner, digest) = (runner.to_owned(), hash(credential));
+    db.read(move |conn| {
+        let (runner, digest) = (runner.clone(), digest.clone());
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT remote_public_key, revoked_at, remote_revocation_reason
+                     FROM executor_enrollments
+                     WHERE device_kind='remote_client' AND runner_device_id=?1
+                       AND credential_hash=?2 AND (revoked_at IS NOT NULL OR expires_at<=?3)",
+                    params![runner, digest, chrono::Utc::now().timestamp()],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            let refusal = if row.opt_i64(1)?.is_some() {
+                refusal_for(row.opt_text(2)?.as_deref())
+            } else {
+                Refusal::Expired
+            };
+            Ok(Some((row.blob(0)?, refusal)))
+        })
+    })
+    .await
+}
+
+// WHY: the listener closes when nothing demands it, so a device this check revoked would find the
+// runner unreachable and never learn why. Its enrollment keeps the listener open until it would
+// have expired; the listener answers it with the reason and nothing else.
 pub async fn demand_until(db: &LocalDb, runner: &str) -> DbResult<Option<i64>> {
     let runner = runner.to_owned();
     db.read(move |conn| {
@@ -264,12 +330,19 @@ pub async fn demand_until(db: &LocalDb, runner: &str) -> DbResult<Option<i64>> {
                 .query(
                     "SELECT MAX(expires_at) FROM (
                        SELECT expires_at FROM executor_enrollments
-                        WHERE device_kind='remote_client' AND runner_device_id=?1 AND revoked_at IS NULL
+                        WHERE device_kind='remote_client' AND runner_device_id=?1
+                          AND (revoked_at IS NULL OR remote_revocation_reason=?3
+                               OR substr(remote_revocation_reason,1,length(?4))=?4)
                        UNION ALL
                        SELECT expires_at FROM executor_enrollment_grants
                         WHERE device_kind='remote_client' AND runner_device_id=?1 AND consumed_at IS NULL
                      ) WHERE expires_at>?2",
-                    params![runner, chrono::Utc::now().timestamp()],
+                    params![
+                        runner,
+                        chrono::Utc::now().timestamp(),
+                        MISSING_FACTS_REASON,
+                        EXECUTOR_HOST_REASON
+                    ],
                 )
                 .await?;
             match rows.next().await? {
@@ -285,14 +358,15 @@ pub async fn demand_until(db: &LocalDb, runner: &str) -> DbResult<Option<i64>> {
 pub enum StagedRotation {
     Replacement(String),
     NotDue,
-    Revoked(ExecutorHostEvidence),
+    Revoked(HostRefusal),
 }
 
 pub async fn stage_rotation(
     db: &LocalDb,
     runner: &str,
     credential: &str,
-    executors: &HostFacts,
+    peer: Option<IpAddr>,
+    executors: &ExecutorHosts,
 ) -> DbResult<StagedRotation> {
     let runner = runner.to_owned();
     let digest = hash(credential);
@@ -309,7 +383,8 @@ pub async fn stage_rotation(
                     .query(
                         "SELECT enrolled_endpoint_id,
                                 COALESCE(remote_permitted_key_backing, 'os_backed'),
-                                remote_host_key_fingerprints, remote_host_identifiers, expires_at
+                                remote_host_key_fingerprints, remote_host_identifiers, expires_at,
+                                remote_peer_address
                          FROM executor_enrollments
                          WHERE device_kind='remote_client' AND runner_device_id=?1
                            AND credential_hash=?2 AND revoked_at IS NULL AND expires_at>?3",
@@ -325,11 +400,27 @@ pub async fn stage_rotation(
                 };
                 let host = HostFacts::from_stored(row.opt_text(2)?, row.opt_text(3)?);
                 let expires_at = row.i64(4)?;
+                let recorded = stored_peer(row.opt_text(5)?);
                 drop(rows);
-                if let Some(evidence) = on_executor_host(&host, &executors) {
-                    revoke_with_reason(conn, &runner, &id, &executor_host_reason(&evidence), now)
-                        .await?;
-                    return Ok(StagedRotation::Revoked(evidence));
+                let current = peer.map(|address| address.to_canonical()).or(recorded);
+                if let Err(refusal) =
+                    admit(&host, current, &ExecutorIndicators::default(), &executors)
+                {
+                    revoke_with_reason(conn, &runner, &id, &refusal.to_string(), now).await?;
+                    return Ok(StagedRotation::Revoked(refusal));
+                }
+                if current != recorded {
+                    conn.execute(
+                        "UPDATE executor_enrollments SET remote_peer_address=?3
+                         WHERE device_kind='remote_client' AND runner_device_id=?1
+                           AND enrolled_endpoint_id=?2",
+                        params![
+                            runner.clone(),
+                            id.clone(),
+                            current.map(|address| address.to_string())
+                        ],
+                    )
+                    .await?;
                 }
                 let lifetime = lifetime_seconds(permitted);
                 if expires_at > now + lifetime / 2 {
@@ -349,16 +440,16 @@ pub async fn stage_rotation(
         .await?;
     Ok(match staged {
         StagedRotation::Replacement(_) => StagedRotation::Replacement(replacement),
-        StagedRotation::Revoked(evidence) => {
+        StagedRotation::Revoked(refusal) => {
             db.remote_client_changed();
-            StagedRotation::Revoked(evidence)
+            StagedRotation::Revoked(refusal)
         }
         StagedRotation::NotDue => StagedRotation::NotDue,
     })
 }
 
-fn executor_host_reason(evidence: &ExecutorHostEvidence) -> String {
-    format!("remote GUI key on an executor host: {evidence}")
+fn stored_peer(address: Option<String>) -> Option<IpAddr> {
+    address.and_then(|address| address.parse().ok())
 }
 
 async fn revoke_with_reason(
@@ -388,8 +479,8 @@ async fn revoke_with_reason(
 pub async fn revoke_on_executor_hosts(
     db: &LocalDb,
     runner: &str,
-    executors: &HostFacts,
-) -> DbResult<Vec<(String, ExecutorHostEvidence)>> {
+    executors: &ExecutorHosts,
+) -> DbResult<Vec<(String, HostRefusal)>> {
     let runner = runner.to_owned();
     let executors = executors.clone();
     let revoked = db
@@ -400,28 +491,28 @@ pub async fn revoke_on_executor_hosts(
                 let mut rows = conn
                     .query(
                         "SELECT enrolled_endpoint_id, remote_host_key_fingerprints,
-                                remote_host_identifiers
+                                remote_host_identifiers, remote_peer_address
                          FROM executor_enrollments
                          WHERE device_kind='remote_client' AND runner_device_id=?1
-                           AND revoked_at IS NULL
-                           AND (remote_host_key_fingerprints IS NOT NULL
-                                OR remote_host_identifiers IS NOT NULL)",
+                           AND revoked_at IS NULL",
                         params![runner.clone()],
                     )
                     .await?;
                 let mut matched = Vec::new();
                 while let Some(row) = rows.next().await? {
                     let host = HostFacts::from_stored(row.opt_text(1)?, row.opt_text(2)?);
-                    if let Some(evidence) = on_executor_host(&host, &executors) {
-                        matched.push((row.text(0)?, evidence));
+                    let peer = stored_peer(row.opt_text(3)?);
+                    if let Err(refusal) =
+                        admit(&host, peer, &ExecutorIndicators::default(), &executors)
+                    {
+                        matched.push((row.text(0)?, refusal));
                     }
                 }
                 drop(rows);
                 let mut revoked = Vec::new();
-                for (id, evidence) in matched {
-                    let reason = executor_host_reason(&evidence);
-                    if revoke_with_reason(conn, &runner, &id, &reason, now).await? {
-                        revoked.push((id, evidence));
+                for (id, refusal) in matched {
+                    if revoke_with_reason(conn, &runner, &id, &refusal.to_string(), now).await? {
+                        revoked.push((id, refusal));
                     }
                 }
                 Ok(revoked)

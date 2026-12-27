@@ -4,6 +4,7 @@ mod client;
 mod dial;
 mod error;
 mod fsutil;
+mod host;
 mod key;
 mod state;
 
@@ -15,5 +16,6 @@ pub use bundle::{
 pub use client::{DeviceInfo, GuiClient, GuiSocket, InvokeResponse, Rotation};
 pub use dial::{BoxedIo, GuiDialer, GuiIo, RunnerIdentity, TailnetTcp};
 pub use error::{Error, Offline};
+pub use host::host_report;
 pub use key::{create_key, load_key, DeviceKey, KeyBacking, KeyError, KeyMaterial};
 pub use state::{DeviceState, DeviceStore};

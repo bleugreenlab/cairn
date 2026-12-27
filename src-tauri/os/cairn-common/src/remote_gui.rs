@@ -9,6 +9,68 @@ pub const NONCE_HEADER: &str = "x-cairn-gui-nonce";
 pub const SIGNATURE_HEADER: &str = "x-cairn-gui-signature";
 pub const RESUME_HEADER: &str = "x-cairn-gui-resume";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    Expired,
+    Revoked,
+    MissingHostFacts,
+    ExecutorHost,
+    WrongMachine,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusalBody {
+    pub reason: Refusal,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutorIndicators {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<String>,
+    #[serde(default)]
+    pub running: bool,
+}
+
+impl ExecutorIndicators {
+    pub fn describe(&self) -> Option<String> {
+        let shown = |path: &String| -> String {
+            path.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_PATH_SHOWN)
+                .collect()
+        };
+        if self.running {
+            return Some("a Cairn executor is running on it".into());
+        }
+        if let Some(path) = &self.installed {
+            return Some(format!("a Cairn executor is installed at {}", shown(path)));
+        }
+        self.state_dir
+            .as_ref()
+            .map(|path| format!("it has a Cairn executor state directory at {}", shown(path)))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostReport {
+    pub machine_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub addresses: Vec<std::net::IpAddr>,
+    #[serde(default)]
+    pub host_key_fingerprints: Vec<String>,
+    #[serde(default)]
+    pub executor: ExecutorIndicators,
+}
+
+const MAX_PATH_SHOWN: usize = 200;
+
 pub const MANIFEST_VERSION: u32 = 1;
 pub const GUI_PROTOCOL: u32 = 1;
 pub const MIN_BRIDGE: u32 = 1;
