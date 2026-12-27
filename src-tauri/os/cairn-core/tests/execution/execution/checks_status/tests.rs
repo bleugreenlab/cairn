@@ -452,14 +452,63 @@ fn a_clean_run_says_so_in_one_line() {
 }
 
 #[test]
-fn successful_test_runs_without_executed_tests_are_unverified() {
-    for (selection, skipped, expected) in
-        [("empty", 0, "no tests matched"), ("full", 8, "8 skipped")]
-    {
-        let mut row = verdict_row("rust-tests", true);
-        let mut parsed: ParsedCheckResult = serde_json::from_str(&parsed_json(0, &[])).unwrap();
+fn an_unverified_status_carries_the_reason_its_verdict_gave() {
+    for (parser, selection, complete, passed, skipped, declared, expected) in [
+        (
+            "vitest",
+            "full",
+            false,
+            7_692,
+            8,
+            None,
+            "test enumeration was incomplete",
+        ),
+        (
+            "vitest",
+            "full",
+            true,
+            0,
+            8,
+            None,
+            "no tests ran; 8 skipped",
+        ),
+        ("vitest", "full", true, 0, 0, None, "no tests ran"),
+        (
+            "vitest",
+            "empty",
+            true,
+            0,
+            0,
+            None,
+            "no tests matched the selection",
+        ),
+        (
+            "rust-lint",
+            "full",
+            false,
+            0,
+            0,
+            None,
+            "the lint did not run to completion",
+        ),
+        (
+            "vitest",
+            "full",
+            false,
+            7_692,
+            8,
+            Some("ran on a stale checkout"),
+            "ran on a stale checkout",
+        ),
+    ] {
+        let mut row = verdict_row("lane", true);
+        let mut parsed: ParsedCheckResult =
+            serde_json::from_str(&parsed_json(passed, &[])).unwrap();
+        parsed.parser = parser.to_string();
         parsed.selection = selection.to_string();
+        parsed.complete = complete;
         parsed.skipped = skipped;
+        parsed.unverified = declared.map(str::to_string);
         row.target_results_json = Some(serde_json::to_string(&parsed).unwrap());
 
         let status = status_from_row(
@@ -473,11 +522,13 @@ fn successful_test_runs_without_executed_tests_are_unverified() {
             None,
         );
         assert_eq!(status.state, NodeCheckState::Unverified);
-        assert!(
-            format_status_annotation(&status)
-                .unwrap()
-                .contains(expected),
-            "{status:?}"
+        assert_eq!(
+            format_status_annotation(&status),
+            Some(format!("unverified \u{2014} {expected}"))
+        );
+        assert_eq!(
+            serde_json::to_value(&status).unwrap()["unverifiedReason"],
+            serde_json::json!(expected)
         );
     }
 }
@@ -545,7 +596,7 @@ fn exit_code_only_status_distinguishes_non_test_commands_from_test_runners() {
             true,
             NodeCheckState::Unverified,
             EvidenceClass::NoResultAuthority,
-            Some("unverified — no structured coverage result"),
+            Some("unverified — the command produced no structured coverage result"),
         ),
         (
             "bun run fmt && cargo clippy --workspace --all-targets",

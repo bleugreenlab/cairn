@@ -2433,6 +2433,33 @@ fn an_off_pin_green_reads_unverified_inline_and_is_never_reused() {
 }
 
 #[test]
+fn summary_calls_a_green_with_an_incomplete_enumeration_unverified() {
+    let mut parsed: cairn_core::execution::check_parsers::ParsedCheckResult =
+        serde_json::from_str(&cairn_checks::verdict::testing::parsed_json(7_692, &[])).unwrap();
+    parsed.skipped = 8;
+    let mut frontend = outcome("frontend-tests", true, Some(0));
+    frontend.parsed = Some(parsed.clone());
+    let summary = |outcome: &CheckOutcome| {
+        format_check_summary(
+            std::slice::from_ref(outcome),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+    };
+    assert!(summary(&frontend).contains("\u{2713} frontend-tests (7692 tests, 8 skipped)"));
+
+    parsed.complete = false;
+    frontend.parsed = Some(parsed);
+    let incomplete = summary(&frontend);
+    assert!(
+        incomplete.contains(
+            "\u{26a0} frontend-tests (unverified \u{2014} test enumeration was incomplete)"
+        ),
+        "{incomplete}"
+    );
+}
+
+#[test]
 fn summary_appends_failing_test_names_and_excerpt() {
     let parsed = cairn_core::execution::check_parsers::parse_check_output(
         "bunx tsc --noEmit",
@@ -7326,6 +7353,79 @@ async fn notify_emits_planned_running_and_final_snapshots() {
     );
     let typecheck_final = find(snaps.last().unwrap(), "typecheck");
     assert_eq!(typecheck_final.state, "failed");
+}
+
+#[tokio::test]
+async fn the_board_shows_an_unverified_green_as_unverified_with_its_reason() {
+    let test = |name: &str, status: &str| {
+        serde_json::json!({
+            "id": name, "status": status, "attempts": 1, "retried": false, "flaky": false,
+        })
+    };
+    let artifact = |complete: bool, tests: Vec<serde_json::Value>| {
+        format!(
+            "CAIRN_CHECK_RESULT_JSON={}",
+            serde_json::json!({
+                "schemaVersion": 1, "parser": "vitest", "complete": complete,
+                "selection": "full", "undeclaredSkips": 0, "tests": tests,
+            })
+        )
+    };
+    for (output, state, annotation) in [
+        (
+            artifact(false, vec![test("a", "passed"), test("b", "skipped")]),
+            "unverified",
+            "unverified \u{2014} test enumeration was incomplete",
+        ),
+        (
+            artifact(true, vec![test("b", "skipped")]),
+            "unverified",
+            "unverified \u{2014} no tests ran; 1 skipped",
+        ),
+        (
+            String::new(),
+            "unverified",
+            "unverified \u{2014} the command produced no structured coverage result",
+        ),
+        (
+            artifact(true, vec![test("a", "passed"), test("b", "skipped")]),
+            "passed",
+            "1 tests, 1 skipped",
+        ),
+    ] {
+        let db = cache_db().await;
+        let snapshots: Arc<std::sync::Mutex<Vec<Vec<CheckStatusEntry>>>> = Arc::default();
+        let captured = snapshots.clone();
+        let results = run_planned_checks(
+            db.clone(),
+            "project-a",
+            "tree-board",
+            "job-a",
+            &[(
+                plan("frontend-tests", "bun run test:frontend"),
+                "ih-board".to_string(),
+            )],
+            "tool",
+            CheckExecMode::Shared,
+            None,
+            move |_index, _command, _stream_id| {
+                let output = output.clone();
+                async move { exec_ok(Some(0), output) }
+            },
+            move |checks| captured.lock().unwrap().push(checks),
+        )
+        .await;
+
+        let snapshots = snapshots.lock().unwrap();
+        let shown = find(snapshots.last().unwrap(), "frontend-tests");
+        assert_eq!(shown.state, state);
+        assert_eq!(shown.annotation.as_deref(), Some(annotation));
+        assert!(results[0].passed, "the recorded outcome is unchanged");
+        let stored =
+            cairn_core::execution::cache::list_check_results(db, "project-a", "tree-board")
+                .unwrap();
+        assert!(stored[0].passed);
+    }
 }
 
 #[tokio::test]

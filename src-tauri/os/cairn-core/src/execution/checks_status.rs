@@ -7,8 +7,8 @@ use crate::execution::check_evidence::{
 };
 use crate::execution::check_parsers::{
     anchored_tail, extract_running_tests, format_failure_excerpt, format_failure_names,
-    is_lint_parser, is_test_runner_parser, join_failure_names, report_excerpt, ParsedCheckResult,
-    VerdictFacts, MAX_FAILURE_NAMES, PLAN_AUDIT_FAILURE_PREFIX,
+    is_test_runner_parser, join_failure_names, report_excerpt, ParsedCheckResult, VerdictFacts,
+    MAX_FAILURE_NAMES, PLAN_AUDIT_FAILURE_PREFIX,
 };
 use crate::execution::checks::{
     check_input_hashes_under_semantics, head_verdicts, head_verdicts_conn,
@@ -649,6 +649,7 @@ fn empty_status(name: &str, policy: &str, when: &str, state: NodeCheckState) -> 
         notice: None,
         lint_findings: None,
         declared_unverified: None,
+        unverified_reason: None,
         progress: None,
         base_attribution: None,
         failures_account_for_red: false,
@@ -772,6 +773,8 @@ pub struct NodeCheckStatus {
     pub notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared_unverified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unverified_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[doc(hidden)]
     pub progress: Option<LaneProgress>,
@@ -898,6 +901,7 @@ fn unsupported_lanes<'a>(
             notice: Some(check.notice.clone()),
             lint_findings: None,
             declared_unverified: None,
+            unverified_reason: None,
             progress: None,
             base_attribution: None,
             failures_account_for_red: false,
@@ -1115,6 +1119,7 @@ fn clear_conflicting_verdict(status: &mut NodeCheckStatus, diagnostic: &str) {
     status.verified_on = None;
     status.notice = Some(format!("Conflicts with base: {diagnostic}. No current verdict; earlier observations remain in history."));
     status.declared_unverified = None;
+    status.unverified_reason = None;
     status.progress = None;
     status.base_attribution = None;
     status.evidence = None;
@@ -2214,7 +2219,7 @@ async fn project_pin_bump_lanes(
                     };
                     lane.observation_id = row.observation_id;
                     lane.selection = result.selection;
-                    lane.notice = result.unverified_reason;
+                    lane.unverified_reason = result.unverified_reason;
                 }
                 Ok(answer) => lane.notice = Some(requests::verdict_words(&answer)),
                 Err(error) => lane.notice = Some(error),
@@ -2632,6 +2637,7 @@ pub async fn project_compile_holds(
         status.suppressed_after = None;
         status.executor = None;
         status.declared_unverified = None;
+        status.unverified_reason = None;
         status.base_attribution = None;
         status.evidence = None;
     }
@@ -2768,6 +2774,7 @@ pub fn assemble_statuses(
                 notice,
                 lint_findings: None,
                 declared_unverified: None,
+                unverified_reason: None,
                 progress,
                 base_attribution: None,
                 failures_account_for_red: false,
@@ -2879,17 +2886,18 @@ pub fn status_from_row(
     let attempted_nothing = failure_kind.is_some_and(CheckFailureKind::attempted_nothing);
     let expects_enumeration = command.map(crate::execution::check_parsers::is_test_runner_command);
     let evidence = row_evidence(row, parsed.as_ref(), expects_enumeration);
+    let verdict = verdict_evidence_with_expectation(
+        row.passed,
+        parsed
+            .as_ref()
+            .map(ParsedCheckResult::verdict_facts)
+            .as_ref(),
+        expects_enumeration,
+    );
     let state = if attempted_nothing {
         NodeCheckState::Unverified
     } else {
-        match verdict_evidence_with_expectation(
-            row.passed,
-            parsed
-                .as_ref()
-                .map(ParsedCheckResult::verdict_facts)
-                .as_ref(),
-            expects_enumeration,
-        ) {
+        match &verdict {
             VerdictEvidence::Failed => NodeCheckState::Failed,
             VerdictEvidence::Verified => NodeCheckState::Passed,
             VerdictEvidence::Unverified(_) => NodeCheckState::Unverified,
@@ -2956,6 +2964,7 @@ pub fn status_from_row(
             .and_then(ParsedCheckResult::plan_audit_not_evaluated),
         lint_findings,
         declared_unverified: parsed.and_then(|p| p.unverified),
+        unverified_reason: verdict.reason(),
         progress: None,
         base_attribution: None,
         failures_account_for_red,
@@ -3026,26 +3035,7 @@ pub fn format_status_annotation(status: &NodeCheckStatus) -> Option<String> {
     let mut parts = Vec::new();
     match status.state {
         NodeCheckState::Unverified => {
-            let reason = match (
-                status.selection.as_deref(),
-                status.complete,
-                status.skipped.unwrap_or(0),
-            ) {
-                _ if status.declared_unverified.is_some() => {
-                    status.declared_unverified.clone().unwrap_or_default()
-                }
-                _ if status.parser.as_deref().is_some_and(is_lint_parser) => {
-                    "the lint did not run to completion".to_string()
-                }
-                (Some("empty"), _, _) => "no tests matched the change".to_string(),
-                (_, _, skipped) if skipped > 0 => format!("no tests ran, {skipped} skipped"),
-                (Some("full" | "filtered"), Some(false), _) => {
-                    "test enumeration incomplete".to_string()
-                }
-                (Some("full" | "filtered"), _, _) => "no tests ran".to_string(),
-                _ => "no structured coverage result".to_string(),
-            };
-            parts.push(format!("unverified — {reason}"));
+            parts.push(unverified_words(status.unverified_reason.as_deref()));
         }
         NodeCheckState::Passed => {
             let test_counts = match (status.parser.as_deref(), status.passed, status.failed) {

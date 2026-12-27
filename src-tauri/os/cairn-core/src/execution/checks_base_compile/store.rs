@@ -610,10 +610,12 @@ pub(crate) async fn retire_superseded_conn(
          WHERE job_id=?1 AND EXISTS (
              SELECT 1 FROM turn_end_check_attempts a
              JOIN jobs j ON j.id=a.job_id AND j.turn_end_check_attempt_id=a.id
-             WHERE a.id=?2 AND a.job_id=?1 AND a.sealed_commit<>check_compile_holds.sealed_commit
-               AND (check_compile_holds.state='held' OR
-                    (check_compile_holds.state='rearm_pending'
-                     AND check_compile_holds.successor_commit=a.sealed_commit))
+             WHERE a.id=?2 AND a.job_id=?1
+               AND ((check_compile_holds.state='held'
+                     AND check_compile_holds.sealed_commit<>a.sealed_commit)
+                 OR (check_compile_holds.state='rearm_pending'
+                     AND check_compile_holds.successor_commit=a.sealed_commit
+                     AND check_compile_holds.attempt_id<>a.id))
          )",
         params![job, attempt],
     )
@@ -1041,6 +1043,93 @@ mod tests {
         );
         assert!(held(&db, None).await.unwrap().is_empty());
         assert!(pending_rearms(&db, None).await.unwrap().is_empty());
+    }
+
+    async fn settle_wave(db: &LocalDb, attempt: &str, head: &str) {
+        db.execute(
+            "INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
+             VALUES(?1,'j','completed',1,1) ON CONFLICT(id) DO NOTHING",
+            params![attempt],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE turn_end_check_attempts SET sealed_commit=?2 WHERE id=?1",
+            params![attempt, head],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE jobs SET turn_end_check_attempt_id=?1 WHERE id='j'",
+            params![attempt],
+        )
+        .await
+        .unwrap();
+        let attempt = attempt.to_string();
+        db.write(|conn| {
+            let attempt = attempt.clone();
+            Box::pin(async move { retire_superseded_conn(conn, "j", &attempt).await })
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_settled_wave_retires_only_the_demands_it_answers() {
+        for (settled, head, successor, expected) in [
+            ("a2", "head", Some("head"), "retired"),
+            ("a1", "head", Some("head"), "rearm_pending"),
+            ("a2", "head", Some("head2"), "rearm_pending"),
+            ("a2", "head2", Some("head2"), "retired"),
+            ("a2", "head", None, "held"),
+            ("a2", "head2", None, "retired"),
+        ] {
+            let (_temp, db) = fixture().await;
+            let lanes = hold(&db, &["rust-tests"]).await;
+            if let Some(successor) = successor {
+                request_rearm(&db, &lanes, successor, "base", "repaired", 20)
+                    .await
+                    .unwrap();
+            }
+            settle_wave(&db, settled, head).await;
+            assert_eq!(
+                db.query_one("SELECT state FROM check_compile_holds", (), |row| row
+                    .text(0))
+                    .await
+                    .unwrap(),
+                expected,
+                "{settled} settled {head}; successor {successor:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_settled_wave_keeps_the_demand_for_a_lane_it_held_itself() {
+        let (_temp, db) = fixture().await;
+        db.execute(
+            "INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
+             VALUES('a2','j','running',1,1)",
+            (),
+        )
+        .await
+        .unwrap();
+        let older = key("rust-tests");
+        let newer = HoldKey {
+            attempt_id: "a2".into(),
+            ..older.clone()
+        };
+        for lane in [&older, &newer] {
+            assert!(settle(&db, lane.clone(), evidence(None), 10).await.unwrap());
+        }
+        request_rearm(&db, &[older, newer.clone()], "head", "base", "repaired", 20)
+            .await
+            .unwrap();
+
+        settle_wave(&db, "a2", "head").await;
+
+        let demands = pending_rearms(&db, None).await.unwrap();
+        assert_eq!(demands.len(), 1);
+        assert_eq!(demands[0].lanes, [newer]);
     }
 
     async fn answer(db: &LocalDb, lane: &str, publication: Option<&str>) {

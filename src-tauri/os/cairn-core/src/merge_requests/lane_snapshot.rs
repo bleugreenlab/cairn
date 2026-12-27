@@ -594,7 +594,7 @@ pub fn classify_lane(
         NodeCheckState::Pending => Some(NoVerdict::NeverRan),
         NodeCheckState::Unverified => Some(NoVerdict::Ended {
             detail: status
-                .declared_unverified
+                .unverified_reason
                 .clone()
                 .or_else(|| status.notice.clone()),
         }),
@@ -1073,7 +1073,11 @@ mod tests {
         let running = test_status("rust-tests", "advisory", "review", NodeCheckState::Running);
         assert_eq!(classify(&running, true), (Some(NoVerdict::Running), None));
         let mut ended = test_status("lint", "advisory", "review", NodeCheckState::Unverified);
-        ended.declared_unverified = Some("no test ran".to_string());
+        assert_eq!(
+            classify(&ended, false),
+            (Some(NoVerdict::Ended { detail: None }), None)
+        );
+        ended.unverified_reason = Some("no test ran".to_string());
         assert_eq!(
             classify(&ended, false),
             (

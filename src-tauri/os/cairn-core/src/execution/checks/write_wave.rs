@@ -1699,11 +1699,16 @@ async fn drive_write_wave_prepared(
             &plan.name,
             input_hash,
         ) {
-            status_board.transition_cached(
-                index,
-                if hit.passed { "passed" } else { "failed" },
-                Some("cached".into()),
-            );
+            let parsed = hit
+                .target_results_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<ParsedCheckResult>(json).ok());
+            let evidence = run_evidence(&plan.command, hit.passed, parsed.as_ref());
+            let annotation = match evidence.reason() {
+                Some(_) => evidence.words(),
+                None => "cached".to_string(),
+            };
+            status_board.transition_cached(index, evidence.state().as_str(), Some(annotation));
         }
     }
 

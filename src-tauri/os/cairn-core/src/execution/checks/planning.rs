@@ -2043,11 +2043,8 @@ where
             recorded: Some(recorded),
             not_recorded: None,
         };
-        board.transition_cached(
-            index,
-            if outcome.passed { "passed" } else { "failed" },
-            summary_annotation(&outcome),
-        );
+        let (state, annotation) = board_entry(&plan.command, &outcome);
+        board.transition_cached(index, state, annotation);
         outcomes[index] = Some(outcome);
     }
 
@@ -2450,11 +2447,8 @@ where
                                 recorded,
                                 not_recorded: attachment_error,
                             };
-                            board.transition(
-                                index,
-                                if outcome.passed { "passed" } else { "failed" },
-                                summary_annotation(&outcome),
-                            );
+                            let (state, annotation) = board_entry(&plan.command, &outcome);
+                            board.transition(index, state, annotation);
                             return (index, outcome);
                         }
                         None => {}
@@ -3006,11 +3000,8 @@ where
                     not_recorded,
                     cancelled: None,
                 };
-                board.transition(
-                    index,
-                    if passed { "passed" } else { "failed" },
-                    summary_annotation(&outcome),
-                );
+                let (state, annotation) = board_entry(&plan.command, &outcome);
+                board.transition(index, state, annotation);
                 return (index, outcome);
             }
         }

@@ -1365,6 +1365,7 @@ async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed()
             notice: None,
             lint_findings: None,
             declared_unverified: None,
+            unverified_reason: None,
             progress: None,
             base_attribution: None,
             failures_account_for_red: false,
@@ -1447,6 +1448,7 @@ fn handoff_lane(
         notice: None,
         lint_findings: None,
         declared_unverified: None,
+        unverified_reason: None,
         progress: None,
         base_attribution: None,
         failures_account_for_red: false,
@@ -1789,7 +1791,7 @@ fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
     };
     let citation = "[rust-lint@1542233c033a](cairn://p/cairn/check-observations/424649)";
     let mut rust_lint = handoff_lane("rust-lint", Unverified, Some("obs-rl"));
-    rust_lint.declared_unverified = Some("no baseline for main tree abc".to_string());
+    rust_lint.unverified_reason = Some("no baseline for main tree abc".to_string());
     rust_lint.citation = Some(citation.to_string());
     rust_lint.lint_findings = Some(UnattributedLintFindings {
         tool: "clippy".to_string(),
@@ -1799,7 +1801,7 @@ fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
         more: 5,
     });
     let mut lint = handoff_lane("lint", Unverified, None);
-    lint.declared_unverified = Some("no baseline for main tree abc".to_string());
+    lint.unverified_reason = Some("no baseline for main tree abc".to_string());
     lint.lint_findings = Some(UnattributedLintFindings {
         tool: "eslint".to_string(),
         total: 1,
@@ -2125,6 +2127,7 @@ async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
         notice: None,
         lint_findings: None,
         declared_unverified: None,
+        unverified_reason: None,
         progress: None,
         base_attribution: None,
         failures_account_for_red: false,
@@ -2208,6 +2211,7 @@ fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
         notice: None,
         lint_findings: None,
         declared_unverified: None,
+        unverified_reason: None,
         progress: None,
         base_attribution: None,
         failures_account_for_red: false,
@@ -2269,6 +2273,7 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
         notice: None,
         lint_findings: None,
         declared_unverified: None,
+        unverified_reason: None,
         progress: None,
         base_attribution: None,
         failures_account_for_red: false,
@@ -2456,6 +2461,7 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         notice: (when == "main").then(|| main_only_notice(name)),
         lint_findings: None,
         declared_unverified: None,
+        unverified_reason: None,
         progress: None,
         base_attribution: None,
         failures_account_for_red: false,
@@ -5710,6 +5716,7 @@ mod settled_endings {
                 notice: None,
                 lint_findings: None,
                 declared_unverified: None,
+                unverified_reason: None,
                 progress: None,
                 base_attribution: None,
                 failures_account_for_red: false,

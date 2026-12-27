@@ -1,4 +1,7 @@
 use super::*;
+use cairn_checks::verdict::{
+    verdict_evidence, verdict_evidence_with_expectation, UnverifiedReason, VerdictEvidence,
+};
 
 fn linked_check_machine(name: &str) -> String {
     format!("[{name}](cairn://executors/{name})")
@@ -601,11 +604,14 @@ pub fn format_check_summary(
                 '\u{26a0}'
             } else if !o.passed {
                 '\u{2717}'
-            } else if o
-                .parsed
-                .as_ref()
-                .is_some_and(|p| p.is_incomplete_lint() || p.unverified.is_some())
-            {
+            } else if matches!(
+                verdict_evidence(o.passed, o.parsed.as_ref()),
+                VerdictEvidence::Unverified(
+                    UnverifiedReason::Declared(_)
+                        | UnverifiedReason::IncompleteLint
+                        | UnverifiedReason::IncompleteEnumeration
+                )
+            ) {
                 '\u{26a0}'
             } else {
                 '\u{2713}'
@@ -634,6 +640,29 @@ pub fn format_check_summary(
     out
 }
 
+pub(super) fn run_evidence(
+    command: &str,
+    passed: bool,
+    parsed: Option<&ParsedCheckResult>,
+) -> VerdictEvidence {
+    verdict_evidence_with_expectation(
+        passed,
+        parsed.map(ParsedCheckResult::verdict_facts).as_ref(),
+        Some(crate::execution::check_parsers::is_test_runner_command(
+            command,
+        )),
+    )
+}
+
+pub(super) fn board_entry(command: &str, outcome: &CheckOutcome) -> (&'static str, Option<String>) {
+    let evidence = run_evidence(command, outcome.passed, outcome.parsed.as_ref());
+    let annotation = match &evidence {
+        VerdictEvidence::Unverified(_) => Some(evidence.words()),
+        _ => summary_annotation(outcome),
+    };
+    (evidence.state().as_str(), annotation)
+}
+
 pub(super) fn summary_annotation(o: &CheckOutcome) -> Option<String> {
     if let Some(streak) = o.suppressed_after {
         return Some(format!(
@@ -645,6 +674,11 @@ pub(super) fn summary_annotation(o: &CheckOutcome) -> Option<String> {
     let declared = o.parsed.as_ref().and_then(|p| p.unverified.as_deref());
     if let (true, Some(reason)) = (o.passed, declared) {
         parts.push(format!("unverified \u{2014} {reason}"));
+    } else if let incomplete
+    @ VerdictEvidence::Unverified(UnverifiedReason::IncompleteEnumeration) =
+        verdict_evidence(o.passed, o.parsed.as_ref())
+    {
+        parts.push(incomplete.words());
     } else if o.passed {
         match test_parse {
             Some(p) if p.is_fast_tier() && p.tests_run() > 0 => parts.extend(p.fast_tier_label()),

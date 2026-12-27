@@ -106,8 +106,8 @@ pub(crate) use planning::InfraScopeInputs;
 use planning::{holds_no_verdict, needs_execution, sealed_coordinates, slot_check_env, GroupWait};
 pub use planning::{verify_review_tree, ReviewTreeGateResult};
 use render::{
-    check_dispatch, describe_ms, live_node_base, narrate_dispatch, summary_annotation,
-    write_check_attributions,
+    board_entry, check_dispatch, describe_ms, live_node_base, narrate_dispatch, run_evidence,
+    summary_annotation, write_check_attributions,
 };
 pub use render::{
     describe_decline, describe_machine_standing, describe_queued_hold, format_check_summary,

@@ -1004,6 +1004,7 @@ fn status(name: &str, state: NodeCheckState) -> NodeCheckStatus {
         notice: None,
         lint_findings: None,
         declared_unverified: None,
+        unverified_reason: None,
         progress: None,
         base_attribution: None,
         failures_account_for_red: false,
@@ -1499,17 +1500,14 @@ fn section_renders_cached_verdicts_and_inlines_failure_output() {
 #[test]
 fn an_unverified_lane_says_unverified_once_on_checks() {
     let mut lint = status("rust-lint", NodeCheckState::Unverified);
-    lint.declared_unverified = Some("no baseline for main tree abc".to_string());
+    lint.unverified_reason = Some("no baseline for main tree abc".to_string());
     let plain = status("rust-tests", NodeCheckState::Unverified);
     let s = format_checks_section(&[lint, plain], WaveCadence::default()).unwrap();
     assert!(
         s.contains("- ⚠ rust-lint: unverified \u{2014} no baseline for main tree abc\n"),
         "{s}"
     );
-    assert!(
-        s.contains("- ⚠ rust-tests: unverified \u{2014} no structured coverage result\n"),
-        "{s}"
-    );
+    assert!(s.contains("- ⚠ rust-tests: unverified\n"), "{s}");
     assert!(!s.contains("unverified \u{2014} unverified"), "{s}");
 }
 
@@ -1518,7 +1516,7 @@ fn an_unverified_lint_lane_lists_its_tree_findings_beneath_it() {
     use cairn_checks::lint_baseline::{ShownLintFinding, UnattributedLintFindings};
     let citation = "[rust-lint@1542233c033a](cairn://p/cairn/check-observations/424649)";
     let mut unverified = status("rust-lint", NodeCheckState::Unverified);
-    unverified.declared_unverified = Some("no baseline for main tree abc".to_string());
+    unverified.unverified_reason = Some("no baseline for main tree abc".to_string());
     unverified.citation = Some(citation.to_string());
     unverified.lint_findings = Some(UnattributedLintFindings {
         tool: "clippy".to_string(),

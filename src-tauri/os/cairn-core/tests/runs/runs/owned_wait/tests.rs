@@ -92,6 +92,7 @@ fn a_settled_resume_carries_the_verdict_the_lanes_and_the_gaps() {
         notice: None,
         lint_findings: None,
         declared_unverified: None,
+        unverified_reason: None,
         progress: None,
         base_attribution: None,
         failures_account_for_red: false,

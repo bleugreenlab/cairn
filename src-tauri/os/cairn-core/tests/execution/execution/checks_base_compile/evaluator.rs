@@ -968,6 +968,7 @@ note: function defined here
     #[tokio::test]
     async fn a_repair_on_main_rearms_a_held_branch_that_did_not_move() {
         use cairn_core::execution::checks_base_compile::store;
+        use cairn_core_base::storage::RowExt;
         use std::sync::Arc;
 
         let bin = cairn_core_base::jj::tests::jj_bin().expect("jj is a required test toolchain");
@@ -1025,6 +1026,12 @@ note: function defined here
         .await
         .unwrap();
         cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
+        {
+            use cairn_core::internal::orchestrator::lifecycle::review_push_testing::{
+                attach_build_topology, NodeRole,
+            };
+            attach_build_topology(&db, "j", NodeRole::Builder).await;
+        }
         let search = Arc::new(
             cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
                 .unwrap(),
@@ -1149,7 +1156,47 @@ note: function defined here
             store::pending_rearms(&db, Some("p")).await.unwrap(),
             demands
         );
-        drop(slot);
+
+        db.execute(
+            "UPDATE turn_end_check_attempts SET sealed_commit=?1 WHERE id='a1'",
+            (head.as_str(),),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE jobs SET turn_end_check_attempt_id='a1' WHERE id='j'",
+            (),
+        )
+        .await
+        .unwrap();
+        slot.finish("completed", "check wave completed").await;
+
+        assert!(store::pending_rearms(&db, Some("p"))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.query_all(
+                "SELECT state,successor_attempt_id FROM check_compile_holds",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap(),
+            [("rearmed".to_string(), demand.successor.attempt_id.clone())],
+            "the released wave's slot goes to the reserved successor"
+        );
+        assert_eq!(
+            db.query_all(
+                "SELECT id FROM turn_end_check_attempts WHERE id<>'a1'",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap(),
+            [demand.successor.attempt_id.clone()],
+            "exactly one successor wave is launched"
+        );
     }
 
     const RUST_LINT_380168: &str = "\

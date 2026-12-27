@@ -996,6 +996,7 @@ mod tests {
             notice: None,
             lint_findings: None,
             declared_unverified: None,
+            unverified_reason: None,
             progress: None,
             base_attribution: None,
             failures_account_for_red: false,
@@ -1121,7 +1122,7 @@ mod tests {
     #[test]
     fn an_unverified_lane_line_says_unverified_once() {
         let mut lint = lane("rust-lint", NodeCheckState::Unverified);
-        lint.declared_unverified = Some("no baseline for main tree abc".to_string());
+        lint.unverified_reason = Some("no baseline for main tree abc".to_string());
         let plain = lane("rust-tests", NodeCheckState::Unverified);
         let snap = snapshot(vec![lint, plain], HeadTurn::Idle, false);
         let line =
@@ -1130,10 +1131,7 @@ mod tests {
             line(&snap.statuses[0]),
             "- rust-lint: unverified \u{2014} no baseline for main tree abc"
         );
-        assert_eq!(
-            line(&snap.statuses[1]),
-            "- rust-tests: unverified \u{2014} no structured coverage result"
-        );
+        assert_eq!(line(&snap.statuses[1]), "- rust-tests: unverified");
     }
 
     #[test]
