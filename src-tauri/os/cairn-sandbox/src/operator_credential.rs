@@ -24,9 +24,9 @@ pub const OPERATOR_CREDENTIAL_REFUSAL: &str = concat!(
     "and a runner's own `mcp_auth_secret` are the credentials of the person at the desktop and of ",
     "the runner itself, so a process holding one could approve its own escalation or act outside ",
     "its run; `secrets.sealed` holds every stored credential, sealed, and `clients/` holds ",
-    "enrolled client keys. No agent process may read, ",
-    "copy, link, rename, or write them, and the kernel refuses ",
-    "the access below the tool layer. This is not a file permission or a containment crossing: no fence answer, ",
+    "enrolled client keys. No agent process may read, copy, link, rename, or write them or the file-backed key that unlocks the store. ",
+    "On macOS, Seatbelt also enforces this boundary below the tool layer. ",
+    "This is not a file permission or a containment crossing: no fence answer, ",
     "`allowAll`, or permission response changes it. A run calls back with the credential Cairn ",
     "gave it, and authority requests are answered by the operator in the desktop app."
 );
@@ -36,6 +36,7 @@ pub struct OperatorCredentialFloor {
     os_home: Option<PathBuf>,
     homes: Vec<PathBuf>,
     named: Vec<PathBuf>,
+    secret_store_keys: Vec<PathBuf>,
     private_roots: Vec<PathBuf>,
 }
 
@@ -45,6 +46,7 @@ impl OperatorCredentialFloor {
             cairn_common::paths::os_home_dir(),
             [cairn_common::paths::cairn_home()],
         )
+        .with_secret_store_keys(cairn_common::auth::secret_store_key_paths())
         .with_private_roots(crate::held_executor_private_roots().iter().cloned())
     }
 
@@ -231,9 +233,15 @@ impl OperatorCredentialFloor {
             os_home: os_home.map(|home| resolve(&home)),
             homes: Vec::new(),
             named: Vec::new(),
+            secret_store_keys: Vec::new(),
             private_roots: Vec::new(),
         };
         homes.into_iter().fold(floor, Self::with_home)
+    }
+
+    fn with_secret_store_keys(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.secret_store_keys = paths.into_iter().map(|path| resolve(&path)).collect();
+        self
     }
 
     pub fn with_home(mut self, home: impl AsRef<Path>) -> Self {
@@ -255,6 +263,13 @@ impl OperatorCredentialFloor {
     }
 
     fn names_resolved_credential(&self, path: &Path) -> bool {
+        if self
+            .secret_store_keys
+            .iter()
+            .any(|key| same_path(key, path))
+        {
+            return true;
+        }
         let (Some(name), Some(dir)) = (path.file_name(), path.parent()) else {
             return false;
         };
@@ -530,6 +545,15 @@ impl OperatorCredentialFloor {
                     .map(literal_rule),
             );
         }
+        for key in &self.secret_store_keys {
+            credentials.push(literal_rule(key));
+            home_nodes.extend(
+                key.ancestors()
+                    .skip(1)
+                    .filter(|dir| dir.parent().is_some())
+                    .map(literal_rule),
+            );
+        }
         let (client_roots, client_ancestors) = self.home_subtree_sbpl_filters(ENROLLED_CLIENT_DIR);
         credentials.extend(client_roots);
         home_nodes.extend(client_ancestors);
@@ -678,7 +702,10 @@ impl Confinement {
         // exists, so it cannot preplant rebuild inputs.
         if floor.holds_a_credential()
             || !floor.private_roots.is_empty()
-            || (cfg!(target_os = "macos") && (floor.os_home.is_some() || !floor.named.is_empty()))
+            || (cfg!(target_os = "macos")
+                && (floor.os_home.is_some()
+                    || !floor.named.is_empty()
+                    || !floor.secret_store_keys.is_empty()))
         {
             Self::CredentialFloor
         } else {
@@ -1129,6 +1156,71 @@ mod tests {
 
     fn floor_at(os_home: &Path) -> OperatorCredentialFloor {
         OperatorCredentialFloor::new(Some(os_home.to_path_buf()), [])
+    }
+
+    #[test]
+    fn file_backed_keys_are_credentials_without_a_cairn_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = resolve(temp.path());
+        let key = root.join("config/cairn/secret-store-dev.key");
+        let floor = OperatorCredentialFloor::new(None, []).with_secret_store_keys([key.clone()]);
+        assert!(floor.names_credential(&key));
+        assert!(floor.names_credential(&root.join("config/./cairn/secret-store-dev.key")));
+        assert!(!floor.names_credential(&root.join("secret-store-dev.key")));
+        assert!(!floor.names_credential(&key.with_file_name("ordinary")));
+        let rules = floor.credential_sbpl_rules();
+        assert!(rules.contains(&format!(
+            "(deny file-read-data file-write* {})",
+            literal_rule(&key)
+        )));
+        let unlink = rules
+            .lines()
+            .find(|line| line.starts_with("(deny file-write-unlink "))
+            .unwrap();
+        assert!(unlink.contains(&literal_rule(&root.join("config/cairn"))));
+        assert!(unlink.contains(&literal_rule(&root.join("config"))));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_protects_file_backed_keys_live() {
+        if crate::skip_without_nested_sandbox("seatbelt_protects_file_backed_keys_live") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = resolve(temp.path());
+        let config = root.join("config");
+        let key = config.join("cairn/secret-store-dev.key");
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(&key, "synthetic key").unwrap();
+        std::fs::write(root.join("secret-store-dev.key"), "ordinary").unwrap();
+        let floor = OperatorCredentialFloor::new(None, []).with_secret_store_keys([key.clone()]);
+        let confinement = Confinement::for_branch_code_on(&floor);
+        assert!(matches!(confinement, Confinement::CredentialFloor));
+
+        let run = |script: &str| {
+            let (program, args) =
+                confinement.wrap_argv_on(&floor, "/bin/sh", &["-c".into(), script.into()]);
+            std::process::Command::new(program)
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap()
+        };
+        let control = run("/bin/cat secret-store-dev.key; echo writable > config/cairn/ordinary");
+        assert!(control.status.success(), "{control:?}");
+        assert_eq!(control.stdout, b"ordinary");
+        for script in [
+            "/bin/cat config/cairn/secret-store-dev.key",
+            "echo changed > config/cairn/secret-store-dev.key",
+            "/bin/mv config/cairn moved",
+            "/bin/mv config moved",
+        ] {
+            let result = run(script);
+            assert!(!result.status.success(), "{script}: {result:?}");
+            assert!(result.stdout.is_empty(), "{script}: {result:?}");
+        }
+        assert_eq!(std::fs::read(&key).unwrap(), b"synthetic key");
     }
 
     #[cfg(target_os = "macos")]
