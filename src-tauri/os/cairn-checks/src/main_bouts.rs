@@ -1,12 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::{render_bracket, short_commit, Bracket, BracketMerge, LaneKey, MAX_IDS_PER_GROUP};
-
-pub(super) const BOUT_CAP_MS: i64 = 45 * 60 * 1000;
+pub const BOUT_CAP_MS: i64 = 45 * 60 * 1000;
 
 const REMEMBERED_MS: i64 = 24 * 60 * 60 * 1000;
 
-pub(super) const BOUT_KEY: &str = "main-cadence-bout:";
+pub const BOUT_KEY: &str = "main-cadence-bout:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[doc(hidden)]
@@ -35,7 +33,7 @@ impl Fact {
         }
     }
 
-    pub(super) fn of_the_tree(self) -> bool {
+    pub fn of_the_tree(self) -> bool {
         matches!(self, Fact::Removed | Fact::NewlyGreen | Fact::FirstGreen)
     }
 
@@ -47,7 +45,7 @@ impl Fact {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct Movement {
-    pub(super) moves: Vec<String>,
+    pub moves: Vec<String>,
     #[doc(hidden)]
     pub tests: Vec<(Fact, String)>,
 }
@@ -128,7 +126,7 @@ struct Told {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct Telling {
-    pub(super) thread: String,
+    pub thread: String,
     #[doc(hidden)]
     pub content: String,
     #[doc(hidden)]
@@ -155,7 +153,7 @@ impl Bouts {
         bout.pending.insert(lane);
     }
 
-    pub(super) fn is_armed(&self, project: &str, thread: &str, lane: &LaneKey) -> bool {
+    pub fn is_armed(&self, project: &str, thread: &str, lane: &LaneKey) -> bool {
         self.open
             .get(&(project.to_string(), thread.to_string()))
             .is_some_and(|bout| bout.pending.contains(lane))
@@ -968,6 +966,94 @@ mod tests {
         assert!(!told[0].wakes);
         assert!(told[0].content.contains(
             "- rust-tests · linux on `bbs` · `tip000000000`: death — no linux executor attached (already posted in full with its incident filing)"
+        ));
+    }
+}
+
+pub const MAX_IDS_PER_GROUP: usize = 10;
+const MAX_BRACKET: usize = 60;
+pub type LaneKey = (String, String);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct BracketMerge {
+    #[doc(hidden)]
+    pub commit: String,
+    #[doc(hidden)]
+    pub subject: String,
+    #[doc(hidden)]
+    pub pr: Option<i64>,
+    #[doc(hidden)]
+    pub issue: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct Bracket {
+    #[doc(hidden)]
+    pub merges: Vec<BracketMerge>,
+    #[doc(hidden)]
+    pub truncated: bool,
+    #[doc(hidden)]
+    pub unavailable: Option<String>,
+}
+
+#[doc(hidden)]
+pub fn short_commit(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
+}
+
+pub fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+
+pub fn render_bracket(out: &mut String, heading: &str, bracket: &Bracket) {
+    if let Some(error) = bracket.unavailable.as_deref() {
+        out.push_str(&format!(
+            "\n**{heading}:** could not be read ({}).\n",
+            truncate(error, 300)
+        ));
+        return;
+    }
+    out.push_str(&format!(
+        "\n**{heading} ({}{})**\n",
+        bracket.merges.len(),
+        if bracket.truncated {
+            "+, walk truncated"
+        } else {
+            ""
+        }
+    ));
+    if bracket.merges.is_empty() {
+        out.push_str("- none\n");
+    }
+    for merge in bracket.merges.iter().rev().take(MAX_BRACKET) {
+        let mut refs = Vec::new();
+        if let Some(pr) = merge.pr {
+            refs.push(format!("#{pr}"));
+        }
+        if let Some(issue) = merge.issue.as_deref() {
+            refs.push(issue.to_string());
+        }
+        let refs = if refs.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", refs.join(" · "))
+        };
+        out.push_str(&format!(
+            "- `{}`{refs} — {}\n",
+            short_commit(&merge.commit),
+            truncate(&merge.subject, 140)
+        ));
+    }
+    if bracket.merges.len() > MAX_BRACKET {
+        out.push_str(&format!(
+            "- … and {} earlier\n",
+            bracket.merges.len() - MAX_BRACKET
         ));
     }
 }

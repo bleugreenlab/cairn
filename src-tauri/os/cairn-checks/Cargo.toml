@@ -15,6 +15,7 @@ cairn-db = { path = "../cairn-db" }
 cairn-domain = { path = "../cairn-domain" }
 cairn-fleet = { path = "../cairn-fleet" }
 cairn-platform = { path = "../cairn-platform" }
+cairn-uri = { path = "../cairn-uri" }
 cairn-vcs = { path = "../cairn-vcs" }
 chrono = "0.4"
 globset = "0.4"

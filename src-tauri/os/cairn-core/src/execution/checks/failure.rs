@@ -60,9 +60,8 @@ impl StopEnding {
 }
 
 pub(crate) use cairn_checks::failure::{
-    cargo_json_compile_errors, compile_failure, host_ended_compile, human_compile_errors,
-    main_compile_evidence, reported_cargo_packages, rust_error_code, CompileErrorRecord,
-    CompileFailure, CompileFingerprint, CompileSite, CompileTarget, CompileTargets, HostEnding,
+    cargo_json_compile_errors, compile_failure, human_compile_errors, main_compile_evidence,
+    reported_cargo_packages, rust_error_code, CompileErrorRecord, CompileFingerprint, CompileSite,
     StoredCompileEvidence,
 };
 

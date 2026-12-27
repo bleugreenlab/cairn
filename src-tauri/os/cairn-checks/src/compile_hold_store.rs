@@ -62,7 +62,7 @@ pub struct HoldEvidence {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HoldState {
+pub enum HoldState {
     Intent,
     Held,
     RearmPending,
@@ -121,7 +121,7 @@ pub struct RearmOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClaimOutcome {
+pub enum ClaimOutcome {
     Claimed(u64),
     AlreadyClaimed,
     NoDemand,
@@ -373,7 +373,7 @@ pub async fn held_for_head(
     .await
 }
 
-pub(crate) async fn refresh_incident(
+pub async fn refresh_incident(
     db: &LocalDb,
     key: &HoldKey,
     incident: Option<&str>,
@@ -396,7 +396,7 @@ pub(crate) async fn refresh_incident(
     Ok(changed != 0)
 }
 
-pub(crate) async fn held(db: &LocalDb, project_id: Option<&str>) -> DbResult<Vec<HoldRecord>> {
+pub async fn held(db: &LocalDb, project_id: Option<&str>) -> DbResult<Vec<HoldRecord>> {
     match project_id {
         Some(project_id) => {
             db.query_all(
@@ -565,7 +565,7 @@ pub async fn pending_rearms(db: &LocalDb, project_id: Option<&str>) -> DbResult<
     Ok(demands)
 }
 
-pub(crate) async fn claim_rearm_conn(
+pub async fn claim_rearm_conn(
     conn: &TrackedConnection,
     job_id: &str,
     successor_attempt_id: &str,
@@ -596,9 +596,9 @@ pub(crate) async fn claim_rearm_conn(
 }
 
 #[cfg(test)]
-use crate::execution::cache::retire_answered_conn;
+use crate::cache::retire_answered_conn;
 
-pub(crate) async fn retire_superseded_conn(
+pub async fn retire_superseded_conn(
     conn: &TrackedConnection,
     job: &str,
     attempt: &str,
@@ -623,12 +623,7 @@ pub(crate) async fn retire_superseded_conn(
     Ok(())
 }
 
-pub(crate) async fn retire(
-    db: &LocalDb,
-    keys: &[HoldKey],
-    reason: &str,
-    now_ms: i64,
-) -> DbResult<u64> {
+pub async fn retire(db: &LocalDb, keys: &[HoldKey], reason: &str, now_ms: i64) -> DbResult<u64> {
     let keys = keys.to_vec();
     let reason = reason.to_string();
     db.write(|conn| {
@@ -660,7 +655,7 @@ pub(crate) async fn retire(
     .await
 }
 
-pub(crate) async fn retire_issue(db: &LocalDb, issue_id: &str, now_ms: i64) -> DbResult<()> {
+pub async fn retire_issue(db: &LocalDb, issue_id: &str, now_ms: i64) -> DbResult<()> {
     db.execute(
         "UPDATE check_compile_holds
          SET state='retired',retire_reason='review issue resolved',updated_at_ms=?2
@@ -672,12 +667,7 @@ pub(crate) async fn retire_issue(db: &LocalDb, issue_id: &str, now_ms: i64) -> D
     Ok(())
 }
 
-pub(crate) async fn retire_job(
-    db: &LocalDb,
-    job_id: &str,
-    reason: &str,
-    now_ms: i64,
-) -> DbResult<u64> {
+pub async fn retire_job(db: &LocalDb, job_id: &str, reason: &str, now_ms: i64) -> DbResult<u64> {
     db.execute(
         "UPDATE check_compile_holds
          SET state='retired',retire_reason=?2,updated_at_ms=?3

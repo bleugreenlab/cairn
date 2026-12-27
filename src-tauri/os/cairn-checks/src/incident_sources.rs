@@ -139,3 +139,146 @@ pub async fn finish_source(
     .await?;
     Ok(())
 }
+
+#[doc(hidden)]
+pub const SOURCE_STUCK_ATTEMPTS: i64 = 3;
+const SOURCE_STUCK_AGE_S: i64 = 3600;
+#[doc(hidden)]
+pub const SOURCE_GRACE_S: i64 = 30;
+
+#[derive(Debug)]
+pub struct SourceHealth {
+    pub pending: i64,
+    pub held_for_corroboration: i64,
+    pub held_observations: i64,
+    pub stuck: i64,
+    examples: Vec<String>,
+}
+
+impl SourceHealth {
+    #[doc(hidden)]
+    pub fn backlogged(&self) -> bool {
+        self.pending > 0 || self.stuck > 0
+    }
+
+    pub fn holds_anything(&self) -> bool {
+        self.backlogged() || self.held_for_corroboration > 0
+    }
+}
+
+impl std::fmt::Display for SourceHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "main incident preparation: {} pending source events overdue (already attempted, or unacknowledged past {}s)",
+            self.pending, SOURCE_GRACE_S
+        )?;
+        if self.held_for_corroboration > 0 {
+            write!(
+                f,
+                "; {} held for corroboration",
+                self.held_for_corroboration
+            )?;
+        }
+        write!(
+            f,
+            "; retention holds {} canonical observations until durable filing acknowledgement",
+            self.held_observations
+        )?;
+        if self.stuck > 0 {
+            write!(
+                f,
+                "; FAIL-TO-FILE: {} sources at {} attempts or {}s age",
+                self.stuck, SOURCE_STUCK_ATTEMPTS, SOURCE_STUCK_AGE_S
+            )?;
+            for example in &self.examples {
+                write!(f, "\n- {example}")?;
+            }
+            if self.stuck > self.examples.len() as i64 {
+                write!(
+                    f,
+                    "\n- {} more stuck sources retained in main_incident_sources",
+                    self.stuck - self.examples.len() as i64
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn source_health(
+    db: &LocalDb,
+    project: Option<&str>,
+    own: Option<&str>,
+    now: i64,
+) -> DbResult<SourceHealth> {
+    let (pending, held_for_corroboration, held_observations, stuck) = db
+        .query_one(
+            "SELECT COALESCE(SUM(CASE WHEN (held_until IS NULL OR held_until<=?4)
+                    AND (?5 IS NULL OR event_key<>?5)
+                    AND (attempts>0 OR COALESCE(held_until,created_at)<=?6) THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN held_until>?4 THEN 1 ELSE 0 END),0),
+                COUNT(DISTINCT observation_id),
+                COALESCE(SUM(CASE WHEN (held_until IS NULL OR held_until<=?4)
+                    AND (attempts>=?3 OR COALESCE(held_until,created_at)<=?2) THEN 1 ELSE 0 END),0)
+         FROM main_incident_sources WHERE processed_at IS NULL AND (?1 IS NULL OR project_id=?1)",
+            params![
+                project,
+                now - SOURCE_STUCK_AGE_S,
+                SOURCE_STUCK_ATTEMPTS,
+                now,
+                own,
+                now - SOURCE_GRACE_S
+            ],
+            |r| Ok((r.i64(0)?, r.i64(1)?, r.i64(2)?, r.i64(3)?)),
+        )
+        .await?;
+    let examples = if stuck > 0 {
+        db.query_all(
+            "SELECT s.event_key,s.observation_id,s.attempts,s.created_at,s.error,
+                    o.number,p.key
+               FROM main_incident_sources s
+               LEFT JOIN check_result_observations o ON o.id=s.observation_id
+               LEFT JOIN projects p ON p.id=s.project_id
+             WHERE s.processed_at IS NULL AND (?1 IS NULL OR s.project_id=?1)
+               AND (s.held_until IS NULL OR s.held_until<=?4)
+               AND (s.attempts>=?3 OR COALESCE(s.held_until,s.created_at)<=?2)
+             ORDER BY s.created_at,s.project_id,s.event_key LIMIT 10",
+            params![
+                project,
+                now - SOURCE_STUCK_AGE_S,
+                SOURCE_STUCK_ATTEMPTS,
+                now
+            ],
+            move |r| {
+                let error = r.opt_text(4)?.unwrap_or_else(|| "pending delivery".into());
+                let error: String = error.chars().take(200).collect();
+                let observation = match (r.opt_text(1)?, r.opt_i64(5)?, r.opt_text(6)?) {
+                    (None, ..) => "none (row-less attempt)".to_string(),
+                    (Some(_), Some(number), Some(key)) => {
+                        cairn_uri::build_project_check_observation_uri(&key, number as u64)
+                    }
+                    (Some(_), Some(number), None) => format!("number {number}"),
+                    (Some(_), None, _) => "none (unnumbered)".to_string(),
+                };
+                Ok(format!(
+                    "source `{}`; held observation {observation}; attempts {}; age {}s; reason: {}",
+                    r.text(0)?,
+                    r.i64(2)?,
+                    now.saturating_sub(r.i64(3)?),
+                    error
+                ))
+            },
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    Ok(SourceHealth {
+        pending,
+        held_for_corroboration,
+        held_observations,
+        stuck,
+        examples,
+    })
+}

@@ -1101,6 +1101,7 @@ dependencies = [
  "cairn-domain",
  "cairn-fleet",
  "cairn-platform",
+ "cairn-uri",
  "cairn-vcs",
  "chrono",
  "ctor",

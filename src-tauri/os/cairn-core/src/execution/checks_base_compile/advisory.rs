@@ -18,7 +18,7 @@ use super::evaluator::{
     compile_pass_crates, fingerprint_sites, normalize_fingerprint, pass_covers, source_resolver,
     unchanged_compile_inputs,
 };
-use super::{candidates, policy, Candidate, PLATFORMS};
+use cairn_checks::compile_hold::{candidates, policy, Candidate, PLATFORMS};
 
 #[doc(hidden)]
 pub struct CompileAdvisory {

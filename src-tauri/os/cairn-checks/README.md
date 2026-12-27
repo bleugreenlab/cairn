@@ -25,7 +25,7 @@ requirements; `cairn-fleet` handles executor admission and placement.
 Normal direct workspace dependencies in [`Cargo.toml`](Cargo.toml):
 `cairn-cfg-gates`, `cairn-checkenv`, `cairn-common`, `cairn-config`,
 `cairn-core-base`, `cairn-db`, `cairn-domain`, `cairn-fleet`,
-`cairn-platform`, and `cairn-vcs`. The private test
+`cairn-platform`, `cairn-uri`, and `cairn-vcs`. The private test
 `desktop_and_bootstrap_crates_do_not_depend_on_runtime` guards the desktop and
 bootstrap dependency graphs.
 

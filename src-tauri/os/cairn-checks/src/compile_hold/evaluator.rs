@@ -3,12 +3,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::execution::checks::{
-    compile_failure, CompileFailure, CompileFingerprint, CompileTargets,
-};
-use crate::execution::checks_main::first_parent_ancestry;
-use crate::execution::inputs::{ResolvedInputs, RustCompileProof, TreeBlobs, TreeSnapshot};
-use crate::execution::main_incidents_store::open_repair_for_observation;
+use crate::failure::{compile_failure, CompileFailure, CompileFingerprint, CompileTargets};
+use crate::incident_evidence::open_repair_for_observation;
+use crate::inputs::{ResolvedInputs, RustCompileProof, TreeBlobs, TreeSnapshot};
+use crate::main_ancestry::first_parent_ancestry;
 use cairn_core_base::jj::{self, JjEnv};
 use cairn_core_base::storage::LocalDb;
 
@@ -19,7 +17,7 @@ use super::{candidates, policy, Candidate};
 pub struct CompileHoldReason {
     pub merge_base: String,
     pub observed_commit: String,
-    pub(crate) observation_id: String,
+    pub observation_id: String,
     pub observation: String,
     pub repair: Option<String>,
     pub fingerprint: CompileFingerprint,
@@ -66,7 +64,7 @@ pub struct LaneProof {
 }
 
 impl LaneProof {
-    pub(crate) fn observed(platforms: BTreeSet<String>, crates: &BTreeSet<String>) -> Self {
+    pub fn observed(platforms: BTreeSet<String>, crates: &BTreeSet<String>) -> Self {
         Self {
             platforms,
             compile: RustCompileProof {
@@ -191,12 +189,10 @@ pub async fn evaluate(
             let inputs = ResolvedInputs::rust_for_tree(&tree);
             for (idx, failure) in rows {
                 let packages = match &observations[idx].evidence {
-                    Some(super::StoredCompileEvidence::Failed { cargo_packages, .. }) => {
-                        cargo_packages.clone()
-                    }
-                    _ => {
-                        crate::execution::checks::reported_cargo_packages(&observations[idx].output)
-                    }
+                    Some(crate::failure::StoredCompileEvidence::Failed {
+                        cargo_packages, ..
+                    }) => cargo_packages.clone(),
+                    _ => crate::failure::reported_cargo_packages(&observations[idx].output),
                 };
                 let Some(fingerprint) =
                     normalize_fingerprint(failure.fingerprint, &entries, &inputs, &packages)
@@ -220,7 +216,7 @@ pub async fn evaluate(
         let relevant_commands = failures
             .iter()
             .filter_map(|failure| match &observations[failure.row].evidence {
-                Some(super::StoredCompileEvidence::Failed { command, .. }) => {
+                Some(crate::failure::StoredCompileEvidence::Failed { command, .. }) => {
                     Some(command.as_str())
                 }
                 _ => None,
@@ -265,7 +261,7 @@ pub async fn evaluate(
                 .iter()
                 .filter(|witness| {
                     let command = match &observations[witness.row].evidence {
-                        Some(super::StoredCompileEvidence::Failed { command, .. }) => {
+                        Some(crate::failure::StoredCompileEvidence::Failed { command, .. }) => {
                             Some(command.as_str())
                         }
                         _ => None,
@@ -322,7 +318,7 @@ pub async fn evaluate(
     Ok(held)
 }
 
-pub(super) fn fingerprint_sites(fingerprint: &CompileFingerprint) -> BTreeSet<String> {
+pub fn fingerprint_sites(fingerprint: &CompileFingerprint) -> BTreeSet<String> {
     fingerprint
         .diagnostics
         .iter()
@@ -330,7 +326,7 @@ pub(super) fn fingerprint_sites(fingerprint: &CompileFingerprint) -> BTreeSet<St
         .collect()
 }
 
-pub(super) fn unchanged_compile_inputs(
+pub fn unchanged_compile_inputs(
     inputs: &ResolvedInputs,
     crates: &BTreeSet<String>,
     sites: &BTreeSet<String>,
@@ -349,7 +345,7 @@ pub(super) fn unchanged_compile_inputs(
     !policy::touches_compile_inputs(changes, &roots, sites)
 }
 
-pub(super) fn compile_pass_crates(
+pub fn compile_pass_crates(
     jj: &JjEnv,
     repository: &Path,
     observations: &[Candidate],
@@ -357,7 +353,7 @@ pub(super) fn compile_pass_crates(
 ) -> HashMap<String, BTreeSet<String>> {
     let mut pass_crates = HashMap::new();
     for row in observations.iter().filter(|row| row.passed) {
-        let Some(super::StoredCompileEvidence::Passed {
+        let Some(crate::failure::StoredCompileEvidence::Passed {
             command,
             compiled_crates,
         }) = &row.evidence
@@ -376,9 +372,7 @@ pub(super) fn compile_pass_crates(
         let blobs = TreeBlobs { jj, repository };
         let tree = TreeSnapshot::new(Some(&entries), &blobs);
         let inputs = ResolvedInputs::rust_for_tree(&tree);
-        if let Some(crates) =
-            crate::execution::selection::command_compiled_crates(command, &inputs, &tree)
-        {
+        if let Some(crates) = crate::selection::command_compiled_crates(command, &inputs, &tree) {
             pass_crates
                 .entry(row.id.clone())
                 .or_default()
@@ -388,7 +382,7 @@ pub(super) fn compile_pass_crates(
     pass_crates
 }
 
-pub(super) fn pass_covers(
+pub fn pass_covers(
     pass: &Candidate,
     failed: &Candidate,
     crates: &BTreeSet<String>,
@@ -399,14 +393,14 @@ pub(super) fn pass_covers(
             .get(&pass.id)
             .is_some_and(|built| crates.is_subset(built))
         && matches!((&pass.evidence, &failed.evidence),
-            (Some(super::StoredCompileEvidence::Passed { command: pass, .. }),
-             Some(super::StoredCompileEvidence::Failed { command: failed, .. })) if pass == failed)
+            (Some(crate::failure::StoredCompileEvidence::Passed { command: pass, .. }),
+             Some(crate::failure::StoredCompileEvidence::Failed { command: failed, .. })) if pass == failed)
 }
 
 fn raw_failure_for_row(row: &Candidate) -> Option<CompileFailure> {
     match &row.evidence {
         Some(evidence) => evidence.failure(),
-        None if row.output.chars().count() < crate::execution::checks::OUTPUT_TAIL_CHARS
+        None if row.output.chars().count() < crate::failure::OUTPUT_TAIL_CHARS
             && !row.output.contains('…') =>
         {
             compile_failure(&row.output, |path| Some(path.to_string()))
@@ -415,7 +409,7 @@ fn raw_failure_for_row(row: &Candidate) -> Option<CompileFailure> {
     }
 }
 
-pub(super) fn normalize_fingerprint(
+pub fn normalize_fingerprint(
     mut fingerprint: CompileFingerprint,
     entries: &[(String, String)],
     inputs: &ResolvedInputs,
@@ -439,7 +433,7 @@ pub(super) fn normalize_fingerprint(
     Some(fingerprint)
 }
 
-pub(super) fn source_resolver<'a>(
+pub fn source_resolver<'a>(
     entries: &'a [(String, String)],
     inputs: &ResolvedInputs,
     packages: &BTreeSet<(String, String)>,

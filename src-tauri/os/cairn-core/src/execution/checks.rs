@@ -61,11 +61,10 @@ use failure::{
     with_build_service_advisory, FailureClassification,
 };
 pub(crate) use failure::{
-    cargo_json_compile_errors, check_result_from_cell_outcome, compile_failure, host_ended_compile,
+    cargo_json_compile_errors, check_result_from_cell_outcome, compile_failure,
     human_compile_errors, reported_cargo_packages, rust_error_code, CheckExecutionFailure,
-    CompileErrorRecord, CompileFailure, CompileFingerprint, CompileSite, CompileTarget,
-    CompileTargets, HostEnding, RustcSpan, StopEnding, StoredCompileEvidence, SubstrateFailure,
-    SubstrateFailureShape, OUTPUT_TAIL_CHARS,
+    CompileErrorRecord, CompileFingerprint, CompileSite, RustcSpan, StopEnding,
+    StoredCompileEvidence, SubstrateFailure, SubstrateFailureShape, OUTPUT_TAIL_CHARS,
 };
 #[cfg(test)]
 use manual::run_manual_configured_check_with_progress;

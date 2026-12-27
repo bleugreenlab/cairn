@@ -1,15 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::execution::checks::{CompileTarget, CompileTargets};
-use crate::execution::inputs::RustCompileProof;
+use crate::failure::{CompileTarget, CompileTargets};
+use crate::inputs::RustCompileProof;
 
 use super::Candidate;
 
-pub(super) fn reaches(
-    targets: &CompileTargets,
-    command: Option<&str>,
-    proof: &RustCompileProof,
-) -> bool {
+pub fn reaches(targets: &CompileTargets, command: Option<&str>, proof: &RustCompileProof) -> bool {
     if proof.replays.is_some() && proof.replays.as_deref() == command {
         return true;
     }
@@ -20,7 +16,7 @@ pub(super) fn reaches(
     })
 }
 
-pub(super) fn touches_compile_inputs(
+pub fn touches_compile_inputs(
     changes: &[String],
     crate_roots: &BTreeSet<String>,
     diagnostic_files: &BTreeSet<String>,
@@ -45,7 +41,7 @@ pub(super) fn touches_compile_inputs(
     })
 }
 
-pub(super) fn covered_platforms<'a>(
+pub fn covered_platforms<'a>(
     failures: &[&'a Candidate],
     passes: &[&Candidate],
     depth: &BTreeMap<&str, usize>,
@@ -55,7 +51,7 @@ pub(super) fn covered_platforms<'a>(
     covered_platforms_with_recovery(failures, passes, depth, viable, pass_covers, |_, _| false)
 }
 
-pub(super) fn covered_platforms_with_recovery<'a>(
+pub fn covered_platforms_with_recovery<'a>(
     failures: &[&'a Candidate],
     passes: &[&Candidate],
     depth: &BTreeMap<&str, usize>,
