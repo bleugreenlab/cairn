@@ -2031,11 +2031,13 @@ checks:
 extraInputs:
   rust:verification-specs:
   - src-tauri/verification-specs/tests/**
-  - src-tauri/os/cairn-workflow-core/**
-  - src-tauri/os/cairn-common/**
-  - src-tauri/os/cairn-uri/**
-  - src-tauri/os/cairn-sandbox/**
-  - src-tauri/os/cairn-codec/**
+  # The crates the specs call. Their manifests and build scripts select the
+  # specs through the dependency edges.
+  - src-tauri/os/cairn-workflow-core/src/**
+  - src-tauri/os/cairn-common/src/**
+  - src-tauri/os/cairn-uri/src/**
+  - src-tauri/os/cairn-sandbox/src/**
+  - src-tauri/os/cairn-codec/src/**
   ts:scripts:
   - bench/cairn-sim/**/*.ts
   - tools/cairn-mqtt/**/*.ts
