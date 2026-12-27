@@ -150,6 +150,7 @@ pub(crate) async fn note_confirmed_conn(
     conn: &TrackedConnection,
     artifact_id: &str,
     via: DoneVia,
+    appearance: Option<&cairn_common::identity::AppearanceSnapshot>,
 ) -> DbResult<bool> {
     let mut rows = conn
         .query(
@@ -187,16 +188,21 @@ pub(crate) async fn note_confirmed_conn(
     if is_report_terminal(&snapshot, &node_id).as_deref() != Some(output_name.as_str()) {
         return Ok(false);
     }
+    let appearance = appearance
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| cairn_core_base::storage::DbError::internal(error.to_string()))?;
     conn.execute(
         "UPDATE executions
             SET report_resolution_artifact_id = ?2, report_resolution_via = ?3,
-                report_resolution_at = ?4
+                report_resolution_at = ?4, report_resolution_appearance_json = ?5
           WHERE id = ?1",
         params![
             execution_id.as_str(),
             artifact_id,
             via.as_str(),
-            chrono::Utc::now().timestamp()
+            chrono::Utc::now().timestamp(),
+            appearance
         ],
     )
     .await?;
@@ -208,6 +214,7 @@ pub(crate) struct DoneRecord {
     pub artifact_uri: Option<String>,
     pub title: Option<String>,
     pub via: DoneVia,
+    pub appearance_json: Option<String>,
 }
 
 pub(crate) async fn done_record_conn(
@@ -216,29 +223,35 @@ pub(crate) async fn done_record_conn(
 ) -> DbResult<DoneRecord> {
     let mut rows = conn
         .query(
-            "SELECT id, report_resolution_artifact_id, report_resolution_via
+            "SELECT id, report_resolution_artifact_id, report_resolution_via, report_resolution_appearance_json
                FROM executions WHERE issue_id = ?1 AND lifecycle = 'canonical'
               ORDER BY seq DESC LIMIT 1",
             params![issue_id],
         )
         .await?;
     let canonical = match rows.next().await? {
-        Some(row) => Some((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        Some(row) => Some((
+            row.text(0)?,
+            row.opt_text(1)?,
+            row.opt_text(2)?,
+            row.opt_text(3)?,
+        )),
         None => None,
     };
     drop(rows);
-    let Some((execution_id, intent_artifact, intent_via)) = canonical else {
+    let Some((execution_id, intent_artifact, intent_via, intent_appearance)) = canonical else {
         return Ok(DoneRecord {
             artifact_uri: None,
             title: None,
             via: DoneVia::Manual,
+            appearance_json: None,
         });
     };
     if let Some(artifact_id) = intent_artifact {
         conn.execute(
             "UPDATE executions
                 SET report_resolution_artifact_id = NULL, report_resolution_via = NULL,
-                    report_resolution_at = NULL
+                    report_resolution_at = NULL, report_resolution_appearance_json = NULL
               WHERE id = ?1",
             params![execution_id.as_str()],
         )
@@ -251,6 +264,7 @@ pub(crate) async fn done_record_conn(
                 .as_deref()
                 .and_then(DoneVia::parse)
                 .unwrap_or(DoneVia::Confirmation),
+            appearance_json: intent_appearance,
         });
     }
     let artifact_id = latest_confirmed_report_conn(conn, &execution_id).await?;
@@ -262,6 +276,7 @@ pub(crate) async fn done_record_conn(
         artifact_uri,
         title,
         via: DoneVia::Manual,
+        appearance_json: None,
     })
 }
 
@@ -360,7 +375,8 @@ pub(crate) async fn pending_report_conn(
         let (artifact_uri, title) = artifact_reference_conn(conn, &artifact_id).await?;
         return Ok(Some(PendingReport {
             job_id,
-            artifact_uri: artifact_uri.unwrap_or(artifact_id),
+            artifact_uri: artifact_uri.unwrap_or_else(|| artifact_id.clone()),
+            artifact_id,
             title: title.unwrap_or(name),
         }));
     }
@@ -370,6 +386,7 @@ pub(crate) async fn pending_report_conn(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingReport {
     pub job_id: String,
+    artifact_id: String,
     pub artifact_uri: String,
     pub title: String,
 }
@@ -390,7 +407,9 @@ pub async fn confirm_pending_report(
     confirmer: &crate::execution::checkpoints::Confirmer,
     dry_run: bool,
 ) -> Result<Option<PendingReport>, ReportConfirmError> {
-    use crate::execution::checkpoints::{check_confirmation, confirm_gated_artifact, ConfirmError};
+    use crate::execution::checkpoints::{
+        check_confirmation, confirm_gated_artifact_as, ConfirmError, ConfirmTarget, Confirmer,
+    };
     let failed = |error: String| ReportConfirmError {
         report: None,
         error: Box::new(ConfirmError::Failed(error)),
@@ -407,7 +426,12 @@ pub async fn confirm_pending_report(
     let outcome = if dry_run {
         check_confirmation(orch, &report.job_id, confirmer).await
     } else {
-        confirm_gated_artifact(orch, &report.job_id, confirmer, None)
+        let target = ConfirmTarget {
+            artifact_id: matches!(confirmer, Confirmer::RemoteOperator(_))
+                .then(|| report.artifact_id.clone()),
+            ..Default::default()
+        };
+        confirm_gated_artifact_as(orch, &report.job_id, confirmer, target)
             .await
             .map(|_| ())
     };
@@ -586,7 +610,7 @@ async fn clear_intent(db: &LocalDb, execution_id: &str) -> Result<(), String> {
     db.execute(
         "UPDATE executions
             SET report_resolution_artifact_id = NULL, report_resolution_via = NULL,
-                report_resolution_at = NULL
+                report_resolution_at = NULL, report_resolution_appearance_json = NULL
           WHERE id = ?1",
         params![execution_id],
     )

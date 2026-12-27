@@ -383,6 +383,7 @@ pub(crate) async fn confirm_artifact(
                     conn,
                     &artifact.id,
                     crate::execution::report_resolution::DoneVia::Confirmation,
+                    appearance.as_ref(),
                 )
                 .await?;
                 if let Some(appearance) = appearance {

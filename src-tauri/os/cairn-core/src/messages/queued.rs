@@ -225,14 +225,7 @@ pub fn enqueue_with_operator_provenance(
             serde_json::to_string(source).map_err(|e| e.to_string())
         })
         .transpose()?;
-    let mut provenance =
-        serde_json::json!({"kind":"operator","surface":"job_queue","principal":actor});
-    if let Some(remote) = remote {
-        provenance["appearance"] =
-            serde_json::to_value(&remote.appearance).map_err(|error| error.to_string())?;
-        provenance["actor_label"] = serde_json::json!(remote.actor_label);
-    }
-    let provenance = provenance.to_string();
+    let provenance = operator_provenance(actor, remote);
     if cairn_db::operator_deliveries::author_principal(&provenance).is_none() {
         return Err("operator source requires a human or machine principal".into());
     }
@@ -248,6 +241,19 @@ pub fn enqueue_with_operator_provenance(
         )
         .await
     })
+}
+
+fn operator_provenance(
+    actor: &cairn_common::identity::PrincipalRef,
+    remote: Option<&cairn_db::remote_lifecycle::RemoteActor>,
+) -> String {
+    let mut provenance =
+        serde_json::json!({"kind":"operator","surface":"job_queue","principal":actor});
+    if let Some(remote) = remote {
+        provenance["appearance"] = serde_json::json!(remote.appearance);
+        provenance["actor_label"] = serde_json::json!(remote.actor_label);
+    }
+    provenance.to_string()
 }
 
 async fn record_operator_message(
@@ -299,7 +305,11 @@ async fn record_operator_message(
                     let stored = provenance_rows.next().await?;
                     let stored_provenance = stored.as_ref().map(|row| row.opt_text(0)).transpose()?.flatten();
                     let stored_source = stored.as_ref().map(|row| row.opt_text(1)).transpose()?.flatten();
-                    if stored_provenance != author_provenance || stored_source != source_payload {
+                    let same_authority = match (stored_provenance.as_deref(), author_provenance.as_deref()) {
+                        (Some(stored), Some(incoming)) => cairn_db::remote_lifecycle::same_request_payload(stored, incoming),
+                        (left, right) => left == right,
+                    };
+                    if !same_authority || stored_source != source_payload {
                         return Err(cairn_core_base::storage::DbError::Row(
                             "queued-message request id belongs to different source authority".into(),
                         ));
@@ -586,6 +596,103 @@ pub fn delete(db: &LocalDb, id: &str) -> Result<(), String> {
         .await
         .map_err(|error| format!("Failed to delete queued message: {error}"))
     })
+}
+
+#[derive(Clone)]
+pub enum RemoteQueueMutation {
+    Edit(String),
+    Delete,
+    SetDelivery(Delivery),
+}
+
+async fn pending_operator_job_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    id: &str,
+) -> DbResult<Option<String>> {
+    let mut rows = conn
+        .query(
+            "SELECT job_id, operator_author_provenance FROM queued_messages
+             WHERE id = ?1 AND kind = 'operator' AND delivered_at IS NULL",
+            params![id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    if row
+        .opt_text(1)?
+        .as_deref()
+        .and_then(cairn_db::operator_deliveries::author_principal)
+        .is_some()
+    {
+        return Ok(Some(row.text(0)?));
+    }
+    Ok(None)
+}
+
+pub async fn pending_operator_job(db: &LocalDb, id: &str) -> Result<Option<String>, String> {
+    let id = id.to_owned();
+    db.read(|conn| {
+        let id = id.clone();
+        Box::pin(async move { pending_operator_job_conn(conn, &id).await })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub async fn mutate_as_remote_operator(
+    db: &LocalDb,
+    id: &str,
+    mutation: RemoteQueueMutation,
+    actor: &cairn_db::remote_lifecycle::RemoteActor,
+) -> Result<String, String> {
+    let id = id.to_owned();
+    let actor = actor.clone();
+    db.write(|conn| {
+        let (id, mutation, actor) = (id.clone(), mutation.clone(), actor.clone());
+        Box::pin(async move {
+            let job_id = pending_operator_job_conn(conn, &id).await?.ok_or_else(|| {
+                cairn_core_base::storage::DbError::Row(
+                    "pending operator-authored message not found".into(),
+                )
+            })?;
+            match mutation {
+                RemoteQueueMutation::Edit(content) => {
+                    let editor = operator_provenance(actor.appearance.principal(), Some(&actor));
+                    conn.execute(
+                        "UPDATE queued_messages SET content = ?1, operator_source_payload = '{}',
+                            operator_author_provenance = ?2
+                         WHERE id = ?3",
+                        params![content.as_str(), editor.as_str(), id.as_str()],
+                    )
+                    .await?;
+                }
+                RemoteQueueMutation::Delete => {
+                    conn.execute(
+                        "DELETE FROM queued_messages WHERE id = ?1",
+                        params![id.as_str()],
+                    )
+                    .await?;
+                    actor
+                        .record_conn(conn, &job_id, "delete_queued_message")
+                        .await?;
+                }
+                RemoteQueueMutation::SetDelivery(delivery) => {
+                    conn.execute(
+                        "UPDATE queued_messages SET delivery = ?1 WHERE id = ?2",
+                        params![delivery.as_str(), id.as_str()],
+                    )
+                    .await?;
+                    actor
+                        .record_conn(conn, &job_id, "set_queued_message_delivery")
+                        .await?;
+                }
+            }
+            Ok(job_id)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub async fn claim_steer_for_job_async(

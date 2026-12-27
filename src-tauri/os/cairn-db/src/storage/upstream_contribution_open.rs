@@ -184,6 +184,7 @@ pub struct StackChoiceRow {
     pub chosen_facts_version: i64,
     pub chosen_at_ms: i64,
     pub replay_released: bool,
+    pub appearance: Option<cairn_common::identity::AppearanceSnapshot>,
 }
 
 fn stack_choice_row(r: &crate::turso::Row) -> DbResult<StackChoiceRow> {
@@ -194,14 +195,18 @@ fn stack_choice_row(r: &crate::turso::Row) -> DbResult<StackChoiceRow> {
         chosen_facts_version: r.i64(3)?,
         chosen_at_ms: r.i64(4)?,
         replay_released: r.opt_i64(5)?.is_some(),
+        appearance: r
+            .opt_text(6)?
+            .map(|value| serde_json::from_str(&value).map_err(|e| error(e.to_string())))
+            .transpose()?,
     })
 }
 
 const STACK_CHOICE_COLUMNS: &str = "request_id,execution_id,choice,chosen_facts_version,\
-     chosen_at_ms,replay_released_at_ms";
+     chosen_at_ms,replay_released_at_ms,appearance_json";
 
 const STACK_CHOICE_LIVE: &str = "SELECT request_id,execution_id,choice,chosen_facts_version,\
-     chosen_at_ms,replay_released_at_ms
+     chosen_at_ms,replay_released_at_ms,appearance_json
        FROM upstream_contribution_stack_choices
       WHERE request_id=?1 AND cleared_at_ms IS NULL";
 
@@ -280,18 +285,19 @@ pub(crate) async fn record_stack_choice_conn(
 ) -> DbResult<()> {
     conn.execute(
         "INSERT INTO upstream_contribution_stack_choices
-           (request_id,execution_id,choice,chosen_facts_version,chosen_at_ms,cleared_at_ms)
-         VALUES(?1,?2,?3,?4,?5,NULL)
+           (request_id,execution_id,choice,chosen_facts_version,chosen_at_ms,cleared_at_ms,appearance_json)
+         VALUES(?1,?2,?3,?4,?5,NULL,?6)
          ON CONFLICT(request_id) DO UPDATE SET choice=excluded.choice,
            chosen_facts_version=excluded.chosen_facts_version,
            chosen_at_ms=excluded.chosen_at_ms, cleared_at_ms=NULL,
-           replay_released_at_ms=NULL",
+           replay_released_at_ms=NULL, appearance_json=excluded.appearance_json",
         params![
             row.request_id.clone(),
             row.execution_id.clone(),
             row.choice.as_str(),
             row.chosen_facts_version,
-            row.chosen_at_ms
+            row.chosen_at_ms,
+            row.appearance.as_ref().map(serde_json::to_string).transpose().map_err(|e| error(e.to_string()))?
         ],
     )
     .await?;

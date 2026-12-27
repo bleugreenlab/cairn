@@ -257,6 +257,30 @@ pub async fn search_content_across(
     Ok(out)
 }
 
+pub async fn search_content_in_project(
+    dbs: &cairn_core_base::db::DbState,
+    query: &str,
+    filters: SearchFilters,
+) -> Result<Vec<SearchResult>, String> {
+    let project = filters
+        .project_id
+        .clone()
+        .ok_or("A project is required for scoped search")?;
+    let mut results = search_content_scoped(
+        &dbs.local,
+        &dbs.search_index(),
+        query,
+        Some(filters),
+        ReadLimits::Paged,
+        None,
+        Some(std::slice::from_ref(&project)),
+        &mut SearchTiming::starting_at(Instant::now()),
+    )
+    .await?;
+    results.retain(|result| result.project_id == project);
+    Ok(results)
+}
+
 pub async fn search_content(
     db: &LocalDb,
     index: &SearchIndex,

@@ -11,7 +11,7 @@ use cairn_common::executor_protocol::{
     ProcessTreeAdoptionChange, ProcessTreeAdoptionOutcome, ResourceReservation,
     COMMAND_RESOURCE_IDENTITY_VERSION,
 };
-use cairn_common::identity::PrincipalRef;
+use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_common::requests::{
     RequestAcceptance, RequestAttemptOutcome, RequestFilter, RequestKind, RequestState,
 };
@@ -2078,7 +2078,7 @@ impl RequestConsumer for RebuildConsumer {
         &self,
         orch: &Orchestrator,
         context: &AcceptedRequestContext,
-        operator: &PrincipalRef,
+        appearance: &AppearanceSnapshot,
     ) -> Result<(), String> {
         let id = rebuild_id(&context.acceptance().attempt_id);
         self.ingest
@@ -2108,7 +2108,11 @@ impl RequestConsumer for RebuildConsumer {
             return Err(format!("cancellation refused during {phase}: the rebuild has passed stop-runner and will finish or roll back by itself"));
         }
         // WHY: The actor owns the stop fence; only it can say whether a racing cancellation marker arrived in time.
-        write_marker(&self.host.rebuilds.join(&id).join("cancel"), operator)
+        write_marker(
+            &self.host.rebuilds.join(&id).join("cancel"),
+            appearance.principal(),
+            Some(appearance),
+        )
     }
 
     async fn proceed(
@@ -2128,12 +2132,23 @@ impl RequestConsumer for RebuildConsumer {
         if row.outcome.is_some() || open_phase_name(&row) != Some(RELAUNCH_WAIT) {
             return Err("the rebuild is not waiting to relaunch".into());
         }
-        write_marker(&self.host.rebuilds.join(&id).join("proceed"), operator)
+        write_marker(
+            &self.host.rebuilds.join(&id).join("proceed"),
+            operator,
+            None,
+        )
     }
 }
 
-fn write_marker(marker: &Path, operator: &PrincipalRef) -> Result<(), String> {
-    let content = json!({"requestedAt": chrono::Utc::now().to_rfc3339(), "operator": operator});
+fn write_marker(
+    marker: &Path,
+    operator: &PrincipalRef,
+    appearance: Option<&AppearanceSnapshot>,
+) -> Result<(), String> {
+    let mut content = json!({"requestedAt": chrono::Utc::now().to_rfc3339(), "operator": operator});
+    if let Some(appearance) = appearance {
+        content["appearance"] = json!(appearance);
+    }
     match write_private(marker, format!("{content}\n").as_bytes(), 0o600) {
         Ok(()) => Ok(()),
         Err(_) if marker.is_file() => Ok(()),

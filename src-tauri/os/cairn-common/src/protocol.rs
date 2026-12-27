@@ -39,6 +39,7 @@ pub enum DispatchOrigin {
     EnrolledRemoteClient {
         enrollment_id: String,
         principal: Box<crate::identity::PrincipalRef>,
+        page_project_id: Option<String>,
     },
     RelayedJobProcess(RelayedJobProcess),
     ApiClient(Box<ApiClientOrigin>),

@@ -346,6 +346,52 @@ pub async fn list_requests(
         Ok(out)
     }) }).await
 }
+pub async fn list_project_requests(
+    db: &LocalDb,
+    workspace: &str,
+    project_key: &str,
+    filter: &RequestFilter,
+    limit: usize,
+) -> DbResult<Vec<OperatorRequest>> {
+    let workspace = workspace.to_owned();
+    let prefix = format!("cairn://p/{project_key}/");
+    let filter = filter.clone();
+    let limit = super::sql_limit(Some(limit));
+    db.read(move |conn| {
+        let workspace = workspace.clone();
+        let prefix = prefix.clone();
+        let filter = filter.clone();
+        Box::pin(async move {
+            let mut rows = conn.query(
+                "SELECT (SELECT MIN(rep.id) FROM requests rep WHERE rep.cohort_id=c.id AND rep.state=c.state)
+                   FROM requests r JOIN request_cohorts c ON c.id=r.cohort_id
+                  WHERE r.workspace_id=?1 AND (?2 IS NULL OR c.state=?2) AND (?3 IS NULL OR r.kind=?3)
+                    AND EXISTS(SELECT 1 FROM request_requesters x WHERE x.request_id=r.id)
+                    AND NOT EXISTS(
+                        SELECT 1 FROM request_cohort_members cm JOIN request_requesters x ON x.request_id=cm.request_id
+                         WHERE cm.cohort_id=c.id
+                           AND (substr(x.origin_uri,1,length(?4))<>?4 COLLATE NOCASE
+                             OR COALESCE(substr(x.owner_uri,1,length(?4)),'')<>?4 COLLATE NOCASE))
+                  GROUP BY r.cohort_id ORDER BY MAX(r.updated_at) DESC,r.cohort_id LIMIT ?5 OFFSET ?6",
+                params![workspace, filter.status.map(|s| s.as_str().to_owned()),
+                    filter.kind.map(|k| k.as_str().to_owned()), prefix, limit, filter.offset.unwrap_or(0).max(0)],
+            ).await?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next().await? {
+                ids.push(row.text(0)?);
+            }
+            drop(rows);
+            let mut cards = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(card) = get_conn(conn, &id).await? {
+                    cards.push(card);
+                }
+            }
+            Ok(cards)
+        })
+    }).await
+}
+
 async fn enqueue(
     conn: &TrackedConnection,
     request: &str,
@@ -2059,6 +2105,31 @@ pub async fn refresh_facts(
         })
     }).await
 }
+pub fn is_remote_card_operator(actor: &PrincipalRef, appearance: &AppearanceSnapshot) -> bool {
+    let evidence = appearance.evidence();
+    matches!(actor, PrincipalRef::Machine { .. })
+        && appearance.principal() == actor
+        && evidence.transport == AppearanceTransport::RemoteClient
+        && evidence.verification.method() == VerificationMethod::EnrolledDeviceCredential
+        && evidence.verification.status() == VerificationStatus::Verified
+        && appearance.delegation().is_empty()
+        && appearance.terminal_represented().is_none()
+        && appearance.validate().is_ok()
+}
+
+fn draft_operator(actor: &PrincipalRef, appearance: &AppearanceSnapshot) -> DbResult<()> {
+    if is_remote_card_operator(actor, appearance) {
+        return Ok(());
+    }
+    operator(actor, appearance)?;
+    if appearance.evidence().transport != AppearanceTransport::AuthenticatedDesktop {
+        return Err(error(
+            "A contribution draft requires a desktop or enrolled operator",
+        ));
+    }
+    Ok(())
+}
+
 fn operator(actor: &PrincipalRef, appearance: &AppearanceSnapshot) -> DbResult<()> {
     appearance
         .validate()
@@ -2205,12 +2276,7 @@ pub async fn supply_contribution_fields(
     db: &LocalDb,
     supply: &ContributionFieldSupply,
 ) -> DbResult<OperatorRequest> {
-    operator(&supply.operator, &supply.appearance)?;
-    if supply.appearance.evidence().transport != AppearanceTransport::AuthenticatedDesktop {
-        return Err(error(
-            "operator-written fields are saved only by the human operator on the desktop card",
-        ));
-    }
+    draft_operator(&supply.operator, &supply.appearance)?;
     for field in &supply.fields {
         if !nonblank(&field.name) || field.sha256 != sha256_hex(&field.text) {
             return Err(error("a supplied field names itself and hashes its text"));
@@ -2232,10 +2298,24 @@ pub async fn supply_contribution_fields(
             if r.facts.as_ref().map(|f| f.version) != Some(supply.facts_version) {
                 return Err(error("stale displayed facts"));
             }
-            let opens = cairn_domain::contribution_filing::decode(r.target.as_deref())
-                .is_ok_and(|filing| filing.act == ContributionAct::Open);
-            if !opens {
-                return Err(error("only an open card takes operator-written fields"));
+            let filing =
+                cairn_domain::contribution_filing::decode(r.target.as_deref()).map_err(error)?;
+            let takes_fields = match filing.act {
+                ContributionAct::Open | ContributionAct::Comment => true,
+                ContributionAct::Update => r
+                    .facts
+                    .as_ref()
+                    .and_then(|facts| {
+                        serde_json::from_value::<ActorFacts>(facts.document.clone()).ok()
+                    })
+                    .and_then(|facts| facts.upstream_contribution)
+                    .is_some_and(|act| act.body.is_some()),
+                ContributionAct::Adopt => false,
+            };
+            if !takes_fields {
+                return Err(error(
+                    "this contribution act takes no operator-written fields",
+                ));
             }
             let canonical = r
                 .member_request_ids
@@ -2290,12 +2370,7 @@ pub async fn choose_contribution_stacking(
     db: &LocalDb,
     chosen: &ContributionStackChoice,
 ) -> DbResult<OperatorRequest> {
-    operator(&chosen.operator, &chosen.appearance)?;
-    if chosen.appearance.evidence().transport != AppearanceTransport::AuthenticatedDesktop {
-        return Err(error(
-            "whether a cut stacks is chosen only by the human operator on the desktop card",
-        ));
-    }
+    draft_operator(&chosen.operator, &chosen.appearance)?;
     let chosen = chosen.clone();
     db.exclusive(move |conn| {
         let chosen = chosen.clone();
@@ -2342,6 +2417,7 @@ pub async fn choose_contribution_stacking(
                     chosen_facts_version: chosen.facts_version,
                     chosen_at_ms: chosen.now * 1000,
                     replay_released: false,
+                    appearance: Some(chosen.appearance.clone()),
                 },
             )
             .await?;
@@ -3297,7 +3373,9 @@ pub async fn decline_request(
     if !nonblank(reason) {
         return Err(error("decline requires a nonblank reason"));
     }
-    operator(actor, appearance)?;
+    if !is_remote_card_operator(actor, appearance) {
+        operator(actor, appearance)?;
+    }
     db.exclusive(move |conn| { let request=request_owned.clone(); let reason=reason_owned.clone(); let actor=actor_owned.clone(); let appearance=appearance_owned.clone(); Box::pin(async move {let request=request.as_str(); let reason=reason.as_str(); let actor=&actor; let appearance=&appearance;
         let r=get_conn(conn,request).await?.ok_or_else(||error("request not found"))?;
         if r.state!=RequestState::Open||r.revision!=revision {return Err(error("stale or non-open request"));}

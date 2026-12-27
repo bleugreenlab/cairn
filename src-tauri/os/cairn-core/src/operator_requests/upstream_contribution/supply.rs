@@ -72,11 +72,17 @@ pub async fn choose_stacking(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<OperatorRequest, String> {
-    refuse_operator(principal, appearance, STACK_CARD_ONLY)?;
+    let remote = cairn_db::storage::requests::is_remote_card_operator(principal, appearance);
+    if !remote {
+        refuse_operator(principal, appearance, STACK_CARD_ONLY)?;
+    }
     let request = cairn_db::storage::requests::get_request(&orch.db.local, &input.request_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("request {} does not exist", input.request_id))?;
+    if remote {
+        super::super::remote::require_owned(orch, &request).await?;
+    }
     const UNSTACKABLE: &str =
         "only an open card whose cut depends on another open contribution takes a choice to \
          stack; nothing was saved";
@@ -121,7 +127,9 @@ pub async fn choose_stacking(
     .await
     .map_err(|error| error.to_string())?;
     super::super::delivery::kick();
-    super::super::refresh_facts(orch, &input.request_id).await?;
+    if !remote {
+        super::super::refresh_facts(orch, &input.request_id).await?;
+    }
     cairn_db::storage::requests::get_request(&orch.db.local, &input.request_id)
         .await
         .map_err(|error| error.to_string())?
@@ -144,11 +152,17 @@ pub async fn supply_fields(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<OperatorRequest, String> {
-    refuse_supplier(principal, appearance)?;
+    let remote = cairn_db::storage::requests::is_remote_card_operator(principal, appearance);
+    if !remote {
+        refuse_supplier(principal, appearance)?;
+    }
     let request = cairn_db::storage::requests::get_request(&orch.db.local, &input.request_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("request {} does not exist", input.request_id))?;
+    if remote {
+        super::super::remote::require_owned(orch, &request).await?;
+    }
     const UNWRITABLE: &str = "only a card that opens a pull request, edits its body or replies \
          on it takes operator-written fields";
     if request.kind != RequestKind::UpstreamContribution || request.state != RequestState::Open {
@@ -163,36 +177,45 @@ pub async fn supply_fields(
                 .into(),
         );
     }
-    let declared: Vec<(String, bool)> = match filing.act {
-        ContributionAct::Open => {
-            let (repo, db) = super::open::project_repo(orch, &filing).await?;
-            human_fields(
-                super::open::settings(orch, &db, &filing, &repo)
-                    .await?
-                    .unwrap_or_default(),
-            )
-        }
-        ContributionAct::Update => {
-            let edits_body = request
-                .facts
-                .as_ref()
-                .and_then(|facts| facts.document.pointer("/upstreamContribution/body"))
-                .is_some();
-            if !edits_body {
-                return Err(format!("{UNWRITABLE}; this update does not edit the body"));
+    let declared = if remote {
+        super::super::remote::refuse_redacted_fields(orch, &request, &input.fields).await?;
+        super::super::remote::displayed_fields(&request)
+    } else {
+        match filing.act {
+            ContributionAct::Open => {
+                let (repo, db) = super::open::project_repo(orch, &filing).await?;
+                human_fields(
+                    super::open::settings(orch, &db, &filing, &repo)
+                        .await?
+                        .unwrap_or_default(),
+                )
             }
-            let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &filing.project_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let store = super::store_for(orch, &db, &filing.project_id).await?;
-            human_fields(
-                super::open::policy(orch, &db, &filing.project_id, &store)
-                    .await?
-                    .unwrap_or_default(),
-            )
+            ContributionAct::Update => {
+                let edits_body = request
+                    .facts
+                    .as_ref()
+                    .and_then(|facts| {
+                        serde_json::from_value::<ActorFacts>(facts.document.clone()).ok()
+                    })
+                    .and_then(|facts| facts.upstream_contribution)
+                    .is_some_and(|act| act.body.is_some());
+                if !edits_body {
+                    return Err(format!("{UNWRITABLE}; this update does not edit the body"));
+                }
+                let db =
+                    cairn_core_base::routing::owning_db_for_project(&orch.db, &filing.project_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                let store = super::store_for(orch, &db, &filing.project_id).await?;
+                human_fields(
+                    super::open::policy(orch, &db, &filing.project_id, &store)
+                        .await?
+                        .unwrap_or_default(),
+                )
+            }
+            ContributionAct::Comment => vec![(super::comment::REPLY_FIELD.to_string(), false)],
+            ContributionAct::Adopt => return Err(UNWRITABLE.into()),
         }
-        ContributionAct::Comment => vec![(super::comment::REPLY_FIELD.to_string(), false)],
-        ContributionAct::Adopt => return Err(UNWRITABLE.into()),
     };
     let mut fields = Vec::with_capacity(input.fields.len());
     for field in input.fields {
@@ -244,7 +267,9 @@ pub async fn supply_fields(
     .await
     .map_err(|error| error.to_string())?;
     super::super::delivery::kick();
-    super::super::refresh_facts(orch, &input.request_id).await?;
+    if !remote {
+        super::super::refresh_facts(orch, &input.request_id).await?;
+    }
     cairn_db::storage::requests::get_request(&orch.db.local, &input.request_id)
         .await
         .map_err(|error| error.to_string())?

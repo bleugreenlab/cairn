@@ -1549,6 +1549,7 @@ checks:
     # src-tauri; its [env] reaches every build.
     - .cargo/**
     - bench/execution-placement/preregistration.json
+    - src/fixtures/remoteGuiInvokes.json
     - rust-toolchain*
     - .cairn/config.yaml
     - .cairn/services/echo/**
@@ -2031,6 +2032,8 @@ checks:
 # import.meta paths) and fails while one is undeclared; a read it cannot see
 # (a manifest list built in code, a build script's walk) is declared by hand.
 extraInputs:
+  rust:cairn-transport:
+  - src/fixtures/remoteGuiInvokes.json
   rust:workflow-specs:
   # The related Rust runner does not derive module tokens from crate roots.
   - src-tauri/os/cairn-workflow-core/src/**

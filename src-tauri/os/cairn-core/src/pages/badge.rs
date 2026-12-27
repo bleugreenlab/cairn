@@ -129,7 +129,8 @@ pub(crate) async fn evaluate(
             .await,
         );
     }
-    let db = match crate::threads::db_store::ThreadStore::open(&orch.db.local, thread_id).await {
+    let owner_db = orch.db.for_project(subject.project_key).await;
+    let db = match crate::threads::db_store::ThreadStore::open(&owner_db, thread_id).await {
         Ok(db) => db,
         Err(error) => {
             return Some(fail(orch, subject, actor, state, Some(&table_uri), error).await)
@@ -156,9 +157,18 @@ pub async fn page_badge_state(
     request: &PageBadgeRequest,
     actor: &Value,
 ) -> Result<Option<PageBadgeState>, PageCallError> {
+    page_badge_state_for_reader(orch, request, &PageReader::OwnerBadge, actor).await
+}
+
+pub async fn page_badge_state_for_reader(
+    orch: &Orchestrator,
+    request: &PageBadgeRequest,
+    reader: &PageReader,
+    actor: &Value,
+) -> Result<Option<PageBadgeState>, PageCallError> {
     let page = resolve(orch, &request.project_id, &request.page, request.version).await?;
     let subject = BadgeSubject::of_page(&page.project_id, &page.address, &page.owner, &page.row);
-    Ok(evaluate(orch, &subject, &PageReader::OwnerBadge, actor).await)
+    Ok(evaluate(orch, &subject, reader, actor).await)
 }
 
 const REMEMBERED_FAILURES: usize = 1024;

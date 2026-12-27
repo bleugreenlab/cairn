@@ -186,6 +186,16 @@ pub fn dismiss_operator_replacement(
     operation_id: &str,
     actor: &cairn_common::identity::PrincipalRef,
 ) -> Result<bool, String> {
+    dismiss_operator_replacement_with_actor(orch, job_id, operation_id, actor, None)
+}
+
+pub fn dismiss_operator_replacement_with_actor(
+    orch: &Orchestrator,
+    job_id: &str,
+    operation_id: &str,
+    actor: &cairn_common::identity::PrincipalRef,
+    remote: Option<cairn_db::remote_lifecycle::RemoteActor>,
+) -> Result<bool, String> {
     let db = owning_db(orch, job_id)?;
     let Some(operation) = run_db_blocking({
         let db = db.clone();
@@ -208,8 +218,18 @@ pub fn dismiss_operator_replacement(
         run_db_blocking(move || async move {
             db.write(|conn| {
                 let (job_id, operation_id) = (job_id.clone(), operation_id.clone());
+                let remote = remote.clone();
                 Box::pin(async move {
-                    journal::dismiss_draft_conn(conn, &job_id, &operation_id, now).await
+                    let dismissed =
+                        journal::dismiss_draft_conn(conn, &job_id, &operation_id, now).await?;
+                    if dismissed {
+                        if let Some(remote) = remote {
+                            remote
+                                .record_conn(conn, &job_id, "dismiss_operator_replacement")
+                                .await?;
+                        }
+                    }
+                    Ok(dismissed)
                 })
             })
             .await
@@ -314,18 +334,29 @@ pub fn replace_operator_delivery(
     orch: &Orchestrator,
     request: ReplaceRequest,
 ) -> Result<ReplaceOutcome, String> {
+    replace_operator_delivery_with_actor(orch, request, None)
+}
+
+pub fn replace_operator_delivery_with_actor(
+    orch: &Orchestrator,
+    request: ReplaceRequest,
+    remote: Option<cairn_db::remote_lifecycle::RemoteActor>,
+) -> Result<ReplaceOutcome, String> {
     let db = owning_db(orch, &request.job_id)?;
+    let payload = request_payload(&request, remote.as_ref());
     if let Some(prior) = operation_by_key(&db, &request)? {
-        return Ok(if prior.request_payload == request_payload(&request) {
-            outcome_of(&prior)
-        } else {
-            refused(ReplacementConflict::IdempotencyMismatch, &request.source)
-        });
+        return Ok(
+            if cairn_db::remote_lifecycle::same_request_payload(&prior.request_payload, &payload) {
+                outcome_of(&prior)
+            } else {
+                refused(ReplacementConflict::IdempotencyMismatch, &request.source)
+            },
+        );
     }
     if crate::threads::is_dormant_thread_session_sync(&db, &request.job_id) {
         return Err(crate::threads::dormant_thread_refusal());
     }
-    let (operation, fence) = match reserve(orch, &db, &request)? {
+    let (operation, fence) = match reserve(orch, &db, &request, payload)? {
         (ReserveOutcome::Reserved(operation), Some(fence)) => (operation, fence),
         (ReserveOutcome::Reserved(_), None) => {
             unreachable!("a reservation always raises its fence")
@@ -458,15 +489,22 @@ fn kept_correction_head(db: &Arc<LocalDb>, job_id: &str) -> Result<bool, String>
     })
 }
 
-fn request_payload(request: &ReplaceRequest) -> String {
-    serde_json::json!({
+fn request_payload(
+    request: &ReplaceRequest,
+    remote: Option<&cairn_db::remote_lifecycle::RemoteActor>,
+) -> String {
+    let mut payload = serde_json::json!({
         "actor": request.actor,
         "deliveryId": request.delivery_id,
         "expectedRevision": request.expected_revision,
         "expectedHistoryRevision": request.expected_history_revision,
         "source": request.source,
-    })
-    .to_string()
+    });
+    if let Some(remote) = remote {
+        payload["appearance"] = serde_json::json!(remote.appearance);
+        payload["actorLabel"] = serde_json::json!(remote.actor_label);
+    }
+    payload.to_string()
 }
 
 fn operation_by_key(
@@ -549,6 +587,7 @@ fn reserve(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     request: &ReplaceRequest,
+    payload: String,
 ) -> Result<(ReserveOutcome, Option<Fence>), String> {
     let lock = orch.job_launch_lock(&request.job_id);
     let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -576,7 +615,7 @@ fn reserve(
             None,
         ));
     };
-    let outcome = reserve_in(orch, db, request, head, session_id)?;
+    let outcome = reserve_in(orch, db, request, head, session_id, payload)?;
     // WHY: The reservation and fence must share launch authority so no turn can slip between them.
     let fence =
         matches!(outcome, ReserveOutcome::Reserved(_)).then(|| Fence::raise(&request.job_id));
@@ -589,10 +628,10 @@ fn reserve_in(
     request: &ReplaceRequest,
     head: crate::models::Turn,
     session_id: String,
+    payload: String,
 ) -> Result<ReserveOutcome, String> {
     let db = db.clone();
     let request = request.clone();
-    let payload = request_payload(&request);
     let now = orch.services.clock.now();
     run_db_blocking(move || async move {
         db.write(|conn| {

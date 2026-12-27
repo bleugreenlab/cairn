@@ -2,6 +2,7 @@ use super::*;
 use crate::agent_process::process::{GoalPause, GoalPauseOwner, JobPauseState};
 use crate::backends::stdin::GoalObservation;
 use cairn_core_base::storage::run_db_blocking;
+use cairn_db::remote_lifecycle::RemoteActor;
 use cairn_models::wire::codex_app_server::goal::GoalStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,19 +135,11 @@ pub(crate) fn goal_intent_for_run(orch: &Orchestrator, run_id: &str) -> Result<G
     })
 }
 
-pub(crate) fn record_goal_intent(
-    orch: &Orchestrator,
-    job_id: &str,
-    intent: GoalIntent,
-) -> Result<(), String> {
-    record_goal_intent_attributed(orch, job_id, intent, None)
-}
-
 pub(crate) fn record_goal_intent_attributed(
     orch: &Orchestrator,
     job_id: &str,
     intent: GoalIntent,
-    remote_stop: Option<cairn_db::remote_lifecycle::RemoteActor>,
+    remote_action: Option<(RemoteActor, &'static str)>,
 ) -> Result<(), String> {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
@@ -156,15 +149,15 @@ pub(crate) fn record_goal_intent_attributed(
             .map_err(|error| error.to_string())?;
         db.write(|conn| {
             let job_id = job_id.clone();
-            let remote_stop = remote_stop.clone();
+            let remote_action = remote_action.clone();
             Box::pin(async move {
                 conn.execute(
                     "UPDATE jobs SET goal_intent = ?1 WHERE id = ?2",
                     (intent.as_column(), job_id.as_str()),
                 )
                 .await?;
-                if let Some(actor) = remote_stop {
-                    actor.record_conn(conn, &job_id, "stop_job").await?;
+                if let Some((actor, action)) = remote_action {
+                    actor.record_conn(conn, &job_id, action).await?;
                 }
                 Ok(())
             })
@@ -252,8 +245,22 @@ pub fn set_job_goal_intent(
     job_id: &str,
     intent: GoalIntent,
 ) -> Result<JobGoalState, String> {
+    set_job_goal_intent_attributed(orch, job_id, intent, None)
+}
+
+pub fn set_job_goal_intent_attributed(
+    orch: &Orchestrator,
+    job_id: &str,
+    intent: GoalIntent,
+    remote: Option<RemoteActor>,
+) -> Result<JobGoalState, String> {
     let facts = load_goal_facts(orch, job_id)?.ok_or_else(|| format!("Job {job_id} not found"))?;
-    record_goal_intent(orch, job_id, intent)?;
+    record_goal_intent_attributed(
+        orch,
+        job_id,
+        intent,
+        remote.map(|actor| (actor, "set_job_goal_intent")),
+    )?;
     let live_run = facts
         .session_id
         .as_deref()
@@ -432,7 +439,7 @@ mod tests {
         .unwrap();
         assert_eq!(status(&relaunched), "paused", "the relaunch starts paused");
 
-        record_goal_intent(&orch, "j", GoalIntent::On).unwrap();
+        record_goal_intent_attributed(&orch, "j", GoalIntent::On, None).unwrap();
         let (mut control, untouched, requests) = codex_control("active");
         crate::backends::codex::apply_goal_intent_at_launch(
             &orch,
@@ -462,7 +469,7 @@ mod tests {
     async fn toggling_on_an_idle_job_waits_on_the_job_rather_than_running() {
         let (orch, _db) = goal_env("idle", "codex").await;
         let goal = register_codex(&orch, "r", "paused");
-        record_goal_intent(&orch, "j", GoalIntent::Off).unwrap();
+        record_goal_intent_attributed(&orch, "j", GoalIntent::Off, None).unwrap();
 
         let state = set_job_goal_intent(&orch, "j", GoalIntent::On).unwrap();
         assert_eq!(status(&goal), "paused");

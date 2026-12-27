@@ -190,7 +190,7 @@ pub trait RequestConsumer: Send + Sync {
         &self,
         _orch: &Orchestrator,
         _context: &AcceptedRequestContext,
-        _operator: &cairn_common::identity::PrincipalRef,
+        _operator: &cairn_common::identity::AppearanceSnapshot,
     ) -> Result<(), String> {
         Err(format!("{} has no bounded cancel", self.kind()))
     }

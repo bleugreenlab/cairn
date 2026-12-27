@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use cairn_common::identity::AppearanceTransport;
 use cairn_common::requests::{ContributionAuthorship, SegmentAuthor, SegmentPart};
 use cairn_config::project_settings::{ContributionObtain, ContributionSettings};
 use cairn_db::storage::upstream_contribution_open::{self as records, CurrentField, FieldSupply};
@@ -161,9 +162,15 @@ pub(crate) async fn sections_document(
                 )
                 .ok()
             });
-            let display = supplied_by
-                .as_ref()
-                .map(|principal| aliases.display(Some(principal), appearance.as_ref()));
+            let display = supplied_by.as_ref().map(|principal| {
+                let mut display = aliases.display(Some(principal), appearance.as_ref());
+                if let Some(appearance) = appearance.as_ref().filter(|appearance| {
+                    appearance.evidence().transport == AppearanceTransport::RemoteClient
+                }) {
+                    display.label = aliases.appearance_label(appearance);
+                }
+                display
+            });
             json!({
                 "part": section.part,
                 "text": section.text,
@@ -205,5 +212,133 @@ pub(crate) fn authorship(rendered: &render::Rendered) -> ContributionAuthorship 
     ContributionAuthorship {
         body_sha256: rendered.body_sha256.clone(),
         segments: rendered.segments.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_common::identity::{
+        Address, AppearanceEvidence, AppearanceSnapshot, CredentialRef, KeyBacking,
+        KeyBackingEvidence, PrincipalRef, VerificationMethod, VerificationRecord,
+        VerificationStatus, VerificationStrength, DEVICE_OWNER_AUTHENTICATION_ISSUER,
+    };
+
+    const INSTALLATION: &str = "studio";
+    const ENROLLMENT: &str = "tablet-enrollment";
+
+    fn installation() -> PrincipalRef {
+        PrincipalRef::Machine {
+            device_id: INSTALLATION.into(),
+        }
+    }
+
+    fn supply(
+        id: &str,
+        transport: AppearanceTransport,
+        address: Address,
+        verification: VerificationRecord,
+    ) -> FieldSupply {
+        let evidence =
+            AppearanceEvidence::new(transport, address, verification.clone(), 1, None).unwrap();
+        let appearance =
+            AppearanceSnapshot::new(installation(), evidence, Vec::new(), None).unwrap();
+        FieldSupply {
+            id: id.into(),
+            request_id: "request-1".into(),
+            produced_revision: 1,
+            operator_json: serde_json::to_string(&installation()).unwrap(),
+            appearance_json: serde_json::to_string(&appearance).unwrap(),
+            verification_json: serde_json::to_string(&verification).unwrap(),
+            fields: Vec::new(),
+            created_at: 1,
+        }
+    }
+
+    fn section(event_id: &str) -> render::Section {
+        render::Section {
+            part: SegmentPart::Field {
+                name: event_id.into(),
+                required: true,
+            },
+            text: "Ran it by hand".into(),
+            author: Some(SegmentAuthor::Supply {
+                event_id: event_id.into(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_desktop_card_names_the_device_only_for_text_a_device_supplied() {
+        let orch = crate::authorization::permission::testing::test_orchestrator().await;
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO executor_enrollments
+                 (device_kind, enrolled_endpoint_id, device_id, runner_device_id, credential_hash,
+                  enrolled_at, updated_at, expires_at, enrolling_principal, remote_display_name,
+                  remote_public_key, remote_asserted_key_backing, credential_generation)
+                 VALUES ('remote_client', ?1, ?1, ?2, 'test', 1, 1, 999, ?3, 'Tablet', ?4,
+                         'os_backed', 7)",
+                cairn_db::turso::params![
+                    ENROLLMENT,
+                    INSTALLATION,
+                    serde_json::to_string(&installation()).unwrap(),
+                    vec![4u8; 65]
+                ],
+            )
+            .await
+            .unwrap();
+        let desktop = supply(
+            "desktop",
+            AppearanceTransport::AuthenticatedDesktop,
+            Address::Desktop {
+                device_id: INSTALLATION.into(),
+            },
+            VerificationRecord::new(
+                VerificationMethod::DeviceOwnerAuthentication,
+                VerificationStatus::Verified,
+                Some(DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
+                None,
+                None,
+                Some(CredentialRef::new("desktop_operator_credential").unwrap()),
+                VerificationStrength::new("device_owner_authentication").unwrap(),
+                1,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let device = supply(
+            "device",
+            AppearanceTransport::RemoteClient,
+            Address::Device {
+                enrollment_id: ENROLLMENT.into(),
+            },
+            VerificationRecord::enrolled_device_credential(
+                ENROLLMENT.into(),
+                "7".into(),
+                CredentialRef::new(format!("remote-client:{ENROLLMENT}")).unwrap(),
+                KeyBackingEvidence::new(KeyBacking::OsBacked, KeyBacking::OsBacked),
+                1,
+            )
+            .unwrap(),
+        );
+
+        let document = sections_document(
+            &orch,
+            &[section("desktop"), section("device")],
+            &[desktop, device],
+        )
+        .await;
+
+        assert_eq!(
+            document[0]["suppliedByDisplay"],
+            json!({"label": "studio", "detail": "studio"})
+        );
+        assert_eq!(
+            document[1]["suppliedByDisplay"],
+            json!({"label": "studio via Tablet", "detail": "studio"})
+        );
+        assert_eq!(document[0]["suppliedBy"], document[1]["suppliedBy"]);
     }
 }

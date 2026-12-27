@@ -103,10 +103,11 @@ pub(crate) use calls::fail_orphaned_calls_on_startup;
 pub use child_tasks::{create_child_task, create_child_task_attributed};
 #[doc(hidden)]
 pub use goal_intent::goal_intent_for_job;
-pub(crate) use goal_intent::{
-    goal_intent_for_run, record_goal_intent, record_goal_intent_attributed,
+pub(crate) use goal_intent::{goal_intent_for_run, record_goal_intent_attributed};
+pub use goal_intent::{
+    job_goal_state, set_job_goal_intent, set_job_goal_intent_attributed, GoalDisplay, GoalIntent,
+    JobGoalState,
 };
-pub use goal_intent::{job_goal_state, set_job_goal_intent, GoalDisplay, GoalIntent, JobGoalState};
 pub use inputs::find_downstream_artifact_schema_conn;
 pub(crate) use inputs::find_downstream_artifact_schema_with_snapshot_conn;
 pub use inputs::is_delivery_node_conn;

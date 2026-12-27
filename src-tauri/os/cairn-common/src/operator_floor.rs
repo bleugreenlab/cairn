@@ -1082,31 +1082,81 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteClientScope {
     ProjectCatalog,
+    SafeCatalog,
+    ProjectSearch,
+    NotificationDismissals,
+    ProjectRequestList,
+    ProjectRequestId(&'static str),
+    PostId,
     ReadResource,
     ProjectId(&'static str),
     NewIssue,
     IssueId(&'static str),
     EditedIssue,
+    CommentIssue,
     ThreadId(&'static str),
     JobId,
+    JobIdKey(&'static str),
+    ParentToolUseId,
     ExecutionId,
+    NodeStatusSelector,
+    RunId(&'static str),
+    RunEvent,
+    SessionId,
+    StoredMedia,
+    JobPtySession,
+    JobPtySessions,
+    ArtifactId,
+    QueuedMessageId,
     PromptId,
     ActionRunId,
+    ActionRunOwner,
+    ActionRunIds,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteClientEffect {
     Read,
+    ViewState,
     WriteRecord,
 }
 
 pub const REMOTE_CLIENT_COMMANDS: &[(&str, RemoteClientScope, RemoteClientEffect)] = {
-    use RemoteClientEffect::{Read, WriteRecord};
+    use RemoteClientEffect::{Read, ViewState, WriteRecord};
     use RemoteClientScope::*;
 
     &[
         ("list_projects", ProjectCatalog, Read),
+        ("get_keybinds", SafeCatalog, Read),
+        ("list_operator_requests", ProjectRequestList, Read),
+        ("get_operator_request", ProjectRequestId("id"), Read),
+        (
+            "decline_operator_request",
+            ProjectRequestId("id"),
+            WriteRecord,
+        ),
+        (
+            "cancel_operator_request",
+            ProjectRequestId("id"),
+            WriteRecord,
+        ),
+        (
+            "supply_contribution_fields",
+            ProjectRequestId("requestId"),
+            WriteRecord,
+        ),
+        (
+            "choose_contribution_stacking",
+            ProjectRequestId("requestId"),
+            WriteRecord,
+        ),
+        ("list_labels", SafeCatalog, Read),
+        ("get_post", PostId, Read),
         ("read_address", ReadResource, Read),
+        ("resolve_reference", ReadResource, Read),
+        ("search_content", ProjectSearch, Read),
+        ("page_read", ProjectId("projectId"), Read),
+        ("page_badge", ProjectId("projectId"), Read),
         ("list_job_transcript_window", JobId, Read),
         ("list_queued_messages", JobId, Read),
         ("get_latest_check_results", ProjectId("projectId"), Read),
@@ -1125,14 +1175,112 @@ pub const REMOTE_CLIENT_COMMANDS: &[(&str, RemoteClientScope, RemoteClientEffect
         ("get_question", PromptId, Read),
         ("get_node_check_results", ActionRunId, Read),
         ("fetch_check_logs", ActionRunId, Read),
+        ("resolve_issue_route", ProjectId("projectId"), Read),
+        ("resolve_thread_home", ProjectId("projectId"), Read),
+        ("list_project_tenets", ProjectId("projectId"), Read),
+        ("list_tenet_tree", ProjectId("projectId"), Read),
+        ("get_tenet", ProjectId("projectId"), Read),
+        ("list_project_posts", ProjectId("projectId"), Read),
+        ("get_thread_status_indicators", ProjectId("projectId"), Read),
+        ("get_issue_status_indicators", ProjectId("projectId"), Read),
+        ("list_operator_notifications", ProjectId("projectId"), Read),
+        ("list_comments", IssueId("issueId"), Read),
+        ("list_messages", IssueId("issueId"), Read),
+        ("list_issue_children", IssueId("issueId"), Read),
+        ("list_artifacts_for_issue", IssueId("issueId"), Read),
+        ("list_jobs_for_issue", IssueId("issueId"), Read),
+        ("list_executions_for_issue", IssueId("issueId"), Read),
+        ("get_execution_for_issue", IssueId("issueId"), Read),
+        ("list_action_runs_for_issue", IssueId("issueId"), Read),
+        (
+            "list_condition_evaluations_for_issue",
+            IssueId("issueId"),
+            Read,
+        ),
+        ("get_issue_todos", IssueId("issueId"), Read),
+        ("get_issue_skyline_summaries", IssueId("issueId"), Read),
+        ("get_thread_skyline_summaries", ThreadId("threadId"), Read),
+        ("list_artifacts_for_thread", ThreadId("threadId"), Read),
+        ("get_job", JobId, Read),
+        ("get_run", RunId("id"), Read),
+        ("get_run_activity_status", RunId("runId"), Read),
+        ("get_pending_prompt", RunId("runId"), Read),
+        ("get_event", RunEvent, Read),
+        ("last_event_for_session", SessionId, Read),
+        ("get_context_token_state", SessionId, Read),
+        ("get_session_skyline_delta", SessionId, Read),
+        ("read_stored_image", StoredMedia, Read),
+        ("read_stored_attachment", StoredMedia, Read),
+        ("get_latest_artifact", JobId, Read),
+        ("get_artifact", ArtifactId, Read),
+        ("list_artifacts", JobIdKey("nodeId"), Read),
+        ("list_child_jobs_by_parent", JobIdKey("parentJobId"), Read),
+        ("list_child_jobs", ParentToolUseId, Read),
+        ("locate_job_event", JobId, Read),
+        ("get_call_batch_result", JobId, Read),
+        ("get_named_artifact", JobId, Read),
+        ("get_head_turn_for_job", JobId, Read),
+        ("get_job_todos", JobId, Read),
+        ("get_job_todos_by_run", JobId, Read),
+        ("list_call_batches", JobId, Read),
+        ("get_pending_prompt_for_job", JobId, Read),
+        ("get_node_diff", JobId, Read),
+        ("get_node_status_indicators", NodeStatusSelector, Read),
+        ("get_node_changed_paths", JobId, Read),
+        ("get_job_skyline_delta", JobId, Read),
+        ("list_job_files", JobId, Read),
+        ("read_job_file", JobId, Read),
+        ("grep_job_files", JobId, Read),
+        ("get_job_terminals", JobId, Read),
+        ("get_pty_tail", JobPtySession, Read),
+        ("get_pty_buffer", JobPtySession, Read),
+        ("get_pty_command_states", JobPtySessions, Read),
+        ("get_job_goal_state", JobId, Read),
+        ("get_pending_permission_for_job", JobId, Read),
+        ("get_job_provider_hold", JobId, Read),
+        ("list_jobs_for_execution", ExecutionId, Read),
+        ("get_execution_snapshot", ExecutionId, Read),
+        ("get_execution_detail", ExecutionId, Read),
+        ("list_action_runs_for_execution", ExecutionId, Read),
+        ("get_execution_change_summaries", ExecutionId, Read),
+        ("get_pr_details", ActionRunId, Read),
+        ("fetch_pr_details", ActionRunId, Read),
+        ("get_action_run_by_id", ActionRunOwner, Read),
+        ("get_pr_data_for_action_runs", ActionRunIds, Read),
+        ("get_local_pr_diff", ActionRunId, Read),
+        ("get_landing_readiness", ActionRunId, Read),
+        ("get_preview_card", ActionRunId, Read),
+        ("get_queued_message", JobId, Read),
+        ("list_pending_deliveries", JobId, Read),
+        ("get_editable_operator_delivery", JobId, Read),
+        ("get_pending_operator_replacement", JobId, Read),
+        ("enqueue_user_message", JobId, WriteRecord),
+        ("replace_operator_delivery", JobId, WriteRecord),
+        ("dismiss_operator_replacement", JobId, WriteRecord),
+        ("dismiss_pending_delivery", JobId, WriteRecord),
+        ("update_queued_message", QueuedMessageId, WriteRecord),
+        ("delete_queued_message", QueuedMessageId, WriteRecord),
+        ("set_queued_message_delivery", QueuedMessageId, WriteRecord),
+        ("mark_artifact_seen", ArtifactId, WriteRecord),
+        ("get_settings", SafeCatalog, Read),
         ("approve_job", JobId, WriteRecord),
         ("update_job_status", JobId, WriteRecord),
         ("defer_job", JobId, WriteRecord),
         ("answer_tenet", ProjectId("projectId"), WriteRecord),
         ("create_issue", NewIssue, WriteRecord),
         ("update_issue", EditedIssue, WriteRecord),
+        ("create_comment", CommentIssue, WriteRecord),
+        ("update_issue_status", IssueId("id"), WriteRecord),
         ("mark_headlines_seen", ThreadId("threadId"), WriteRecord),
+        ("mark_thread_viewed", ThreadId("threadId"), ViewState),
+        (
+            "dismiss_operator_notifications",
+            NotificationDismissals,
+            ViewState,
+        ),
         ("stop_job", JobId, WriteRecord),
+        ("stop_run", RunId("runId"), WriteRecord),
+        ("set_job_goal_intent", JobId, WriteRecord),
         ("continue_job", JobId, WriteRecord),
         ("resume_job_from_digest", JobId, WriteRecord),
         ("respond_to_prompt", PromptId, WriteRecord),
@@ -1143,18 +1291,18 @@ pub const REMOTE_CLIENT_COMMANDS: &[(&str, RemoteClientScope, RemoteClientEffect
 };
 
 pub fn remote_client_scope(command: &str) -> Option<RemoteClientScope> {
-    let (_, scope, _) = REMOTE_CLIENT_COMMANDS
+    let &(_, scope, effect) = REMOTE_CLIENT_COMMANDS
         .iter()
         .find(|(declared, _, _)| *declared == command)?;
-    if declaration(command).is_some_and(|entry| {
-        !matches!(
-            entry.rule,
-            FloorRule::Fixed(VerificationLevel::OperatorCredential) | FloorRule::ResourceScoped
-        )
-    }) {
-        return None;
+    match declaration(command).map(|entry| entry.rule) {
+        None | Some(FloorRule::Fixed(VerificationLevel::OperatorCredential)) => Some(scope),
+        Some(FloorRule::ResourceScoped)
+            if scope == RemoteClientScope::ReadResource && effect == RemoteClientEffect::Read =>
+        {
+            Some(scope)
+        }
+        _ => None,
     }
-    Some(*scope)
 }
 
 pub fn declaration(command: &str) -> Option<&'static OperatorFloor> {
@@ -1313,7 +1461,17 @@ mod tests {
     #[test]
     fn remote_operator_admission_is_explicit_and_does_not_inherit_native_authority() {
         let mut declared = std::collections::BTreeSet::new();
-        for &(command, scope, _) in REMOTE_CLIENT_COMMANDS {
+        for &(command, scope, effect) in REMOTE_CLIENT_COMMANDS {
+            match declaration(command).map(|entry| entry.rule) {
+                None | Some(FloorRule::Fixed(OperatorCredential)) => {}
+                Some(FloorRule::ResourceScoped) => {
+                    assert_eq!(effect, RemoteClientEffect::Read, "{command}");
+                    assert_eq!(scope, RemoteClientScope::ReadResource, "{command}");
+                }
+                Some(_) => {
+                    panic!("{command} requires verification unavailable to enrolled devices")
+                }
+            }
             assert!(
                 declared.insert(command),
                 "duplicate remote command: {command}"
@@ -1331,6 +1489,15 @@ mod tests {
         for command in [
             "a_future_command",
             "accept_operator_request",
+            "proceed_operator_request",
+            "respond_to_permission",
+            "read_db",
+            "inline_page_read",
+            "inline_page_save",
+            "store_image",
+            "store_attachment",
+            "create_job_terminal",
+            "close_pty",
             "read_channel_resource",
             "write_channel_resource",
             "remote_client_enroll",

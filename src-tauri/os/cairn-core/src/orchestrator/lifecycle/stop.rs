@@ -969,12 +969,17 @@ pub fn operator_stop_run(
     origin: StopOrigin,
 ) -> Result<(), String> {
     let job_id = job_id_for_run(orch, run_id);
-    if let Some(job_id) = &job_id {
-        crate::execution::jobs::record_goal_intent(
+    match &job_id {
+        Some(job_id) => crate::execution::jobs::record_goal_intent_attributed(
             orch,
             job_id,
             crate::execution::jobs::GoalIntent::Off,
-        )?;
+            origin.remote_action("stop_run"),
+        )?,
+        None if matches!(&origin, StopOrigin::RemoteClient(_)) => {
+            return Err("Remote stop requires a run with an owning job".into());
+        }
+        None => {}
     }
     let stopped = stop_session(orch, run_id);
     if let Some(job_id) = &job_id {
@@ -995,6 +1000,16 @@ pub enum StopOrigin {
 }
 
 impl StopOrigin {
+    fn remote_action(
+        &self,
+        action: &'static str,
+    ) -> Option<(cairn_db::remote_lifecycle::RemoteActor, &'static str)> {
+        match self {
+            Self::RemoteClient(actor) => Some((actor.as_ref().clone(), action)),
+            _ => None,
+        }
+    }
+
     fn is_operator(&self) -> bool {
         match self {
             Self::StopButton | Self::RemoteClient(_) => true,
@@ -1010,15 +1025,11 @@ pub fn operator_stop_job(
 ) -> Result<(), String> {
     let operator_stop = origin.is_operator();
     if job_exists(orch, job_id)? {
-        let remote = match origin {
-            StopOrigin::RemoteClient(actor) => Some(*actor),
-            _ => None,
-        };
         crate::execution::jobs::record_goal_intent_attributed(
             orch,
             job_id,
             crate::execution::jobs::GoalIntent::Off,
-            remote,
+            origin.remote_action("stop_job"),
         )?;
     }
     let stopped = stop_job(orch, job_id);

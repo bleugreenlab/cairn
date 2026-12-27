@@ -821,6 +821,147 @@ mod tests {
         DbState::new(local, index)
     }
 
+    fn fixture_pty(id: &str, job_id: &str, generation: u64) -> LivePty {
+        use cairn_core_base::services::{
+            LeaseTerminalBinding, OutputRing, PtySession, RemoteTerminalChild,
+        };
+        use std::sync::Mutex;
+        Arc::new(Mutex::new(PtySession {
+            master: None,
+            writer: None,
+            child: Box::new(RemoteTerminalChild),
+            lease: Some(LeaseTerminalBinding {
+                fence: ResidencyFence {
+                    holder: ResidencyHolder::Job {
+                        job_id: job_id.into(),
+                    },
+                    incarnation_id: "fixture-incarnation".into(),
+                    cell_epoch: 2,
+                },
+                process_key: id.into(),
+                process_generation: generation,
+            }),
+            output_buffer: Some(Arc::new(Mutex::new(OutputRing::default()))),
+            is_agent_spawned: true,
+            last_output_at: None,
+            command_state: None,
+            output_watchers: None,
+            output_log: None,
+        }))
+    }
+
+    #[tokio::test]
+    async fn enrolled_job_pty_reads_only_matching_live_job_leases_in_one_project() {
+        let db = active_terminal_db().await;
+        db.local.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES('other', 'w', 'Other', 'other', '/tmp/other', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+             VALUES('other-job', 'other', 'running', 1, 1);
+             INSERT INTO job_terminals(id, job_id, session_id, command, status, created_at, slug)
+             VALUES('other-terminal', 'other-job', 'other-session', 'true', 'running', 1, 'other');
+             UPDATE job_terminals SET residency_holder = 'job:' || job_id,
+                    residency_incarnation_id = 'fixture-incarnation',
+                    cell_epoch = 2, process_generation = 4 WHERE job_id IS NOT NULL;",
+        ).await.unwrap();
+        let pty = cairn_core_base::services::PtyState::default();
+        pty.sessions.lock().unwrap().extend([
+            ("job-session".into(), fixture_pty("job-session", "j", 4)),
+            (
+                "thread-session".into(),
+                fixture_pty("thread-session", "t-job", 4),
+            ),
+            (
+                "other-session".into(),
+                fixture_pty("other-session", "other-job", 4),
+            ),
+            (
+                "desktop-session".into(),
+                fixture_pty("desktop-session", "j", 4),
+            ),
+            (
+                "project-session".into(),
+                fixture_pty("project-session", "j", 4),
+            ),
+        ]);
+
+        let resolve = |ids: &[&str]| {
+            let ids = ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+            let db = &db.local;
+            let pty = &pty;
+            async move { job_pty_read_in(db, pty, &ids).await }
+        };
+        let read = resolve(&["job-session", "thread-session"]).await.unwrap();
+        assert_eq!(read.project_id(), "p");
+        assert_eq!(read.command_states().unwrap().len(), 2);
+        for invalid in [
+            &[][..],
+            &["missing-session"][..],
+            &["desktop-session"][..],
+            &["project-session"][..],
+            &["job-session", "other-session"][..],
+        ] {
+            assert!(resolve(invalid).await.is_err(), "{invalid:?}");
+        }
+
+        let pinned = resolve(&["job-session"]).await.unwrap();
+        let original_buffer = pinned
+            .single()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .output_buffer
+            .clone()
+            .unwrap();
+        original_buffer.lock().unwrap().push(b"original output");
+        let replacement = fixture_pty("job-session", "j", 5);
+        pty.sessions
+            .lock()
+            .unwrap()
+            .insert("job-session".into(), replacement);
+        assert!(resolve(&["job-session"]).await.is_err());
+        assert_eq!(pinned.buffer().unwrap(), "original output");
+    }
+
+    #[test]
+    fn enrolled_pty_buffer_and_tail_never_return_a_registered_fixture_secret() {
+        use cairn_common::security::{
+            registry, SecretCategory, SecretId, SecretMaterial, REDACTED,
+        };
+        const FIXTURE: &str = "Q7n3-PtyFixture-9A2pw5";
+        let _guard = registry()
+            .register(
+                SecretId::new("enrolled-pty-fixture"),
+                SecretCategory::CallbackCredential,
+                "enrolled PTY fixture",
+                SecretMaterial::from_string(FIXTURE.into()),
+            )
+            .unwrap();
+        let session = fixture_pty("fixture", "j", 4);
+        let output = session.lock().unwrap().output_buffer.clone().unwrap();
+        let read = JobPtyRead {
+            project_id: "p".into(),
+            sessions: vec![("fixture".into(), session)],
+        };
+
+        output.lock().unwrap().push(b"before ");
+        output.lock().unwrap().push(&FIXTURE.as_bytes()[..8]);
+        let first = read.tail(None, None).unwrap();
+        assert_eq!(first["data"], "before ");
+        assert_eq!(first["cursor"], 7);
+
+        output.lock().unwrap().push(&FIXTURE.as_bytes()[8..]);
+        output.lock().unwrap().push(b" after");
+        let expected = format!("before {REDACTED} after");
+        assert_eq!(read.buffer().unwrap(), expected);
+        let generation = first["generation"].as_str();
+        for cursor in 7..(7 + FIXTURE.len() as u64) {
+            let tail = read.tail(Some(cursor), generation).unwrap();
+            assert_eq!(tail["data"], expected);
+            assert_eq!(tail["reset"], true);
+        }
+    }
+
     #[tokio::test]
     async fn startup_cleanup_clears_only_exited_terminal_fences() {
         let db = seeded_lease_db("terminal-host-startup-cleanup.db").await;
@@ -1378,22 +1519,187 @@ pub fn check_pty_session_exists(orch: &Orchestrator, session_id: String) -> Resu
         .contains_key(&session_id))
 }
 
-pub fn get_pty_buffer(orch: &Orchestrator, session_id: String) -> Result<String, String> {
-    let sessions = orch.pty_state.sessions.lock().map_err(|e| e.to_string())?;
-    let session = sessions.get(&session_id).ok_or("Session not found")?;
-    let session = session.lock().map_err(|e| e.to_string())?;
-    match &session.output_buffer {
-        Some(buffer) => {
-            let bytes: Vec<u8> = buffer
-                .lock()
-                .map_err(|e| e.to_string())?
-                .iter()
-                .copied()
-                .collect();
-            Ok(String::from_utf8_lossy(&bytes).to_string())
-        }
-        None => Ok(String::new()),
+type LivePty = Arc<std::sync::Mutex<cairn_core_base::services::PtySession>>;
+
+pub struct JobPtyRead {
+    project_id: String,
+    sessions: Vec<(String, LivePty)>,
+}
+
+impl JobPtyRead {
+    pub fn project_id(&self) -> &str {
+        &self.project_id
     }
+
+    pub fn buffer(&self) -> Result<String, String> {
+        read_pty_buffer(self.single()?)
+    }
+
+    pub fn tail(
+        &self,
+        cursor: Option<u64>,
+        generation: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        read_pty_tail(self.single()?, cursor, generation)
+    }
+
+    pub fn command_states(&self) -> Result<HashMap<String, PtyCommandSnapshot>, String> {
+        self.sessions
+            .iter()
+            .map(|(id, session)| {
+                let session = session.lock().map_err(|err| err.to_string())?;
+                Ok((id.clone(), command_snapshot(&session)))
+            })
+            .collect()
+    }
+
+    fn single(&self) -> Result<&LivePty, String> {
+        match self.sessions.as_slice() {
+            [(_, session)] => Ok(session),
+            _ => Err("Expected one job terminal".into()),
+        }
+    }
+}
+
+const JOB_PTY_SCOPE: &str = "Terminal is outside the available job project view";
+
+pub async fn job_pty_read(orch: &Orchestrator, ids: &[String]) -> Result<JobPtyRead, String> {
+    job_pty_read_in(&orch.db.local, &orch.pty_state, ids).await
+}
+
+async fn job_pty_read_in(
+    db: &LocalDb,
+    pty: &cairn_core_base::services::PtyState,
+    ids: &[String],
+) -> Result<JobPtyRead, String> {
+    let refusal = || JOB_PTY_SCOPE.to_string();
+    if ids.is_empty() {
+        return Err(refusal());
+    }
+    let ids = ids.to_vec();
+    let owners = db
+        .read(|conn| {
+            let ids = ids.clone();
+            Box::pin(async move {
+                let mut owners = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let mut rows = conn
+                        .query(
+                            "SELECT j.project_id, t.residency_holder, t.residency_incarnation_id,
+                            t.cell_epoch, t.process_generation
+                     FROM job_terminals t JOIN jobs j ON j.id = t.job_id
+                     WHERE t.session_id = ?1 AND t.project_id IS NULL AND t.status = 'running'",
+                            (id.as_str(),),
+                        )
+                        .await?;
+                    let Some(row) = rows.next().await? else {
+                        return Ok(None);
+                    };
+                    let project = row.text(0)?;
+                    let binding = match (
+                        row.opt_text(1)?,
+                        row.opt_text(2)?,
+                        row.opt_i64(3)?,
+                        row.opt_i64(4)?,
+                    ) {
+                        (Some(holder), Some(incarnation), Some(epoch), Some(generation)) => {
+                            (holder, incarnation, epoch as u64, generation as u64)
+                        }
+                        _ => return Ok(None),
+                    };
+                    if rows.next().await?.is_some() {
+                        return Ok(None);
+                    }
+                    owners.push((id, project, binding));
+                }
+                Ok(Some(owners))
+            })
+        })
+        .await
+        .map_err(|_| refusal())?
+        .ok_or_else(refusal)?;
+
+    let live = pty.sessions.lock().map_err(|_| refusal())?;
+    let mut project_id = None;
+    let mut sessions = Vec::with_capacity(ids.len());
+    for (id, project, (holder, incarnation, epoch, generation)) in owners {
+        if project_id
+            .as_ref()
+            .is_some_and(|previous| previous != &project)
+        {
+            return Err(refusal());
+        }
+        let session = live.get(&id).ok_or_else(refusal)?;
+        let matches_lease = session
+            .lock()
+            .map_err(|_| refusal())?
+            .lease
+            .as_ref()
+            .is_some_and(|lease| {
+                lease.process_key == id
+                    && lease.fence.holder.storage_key() == holder
+                    && lease.fence.incarnation_id == incarnation
+                    && lease.fence.cell_epoch == epoch
+                    && lease.process_generation == generation
+            });
+        if !matches_lease {
+            return Err(refusal());
+        }
+        project_id = Some(project);
+        sessions.push((id, session.clone()));
+    }
+    Ok(JobPtyRead {
+        project_id: project_id.ok_or_else(refusal)?,
+        sessions,
+    })
+}
+
+fn live_pty(orch: &Orchestrator, session_id: &str) -> Result<LivePty, String> {
+    orch.pty_state
+        .sessions
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get(session_id)
+        .cloned()
+        .ok_or_else(|| "Session not found".into())
+}
+
+fn read_pty_buffer(session: &LivePty) -> Result<String, String> {
+    let session = session.lock().map_err(|e| e.to_string())?;
+    let Some(buffer) = &session.output_buffer else {
+        return Ok(String::new());
+    };
+    let buffer = buffer.lock().map_err(|e| e.to_string())?;
+    let (bytes, _, _, _) = scrub_pty_output(&buffer);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn get_pty_buffer(orch: &Orchestrator, session_id: String) -> Result<String, String> {
+    read_pty_buffer(&live_pty(orch, &session_id)?)
+}
+
+fn scrub_pty_output(buffer: &cairn_core_base::services::OutputRing) -> (Vec<u8>, u64, u64, bool) {
+    use cairn_common::security::{registry, StreamingScrubber};
+    let raw = buffer.to_vec();
+    let start = buffer.written() - raw.len() as u64;
+    let snapshot = registry().snapshot();
+    let mut scrubber = StreamingScrubber::with_snapshot(snapshot.clone());
+    let mut bytes = scrubber.push(&raw);
+    let end = buffer.written().saturating_sub(scrubber.pending() as u64);
+    // WHY: The ring may have evicted the beginning of a secret. No registered match
+    // that started before the retained data can extend beyond this boundary.
+    let discard = if start > 0 {
+        snapshot.max_needle_len().saturating_sub(1).min(bytes.len())
+    } else {
+        0
+    };
+    bytes.drain(..discard);
+    (
+        bytes,
+        (start + discard as u64).min(end),
+        end,
+        !scrubber.detections().is_empty(),
+    )
 }
 
 pub fn get_pty_tail(
@@ -1402,14 +1708,14 @@ pub fn get_pty_tail(
     cursor: Option<u64>,
     generation: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let session = orch
-        .pty_state
-        .sessions
-        .lock()
-        .map_err(|error| error.to_string())?
-        .get(session_id)
-        .cloned()
-        .ok_or("Session not found")?;
+    read_pty_tail(&live_pty(orch, session_id)?, cursor, generation)
+}
+
+fn read_pty_tail(
+    session: &LivePty,
+    cursor: Option<u64>,
+    generation: Option<&str>,
+) -> Result<serde_json::Value, String> {
     let buffer = session
         .lock()
         .map_err(|error| error.to_string())?
@@ -1417,27 +1723,49 @@ pub fn get_pty_tail(
         .clone()
         .ok_or("Session output unavailable")?;
     let buffer = buffer.lock().map_err(|error| error.to_string())?;
-    let end = buffer.written();
-    let start = end - buffer.iter().len() as u64;
+    let (bytes, start, end, redacted) = scrub_pty_output(&buffer);
     let reset = generation != Some(buffer.generation())
-        || cursor.is_none_or(|cursor| !(start..=end).contains(&cursor));
+        || cursor.is_none_or(|cursor| !(start..=end).contains(&cursor))
+        || (redacted && cursor != Some(end));
     let offset = if reset {
         start
     } else {
         cursor.unwrap_or(start)
     };
-    let bytes = buffer
-        .iter()
-        .skip((offset - start) as usize)
-        .copied()
-        .collect::<Vec<_>>();
+    let data = if reset {
+        bytes.as_slice()
+    } else if offset == end {
+        &[]
+    } else {
+        &bytes[(offset - start) as usize..]
+    };
     Ok(serde_json::json!({
         "offset": offset,
         "cursor": end,
         "generation": buffer.generation(),
         "reset": reset,
-        "data": String::from_utf8_lossy(&bytes),
+        "data": String::from_utf8_lossy(data),
     }))
+}
+
+fn command_snapshot(session: &cairn_core_base::services::PtySession) -> PtyCommandSnapshot {
+    session
+        .command_state
+        .as_ref()
+        .and_then(|state| state.lock().ok())
+        .map_or_else(idle_command_snapshot, |state| PtyCommandSnapshot {
+            busy: state.busy,
+            exit_code: state.last_exit_code,
+            duration_ms: state.last_duration_ms,
+        })
+}
+
+fn idle_command_snapshot() -> PtyCommandSnapshot {
+    PtyCommandSnapshot {
+        busy: false,
+        exit_code: None,
+        duration_ms: None,
+    }
 }
 
 pub fn get_pty_command_states(
@@ -1450,22 +1778,8 @@ pub fn get_pty_command_states(
         let snapshot = sessions
             .get(&session_id)
             .and_then(|session| session.lock().ok())
-            .and_then(|session| {
-                session
-                    .command_state
-                    .as_ref()
-                    .and_then(|state| state.lock().ok())
-                    .map(|state| PtyCommandSnapshot {
-                        busy: state.busy,
-                        exit_code: state.last_exit_code,
-                        duration_ms: state.last_duration_ms,
-                    })
-            })
-            .unwrap_or(PtyCommandSnapshot {
-                busy: false,
-                exit_code: None,
-                duration_ms: None,
-            });
+            .map(|session| command_snapshot(&session))
+            .unwrap_or_else(idle_command_snapshot);
         states.insert(session_id, snapshot);
     }
     Ok(states)

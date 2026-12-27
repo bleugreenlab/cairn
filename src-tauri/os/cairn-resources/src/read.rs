@@ -415,26 +415,42 @@ async fn produce_schema_overview(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SqlResourceMode {
+    App,
+    EnrolledPageApp,
+    Thread,
+}
+
 async fn produce_sql_resource(
     db: &dyn SqlSource,
     params: &[QueryParam],
     affordance: Option<Affordance>,
     resource: &str,
-    writable: bool,
+    mode: SqlResourceMode,
     read: AdHocRead,
     limits: ReadLimits,
 ) -> RenderedResource {
     if find_query_value(params, "sql").is_none() {
+        if mode == SqlResourceMode::EnrolledPageApp {
+            return RenderedResource::failed(
+                "A page reads application rows, not the database catalog.".to_owned(),
+                affordance,
+            );
+        }
+        let writable = mode == SqlResourceMode::Thread;
         return produce_schema_overview(db, params, affordance, resource, writable, limits).await;
     }
     let json = wants_json(params);
     let raw_sql = find_query_value(params, "sql").unwrap_or_default();
     let mut adjustments = Vec::new();
     let mut outcome = attempt_sql_read(db, params, resource, read.clone(), limits).await;
-    if matches!(
-        outcome,
-        Err(SqlReadFailure::Refused(_) | SqlReadFailure::Failed { .. })
-    ) {
+    if mode != SqlResourceMode::EnrolledPageApp
+        && matches!(
+            outcome,
+            Err(SqlReadFailure::Refused(_) | SqlReadFailure::Failed { .. })
+        )
+    {
         if let Some(decoded) = sql_policy::url_decoded_sql(raw_sql) {
             let decoded_params = with_query_value(params, "sql", &decoded);
             let decoded_outcome =
@@ -786,22 +802,49 @@ pub(super) async fn require_installation_read(
     ))
 }
 
+async fn app_row_read_is_enrolled_page(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Result<bool, String> {
+    use cairn_common::protocol::DispatchOrigin;
+    use cairn_core_base::run_context::{project_installation_read_access, InstallationReadAccess};
+
+    if let Some(DispatchOrigin::EnrolledRemoteClient {
+        page_project_id: Some(project_id),
+        ..
+    }) = &request.origin
+    {
+        if project_installation_read_access(&orch.db, project_id).await?
+            == InstallationReadAccess::PersonalWorkspace
+        {
+            return Ok(true);
+        }
+        return Err(
+            "This page belongs to a team project and cannot read the application database.".into(),
+        );
+    }
+    require_installation_read(orch, request, "cairn://db").await?;
+    Ok(false)
+}
+
 async fn produce_db_sql_resource(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     params: &[QueryParam],
     affordance: Option<Affordance>,
 ) -> RenderedResource {
-    if let Err(reason) = require_installation_read(orch, request, "cairn://db").await {
-        return RenderedResource::failed(reason, affordance);
-    }
+    let mode = match app_row_read_is_enrolled_page(orch, request).await {
+        Ok(true) => SqlResourceMode::EnrolledPageApp,
+        Ok(false) => SqlResourceMode::App,
+        Err(reason) => return RenderedResource::failed(reason, affordance),
+    };
     let read = agent_sql_read(orch, request, params).await;
     produce_sql_resource(
         orch.db.local.as_ref(),
         params,
         affordance,
         "cairn://db",
-        false,
+        mode,
         read,
         ReadLimits::for_request(request),
     )
@@ -844,7 +887,7 @@ async fn produce_thread_db_resource(
         params,
         affordance,
         &format!("{}/db", cairn_uri::build_thread_uri(project, home)),
-        true,
+        SqlResourceMode::Thread,
         read,
         ReadLimits::for_request(request),
     )
@@ -1036,7 +1079,7 @@ async fn produce_db_rows_resource(
             .await
         }
         _ => {
-            if let Err(reason) = require_installation_read(orch, request, "cairn://db").await {
+            if let Err(reason) = app_row_read_is_enrolled_page(orch, request).await {
                 return RenderedResource::failed(reason, affordance);
             }
             let store = Store {
@@ -1367,6 +1410,25 @@ async fn resolve_read_target(
     })?;
 
     let resource = cairn_uri::delegate_thread_descendant(resource)?;
+    if let Some(cairn_common::protocol::DispatchOrigin::EnrolledRemoteClient {
+        page_project_id: Some(project_id),
+        ..
+    }) = &request.origin
+    {
+        match &resource {
+            CairnResource::ThreadDb { project, .. }
+            | CairnResource::ThreadDbTable { project, .. }
+            | CairnResource::ThreadDbRow { project, .. } => {
+                let db = orch.db.for_project(project).await;
+                let owner = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
+                if owner != *project_id {
+                    return Err("A page reads thread databases only in its own project.".into());
+                }
+            }
+            CairnResource::Db | CairnResource::DbTable { .. } | CairnResource::DbRow { .. } => {}
+            _ => return Err("A page reads only database rows.".into()),
+        }
+    }
     Ok(ReadTarget {
         identity,
         migrated_annotation,
@@ -6687,7 +6749,7 @@ line2', X'0001020AFF', 2.5),
             &db_params(&format!("sql={sql}&format=json")),
             None,
             "cairn://db",
-            false,
+            SqlResourceMode::App,
             AdHocRead {
                 bound,
                 on_behalf_of: Some("cairn://p/proj/1/1/builder".into()),
@@ -6706,7 +6768,7 @@ line2', X'0001020AFF', 2.5),
             &[],
             None,
             "cairn://db",
-            false,
+            SqlResourceMode::App,
             AdHocRead {
                 bound,
                 on_behalf_of: None,
@@ -6726,7 +6788,7 @@ line2', X'0001020AFF', 2.5),
                 &db_params(query),
                 None,
                 "cairn://db",
-                false,
+                SqlResourceMode::App,
                 AdHocRead {
                     bound: DB_SQL_READ_BOUND,
                     on_behalf_of: None,
@@ -6824,7 +6886,7 @@ line2', X'0001020AFF', 2.5),
                     &db_params(&format!("sql={sql}&format=json")),
                     None,
                     "cairn://db",
-                    false,
+                    SqlResourceMode::App,
                     AdHocRead {
                         bound: DB_SQL_READ_BOUND,
                         on_behalf_of: None,

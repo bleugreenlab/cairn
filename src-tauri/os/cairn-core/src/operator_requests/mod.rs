@@ -11,6 +11,8 @@ pub mod grant;
 pub mod not_started;
 pub mod operator_origin;
 pub mod registry;
+pub mod remote;
+pub use remote::remote_project_for_request;
 #[doc(hidden)]
 pub mod republish;
 pub mod resolution;
@@ -2294,6 +2296,21 @@ async fn check_snapshot(
     adapter.validate_snapshot(orch, acceptance).await
 }
 
+async fn validate_card_decision(
+    orch: &Orchestrator,
+    id: &str,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<(), String> {
+    if !store::is_remote_card_operator(principal, appearance) {
+        return validate_operator(principal, appearance);
+    }
+    let request = lookup(orch, id)
+        .await?
+        .ok_or("Operator request not found")?;
+    remote::require_owned(orch, &request).await
+}
+
 pub async fn decline(
     orch: &Orchestrator,
     id: &str,
@@ -2335,7 +2352,16 @@ async fn decline_at(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<OperatorRequest, String> {
-    validate_operator(principal, appearance)?;
+    validate_card_decision(orch, id, principal, appearance).await?;
+    let canonical_id = if appearance.evidence().transport == AppearanceTransport::RemoteClient {
+        resolve_address(orch, id)
+            .await?
+            .ok_or("Operator request not found")?
+            .id
+    } else {
+        id.to_owned()
+    };
+    let id = canonical_id.as_str();
     if reason.trim().is_empty() {
         return Err("Declining an operator request requires a nonblank reason".into());
     }
@@ -2360,10 +2386,10 @@ pub async fn cancel(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<OperatorRequest, String> {
-    validate_operator(principal, appearance)?;
+    validate_card_decision(orch, id, principal, appearance).await?;
     let (adapter, context) = acting_attempt(orch, id, "cancelled").await?;
     adapter
-        .cancel(orch, &context, principal)
+        .cancel(orch, &context, appearance)
         .await
         .map_err(scrub_text)?;
     require_request(orch, id).await

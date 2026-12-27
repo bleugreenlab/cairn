@@ -9,11 +9,15 @@ use crate::callback::api_client;
 use crate::callback::read_policy::{is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL};
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use crate::resource_support::sql_policy::{referenced_tables, CatalogEntry};
+use crate::resource_support::sql_policy::{
+    referenced_tables, sql_identifiers, validate_read_only_sql, CatalogEntry,
+};
 use crate::threads::namespace::{query_all, SqlSource};
 use cairn_common::protocol::{ApiClientOrigin, DispatchOrigin};
 use cairn_core_base::run_context::{project_installation_read_access, InstallationReadAccess};
 use cairn_core_base::storage::RowExt;
+use turso_ast::{Cmd, Stmt};
+use turso_parser::parser::Parser;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageReadPurpose {
@@ -63,6 +67,7 @@ pub enum PageReader {
     OwnerBadge,
     Operator,
     BrowserOperator,
+    EnrolledRemote(Box<DispatchOrigin>),
     InstallationWorker(Box<PageReader>),
     Agent(AgentReader),
     Client(Box<ApiClientOrigin>),
@@ -110,6 +115,9 @@ impl PageReader {
         if matches!(request.origin, Some(DispatchOrigin::BrowserOperator)) {
             return Self::BrowserOperator;
         }
+        if let Some(origin @ DispatchOrigin::EnrolledRemoteClient { .. }) = &request.origin {
+            return Self::EnrolledRemote(Box::new(origin.clone()));
+        }
         if request.is_desktop_operator() {
             return Self::Operator;
         }
@@ -140,6 +148,18 @@ impl PageReader {
     pub(crate) fn actor(&self) -> Option<Value> {
         match self {
             Self::FrameViewer | Self::OwnerBadge => None,
+            Self::EnrolledRemote(origin) => match origin.as_ref() {
+                DispatchOrigin::EnrolledRemoteClient {
+                    enrollment_id,
+                    principal,
+                    ..
+                } => Some(json!({
+                    "kind": "enrolled_remote_client",
+                    "enrollmentId": enrollment_id,
+                    "principal": principal,
+                })),
+                _ => None,
+            },
             Self::Operator => Some(json!({ "kind": "desktop_operator" })),
             Self::BrowserOperator => Some(json!({ "kind": "browser_operator" })),
             Self::InstallationWorker(reader) => reader.actor(),
@@ -176,6 +196,10 @@ impl PageReader {
         match self {
             Self::Client(client) => api_client::origin_read_target_refusal(client, &target.uri),
             Self::Operator | Self::BrowserOperator => None,
+            Self::EnrolledRemote(origin) => {
+                (!matches!(origin.as_ref(), DispatchOrigin::EnrolledRemoteClient { .. }))
+                    .then(|| "this viewer has no verified remote origin".into())
+            }
             Self::InstallationWorker(_) if matches!(target.store, PageStore::App) => None,
             Self::InstallationWorker(reader) => reader.target_refusal(target),
             _ if matches!(target.store, PageStore::App) => Some(
@@ -464,7 +488,10 @@ pub(crate) async fn target_scope(
     let tables: Option<Vec<String>> = match &target.shape {
         PageReadShape::Rows { table } | PageReadShape::Row { table } => Some(vec![table.clone()]),
         PageReadShape::Sql { sql } => match &target.store {
-            PageStore::App => Some(statement_tables(&orch.db.local, sql).await?),
+            PageStore::App => {
+                let sql = parsed_app_sql(sql)?;
+                Some(statement_tables(&orch.db.local, &sql).await?)
+            }
             PageStore::Thread { project, home } => {
                 let store = orch
                     .resources()
@@ -490,6 +517,47 @@ pub(crate) async fn target_scope(
             json!({ "store": "app", "tables": tables })
         }
     })
+}
+
+fn parsed_app_sql(sql: &str) -> Result<String, PageCallError> {
+    validate_read_only_sql(sql).map_err(PageCallError::Refused)?;
+    let mut parser = Parser::new(sql.as_bytes());
+    let Some(
+        command @ (Cmd::Stmt(Stmt::Select(_))
+        | Cmd::Explain(Stmt::Select(_))
+        | Cmd::ExplainQueryPlan {
+            stmt: Stmt::Select(_),
+            ..
+        }),
+    ) = parser
+        .next_cmd()
+        .map_err(|error| PageCallError::Refused(error.to_string()))?
+    else {
+        return Err(PageCallError::Refused(
+            "application page queries require a read-only SELECT".into(),
+        ));
+    };
+    if parser
+        .next_cmd()
+        .map_err(|error| PageCallError::Refused(error.to_string()))?
+        .is_some()
+    {
+        return Err(PageCallError::Refused(
+            "application page queries require one statement".into(),
+        ));
+    }
+    let normalized = turso_parser::render_with_implicit_spelling(&command).ok_or_else(|| {
+        PageCallError::Refused("could not verify the application page query".into())
+    })?;
+    if sql_identifiers(&normalized).iter().any(|name| {
+        let name = name.to_ascii_lowercase();
+        name.starts_with("sqlite_") || name.starts_with("pragma_") || name == "btree_dump"
+    }) {
+        return Err(PageCallError::Refused(
+            "the application database catalog is not an application table a page reads".into(),
+        ));
+    }
+    Ok(normalized)
 }
 
 async fn statement_tables(db: &dyn SqlSource, sql: &str) -> Result<Vec<String>, PageCallError> {
@@ -523,6 +591,23 @@ pub async fn dispatch_as_owner(
     targets: &[String],
     include_bodies: bool,
 ) -> String {
+    dispatch_rows(
+        orch,
+        DispatchOrigin::PageOwnerRead {
+            project_id: project_id.to_owned(),
+        },
+        targets,
+        include_bodies,
+    )
+    .await
+}
+
+async fn dispatch_rows(
+    orch: &Orchestrator,
+    origin: DispatchOrigin,
+    targets: &[String],
+    include_bodies: bool,
+) -> String {
     let request = McpCallbackRequest {
         answer_bound_ms: None,
         cwd: String::new(),
@@ -535,9 +620,7 @@ pub async fn dispatch_as_owner(
         }),
         tool_use_id: None,
         thread_id: None,
-        origin: Some(cairn_common::protocol::DispatchOrigin::PageOwnerRead {
-            project_id: project_id.to_owned(),
-        }),
+        origin: Some(origin),
         callback_id: None,
     };
     orch.callbacks().read_for_page_owner(orch, &request).await
@@ -597,7 +680,11 @@ pub async fn page_read(
     let page = resolve(orch, &request.project_id, &request.page, request.version).await?;
     let verb = request.purpose.verb();
     let reader_actor = request.reader.actor();
-    let actor = reader_actor.as_ref().unwrap_or(actor);
+    let actor = if matches!(request.reader, PageReader::EnrolledRemote(_)) {
+        actor
+    } else {
+        reader_actor.as_ref().unwrap_or(actor)
+    };
     let gated = gate_targets(&page.address, &request.paths);
     let (raw, envelope, scopes, targets) = match read_rows(
         orch,
@@ -680,7 +767,27 @@ async fn read_rows(
         scopes.push(target_scope(orch, target).await?);
     }
     let targets: Vec<_> = targets.into_iter().map(|target| target.uri).collect();
-    let raw = dispatch_as_owner(orch, project_id, &targets, include_bodies).await;
+    let raw = match reader {
+        PageReader::EnrolledRemote(origin) => {
+            let DispatchOrigin::EnrolledRemoteClient {
+                enrollment_id,
+                principal,
+                ..
+            } = origin.as_ref()
+            else {
+                return Err(PageCallError::Refused(
+                    "this viewer has no verified remote origin".into(),
+                ));
+            };
+            let origin = DispatchOrigin::EnrolledRemoteClient {
+                enrollment_id: enrollment_id.clone(),
+                principal: principal.clone(),
+                page_project_id: Some(project_id.to_owned()),
+            };
+            dispatch_rows(orch, origin, &targets, include_bodies).await
+        }
+        _ => dispatch_as_owner(orch, project_id, &targets, include_bodies).await,
+    };
     let envelope = envelope_or_error(&raw).map_err(PageCallError::Failed)?;
     Ok((raw, envelope, scopes, targets))
 }

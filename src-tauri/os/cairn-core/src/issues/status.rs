@@ -2,6 +2,7 @@ use crate::issues::crud;
 use crate::merge_requests::lane_snapshot::LaneSnapshot;
 use crate::orchestrator::Orchestrator;
 use crate::transitions::Resolution;
+use cairn_common::identity::AppearanceSnapshot;
 use cairn_core_base::issues::queries::direct_children_conn;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -224,7 +225,27 @@ pub async fn update_status(
     actor: ResolutionActor,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
     let requested_at_ms = chrono::Utc::now().timestamp_millis();
-    update_status_under(orch, id, status, actor, None, None, requested_at_ms).await
+    update_status_under(orch, id, status, actor, None, None, requested_at_ms, None).await
+}
+
+pub async fn update_status_from_remote(
+    orch: &Orchestrator,
+    id: &str,
+    status: &str,
+    appearance: &AppearanceSnapshot,
+) -> Result<StatusUpdate, ResolutionRefusal> {
+    let requested_at_ms = chrono::Utc::now().timestamp_millis();
+    update_status_under(
+        orch,
+        id,
+        status,
+        ResolutionActor::User,
+        None,
+        None,
+        requested_at_ms,
+        Some(appearance),
+    )
+    .await
 }
 
 pub async fn close_as_duplicate(
@@ -242,6 +263,7 @@ pub async fn close_as_duplicate(
         None,
         Some(owner_id),
         requested_at_ms,
+        None,
     )
     .await
 }
@@ -268,9 +290,20 @@ pub(crate) async fn resolve_status_held_requested_at(
     if !matches!(status, "merged" | "closed" | "done") {
         return Err(unsettable_status_refusal(status));
     }
-    update_status_under(orch, id, status, actor, Some(guard), None, requested_at_ms).await
+    update_status_under(
+        orch,
+        id,
+        status,
+        actor,
+        Some(guard),
+        None,
+        requested_at_ms,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn update_status_under(
     orch: &Orchestrator,
     id: &str,
@@ -279,6 +312,7 @@ async fn update_status_under(
     held: Option<&crud::IssueResolutionGuard>,
     duplicate_of: Option<&str>,
     requested_at_ms: i64,
+    appearance: Option<&AppearanceSnapshot>,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
     let is_terminal_state = matches!(status, "merged" | "closed" | "done");
 
@@ -343,13 +377,20 @@ async fn update_status_under(
                     .await?
                 }
                 None => {
-                    resolve_terminal_requested_at(
+                    let guard = crud::lock_resolution(&owning_db, id).await;
+                    let response_run = crate::merge_requests::resolution::merge_response_run();
+                    resolve_terminal_locked_recording(
                         orch,
                         &owning_db,
                         id,
                         resolution,
+                        None,
                         StopFailure::Refuses,
+                        response_run.as_deref(),
+                        None,
                         requested_at_ms,
+                        &guard,
+                        appearance,
                     )
                     .await?
                 }
@@ -361,7 +402,7 @@ async fn update_status_under(
             update.settled = report.settled;
         }
         "backlog" => {
-            crud::unresolve(&owning_db, &*orch.services.clock, id)
+            crud::unresolve_recording(&owning_db, &*orch.services.clock, id, appearance)
                 .await
                 .map_err(|e| e.to_string())?;
             let mut changes =
@@ -620,6 +661,37 @@ pub fn resolve_terminal_locked<'a>(
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<SettlementReport, ResolutionRefusal>> + Send + 'a>,
 > {
+    resolve_terminal_locked_recording(
+        orch,
+        owning_db,
+        issue_id,
+        resolution,
+        duplicate_of,
+        on_stop_failure,
+        response_run_id,
+        expected_generation,
+        requested_at_ms,
+        guard,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_terminal_locked_recording<'a>(
+    orch: &'a Orchestrator,
+    owning_db: &'a LocalDb,
+    issue_id: &'a str,
+    resolution: Resolution,
+    duplicate_of: Option<&'a str>,
+    on_stop_failure: StopFailure,
+    response_run_id: Option<&'a str>,
+    expected_generation: Option<i64>,
+    requested_at_ms: i64,
+    guard: &'a crud::IssueResolutionGuard,
+    appearance: Option<&'a AppearanceSnapshot>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<SettlementReport, ResolutionRefusal>> + Send + 'a>,
+> {
     Box::pin(async move {
         assert!(guard.covers(owning_db, issue_id));
         if let Some(expected) = expected_generation {
@@ -758,13 +830,14 @@ pub fn resolve_terminal_locked<'a>(
             .time(
                 "record resolution",
                 settlement_step(issue_id, "record resolution", || {
-                    crud::resolve_recording(
+                    crud::resolve_recording_appearance(
                         owning_db,
                         &*orch.services.clock,
                         issue_id,
                         resolution,
                         duplicate_of,
                         &device_id,
+                        appearance,
                     )
                 }),
             )

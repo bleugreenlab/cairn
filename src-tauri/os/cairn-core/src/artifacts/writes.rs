@@ -394,6 +394,7 @@ pub async fn store_artifact_version(
                         conn,
                         &stored.artifact_id,
                         crate::execution::report_resolution::DoneVia::Handoff,
+                        None,
                     )
                     .await?;
                 }

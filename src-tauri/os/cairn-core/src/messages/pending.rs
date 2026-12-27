@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::messages::side_channel;
 use crate::orchestrator::{attention_push, session, Orchestrator};
 use cairn_core_base::db::DbState;
-use cairn_core_base::storage::LocalDb;
+use cairn_core_base::storage::{DbError, LocalDb};
+use cairn_db::{remote_lifecycle::RemoteActor, turso::params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,10 +86,28 @@ pub async fn dismiss_pending_delivery_for_job(
     id: &str,
     source: PendingDeliverySource,
 ) -> Result<(), String> {
+    dismiss_pending_delivery_for_job_with_actor(orch, job_id, id, source, None).await
+}
+
+pub async fn dismiss_pending_delivery_for_job_with_actor(
+    orch: &Orchestrator,
+    job_id: &str,
+    id: &str,
+    source: PendingDeliverySource,
+    actor: Option<&RemoteActor>,
+) -> Result<(), String> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
-    dismiss_pending_delivery(&db, job_id, id, source).await?;
+    if actor.is_some()
+        && !list_pending_deliveries(&db, job_id)
+            .await?
+            .iter()
+            .any(|item| item.id == id && item.source == source)
+    {
+        return Err("pending delivery does not belong to this job".into());
+    }
+    dismiss_pending_delivery_with_actor(&db, job_id, id, source, actor).await?;
     orch.pending_deliveries_cache
         .invalidate_now(job_id, "pending-delivery-dismissed");
     Ok(())
@@ -215,20 +234,46 @@ pub async fn dismiss_pending_delivery(
     id: &str,
     source: PendingDeliverySource,
 ) -> Result<(), String> {
-    match source {
-        PendingDeliverySource::Push => attention_push::delete_pending_by_id(db, id)
-            .await
-            .map_err(|error| error.to_string()),
-        PendingDeliverySource::SideChannel => {
-            side_channel::stamp_delivered_by_id_async(db, id).await
-        }
-        PendingDeliverySource::Channel => {
-            let rowid = id
-                .parse::<i64>()
-                .map_err(|_| format!("invalid channel message id: {id}"))?;
-            session::dismiss_channel_message_for_job(db, job_id, rowid)
-                .await
-                .map_err(|error| error.to_string())
-        }
-    }
+    dismiss_pending_delivery_with_actor(db, job_id, id, source, None).await
+}
+
+async fn dismiss_pending_delivery_with_actor(
+    db: &LocalDb,
+    job_id: &str,
+    id: &str,
+    source: PendingDeliverySource,
+    actor: Option<&RemoteActor>,
+) -> Result<(), String> {
+    let (job_id, id, actor) = (job_id.to_owned(), id.to_owned(), actor.cloned());
+    let now = chrono::Utc::now().timestamp();
+    db.write(|conn| {
+        let (job_id, id, actor) = (job_id.clone(), id.clone(), actor.clone());
+        Box::pin(async move {
+            let dismissed = match source {
+                PendingDeliverySource::Push => conn.execute(
+                    "DELETE FROM attention_pushes
+                     WHERE id = ?1 AND recipient = ?2 AND delivered_event_id IS NULL AND retired_at IS NULL",
+                    params![id.as_str(), job_id.as_str()],
+                ).await? == 1,
+                PendingDeliverySource::SideChannel => conn.execute(
+                    "UPDATE suppressed_wakes SET delivered_at = ?3, updated_at = ?3
+                     WHERE id = ?1 AND job_id = ?2 AND delivered_at IS NULL
+                       AND subscription_id IS NULL AND content IS NOT NULL AND fact_kind = 'message'",
+                    params![id.as_str(), job_id.as_str(), now],
+                ).await? == 1,
+                PendingDeliverySource::Channel => {
+                    let rowid = id.parse::<i64>()
+                        .map_err(|_| DbError::Row(format!("invalid channel message id: {id}")))?;
+                    session::dismiss_channel_message_for_job_conn(conn, &job_id, rowid).await?
+                }
+            };
+            if let Some(actor) = actor {
+                if !dismissed {
+                    return Err(DbError::Row("pending delivery does not belong to this job".into()));
+                }
+                actor.record_conn(conn, &job_id, "dismiss_pending_delivery").await?;
+            }
+            Ok(())
+        })
+    }).await.map_err(|error| error.to_string())
 }

@@ -1473,11 +1473,16 @@ pub async fn reserve_conn(
     )
     .await?
     {
-        return Ok(if prior.request_payload == request.request_payload {
-            ReserveOutcome::Existing(prior)
-        } else {
-            ReserveOutcome::Conflict(ReplacementConflict::IdempotencyMismatch)
-        });
+        return Ok(
+            if crate::remote_lifecycle::same_request_payload(
+                &prior.request_payload,
+                &request.request_payload,
+            ) {
+                ReserveOutcome::Existing(prior)
+            } else {
+                ReserveOutcome::Conflict(ReplacementConflict::IdempotencyMismatch)
+            },
+        );
     }
     if reserved_for_job_conn(conn, &request.job_id)
         .await?

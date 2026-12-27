@@ -124,6 +124,19 @@ pub async fn create(
     clock: &dyn Clock,
     input: CreateComment,
 ) -> Result<Comment, CairnError> {
+    create_attributed(db, clock, input, None).await
+}
+
+pub async fn create_attributed(
+    db: &LocalDb,
+    clock: &dyn Clock,
+    input: CreateComment,
+    appearance: Option<&cairn_common::identity::AppearanceSnapshot>,
+) -> Result<Comment, CairnError> {
+    let appearance = appearance
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| CairnError::from(DbError::internal(error.to_string())))?;
     let CreateComment {
         issue_id,
         content,
@@ -139,8 +152,18 @@ pub async fn create(
         let content = content.clone();
         let source = source.clone();
         let source_text = source_text.clone();
+        let appearance = appearance.clone();
         Box::pin(async move {
-            let seq = insert_conn(conn, &id, &issue_id, &content, &source_text, created_at).await?;
+            let seq = insert_attributed_conn(
+                conn,
+                &id,
+                &issue_id,
+                &content,
+                &source_text,
+                created_at,
+                appearance.as_deref(),
+            )
+            .await?;
 
             Ok(Comment {
                 id,
@@ -164,11 +187,23 @@ pub async fn insert_conn(
     source: &str,
     created_at: i64,
 ) -> DbResult<i64> {
+    insert_attributed_conn(conn, id, issue_id, content, source, created_at, None).await
+}
+
+async fn insert_attributed_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    id: &str,
+    issue_id: &str,
+    content: &str,
+    source: &str,
+    created_at: i64,
+    appearance: Option<&str>,
+) -> DbResult<i64> {
     let seq = next_issue_comment_seq(conn, issue_id).await?;
     conn.execute(
-        "INSERT INTO comments (id, issue_id, content, source, created_at, seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![id, issue_id, content, source, created_at, seq],
+        "INSERT INTO comments (id, issue_id, content, source, created_at, seq, appearance_snapshot_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, issue_id, content, source, created_at, seq, appearance],
     )
     .await?;
     Ok(seq)

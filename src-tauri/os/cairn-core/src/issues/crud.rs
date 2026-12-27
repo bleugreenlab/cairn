@@ -831,6 +831,19 @@ pub async fn resolve_recording(
     duplicate_of: Option<&str>,
     device_id: &str,
 ) -> Result<ResolveOutcome, CairnError> {
+    resolve_recording_appearance(db, clock, id, resolution, duplicate_of, device_id, None).await
+}
+
+pub(crate) async fn resolve_recording_appearance(
+    db: &LocalDb,
+    clock: &dyn Clock,
+    id: &str,
+    resolution: Resolution,
+    duplicate_of: Option<&str>,
+    device_id: &str,
+    appearance: Option<&AppearanceSnapshot>,
+) -> Result<ResolveOutcome, CairnError> {
+    let appearance = encode_status_appearance(appearance)?;
     let device_id = device_id.to_string();
     let id = id.to_string();
     let duplicate_of = duplicate_of.map(str::to_string);
@@ -839,6 +852,7 @@ pub async fn resolve_recording(
         let id = id.clone();
         let device_id = device_id.clone();
         let duplicate_of = duplicate_of.clone();
+        let mut appearance = appearance.clone();
         Box::pin(async move {
             if let Some(owner_id) = duplicate_of.as_deref() {
                 super::duplicates::record_conn(conn, &id, owner_id, now).await?;
@@ -882,6 +896,7 @@ pub async fn resolve_recording(
                 Resolution::Done => {
                     let record =
                         crate::execution::report_resolution::done_record_conn(conn, &id).await?;
+                    appearance = appearance.or(record.appearance_json);
                     conn.execute(
                         "UPDATE issues
                          SET done_at = ?1, completed_at = ?2, progress = 'done',
@@ -903,6 +918,14 @@ pub async fn resolve_recording(
                 }
             };
             if resolved > 0 {
+                record_status_appearance_conn(
+                    conn,
+                    &id,
+                    resolution.status(),
+                    appearance.as_deref(),
+                    now,
+                )
+                .await?;
                 conn.execute(
                     "UPDATE issues SET run_request_resolution_edges =
                          json_insert(run_request_resolution_edges, '$[#]', json_object(
@@ -1086,25 +1109,68 @@ pub fn try_lock_resolution(db: &LocalDb, id: &str) -> Option<IssueResolutionGuar
     })
 }
 
+fn encode_status_appearance(
+    appearance: Option<&AppearanceSnapshot>,
+) -> Result<Option<String>, CairnError> {
+    appearance
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| db_internal(error.to_string()).into())
+}
+
+async fn record_status_appearance_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    id: &str,
+    status: &str,
+    appearance: Option<&str>,
+    now: i64,
+) -> DbResult<()> {
+    if let Some(appearance) = appearance {
+        let edit_id = ids::mint_child(id);
+        conn.execute(
+            "INSERT INTO issue_edit_provenance (id, issue_id, actor_label, appearance_snapshot_json, created_at, status)
+             VALUES (?1, ?2, 'Remote operator', ?3, ?4, ?5)",
+            params![edit_id, id, appearance, now, status],
+        ).await?;
+    }
+    Ok(())
+}
+
 pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), CairnError> {
+    unresolve_recording(db, clock, id, None).await
+}
+
+pub(crate) async fn unresolve_recording(
+    db: &LocalDb,
+    clock: &dyn Clock,
+    id: &str,
+    appearance: Option<&AppearanceSnapshot>,
+) -> Result<(), CairnError> {
+    let appearance = encode_status_appearance(appearance)?;
     let _resolution = lock_resolution(db, id).await;
     let id = id.to_string();
     let now = clock.now();
     db.write(|conn| {
         let id = id.clone();
+        let appearance = appearance.clone();
         Box::pin(async move {
-            conn.execute(
-                "UPDATE issues
+            let updated = conn
+                .execute(
+                    "UPDATE issues
                  SET merged_at = NULL, closed_at = NULL, done_at = NULL,
                      done_artifact_uri = NULL, done_title = NULL, done_via = NULL,
                      completed_at = NULL,
                      resolution_generation = resolution_generation + 1,
                      updated_at = ?1
                  WHERE id = ?2",
-                params![now, id.as_str()],
-            )
-            .await?;
+                    params![now, id.as_str()],
+                )
+                .await?;
             let project_id = issue_project_conn(conn, &id).await?;
+            if updated > 0 {
+                record_status_appearance_conn(conn, &id, "backlog", appearance.as_deref(), now)
+                    .await?;
+            }
             let _ = cairn_db::stored_status::executions::set_issue_reopened(
                 conn,
                 &id,

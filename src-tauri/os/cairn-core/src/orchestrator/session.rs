@@ -2830,57 +2830,63 @@ pub async fn pending_channel_messages_for_job(
     db.read(|conn| {
         let job_id = job_id.clone();
         Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT current_session_id FROM jobs WHERE id = ?1 LIMIT 1",
-                    params![job_id.as_str()],
-                )
-                .await?;
-            let Some(session_id) = rows
-                .next()
-                .await?
-                .map(|row| row.opt_text(0))
-                .transpose()?
-                .flatten()
-            else {
+            let Some(session_id) = current_channel_session(conn, &job_id).await? else {
                 return Ok(Vec::new());
             };
-            let channels = injected_channels_for_job(conn, &job_id).await?;
-            if channels == InjectedChannels::None {
-                return Ok(Vec::new());
-            }
-            let cursor = read_channel_cursor(conn, &session_id).await?;
-            recent_messages_for_run(conn, &channels, Some(&job_id), cursor, limit, false).await
+            pending_channel_messages_conn(conn, &job_id, &session_id, limit).await
         })
     })
     .await
 }
 
-pub(crate) async fn dismiss_channel_message_for_job(
-    db: &LocalDb,
+async fn current_channel_session(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<Option<String>> {
+    let mut rows = conn
+        .query(
+            "SELECT current_session_id FROM jobs WHERE id = ?1",
+            params![job_id],
+        )
+        .await?;
+    rows.next()
+        .await?
+        .map(|row| row.opt_text(0))
+        .transpose()
+        .map(Option::flatten)
+}
+
+async fn pending_channel_messages_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    job_id: &str,
+    session_id: &str,
+    limit: i64,
+) -> DbResult<Vec<PromptMessage>> {
+    let channels = injected_channels_for_job(conn, job_id).await?;
+    if channels == InjectedChannels::None {
+        return Ok(Vec::new());
+    }
+    let cursor = read_channel_cursor(conn, session_id).await?;
+    recent_messages_for_run(conn, &channels, Some(job_id), cursor, limit, false).await
+}
+
+pub(crate) async fn dismiss_channel_message_for_job_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     rowid: i64,
-) -> DbResult<()> {
-    let job_id = job_id.to_string();
-    db.write(|conn| {
-        let job_id = job_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT current_session_id FROM jobs WHERE id = ?1 LIMIT 1",
-                    params![job_id.as_str()],
-                )
-                .await?;
-            let Some(row) = rows.next().await? else {
-                return Ok(());
-            };
-            let Some(session_id) = row.opt_text(0)? else {
-                return Ok(());
-            };
-            advance_channel_cursor(conn, &session_id, rowid).await
-        })
-    })
-    .await
+) -> DbResult<bool> {
+    let Some(session_id) = current_channel_session(conn, job_id).await? else {
+        return Ok(false);
+    };
+    if !pending_channel_messages_conn(conn, job_id, &session_id, 20)
+        .await?
+        .iter()
+        .any(|message| message.rowid == rowid)
+    {
+        return Ok(false);
+    }
+    advance_channel_cursor(conn, &session_id, rowid).await?;
+    Ok(true)
 }
 
 async fn session_and_job_id_for_run(

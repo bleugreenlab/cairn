@@ -147,7 +147,7 @@ pub use data::{validate_page_name, MAX_PAGE_BYTES, PAGE_ARTIFACT_TYPE};
 
 // WHY: The frame and headless host share this classic script so their loaders resolve relative imports identically.
 pub const PAGE_IMPORTS_JS: &str = include_str!("page_imports.js");
-pub use badge::{page_badge_state, PageBadgeRequest, PageBadgeState};
+pub use badge::{page_badge_state, page_badge_state_for_reader, PageBadgeRequest, PageBadgeState};
 pub use index::{list_project_pages, PageIndexFilter, PageSummary};
 pub use log::{PageCallOutcome, PageCallVerb};
 pub use read::{

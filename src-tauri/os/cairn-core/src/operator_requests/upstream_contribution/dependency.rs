@@ -17,6 +17,7 @@ pub(crate) struct Dependency {
     pub state: Option<ContributionState>,
     pub alone: Option<String>,
     pub alone_checks: Vec<(String, Option<bool>)>,
+    chosen_by_display: Option<String>,
 }
 
 pub(crate) fn landings(cut: &UpstreamCut) -> Vec<String> {
@@ -276,16 +277,26 @@ pub(crate) async fn read(
     let choice = match inputs.request_id {
         Some(id) => cairn_db::storage::upstream_contribution_open::stack_choice(&orch.db.local, id)
             .await
-            .map_err(|error| error.to_string())?
-            .map(|row| row.choice),
+            .map_err(|error| error.to_string())?,
         None => None,
+    };
+    let chosen_by_display = match choice.as_ref().and_then(|row| row.appearance.as_ref()) {
+        Some(appearance)
+            if appearance.evidence().transport
+                == cairn_common::identity::AppearanceTransport::RemoteClient =>
+        {
+            let aliases =
+                cairn_core_base::identity::display::principal_aliases(&orch.db.local).await;
+            Some(aliases.appearance_label(appearance))
+        }
+        _ => None,
     };
     Ok(Dependency {
         binding: StackBinding {
             depends_on: inputs.onto.pr_number,
             dependency_head: inputs.onto.head.clone(),
             review_last,
-            choice,
+            choice: choice.map(|row| row.choice),
             evidence,
             standing: standing(row.as_ref(), &inputs.onto.head),
         },
@@ -293,6 +304,7 @@ pub(crate) async fn read(
         base: inputs.onto.clone(),
         alone,
         alone_checks,
+        chosen_by_display,
     })
 }
 
@@ -340,6 +352,7 @@ impl Dependency {
             "evidence": evidence,
             "commitsToReview": self.binding.review_last,
             "choice": self.binding.choice.map(StackChoice::as_str),
+            "chosenByDisplay": self.chosen_by_display,
             "offers": self.binding.offers_choice(),
             "blocker": refusal(&self.binding, &base.upstream_full_name),
         })

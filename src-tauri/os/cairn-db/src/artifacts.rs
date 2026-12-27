@@ -149,10 +149,23 @@ pub async fn mark_seen(db: &LocalDb, artifact_id: &str) -> Result<(), String> {
 }
 
 pub async fn mark_seen_at(db: &LocalDb, artifact_id: &str, seen_at: i64) -> Result<(), String> {
+    mark_seen_with_actor(db, artifact_id, seen_at, None).await
+}
+
+pub async fn mark_seen_with_actor(
+    db: &LocalDb,
+    artifact_id: &str,
+    seen_at: i64,
+    actor: Option<&crate::remote_lifecycle::RemoteActor>,
+) -> Result<(), String> {
     let artifact_id = artifact_id.to_string();
+    let actor = actor
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| err.to_string())?;
     db.execute(
-        "UPDATE artifacts SET seen_at = ?1 WHERE id = ?2",
-        params![seen_at, artifact_id.as_str()],
+        "UPDATE artifacts SET seen_at = ?1, seen_actor = ?2 WHERE id = ?3",
+        params![seen_at, actor.as_deref(), artifact_id.as_str()],
     )
     .await
     .map(|_| ())
