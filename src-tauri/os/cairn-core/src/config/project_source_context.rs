@@ -12,6 +12,7 @@ pub struct ProjectSourceContext {
     pub project_key: String,
     pub checkout: PathBuf,
     pub workspace: Option<WorkspaceSnapshot>,
+    pub stored_default_branch: Option<String>,
 }
 
 impl ProjectSourceContext {
@@ -28,18 +29,20 @@ impl ProjectSourceContext {
     }
 
     pub async fn load_in(db: &LocalDb, home: &Path, project_id: &str) -> Result<Self, String> {
-        let (project_key, repo_path, source) = db
+        let (project_key, repo_path, source, stored_default_branch) = db
             .query_opt(
-                "SELECT key, repo_path, config_source FROM projects WHERE id = ?1",
+                "SELECT key, repo_path, config_source, default_branch FROM projects WHERE id = ?1",
                 (project_id.to_string(),),
-                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.opt_text(3)?)),
             )
             .await
             .map_err(|error| {
                 format!("failed to read the config source of project {project_id}: {error}")
             })?
             .ok_or_else(|| format!("project {project_id} not found"))?;
-        Self::from_row(home, project_id, project_key, repo_path, &source).await
+        let mut context = Self::from_row(home, project_id, project_key, repo_path, &source).await?;
+        context.stored_default_branch = stored_default_branch;
+        Ok(context)
     }
 
     pub async fn load_at_revision(
@@ -50,11 +53,11 @@ impl ProjectSourceContext {
     ) -> Result<Self, String> {
         use cairn_config::project_source::ConfigRevision;
         revision.validate_for_project(project_id)?;
-        let (project_key, repo_path, source) = db
+        let (project_key, repo_path, source, stored_default_branch) = db
             .query_opt(
-                "SELECT key, repo_path, config_source FROM projects WHERE id=?1",
+                "SELECT key, repo_path, config_source, default_branch FROM projects WHERE id=?1",
                 (project_id.to_string(),),
-                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.opt_text(3)?)),
             )
             .await
             .map_err(|error| error.to_string())?
@@ -87,6 +90,7 @@ impl ProjectSourceContext {
             project_key,
             checkout: repo_path.into(),
             workspace,
+            stored_default_branch,
         })
     }
 
@@ -126,7 +130,15 @@ impl ProjectSourceContext {
             project_key,
             checkout: PathBuf::from(repo_path),
             workspace,
+            stored_default_branch: None,
         })
+    }
+
+    pub fn effective_default_branch(&self) -> String {
+        super::project_settings::effective_default_branch(
+            Some(&self.source()),
+            self.stored_default_branch.as_deref(),
+        )
     }
 
     pub fn kind(&self) -> ConfigSourceKind {

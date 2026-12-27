@@ -5,7 +5,7 @@ use cairn_common::authorization::AuthorityMutation;
 use cairn_common::identity::PrincipalRef;
 use serde::Serialize;
 
-use crate::config::library::{self, LibraryRoots, ProjectLayer, ProjectTrust};
+use crate::config::library::{self, ProjectTrust};
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::{project_definitions, ProjectDefinition};
 use cairn_config::project_source::ConfigSourceKind;
@@ -294,25 +294,6 @@ async fn project_checkout(
     Ok((key, path.filter(|path| !path.is_empty())))
 }
 
-fn roots_for(
-    config_dir: &Path,
-    key: &str,
-    path: &str,
-    record: Option<&TrustRecord>,
-) -> LibraryRoots {
-    let trust = match record {
-        Some(record) if same_path(&record.project_path, path) => ProjectTrust::Trusted,
-        _ => ProjectTrust::Untrusted,
-    };
-    LibraryRoots::workspace(config_dir).with_project(ProjectLayer {
-        key: key.to_string(),
-        path: PathBuf::from(path),
-        definitions_root: crate::config::project_source::library_dir(Path::new(path)),
-        trust,
-        pinned: false,
-    })
-}
-
 async fn workspace_context(
     dbs: &DbState,
     config_dir: &Path,
@@ -360,18 +341,15 @@ pub async fn status(
     }
     let (key, path) = project_checkout(dbs, project_id).await?;
     let record = load(&dbs.local, project_id).await?;
-    let definitions = match &path {
-        Some(path) => project_definitions(&roots_for(config_dir, &key, path, record.as_ref())),
-        None => Vec::new(),
-    };
-    let configuration = match &path {
-        Some(_) => {
-            let db = cairn_core_base::projects::crud::owning_db(dbs, project_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            declared_commands(&ProjectSourceContext::load_in(&db, config_dir, project_id).await?)
-        }
-        None => Vec::new(),
+    let (definitions, configuration) = if path.is_some() {
+        let db = cairn_core_base::projects::crud::owning_db(dbs, project_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let context = ProjectSourceContext::load_in(&db, config_dir, project_id).await?;
+        let roots = crate::config::library_roots::roots(config_dir, Some(&context));
+        (project_definitions(&roots), declared_commands(&context))
+    } else {
+        (Vec::new(), Vec::new())
     };
     let trusted = match (&record, &path) {
         (Some(record), Some(path)) => same_path(&record.project_path, path),

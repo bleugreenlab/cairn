@@ -308,6 +308,7 @@ fn test_save_and_load_roundtrip() {
     std::fs::create_dir_all(cfg.join("skills")).unwrap();
 
     let skill = FileSkill {
+        recorded_view: None,
         id: "testing".into(),
         parent: None,
         name: "Testing".into(),
@@ -361,6 +362,7 @@ fn test_save_preserves_created_at() {
     write_skill_md(&d, "---\nname: testing\ndescription: Test\n---\n\nPrompt.");
 
     let skill = FileSkill {
+        recorded_view: None,
         id: "testing".into(),
         parent: None,
         name: "Testing".into(),

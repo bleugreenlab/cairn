@@ -334,50 +334,6 @@ fn held_launch_kind(
     Ok(placed.then_some(crate::orchestrator::wakes::HoldKind::Launch))
 }
 
-fn confirm_paced_launch(
-    orch: &Orchestrator,
-    prepared: &PreparedJob,
-    account_id: Option<&str>,
-) -> Result<(), String> {
-    let Some(execution_id) = prepared.execution_id.clone().filter(|id| !id.is_empty()) else {
-        return Ok(());
-    };
-    let refused = run_db({
-        let orch = orch.clone();
-        let job_id = prepared.job_id.clone();
-        let turn_id = prepared.turn_id.clone();
-        let account_id = account_id.map(str::to_string);
-        async move {
-            Ok::<_, String>(
-                crate::execution::queue::paced_delivery_fence(
-                    &orch,
-                    &execution_id,
-                    &job_id,
-                    Some(&turn_id),
-                    account_id.as_deref(),
-                )
-                .await
-                .err(),
-            )
-        }
-    })?;
-    let Some(reason) = refused else {
-        return Ok(());
-    };
-    let owning = owning_db_for_job(orch, &prepared.job_id)?;
-    if let Some(kind) = held_launch_kind(&owning, &prepared.job_id, &prepared.start_reason)? {
-        let job_id = prepared.job_id.clone();
-        let resume_json = prepared.resume_json.clone();
-        let now = orch.services.clock.now();
-        run_db(async move {
-            crate::orchestrator::wakes::arm_queue_hold(&owning, &job_id, kind, resume_json, now)
-                .await
-                .map(|_| ())
-        })?;
-    }
-    Err(reason)
-}
-
 struct OrdinaryLaunchRef<'a> {
     job_id: &'a str,
     run_id: &'a str,
@@ -490,7 +446,6 @@ pub fn enqueue_or_start(
         None
     };
     if capability.class == crate::backends::RuntimeClass::StatelessHttp && network_hold.is_none() {
-        confirm_paced_launch(orch, prepared, None)?;
         if !orch.startup_readiness.is_ready() {
             defer_stateless_start(orch, prepared, identity_override, needs_network);
             return Ok(false);
@@ -564,7 +519,6 @@ pub fn enqueue_or_start(
                 .map_err(|error| error.to_string())
         }
     })?;
-    confirm_paced_launch(orch, prepared, provider_account_id.as_deref())?;
     let placement = backend.ordinary_placement(
         orch,
         identity_override.as_ref().or(routed_identity.as_ref()),
@@ -1749,21 +1703,33 @@ pub fn start_leased_inner(
             let (_queue, boundary) =
                 crate::execution::queue::displacement_boundary(orch, &snapshot.execution_id)
                     .await?;
-            let unpaced = boundary.is_none()
-                && crate::execution::pacing::fence(
-                    orch,
-                    &snapshot.execution_id,
-                    &snapshot.job_id,
-                    Some(&snapshot.turn_id),
-                    snapshot.provider_account_id.as_deref(),
-                )
-                .await
-                .is_err();
-            if boundary.is_some() || unpaced {
+            if boundary.is_some() {
                 transition(orch, lease, "leased", "queued")?;
                 return Ok(true);
             }
-            Ok(false)
+            let judged = crate::execution::pacing::grant_id(orch, &snapshot.execution_id).await?;
+            let refused = crate::execution::pacing::fence(
+                orch,
+                &snapshot.execution_id,
+                &snapshot.job_id,
+                Some(&snapshot.turn_id),
+                snapshot.provider_account_id.as_deref(),
+            )
+            .await
+            .is_err();
+            if refused {
+                if let Some(grant) = judged {
+                    cairn_core_base::storage::record_paced_refusal(
+                        &orch.db.local,
+                        lease.request_id(),
+                        &grant,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                }
+                transition(orch, lease, "leased", "queued")?;
+            }
+            Ok(refused)
         })?;
         if blocked {
             return Ok(false);

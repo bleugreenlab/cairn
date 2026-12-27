@@ -210,6 +210,7 @@ mod tests {
             project_key: "p".into(),
             checkout: project.path().to_path_buf(),
             workspace: None,
+            stored_default_branch: None,
         };
 
         assert_eq!(

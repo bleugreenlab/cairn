@@ -197,6 +197,21 @@ pub async fn set_account_id_if_unset(
     .map_err(|e| format!("Failed to atomically pin session account: {e}"))
 }
 
+pub async fn clear_unused_account_id(
+    db: &LocalDb,
+    session_id: &str,
+    account_id: &str,
+) -> Result<bool, String> {
+    db.execute(
+        "UPDATE sessions SET account_id = NULL, updated_at = ?1
+          WHERE id = ?2 AND account_id = ?3 AND COALESCE(backend_id, '') = ''",
+        params![chrono::Utc::now().timestamp(), session_id, account_id],
+    )
+    .await
+    .map(|changed| changed > 0)
+    .map_err(|e| format!("Failed to unpin session account: {e}"))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConversationResidence {
     pub host_id: Option<String>,

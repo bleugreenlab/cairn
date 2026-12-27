@@ -831,6 +831,15 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         },
     ),
     dir(
+        "project-library-views",
+        "cairn-core recorded project library materializer",
+        "library",
+        Lifecycle {
+            keyed_on: "immutable views held by readers or durable workflow restart paths",
+            enforcer: "recorded library sweep retires unreferenced views after seven days",
+        },
+    ),
+    dir(
         "addons",
         "workspace addon definitions",
         "library",

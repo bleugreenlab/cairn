@@ -1,20 +1,42 @@
 use std::path::Path;
 
-use cairn_config::library::{LibraryRoots, ProjectLayer};
+use cairn_config::library::LibraryRoots;
 
 use super::project_source_context::ProjectSourceContext;
 use cairn_core_base::storage::{run_db_blocking, LocalDb};
 
-pub fn project_layer(ctx: &ProjectSourceContext) -> ProjectLayer {
-    cairn_config::project_source::library_root(&ctx.source(), &ctx.project_key, &ctx.checkout)
-}
+mod recorded;
+#[cfg(any(test, feature = "test-utils"))]
+pub use recorded::{take_view_stats, LibraryViewStats};
 
 pub fn roots(config_dir: &Path, ctx: Option<&ProjectSourceContext>) -> LibraryRoots {
-    let roots = LibraryRoots::workspace(config_dir);
-    match ctx {
-        Some(ctx) => roots.with_project(project_layer(ctx)),
-        None => roots,
+    let mut roots = LibraryRoots::workspace(config_dir);
+    let Some(ctx) = ctx else {
+        return roots;
+    };
+    let mut layer =
+        cairn_config::project_source::library_root(&ctx.source(), &ctx.project_key, &ctx.checkout);
+    if !ctx.is_workspace() && layer.trust.is_trusted() {
+        match recorded::load(config_dir, ctx) {
+            Ok(Some((recorded, definitions_root))) => {
+                roots.recorded_project = Some(recorded);
+                layer.definitions_root = definitions_root;
+                layer.pinned = true;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                roots.unavailable_project = Some((
+                    ctx.checkout.clone(),
+                    format!(
+                        "Project {}'s recorded default library could not be read: {error}.",
+                        ctx.project_key
+                    ),
+                ));
+                return roots;
+            }
+        }
     }
+    roots.with_project(layer)
 }
 
 pub async fn load(
@@ -47,10 +69,15 @@ pub fn contextual_packages(
     super::contextual_packages::load_contextual_packages(source.as_ref())
 }
 
+pub(crate) use recorded::retention::{
+    acquire as acquire_recorded_view, recorded_package, sweep as sweep_recorded_views,
+};
+
 pub fn refuse_store_view_path(config_dir: &Path, path: &Path) -> Result<(), String> {
     if path.starts_with(cairn_core_base::project_config_store::views_root(
         config_dir,
-    )) {
+    )) || path.starts_with(recorded::views_root(config_dir))
+    {
         return Err(format!(
             "{} is part of a committed project config store view, which this save cannot write directly. Edit the definition through a library write, which records an attributed store commit. Nothing was changed.",
             path.display()

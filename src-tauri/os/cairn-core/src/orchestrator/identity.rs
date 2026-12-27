@@ -48,6 +48,15 @@ fn exhausted_until(snapshot: &cairn_models::types::usage::ProviderUsageSnapshot)
         .max()
 }
 
+fn observed_at(snapshot: &cairn_models::types::usage::ProviderUsageSnapshot) -> i64 {
+    let now = chrono::Utc::now().timestamp();
+    if snapshot.captured_at > 0 {
+        snapshot.captured_at.min(now)
+    } else {
+        now
+    }
+}
+
 impl Orchestrator {
     pub(crate) fn routed_account_unavailable_reason(
         &self,
@@ -586,7 +595,8 @@ impl Orchestrator {
             .lock()
             .map_err(|_| "Identity store lock poisoned".to_string())?;
         let store = guard.as_mut().ok_or("No identity store")?;
-        let label = self.write_account_health(store, id, windows, block)?;
+        let measured_at = chrono::Utc::now().timestamp();
+        let label = self.write_account_health(store, id, windows, measured_at, block)?;
         drop(guard);
         self.emit_config_changed();
         Ok(label)
@@ -610,11 +620,19 @@ impl Orchestrator {
             return Ok(());
         }
         let block = exhausted_until(&snapshot).map(crate::credentials::AccountBlock::Declared);
-        let recorded = self.write_account_health(store, id, snapshot.windows.clone(), block);
+        let recorded = self.write_account_health(
+            store,
+            id,
+            snapshot.windows.clone(),
+            observed_at(&snapshot),
+            block,
+        );
         self.store_provider_account_usage_snapshot(Some(id.to_string()), snapshot);
         drop(guard);
         self.emit_config_changed();
-        recorded.map(|_| ())
+        recorded?;
+        crate::execution::pacing::reading_arrived(self, id);
+        Ok(())
     }
 
     // WHY: one account is reported by several servers, sessions and probes, each of which can wait
@@ -643,6 +661,7 @@ impl Orchestrator {
         store: &mut CredentialStore,
         id: &str,
         windows: Vec<cairn_models::types::usage::ProviderUsageWindow>,
+        measured_at: i64,
         block: Option<crate::credentials::AccountBlock>,
     ) -> Result<String, String> {
         let account = store
@@ -651,11 +670,7 @@ impl Orchestrator {
             .find(|account| account.id == id)
             .ok_or_else(|| format!("Account not found: {id}"))?;
         let now = chrono::Utc::now().timestamp();
-        let windows_captured_at = match account.health.as_ref() {
-            _ if windows.is_empty() => None,
-            Some(previous) if previous.windows == windows => previous.windows_captured_at,
-            _ => Some(now),
-        };
+        let windows_captured_at = (!windows.is_empty()).then_some(measured_at);
         account.health = Some(crate::credentials::ProviderAccountHealth {
             windows,
             blocked_until: block.map(crate::credentials::AccountBlock::until),
@@ -832,10 +847,7 @@ impl Orchestrator {
                 true
             }
             Some(snapshot) if snapshot.source == "credential_generation" => true,
-            Some(snapshot) if !snapshot.windows.is_empty() => {
-                now >= snapshot.captured_at.saturating_add(REPROBE_INTERVAL_SECS)
-            }
-            Some(_) => false,
+            Some(snapshot) => now >= snapshot.captured_at.saturating_add(REPROBE_INTERVAL_SECS),
         };
         if should_probe {
             self.capture_account_usage(RoutedProvider::Claude, account_id);
@@ -980,13 +992,17 @@ impl Orchestrator {
                     .as_ref()
                     .and_then(|health| health.held.clone()),
                 captured_at: now,
-                windows_captured_at: Some(now),
+                windows_captured_at: Some(observed_at(&snapshot)),
             });
             self.credential_store.persist_locked(store)?;
         }
+        let measured = !snapshot.windows.is_empty();
         self.store_provider_account_usage_snapshot(Some(account_id.to_string()), snapshot);
         drop(guard);
         self.emit_config_changed();
+        if measured {
+            crate::execution::pacing::reading_arrived(self, account_id);
+        }
         Ok(())
     }
 

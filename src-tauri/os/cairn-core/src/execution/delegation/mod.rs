@@ -101,6 +101,7 @@ pub struct SpawnCallPacketsInput<'a> {
 }
 
 pub struct SpawnWorkflowPacketsInput<'a> {
+    pub recorded_view: Option<cairn_config::library::RecordedLibraryLease>,
     pub run_id: Option<&'a str>,
     pub model_facing: bool,
     pub workflow_id: &'a str,

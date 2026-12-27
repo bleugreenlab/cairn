@@ -149,10 +149,14 @@ impl TriggerIndex {
         now: i64,
     ) -> Result<Arc<RouteSet>, String> {
         let generation = self.generation.load(Ordering::SeqCst);
+        let roots = library_roots::roots(config_dir, project);
         let key = project.map(|project| {
             (
                 project.project_id.clone(),
-                library_roots::project_layer(project).definitions_root,
+                roots
+                    .project
+                    .as_ref()
+                    .map_or_else(PathBuf::new, |layer| layer.definitions_root.clone()),
             )
         });
         if let Some(set) = self
@@ -164,9 +168,7 @@ impl TriggerIndex {
         {
             return Ok(set);
         }
-        let set = Arc::new(RouteSet::build(crate::config::routes::list_routes(
-            &library_roots::roots(config_dir, project),
-        )?));
+        let set = Arc::new(RouteSet::build(crate::config::routes::list_routes(&roots)?));
         self.routes.lock().expect("route index poisoned").insert(
             key,
             Cached {

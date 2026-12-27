@@ -49,12 +49,16 @@ impl Orchestrator {
             return Ok(ProjectWrite::Store(staging));
         }
         let roots = library_roots::roots(&self.config_dir, Some(&ctx));
-        Ok(
-            match crate::config::operator_save::staged_roots(&ctx, roots.clone())? {
-                Some((roots, _)) => ProjectWrite::Operator { roots },
-                None => ProjectWrite::InTree(roots),
-            },
-        )
+        if let Some((_, error)) = &roots.unavailable_project {
+            return Err(error.clone());
+        }
+        if let Some((roots, _)) = crate::config::operator_save::staged_roots(&ctx, roots.clone())? {
+            return Ok(ProjectWrite::Operator { roots });
+        }
+        if roots.recorded_project.is_some() {
+            return Err("The recorded project library is read-only outside an attributed Settings save. Edit the project definition on a branch and land the change.".to_string());
+        }
+        Ok(ProjectWrite::InTree(roots))
     }
 }
 

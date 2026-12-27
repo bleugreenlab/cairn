@@ -115,6 +115,7 @@ async fn live_targets_read_external_git_targets_at_commit() {
             project_key: "P".into(),
             checkout: repo.clone(),
             workspace: None,
+            stored_default_branch: None,
         };
         assert_eq!(
             live_targets_at(in_tree, &store, &commit).await.unwrap(),

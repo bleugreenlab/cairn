@@ -409,3 +409,5 @@ async fn trust_for_test_holds_against_a_refresh_that_read_before_it() {
 
     assert!(library::trust::is_trusted(&fx.repo));
 }
+
+mod recorded;

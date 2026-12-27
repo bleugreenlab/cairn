@@ -945,9 +945,12 @@ pub(crate) fn delete_config<R: ConfigResource>(
                 staging.commit(orch, &message)?;
             }
             Some(ProjectWrite::Operator { .. }) => {
-                if let Some(live_roots) = live_roots {
+                if let Some(project_id) = project_id {
+                    let project_id = project_id.to_owned();
+                    let orch = orch.clone();
                     let name = id.to_owned();
                     crate::config::operator_save::describe_reset(id, move || {
+                        let live_roots = orch.library_roots(Some(&project_id))?;
                         R::get_file(&live_roots, &name)
                             .map(|file| file.as_ref().map(R::file_origin))
                     });
@@ -1058,7 +1061,7 @@ where
     let roots = library_roots::roots(&orch.config_dir, Some(&source));
     let resolved = started.elapsed();
 
-    let layer = library_roots::project_layer(&source);
+    let layer = roots.project.as_ref();
     let mut inputs = library::list_inputs(&roots, R::LIBRARY_KIND);
     inputs.extend(R::extra_list_inputs(&orch.config_dir));
     if !source.is_workspace() {
@@ -1074,9 +1077,9 @@ where
     let key = (
         R::ENTITY_TYPE,
         project_id.to_string(),
-        layer.trust.is_trusted(),
-        layer.key,
-        layer.definitions_root,
+        layer.is_some_and(|layer| layer.trust.is_trusted()),
+        layer.map_or_else(String::new, |layer| layer.key.clone()),
+        layer.map_or_else(PathBuf::new, |layer| layer.definitions_root.clone()),
     );
     let listed = cache.lists.get(key, &inputs, || {
         let configs = compute_context_list::<R>(project_id, &roots, &source)?;

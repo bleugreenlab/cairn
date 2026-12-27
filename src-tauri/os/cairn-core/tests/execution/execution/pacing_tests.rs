@@ -283,8 +283,176 @@ fn set_queue_caps(orch: &Orchestrator, seats: Option<i32>, paced: Option<i32>) {
 }
 
 async fn paced_fixture(used: f64) -> (Orchestrator, String) {
-    use cairn_core::execution::queue::testing::{seed_project, seed_stored_status};
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    paced_fixture_on(orch, used).await
+}
+
+async fn probed_fixture(
+    used: f64,
+) -> (
+    Orchestrator,
+    String,
+    cairn_models::subscription::testing::TempHomes,
+) {
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use std::sync::Arc;
+    let root = tempfile::tempdir().unwrap().keep();
+    let config = root.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let homes = cairn_models::subscription::testing::TempHomes::new(root.join("homes"));
+    let db = LocalDb::open_migrated_for_test(root.join("orch.db"))
+        .await
+        .unwrap();
+    let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
+    let orch = cairn_core::internal::orchestrator::OrchestratorBuilder::new(
+        Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search)),
+        Arc::new(
+            cairn_core_base::services::testing::TestServicesBuilder::new()
+                .with_clock(cairn_core_base::services::RealClock)
+                .build(),
+        ),
+        config,
+        cairn_core::surface_testing::surface_ports(),
+    )
+    .subscriptions(Arc::new(homes.clone()))
+    .build();
+    let (orch, account) = paced_fixture_on(orch, used).await;
+    (orch, account, homes)
+}
+
+fn week_reading(
+    orch: &Orchestrator,
+    used: f64,
+) -> cairn_models::types::usage::ProviderUsageSnapshot {
+    let mut week = window("weekly_all", ProviderUsageScope::Weekly, None, used, 0);
+    week.resets_at = Some(orch.services.clock.now() + 84 * HOUR);
+    cairn_models::types::usage::ProviderUsageSnapshot {
+        backend: "claude".into(),
+        source: "claude_usage_oauth".into(),
+        captured_at: orch.services.clock.now(),
+        windows: vec![week],
+        ..Default::default()
+    }
+}
+
+async fn eventually(what: &str, mut holds: impl AsyncFnMut() -> bool) {
+    for _ in 0..1_500 {
+        if holds().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_reading_is_asked_for_once_and_the_work_is_judged_when_it_lands() {
+    for case in ["old", "none", "no-week", "week-reset", "drained"] {
+        let (orch, account, homes) = probed_fixture(10.0).await;
+        homes.script_usage(week_reading(&orch, 10.0), None);
+        let now = orch.services.clock.now();
+        measure(&orch, &account, 10.0, 300);
+        let mut store = orch.get_credential_store().unwrap();
+        let health = store.accounts[0].health.as_mut().unwrap();
+        match case {
+            "old" => health.windows_captured_at = Some(now - SAMPLE_MAX_AGE_SECS - 60),
+            "none" => health.windows_captured_at = None,
+            "no-week" => health.windows[0].window_duration_mins = Some(300),
+            "week-reset" => health.windows[0].resets_at = Some(now - 60),
+            _ => {
+                orch.db
+                    .local
+                    .execute(
+                        "INSERT INTO paced_account_drains(account_id, resets_at, drained_at)
+                         VALUES(?1, NULL, ?2)",
+                        (account.clone(), now - 60),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        orch.credential_store_handle().save(store).unwrap();
+
+        for _ in 0..3 {
+            cairn_core::execution::queue::read(&orch).await.unwrap();
+        }
+        assert_eq!(grant_of(&orch, "report").await, None, "{case}: no guess");
+        eventually(case, async || grant_of(&orch, "report").await.is_some()).await;
+        assert_eq!(homes.probe_count(), 1, "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reading_leaves_the_work_queued_and_is_not_repeated_at_once() {
+    for drained in [false, true] {
+        let (orch, account, homes) = probed_fixture(10.0).await;
+        homes.script_usage(
+            cairn_models::types::usage::ProviderUsageSnapshot::error(
+                "claude",
+                "claude_usage_oauth",
+                "unreachable",
+                None,
+            ),
+            None,
+        );
+        if drained {
+            measure(&orch, &account, 10.0, 300);
+            orch.db
+                .local
+                .execute(
+                    "INSERT INTO paced_account_drains(account_id, resets_at, drained_at)
+                     VALUES(?1, NULL, ?2)",
+                    (account.clone(), orch.services.clock.now() - 60),
+                )
+                .await
+                .unwrap();
+        } else {
+            measure(&orch, &account, 10.0, SAMPLE_MAX_AGE_SECS + 60);
+        }
+        cairn_core::execution::queue::read(&orch).await.unwrap();
+        orch.db
+            .local
+            .execute(
+                "UPDATE run_queue SET paced_note_at = paced_note_at - 60",
+                (),
+            )
+            .await
+            .unwrap();
+        let noted_at = note_of(&orch, "report").await.1;
+        assert!(noted_at.is_some());
+        eventually("the probe", async || homes.probe_count() == 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            note_of(&orch, "report").await.1,
+            noted_at,
+            "drained={drained}: a failed probe leaves the retry delay alone"
+        );
+        for _ in 0..2 {
+            orch.db
+                .local
+                .execute("UPDATE run_queue SET paced_note_at = NULL", ())
+                .await
+                .unwrap();
+            cairn_core::execution::queue::read(&orch).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        assert_eq!(homes.probe_count(), 1, "one request inside the bound");
+        let state = cairn_core::execution::queue::read(&orch).await.unwrap();
+        assert_eq!(state.held_label("report").as_deref(), Some("Queued 1"));
+        assert_eq!(grant_of(&orch, "report").await, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_on_pace_is_not_measured_again() {
+    let (orch, _, homes) = probed_fixture(60.0).await;
+    cairn_core::execution::queue::read(&orch).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    assert_eq!(homes.probe_count(), 0);
+}
+
+async fn paced_fixture_on(orch: Orchestrator, used: f64) -> (Orchestrator, String) {
+    use cairn_core::execution::queue::testing::{seed_project, seed_stored_status};
     set_queue_caps(&orch, Some(1), None);
     let account = orch
         .add_account(
@@ -450,17 +618,19 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
 async fn a_new_task_start_is_held_once_its_parents_grant_is_out_of_bound() {
     let (orch, _) = paced_fixture(10.0).await;
     cairn_core::execution::queue::read(&orch).await.unwrap();
-    assert!(grant_of(&orch, "report").await.is_some());
+    let grant = grant_of(&orch, "report").await.unwrap().id;
     let db = orch.db.local.clone();
-    db.execute_script(
+    db.execute_script(format!(
         "DELETE FROM provider_limit_holds WHERE id = 'h-report';
          UPDATE jobs SET status = 'running' WHERE id = 'j-report';
-         UPDATE turns SET state = 'running' WHERE id = 't-report';
-         INSERT INTO jobs(id,execution_id,project_id,status,parent_job_id,created_at,updated_at)
-           VALUES('j-task','report','p','pending','j-report',2,2);",
-    )
+         UPDATE turns SET state = 'running', paced_grant_id = '{grant}' WHERE id = 't-report';
+         INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+           VALUES('t-ordinary','s-report','r-report','j-report',0,'complete','initial',0,0);"
+    ))
     .await
     .unwrap();
+    file_task(&orch, "j-task", "t-report").await;
+    file_task(&orch, "j-unpaced", "t-ordinary").await;
     cairn_core::execution::queue::testing::seed_stored_status(&db).await;
     let admitted =
         cairn_core::internal::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-task")
@@ -469,6 +639,13 @@ async fn a_new_task_start_is_held_once_its_parents_grant_is_out_of_bound() {
     assert_eq!(
         admitted, None,
         "a bound grant within the bound admits its task"
+    );
+    assert!(
+        cairn_core::internal::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-unpaced")
+            .await
+            .unwrap()
+            .is_some(),
+        "a task an ordinary turn filed waits for a seat"
     );
     set_queue_caps(&orch, None, Some(0));
     let held = cairn_core::internal::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-task")

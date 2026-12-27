@@ -1,4 +1,4 @@
-use cairn_config::library::{self, LibraryKind, Listed, Origin};
+use cairn_config::library::{self, LibraryKind, LibraryRoots, Listed, Origin};
 
 use crate::config::ConfigResult;
 
@@ -78,6 +78,13 @@ fn row_line<T>(
     )
 }
 
+pub fn append_project_read_notice(out: &mut String, roots: &LibraryRoots) {
+    if let Some(notice) = roots.project_read_notice() {
+        out.push_str(&notice);
+        out.push_str("\n\n");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_collection<T>(
     heading: &str,
@@ -86,9 +93,10 @@ pub fn render_collection<T>(
     rows: Vec<Listed<T>>,
     project_key: Option<&str>,
     project_only: bool,
-    links: &Links,
+    roots: &LibraryRoots,
     describe: impl Fn(&T) -> String,
 ) -> String {
+    let links = &links(kind);
     let rows: Vec<Listed<T>> = rows
         .into_iter()
         .filter(|row| !project_only || row.origin.is_project())
@@ -100,6 +108,7 @@ pub fn render_collection<T>(
         Some(key) => format!("# {heading} — {key} context\n\n"),
         None => format!("# {heading} — workspace\n\n"),
     };
+    append_project_read_notice(&mut out, roots);
     out.push_str(&format!("{} {noun}(s)\n\n", in_force.len()));
     if in_force.is_empty() {
         out.push_str(&format!("No {noun}s found.\n\n"));

@@ -53,6 +53,7 @@ pub(crate) async fn invoke_workflow(
         Err(e) => return format!("Error loading workflow `{workflow_id}`: {e}"),
     };
 
+    drop(roots);
     let args_value = item
         .payload
         .as_ref()
@@ -74,6 +75,7 @@ pub(crate) async fn invoke_workflow(
     let response = spawn_workflow_packets(
         orch,
         SpawnWorkflowPacketsInput {
+            recorded_view: workflow.recorded_view,
             run_id: request.run_id.as_deref(),
             model_facing: request.is_model_facing(),
             workflow_id: &workflow_id,

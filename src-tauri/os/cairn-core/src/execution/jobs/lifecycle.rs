@@ -2046,8 +2046,14 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         }),
     );
 
+    let selected_before = orch.job_selection(job_id)?.is_some();
     if let Err(refusal) = node_selection::select_job_model(orch, &owning_db, &job) {
         if let crate::execution::model_selection::SelectionRefusal::NoSupply(capacity) = &refusal {
+            if granted_without_seat(orch, execution_id)?
+                && held_unless_admitted(orch, &owning_db, execution_id, job_id, None, || Ok(()))?
+            {
+                return Ok(JobPreparation::HeldForSeat);
+            }
             super::hold_refused_launch(
                 &owning_db,
                 job_id,
@@ -2086,6 +2092,22 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         now,
     ))?;
     log::info!("[prepare_job] job {job_id}: session {session_id} prepared");
+    let unseated = UnseatedStart {
+        execution_id,
+        job: &job,
+        session_id: &session_id,
+        backend: crate::backends::effective_backend_name(
+            agent_config
+                .as_ref()
+                .and_then(|agent| agent.selection.as_ref()),
+            job.model.as_deref(),
+        )
+        .unwrap_or_else(|| crate::backends::CLAUDE_FAMILY_BACKEND.to_string()),
+        selected_before,
+    };
+    if unseated.held_for_seat(orch, &owning_db)? {
+        return Ok(JobPreparation::HeldForSeat);
+    }
     let (session_start, reseed_boundary, mut reseed_outcome) =
         first_launch_fork_fallback(orch, &owning_db, &job, session_start)?;
     let run_start_mode = run_start_mode(&session_start).to_string();
@@ -2229,6 +2251,160 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         origin: cairn_core_base::storage::LaunchOrigin::Background,
         launch_claim: Some(launch_claim),
     })))
+}
+
+fn granted_without_seat(orch: &Orchestrator, execution_id: &str) -> Result<bool, String> {
+    run_db_borrowed(crate::execution::pacing::granted_without_seat(
+        orch,
+        execution_id,
+    ))
+}
+
+fn held_unless_admitted(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    execution_id: &str,
+    job_id: &str,
+    account: Option<&str>,
+    on_refusal: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let judged =
+        run_db_borrowed(async {
+            Ok(crate::execution::queue::paced_delivery_fence(
+                orch,
+                execution_id,
+                job_id,
+                None,
+                account,
+            )
+            .await)
+        })?;
+    let Err(reason) = judged else {
+        return Ok(false);
+    };
+    log::info!("[prepare_job] job {job_id} waits for a seat: {reason}");
+    on_refusal()?;
+    run_db_borrowed(async {
+        crate::orchestrator::wakes::arm_queue_hold(
+            owning_db,
+            job_id,
+            crate::orchestrator::wakes::HoldKind::Launch,
+            None,
+            orch.services.clock.now(),
+        )
+        .await
+    })?;
+    crate::execution::advancement::recompute_job(orch, job_id)?;
+    let change = run_db_borrowed(async {
+        Ok(crate::notify::job_db_change_for_id(owning_db, job_id, "update").await)
+    })?;
+    let _ = orch.services.emitter.emit("db-change", change);
+    Ok(true)
+}
+
+struct UnseatedStart<'a> {
+    execution_id: &'a str,
+    job: &'a DbJob,
+    session_id: &'a str,
+    backend: String,
+    selected_before: bool,
+}
+
+impl UnseatedStart<'_> {
+    fn session_account(&self, orch: &Orchestrator) -> Result<Option<String>, String> {
+        run_db({
+            let db = orch.db.local.clone();
+            let session_id = self.session_id.to_string();
+            async move {
+                crate::sessions::queries::get(&db, &session_id)
+                    .await
+                    .map(|session| session.account_id)
+                    .map_err(|error| error.to_string())
+            }
+        })
+    }
+
+    fn held_for_seat(&self, orch: &Orchestrator, owning_db: &Arc<LocalDb>) -> Result<bool, String> {
+        if !granted_without_seat(orch, self.execution_id)? {
+            return Ok(false);
+        }
+        let pinned_before = self.session_account(orch)?;
+        let mut named = false;
+        let mut routed = true;
+        if let Some(provider) = crate::credentials::RoutedProvider::for_backend(&self.backend) {
+            let project_id = Some(self.job.project_id.as_str());
+            let snapshot_account = crate::orchestrator::session::snapshot_account_override_for_job(
+                orch,
+                &self.job.id,
+            )?;
+            named = crate::orchestrator::session::AccountPolicy::resolve(
+                orch,
+                provider,
+                project_id,
+                snapshot_account.as_deref(),
+            )
+            .explicit_id()
+            .is_some();
+            if let Err(refusal) = crate::orchestrator::session::resolve_routed_session_identity(
+                orch,
+                provider,
+                self.session_id,
+                project_id,
+                self.job.model.as_deref(),
+                snapshot_account.as_deref(),
+            ) {
+                log::info!(
+                    "[prepare_job] job {}: no account to pace on: {refusal}",
+                    self.job.id
+                );
+                routed = false;
+            }
+        }
+        let account = if routed {
+            self.session_account(orch)?
+        } else {
+            None
+        };
+        held_unless_admitted(
+            orch,
+            owning_db,
+            self.execution_id,
+            &self.job.id,
+            account.as_deref(),
+            || {
+                if pinned_before.is_some() || named {
+                    return Ok(());
+                }
+                self.release_account(orch, account.as_deref())
+            },
+        )
+    }
+
+    // WHY: the seat can come many hours later, when another account may have become
+    // the better choice for a session that has never run.
+    fn release_account(&self, orch: &Orchestrator, account: Option<&str>) -> Result<(), String> {
+        if let Some(account) = account {
+            let released = run_db({
+                let db = orch.db.local.clone();
+                let (session_id, account) = (self.session_id.to_string(), account.to_string());
+                async move {
+                    crate::sessions::queries::clear_unused_account_id(&db, &session_id, &account)
+                        .await
+                }
+            })?;
+            if !released {
+                return Ok(());
+            }
+        }
+        if self.selected_before {
+            return Ok(());
+        }
+        if let Some(mut record) = orch.job_selection(&self.job.id)? {
+            record.account = None;
+            orch.store_job_selection(&self.job.id, &record)?;
+        }
+        Ok(())
+    }
 }
 
 pub async fn compose_launch_inputs(
@@ -3650,6 +3826,7 @@ fn continue_job_launch_locked_inner(
         match run_db_borrowed(crate::execution::pacing::fence_continuation(orch, job_id)) {
             Ok(paced) => paced,
             Err(reason) => {
+                log::info!("Continuation of job {job_id} waits for a seat: {reason}");
                 let subject = serde_json::to_string(&HeldContinuation::capture(
                     message.as_ref(),
                     prompt_resume.as_ref(),
@@ -3665,7 +3842,7 @@ fn continue_job_launch_locked_inner(
                     orch.services.clock.now(),
                 ))?;
                 message_custody.take();
-                return Err(reason);
+                return Err(crate::orchestrator::wakes::QUEUED.to_string());
             }
         };
 
@@ -8149,6 +8326,9 @@ pub mod testing {
             }
             super::super::JobPreparation::HeldForReservation { reason } => {
                 panic!("expected a prepared launch; it was held: {reason}")
+            }
+            super::super::JobPreparation::HeldForSeat => {
+                panic!("expected a prepared launch; it waits for a seat")
             }
         }
     }

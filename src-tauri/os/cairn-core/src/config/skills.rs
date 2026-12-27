@@ -42,6 +42,8 @@ pub struct SkillMetaUpdate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSkill {
+    #[serde(skip)]
+    pub recorded_view: Option<cairn_config::library::RecordedLibraryLease>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
@@ -71,12 +73,17 @@ impl FileSkill {
 }
 
 impl LibraryItem for FileSkill {
+    fn retain_recorded_view(&mut self, lease: Option<cairn_config::library::RecordedLibraryLease>) {
+        self.recorded_view = lease;
+    }
+
     fn library_id(&self) -> &str {
         &self.id
     }
 
     fn authority(&self) -> Map<String, Value> {
         let FileSkill {
+            recorded_view: _,
             id: _,
             parent: _,
             name: _,
@@ -821,6 +828,7 @@ fn load_skill_file(
         Ok(parsed)
     }) {
         Ok(parsed) => ConfigResult::Ok(FileSkill {
+            recorded_view: None,
             id,
             name: parsed.name,
             parent: parsed.parent,

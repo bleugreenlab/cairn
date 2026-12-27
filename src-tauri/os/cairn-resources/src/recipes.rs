@@ -1,16 +1,15 @@
-use cairn_config::library::{self, LibraryKind, Listed};
+use cairn_config::library::{self, LibraryKind, LibraryRoots, Listed};
 
 use crate::library_scope::LibraryScope;
 use cairn_core::config::recipes::{self as config_recipes, FileRecipe};
 use cairn_core::config::ConfigResult;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::library_listing::{
-    links, origin_lines, render_collection,
-};
+use cairn_core::internal::resource_support::library_listing::{origin_lines, render_collection};
 
 fn render_rows(
     rows: Vec<Listed<FileRecipe>>,
+    roots: &LibraryRoots,
     project_key: Option<&str>,
     project_only: bool,
     policy: &cairn_core::config::contextual_packages::ContextualPackagesConfig,
@@ -33,7 +32,7 @@ fn render_rows(
         rows,
         project_key,
         project_only,
-        &links(LibraryKind::Recipe),
+        roots,
         |recipe: &FileRecipe| recipe.recipe.name.clone(),
     )
 }
@@ -51,6 +50,7 @@ pub(crate) async fn read_recipes_collection(
     let policy = scope.contextual_packages();
     Ok(render_rows(
         rows,
+        &scope.roots,
         scope.project_key(),
         explicit_project.is_some(),
         &policy,
@@ -140,7 +140,7 @@ fn not_found(recipe_id: &str, explicit_project: Option<&str>) -> String {
 mod tests {
     use super::*;
     #[allow(unused_imports)]
-    use cairn_config::library::{LibraryRoots, Origin};
+    use cairn_config::library::Origin;
     use std::path::Path;
     use tempfile::tempdir;
 

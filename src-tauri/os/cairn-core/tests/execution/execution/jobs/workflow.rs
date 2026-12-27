@@ -363,6 +363,12 @@ mod redispatch_tests {
 
         let contract =
             cairn_core::execution::delegation::resolve_delegated_output_contract(None).unwrap();
+        let recorded = orch
+            .config_dir
+            .join("project-library-views/tree-empty/workflows/fan-out");
+        let script = recorded.join("main.ts");
+        std::fs::create_dir_all(&recorded).unwrap();
+        std::fs::write(&script, "export {};").unwrap();
         let prepared = prepare_workflow_run(
             &orch,
             CreateWorkflowRunInput {
@@ -372,7 +378,7 @@ mod redispatch_tests {
                 base_branch: Some("main".to_string()),
                 execution_id: Some("e".to_string()),
                 workflow_id: "fan-out".to_string(),
-                script_path: std::path::PathBuf::from("/wf/main.ts"),
+                script_path: script.clone(),
                 description: "Workflow: fan-out".to_string(),
                 args_json: "{}".to_string(),
                 output_contract: contract,
@@ -431,6 +437,15 @@ mod redispatch_tests {
         assert_eq!(issue_id.as_deref(), Some("i"));
         assert!(has_contract, "carries its own output contract");
         assert!(segment.is_some(), "addressable node segment allocated");
+
+        let row = load_all_workflow_run_rows(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.run_id == prepared.run_id)
+            .expect("recorded dispatch must have durable package paths");
+        assert_eq!(std::path::Path::new(&row.package_path), recorded);
+        assert_eq!(std::path::Path::new(&row.script_path), script);
     }
 
     #[tokio::test]

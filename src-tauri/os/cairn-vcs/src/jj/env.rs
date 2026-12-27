@@ -980,6 +980,10 @@ pub(crate) fn git_dir_has_origin(git_dir: &Path) -> Result<bool, String> {
     open_isolated_git(git_dir).map(|repo| git_has_origin(&repo))
 }
 
+pub fn checkout_has_origin(checkout: &Path) -> Result<bool, String> {
+    git_dir_has_origin(checkout)
+}
+
 fn git_has_origin(repo: &gix::Repository) -> bool {
     repo.remote_names()
         .iter()

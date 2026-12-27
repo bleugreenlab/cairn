@@ -68,6 +68,15 @@ pub(crate) fn install_fetched_skill(
     let mut final_id = skill.skill_id.clone();
     let mut counter = 1;
     while skills_dir.join(&final_id).join("SKILL.md").exists() {
+        if roots.recorded_project.as_ref().is_some_and(|recorded| {
+            recorded
+                .ignored_files
+                .contains(&PathBuf::from("skills").join(&final_id).join("SKILL.md"))
+        }) {
+            return Err(format!(
+                "Not installed: the project already has a Git-ignored local skill `{final_id}`. Nothing was changed."
+            ));
+        }
         final_id = format!("{}-{}", skill.skill_id, counter);
         counter += 1;
     }
@@ -276,6 +285,34 @@ mod tests {
         .unwrap();
         assert!(result.starts_with(project_path.join(".cairn/skills")));
         assert!(result.join("SKILL.md").exists());
+    }
+
+    #[test]
+    fn an_ignored_project_skill_collision_is_refused_before_suffixing() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let skill_path = project.join(".cairn/skills/test-skill");
+        let original = "---\nname: test-skill\ndescription: Local\n---\n\nOriginal.";
+        write_skill_md(&skill_path, original);
+        let mut roots = LibraryRoots::at(temp.path().join("home"), Some(&project));
+        roots.recorded_project = Some(cairn_config::library::RecordedProjectLibrary {
+            lease: None,
+            branch: "main".into(),
+            commit: "recorded".into(),
+            store: temp.path().join("store"),
+            origin_authority: true,
+            committed_root: temp.path().join("recorded"),
+            ignored_files: [PathBuf::from("skills/test-skill/SKILL.md")].into(),
+        });
+
+        let error =
+            install_fetched_skill(&markdown_skill("test-skill", "Archive"), &roots).unwrap_err();
+        assert!(error.contains("Git-ignored local skill"));
+        assert_eq!(
+            std::fs::read_to_string(skill_path.join("SKILL.md")).unwrap(),
+            original
+        );
+        assert!(!project.join(".cairn/skills/test-skill-1").exists());
     }
 
     #[test]

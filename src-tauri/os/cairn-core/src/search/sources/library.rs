@@ -230,37 +230,43 @@ impl ExternalSource for LibraryDefinitions {
     }
 }
 
+async fn refresh_scope(db: &LocalDb, config_dir: &Path, scope: &str) -> DbResult<()> {
+    let roots = match roots_for(db, config_dir, scope).await {
+        Ok(roots) => roots,
+        Err(error) => {
+            log::debug!("search: library scope {scope:?} was not stamped: {error}");
+            return Ok(());
+        }
+    };
+    let stamp = tokio::task::spawn_blocking(move || stamp(&roots))
+        .await
+        .map_err(|error| DbError::Search(format!("library stamp: {error}")))?;
+    let previous = super::cursor(db, SOURCE, scope).await?;
+    if previous.as_deref() == Some(stamp.as_str()) {
+        return Ok(());
+    }
+    let resync = ExternalEntry {
+        source_table: SOURCE,
+        content_type: SearchContentType::Skill,
+        source_id: scope.to_owned(),
+        op: ExternalOp::Resync,
+    };
+    queue_external_at(db, vec![resync], SOURCE, scope, previous.as_deref(), &stamp).await?;
+    Ok(())
+}
+
+pub(crate) fn note_base_advance(orch: &Orchestrator, project_id: &str) {
+    let (orch, project_id) = (orch.clone(), project_id.to_owned());
+    cairn_common::task::spawn(async move {
+        if let Err(error) = refresh_scope(&orch.db.local, &orch.config_dir, &project_id).await {
+            log::warn!("search: library of project {project_id} was not re-indexed: {error}");
+        }
+    });
+}
+
 pub(crate) async fn sweep(db: &LocalDb, config_dir: &Path) -> DbResult<()> {
     for scope in every_scope(db).await? {
-        let roots = match roots_for(db, config_dir, &scope).await {
-            Ok(roots) => roots,
-            Err(error) => {
-                log::debug!("search: library scope {scope:?} was not stamped: {error}");
-                continue;
-            }
-        };
-        let stamp = tokio::task::spawn_blocking(move || stamp(&roots))
-            .await
-            .map_err(|error| DbError::Search(format!("library stamp: {error}")))?;
-        let previous = super::cursor(db, SOURCE, &scope).await?;
-        if previous.as_deref() == Some(stamp.as_str()) {
-            continue;
-        }
-        let resync = ExternalEntry {
-            source_table: SOURCE,
-            content_type: SearchContentType::Skill,
-            source_id: scope.clone(),
-            op: ExternalOp::Resync,
-        };
-        queue_external_at(
-            db,
-            vec![resync],
-            SOURCE,
-            &scope,
-            previous.as_deref(),
-            &stamp,
-        )
-        .await?;
+        refresh_scope(db, config_dir, &scope).await?;
     }
     Ok(())
 }

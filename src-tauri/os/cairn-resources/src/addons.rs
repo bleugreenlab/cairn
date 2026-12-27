@@ -2,9 +2,7 @@ use cairn_config::library::{LibraryKind, Resolved};
 use cairn_core::config::addons::{self, FileAddon};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::library_listing::{
-    links, origin_lines, render_collection,
-};
+use cairn_core::internal::resource_support::library_listing::{origin_lines, render_collection};
 
 use crate::library_scope::LibraryScope;
 
@@ -22,7 +20,7 @@ pub(crate) async fn collection(
         rows,
         scope.project_key(),
         project.is_some(),
-        &links(LibraryKind::Addon),
+        &scope.roots,
         |addon| {
             addon
                 .frontmatter

@@ -1,5 +1,7 @@
 use super::combine::{self, log_lines, OrderingCheck};
 use super::*;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::ref_name::{RefName, RemoteName};
 use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -198,14 +200,59 @@ pub fn default_base_commit(
     store: &Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    if super::env::backing_has_origin(store)? {
-        return revset_commit_checked(
+    match default_base_remote(store)? {
+        Some(remote) => revset_commit_checked(
             jj,
             store,
-            &format!("remote_bookmarks(exact:{branch:?}, exact:\"origin\")"),
-        );
+            &format!("remote_bookmarks(exact:{branch:?}, exact:{remote:?})"),
+        ),
+        None => bookmark_commit_checked(jj, store, branch),
     }
-    bookmark_commit_checked(jj, store, branch)
+}
+
+fn default_base_remote(store: &Path) -> Result<Option<&'static str>, String> {
+    Ok(super::env::backing_has_origin(store)?.then_some("origin"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedDefaultBase {
+    pub origin_authority: bool,
+    pub commit: String,
+}
+
+pub fn recorded_default_base(store: &Path, branch: &str) -> Result<RecordedDefaultBase, String> {
+    let remote = default_base_remote(store)?;
+    let coordinate = match remote {
+        Some(remote) => format!("{branch}@{remote}"),
+        None => branch.to_owned(),
+    };
+    let context = || {
+        format!(
+            "read recorded default base `{coordinate}` in {}",
+            store.display()
+        )
+    };
+    let settled = futures::executor::block_on(crate::repo_cache::settled_view(store))
+        .map_err(|error| format!("{}: {error}", context()))?;
+    let name = RefName::new(branch);
+    let target = match remote {
+        Some(remote) => {
+            &settled
+                .view
+                .get_remote_bookmark(name.to_remote_symbol(RemoteName::new(remote)))
+                .target
+        }
+        None => settled.view.get_local_bookmark(name),
+    };
+    let commit = match target.as_resolved() {
+        Some(Some(id)) => id.hex(),
+        Some(None) => return Err(format!("{}: bookmark is missing", context())),
+        None => return Err(format!("{}: bookmark is conflicted", context())),
+    };
+    Ok(RecordedDefaultBase {
+        origin_authority: remote.is_some(),
+        commit,
+    })
 }
 
 pub fn revset_commit(jj: &JjEnv, store: &Path, revset: &str) -> Option<String> {

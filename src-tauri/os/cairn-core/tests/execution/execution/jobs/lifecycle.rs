@@ -4599,6 +4599,9 @@ mod tests {
             cairn_core::execution::jobs::JobPreparation::HeldForReservation { reason } => {
                 panic!("a duplicate start was held: {reason}")
             }
+            cairn_core::execution::jobs::JobPreparation::HeldForSeat => {
+                panic!("a duplicate start waits for a seat")
+            }
         }
 
         for (sql, expected) in [

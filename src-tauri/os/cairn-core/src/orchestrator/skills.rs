@@ -121,6 +121,7 @@ impl ConfigResource for SkillResource {
         _now: i64,
     ) -> Self::File {
         config_skills::FileSkill {
+            recorded_view: None,
             id,
             name: input.name,
             parent: None,
@@ -164,6 +165,7 @@ impl ConfigResource for SkillResource {
         _now: i64,
     ) -> Self::File {
         config_skills::FileSkill {
+            recorded_view: None,
             id: id.to_string(),
             name: input.name.unwrap_or_else(|| existing.name.clone()),
             parent: existing.parent.clone(),
@@ -225,6 +227,7 @@ impl ConfigResource for SkillResource {
         _now: i64,
     ) -> Self::File {
         config_skills::FileSkill {
+            recorded_view: None,
             id: id.to_string(),
             name: source.name.clone(),
             parent: source.parent.clone(),

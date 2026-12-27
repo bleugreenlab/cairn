@@ -6,8 +6,11 @@ use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
 use serde::{Deserialize, Serialize};
 
 use super::queue::{Activity, ExecutionFact, Located, QueueState};
-use crate::credentials::{ProviderAccount, ProviderAccountHealth};
+use crate::credentials::{ProviderAccount, ProviderAccountHealth, RoutedProvider};
 use crate::models::{ExecutionSnapshot, RecipeNodeType};
+use crate::orchestrator::usage_refresh::{
+    UsageMeasurement, UsageRefreshTarget, USAGE_FRESHNESS_FLOOR_SECS,
+};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
@@ -79,6 +82,183 @@ impl Refusal {
             ),
         }
     }
+
+    fn wants_reading(&self) -> bool {
+        matches!(
+            self,
+            Refusal::Unmeasured | Refusal::Stale { .. } | Refusal::NoWeeklyWindow
+        )
+    }
+}
+
+#[derive(Debug)]
+struct Denied {
+    reason: String,
+    unread: Option<Unread>,
+}
+
+#[derive(Debug)]
+struct Unread {
+    account_id: String,
+    newer_than: i64,
+}
+
+impl From<String> for Denied {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            unread: None,
+        }
+    }
+}
+
+impl From<&str> for Denied {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ReadingRequests(Mutex<HashMap<String, ReadingRequest>>);
+
+#[derive(Debug)]
+struct ReadingRequest {
+    asked_at: i64,
+    waiting: HashMap<String, i64>,
+}
+
+impl ReadingRequests {
+    fn wait(&self, unread: &Unread, execution_id: &str, now: i64) -> bool {
+        let mut requests = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut ask = false;
+        let request = requests
+            .entry(unread.account_id.clone())
+            .or_insert_with(|| {
+                ask = true;
+                ReadingRequest {
+                    asked_at: now,
+                    waiting: HashMap::new(),
+                }
+            });
+        request
+            .waiting
+            .insert(execution_id.to_string(), unread.newer_than);
+        if !(0..RETRY_AFTER_SECS).contains(&(now - request.asked_at)) {
+            request.asked_at = now;
+            ask = true;
+        }
+        ask
+    }
+
+    fn take_answered(&self, account_id: &str, sample_at: i64) -> Vec<String> {
+        let mut answered = Vec::new();
+        if let Some(request) = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(account_id)
+        {
+            request.waiting.retain(|execution_id, newer_than| {
+                let waits = sample_at <= *newer_than;
+                if !waits {
+                    answered.push(execution_id.clone());
+                }
+                waits
+            });
+        }
+        answered
+    }
+}
+
+fn request_reading(orch: &Orchestrator, unread: &Unread, execution_id: &str, now: i64) {
+    if !orch.paced_readings.wait(unread, execution_id, now) {
+        return;
+    }
+    let account_id = unread.account_id.as_str();
+    let backend = orch.get_credential_store().and_then(|store| {
+        let account = store
+            .accounts
+            .into_iter()
+            .find(|account| account.id == account_id)?;
+        [
+            RoutedProvider::Claude,
+            RoutedProvider::Codex,
+            RoutedProvider::Agy,
+        ]
+        .into_iter()
+        .map(RoutedProvider::backend)
+        .find(|backend| account.serves_backend(backend))
+    });
+    let Some(backend) = backend else {
+        return;
+    };
+    log::info!("pacing asks for a new {backend} usage reading of account {account_id}");
+    let (measuring, account_id) = (orch.clone(), account_id.to_string());
+    orch.spawn_detached(async move { measure(&measuring, backend, &account_id).await });
+}
+
+async fn measure(orch: &Orchestrator, backend: &str, account_id: &str) {
+    // WHY: readings and drains are stamped in whole seconds, and a reading from the
+    // drain's own second does not count as newer.
+    let mut pause = 1;
+    for _ in 0..2 {
+        tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+        let refreshed = orch
+            .refresh_provider_usage(backend, UsageRefreshTarget::Account(Some(account_id)))
+            .await;
+        match refreshed.first().map(|refresh| refresh.measurement) {
+            Some(UsageMeasurement::Fresh { age_secs }) => {
+                pause = (USAGE_FRESHNESS_FLOOR_SECS - age_secs)
+                    .max(1)
+                    .unsigned_abs();
+            }
+            _ => return,
+        }
+    }
+}
+
+pub(crate) fn reading_arrived(orch: &Orchestrator, account_id: &str) {
+    let sample_at = orch.get_credential_store().and_then(|store| {
+        let account = store
+            .accounts
+            .iter()
+            .find(|account| account.id == account_id)?;
+        if pace(account, None, orch.services.clock.now())
+            .is_err_and(|refusal| refusal.wants_reading())
+        {
+            return None;
+        }
+        account.health.as_ref()?.windows_captured_at
+    });
+    let Some(sample_at) = sample_at else {
+        return;
+    };
+    let waiting = orch.paced_readings.take_answered(account_id, sample_at);
+    if waiting.is_empty() {
+        return;
+    }
+    let settling = orch.clone();
+    orch.spawn_detached(async move {
+        for execution_id in waiting {
+            if let Err(error) = settling
+                .db
+                .local
+                .execute(
+                    "UPDATE run_queue SET paced_note_at = NULL WHERE execution_id = ?1",
+                    (execution_id,),
+                )
+                .await
+            {
+                log::warn!("pacing could not clear a retry delay: {error}");
+            }
+        }
+        if let Err(error) = super::queue::settle(&settling).await {
+            log::warn!("Queue settle after a usage reading failed: {error}");
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -483,16 +663,9 @@ impl Judge {
                 .unwrap_or_default(),
             drains: load_drains(&orch.db.local).await?,
             holds: quota_holds(orch).await?,
-            host_held: orch
-                .db
-                .local
-                .query_opt_i64(
-                    "SELECT 1 FROM runtime_admission_requests WHERE state = 'queued' LIMIT 1",
-                    (),
-                )
+            host_held: cairn_core_base::storage::launch_awaits_host(&orch.db.local)
                 .await
-                .map_err(|error| error.to_string())?
-                .is_some(),
+                .map_err(|error| error.to_string())?,
         })
     }
 
@@ -502,7 +675,7 @@ impl Judge {
         model: Option<&str>,
         others: impl IntoIterator<Item = &'a Grant>,
         fresh: bool,
-    ) -> Result<Grant, String> {
+    ) -> Result<Grant, Denied> {
         let account = self
             .accounts
             .get(account_id)
@@ -520,15 +693,31 @@ impl Judge {
         {
             return Err("a quota hold stands on the account".into());
         }
-        let behind = pace(account, model, self.now).map_err(|refusal| refusal.reason())?;
+        let behind = pace(account, model, self.now).map_err(|refusal| Denied {
+            reason: refusal.reason(),
+            unread: refusal.wants_reading().then(|| Unread {
+                account_id: account_id.to_string(),
+                newer_than: account
+                    .health
+                    .as_ref()
+                    .and_then(|health| health.windows_captured_at)
+                    .filter(|at| *at <= self.now)
+                    .unwrap_or(i64::MIN),
+            }),
+        })?;
         if fresh {
             if let Some((resets_at, drained_at)) = self.drains.get(account_id) {
                 if same_window(*resets_at, Some(behind.resets_at))
                     && *drained_at >= behind.sample_at
                 {
-                    return Err(
-                        "the account's usage reading predates paced work that ran since".into(),
-                    );
+                    return Err(Denied {
+                        reason: "the account's usage reading predates paced work that ran since"
+                            .into(),
+                        unread: Some(Unread {
+                            account_id: account_id.to_string(),
+                            newer_than: *drained_at,
+                        }),
+                    });
                 }
             }
         }
@@ -641,6 +830,7 @@ pub(super) async fn settle_grants(
     let mut kept: HashMap<String, Grant> = HashMap::new();
     let mut revoked: HashSet<String> = HashSet::new();
     let mut draining: HashSet<String> = HashSet::new();
+    let mut unread: Vec<(Unread, String)> = Vec::new();
     let launch_planned = match launch.and_then(|launch| located.get(launch.execution_id)) {
         Some((db, _)) => planned(db, launch.expect("located").job_id).await?,
         None => None,
@@ -707,14 +897,14 @@ pub(super) async fn settle_grants(
             _ => None,
         };
         let judged = match (&grant.account_id, pinned, unrouted) {
-            (None, _, Some(reason)) => Err(reason),
+            (None, _, Some(reason)) => Err(reason.into()),
             (Some(bound), Some(planned), _)
                 if planned
                     .account_id
                     .as_ref()
                     .is_some_and(|account| account != bound) =>
             {
-                Err("the launch would run on another account".to_string())
+                Err("the launch would run on another account".into())
             }
             (Some(bound), planned, _) => judge
                 .admit(
@@ -752,8 +942,9 @@ pub(super) async fn settle_grants(
                 }
                 kept.insert(id.clone(), judged);
             }
-            Err(reason) => {
-                revoke(&mut writes, id, grant, Some(reason));
+            Err(denied) => {
+                unread.extend(denied.unread.map(|missing| (missing, id.clone())));
+                revoke(&mut writes, id, grant, Some(denied.reason));
                 revoked.insert(id.clone());
             }
         }
@@ -802,8 +993,11 @@ pub(super) async fn settle_grants(
             let Some((_, planned)) = resolve_root(orch, db, id, &agent, launching).await? else {
                 continue;
             };
+            if cooling && planned.account_id.is_none() {
+                continue;
+            }
             let decided = match (planned.unrouted(), planned) {
-                (Some(reason), _) => Err(reason),
+                (Some(reason), _) => Err(reason.into()),
                 (
                     None,
                     Planned {
@@ -837,7 +1031,11 @@ pub(super) async fn settle_grants(
                     kept.insert(id.clone(), grant);
                     granted = true;
                 }
-                Err(reason) => {
+                Err(Denied {
+                    reason,
+                    unread: missing,
+                }) => {
+                    unread.extend(missing.map(|missing| (missing, id.clone())));
                     let unchanged = stored.get(id).is_some_and(|stored| {
                         stored.note.as_deref() == Some(reason.as_str()) && cooling
                     });
@@ -849,6 +1047,9 @@ pub(super) async fn settle_grants(
         }
     }
     store(&local, writes, now).await?;
+    for (missing, execution) in &unread {
+        request_reading(orch, missing, execution, now);
+    }
     let mut by_age: Vec<(i64, &String)> = kept
         .iter()
         .map(|(id, grant)| (grant.granted_at, id))
@@ -862,12 +1063,19 @@ pub(super) async fn settle_grants(
             })
         })
         .map(|launch| launch.execution_id);
+    let task_filed = match (task_launch, launch) {
+        (Some(id), Some(launch)) => match (kept.get(id), located.get(id)) {
+            (Some(grant), Some((db, _))) => task_filed_under(db, launch.job_id, &grant.id).await?,
+            _ => false,
+        },
+        _ => false,
+    };
     let paced: HashSet<String> = kept
         .iter()
         .filter(|(id, _)| !draining.contains(*id))
         .filter(|(id, grant)| {
             task_launch != Some(id.as_str())
-                || (grant.account_id.is_some() && admitted.contains(id))
+                || (task_filed && grant.account_id.is_some() && admitted.contains(id))
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -993,24 +1201,7 @@ async fn fence_grant(
         if !within_bound(&stored, execution_id, limit) {
             return Err(refusal("the paced bound no longer admits new work"));
         }
-        let owned = db
-            .query_opt_i64(
-                "SELECT 1 FROM jobs t
-                   JOIN delegated_packets p ON p.execution_id = t.execution_id
-                    AND (p.result_artifact_job_id = t.id
-                         OR t.recipe_node_id = 'delegated-' || p.id || '-agent')
-                   JOIN turns pt ON pt.id = p.parent_turn_id
-                  WHERE t.id = ?1 AND pt.paced_grant_id = ?2
-                    AND NOT EXISTS (SELECT 1 FROM turns own WHERE own.job_id = t.id
-                                      AND own.paced_grant_id IS NOT NULL
-                                      AND own.paced_grant_id <> ?2
-                                      AND own.state <> 'pending')
-                  LIMIT 1",
-                (job_id.to_string(), grant.id.clone()),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        if owned.is_none() {
+        if !task_filed_under(&db, job_id, &grant.id).await? {
             return Err(refusal("the task was not filed under this paced grant"));
         }
         if let Some(turn_id) = turn_id {
@@ -1026,16 +1217,16 @@ async fn fence_grant(
         .collect();
     let model = planned.model.as_deref();
     let decided = if !within_bound(&stored, execution_id, limit) {
-        Err("the paced bound no longer admits it".to_string())
+        Err(Denied::from("the paced bound no longer admits it"))
     } else {
         match (&grant.account_id, account_id, planned.unrouted()) {
             (Some(bound), Some(pinned), _) if bound == pinned => {
                 judge.admit(bound, model, &others, false)
             }
-            (Some(_), _, _) => Err("the launch pinned another account".to_string()),
-            (None, _, Some(reason)) => Err(reason),
+            (Some(_), _, _) => Err("the launch pinned another account".into()),
+            (None, _, Some(reason)) => Err(reason.into()),
             (None, Some(pinned), None) => judge.admit(pinned, model, &others, true),
-            (None, None, None) => Err("the launch has no subscription account".to_string()),
+            (None, None, None) => Err("the launch has no subscription account".into()),
         }
         .map(|fresh| Grant {
             id: grant.id.clone(),
@@ -1051,9 +1242,14 @@ async fn fence_grant(
             }
             Ok(judged)
         }
-        Err(reason) => {
-            revoke(&mut writes, execution_id, &grant, Some(reason.clone()));
-            Err(reason)
+        Err(denied) => {
+            revoke(
+                &mut writes,
+                execution_id,
+                &grant,
+                Some(denied.reason.clone()),
+            );
+            Err(denied)
         }
     };
     store(&local, writes, judge.now).await?;
@@ -1064,8 +1260,64 @@ async fn fence_grant(
             }
             Ok(Admitted::Paced)
         }
-        Err(reason) => Err(refusal(&reason)),
+        Err(denied) => {
+            if let Some(missing) = &denied.unread {
+                request_reading(orch, missing, execution_id, judge.now);
+            }
+            Err(refusal(&denied.reason))
+        }
     }
+}
+
+pub(crate) async fn grant_id(
+    orch: &Orchestrator,
+    execution_id: &str,
+) -> Result<Option<String>, String> {
+    orch.db
+        .local
+        .query_opt_text(
+            "SELECT json_extract(paced_grant, '$.id') FROM run_queue
+              WHERE execution_id = ?1 AND paced_grant IS NOT NULL",
+            (execution_id.to_string(),),
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn granted_without_seat(
+    orch: &Orchestrator,
+    execution_id: &str,
+) -> Result<bool, String> {
+    orch.db
+        .local
+        .query_opt_i64(
+            "SELECT 1 FROM run_queue WHERE execution_id = ?1 AND seat_place = 0
+               AND parked_at IS NULL AND paced_grant IS NOT NULL",
+            (execution_id.to_string(),),
+        )
+        .await
+        .map(|row| row.is_some())
+        .map_err(|error| error.to_string())
+}
+
+async fn task_filed_under(db: &LocalDb, job_id: &str, grant_id: &str) -> Result<bool, String> {
+    db.query_opt_i64(
+        "SELECT 1 FROM jobs t
+           JOIN delegated_packets p ON p.execution_id = t.execution_id
+            AND (p.result_artifact_job_id = t.id
+                 OR t.recipe_node_id = 'delegated-' || p.id || '-agent')
+           JOIN turns pt ON pt.id = p.parent_turn_id
+          WHERE t.id = ?1 AND pt.paced_grant_id = ?2
+            AND NOT EXISTS (SELECT 1 FROM turns own WHERE own.job_id = t.id
+                              AND own.paced_grant_id IS NOT NULL
+                              AND own.paced_grant_id <> ?2
+                              AND own.state <> 'pending')
+          LIMIT 1",
+        (job_id.to_string(), grant_id.to_string()),
+    )
+    .await
+    .map(|row| row.is_some())
+    .map_err(|error| error.to_string())
 }
 
 async fn stamp(db: &LocalDb, turn_id: &str, grant_id: &str) -> Result<(), String> {

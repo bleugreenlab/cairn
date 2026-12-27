@@ -445,7 +445,7 @@ impl Orchestrator {
             .into_iter()
             .find(|account| account.id == account_id)?
             .health?;
-        let age_secs = now.saturating_sub(health.captured_at);
+        let age_secs = now.saturating_sub(health.windows_captured_at?);
         if !(0..USAGE_FRESHNESS_FLOOR_SECS).contains(&age_secs) {
             return None;
         }
@@ -606,6 +606,32 @@ mod tests {
             UsageMeasurement::Fresh { age_secs } if (0..USAGE_FRESHNESS_FLOOR_SECS).contains(&age_secs)
         ));
         assert_eq!(again[0].snapshot.windows.len(), 1);
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_that_measured_nothing_does_not_pass_for_a_fresh_reading() {
+        let root = tempfile::tempdir().unwrap().keep();
+        let homes = TempHomes::new(root.join("homes"));
+        let orch = orchestrator_at(&root, &homes).await;
+        let id = managed_claude(&orch);
+        let now = chrono::Utc::now().timestamp();
+        let mut store = orch.get_credential_store().unwrap();
+        store.accounts[0].health = Some(crate::credentials::ProviderAccountHealth {
+            windows: measured(42.0).windows,
+            captured_at: now,
+            windows_captured_at: Some(now - 3_600),
+            ..Default::default()
+        });
+        orch.save_credential_store(store).unwrap();
+        homes.script_usage(measured(42.0), None);
+
+        orch.refresh_provider_usage("claude", UsageRefreshTarget::Account(Some(&id)))
+            .await;
+        assert_eq!(homes.probe_count(), 1);
+        let health = orch.get_credential_store().unwrap().accounts[0]
+            .health
+            .clone()
+            .unwrap();
+        assert!(health.windows_captured_at.unwrap() >= now);
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn a_held_reservation_reports_already_measuring() {

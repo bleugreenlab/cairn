@@ -919,7 +919,7 @@ async fn ignored_agent_reset_reports_the_live_library_origin() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
-async fn deleting_a_tracked_skill_reports_the_folder_that_holds_ignored_files() {
+async fn deleting_a_recorded_skill_leaves_tracked_and_ignored_checkout_files_in_place() {
     let Some(bin) = jj_bin() else { return };
     for (branch, ignored) in [("main", true), ("feature", true), ("feature", false)] {
         let (fx, package) = tracked_skill_fixture(&bin).await;
@@ -936,27 +936,31 @@ async fn deleting_a_tracked_skill_reports_the_folder_that_holds_ignored_files() 
             operator_save::SaveOutcome::Committed,
             "{receipt:?}"
         );
-        assert!(!package.join("SKILL.md").exists());
-        assert!(!package.join("references").exists());
+        let landed = receipt.commit.as_deref().unwrap();
+        assert!(receipt.published, "{receipt:?}");
+        assert_eq!(receipt.branch.as_deref(), Some("main"));
+        assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), landed);
         assert_eq!(
-            receipt
-                .summary
-                .contains(".cairn/skills/mine still holds files"),
-            ignored,
-            "{receipt:?}"
+            git_stdout(
+                &fx.origin_path,
+                &["ls-tree", "-r", landed, "--", ".cairn/skills/mine"]
+            ),
+            ""
         );
         assert_eq!(
-            receipt
-                .warnings
-                .iter()
-                .any(|warning| warning.starts_with(".cairn/skills/mine still holds files")),
-            ignored,
+            git_stdout(fx._proj.path(), &["symbolic-ref", "--short", "HEAD"]),
+            branch
+        );
+        assert!(package.join("SKILL.md").is_file());
+        assert!(package.join("references/notes.md").is_file());
+        assert!(
+            !receipt.summary.contains("still holds files"),
             "{receipt:?}"
         );
         if ignored {
             assert_eq!(std::fs::read_to_string(cache).unwrap(), "keep me");
         } else {
-            assert!(!package.exists());
+            assert!(!cache.exists());
         }
     }
 }
@@ -978,7 +982,10 @@ async fn a_landed_skill_delete_does_not_report_tracked_files_in_an_unmoved_check
         operator_save::SaveOutcome::Committed,
         "{receipt:?}"
     );
-    assert!(receipt.summary.contains("previous commit"), "{receipt:?}");
+    assert!(receipt.published, "{receipt:?}");
+    assert!(std::fs::read_to_string(package.join("SKILL.md"))
+        .unwrap()
+        .contains("Local edit."));
     assert!(package.join("SKILL.md").is_file());
     assert!(package.join("references/notes.md").is_file());
     assert!(
@@ -1460,10 +1467,9 @@ async fn an_agent_behind_a_linked_kind_folder_is_neither_edited_nor_deleted() {
     })
     .await;
     drop(save);
-    let refused = edited.expect_err("the edit is refused");
-    assert!(
-        refused.starts_with("Not saved: .cairn/agents in proj is a link."),
-        "{refused}"
+    assert_eq!(
+        edited.expect_err("the linked definition is not editable"),
+        "Agent not found: mine"
     );
 
     let (deleted, save) = operator_save::scope(operator(), async {
@@ -1472,10 +1478,9 @@ async fn an_agent_behind_a_linked_kind_folder_is_neither_edited_nor_deleted() {
     })
     .await;
     drop(save);
-    let refused = deleted.expect_err("the delete is refused");
-    assert!(
-        refused.starts_with("Not saved: .cairn/agents in proj is a link."),
-        "{refused}"
+    assert_eq!(
+        deleted.expect_err("the linked definition is not deletable"),
+        "Agent not found in project proj: mine"
     );
     assert_eq!(entries(outside.path()), untouched);
 }
@@ -1533,4 +1538,195 @@ async fn a_path_git_cannot_classify_is_not_treated_as_ignored() {
     assert!(refused.starts_with("Not saved:"), "{refused}");
     assert!(refused.contains("could not be read with git"), "{refused}");
     assert_eq!(std::fs::read_to_string(&agent).unwrap(), AGENT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn settings_edit_and_reset_the_recorded_library_without_moving_the_checkout() {
+    let Some(bin) = jj_bin() else { return };
+    let path = ".cairn/agents/recorded.md";
+    let local = ".cairn/agents/local.md";
+    let stale = AGENT.replace("the operator's own", "stale in checkout");
+    let fx = setup_clean_merge_seeded(
+        &bin,
+        cairn_core_base::services::RealGitClient,
+        &[
+            (".gitignore", ".cairn/agents/local.md\n"),
+            (path, stale.as_str()),
+        ],
+    )
+    .await;
+    cairn_core::projects::library_trust::trust_for_test(&fx.orch.db.local, "proj-1").await;
+    let repo = fx._proj.path();
+    let publishing_checkout = tempfile::tempdir().unwrap();
+    let writer = publishing_checkout.path();
+    git(
+        writer,
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            fx.origin_path.to_str().unwrap(),
+            ".",
+        ],
+    );
+    std::fs::write(
+        writer.join(path),
+        AGENT.replace("the operator's own", "recorded upstream"),
+    )
+    .unwrap();
+    git(writer, &["add", path]);
+    git(
+        writer,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "recorded upstream",
+        ],
+    );
+    git(writer, &["push", "-q", "origin", "main"]);
+    let upstream = git_stdout(writer, &["rev-parse", "HEAD"]);
+    git(repo, &["fetch", "-q", "origin"]);
+    cairn_core_base::jj::import_git(&fx.jj, &fx.store).unwrap();
+
+    git(repo, &["checkout", "-qb", "operator-work"]);
+    std::fs::write(repo.join(local), AGENT).unwrap();
+    std::fs::write(repo.join("seed.rs"), "local work in progress\n").unwrap();
+    let refs = || {
+        git_stdout(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+            ],
+        )
+    };
+    let branches = refs();
+    let head = git_stdout(repo, &["rev-parse", "HEAD"]);
+    assert_ne!(head, upstream);
+    let project_id = Some("proj-1");
+    let read = |id: &str| fx.orch.get_agent_config(id, project_id).unwrap().unwrap();
+    assert_eq!(read("recorded").description, "recorded upstream");
+    let workspace = fx.orch.config_dir.join("agents");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        workspace.join("recorded.md"),
+        AGENT.replace("the operator's own", "workspace fallback"),
+    )
+    .unwrap();
+
+    for (id, outcome) in [
+        ("recorded", operator_save::SaveOutcome::Committed),
+        ("local", operator_save::SaveOutcome::Written),
+    ] {
+        let (edited, save) = operator_save::scope(operator(), async {
+            fx.orch.update_agent_config(
+                id,
+                cairn_core::models::UpdateAgentConfig {
+                    description: Some("edited through Settings".into()),
+                    ..Default::default()
+                },
+                project_id,
+                None,
+                None,
+            )
+        })
+        .await;
+        edited.unwrap();
+        let receipt = save
+            .finish(&fx.orch, "cairn: update agent")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.outcome, outcome, "{receipt:?}");
+        assert_eq!(receipt.published, id == "recorded", "{receipt:?}");
+        if let Some(commit) = receipt.commit {
+            assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);
+            assert_eq!(parents_of(&fx, &commit), vec![upstream.clone()]);
+            assert!(
+                git_stdout(&fx.origin_path, &["show", &format!("{commit}:{path}")])
+                    .contains("edited through Settings")
+            );
+        }
+        assert_eq!(read(id).description, "edited through Settings");
+    }
+
+    let (reset, save) = operator_save::scope(operator(), async {
+        fx.orch
+            .delete_agent_config("recorded", project_id, None, None)
+    })
+    .await;
+    reset.unwrap();
+    let receipt = save
+        .finish(&fx.orch, "cairn: reset agent")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.outcome, operator_save::SaveOutcome::Committed);
+    assert!(receipt.published, "{receipt:?}");
+    assert!(
+        receipt
+            .summary
+            .contains("The workspace definition of `recorded` now applies."),
+        "{receipt:?}"
+    );
+    let landed = receipt.commit.unwrap();
+    drop(save);
+    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), landed);
+    assert_eq!(
+        git_stdout(
+            &fx.origin_path,
+            &["ls-tree", "-r", &landed, "--", path, local]
+        ),
+        ""
+    );
+    assert_eq!(read("recorded").description, "workspace fallback");
+    assert_eq!(read("local").description, "edited through Settings");
+    assert_eq!(refs(), branches);
+    assert_eq!(git_stdout(repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git_stdout(repo, &["symbolic-ref", "--short", "HEAD"]),
+        "operator-work"
+    );
+    assert_eq!(std::fs::read_to_string(repo.join(path)).unwrap(), stale);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("seed.rs")).unwrap(),
+        "local work in progress\n"
+    );
+    assert!(std::fs::read_to_string(repo.join(local))
+        .unwrap()
+        .contains("edited through Settings"));
+
+    let (reset, save) = operator_save::scope(operator(), async {
+        fx.orch.delete_agent_config("local", project_id, None, None)
+    })
+    .await;
+    reset.unwrap();
+    let receipt = save
+        .finish(&fx.orch, "cairn: reset ignored agent")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.outcome, operator_save::SaveOutcome::Written);
+    assert!(!receipt.published, "{receipt:?}");
+    assert!(receipt.commit.is_none(), "{receipt:?}");
+    assert!(
+        receipt.summary.contains("Nothing defines `local` anymore."),
+        "{receipt:?}"
+    );
+    assert!(fx
+        .orch
+        .get_agent_config("local", project_id)
+        .unwrap()
+        .is_none());
+    assert!(!repo.join(local).exists());
+    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), landed);
+    assert_eq!(refs(), branches);
+    assert_eq!(git_stdout(repo, &["rev-parse", "HEAD"]), head);
 }

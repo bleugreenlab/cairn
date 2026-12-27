@@ -44,6 +44,7 @@ pub struct CreateWorkflowRunInput {
 
 #[doc(hidden)]
 pub struct PreparedWorkflowRun {
+    _recorded_view: Option<cairn_config::library::RecordedLibraryLease>,
     pub job_id: String,
     pub run_id: String,
     pub session_id: String,
@@ -156,6 +157,21 @@ pub fn prepare_workflow_run(
         async move { Ok(project_node_modules(db, project_id).await) }
     })?;
 
+    let package_path = input.script_path.parent().unwrap_or_else(|| Path::new("."));
+    let recorded_package = crate::config::library_roots::recorded_package(
+        &orch.config_dir,
+        package_path,
+        &input.script_path,
+    )?;
+
+    let recorded_view = if let Some(package) = &recorded_package {
+        let lease = crate::config::library_roots::acquire_recorded_view(&orch.config_dir)?;
+        package.require_available(package_path, &input.script_path)?;
+        Some(lease)
+    } else {
+        None
+    };
+
     let job_id = ids::mint_child(&project_id);
     let run_id = ids::mint_child(&job_id);
     let session_id = ids::mint_session_id().into_string();
@@ -240,12 +256,7 @@ pub fn prepare_workflow_run(
             CallBranchPolicy::None => "none".to_string(),
             CallBranchPolicy::Inherit => "inherit".to_string(),
         },
-        package_path: input
-            .script_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_string_lossy()
-            .into_owned(),
+        package_path: package_path.to_string_lossy().into_owned(),
         script_path: input.script_path.to_string_lossy().into_owned(),
         args_json: input.args_json.clone(),
         output_name: output_name.clone(),
@@ -255,10 +266,19 @@ pub fn prepare_workflow_run(
         let db = orch.db.local.clone();
         async move { persist_workflow_run_row(&db, &workflow_run_row).await }
     }) {
+        if let Some(package) = recorded_package {
+            let error = format!(
+                "Cannot start workflow from {} without durable restart paths: {e}",
+                package.root.display()
+            );
+            crate::orchestrator::lifecycle::fail_run(orch, &run_id, &error);
+            return Err(error);
+        }
         log::warn!("Failed to record workflow_run spawn params for {run_id}: {e}");
     }
 
     Ok(PreparedWorkflowRun {
+        _recorded_view: recorded_view,
         job_id,
         run_id,
         session_id,
@@ -481,6 +501,26 @@ async fn respawn_workflow_run(
             row.run_id
         ));
     }
+    let (package, script) = (Path::new(&row.package_path), Path::new(&row.script_path));
+    let _recorded_lease = if let Some(recorded) =
+        crate::config::library_roots::recorded_package(&orch.config_dir, package, script)?
+    {
+        let lease = crate::config::library_roots::acquire_recorded_view(&orch.config_dir)?;
+        if !load_workflow_run_row_by_job(&orch.db.local, &row.job_id)
+            .await?
+            .is_some_and(|durable| {
+                durable.run_id == row.run_id
+                    && durable.package_path == row.package_path
+                    && durable.script_path == row.script_path
+            })
+        {
+            return Ok(false);
+        }
+        recorded.require_available(package, script)?;
+        Some(lease)
+    } else {
+        None
+    };
     let Some(session_id) = row.session_id.clone() else {
         return Ok(false);
     };
@@ -537,18 +577,30 @@ async fn respawn_workflow_run(
 }
 
 #[doc(hidden)]
+pub enum RedispatchView {
+    Workspace {
+        _snapshot: cairn_core_base::project_config_store::WorkspaceSnapshot,
+    },
+    Recorded {
+        _lease: cairn_config::library::RecordedLibraryLease,
+    },
+}
+
+#[doc(hidden)]
 pub fn redispatch_package(
     home: &Path,
     package: &Path,
     script: &Path,
-) -> Result<
-    (
-        Option<cairn_core_base::project_config_store::WorkspaceSnapshot>,
-        PathBuf,
-        PathBuf,
-    ),
-    String,
-> {
+) -> Result<(Option<RedispatchView>, PathBuf, PathBuf), String> {
+    if let Some(recorded) = crate::config::library_roots::recorded_package(home, package, script)? {
+        let lease = crate::config::library_roots::acquire_recorded_view(home)?;
+        recorded.require_available(package, script)?;
+        return Ok((
+            Some(RedispatchView::Recorded { _lease: lease }),
+            package.to_path_buf(),
+            script.to_path_buf(),
+        ));
+    }
     let Some(view) = cairn_core_base::project_config_store::ProjectConfigStore::reacquire_view_of(
         home, package,
     )?
@@ -575,7 +627,11 @@ pub fn redispatch_package(
             view.sha()
         ));
     }
-    Ok((Some(view), root.join(package_rel), root.join(script_rel)))
+    Ok((
+        Some(RedispatchView::Workspace { _snapshot: view }),
+        root.join(package_rel),
+        root.join(script_rel),
+    ))
 }
 
 pub async fn restart_workflow(orch: &Orchestrator, workflow_job_id: &str) -> Result<(), String> {

@@ -3347,6 +3347,14 @@ fn role_prompt_head(
         content.push_str(&instruction);
     }
 
+    if let Some(notice) = library.roots.project_read_notice() {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str("## Project Library\n\n");
+        content.push_str(&notice);
+    }
+
     if !library.available_agents.is_empty() {
         if !content.is_empty() {
             content.push_str("\n\n");

@@ -2,6 +2,7 @@ use crate::library_scope::LibraryScope;
 use cairn_core::config::{responses as cfg, ConfigResult};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::resource_support::library_listing::append_project_read_notice;
 use cairn_uri::*;
 use std::collections::BTreeMap;
 async fn history_scope(o: &Orchestrator, project: Option<&str>) -> Result<String, String> {
@@ -41,10 +42,11 @@ pub(crate) async fn collection(
         }
     }
     let mut out = format!(
-        "# Responses — {} context\n\n{} response(s)\n\n",
+        "# Responses — {} context\n\n",
         k.as_deref().unwrap_or("workspace"),
-        map.len()
     );
+    append_project_read_notice(&mut out, &scope.roots);
+    out.push_str(&format!("{} response(s)\n\n", map.len()));
     for x in map.values() {
         let scope_key = history_scope(
             o,

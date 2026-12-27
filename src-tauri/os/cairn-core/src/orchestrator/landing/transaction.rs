@@ -788,6 +788,18 @@ pub async fn land_on_default(
     pins: Option<HeadPins<'_>>,
     journal: &MergeAttemptJournal<'_>,
 ) -> Result<DefaultLanding, LandingError> {
+    land_on_pinned_default(orch, owner_id, merge_context, method, pins, journal, None).await
+}
+
+async fn land_on_pinned_default(
+    orch: &Orchestrator,
+    owner_id: &str,
+    merge_context: &LandingSubject,
+    method: &str,
+    pins: Option<HeadPins<'_>>,
+    journal: &MergeAttemptJournal<'_>,
+    expected_base: Option<&str>,
+) -> Result<DefaultLanding, LandingError> {
     let pins = pins.unwrap_or_default();
     let verified_head = pins.verified;
     let source = merge_context.source_branch.as_str();
@@ -835,6 +847,15 @@ pub async fn land_on_default(
             }
             Built::BaseMoved(why) => return Err(LandingError::BaseMoved(why)),
         };
+        if let Some(expected) = expected_base {
+            if prospect.prepared.base_commit != expected {
+                return Err(LandingError::BaseMoved(format!(
+                    "`{target}` moved from {} to {}",
+                    short(expected),
+                    short(&prospect.prepared.base_commit)
+                )));
+            }
+        }
         submitted_head_holds(source, &prospect.prepared.head_before, pins.submitted)
             .map_err(LandingError::Failed)?;
         if let Some(verified) = verified_head {
@@ -975,9 +996,13 @@ pub struct RequestLanding {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestCheckout {
+pub enum RequestCheckout<'a> {
     WholeCheckoutClean,
     ChangedFilesChecked,
+    RecordedLibrary {
+        expected_branch: &'a str,
+        expected_base: &'a str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -993,7 +1018,7 @@ pub async fn land_request_commit(
     attempt_id: &str,
     source_branch: &str,
     title: &str,
-    checkout: RequestCheckout,
+    checkout: RequestCheckout<'_>,
 ) -> Result<RequestLanding, RequestLandingError> {
     if cairn_core_base::jj::request_attempt_of(source_branch) != Some(attempt_id) {
         return Err(RequestLandingError::Failed(format!(
@@ -1142,7 +1167,7 @@ struct Ownerless<'a> {
     title: &'a str,
     journal: crate::merge_requests::context::LandingJournal,
     method: &'a str,
-    checkout: RequestCheckout,
+    checkout: RequestCheckout<'a>,
     label: String,
     policy_refusal: &'static str,
 }
@@ -1191,6 +1216,20 @@ async fn land_ownerless(
         super::checkout::resolve_project_default_branch(orch, project_id, &stored_default)
             .await
             .map_err(failed)?;
+    let expected_base = match checkout {
+        RequestCheckout::RecordedLibrary {
+            expected_branch,
+            expected_base,
+        } => {
+            if default_branch != expected_branch {
+                return Err(RequestLandingError::BaseMoved(format!(
+                    "the default branch changed from `{expected_branch}` to `{default_branch}`"
+                )));
+            }
+            Some(expected_base)
+        }
+        _ => None,
+    };
     let subject = LandingSubject {
         project_id: project_id.to_string(),
         repo_path: repo_path.clone(),
@@ -1252,18 +1291,27 @@ async fn land_ownerless(
             return Err(failed(error));
         }
     }
-    let mut landing =
-        match land_on_default(orch, attempt_id, &subject, method, None, &journal).await {
-            Ok(landing) => landing,
-            Err(LandingError::BaseMoved(why)) => {
-                terminal("failed", why.clone()).await;
-                return Err(RequestLandingError::BaseMoved(why));
-            }
-            Err(LandingError::Failed(error)) => {
-                terminal("failed", error.clone()).await;
-                return Err(failed(error));
-            }
-        };
+    let mut landing = match land_on_pinned_default(
+        orch,
+        attempt_id,
+        &subject,
+        method,
+        None,
+        &journal,
+        expected_base,
+    )
+    .await
+    {
+        Ok(landing) => landing,
+        Err(LandingError::BaseMoved(why)) => {
+            terminal("failed", why.clone()).await;
+            return Err(RequestLandingError::BaseMoved(why));
+        }
+        Err(LandingError::Failed(error)) => {
+            terminal("failed", error.clone()).await;
+            return Err(failed(error));
+        }
+    };
     let Some(landed_commit) = landing.landed_commit.clone() else {
         terminal(
             "failed",
@@ -1308,7 +1356,7 @@ async fn after_default_landing(
     subject: &LandingSubject,
     stored_default: &str,
     label: &str,
-    checkout: RequestCheckout,
+    checkout: RequestCheckout<'_>,
 ) {
     if subject.is_local && checkout == RequestCheckout::WholeCheckoutClean {
         super::checkout::reconcile_project_checkout(

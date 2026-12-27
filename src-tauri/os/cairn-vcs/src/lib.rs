@@ -3685,6 +3685,10 @@ mod tests {
             assert_eq!(before.len(), 2, "fixture must have concurrent operations");
 
             let expected = before.iter().map(|head| head.hex()).collect::<Vec<_>>();
+            let error = jj::recorded_default_base(&store, "main").unwrap_err();
+            for head in &expected {
+                assert!(error.contains(head), "{error}");
+            }
             for coordinate in ["main", "agent/x"] {
                 let error = resolve_coordinate(&store, coordinate).await.unwrap_err();
                 assert_eq!(

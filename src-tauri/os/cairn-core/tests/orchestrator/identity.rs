@@ -1067,6 +1067,61 @@ async fn a_sticky_hold_survives_usage_refresh_until_explicitly_cleared() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reading_carries_when_it_was_observed_even_when_nothing_changed() {
+    use cairn_models::types::usage::ProviderUsageSnapshot;
+
+    let orch = test_orchestrator().await;
+    let id = orch
+        .add_account(
+            ApiProvider::Anthropic,
+            "Max".to_string(),
+            ProviderAuth::ClaudeProfile { oauth: None },
+            None,
+        )
+        .unwrap()
+        .id;
+    let now = chrono::Utc::now().timestamp();
+    let week = usage_window("secondary", None, 80.0);
+    let mut session = usage_window("primary", None, 90.0);
+    session.scope = cairn_models::types::usage::ProviderUsageScope::RollingWindow;
+    session.window_duration_mins = Some(300);
+    let observed = |at: i64, windows: Vec<_>| ProviderUsageSnapshot {
+        backend: "codex".into(),
+        captured_at: at,
+        windows,
+        ..Default::default()
+    };
+    let health = || {
+        orch.get_credential_store().unwrap().accounts[0]
+            .health
+            .clone()
+            .unwrap()
+    };
+
+    orch.record_codex_account_usage(&id, observed(now - 7_200, vec![week.clone()]))
+        .unwrap();
+    assert_eq!(health().windows_captured_at, Some(now - 7_200));
+    orch.record_codex_account_usage(&id, observed(now - 30, vec![week.clone()]))
+        .unwrap();
+    assert_eq!(
+        health().windows_captured_at,
+        Some(now - 30),
+        "unchanged usage was observed again"
+    );
+    orch.apply_captured_account_usage(&id, observed(now - 20, vec![week]))
+        .unwrap();
+    assert_eq!(health().windows_captured_at, Some(now - 20));
+
+    orch.record_codex_account_usage(&id, observed(now - 10, vec![session.clone()]))
+        .unwrap();
+    assert_eq!(
+        health().windows,
+        vec![session],
+        "a week the push omits is not carried into its reading"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn usage_probe_authentication_failure_cannot_overwrite_good_health() {
     let orch = test_orchestrator().await;
     let account = orch

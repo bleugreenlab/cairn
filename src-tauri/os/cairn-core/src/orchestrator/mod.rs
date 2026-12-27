@@ -901,6 +901,7 @@ impl OrchestratorBuilder {
             sidebar_active_issues_rebuild: Arc::new(TokioMutex::new(())),
             sidebar_active_issues_rebuild_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             launch_admission_waits: Arc::default(),
+            paced_readings: Arc::default(),
             sweep_pulse: Arc::new(crate::execution::gates::pulse::SweepPulse::new()),
             write_stops: Arc::default(),
             context_token_snapshots: self.context_token_snapshots,
@@ -1621,6 +1622,7 @@ pub struct Orchestrator {
     pub sidebar_active_issues_rebuild: Arc<TokioMutex<()>>,
     sidebar_active_issues_rebuild_count: Arc<std::sync::atomic::AtomicU64>,
     pub launch_admission_waits: Arc<crate::orchestrator::wakes::LaunchAdmissionWaits>,
+    pub(crate) paced_readings: Arc<crate::execution::pacing::ReadingRequests>,
     pub sweep_pulse: Arc<crate::execution::gates::pulse::SweepPulse>,
     pub write_stops: Arc<crate::callback::write_replay::WriteStops>,
     context_token_snapshots: Arc<RwLock<HashMap<String, ContextTokenState>>>,
@@ -2500,6 +2502,7 @@ impl Orchestrator {
             }
         });
         let config_dir = self.config_dir.clone();
+        let db = self.db.local.clone();
         self.spawn_detached(async move {
             let mut ticks = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2517,6 +2520,20 @@ impl Orchestrator {
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => log::warn!("project config view retention: {error}"),
                     Err(error) => log::warn!("project config view retention task: {error}"),
+                }
+                let home = config_dir.clone();
+                let db = db.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::config::library_roots::sweep_recorded_views(&home, &db)
+                })
+                .await
+                {
+                    Ok(Ok(retired)) if retired != 0 => {
+                        log::info!("recorded project library views retired: {retired}");
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => log::warn!("recorded project library retention: {error}"),
+                    Err(error) => log::warn!("recorded project library retention task: {error}"),
                 }
             }
         });

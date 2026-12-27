@@ -182,7 +182,7 @@ fn every_link_the_library_listings_render_parses() {
     write_agent(&config_dir, "mine", "Mine");
     let roots = LibraryRoots::workspace(&config_dir);
 
-    fn page<T>(kind: LibraryKind, rows: Vec<Listed<T>>) -> String {
+    fn page<T>(roots: &LibraryRoots, kind: LibraryKind, rows: Vec<Listed<T>>) -> String {
         render_collection(
             "Items",
             "item",
@@ -190,20 +190,23 @@ fn every_link_the_library_listings_render_parses() {
             rows,
             Some("cairn"),
             false,
-            &links(kind),
+            roots,
             |_| String::new(),
         )
     }
     let pages = [
         page(
+            &roots,
             LibraryKind::Agent,
             config_agents::list_agent_rows(&roots).unwrap(),
         ),
         page(
+            &roots,
             LibraryKind::Recipe,
             config_recipes::list_recipe_rows(&roots).unwrap(),
         ),
         page(
+            &roots,
             LibraryKind::Skill,
             config_skills::list_skill_rows(&roots).unwrap(),
         ),
@@ -246,4 +249,71 @@ fn every_link_the_library_listings_render_parses() {
         assert_every_link_parses(&read(&config_dir, "core", kind, name).unwrap());
     }
     assert_every_link_parses(&read(&config_dir, "core", LibraryKind::Agent, "nope").unwrap_err());
+}
+
+#[test]
+fn listings_disclose_project_provenance_without_hiding_farther_layers() {
+    let (_temp, config_dir) = workspace();
+    let mut roots = LibraryRoots::workspace(&config_dir);
+    roots.recorded_project = Some(cairn_config::library::RecordedProjectLibrary {
+        lease: None,
+        branch: "main".into(),
+        commit: "recorded-commit".into(),
+        store: config_dir.join("store"),
+        origin_authority: true,
+        committed_root: config_dir.join("recorded"),
+        ignored_files: Default::default(),
+    });
+    let render = |roots: &LibraryRoots, project_only| {
+        render_collection(
+            "Agents",
+            "agent",
+            LibraryKind::Agent,
+            config_agents::list_agent_rows(roots).unwrap(),
+            Some("cairn"),
+            project_only,
+            roots,
+            |agent| agent.name.clone(),
+        )
+    };
+
+    let page = render(&roots, false);
+    assert!(
+        page.contains("`main@origin` at `recorded-commit`"),
+        "{page}"
+    );
+    assert!(
+        page.contains("Checkout edits to tracked definitions"),
+        "{page}"
+    );
+    assert!(
+        page.contains("ignored files inside committed packages are not used"),
+        "{page}"
+    );
+
+    let error = "Project cairn's recorded default library could not be read.";
+    roots.unavailable_project = Some((config_dir.join("checkout"), error.into()));
+    let page = render(&roots, false);
+    assert!(page.contains(error), "{page}");
+    assert!(page.contains("cairn://packs/core/agents/build"), "{page}");
+    let project_page = render(&roots, true);
+    assert!(project_page.contains(error), "{project_page}");
+    assert!(project_page.contains("No agents found."), "{project_page}");
+
+    let catalog = pack_catalog(&config_dir, &library(), &MachineServiceSnapshot::empty());
+    let pack_item = render_pack_item(
+        &PackItemRead {
+            roots: &roots,
+            catalog: &catalog,
+            shipped_root: None,
+            project_key: Some("cairn"),
+            pack_id: "core",
+            kind: LibraryKind::Agent,
+            name: "build",
+        },
+        &|_| Vec::new(),
+    )
+    .unwrap();
+    assert!(pack_item.contains("Prompt of Pack Build."), "{pack_item}");
+    assert!(pack_item.contains(error), "{pack_item}");
 }

@@ -7,6 +7,7 @@ use cairn_core::config::workflows::{self as config_workflows, FileWorkflow};
 use cairn_core::config::ConfigResult;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::resource_support::library_listing::append_project_read_notice;
 use cairn_uri::{build_project_workflow_uri, build_workflow_uri};
 
 fn scope_label(workflow: &FileWorkflow) -> &'static str {
@@ -52,6 +53,7 @@ pub(crate) async fn read_workflows_collection(
         None => "# Workflows — workspace\n\n".to_string(),
     };
     let mut out = header;
+    append_project_read_notice(&mut out, &scope.roots);
     out.push_str(&format!("{} workflow(s)\n\n", by_id.len()));
 
     if by_id.is_empty() {

@@ -344,9 +344,12 @@ impl Orchestrator {
         }
         let changed = config_workflows::delete_workflow(&roots, id, Some(&layer))?;
         if operator_save && changed.is_some() {
+            let project_id = project_id.map(str::to_owned);
+            let orch = self.clone();
             let name = id.to_owned();
             crate::config::operator_save::describe_reset(id, move || {
-                config_workflows::get_workflow(&checkout_roots, &name)
+                let live_roots = orch.library_roots(project_id.as_deref())?;
+                config_workflows::get_workflow(&live_roots, &name)
                     .map(|workflow| workflow.map(|workflow| workflow.origin))
             });
         }
@@ -395,6 +398,7 @@ impl Orchestrator {
         let target_ctx: Option<ProjectSourceContext> = target_project_id
             .map(|pid| self.project_source_context(pid))
             .transpose()?;
+        let target_roots = library_roots::roots(&self.config_dir, target_ctx.as_ref());
         let message = format!("cairn: copy workflow {target_id}");
         if let Some(snapshot) = workspace_snapshot(target_ctx.as_ref()) {
             require_plain_id(target_id)?;
@@ -410,11 +414,8 @@ impl Orchestrator {
                 })
                 .collect();
             self.commit_workflow_store_effects(snapshot, principal, &message, &effects)?;
-        } else if let Some(staged) = target_ctx
-            .as_ref()
-            .map(crate::config::operator_save::staged_checkout)
-            .transpose()?
-            .flatten()
+        } else if let Some((staged_roots, staged)) =
+            operator_staged_roots(target_ctx.as_ref(), &target_roots)?
         {
             let dest_dir = cairn_config::project_source::library_kind_dir(&staged, "workflows")
                 .join(target_id);
@@ -423,10 +424,6 @@ impl Orchestrator {
             }
             config_workflows::copy_workflow_package(&source.dir_path, &dest_dir)?;
             self.emit_workflow_change("created", target_id);
-            let roots = library_roots::roots(&self.config_dir, target_ctx.as_ref());
-            let staged_roots = operator_staged_roots(target_ctx.as_ref(), &roots)?
-                .map(|(roots, _)| roots)
-                .unwrap_or(roots);
             let copied = config_workflows::get_workflow(&staged_roots, target_id)?
                 .ok_or_else(|| "Copied workflow failed to load".to_string())?;
             return Ok(to_workflow_config(
@@ -540,8 +537,18 @@ fn operator_staged_roots(
     project: Option<&ProjectSourceContext>,
     roots: &cairn_config::library::LibraryRoots,
 ) -> Result<Option<(cairn_config::library::LibraryRoots, PathBuf)>, String> {
-    match project {
-        Some(project) => crate::config::operator_save::staged_roots(project, roots.clone()),
-        None => Ok(None),
+    if let Some((_, error)) = &roots.unavailable_project {
+        return Err(error.clone());
     }
+    let Some(project) = project else {
+        return Ok(None);
+    };
+    let staged = crate::config::operator_save::staged_roots(project, roots.clone())?;
+    if staged.is_none() && roots.recorded_project.is_some() {
+        return Err(
+            "The recorded project library is read-only outside an attributed Settings save."
+                .to_string(),
+        );
+    }
+    Ok(staged)
 }

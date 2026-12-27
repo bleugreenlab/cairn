@@ -70,6 +70,7 @@ struct WorkflowManifest {
 
 #[derive(Debug, Clone)]
 pub struct FileWorkflow {
+    pub recorded_view: Option<cairn_config::library::RecordedLibraryLease>,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -89,12 +90,17 @@ impl FileWorkflow {
 }
 
 impl LibraryItem for FileWorkflow {
+    fn retain_recorded_view(&mut self, lease: Option<cairn_config::library::RecordedLibraryLease>) {
+        self.recorded_view = lease;
+    }
+
     fn library_id(&self) -> &str {
         &self.id
     }
 
     fn authority(&self) -> Map<String, Value> {
         let FileWorkflow {
+            recorded_view: _,
             id: _,
             name: _,
             description: _,
@@ -464,6 +470,7 @@ fn load_workflow_dir(dir_path: &Path, origin: Origin) -> ConfigResult<FileWorkfl
     }
 
     ConfigResult::Ok(FileWorkflow {
+        recorded_view: None,
         id,
         name: manifest.name,
         description: manifest.description,

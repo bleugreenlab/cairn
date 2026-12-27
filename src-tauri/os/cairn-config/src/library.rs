@@ -174,6 +174,7 @@ pub fn pack_item_uri(pack: &str, kind: LibraryKind, name: &str) -> String {
 }
 
 pub trait LibraryItem {
+    fn retain_recorded_view(&mut self, _lease: Option<RecordedLibraryLease>) {}
     fn library_id(&self) -> &str;
     fn authority(&self) -> Map<String, Value>;
 }
@@ -212,6 +213,34 @@ pub struct LibraryRoots {
     pub project: Option<ProjectLayer>,
     pub workspace: PathBuf,
     pub packs: Vec<PackLayer>,
+    pub unavailable_project: Option<(PathBuf, String)>,
+    pub recorded_project: Option<RecordedProjectLibrary>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordedLibraryLease(std::sync::Arc<(PathBuf, std::fs::File)>);
+
+impl RecordedLibraryLease {
+    pub fn new(root: PathBuf, shared_lock: std::fs::File) -> Self {
+        Self(std::sync::Arc::new((root, shared_lock)))
+    }
+}
+
+impl PartialEq for RecordedLibraryLease {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 .0 == other.0 .0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedProjectLibrary {
+    pub lease: Option<RecordedLibraryLease>,
+    pub branch: String,
+    pub commit: String,
+    pub store: PathBuf,
+    pub origin_authority: bool,
+    pub committed_root: PathBuf,
+    pub ignored_files: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -568,7 +597,16 @@ impl LibraryRoots {
             project: None,
             workspace: config_dir.to_path_buf(),
             packs: pack_layers(config_dir),
+            unavailable_project: None,
+            recorded_project: None,
         }
+    }
+
+    fn recorded_lease(&self, origin: &Origin) -> Option<RecordedLibraryLease> {
+        if !origin.is_project() {
+            return None;
+        }
+        self.recorded_project.as_ref()?.lease.clone()
     }
 
     pub fn with_project(mut self, project: ProjectLayer) -> Self {
@@ -605,6 +643,31 @@ impl LibraryRoots {
             Origin::Workspace => Some(self.workspace.join(kind.dir())),
             Origin::Pack { .. } => None,
         }
+    }
+
+    pub fn project_read_notice(&self) -> Option<String> {
+        if let Some((_, error)) = &self.unavailable_project {
+            return Some(error.clone());
+        }
+        let recorded = self.recorded_project.as_ref()?;
+        let remote = if recorded.origin_authority {
+            "@origin"
+        } else {
+            ""
+        };
+        Some(format!(
+            "Project definitions use `{}{remote}` at `{}`. Checkout edits to tracked definitions and nonignored untracked definitions are not in force. Ignored local definitions can be used separately; ignored files inside committed packages are not used.",
+            recorded.branch, recorded.commit,
+        ))
+    }
+
+    fn project_unavailable(&self) -> Option<ResolveError> {
+        let (path, error) = self.unavailable_project.as_ref()?;
+        Some(ResolveError::Invalid {
+            path: path.clone(),
+            error: error.clone(),
+            origin: self.project_origin(),
+        })
     }
 
     fn missing_pinned_view(&self) -> Option<ResolveError> {
@@ -703,11 +766,14 @@ impl LibraryRoots {
             name: name.to_string(),
         };
         let into = |dir: &Path, origin: Origin, entry: ConfigResult<T>| match entry {
-            ConfigResult::Ok(item) => Ok(Resolved {
-                item,
-                origin,
-                shadows: Vec::new(),
-            }),
+            ConfigResult::Ok(mut item) => {
+                item.retain_recorded_view(self.recorded_lease(&origin));
+                Ok(Resolved {
+                    item,
+                    origin,
+                    shadows: Vec::new(),
+                })
+            }
             ConfigResult::Err { path, error } => {
                 Err(ResolveError::from_entry(dir, kind, origin, path, error))
             }
@@ -727,6 +793,9 @@ impl LibraryRoots {
                 into(&dir, Origin::Workspace, entry)
             }
             Origin::Project { .. } => {
+                if let Some(unavailable) = self.project_unavailable() {
+                    return Err(unavailable);
+                }
                 let (Some(dir), Some(origin)) = (self.project_dir(kind), self.project_origin())
                 else {
                     return Err(not_found());
@@ -749,7 +818,10 @@ impl LibraryRoots {
         load: impl Fn(&Path, &str, &Origin) -> Option<ConfigResult<T>>,
     ) -> Result<Resolved<T>, ResolveError> {
         let into_item = |entry: ConfigResult<T>, dir: &Path, origin: &Origin| match entry {
-            ConfigResult::Ok(item) => Ok(item),
+            ConfigResult::Ok(mut item) => {
+                item.retain_recorded_view(self.recorded_lease(origin));
+                Ok(item)
+            }
             ConfigResult::Err { path, error } => Err(ResolveError::from_entry(
                 dir,
                 kind,
@@ -801,7 +873,12 @@ impl LibraryRoots {
                     }),
                 };
             }
-            LibraryRef::Bare(name) => name,
+            LibraryRef::Bare(name) => {
+                if let Some(unavailable) = self.project_unavailable() {
+                    return Err(unavailable);
+                }
+                name
+            }
         };
 
         let mut found: Option<(Origin, PathBuf, ConfigResult<T>)> = None;
@@ -904,7 +981,10 @@ impl LibraryRoots {
                              removed: Option<&BTreeSet<(LibraryKind, String)>>|
          -> Result<(), String> {
             if dir.is_dir() {
-                for (name, entry) in enumerate(dir, &origin)? {
+                for (name, mut entry) in enumerate(dir, &origin)? {
+                    if let ConfigResult::Ok(item) = &mut entry {
+                        item.retain_recorded_view(self.recorded_lease(&origin));
+                    }
                     if removed.is_some_and(|removed| removed.contains(&(kind, name.clone()))) {
                         continue;
                     }
@@ -931,8 +1011,10 @@ impl LibraryRoots {
             }
             Ok(())
         };
-        if let (Some(origin), Some(dir)) = (self.project_origin(), self.project_dir(kind)) {
-            add_layer(&dir, origin, None)?;
+        if self.unavailable_project.is_none() {
+            if let (Some(origin), Some(dir)) = (self.project_origin(), self.project_dir(kind)) {
+                add_layer(&dir, origin, None)?;
+            }
         }
         add_layer(&self.workspace.join(kind.dir()), Origin::Workspace, None)?;
         for layer in &self.packs {

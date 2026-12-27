@@ -34,6 +34,7 @@ fn project(checkout: &Path) -> ProjectSourceContext {
         project_key: "demo".into(),
         checkout: checkout.to_path_buf(),
         workspace: None,
+        stored_default_branch: None,
     }
 }
 
@@ -299,5 +300,159 @@ fn classify_follows_what_git_says() {
             FileKind::Ignored,
             FileKind::Untracked
         ]
+    );
+}
+
+#[tokio::test]
+async fn recorded_staging_uses_effective_files_and_keeps_checkout_yaml_separate() {
+    let checkout = checkout();
+    let project = project(checkout.path());
+    let effective = tempfile::tempdir().unwrap();
+    let committed = tempfile::tempdir().unwrap();
+    let tracked_path = PathBuf::from("agents/recorded.md");
+    let ignored_path = PathBuf::from("agents/local.md");
+    std::fs::create_dir_all(effective.path().join("agents")).unwrap();
+    std::fs::write(effective.path().join(&tracked_path), b"recorded").unwrap();
+    std::fs::write(effective.path().join(&ignored_path), b"local").unwrap();
+    let recorded = RecordedProjectLibrary {
+        lease: None,
+        branch: "main".into(),
+        commit: "recorded".into(),
+        store: committed.path().into(),
+        origin_authority: true,
+        committed_root: committed.path().into(),
+        ignored_files: [ignored_path.clone()].into(),
+    };
+    let real_library = checkout.path().join(".cairn");
+    std::fs::create_dir_all(real_library.join("agents")).unwrap();
+    std::fs::write(real_library.join(&tracked_path), b"stale checkout").unwrap();
+    std::fs::write(real_library.join(&ignored_path), b"local").unwrap();
+    std::fs::write(
+        checkout.path().join(".gitignore"),
+        ".cairn/agents/local.md\n",
+    )
+    .unwrap();
+
+    let (_, save) = scope(operator(), async {
+        let save = current().unwrap();
+        let staged = save
+            .stage_with(
+                &project,
+                Some(RecordedStage {
+                    source: recorded.clone(),
+                    effective_root: effective.path().into(),
+                }),
+            )
+            .unwrap()
+            .join(".cairn");
+        assert_eq!(
+            std::fs::read(staged.join(&tracked_path)).unwrap(),
+            b"recorded"
+        );
+        assert_eq!(std::fs::read(staged.join(&ignored_path)).unwrap(), b"local");
+        assert!(!staged.join("config.yaml").exists());
+        assert!(staged_checkout(&project)
+            .unwrap_err()
+            .contains("separately"));
+        stage_ignored(&effective.path().join(&ignored_path)).unwrap();
+        std::fs::write(staged.join(&tracked_path), b"saved").unwrap();
+        std::fs::remove_file(staged.join(&ignored_path)).unwrap();
+    })
+    .await;
+    let guard = save.lock();
+    let staged = guard.as_ref().unwrap();
+    let (mut local, versioned) = staged
+        .recorded_files(&recorded, checkout.path(), &staged.effects().unwrap())
+        .unwrap();
+    assert_eq!(local.len(), 1);
+    assert!(local[0].bytes.is_none());
+    check_local_provenance(&project, checkout.path(), &mut local).unwrap();
+    assert_eq!(versioned.len(), 1);
+    assert_eq!(versioned[0].base.as_deref(), Some(b"recorded".as_slice()));
+    git(checkout.path(), &["add", "-f", ".cairn/agents/local.md"]);
+    assert!(
+        check_local_provenance(&project, checkout.path(), &mut local)
+            .unwrap_err()
+            .contains("no longer an untracked, ignored file")
+    );
+    assert_eq!(
+        std::fs::read(real_library.join(&ignored_path)).unwrap(),
+        b"local"
+    );
+}
+
+#[test]
+fn recorded_commit_preserves_store_changes_and_does_not_touch_the_checkout() {
+    let checkout = checkout();
+    let root = checkout.path();
+    let project = project(root);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let backing = tempfile::tempdir().unwrap();
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            ".",
+            backing.path().to_str().unwrap(),
+        ],
+    );
+    let store = backing.path();
+    let edit = |path: &str, bytes: Option<&[u8]>| RepoFile {
+        path: path.into(),
+        bytes: bytes.map(<[u8]>::to_vec),
+        base: None,
+        kind: FileKind::Tracked,
+    };
+    let index = git(root, &["write-tree"]);
+    std::fs::write(root.join("README"), "operator changes\n").unwrap();
+    let tracked = ".cairn/agents/example.md";
+    let recorded = build_commit(
+        root,
+        Some(store),
+        &head,
+        &[edit(tracked, Some(b"recorded"))],
+        "recorded",
+    )
+    .unwrap()
+    .unwrap();
+    let unrelated = build_commit(
+        root,
+        Some(store),
+        &recorded,
+        &[edit("README", Some(b"other save"))],
+        "other",
+    )
+    .unwrap()
+    .unwrap();
+    let remove = [edit(tracked, None)];
+    check_recorded_paths(&project, store, &recorded, &unrelated, &remove).unwrap();
+    let candidate = build_commit(root, Some(store), &unrelated, &remove, "remove")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        git(store, &["rev-parse", &format!("{candidate}^")]),
+        unrelated
+    );
+    assert_eq!(
+        git(store, &["show", &format!("{candidate}:README")]),
+        "other save"
+    );
+    assert_eq!(
+        git(store, &["ls-tree", "-r", &candidate, "--", tracked]),
+        ""
+    );
+    assert!(
+        check_recorded_paths(&project, store, &recorded, &candidate, &remove)
+            .unwrap_err()
+            .contains("changed")
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(root, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(git(root, &["write-tree"]), index);
+    assert_eq!(
+        std::fs::read_to_string(root.join("README")).unwrap(),
+        "operator changes\n"
     );
 }

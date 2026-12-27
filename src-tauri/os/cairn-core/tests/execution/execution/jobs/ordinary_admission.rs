@@ -3736,6 +3736,555 @@ pub(super) mod tests {
         assert_eq!(started(&starts), 1);
     }
 
+    struct StartOrHold(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl cairn_core::internal::effects::executor::EffectExecutor for StartOrHold {
+        fn execute<'a>(
+            &'a self,
+            orch: &'a Orchestrator,
+            workload: cairn_core::internal::effects::executor::Workload,
+        ) -> cairn_platform::stack::BoxFuture<
+            'a,
+            Result<Option<cairn_core::internal::effects::types::EffectResult>, String>,
+        > {
+            Box::pin(async move {
+                let cairn_core::internal::effects::executor::Workload::AgentJobs { jobs, .. } =
+                    workload
+                else {
+                    panic!("expected an agent launch");
+                };
+                assert_eq!(
+                    jobs.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
+                    ["j"]
+                );
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let orch = orch.clone();
+                tokio::task::spawn_blocking(move || match cairn_core::execution::jobs::prepare_job(
+                    &orch, "j",
+                )? {
+                    cairn_core::execution::jobs::JobPreparation::HeldForSeat => Ok(None),
+                    prepared => cairn_core::execution::jobs::start_prepared_job_session(
+                        &orch,
+                        *super::super::lifecycle::testing::prepared(prepared),
+                        None,
+                    )
+                    .map(|_| None),
+                })
+                .await
+                .unwrap()
+            })
+        }
+    }
+
+    fn week(used: f64, observed_at: i64) -> cairn_models::types::usage::ProviderUsageSnapshot {
+        use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
+        cairn_models::types::usage::ProviderUsageSnapshot {
+            backend: "claude".into(),
+            captured_at: observed_at,
+            windows: vec![ProviderUsageWindow {
+                id: "weekly_all".into(),
+                label: "Week".into(),
+                scope: ProviderUsageScope::Weekly,
+                scope_target: None,
+                used_percent: used,
+                remaining_percent: 100.0 - used,
+                resets_at: Some(chrono::Utc::now().timestamp() + 84 * 3_600),
+                reset_at_text: None,
+                window_duration_mins: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn add_max(orch: &Orchestrator, label: &str) -> String {
+        orch.add_account(
+            cairn_core::credentials::ApiProvider::Anthropic,
+            label.into(),
+            cairn_core::credentials::ProviderAuth::ClaudeProfile { oauth: None },
+            None,
+        )
+        .unwrap()
+        .id
+    }
+
+    fn queue_caps(orch: &Orchestrator, seats: i32) {
+        orch.store_settings_unchecked_for_test(cairn_core::models::UpdateSettings {
+            max_concurrent_executions: Some(seats),
+            ..Default::default()
+        });
+    }
+
+    async fn number(orch: &Orchestrator, sql: &str) -> i64 {
+        orch.db
+            .local
+            .query_opt_i64(sql.to_string(), ())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn paced_report(name: &str) -> (Orchestrator, String, tempfile::TempDir) {
+        use cairn_core::models::{ExecutionSnapshot, RecipeFile, RecipeSnapshot};
+        use cairn_core_base::jj::tests::{init_project, jj_bin};
+        use cairn_models::managed::{claude::CLAUDE, testing::installed_release};
+
+        assert!(
+            jj_bin().is_some(),
+            "the ordinary preparation path requires jj"
+        );
+        let (mut orch, _, _) = lifecycle_fixture_on(
+            name,
+            None,
+            None,
+            TestServicesBuilder::new()
+                .with_git(cairn_core_base::services::RealGitClient)
+                .with_clock(cairn_core_base::services::RealClock),
+        )
+        .await;
+        let repo = text(&orch, "SELECT repo_path FROM projects WHERE id='p'").await;
+        init_project(std::path::Path::new(&repo));
+        let recipe = RecipeFile::from_yaml(include_str!(
+            "../../../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml"
+        ))
+        .unwrap()
+        .into_recipe(None, Some("p".into()));
+        let agent = recipe
+            .nodes
+            .iter()
+            .find(|node| node.node_type == cairn_core::models::RecipeNodeType::Agent)
+            .unwrap()
+            .id
+            .clone();
+        let mut snapshot = serde_json::to_value(ExecutionSnapshot::new(
+            RecipeSnapshot {
+                id: recipe.id.clone(),
+                name: recipe.name.clone(),
+                description: recipe.description.clone(),
+                trigger: recipe.trigger.clone(),
+                nodes: recipe.nodes.clone(),
+                edges: recipe.edges.clone(),
+            },
+            Default::default(),
+            Default::default(),
+            cairn_core::models::TriggerContext {
+                issue_id: Some("i".into()),
+                project_id: "p".into(),
+                trigger_type: cairn_core::models::TriggerType::Manual,
+                event_payload: None,
+                initiated_via: None,
+            },
+        ))
+        .unwrap();
+        snapshot["agents"] = serde_json::json!({"builder": {"id":"builder","name":"Builder",
+                "description":"","prompt":"Run the fixture.","models":["claude/opus"],"fence":"ask"}});
+        let db = orch.db.local.clone();
+        db.execute_script(format!(
+                "DELETE FROM runtime_admission_requests WHERE request_id='req';
+                 UPDATE jobs SET current_session_id=NULL, current_turn_id=NULL, status='pending',
+                     agent_config_id='builder', recipe_node_id='{agent}' WHERE id='j';
+                 DELETE FROM events WHERE id='ev';
+                 DELETE FROM turns WHERE id='t';
+                 DELETE FROM runs WHERE id='cold';
+                 DELETE FROM sessions WHERE id='s';
+                 INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+                   VALUES('i-busy','p',2,'I','active',1,1);
+                 INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+                   VALUES('busy','r','i-busy','p','running',1,1);
+                 INSERT INTO jobs(id,execution_id,project_id,status,recipe_node_id,created_at,updated_at)
+                   VALUES('j-busy','busy','p','running','a',1,1);
+                 INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
+                   VALUES('s-busy','j-busy','claude','open',1,1,1);
+                 INSERT INTO runs(id,job_id,session_id,status,created_at,updated_at)
+                   VALUES('r-busy','j-busy','s-busy','live',1,1);
+                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+                   VALUES('t-busy','s-busy','r-busy','j-busy',1,'running','initial',1,1);
+                 UPDATE jobs SET current_turn_id='t-busy', current_session_id='s-busy' WHERE id='j-busy';"
+            ))
+            .await
+            .unwrap();
+        db.execute(
+            "UPDATE executions SET snapshot=?1 WHERE id='e'",
+            (snapshot.to_string(),),
+        )
+        .await
+        .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = orch.models_runtime().clone();
+        runtime.managed.claude = Arc::new(installed_release(&CLAUDE, root.path(), "exit 0"));
+        orch.set_models_runtime_for_test(runtime);
+        orch.update_settings(cairn_core::models::UpdateSettings {
+            enabled_providers: Some(vec!["claude".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        queue_caps(&orch, 1);
+        let now = chrono::Utc::now().timestamp();
+        let first = add_max(&orch, "First");
+        orch.apply_captured_account_usage(&first, week(10.0, now - 7_200))
+            .unwrap();
+        (orch, first, root)
+    }
+
+    async fn assert_waits_without_a_run(orch: &Orchestrator, case: &str) {
+        for table in [
+            "runs WHERE job_id='j'",
+            "turns WHERE job_id='j'",
+            "events",
+            "operator_notifications",
+        ] {
+            assert_eq!(
+                number(orch, &format!("SELECT COUNT(*) FROM {table}")).await,
+                0,
+                "{case}: {table}"
+            );
+        }
+        assert_eq!(
+            text(orch, "SELECT status FROM jobs WHERE id='j'").await,
+            "pending",
+            "{case}"
+        );
+        let hold =
+            cairn_core::internal::orchestrator::wakes::active_supply_hold(&orch.db.local, "j")
+                .await
+                .unwrap()
+                .expect("held for a seat");
+        assert_eq!(hold.boundary_source, "queue", "{case}");
+        assert_eq!(hold.observed_text.as_deref(), Some("Queued"), "{case}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(jj)]
+    async fn a_paced_start_with_no_account_to_run_on_is_held_before_a_run_exists() {
+        let (orch, account, _root) = paced_report("ordinary-paced-unroutable.db").await;
+        let db = orch.db.local.clone();
+        cairn_core::execution::queue::testing::seed_stored_status(&db).await;
+        cairn_core::execution::queue::read(&orch).await.unwrap();
+        for case in ["stale", "unroutable", "unselectable"] {
+            db.execute_script(format!(
+                "UPDATE run_queue SET paced_grant='{{\"id\":\"g-{case}\",\"grantedAt\":1}}',
+                   paced_note=NULL, paced_note_at=NULL WHERE execution_id='e';"
+            ))
+            .await
+            .unwrap();
+            if case == "unroutable" {
+                orch.record_account_health(
+                    &account,
+                    Vec::new(),
+                    Some(cairn_core::credentials::AccountBlock::Declared(
+                        4_102_444_800,
+                    )),
+                )
+                .unwrap();
+            }
+            if case == "unselectable" {
+                db.execute("UPDATE jobs SET selection=NULL WHERE id='j'", ())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                number(
+                    &orch,
+                    "SELECT COUNT(*) FROM jobs WHERE id='j' AND selection IS NOT NULL"
+                )
+                .await,
+                i64::from(case == "unroutable"),
+                "{case}: which refusal is met"
+            );
+            let preparing = orch.clone();
+            let held = tokio::task::spawn_blocking(move || {
+                cairn_core::execution::jobs::prepare_job(&preparing, "j").map(|prepared| {
+                    matches!(
+                        prepared,
+                        cairn_core::execution::jobs::JobPreparation::HeldForSeat
+                    )
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(held, Ok(true), "{case}");
+            assert_waits_without_a_run(&orch, case).await;
+            assert_eq!(
+                number(
+                    &orch,
+                    "SELECT COUNT(*) FROM run_queue WHERE execution_id='e'
+                        AND paced_grant IS NULL AND paced_note IS NOT NULL"
+                )
+                .await,
+                1,
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(jj)]
+    async fn a_refused_paced_start_leaves_no_run_and_starts_once_when_admitted() {
+        for way in ["reading", "another-account", "seat"] {
+            let (orch, first, _root) = paced_report(&format!("ordinary-paced-{way}.db")).await;
+            let db = orch.db.local.clone();
+            let now = chrono::Utc::now().timestamp();
+            let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            assert!(orch
+                .set_executor(Arc::new(StartOrHold(attempts.clone())))
+                .is_ok());
+            orch.run_bearers.mark_callback_socket_live();
+            let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = starts.clone();
+            let _backend = cairn_core::internal::orchestrator::session::install_orchestrator_test_session_backend(
+                &orch,
+                move || Box::new(CountingBackend(counted.clone())),
+            );
+            cairn_core::internal::orchestrator::wakes::arm_queue_hold(
+                &db,
+                "j",
+                cairn_core::internal::orchestrator::wakes::HoldKind::Launch,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+            cairn_core::execution::queue::testing::seed_stored_status(&db).await;
+
+            for _ in 0..4 {
+                cairn_core::execution::queue::settle(&orch).await.unwrap();
+            }
+            assert_eq!(started(&attempts), 1, "{way}: one attempt inside the delay");
+            assert_eq!(started(&starts), 0, "{way}");
+            assert_waits_without_a_run(&orch, way).await;
+            assert!(text(
+                &orch,
+                "SELECT paced_note FROM run_queue WHERE execution_id='e'"
+            )
+            .await
+            .ends_with("minutes old"));
+            assert_eq!(
+                number(
+                    &orch,
+                    "SELECT COUNT(*) FROM sessions WHERE job_id='j' AND account_id IS NOT NULL"
+                )
+                .await,
+                0,
+                "{way}: the seated start chooses again"
+            );
+            assert_eq!(
+                text(&orch, "SELECT json_extract(selection,'$.chosen.model') || ':' || (json_extract(selection,'$.account.id') IS NULL) FROM jobs WHERE id='j'").await,
+                "opus:1"
+            );
+
+            let expected = match way {
+                "reading" => {
+                    orch.apply_captured_account_usage(
+                        &first,
+                        week(10.0, chrono::Utc::now().timestamp()),
+                    )
+                    .unwrap();
+                    first
+                }
+                "another-account" => {
+                    let second = add_max(&orch, "Second");
+                    orch.edit_account_store(|store| {
+                        for account in &mut store.accounts {
+                            account.sort_order = i32::from(account.id != second);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                    let at = chrono::Utc::now().timestamp();
+                    orch.apply_captured_account_usage(&second, week(10.0, at))
+                        .unwrap();
+                    orch.apply_captured_account_usage(&first, week(70.0, at))
+                        .unwrap();
+                    second
+                }
+                _ => {
+                    queue_caps(&orch, 2);
+                    cairn_core::execution::queue::settle(&orch).await.unwrap();
+                    first
+                }
+            };
+            let mut turn = None;
+            for _ in 0..1_500 {
+                turn = db
+                    .query_opt_text(
+                        "SELECT id FROM turns WHERE job_id='j' AND state='running'",
+                        (),
+                    )
+                    .await
+                    .unwrap();
+                if turn.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let Some(turn) = turn else {
+                panic!(
+                    "{way}: the turn never ran after {} attempts; note {}; expected account {expected}; selection {}",
+                    started(&attempts),
+                    text(&orch, "SELECT COALESCE(paced_note,'none') || ' grant ' || COALESCE(paced_grant,'none') FROM run_queue WHERE execution_id='e'").await,
+                    text(&orch, "SELECT selection FROM jobs WHERE id='j'").await,
+                );
+            };
+            settle(&orch).await;
+            assert_eq!(started(&attempts), 2, "{way}");
+            assert_eq!(started(&starts), 1, "{way}");
+            assert_eq!(
+                text(&orch, "SELECT account_id FROM sessions WHERE job_id='j'").await,
+                expected,
+                "{way}"
+            );
+            assert_eq!(
+                number(
+                    &orch,
+                    "SELECT COUNT(*) FROM events WHERE event_type='user:launch'"
+                )
+                .await,
+                1,
+                "{way}"
+            );
+            assert_eq!(
+                number(
+                    &orch,
+                    "SELECT COUNT(*) FROM events WHERE event_type='system:error'"
+                )
+                .await,
+                0,
+                "{way}"
+            );
+            assert_eq!(
+                number(&orch, "SELECT COUNT(*) FROM runs WHERE job_id='j'").await,
+                1,
+                "{way}"
+            );
+            let stamped = db
+                .query_opt_text(
+                    "SELECT paced_grant_id FROM turns WHERE id=?1",
+                    (turn.clone(),),
+                )
+                .await
+                .unwrap();
+            if way == "seat" {
+                assert_eq!(stamped, None);
+                continue;
+            }
+            assert_eq!(
+                stamped,
+                db.query_opt_text(
+                    "SELECT json_extract(paced_grant,'$.id') FROM run_queue WHERE execution_id='e'",
+                    ()
+                )
+                .await
+                .unwrap()
+            );
+            assert!(stamped.is_some(), "{way}: the turn runs on the paced grant");
+
+            db.execute_script(format!(
+                "INSERT INTO jobs(id,execution_id,project_id,status,parent_job_id,created_at,updated_at)
+                   VALUES('j-task','e','p','pending','j',2,2);
+                 INSERT INTO delegated_packets(execution_id,id,seq,parent_job_id,parent_turn_id,result_artifact_job_id,status,spec,created_at)
+                   VALUES('e','pk',0,'j','{turn}','j-task','materialized','{{}}',2);"
+            ))
+            .await
+            .unwrap();
+            assert_eq!(
+                cairn_core::internal::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-task")
+                    .await
+                    .unwrap(),
+                None,
+                "{way}: a task the paced turn filed is admitted with it"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_parked_before_its_last_check_keeps_the_grant_that_never_refused_it() {
+        let (orch, request, snapshot) = lifecycle_fixture("ordinary-paced-parked.db").await;
+        cairn_core_base::storage::persist_prepared_ordinary_launch(
+            &orch.db.local,
+            snapshot.clone(),
+        )
+        .await
+        .unwrap();
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO run_queue(execution_id,issue_id,rank,added_at,seat_place,membership_id,parked_at,paced_grant)
+                 VALUES('e','i',1,1,0,'m',1,'{\"id\":\"g\",\"grantedAt\":1}')",
+                (),
+            )
+            .await
+            .unwrap();
+        let started = {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot)
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(started, Ok(false));
+        assert_eq!(request_state(&orch, "req").await.0, "queued");
+        orch.db
+            .local
+            .execute("UPDATE run_queue SET parked_at=NULL", ())
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let leased = cairn_core_base::storage::lease_next_admission(
+            &orch.db.local,
+            "private-runtime",
+            "lane",
+            "owner",
+            now,
+            now + 300,
+        )
+        .await
+        .unwrap();
+        assert_eq!(leased.map(|lease| lease.request_id).as_deref(), Some("req"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paced_launch_refused_at_its_last_check_goes_back_to_the_queue_unharmed() {
+        let (orch, request, snapshot) = lifecycle_fixture("ordinary-paced-last-check.db").await;
+        cairn_core_base::storage::persist_prepared_ordinary_launch(
+            &orch.db.local,
+            snapshot.clone(),
+        )
+        .await
+        .unwrap();
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO run_queue(execution_id,issue_id,rank,added_at,seat_place,membership_id,paced_grant)
+                 VALUES('e','i',1,1,0,'m','{\"id\":\"g\",\"grantedAt\":1,\"accountId\":\"gone\"}')",
+                (),
+            )
+            .await
+            .unwrap();
+        let started = {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot)
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(started, Ok(false));
+        assert_eq!(request_state(&orch, "req").await.0, "queued");
+        assert_eq!(
+            text(&orch, "SELECT r.status || ':' || t.state FROM runs r JOIN turns t ON t.run_id=r.id WHERE r.id='cold'").await,
+            "starting:pending"
+        );
+        assert_eq!(
+            number(
+                &orch,
+                "SELECT COUNT(*) FROM events WHERE event_type='system:error'"
+            )
+            .await,
+            0
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn startup_recovers_queued_and_leased_private_work_without_duplicate_backend_start() {
         for initial_state in ["queued", "leased"] {

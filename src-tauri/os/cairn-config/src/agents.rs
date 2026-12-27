@@ -375,9 +375,12 @@ fn resolve_for_write(
     omitted: Option<&Origin>,
 ) -> Option<Result<Resolved<FileAgent>, ResolveError>> {
     let workspace;
-    let roots = if !target.is_project() && roots.project.is_some() {
+    let roots = if !target.is_project()
+        && (roots.project.is_some() || roots.unavailable_project.is_some())
+    {
         workspace = LibraryRoots {
             project: None,
+            unavailable_project: None,
             ..roots.clone()
         };
         &workspace

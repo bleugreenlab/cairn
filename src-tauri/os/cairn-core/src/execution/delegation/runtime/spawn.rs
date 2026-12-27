@@ -1407,6 +1407,8 @@ pub async fn spawn_workflow_packets(
         Err(e) => err!(e),
     };
 
+    drop(input.recorded_view);
+
     // WHY: A fast workflow can finish as soon as it starts; completion must already be able to find its packet.
     let cwd_for_packet = "";
     let packet = match persist_call_packet(
@@ -1442,6 +1444,8 @@ pub async fn spawn_workflow_packets(
         schema_type: contract.artifact_name(),
         launch: None,
     }];
+
+    drop(prepared);
 
     if input.background {
         return background_task_response(orch, &parent_ctx, &materialized).await;

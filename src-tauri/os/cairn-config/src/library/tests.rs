@@ -355,3 +355,37 @@ fn a_missing_pinned_view_refuses_instead_of_falling_through() {
     ));
     assert!(roots.list(KIND, enumerate).is_err());
 }
+
+#[test]
+fn an_unavailable_project_blocks_bare_names_but_not_explicit_layers() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.workspace.join("agents")).unwrap();
+    std::fs::write(f.workspace.join("agents/shared.md"), "workspace").unwrap();
+    f.pack("extras", "shared", "pack");
+    let mut roots = f.roots(ProjectTrust::Trusted);
+    roots.unavailable_project = Some((f.project.clone(), "recorded default is unreadable".into()));
+
+    assert!(roots
+        .resolve(KIND, &LibraryRef::Bare("shared".into()), load)
+        .unwrap_err()
+        .to_string()
+        .contains("recorded default is unreadable"));
+    assert_eq!(
+        roots
+            .find_in(KIND, &Origin::Workspace, "shared", load)
+            .unwrap()
+            .origin,
+        Origin::Workspace
+    );
+    assert!(roots
+        .resolve(
+            KIND,
+            &LibraryRef::Pack {
+                pack: "extras".into(),
+                name: "shared".into(),
+            },
+            load,
+        )
+        .is_ok());
+    assert!(!roots.list(KIND, enumerate).unwrap().is_empty());
+}

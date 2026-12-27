@@ -2366,9 +2366,27 @@ fn reconcile_observes_origin_without_advancing_the_local_head() {
         return;
     };
     let fx = setup_tracked_origin(&bin);
+    assert_eq!(
+        recorded_default_base(&fx.store, "main").unwrap(),
+        RecordedDefaultBase {
+            origin_authority: true,
+            commit: fx.base.clone(),
+        }
+    );
+    let warm = crate::repo_cache::counters::read(&fx.store);
     let advanced = advance_origin_from(&fx, &fx.base, "gh.txt", "advance\n");
+    assert_ne!(advanced, fx.base);
+    assert_eq!(
+        recorded_default_base(&fx.store, "main").unwrap().commit,
+        fx.base
+    );
+    assert_eq!(crate::repo_cache::counters::read(&fx.store), warm);
 
     let outcome = reconcile_tracked_bookmark(&fx.jj, &fx.store, "main").unwrap();
+    assert_eq!(
+        recorded_default_base(&fx.store, "main").unwrap().commit,
+        advanced
+    );
     assert_eq!(
         outcome,
         BookmarkReconciliation::BehindOrigin {
@@ -2475,8 +2493,19 @@ fn unreconciled_origin_store_uses_origin_base_and_protects_local_master() {
         local
     );
 
+    let error = recorded_default_base(&store, "agent/work").unwrap_err();
+    assert!(error.contains("`agent/work@origin`"), "{error}");
+    assert!(error.contains("bookmark is missing"), "{error}");
+
     git(proj.path(), &["remote", "remove", "origin"]);
     import_git(&jj, &store).unwrap();
+    assert_eq!(
+        recorded_default_base(&store, "master").unwrap(),
+        RecordedDefaultBase {
+            origin_authority: false,
+            commit: local.clone(),
+        }
+    );
     assert_eq!(store_base_revision(&store, "master").as_ref(), "master");
     assert_eq!(
         default_base_commit(&jj, &store, "master")

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cairn_common::identity::PrincipalRef;
 use cairn_config::agents::{AgentFenceGate, AgentFenceWidening};
-use cairn_config::library::{LibraryRoots, Origin};
+use cairn_config::library::{LibraryRoots, Origin, RecordedProjectLibrary};
 
 use super::checkout_fs::{self, PathError};
 use super::project_source_context::ProjectSourceContext;
@@ -89,6 +89,12 @@ struct Staged {
     dir: tempfile::TempDir,
     before: BTreeMap<String, Vec<u8>>,
     packages: BTreeSet<String>,
+    recorded: Option<RecordedStage>,
+}
+
+struct RecordedStage {
+    source: RecordedProjectLibrary,
+    effective_root: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -196,9 +202,18 @@ pub fn staged_roots(
     project: &ProjectSourceContext,
     mut roots: LibraryRoots,
 ) -> Result<Option<(LibraryRoots, PathBuf)>, String> {
-    let Some(staged) = staged_checkout(project)? else {
+    let Some(save) = current().filter(|_| !project.is_workspace()) else {
         return Ok(None);
     };
+    let recorded = roots
+        .recorded_project
+        .as_ref()
+        .zip(roots.project.as_ref())
+        .map(|(source, layer)| RecordedStage {
+            source: source.clone(),
+            effective_root: layer.definitions_root.clone(),
+        });
+    let staged = save.stage_with(project, recorded)?;
     if let Some(layer) = roots.project.as_mut() {
         layer.definitions_root = cairn_config::project_source::library_dir(&staged);
         layer.pinned = false;
@@ -249,6 +264,14 @@ impl OperatorSave {
     }
 
     fn stage(&self, project: &ProjectSourceContext) -> Result<PathBuf, String> {
+        self.stage_with(project, None)
+    }
+
+    fn stage_with(
+        &self,
+        project: &ProjectSourceContext,
+        recorded: Option<RecordedStage>,
+    ) -> Result<PathBuf, String> {
         let mut staged = self.lock();
         if let Some(existing) = staged.as_ref() {
             if existing.project.project_id != project.project_id {
@@ -256,6 +279,15 @@ impl OperatorSave {
                     "Not saved: one save can change only one project's settings. Nothing was changed."
                         .to_string(),
                 );
+            }
+            match (&existing.recorded, &recorded) {
+                (None, None) => {}
+                (Some(old), Some(new)) if old.source.commit == new.source.commit
+                    && old.source.branch == new.source.branch
+                    && old.source.store == new.source.store
+                    && old.effective_root == new.effective_root => {}
+                (Some(_), Some(_)) => return Err("Not saved: the effective library changed during this save. Save again.".to_string()),
+                _ => return Err("Not saved: save checkout settings and recorded library definitions separately. Nothing was changed.".to_string()),
             }
             return Ok(existing.dir.path().to_path_buf());
         }
@@ -266,28 +298,33 @@ impl OperatorSave {
         let target = cairn_config::project_source::library_dir(dir.path());
         std::fs::create_dir_all(&target)
             .map_err(|error| format!("stage the project settings save: {error}"))?;
-        checkout_fs::ensure_link_free(&project.checkout, cairn_config::project_source::PROJECT_DIR)
+        let before = if let Some(recorded) = &recorded {
+            files_under(&recorded.effective_root)?
+        } else {
+            checkout_fs::ensure_link_free(
+                &project.checkout,
+                cairn_config::project_source::PROJECT_DIR,
+            )
             .map_err(|error| link_refusal(&project.project_key, error))?;
-        sweep_save_temporaries(&project.checkout);
-        let before = {
-            let files = checkout_files(&project.checkout, &project.project_key)?;
-            for (path, bytes) in &files {
-                let staged_file = target.join(path);
-                if let Some(parent) = staged_file.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|error| format!("stage the project settings save: {error}"))?;
-                }
-                std::fs::write(&staged_file, bytes)
+            sweep_save_temporaries(&project.checkout);
+            checkout_files(&project.checkout, &project.project_key)?
+        };
+        for (path, bytes) in &before {
+            let staged_file = target.join(path);
+            if let Some(parent) = staged_file.parent() {
+                std::fs::create_dir_all(parent)
                     .map_err(|error| format!("stage the project settings save: {error}"))?;
             }
-            files
-        };
+            std::fs::write(&staged_file, bytes)
+                .map_err(|error| format!("stage the project settings save: {error}"))?;
+        }
         let path = dir.path().to_path_buf();
         *staged = Some(Staged {
             project: project.clone(),
             dir,
             before,
             packages: BTreeSet::new(),
+            recorded,
         });
         Ok(path)
     }
@@ -347,6 +384,72 @@ impl OperatorSave {
         Ok(Some(receipt))
     }
 
+    async fn make_recorded_real(
+        &self,
+        orch: &Orchestrator,
+        subject: &str,
+        staged: &Staged,
+        source: &RecordedProjectLibrary,
+    ) -> Result<OperatorSaveReceipt, String> {
+        let project = &staged.project;
+        let effects = staged.effects()?;
+        if effects.is_empty() {
+            return Ok(unchanged_receipt(
+                "Nothing changed, so nothing was committed.".to_string(),
+            ));
+        }
+        let root = git_text(&project.checkout, &["rev-parse", "--show-toplevel"])
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                "Not saved: the registered checkout's repository could not be resolved.".to_string()
+            })?;
+        let (mut local, versioned) = staged.recorded_files(source, &root, &effects)?;
+        check_local_provenance(project, &root, &mut local)?;
+        let committed = if versioned.is_empty() {
+            None
+        } else {
+            let principal = serde_json::to_string(&self.principal)
+                .map_err(|error| format!("name the saving operator: {error}"))?;
+            let message = format!("{subject}\n\n{OPERATOR_SAVE_TRAILER}: {principal}");
+            Some(
+                land_on_default(
+                    orch,
+                    project,
+                    &root,
+                    &source.branch,
+                    &versioned,
+                    &message,
+                    Some(source),
+                )
+                .await
+                .map_err(|why| {
+                    if why.starts_with("Not saved:") {
+                        why
+                    } else {
+                        format!(
+                            "Not saved on {}'s {}: {why}",
+                            project.project_key, source.branch
+                        )
+                    }
+                })?,
+            )
+        };
+        let mut written = LocalWrites::default();
+        for mut file in local.iter().cloned() {
+            match check_local_provenance(project, &root, std::slice::from_mut(&mut file)) {
+                Ok(()) => match write_repo_file(&root, &file) {
+                    Ok(true) => written.done.push(file.path),
+                    Ok(false) => written.moved.push(file.path),
+                    Err(why) => written.failed.push((file.path, why)),
+                },
+                Err(why) => written.failed.push((file.path, why)),
+            }
+        }
+        prune_emptied_folders(&root, &local, &written.done);
+        written.left = staged.packages_left_behind(&root, written.done.iter());
+        local_receipt(committed, &local, written, project)
+    }
+
     async fn make_real(
         &self,
         orch: &Orchestrator,
@@ -355,6 +458,12 @@ impl OperatorSave {
         let Some(staged) = self.lock().take() else {
             return Ok(None);
         };
+        if let Some(recorded) = &staged.recorded {
+            return self
+                .make_recorded_real(orch, subject, &staged, &recorded.source)
+                .await
+                .map(Some);
+        }
         let project = staged.project.clone();
         let refused = |why: String| {
             format!(
@@ -451,15 +560,17 @@ impl OperatorSave {
                         None
                     } else if branch == default {
                         Some(
-                            land_on_default(orch, &project, &root, &default, &versioned, &message)
-                                .await
-                                .map_err(|why| {
-                                    if why.starts_with("Not saved:") {
-                                        why
-                                    } else {
-                                        refused(why)
-                                    }
-                                })?,
+                            land_on_default(
+                                orch, &project, &root, &default, &versioned, &message, None,
+                            )
+                            .await
+                            .map_err(|why| {
+                                if why.starts_with("Not saved:") {
+                                    why
+                                } else {
+                                    refused(why)
+                                }
+                            })?,
                         )
                     } else {
                         let receipt = commit_on_branch(
@@ -637,6 +748,51 @@ async fn earlier_saves(
 }
 
 impl Staged {
+    fn recorded_files(
+        &self,
+        source: &RecordedProjectLibrary,
+        root: &Path,
+        effects: &Effects,
+    ) -> Result<(Vec<RepoFile>, Vec<RepoFile>), String> {
+        let mut local = Vec::new();
+        let mut versioned = Vec::new();
+        for ((path, _), mut file) in effects.iter().zip(repo_paths(
+            &self.project.checkout,
+            root,
+            effects,
+            &self.before,
+        )?) {
+            let path = Path::new(path);
+            let committed_package = path.ancestors().any(|part| {
+                part.components().count() == 2 && source.committed_root.join(part).is_dir()
+            });
+            if source.ignored_files.contains(path) {
+                local.push(file);
+            } else if file.base.is_none()
+                && !committed_package
+                && git_ignores(root, &file.path)
+                    .map_err(|why| format!("Not saved: {} {why}", file.path))?
+            {
+                checkout_fs::ensure_link_free(root, &file.path)
+                    .map_err(|error| link_refusal(&self.project.project_key, error))?;
+                match std::fs::symlink_metadata(root.join(&file.path)) {
+                    Ok(_) => {
+                        return Err(ignored_refusal(root, &self.project.project_key, &file.path))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!("Not saved: could not check {}: {error}", file.path))
+                    }
+                }
+                file.kind = FileKind::Ignored;
+                local.push(file);
+            } else {
+                versioned.push(file);
+            }
+        }
+        Ok((local, versioned))
+    }
+
     fn effects(&self) -> Result<Effects, String> {
         let root = cairn_config::project_source::library_dir(self.dir.path());
         let after = if root.is_dir() {
@@ -668,6 +824,11 @@ impl Staged {
             .strip_prefix(&real_library)
             .or_else(|_| path.strip_prefix(&staged_library))
             .ok()
+            .or_else(|| {
+                self.recorded
+                    .as_ref()
+                    .and_then(|recorded| path.strip_prefix(&recorded.effective_root).ok())
+            })
             .filter(|relative| {
                 !relative.as_os_str().is_empty()
                     && relative
@@ -679,6 +840,12 @@ impl Staged {
             return Ok(());
         };
         let key = relative.to_string_lossy().replace('\\', "/");
+        if self.recorded.is_some() {
+            if staged_library.join(&relative).is_dir() {
+                self.packages.insert(key);
+            }
+            return Ok(());
+        }
         let real = real_library.join(&relative);
         let Ok(meta) = std::fs::symlink_metadata(&real) else {
             return Ok(());
@@ -1064,6 +1231,7 @@ async fn default_branch(
     ))
 }
 
+#[derive(Clone)]
 struct RepoFile {
     path: String,
     bytes: Option<Vec<u8>>,
@@ -1101,6 +1269,30 @@ fn classify(root: &Path, files: &mut [RepoFile]) -> Result<(), String> {
         };
     }
     Ok(())
+}
+
+fn check_local_provenance(
+    project: &ProjectSourceContext,
+    root: &Path,
+    files: &mut [RepoFile],
+) -> Result<(), String> {
+    for file in files.iter() {
+        checkout_fs::ensure_link_free(root, &file.path)
+            .map_err(|error| link_refusal(&project.project_key, error))?;
+    }
+    classify(root, files).map_err(|why| format!("Not saved: the checkout {why}"))?;
+    if let Some(file) = files.iter().find(|file| file.kind != FileKind::Ignored) {
+        return Err(format!(
+            "Not saved: {} is no longer an untracked, ignored file in {}. Save again.",
+            file.path, project.project_key
+        ));
+    }
+    moved_under_the_save(
+        project,
+        files,
+        |file| checkout_fs::read(root, &file.path).ok().flatten(),
+        "local files",
+    )
 }
 
 // WHY: Git check-ignore rejects literal pathspec mode; its operands are already literal paths.
@@ -1527,6 +1719,7 @@ async fn land_on_default(
     default: &str,
     files: &[RepoFile],
     message: &str,
+    recorded: Option<&RecordedProjectLibrary>,
 ) -> Result<OperatorSaveReceipt, String> {
     use crate::merge_requests::landing_journal::request_publication_pending;
     use crate::orchestrator::landing::request_branch::{
@@ -1540,7 +1733,7 @@ async fn land_on_default(
         .filter(|file| file.kind == FileKind::Tracked)
         .map(|file| file.path.as_str())
         .collect();
-    if !tracked.is_empty() {
+    if recorded.is_none() && !tracked.is_empty() {
         let mut args = vec!["diff", "--name-only", "HEAD", "--"];
         args.extend(tracked.iter().copied());
         let changed = git_text(root, &args).ok_or_else(|| {
@@ -1553,61 +1746,79 @@ async fn land_on_default(
             ));
         }
     }
-    let start = git_text(root, &["rev-parse", "HEAD"]).unwrap_or_default();
-    let started: Vec<Option<Vec<u8>>> = files
-        .iter()
-        .map(|file| blob_at(root, &start, &file.path))
-        .collect();
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project.checkout);
+    let started = recorded.is_none().then(|| {
+        let start = git_text(root, &["rev-parse", "HEAD"]).unwrap_or_default();
+        files
+            .iter()
+            .map(|file| blob_at(root, &start, &file.path))
+            .collect::<Vec<_>>()
+    });
+    let store = recorded.map_or_else(
+        || cairn_core_base::jj::project_store_dir(&orch.config_dir, &project.checkout),
+        |recorded| recorded.store.clone(),
+    );
+    let git_dir = recorded
+        .map(|_| {
+            cairn_core_base::jj::store_git_dir(&store)
+                .ok_or_else(|| format!("could not resolve the Git backing store for `{default}`"))
+        })
+        .transpose()?;
+    let _object_lease = git_dir
+        .as_deref()
+        .map(cairn_core_base::jj::StoreObjectLease::for_git_dir)
+        .transpose()?;
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let mut moved = String::new();
     for _ in 0..MAX_LANDING_ATTEMPTS {
-        let tip = cairn_core_base::jj::default_base_commit(&jj, &store, default)
-            .map_err(|error| format!("could not read `{default}`: {error}"))?
-            .ok_or_else(|| {
-                format!(
-                    "has no `{default}` that Cairn knows, so the change could not be placed on it."
-                )
-            })?;
-        let head = git_text(root, &["rev-parse", "HEAD"]).unwrap_or_default();
-        if head != tip {
-            return Err(format!(
-                "is at {} on {default}, but Cairn's {default} is at {}, so the change could not be placed on top of your checkout safely. Bring {default} up to date in your git client (or land your local commits through a pull request), then save again.",
-                short(&head),
-                short(&tip)
-            ));
-        }
-        moved_under_the_save(
-            project,
-            files,
-            |file| checkout_fs::read(root, &file.path).ok().flatten(),
-            &tip,
-        )?;
-        if let Some(file) = files
-            .iter()
-            .zip(&started)
-            .find(|(file, start)| blob_at(root, &tip, &file.path) != **start)
-            .map(|(file, _)| file)
-        {
-            return Err(moved_message(project, &file.path, &tip));
-        }
+        let tip = if let (Some(recorded), Some(git_dir)) = (recorded, git_dir.as_deref()) {
+            let current = cairn_core_base::jj::recorded_default_base(&store, default)?;
+            if current.origin_authority != recorded.origin_authority {
+                return Err(
+                    "the source of the recorded default changed during the save. Save again."
+                        .to_string(),
+                );
+            }
+            check_recorded_paths(project, git_dir, &recorded.commit, &current.commit, files)?;
+            current.commit
+        } else {
+            let tip = cairn_core_base::jj::default_base_commit(&jj, &store, default)
+                .map_err(|error| format!("could not read `{default}`: {error}"))?
+                .ok_or_else(|| {
+                    format!("has no `{default}` that Cairn knows, so the change could not be placed on it.")
+                })?;
+            let head = git_text(root, &["rev-parse", "HEAD"]).unwrap_or_default();
+            if head != tip {
+                return Err(format!(
+                    "is at {} on {default}, but Cairn's {default} is at {}, so the change could not be placed on top of your checkout safely. Bring {default} up to date in your git client (or land your local commits through a pull request), then save again.",
+                    short(&head), short(&tip)
+                ));
+            }
+            moved_under_the_save(
+                project,
+                files,
+                |file| checkout_fs::read(root, &file.path).ok().flatten(),
+                &tip,
+            )?;
+            if let Some(file) = files
+                .iter()
+                .zip(started.as_deref().unwrap_or_default())
+                .find(|(file, start)| blob_at(root, &tip, &file.path) != **start)
+                .map(|(file, _)| file)
+            {
+                return Err(moved_message(project, &file.path, &tip));
+            }
+            tip
+        };
         let attempt = format!("operator-save-{}", uuid::Uuid::new_v4().simple());
         let branch = cairn_core_base::jj::request_branch(&attempt);
         let sealed = format!(
             "{message}\n{}",
             cairn_core_base::jj::request_attempt_trailer(&attempt)
         );
-        let Some(commit) = build_commit(root, &tip, files, &sealed)? else {
-            return Ok(OperatorSaveReceipt {
-                outcome: SaveOutcome::Unchanged,
-                warnings: Vec::new(),
-                files: Vec::new(),
-                branch: None,
-                commit: None,
-                published: false,
-                included_uncommitted: Vec::new(),
-                summary: format!("Nothing changed on {default}, so nothing was committed."),
-            });
+        let Some(commit) = build_commit(root, git_dir.as_deref(), &tip, files, &sealed)? else {
+            return Ok(unchanged_receipt(format!(
+                "Nothing changed on {default}, so nothing was committed."
+            )));
         };
         create_request_branch(orch, &project.project_id, &store, &branch, &commit).await?;
         #[cfg(any(test, feature = "test-utils"))]
@@ -1619,7 +1830,13 @@ async fn land_on_default(
             &attempt,
             &branch,
             title,
-            RequestCheckout::ChangedFilesChecked,
+            match recorded {
+                Some(_) => RequestCheckout::RecordedLibrary {
+                    expected_branch: default,
+                    expected_base: &tip,
+                },
+                None => RequestCheckout::ChangedFilesChecked,
+            },
         )
         .await
         {
@@ -1639,13 +1856,17 @@ async fn land_on_default(
                     .iter()
                     .filter(|file| file.kind == FileKind::Untracked)
                     .collect();
-                let switched =
-                    switch_checkout(root, default, &tip, &landing.landed_commit, &untracked);
-                if switched == Ok(Switched::OnBranch) {
+                let switched = recorded.is_none().then(|| {
+                    switch_checkout(root, default, &tip, &landing.landed_commit, &untracked)
+                });
+                if switched == Some(Ok(Switched::OnBranch)) {
                     crate::orchestrator::stranded_checkout::release(orch, &project.project_id);
                 }
                 let mut warnings = Vec::new();
-                let has_remote = cairn_core_base::git::has_remote(&project.checkout);
+                let has_remote = recorded.map_or_else(
+                    || cairn_core_base::git::has_remote(&project.checkout),
+                    |recorded| recorded.origin_authority,
+                );
                 let pending = if has_remote {
                     match cairn_core_base::routing::owning_db_for_project(
                         &orch.db,
@@ -1691,12 +1912,12 @@ async fn land_on_default(
                     }
                 }
                 match switched {
-                    Ok(Switched::OnBranch) => {}
-                    Ok(Switched::AtLandedCommit) => summary.push_str(&format!(
+                    None | Some(Ok(Switched::OnBranch)) => {}
+                    Some(Ok(Switched::AtLandedCommit)) => summary.push_str(&format!(
                         " Your checkout is detached at {}, the saved commit on {default}, where you put it; Cairn left it there.",
                         short(&landing.landed_commit)
                     )),
-                    Err(why) => warnings.push(format!(
+                    Some(Err(why)) => warnings.push(format!(
                         "Your checkout was left on the previous commit ({why}); run `git checkout {default}` to bring it up to date."
                     )),
                 }
@@ -1754,8 +1975,67 @@ async fn land_on_default(
     ))
 }
 
+fn unchanged_receipt(summary: String) -> OperatorSaveReceipt {
+    OperatorSaveReceipt {
+        outcome: SaveOutcome::Unchanged,
+        warnings: Vec::new(),
+        files: Vec::new(),
+        branch: None,
+        commit: None,
+        published: false,
+        included_uncommitted: Vec::new(),
+        summary,
+    }
+}
+
+fn check_recorded_paths(
+    project: &ProjectSourceContext,
+    git_dir: &Path,
+    pinned: &str,
+    tip: &str,
+    files: &[RepoFile],
+) -> Result<(), String> {
+    if pinned == tip {
+        return Ok(());
+    }
+    let mut args = vec![
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--no-commit-id",
+        "--name-only",
+        "-z",
+        pinned,
+        tip,
+        "--",
+    ];
+    args.extend(files.iter().map(|file| file.path.as_str()));
+    let output = crate::env::git()
+        .arg("--git-dir")
+        .arg(git_dir)
+        .env(LITERAL_PATHSPECS.0, LITERAL_PATHSPECS.1)
+        .args(args)
+        .output()
+        .map_err(|error| format!("compare the staged and current recorded default: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "compare the staged and current recorded default: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if let Some(path) = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .find(|path| !path.is_empty())
+    {
+        return Err(moved_message(project, &String::from_utf8_lossy(path), tip));
+    }
+    Ok(())
+}
+
 fn build_commit(
     root: &Path,
+    git_dir: Option<&Path>,
     base: &str,
     files: &[RepoFile],
     message: &str,
@@ -1764,7 +2044,11 @@ fn build_commit(
     let index_dir = tempfile::tempdir().map_err(|error| format!("stage the commit: {error}"))?;
     let index = index_dir.path().join("index");
     let plumb = |args: &[&str], input: Option<&[u8]>| -> Result<String, String> {
-        let mut child = crate::env::git()
+        let mut command = crate::env::git();
+        if let Some(git_dir) = git_dir {
+            command.arg("--git-dir").arg(git_dir);
+        }
+        let mut child = command
             .env(LITERAL_PATHSPECS.0, LITERAL_PATHSPECS.1)
             .args(args)
             .env("GIT_INDEX_FILE", &index)
@@ -1818,7 +2102,11 @@ fn build_commit(
                 )?;
             }
             None => {
-                plumb(&["update-index", "--force-remove", "--", &file.path], None)?;
+                let removal = format!("0 {}\t{}\0", "0".repeat(base.len()), file.path);
+                plumb(
+                    &["update-index", "-z", "--index-info"],
+                    Some(removal.as_bytes()),
+                )?;
             }
         }
     }

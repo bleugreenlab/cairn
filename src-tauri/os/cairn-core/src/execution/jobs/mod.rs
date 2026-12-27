@@ -656,6 +656,7 @@ pub enum JobPreparation {
     Prepared(Box<PreparedJob>),
     AlreadyLaunching { run_id: String },
     HeldForReservation { reason: String },
+    HeldForSeat,
 }
 
 fn run_start_mode(session_start: &crate::backends::SessionStart) -> &'static str {

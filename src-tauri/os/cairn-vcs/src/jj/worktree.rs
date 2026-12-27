@@ -144,6 +144,13 @@ pub fn tree_entries(jj: &JjEnv, ws: &Path, treeish: &str) -> Result<Vec<(String,
     Ok(parse_ls_tree(&String::from_utf8_lossy(&out.stdout)))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct SubtreeFile {
+    pub path: String,
+    pub data: Vec<u8>,
+    pub executable: bool,
+}
+
 pub struct ObjectReader {
     repo: gix::Repository,
 }
@@ -192,6 +199,86 @@ impl ObjectReader {
             .transpose()
     }
 
+    pub fn commit_subtree_id(&self, commit: &str, path: &str) -> Result<Option<String>, String> {
+        if !cairn_common::executor_paths::is_portable_node_scratch_path(path) {
+            return Err(format!("invalid repository-relative directory {path:?}"));
+        }
+        let mut tree = self.commit_tree(commit)?;
+        let mut components = path.split('/').peekable();
+        while let Some(component) = components.next() {
+            let Some(entry) = named_tree_entry(&tree, component, path)? else {
+                return Ok(None);
+            };
+            if !entry.mode().is_tree() {
+                return Err(format!(
+                    "tree path {path:?} includes non-directory {component:?}"
+                ));
+            }
+            if components.peek().is_none() {
+                return Ok(Some(entry.id().to_string()));
+            }
+            tree = self.subtree(entry.id().detach())?;
+        }
+        unreachable!("a validated path has at least one component")
+    }
+
+    pub fn read_subtree_files(&self, tree_id: &str) -> Result<Vec<SubtreeFile>, String> {
+        use gix::objs::tree::EntryKind;
+
+        let id = gix::ObjectId::from_hex(tree_id.as_bytes())
+            .map_err(|error| format!("invalid full tree ID {tree_id:?}: {error}"))?;
+        let mut pending = vec![(String::new(), id)];
+        let mut files = Vec::new();
+        while let Some((prefix, id)) = pending.pop() {
+            let tree = self.subtree(id)?;
+            let mut names = std::collections::HashSet::new();
+            for entry in tree.iter() {
+                let entry = entry.map_err(|error| format!("decode tree {id}: {error}"))?;
+                let name = std::str::from_utf8(entry.filename().as_ref())
+                    .map_err(|error| format!("non-UTF-8 name in tree {id}: {error}"))?;
+                if name.contains('/')
+                    || !cairn_common::executor_paths::is_portable_node_scratch_path(name)
+                    || !names.insert(name.to_owned())
+                {
+                    return Err(format!("invalid or duplicate name {name:?} in tree {id}"));
+                }
+                let path = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let kind = entry.mode().kind();
+                match kind {
+                    EntryKind::Tree => pending.push((path, entry.id().detach())),
+                    EntryKind::Blob | EntryKind::BlobExecutable => {
+                        let blob = entry
+                            .object()
+                            .map_err(|error| format!("read blob for {path:?}: {error}"))?
+                            .try_into_blob()
+                            .map_err(|error| format!("read blob for {path:?}: {error}"))?;
+                        files.push(SubtreeFile {
+                            path,
+                            data: blob.data.to_vec(),
+                            executable: kind == EntryKind::BlobExecutable,
+                        });
+                    }
+                    EntryKind::Link | EntryKind::Commit => {
+                        return Err(format!("unsupported {kind:?} entry at {path:?}"));
+                    }
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    fn subtree(&self, id: gix::ObjectId) -> Result<gix::Tree<'_>, String> {
+        self.repo
+            .find_object(id)
+            .map_err(|error| format!("read tree {id}: {error}"))?
+            .try_into_tree()
+            .map_err(|error| format!("read tree {id}: {error}"))
+    }
+
     pub fn root_entry_names(&self, commit: &str) -> Result<Vec<String>, String> {
         let tree = self.commit_tree(commit)?;
         tree.iter()
@@ -219,6 +306,20 @@ impl ObjectReader {
     }
 }
 
+fn named_tree_entry<'repo>(
+    tree: &gix::Tree<'repo>,
+    component: &str,
+    path: &str,
+) -> Result<Option<gix::object::tree::Entry<'repo>>, String> {
+    for entry in tree.iter() {
+        let entry = entry.map_err(|error| format!("decode tree path {path}: {error}"))?;
+        if entry.filename() == component.as_bytes() {
+            return Ok(Some(entry.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 fn named_blob_entry<'repo>(
     tree: &gix::Tree<'repo>,
     path: &str,
@@ -235,15 +336,7 @@ fn named_blob_entry<'repo>(
     let entry = loop {
         let component = components.next().expect("nonempty path");
         let current = subtree.as_ref().unwrap_or(tree);
-        let mut found = None;
-        for entry in current.iter() {
-            let entry = entry.map_err(|error| format!("decode tree path {path}: {error}"))?;
-            if entry.filename() == component.as_bytes() {
-                found = Some(entry.to_owned());
-                break;
-            }
-        }
-        let Some(entry) = found else {
+        let Some(entry) = named_tree_entry(current, component, path)? else {
             return Ok(None);
         };
         if components.peek().is_none() {
@@ -505,6 +598,114 @@ mod named_path_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn immutable_subtree_reads_only_its_committed_regular_files() {
+        let repo = tempfile::tempdir().unwrap();
+        let repo = repo.path();
+        git(repo, &["init", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("library/nested")).unwrap();
+        std::fs::write(repo.join("library/nested/run"), b"script").unwrap();
+        std::fs::write(repo.join("library/settings"), b"settings").unwrap();
+        std::fs::write(repo.join("outside"), b"not part of the library").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["update-index", "--chmod=+x", "library/nested/run"]);
+        let commit = |message| {
+            git(
+                repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    message,
+                ],
+            );
+            git(repo, &["rev-parse", "HEAD"])
+        };
+        let first = commit("library");
+        let tree = git(repo, &["rev-parse", "HEAD:library"]);
+        std::fs::write(repo.join("outside"), b"unrelated edit").unwrap();
+        git(repo, &["add", "outside"]);
+        let second = commit("unrelated");
+        std::fs::write(repo.join("library/settings"), b"uncommitted").unwrap();
+
+        let reader = ObjectReader::open(repo).unwrap();
+        for commit in [&first, &second] {
+            assert_eq!(
+                reader.commit_subtree_id(commit, "library").unwrap(),
+                Some(tree.clone())
+            );
+        }
+        let mut files = reader.read_subtree_files(&tree).unwrap();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            files,
+            vec![
+                SubtreeFile {
+                    path: "nested/run".to_owned(),
+                    data: b"script".to_vec(),
+                    executable: true,
+                },
+                SubtreeFile {
+                    path: "settings".to_owned(),
+                    data: b"settings".to_vec(),
+                    executable: false,
+                },
+            ]
+        );
+        assert_eq!(reader.commit_subtree_id(&second, "absent").unwrap(), None);
+        for path in [
+            "",
+            "/library",
+            "library/..",
+            "library//nested",
+            r"library\nested",
+            "C:library",
+        ] {
+            assert!(reader.commit_subtree_id(&second, path).is_err(), "{path:?}");
+        }
+        assert!(reader.commit_subtree_id(&second, "outside").is_err());
+        assert!(reader.commit_subtree_id("HEAD", "library").is_err());
+        assert!(reader.read_subtree_files(&second).is_err());
+    }
+
+    #[test]
+    fn immutable_subtree_rejects_special_entries() {
+        let repo = tempfile::tempdir().unwrap();
+        let repo = repo.path();
+        git(repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("target"), b"outside").unwrap();
+        let blob = git(repo, &["hash-object", "-w", "target"]);
+        for (mode, id, kind) in [
+            ("120000", blob.as_str(), "Link"),
+            (
+                "160000",
+                "1111111111111111111111111111111111111111",
+                "Commit",
+            ),
+        ] {
+            git(
+                repo,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("{mode},{id},special"),
+                ],
+            );
+            let tree = git(repo, &["write-tree"]);
+            let error = ObjectReader::open(repo)
+                .unwrap()
+                .read_subtree_files(&tree)
+                .unwrap_err();
+            assert_eq!(error, format!("unsupported {kind} entry at \"special\""));
+        }
     }
 
     #[test]

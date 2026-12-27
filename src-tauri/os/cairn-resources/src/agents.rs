@@ -1,12 +1,10 @@
-use cairn_config::library::{self, LibraryKind, Listed};
+use cairn_config::library::{self, LibraryKind, LibraryRoots, Listed};
 
 use crate::library_scope::LibraryScope;
 use cairn_core::config::agents::{self as config_agents, FileAgent};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::library_listing::{
-    links, origin_lines, render_collection,
-};
+use cairn_core::internal::resource_support::library_listing::{origin_lines, render_collection};
 
 pub(crate) async fn read_agents_collection(
     orch: &Orchestrator,
@@ -20,6 +18,7 @@ pub(crate) async fn read_agents_collection(
     };
     Ok(render_rows(
         rows,
+        &scope.roots,
         scope.project_key(),
         explicit_project.is_some(),
     ))
@@ -27,6 +26,7 @@ pub(crate) async fn read_agents_collection(
 
 fn render_rows(
     rows: Vec<Listed<FileAgent>>,
+    roots: &LibraryRoots,
     project_key: Option<&str>,
     project_only: bool,
 ) -> String {
@@ -37,7 +37,7 @@ fn render_rows(
         rows,
         project_key,
         project_only,
-        &links(LibraryKind::Agent),
+        roots,
         |agent: &FileAgent| agent.name.clone(),
     )
 }

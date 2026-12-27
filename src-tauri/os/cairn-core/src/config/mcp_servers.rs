@@ -650,6 +650,7 @@ mod tests {
             project_key: "demo".into(),
             checkout: checkout.to_path_buf(),
             workspace: None,
+            stored_default_branch: None,
         }
     }
 

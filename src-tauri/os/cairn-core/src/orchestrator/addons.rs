@@ -407,9 +407,12 @@ impl Orchestrator {
             Some(ProjectWrite::Operator { .. }) => {}
             _ => crate::config::commit_and_maybe_push(&[path], &message, Some(&self.config_dir)),
         }
-        if let Some(live_roots) = live_roots.filter(|_| content.is_none()) {
+        if let Some(project_id) = project_id.filter(|_| content.is_none() && live_roots.is_some()) {
+            let project_id = project_id.to_owned();
+            let orch = self.clone();
             let name = id.to_owned();
             crate::config::operator_save::describe_reset(id, move || {
+                let live_roots = orch.library_roots(Some(&project_id))?;
                 match addons::resolve_addon(&live_roots, &name) {
                     Ok(resolved) => Ok(Some(resolved.origin)),
                     Err(error) if error.is_not_found() => Ok(None),

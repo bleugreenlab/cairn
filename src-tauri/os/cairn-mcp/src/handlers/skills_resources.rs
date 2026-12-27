@@ -1,7 +1,7 @@
 use cairn_config::library::{LibraryKind, LibraryRoots, Listed};
 use std::path::{Path, PathBuf};
 
-use cairn_core::internal::resource_support::library_listing::{links, render_collection};
+use cairn_core::internal::resource_support::library_listing::render_collection;
 
 use cairn_core::config::library_roots;
 use cairn_core::config::project_source_context::ProjectSourceContext;
@@ -102,6 +102,9 @@ pub fn resolve_skill_for_scope(
 ) -> Result<Option<FileSkill>, String> {
     if !explicit_project {
         return config_skills::get_skill(roots, skill_id);
+    }
+    if let Some((_, error)) = &roots.unavailable_project {
+        return Err(error.clone());
     }
     let Some(layer) = roots.project_origin() else {
         return Ok(None);
@@ -233,6 +236,7 @@ fn scope_label(skill: &FileSkill) -> String {
 
 fn render_rows(
     rows: Vec<Listed<FileSkill>>,
+    roots: &LibraryRoots,
     project_key: Option<&str>,
     project_only: bool,
     policy: &cairn_core::config::contextual_packages::ContextualPackagesConfig,
@@ -255,7 +259,7 @@ fn render_rows(
         rows,
         project_key,
         project_only,
-        &links(LibraryKind::Skill),
+        roots,
         |skill: &FileSkill| skill.description.clone(),
     )
 }
@@ -271,16 +275,15 @@ pub async fn read_skills_collection(
         None => source.as_ref().map(|source| source.project_key.clone()),
     };
 
-    let rows = match config_skills::list_skill_rows(&library_roots::roots(
-        &orch.config_dir,
-        source.as_ref(),
-    )) {
+    let roots = library_roots::roots(&orch.config_dir, source.as_ref());
+    let rows = match config_skills::list_skill_rows(&roots) {
         Ok(rows) => rows,
         Err(e) => return Err(format!("Error listing skills: {e}")),
     };
     let policy = library_roots::contextual_packages(source.as_ref());
     Ok(render_rows(
         rows,
+        &roots,
         project_key.as_deref(),
         explicit_project.is_some(),
         &policy,
@@ -638,8 +641,10 @@ mod tests {
     }
 
     fn render(config_dir: &Path, source: Option<&ProjectSourceContext>) -> String {
+        let roots = library_roots::roots(config_dir, source);
         render_rows(
-            config_skills::list_skill_rows(&library_roots::roots(config_dir, source)).unwrap(),
+            config_skills::list_skill_rows(&roots).unwrap(),
+            &roots,
             Some("cairn"),
             false,
             &library_roots::contextual_packages(source),
@@ -661,6 +666,7 @@ mod tests {
             project_key: "cairn".into(),
             checkout: project_dir.clone(),
             workspace: None,
+            stored_default_branch: None,
         };
         let rendered = render(&config_dir, Some(&source));
         assert!(rendered.contains("cairn://p/cairn/skills/shared"));

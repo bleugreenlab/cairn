@@ -23,6 +23,144 @@ pub fn ensure_repository(path: &Path) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+pub fn ignored_untracked_paths<'a>(
+    checkout: &Path,
+    candidates: impl IntoIterator<Item = (&'a Path, bool)>,
+) -> Result<Vec<&'a Path>, String> {
+    let mut candidates = candidates.into_iter().peekable();
+    if candidates.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let repo = gix::open(checkout).map_err(|error| format!("open checkout: {error}"))?;
+    let root = repo
+        .workdir()
+        .ok_or_else(|| format!("{} has no working tree", checkout.display()))?;
+    let index = repo
+        .index_or_empty()
+        .map_err(|error| format!("read the index: {error}"))?;
+    let mut excludes = repo
+        .excludes(
+            &index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )
+        .map_err(|error| format!("read ignore rules: {error}"))?;
+    let mut head = None;
+    let mut ignored = Vec::new();
+
+    for (path, is_dir) in candidates {
+        if !is_candidate_path(root, path, is_dir)? {
+            continue;
+        }
+        let relative: std::path::PathBuf = path.components().collect();
+        let mut key =
+            gix::path::to_unix_separators_on_windows(gix::path::into_bstr(relative.as_path()));
+        if index.entry_index_by_path(key.as_ref()).is_ok()
+            || key
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == b'/')
+                .any(|(slash, _)| {
+                    let prefix = gix::bstr::BStr::new(&key[..slash]);
+                    index.entry_index_by_path(prefix).is_ok()
+                        || (index.is_sparse()
+                            && index
+                                .entry_index_by_path(gix::bstr::BStr::new(&key[..=slash]))
+                                .is_ok())
+                })
+        {
+            continue;
+        }
+        if is_dir {
+            key.to_mut().push(b'/');
+            if index.prefixed_entries(key.as_ref()).is_some() {
+                continue;
+            }
+        }
+        let mode = if is_dir {
+            gix::index::entry::Mode::DIR
+        } else {
+            gix::index::entry::Mode::FILE
+        };
+        if !excludes
+            .at_path(&relative, Some(mode))
+            .map_err(|error| format!("match ignore rules for {}: {error}", path.display()))?
+            .is_excluded()
+        {
+            continue;
+        }
+
+        let tree = match &head {
+            Some(tree) => tree,
+            None => head.insert(
+                repo.head_tree_id_or_empty()
+                    .map_err(|error| format!("read HEAD tree ID: {error}"))?
+                    .object()
+                    .map_err(|error| format!("read HEAD tree object: {error}"))?
+                    .try_into_tree()
+                    .map_err(|error| format!("read HEAD tree: {error}"))?,
+            ),
+        };
+        if tree
+            .lookup_entry_by_path(&relative)
+            .map_err(|error| format!("read HEAD path {}: {error}", path.display()))?
+            .is_none()
+        {
+            ignored.push(path);
+        }
+    }
+    Ok(ignored)
+}
+
+fn is_candidate_path(root: &Path, path: &Path, is_dir: bool) -> Result<bool, String> {
+    let mut components = path.components().peekable();
+    if components.peek().is_none()
+        || path.components().any(|component| {
+            !matches!(component, std::path::Component::Normal(name) if !name.eq_ignore_ascii_case(".git"))
+        })
+    {
+        return Err(format!("invalid repository-relative path: {}", path.display()));
+    }
+    ensure_plain_ignore_file(root)?;
+    let mut absolute = root.to_path_buf();
+    while let Some(component) = components.next() {
+        absolute.push(component);
+        let directory = components.peek().is_some() || is_dir;
+        let Some(kind) = path_type(&absolute)? else {
+            return Ok(false);
+        };
+        if directory {
+            if !kind.is_dir() {
+                return Ok(false);
+            }
+            ensure_plain_ignore_file(&absolute)?;
+        } else if !kind.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn ensure_plain_ignore_file(directory: &Path) -> Result<(), String> {
+    let ignore = directory.join(".gitignore");
+    // WHY: gix follows a worktree .gitignore symlink when it has no index mapping.
+    if path_type(&ignore)?.is_some_and(|kind| !kind.is_file() && !kind.is_dir()) {
+        return Err(format!(
+            "refuse non-regular ignore file {}",
+            ignore.display()
+        ));
+    }
+    Ok(())
+}
+
+fn path_type(path: &Path) -> Result<Option<fs::FileType>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("inspect {}: {error}", path.display())),
+    }
+}
+
 pub fn ensure_initial_commit(path: &Path) -> Result<(), String> {
     let repo = gix::open(path).map_err(|error| error.to_string())?;
     let head = repo.head().map_err(|error| error.to_string())?;
@@ -302,6 +440,116 @@ fn is_executable(_: &fs::DirEntry) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignored_candidates_respect_both_tracking_sources_and_negation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        ensure_repository(root).unwrap();
+        fs::create_dir(root.join("local")).unwrap();
+        fs::write(root.join("local/deleted.md"), "committed").unwrap();
+        ensure_initial_commit(root).unwrap();
+
+        let repo = gix::open(root).unwrap();
+        let mut index = repo.open_index().unwrap();
+        index.remove_entries(|_, path, _| path == "local/deleted.md");
+        let blob = repo.write_blob(b"staged").unwrap().detach();
+        index.dangerously_push_entry(
+            Default::default(),
+            blob,
+            gix::index::entry::Flags::empty(),
+            gix::index::entry::Mode::FILE,
+            "staged.md".into(),
+        );
+        index.sort_entries();
+        index.write(Default::default()).unwrap();
+
+        fs::write(root.join(".gitignore"), "local/\n*.md\n!visible.md\n").unwrap();
+        fs::write(root.join("local/.gitignore"), "!new.md\n").unwrap();
+        fs::write(root.join("local/new.md"), "ignored").unwrap();
+        fs::write(root.join("staged.md"), "staged").unwrap();
+        fs::write(root.join("visible.md"), "visible").unwrap();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".git/info/exclude"), "/private\n").unwrap();
+        fs::write(root.join("private"), "ignore from info").unwrap();
+
+        let ignored = ignored_untracked_paths(
+            root,
+            [
+                ("local", true),
+                ("local/deleted.md", false),
+                ("local/new.md", false),
+                ("staged.md", false),
+                ("visible.md", false),
+                ("private", false),
+                ("missing.md", false),
+            ]
+            .map(|(path, is_dir)| (Path::new(path), is_dir)),
+        )
+        .unwrap();
+        assert_eq!(ignored, [Path::new("local/new.md"), Path::new("private")]);
+    }
+
+    #[test]
+    fn ignored_candidates_work_before_the_first_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        ensure_repository(root).unwrap();
+        fs::write(root.join(".gitignore"), "local/\n").unwrap();
+        fs::create_dir(root.join("local")).unwrap();
+        assert_eq!(
+            ignored_untracked_paths(root, [(Path::new("local"), true)]).unwrap(),
+            [Path::new("local")]
+        );
+        assert!(ignored_untracked_paths(root, [(Path::new("../local"), true)]).is_err());
+        assert!(!crate::jj::checkout_has_origin(root).unwrap());
+        let config = root.join(".git/config");
+        let body = fs::read_to_string(&config).unwrap();
+        fs::write(
+            config,
+            format!("{body}\n[remote \"origin\"]\nurl = local-path\n"),
+        )
+        .unwrap();
+        assert!(crate::jj::checkout_has_origin(root).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignored_candidates_never_follow_worktree_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        ensure_repository(root).unwrap();
+        fs::write(root.join(".gitignore"), "local/\n*.md\n").unwrap();
+        fs::write(outside.path().join("notes.md"), "elsewhere").unwrap();
+        symlink(outside.path(), root.join("local")).unwrap();
+        symlink(outside.path().join("notes.md"), root.join("linked.md")).unwrap();
+        assert!(ignored_untracked_paths(
+            root,
+            [
+                (Path::new("local"), true),
+                (Path::new("local/notes.md"), false),
+                (Path::new("linked.md"), false),
+            ],
+        )
+        .unwrap()
+        .is_empty());
+
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/notes.md"), "local").unwrap();
+        symlink(
+            outside.path().join("notes.md"),
+            root.join("nested/.gitignore"),
+        )
+        .unwrap();
+        assert!(
+            ignored_untracked_paths(root, [(Path::new("nested/notes.md"), false)])
+                .unwrap_err()
+                .contains("refuse non-regular ignore file")
+        );
+    }
 
     fn head_tree_paths(path: &Path) -> (String, Vec<String>) {
         let repo = gix::open(path).unwrap();

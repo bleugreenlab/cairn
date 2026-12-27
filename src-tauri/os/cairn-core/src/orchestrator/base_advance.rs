@@ -2860,6 +2860,7 @@ pub(crate) async fn follow_base_advance(
             .await;
         crate::projects::impact::note_base_advance(orch, project_id, repo_path, base_branch);
         crate::search::sources::files::note_base_advance(orch, project_id, repo_path, base_branch);
+        crate::search::sources::library::note_base_advance(orch, project_id);
     }
 
     if let Some(merged_branch) =
@@ -3187,6 +3188,7 @@ pub async fn reconcile_default_advance_with_budget(
             &repo_path,
             default_branch,
         );
+        crate::search::sources::library::note_base_advance(orch, project_id);
     }
     bookmark
 }

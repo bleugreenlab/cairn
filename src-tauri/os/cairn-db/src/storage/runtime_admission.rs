@@ -42,8 +42,34 @@ const PREPARED_LAUNCH_IS_READY_SQL: &str = "NOT EXISTS (
 const RUN_QUEUE_ALLOWS_ADMISSION_SQL: &str = "NOT EXISTS (
     SELECT 1 FROM prepared_ordinary_launches p JOIN run_queue q ON q.execution_id=p.execution_id
      WHERE p.request_id=runtime_admission_requests.request_id AND p.origin='background'
-       AND (q.seat_place=0 OR q.parked_at IS NOT NULL)
+       AND (q.parked_at IS NOT NULL OR (q.seat_place=0 AND (q.paced_grant IS NULL
+         OR json_extract(p.runtime_capability_json,'$.paced_refusal')=json_extract(q.paced_grant,'$.id'))))
 )";
+
+// WHY: a lane promotes again as soon as a start returns, so a launch its execution's
+// grant refused is not leased again on that same grant.
+pub async fn record_paced_refusal(db: &LocalDb, request_id: &str, grant_id: &str) -> DbResult<()> {
+    db.execute(
+        "UPDATE prepared_ordinary_launches
+            SET runtime_capability_json=json_set(runtime_capability_json,'$.paced_refusal',?2)
+          WHERE request_id=?1",
+        params![request_id, grant_id],
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn launch_awaits_host(db: &LocalDb) -> DbResult<bool> {
+    db.query_opt_i64(
+        format!(
+            "SELECT 1 FROM runtime_admission_requests
+              WHERE state='queued' AND {RUN_QUEUE_ALLOWS_ADMISSION_SQL} LIMIT 1"
+        ),
+        (),
+    )
+    .await
+    .map(|row| row.is_some())
+}
 
 // WHY: The admission row and prepared launch commit together so recovery can
 // reconstruct the launch after a crash. Closing an episode clears its waits in
@@ -2198,6 +2224,75 @@ pub async fn list_queued_ordinary_launches(db: &LocalDb) -> DbResult<Vec<QueuedO
         },
     )
     .await
+}
+
+#[tokio::test]
+async fn a_seatless_launch_is_leased_only_on_a_paced_grant_that_has_not_refused_it() {
+    let (db, request, mut launch) = ordinary_launch_fixture("paced-lane.db").await;
+    launch.origin = LaunchOrigin::Background;
+    enqueue_prepared_ordinary_launch(&db, request, launch, None, None)
+        .await
+        .unwrap();
+    db.execute(
+        "INSERT INTO run_queue(execution_id,issue_id,rank,added_at,seat_place) VALUES('x','i',1,1,0)",
+        (),
+    )
+    .await
+    .unwrap();
+    let grant = |id: Option<&str>| {
+        let json = id.map(|id| format!("{{\"id\":\"{id}\",\"grantedAt\":1}}"));
+        let db = &db;
+        async move {
+            db.execute("UPDATE run_queue SET paced_grant=?1", (json,))
+                .await
+                .unwrap();
+        }
+    };
+    let lease = || async {
+        lease_next_admission(&db, "w", "codex-process", "owner", 1, 100)
+            .await
+            .unwrap()
+    };
+
+    assert!(lease().await.is_none(), "no seat and no grant");
+    assert!(
+        !launch_awaits_host(&db).await.unwrap(),
+        "a launch waiting for a seat is not waiting on the host"
+    );
+
+    grant(Some("g1")).await;
+    db.execute("UPDATE run_queue SET parked_at=1", ())
+        .await
+        .unwrap();
+    assert!(lease().await.is_none(), "parked");
+    db.execute("UPDATE run_queue SET parked_at=NULL", ())
+        .await
+        .unwrap();
+    assert!(launch_awaits_host(&db).await.unwrap());
+    let leased = lease().await.expect("the grant admits it");
+
+    record_paced_refusal(&db, &leased.request_id, "g1")
+        .await
+        .unwrap();
+    assert!(transition_admission(
+        &db,
+        &leased.request_id,
+        "owner",
+        leased.lease_generation,
+        "leased",
+        "queued",
+        2,
+    )
+    .await
+    .unwrap());
+    assert!(lease().await.is_none(), "the same grant refused it");
+    grant(None).await;
+    assert!(lease().await.is_none());
+    grant(Some("g2")).await;
+    assert!(
+        lease().await.is_some(),
+        "a later grant is a fresh admission"
+    );
 }
 
 #[cfg(test)]
