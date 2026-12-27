@@ -1481,6 +1481,170 @@ async fn a_pinned_queued_request_names_its_machine_and_its_latest_refusal() {
         .is_empty());
 }
 #[tokio::test]
+async fn boot_rearm_bounds_preparation_across_requests_and_recovered_waves() {
+    use cairn_core::execution::checks::requests::probe_preparation_for_test;
+    use std::time::Duration;
+
+    const SLOTS: usize = 4;
+    const ROWS: i64 = 56;
+    const WAVE: &str = "write:x:boot-wave";
+    const COMPLETED: &str = "write:x:completed-wave";
+    let (_root, orch) = row_fixture().await;
+    let db = &orch.db.local;
+    let mut expected = Vec::new();
+    for index in (0..ROWS).rev() {
+        let write = index % 2 == 0;
+        let cadence = if write { "write" } else { "review" };
+        let id = insert_request(
+            &orch,
+            "accepted",
+            &format!("cadence='{cadence}',accepted_at_ms={index},requester_job_id=NULL"),
+        )
+        .await;
+        expected.push((write, index, id));
+    }
+    expected.sort_unstable();
+
+    db.execute_script(
+        "INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('boot-run','x','exited',1,1);",
+    )
+    .await
+    .unwrap();
+    let run = cairn_core_base::run_context::lookup_run_by_id(db, "boot-run")
+        .await
+        .unwrap();
+    let snapshot = serde_json::json!({
+        "run": run,
+        "cwd": "/unused",
+        "logical": cairn_core::runs::branch::BranchResolution {
+            project_id: "p".into(),
+            repository_path: "/unused".into(),
+            object_repository_path: "/unused".into(),
+            rev: "commit".into(),
+            commit_id: "commit".into(),
+            default_commit_id: "base".into(),
+            default_branch: "main".into(),
+        },
+        "base": "base",
+        "planned": {
+            "keyed": [],
+            "tree_hash": "tree",
+            "sealed_commit": "commit",
+        },
+        "misses": [],
+        "split": cairn_core::execution::checks::write_wave::WriteWaveSplit::default(),
+        "opened_at_ms": ROWS + 1,
+    });
+    db.execute(
+        "INSERT INTO write_check_waves(id,project_id,job_id,driven_by,snapshot_json,created_at_ms,run_id,tool_use_id,completed)
+         VALUES(?1,'p','x',?2,?3,?4,'boot-run','boot-wave',0),
+               (?5,'p','x',?2,?3,?4+1,'boot-run','completed-wave',1)",
+        (
+            WAVE,
+            std::env::var("CAIRN_RUNNER_ID").unwrap_or_else(|_| "local-runner".into()),
+            snapshot.to_string(),
+            ROWS + 1,
+            COMPLETED,
+        ),
+    )
+    .await
+    .unwrap();
+
+    let mut probe = probe_preparation_for_test(&orch);
+    rearm_at_boot(&orch).await;
+    assert!(
+        orch.write_checks_in_flight("x"),
+        "unfinished recovered waves are in flight even before preparation"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let delivered = db
+                .query_one(
+                    "SELECT delivered FROM write_check_waves WHERE id=?1",
+                    (COMPLETED,),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap();
+            if delivered == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a completed wave can deliver without a preparation slot");
+    let first: Vec<_> = std::iter::from_fn(|| probe.admitted.try_recv().ok()).collect();
+    assert_eq!(
+        first.len(),
+        SLOTS,
+        "no fifth preparation while the first four are held"
+    );
+    for (position, (id, active)) in first.iter().enumerate() {
+        assert_eq!(id, &expected[position].2);
+        assert_eq!(*active, position + 1);
+    }
+    assert!(
+        expected[SLOTS..]
+            .iter()
+            .all(|(_, _, id)| !DRIVERS.lock().unwrap().contains_key(id)),
+        "pending boot requests have no spawned drivers"
+    );
+
+    let cancelled = &expected[SLOTS].2;
+    cancel_check_request(
+        &orch,
+        db,
+        &row(&orch, cancelled).await,
+        "operator",
+        CancelCause::OperatorRetracted,
+    )
+    .await
+    .unwrap();
+    assert_eq!(row(&orch, cancelled).await.state, "cancelled");
+
+    let mut peak = first.iter().map(|(_, active)| *active).max().unwrap();
+    for id in expected[SLOTS..]
+        .iter()
+        .map(|(_, _, id)| id.as_str())
+        .chain([WAVE])
+    {
+        probe.pause.add_permits(1);
+        let (admitted, active) =
+            tokio::time::timeout(Duration::from_secs(10), probe.admitted.recv())
+                .await
+                .expect("each released slot advances the boot backlog")
+                .expect("the preparation probe is open");
+        assert_eq!(admitted, id);
+        peak = peak.max(active);
+    }
+    assert_eq!(peak, SLOTS);
+    drop(probe);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let open = db.query_one(
+                "SELECT count(*) FROM check_requests WHERE state IN ('accepted','queued','granted','running')",
+                (),
+                |row| row.i64(0),
+            ).await.unwrap();
+            let completed = db.query_one(
+                "SELECT completed FROM write_check_waves WHERE id=?1",
+                (WAVE,),
+                |row| row.i64(0),
+            ).await.unwrap();
+            if open == 0 && completed == 1 && expected.iter().all(|(_, _, id)| !driving(id)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("boot drains the request backlog and runs the recovered wave");
+    assert_eq!(row(&orch, cancelled).await.state, "cancelled");
+}
+
+#[tokio::test]
 async fn a_cancel_issued_before_a_restart_is_honoured_after_it() {
     let (_root, orch) = row_fixture().await;
     let id = insert_request(&orch, "queued", "cancel_requested_by='operator'").await;

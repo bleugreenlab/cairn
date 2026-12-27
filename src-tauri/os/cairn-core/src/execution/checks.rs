@@ -67,12 +67,14 @@ pub(crate) use failure::{
     CompileTargets, HostEnding, RustcSpan, StopEnding, StoredCompileEvidence, SubstrateFailure,
     SubstrateFailureShape, OUTPUT_TAIL_CHARS,
 };
+#[cfg(test)]
+use manual::run_manual_configured_check_with_progress;
 pub(crate) use manual::{
     attach_integration_cache_capture, classify_manual_check_revision, execute_check_contract,
     immutable_read_jj, record_unowned_adoption, recordable_without_adopter,
-    recover_manual_check_result, resolve_check_contract_at_revision,
-    run_manual_configured_check_with_progress, CheckRunProducer, CheckRunTarget, ManualCheckError,
-    ManualCheckRequest, ManualCheckRequestRow, ManualCheckRevision, ManualSeat,
+    recover_manual_check_result, resolve_check_contract_at_revision, CheckRunProducer,
+    CheckRunTarget, ManualCheckError, ManualCheckRequest, ManualCheckRequestRow,
+    ManualCheckRevision, ManualSeat,
 };
 #[doc(hidden)]
 pub use manual::{execute_adopted_check_item, CheckContractSnapshot, NO_VERDICT_SUPPRESSED};

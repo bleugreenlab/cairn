@@ -477,13 +477,15 @@ pub(super) async fn save_verdicts(
 pub(super) async fn rearm(orch: &Orchestrator) {
     for db in orch.db.all_dbs().await {
         let rows = match db.query_all(
-            "SELECT w.id,w.tool_use_id,w.completed,w.summary,w.verdicts_json,w.superseded,w.delivered,w.created_at_ms
+            "SELECT w.id,w.tool_use_id,w.completed,w.summary,w.verdicts_json,w.superseded,w.delivered,
+                    w.created_at_ms,w.job_id,w.run_id,
+                    CASE WHEN json_valid(w.snapshot_json) THEN json_extract(w.snapshot_json,'$.planned.sealed_commit') END
              FROM write_check_waves w WHERE w.driven_by=?1 AND EXISTS(
                  SELECT 1 FROM write_check_waves pending WHERE pending.job_id=w.job_id
                    AND pending.driven_by=?1 AND pending.delivered=0 AND pending.created_at_ms<=w.created_at_ms)
              ORDER BY w.created_at_ms,w.id",
             (requests::this_runner(),),
-            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?, row.get::<i64>(2)?, row.get::<Option<String>>(3)?, row.get::<Option<String>>(4)?, row.get::<i64>(5)?, row.get::<i64>(6)?, row.get::<i64>(7)?))
+            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?, row.get::<i64>(2)?, row.get::<Option<String>>(3)?, row.get::<Option<String>>(4)?, row.get::<i64>(5)?, row.get::<i64>(6)?, row.get::<i64>(7)?, row.get::<String>(8)?, row.get::<String>(9)?, row.get::<Option<String>>(10)?))
         ).await {
             Ok(rows) => rows,
             Err(error) => { log::error!("write-wave recovery scan failed: {error}"); continue; }
@@ -491,7 +493,24 @@ pub(super) async fn rearm(orch: &Orchestrator) {
         // WHY: Restore all ordering evidence before replay can finish and supersede another wave.
         let mut recovered = Vec::new();
         let mut evidence = Vec::new();
-        for (id, tool, completed, summary, verdicts, superseded, delivered, order) in rows {
+        for (
+            id,
+            tool,
+            completed,
+            summary,
+            verdicts,
+            superseded,
+            delivered,
+            order,
+            job_id,
+            run_id,
+            commit,
+        ) in rows
+        {
+            let Some(commit) = commit else {
+                log::error!("write-wave {id} snapshot has no sealed commit");
+                continue;
+            };
             let driver = if delivered != 0 {
                 None
             } else {
@@ -500,64 +519,50 @@ pub(super) async fn rearm(orch: &Orchestrator) {
                 };
                 Some(driver)
             };
-            match load(&db, &id).await {
-                Ok(Some(snapshot)) => {
-                    let ticket = Arc::new(orch.late_write_checks.open_recovered(
-                        &snapshot.run.job_id,
-                        &tool,
-                        order,
-                    ));
-                    ticket.planned(&snapshot.planned.sealed_commit);
-                    if let Some(verdicts) = verdicts {
-                        match serde_json::from_str::<Vec<(String, bool)>>(&verdicts) {
-                            Ok(verdicts) => {
-                                ticket.recorded(verdicts.iter().map(|(name, passed)| {
-                                    (
-                                        name.as_str(),
-                                        if *passed {
-                                            crate::execution::late_write_checks::LaneVerdict::Passed
-                                        } else {
-                                            crate::execution::late_write_checks::LaneVerdict::Failed
-                                        },
-                                    )
-                                }))
-                            }
-                            Err(error) => {
-                                log::error!(
-                                    "write-wave {id} verdict aggregation unreadable: {error}"
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    if delivered != 0 {
-                        evidence.push(ticket);
+            let ticket = Arc::new(orch.late_write_checks.open_recovered(&job_id, &tool, order));
+            ticket.planned(&commit);
+            if let Some(verdicts) = verdicts {
+                match serde_json::from_str::<Vec<(String, bool)>>(&verdicts) {
+                    Ok(verdicts) => ticket.recorded(verdicts.iter().map(|(name, passed)| {
+                        (
+                            name.as_str(),
+                            if *passed {
+                                crate::execution::late_write_checks::LaneVerdict::Passed
+                            } else {
+                                crate::execution::late_write_checks::LaneVerdict::Failed
+                            },
+                        )
+                    })),
+                    Err(error) => {
+                        log::error!("write-wave {id} verdict aggregation unreadable: {error}");
                         continue;
                     }
-                    recovered.push((
-                        id,
-                        snapshot,
-                        ticket,
-                        completed != 0,
-                        summary,
-                        driver.expect("pending waves reserve their coordinator"),
-                        superseded != 0,
-                    ));
                 }
-                Ok(None) => {}
-                Err(error) => log::error!("write-wave {id} snapshot unreadable: {error}"),
+            }
+            if let Some(driver) = driver {
+                recovered.push((
+                    id,
+                    run_id,
+                    ticket,
+                    completed != 0,
+                    summary,
+                    driver,
+                    superseded != 0,
+                ));
+            } else {
+                evidence.push(ticket);
             }
         }
         for ticket in &evidence {
             ticket.restore_finished();
         }
         let evidence = Arc::new(evidence);
-        for (_, snapshot, ticket, completed, summary, _, superseded) in &recovered {
+        for (_, run_id, ticket, completed, summary, _, superseded) in &recovered {
             if *completed && *superseded {
                 if let Some(summary) = summary {
                     deliver_late_write_check_summary(
                         orch.clone(),
-                        snapshot.run.run_id.clone(),
+                        run_id.clone(),
                         ticket.clone(),
                         summary.clone(),
                     )
@@ -565,24 +570,40 @@ pub(super) async fn rearm(orch: &Orchestrator) {
                 }
             }
         }
-        for (id, snapshot, ticket, completed, summary, driver, superseded) in recovered {
+        for (id, run_id, ticket, completed, summary, driver, superseded) in recovered {
             if completed && superseded {
                 continue;
             }
-            let orch = orch.clone();
+            let task_orch = orch.clone();
             let db = db.clone();
             let evidence = evidence.clone();
-            cairn_common::task::spawn(async move {
-                let _ordering_evidence = evidence;
-                let _driver = driver;
-                let summary = if completed {
-                    summary
-                } else {
-                    let guard = WriteChecksInFlightGuard::new(&orch, &snapshot.run.job_id);
-                    let claims = orch.lane_claims.open_wave(&snapshot.run.job_id);
+            if completed {
+                cairn_common::task::spawn(async move {
+                    let _ordering_evidence = evidence;
+                    let _driver = driver;
+                    deliver_recovered(task_orch, &db, &id, run_id, ticket, summary).await;
+                });
+                continue;
+            }
+            let guard = WriteChecksInFlightGuard::new(orch, ticket.job_id());
+            requests::queue_preparation(orch, &id.clone(), true, move |permit| {
+                cairn_common::task::spawn(async move {
+                    #[cfg(any(test, feature = "test-utils"))]
+                    permit.pause_for_test().await;
+                    let _ordering_evidence = evidence;
+                    let _driver = driver;
+                    let snapshot = match load(&db, &id).await {
+                        Ok(Some(snapshot)) => snapshot,
+                        Ok(None) => return,
+                        Err(error) => {
+                            log::error!("write-wave {id} snapshot unreadable: {error}");
+                            return;
+                        }
+                    };
+                    let claims = task_orch.lane_claims.open_wave(&snapshot.run.job_id);
                     let (progress, _) = tokio::sync::watch::channel(WaveProgress::default());
-                    let result = run_owned_write_wave(
-                        &orch,
+                    let summary = run_owned_write_wave(
+                        &task_orch,
                         Some(&snapshot.run),
                         &snapshot.cwd,
                         Some(&snapshot.logical),
@@ -591,23 +612,33 @@ pub(super) async fn rearm(orch: &Orchestrator) {
                         &ticket,
                         snapshot.only_suite.as_deref(),
                         None,
+                        Some(permit),
                     )
                     .await;
-                    if let Err(error) = complete(&db, &id, result.as_deref()).await {
+                    if let Err(error) = complete(&db, &id, summary.as_deref()).await {
                         log::error!("write-wave {id} completion checkpoint failed: {error}");
                         return;
                     }
                     drop(guard);
-                    result
-                };
-                if let Some(summary) = summary {
-                    deliver_late_write_check_summary(orch, snapshot.run.run_id, ticket, summary)
-                        .await;
-                } else if let Err(error) = delivered(&db, &id).await {
-                    log::error!("write-wave {id} empty completion checkpoint failed: {error}");
-                }
+                    deliver_recovered(task_orch, &db, &id, run_id, ticket, summary).await;
+                });
             });
         }
+    }
+}
+
+async fn deliver_recovered(
+    orch: Orchestrator,
+    db: &Arc<LocalDb>,
+    id: &str,
+    run_id: String,
+    ticket: Arc<crate::execution::late_write_checks::WaveTicket>,
+    summary: Option<String>,
+) {
+    if let Some(summary) = summary {
+        deliver_late_write_check_summary(orch, run_id, ticket, summary).await;
+    } else if let Err(error) = delivered(db, id).await {
+        log::error!("write-wave {id} empty completion checkpoint failed: {error}");
     }
 }
 

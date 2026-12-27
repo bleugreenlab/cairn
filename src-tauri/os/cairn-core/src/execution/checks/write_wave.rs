@@ -1233,6 +1233,7 @@ pub(super) async fn run_write_checks_after_seal_filtered(
         ticket,
         only_suite,
         origin,
+        None,
     )
     .await
 }
@@ -1248,10 +1249,11 @@ pub(super) async fn run_owned_write_wave(
     ticket: &crate::execution::late_write_checks::WaveTicket,
     only_suite: Option<&str>,
     origin: Option<bool>,
+    preparation: Option<requests::PreparationPermit>,
 ) -> Option<String> {
     let phase_marks = progress.clone();
     let summary = off_frame(|| {
-        drive_write_wave(
+        drive_write_wave_prepared(
             orch,
             run_context,
             cwd,
@@ -1261,6 +1263,7 @@ pub(super) async fn run_owned_write_wave(
             ticket,
             only_suite,
             origin,
+            preparation,
         )
     })
     .await;
@@ -1317,7 +1320,34 @@ async fn complete_owned_write_wave(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn drive_write_wave(
+#[cfg(test)]
+pub(super) fn drive_write_wave<'a>(
+    orch: &'a Orchestrator,
+    run_context: Option<&'a RunContext>,
+    cwd: &'a str,
+    sealed_resolution: Option<&'a crate::runs::branch::BranchResolution>,
+    progress: tokio::sync::watch::Sender<WaveProgress>,
+    claims: WaveClaims,
+    ticket: &'a crate::execution::late_write_checks::WaveTicket,
+    only_suite: Option<&'a str>,
+    origin: Option<bool>,
+) -> impl std::future::Future<Output = Option<String>> + 'a {
+    drive_write_wave_prepared(
+        orch,
+        run_context,
+        cwd,
+        sealed_resolution,
+        progress,
+        claims,
+        ticket,
+        only_suite,
+        origin,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_write_wave_prepared(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
     cwd: &str,
@@ -1327,6 +1357,7 @@ pub(super) async fn drive_write_wave(
     ticket: &crate::execution::late_write_checks::WaveTicket,
     only_suite: Option<&str>,
     origin: Option<bool>,
+    preparation: Option<requests::PreparationPermit>,
 ) -> Option<String> {
     let tool_use_id = ticket.wave_id();
     let run_context = run_context?;
@@ -1715,6 +1746,7 @@ pub(super) async fn drive_write_wave(
         }
     };
 
+    drop(preparation);
     let mut tree_hash = tree_hash;
     let mut commit = sealed_commit.clone();
     let mut folds: Vec<crate::runs::publication::PublishedSlotDelta> = Vec::new();

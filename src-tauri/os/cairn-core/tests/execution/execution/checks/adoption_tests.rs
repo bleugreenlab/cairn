@@ -17,7 +17,9 @@ use cairn_core::execution::checks::manual::{
     ManualCheckCacheContext,
 };
 use cairn_core::execution::checks::observe_retry;
-use cairn_core::execution::checks::planning::{run_planned_checks_with_board, CheckRunCommit};
+use cairn_core::execution::checks::planning::{
+    pause_next_observation_insert, run_planned_checks_with_board, CheckRunCommit,
+};
 use cairn_core::execution::checks::requests::planned::{Context, Snapshot, WriteLanePhase};
 use cairn_core::execution::checks::requests::testing::put_payload;
 use cairn_core::execution::checks::write_wave::split_write_check_batch_outcome;
@@ -481,7 +483,7 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
         "main:project-a",
         &original_stream,
         &CheckProducer {
-            consumer: CheckConsumer::Requested,
+            consumer: CheckConsumer::Write,
             consumer_ref: handle.clone(),
             request_id: Some(handle.clone()),
         },
@@ -502,7 +504,7 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
         .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
     let db = project_db(home.path()).await;
     db.execute(
-        "INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,priority,state,state_since_ms,updated_ms) VALUES(?1,'project-a',1,'smoke','requested','test','review_check','queued',1,1)",
+        "INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,priority,state,state_since_ms,updated_ms) VALUES(?1,'project-a',1,'smoke','write','test','review_check','queued',1,1)",
         (handle.clone(),),
     )
     .await
@@ -517,31 +519,96 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
         )
         .await
         .unwrap();
-    let (_retry_guard, mut retries) =
-        observe_retry(format!("remote-check:{REQUEST}:{ATTEMPT}:smoke"));
-    let first_orch = orch.clone();
-    let first_db = db.clone();
-    let first_contract = contract(&orch, home.path());
-    let first = cairn_common::task::spawn(async move {
-        execute_check_contract(
-            &first_orch,
+    let id = format!("remote-check:{REQUEST}:{ATTEMPT}:smoke");
+    let (_retry_guard, mut retries) = observe_retry(id.clone());
+    let (lookup_missed, resume_insert) = pause_next_observation_insert(id);
+    let physical_plan: CheckAdoptionRecordingPlan =
+        serde_json::from_value(physical.recording_plans[0].clone()).unwrap();
+    let publish = |first_orch: Orchestrator,
+                   first_db: Arc<LocalDb>,
+                   physical_plan: CheckAdoptionRecordingPlan,
+                   first_handle: String| async move {
+        let identity = (REQUEST.to_string(), ATTEMPT.to_string());
+        let executed = first_orch
+            .fleet
+            .bind_adopted(identity.clone(), REMOTE)
+            .await;
+        let mut result = split_write_check_batch_outcome(executed.outcome, &executed.account, 1)
+            .0
+            .remove(0)
+            .unwrap();
+        result.publication =
+            Some(cairn_core::internal::fleet::PublicationCoordination::for_request(identity));
+        let coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
+            "final-commit",
+            physical_plan.governing_revision.clone(),
+            "final-tree",
+            "final-input",
+        );
+        run_planned_checks_with_board(
             first_db,
-            first_contract,
-            producer(),
+            "project-a",
+            CheckRunCommit {
+                evaluated: "final-commit",
+                governing_revision: &physical_plan.governing_revision,
+            },
+            "final-tree",
+            &physical_plan.job_id,
+            &[(physical_plan.plan, "final-input".into())],
+            &[coordinate],
+            &[InfraScopes::head_only(
+                &physical_plan.job_id,
+                "final-commit",
+            )],
+            &physical_plan.tool_use_id,
+            &CheckProducer {
+                consumer: CheckConsumer::Write,
+                consumer_ref: first_handle.clone(),
+                request_id: Some(first_handle),
+            },
+            CheckExecMode::Shared,
+            Some(&first_orch),
+            None,
+            &[],
             true,
-            Arc::new(|_| {}),
+            move |_, _, _| {
+                let result = result.clone();
+                async move { Ok::<_, CheckExecutionFailure>(result) }
+            },
+            |_| {},
         )
         .await
-    });
+    };
+    let losing_publisher = cairn_common::task::spawn(publish(
+        orch.clone(),
+        db.clone(),
+        physical_plan.clone(),
+        handle.clone(),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(20), lookup_missed)
+        .await
+        .expect("the competing publisher must reach insertion after a lookup miss")
+        .unwrap();
+    let winning_publisher = cairn_common::task::spawn(publish(
+        orch.clone(),
+        db.clone(),
+        physical_plan,
+        handle.clone(),
+    ));
     let failure = tokio::time::timeout(std::time::Duration::from_secs(20), retries.recv())
         .await
         .expect("the waiter commit must actually be rejected after observation commit")
         .expect("the retry listener stays installed");
     assert!(failure.contains("Write-write conflict"), "{failure}");
-    assert!(
-        !first.is_finished(),
-        "persistence failures must retain the recorder for retry"
-    );
+    winning_publisher.abort();
+    assert!(matches!(winning_publisher.await, Err(error) if error.is_cancelled()));
+    while retries.try_recv().is_ok() {}
+    resume_insert.send(()).unwrap();
+    let failure = tokio::time::timeout(std::time::Duration::from_secs(20), retries.recv())
+        .await
+        .expect("the competing insert must reconcile and reach waiter settlement")
+        .expect("the retry listener stays installed");
+    assert!(failure.contains("Write-write conflict"), "{failure}");
     assert_no_release(&mut frames);
     let original_id = db
         .query_opt_text(
@@ -559,16 +626,29 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
         .await
         .unwrap();
     assert_eq!(receipt.as_deref(), Some(original_id.as_str()));
+    let observation_snapshot = |db: Arc<LocalDb>, id: String| async move {
+        db.query_opt(
+            "SELECT commit_sha, input_hash, number, ran_at, runner_build_id, environment_fingerprint, verdict FROM check_result_observations WHERE id=?1",
+            (id,),
+            |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.i64(3)?, row.opt_text(4)?, row.text(5)?, row.text(6)?)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let original = observation_snapshot(db.clone(), original_id.clone()).await;
+    assert_eq!(original.0, "final-commit");
+    assert_eq!(original.1, "final-input");
     put_payload(&db, &handle, "outcome", "{}").await;
     let persisted = claims::lookup(&orch.db.local, REQUEST, ATTEMPT)
         .await
         .unwrap()
         .unwrap();
     assert_ne!(persisted.state, "recorded");
-    first.abort();
+    losing_publisher.abort();
     assert!(
-        first.await.unwrap_err().is_cancelled(),
-        "the first recorder is killed at the crash window"
+        matches!(losing_publisher.await, Err(error) if error.is_cancelled()),
+        "the competing recorder is killed at the crash window"
     );
     assert_no_release(&mut frames);
 
@@ -623,32 +703,64 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
         .await
         .unwrap();
     assert_eq!(replay.observation_id.as_deref(), Some(original_id.as_str()));
+    assert_eq!(
+        observation_snapshot(db.clone(), original_id.clone()).await,
+        original
+    );
     let receipt = db
         .query_opt(
             format!(
-                "SELECT observation_id,{} FROM check_requests WHERE id=?1",
+                "SELECT observation_id,{},commit_sha,tree_hash,input_hash FROM check_requests WHERE id=?1",
                 cairn_db::storage::check_request_payloads::outcome("check_requests")
             ),
             (handle,),
-            |row| Ok((row.text(0)?, row.text(1)?)),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.text(2)?,
+                    row.text(3)?,
+                    row.text(4)?,
+                ))
+            },
         )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
         receipt,
-        (original_id.clone(), "{}".into()),
+        (
+            original_id.clone(),
+            "{}".into(),
+            "final-commit".into(),
+            "final-tree".into(),
+            "final-input".into(),
+        ),
         "replay must preserve the settled original receipt"
     );
     assert_no_release(&mut restarted_frames);
     let pending = claims::waiters(&restarted.db.local, REQUEST, ATTEMPT)
         .await
         .unwrap();
+    assert_eq!(pending[0].state, "recorded");
+    assert_eq!(
+        pending[0].observation_id.as_deref(),
+        Some(original_id.as_str())
+    );
     restarted
         .fleet
         .deliver_check_waiter(&pending[0], &original_id)
         .await
         .unwrap();
+    let settled = claims::lookup(&restarted.db.local, REQUEST, ATTEMPT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, "recorded");
+    assert_eq!(
+        settled.observation_id.as_deref(),
+        Some(original_id.as_str())
+    );
     assert_eq!(ack_count.load(Ordering::SeqCst), 1);
 }
 
@@ -681,7 +793,7 @@ async fn durable_lane_recording_for(
     consumer: CheckConsumer,
     recorded_for: Option<&str>,
 ) -> (Orchestrator, String) {
-    seeded_lane(home, consumer, recorded_for, "running", |_| {}).await
+    seeded_lane(home, consumer, recorded_for, "running", true, |_| {}).await
 }
 
 async fn seeded_lane(
@@ -689,6 +801,7 @@ async fn seeded_lane(
     consumer: CheckConsumer,
     recorded_for: Option<&str>,
     request_state: &str,
+    persist_claim: bool,
     edit: impl FnOnce(&mut claims::Claim),
 ) -> (Orchestrator, String) {
     let local = Arc::new(
@@ -721,11 +834,13 @@ async fn seeded_lane(
     )];
     edit(&mut physical);
     let sealed_input = physical.input_hashes[0].clone();
-    let mut consumer_waiter = waiter(&physical);
-    consumer_waiter.state = "running".into();
-    claims::insert_grant(&local, &physical, &[consumer_waiter])
-        .await
-        .unwrap();
+    if persist_claim {
+        let mut consumer_waiter = waiter(&physical);
+        consumer_waiter.state = "running".into();
+        claims::insert_grant(&local, &physical, &[consumer_waiter])
+            .await
+            .unwrap();
+    }
     local
         .execute(
             "INSERT INTO check_requests(id,project_id,suite,subject_job_id,consumer,requester_ref,requester_job_id,
@@ -1118,7 +1233,7 @@ async fn a_lane_whose_request_already_settled_is_released_at_boot_for(
     result_first: bool,
 ) {
     let home = tempfile::tempdir().unwrap();
-    let (orch, id) = seeded_lane(home.path(), consumer, None, "failed", |physical| {
+    let (orch, id) = seeded_lane(home.path(), consumer, None, "failed", true, |physical| {
         physical.state = "joined".into();
     })
     .await;
@@ -1175,6 +1290,7 @@ async fn an_adopted_request_that_fails_to_record_releases_its_lane() {
         CheckConsumer::Requested,
         None,
         "running",
+        true,
         |physical| physical.input_hashes = vec!["drifted-input".into()],
     )
     .await;
@@ -2904,6 +3020,108 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
     );
     second.fleet.begin_runner_shutdown();
     requests::forget_driver_for_test(&id);
+}
+
+#[tokio::test]
+async fn colocated_write_replays_a_returned_checkpoint_with_a_committed_observation() {
+    use cairn_core::execution::checks::requests::planned::{self, Returned};
+
+    let home = tempfile::tempdir().unwrap();
+    let (first, id) = seeded_lane(
+        home.path(),
+        CheckConsumer::Write,
+        None,
+        "running",
+        false,
+        |_| {},
+    )
+    .await;
+    let db = first.db.local.clone();
+    let identity = (REQUEST.to_owned(), ATTEMPT.to_owned());
+    let observation_id = format!("remote-check:{REQUEST}:{ATTEMPT}:smoke");
+    let returned = Returned {
+        results: HashMap::from([(
+            0,
+            Ok(CheckExecResult {
+                exit_code: Some(0),
+                output: "ok".into(),
+                timed_out: false,
+                duration_ms: Some(1),
+                provenance: None,
+                publication: None,
+                unapplied_changes: Vec::new(),
+            }),
+        )]),
+        identity: Some(identity.clone()),
+        delta: None,
+    };
+    planned::checkpoint(&db, &id, "returned", &returned)
+        .await
+        .unwrap();
+    db.execute_script(
+        "CREATE TRIGGER refuse_terminal_checkpoint BEFORE INSERT ON check_request_payloads
+         WHEN NEW.slot='terminal'
+         BEGIN SELECT RAISE(ABORT,'refuse terminal checkpoint'); END;",
+    )
+    .await
+    .unwrap();
+    let error = planned::drive_inner(&first, db.clone(), &id, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("refuse terminal checkpoint"), "{error}");
+    assert!(request_row(&first, &id).await.is_open());
+    let context = planned::context(&db, &id).await.unwrap().unwrap();
+    assert!(!context.recorded);
+    assert!(context.terminal.is_none());
+    assert_eq!(context.returned.unwrap().identity.as_ref(), Some(&identity));
+    let read_handle = || async {
+        db.query_text(
+            "SELECT public_handle FROM check_result_observations WHERE id=?1",
+            (observation_id.clone(),),
+        )
+        .await
+        .unwrap()
+        .expect("the observation committed before its terminal checkpoint")
+    };
+    let original_handle = read_handle().await;
+    first.fleet.begin_runner_shutdown();
+    drop(first);
+    db.execute_script("DROP TRIGGER refuse_terminal_checkpoint;")
+        .await
+        .unwrap();
+
+    let second = boot(home.path(), db.clone()).await;
+    assert!(second.fleet.check_claim(&identity).is_none());
+    assert!(claims::lookup(&db, REQUEST, ATTEMPT)
+        .await
+        .unwrap()
+        .is_none());
+    planned::drive_inner(&second, db.clone(), &id, None)
+        .await
+        .unwrap();
+
+    let settled = request_row(&second, &id).await;
+    assert_eq!(settled.state, "recorded");
+    assert_eq!(
+        settled.observation_id.as_deref(),
+        Some(observation_id.as_str())
+    );
+    let context = planned::context(&db, &id).await.unwrap().unwrap();
+    assert!(context.recorded);
+    let terminal = context.terminal.unwrap();
+    assert!(terminal.passed);
+    assert!(terminal.not_recorded.is_none(), "{terminal:?}");
+    assert_eq!(read_handle().await, original_handle);
+    assert_eq!(
+        db.query_opt(
+            "SELECT COUNT(*) FROM check_result_observations",
+            (),
+            |row| row.i64(0)
+        )
+        .await
+        .unwrap(),
+        Some(1),
+    );
 }
 
 async fn install_granted_write_for_test(

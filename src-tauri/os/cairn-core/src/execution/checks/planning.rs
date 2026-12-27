@@ -5,6 +5,122 @@ use crate::fleet::RequirementsFleetInternal as _;
 use crate::fleet::SelectionFleetInternal as _;
 use cairn_config::project_source::ConfigRevision;
 
+#[cfg(any(test, feature = "test-utils"))]
+type ObservationInsertPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(any(test, feature = "test-utils"))]
+static OBSERVATION_INSERT_PAUSES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, ObservationInsertPause>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn pause_next_observation_insert(
+    id: String,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached, wait) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    assert!(OBSERVATION_INSERT_PAUSES
+        .lock()
+        .unwrap()
+        .insert(id, (reached, paused))
+        .is_none());
+    (wait, resume)
+}
+
+#[derive(Clone, Copy)]
+enum ObservationReplay<'a> {
+    Sealed,
+    Physical { write_handle: Option<&'a str> },
+}
+
+async fn recorded_observation(
+    db: &LocalDb,
+    observation: &crate::execution::cache::FreshCheckObservationWrite,
+    replay: ObservationReplay<'_>,
+) -> Result<
+    Option<cairn_domain::RecordedCheckObservation>,
+    crate::execution::cache::ObservationWriteError,
+> {
+    let read = |row: &cairn_db::turso::Row| {
+        Ok(cairn_domain::RecordedCheckObservation {
+            id: row.text(0)?,
+            number: u64::try_from(row.i64(1)?).unwrap_or_default(),
+            ran_at: row.i64(2)?,
+            environment_fingerprint: row.text(3)?,
+            executor_id: row.opt_text(4)?,
+            reusable: row.i64(5)? != 0,
+        })
+    };
+    match replay {
+        ObservationReplay::Sealed => {
+            let (source, commit, project, store) = match &observation.governing_revision {
+                ConfigRevision::InTreeCommit(sha) => ("in_tree", Some(sha.as_str()), None, None),
+                ConfigRevision::WorkspaceCommit { project_id, sha } => {
+                    ("workspace", None, Some(project_id.as_str()), Some(sha.as_str()))
+                }
+                ConfigRevision::InTreeCheckout => {
+                    unreachable!("a Live checkout cannot govern a sealed observation")
+                }
+            };
+            db.query_opt(
+                "SELECT id, number, ran_at, environment_fingerprint, executor_id, reusable
+                 FROM check_result_observations
+                 WHERE id=?1 AND project_id=?2 AND check_name=?3 AND input_hash=?4
+                   AND commit_sha=?5 AND tree_hash=?6 AND config_source=?7
+                   AND defined_by_commit_sha IS ?8 AND config_project_id IS ?9 AND config_store_sha IS ?10",
+                cairn_db::turso::params![
+                    observation.id.as_str(), observation.project_id.as_str(),
+                    observation.check_name.as_str(), observation.input_hash.as_str(),
+                    observation.commit_sha.as_str(), observation.tree_hash.as_str(),
+                    source, commit, project, store,
+                ],
+                read,
+            )
+            .await
+        }
+        ObservationReplay::Physical { write_handle } => {
+            // WHY: a finalized fixer can publish at its post-fix coordinate, not the grant's coordinate.
+            db.query_opt(
+                "SELECT o.id, o.number, o.ran_at, o.environment_fingerprint, o.executor_id, o.reusable
+                 FROM check_result_observations o
+                 WHERE o.id=?1 AND o.project_id=?2 AND o.check_name=?3
+                   AND o.executor_id=?5 AND o.executor_slot_id=?6 AND o.executor_lease_epoch=?7
+                   AND o.exit_code=?8 AND o.verdict=?9
+                   AND (o.input_hash=?4 OR EXISTS (
+                       SELECT 1 FROM check_requests r
+                       WHERE r.id=?10 AND r.project_id=o.project_id AND r.suite=o.check_name
+                         AND r.consumer='write' AND r.observation_id=o.id AND r.commit_sha=o.commit_sha
+                         AND r.tree_hash=o.tree_hash AND r.input_hash=o.input_hash
+                   ))",
+                cairn_db::turso::params![
+                    observation.id.as_str(),
+                    observation.project_id.as_str(),
+                    observation.check_name.as_str(),
+                    observation.input_hash.as_str(),
+                    observation.executor_id.as_deref(),
+                    observation.executor_cell_id.as_deref(),
+                    observation.executor_lease_epoch,
+                    i64::from(observation.exit_code),
+                    observation.verdict.as_str(),
+                    write_handle,
+                ],
+                read,
+            )
+            .await
+        }
+    }
+    .map_err(|error| {
+        crate::execution::cache::ObservationWriteError::from_store("read the stored observation", error)
+    })
+}
+
 #[doc(hidden)]
 pub fn sealed_coordinates(
     commit: CheckRunCommit<'_>,
@@ -2440,33 +2556,37 @@ where
                         observation.publication_id = publication_id;
                         let mut compile_command = plan.command.clone();
                         let mut compile_evidence = plan.compile_evidence;
+                        let claim = request_identity.as_ref().and_then(|request| {
+                            diagnostic_orch.and_then(|orch| orch.fleet.check_claim(request))
+                        });
+                        let physical_plan = claim.as_ref().and_then(|claim| {
+                            let index = claim
+                                .check_names
+                                .iter()
+                                .position(|name| name == &plan.name)?;
+                            let recording: CheckAdoptionRecordingPlan =
+                                serde_json::from_value(claim.recording_plans.get(index)?.clone())
+                                    .ok()?;
+                            (claim.project_id == project_id
+                                && recording.plan.name == plan.name
+                                && claim.input_hashes.get(index) == Some(&recording.input_hash)
+                                && recording.evaluated_commit == claim.commit_sha)
+                                .then_some(recording)
+                        });
+                        let write_handle = physical_plan.as_ref().and_then(|physical| {
+                            (physical.producer.consumer == CheckConsumer::Write)
+                                .then_some(physical.producer.request_id.as_deref())
+                                .flatten()
+                        });
+                        let write_publisher = producer.consumer == CheckConsumer::Write
+                            && producer.request_id.is_some()
+                            && producer.request_id.as_deref() == write_handle;
                         if let Some((request, attempt)) = &request_identity {
                             observation.id =
                                 format!("remote-check:{request}:{attempt}:{}", plan.name);
-                            let physical_plan = diagnostic_orch
-                                .and_then(|orch| {
-                                    orch.fleet.check_claim(&(request.clone(), attempt.clone()))
-                                })
-                                .and_then(|claim| {
-                                    let index = claim
-                                        .check_names
-                                        .iter()
-                                        .position(|name| name == &plan.name)?;
-                                    let recording: CheckAdoptionRecordingPlan =
-                                        serde_json::from_value(
-                                            claim.recording_plans.get(index)?.clone(),
-                                        )
-                                        .ok()?;
-                                    (recording.input_hash == *input_hash
-                                        && recording.evaluated_commit == claim.commit_sha)
-                                        .then_some(recording)
-                                });
-                            let physical_plan = physical_plan.filter(|physical| {
-                                !(producer.consumer == CheckConsumer::Write
-                                    && producer.request_id.is_some()
-                                    && physical.producer.request_id == producer.request_id)
-                            });
-                            if let Some(physical) = physical_plan {
+                            if let Some(physical) = physical_plan.as_ref().filter(|physical| {
+                                physical.input_hash == *input_hash && !write_publisher
+                            }) {
                                 observation.sealed_coordinate =
                                     crate::execution::cache::SealedCheckCoordinate::new(
                                         &physical.evaluated_commit,
@@ -2474,15 +2594,16 @@ where
                                         &physical.tree_hash,
                                         &physical.input_hash,
                                     );
-                                observation.commit_sha = physical.evaluated_commit;
-                                observation.governing_revision = physical.governing_revision;
-                                observation.tree_hash = physical.tree_hash;
-                                observation.job_id = Some(physical.job_id);
+                                observation.commit_sha = physical.evaluated_commit.clone();
+                                observation.governing_revision =
+                                    physical.governing_revision.clone();
+                                observation.tree_hash = physical.tree_hash.clone();
+                                observation.job_id = Some(physical.job_id.clone());
                                 observation.manual_handle = physical.producer.request_id.clone();
                                 observation.run_id = physical.producer.request_id.clone();
                                 observation.cadence =
                                     physical.producer.consumer.cadence().to_string();
-                                compile_command = physical.plan.command;
+                                compile_command.clone_from(&physical.plan.command);
                                 compile_evidence = physical.plan.compile_evidence;
                                 if physical.plan.scope == CheckScope::Partial {
                                     observation.selection = Some("partial".to_string());
@@ -2516,38 +2637,38 @@ where
                                 .as_ref()
                                 .map(|failure| failure.shape().stored().to_string());
                         }
-                        let retry_recording = request_identity.as_ref().is_some_and(|request| {
-                            diagnostic_orch
-                                .is_some_and(|orch| orch.fleet.check_claim(request).is_some())
+                        let retry_recording = claim.is_some();
+                        let physical_attempt = claim.as_ref().filter(|claim| {
+                            claim.project_id == project_id
+                                && observation.executor_id.as_deref()
+                                    == Some(claim.executor_id.as_str())
+                                && observation
+                                    .executor_cell_id
+                                    .as_ref()
+                                    .is_some_and(|cell| !cell.is_empty())
+                                && observation.executor_lease_epoch.is_some()
+                                && (write_publisher
+                                    || claim.check_names.iter().zip(&claim.input_hashes).any(
+                                        |(suite, input)| suite == &plan.name && input == input_hash,
+                                    ))
                         });
-                        let (config_source, config_commit, config_project, config_store) =
-                            match &observation.governing_revision {
-                                ConfigRevision::InTreeCommit(sha) => {
-                                    ("in_tree", Some(sha.as_str()), None, None)
-                                }
-                                ConfigRevision::WorkspaceCommit { project_id, sha } => (
-                                    "workspace",
-                                    None,
-                                    Some(project_id.as_str()),
-                                    Some(sha.as_str()),
-                                ),
-                                ConfigRevision::InTreeCheckout => unreachable!(
-                                    "a Live checkout cannot govern a sealed observation"
-                                ),
-                            };
-                        let recording = loop {
-                            let existing = match &request_identity {
-                            Some(_) => db.query_opt(
-                                "SELECT id, number, ran_at, environment_fingerprint, executor_id, reusable FROM check_result_observations WHERE id=?1 AND project_id=?2 AND commit_sha=?3 AND check_name=?4 AND input_hash=?5 AND config_source=?6 AND defined_by_commit_sha IS ?7 AND config_project_id IS ?8 AND config_store_sha IS ?9",
-                                cairn_db::turso::params![observation.id.clone(), project_id, observation.commit_sha.as_str(), plan.name.as_str(), input_hash.as_str(), config_source, config_commit, config_project, config_store],
-                                |row| Ok(cairn_domain::RecordedCheckObservation {
-                                    id: row.text(0)?, number: u64::try_from(row.i64(1)?).unwrap_or_default(), ran_at: row.i64(2)?,
-                                    environment_fingerprint: row.text(3)?, executor_id: row.opt_text(4)?,
-                                    reusable: row.i64(5)? != 0,
-                                }),
-                            ).await.map_err(|error| crate::execution::cache::ObservationWriteError::from_store("read the stored observation", error)),
-                            None => Ok(None),
+                        let replay = if physical_attempt.is_some() {
+                            Some(ObservationReplay::Physical { write_handle })
+                        } else if claim.is_none() && request_identity.is_some() {
+                            Some(ObservationReplay::Sealed)
+                        } else {
+                            None
                         };
+                        let find_recorded = || async {
+                            match replay {
+                                Some(replay) => {
+                                    recorded_observation(db, &observation, replay).await
+                                }
+                                None => Ok(None),
+                            }
+                        };
+                        let recording = loop {
+                            let existing = find_recorded().await;
                             let identity = cairn_domain::RecordedCheckObservation {
                                 id: observation.id.clone(),
                                 number: 0,
@@ -2561,6 +2682,18 @@ where
                             let attempt = match existing {
                                 Ok(Some(existing)) => Ok(existing),
                                 Ok(None) => {
+                                    #[cfg(any(test, feature = "test-utils"))]
+                                    {
+                                        let pause = OBSERVATION_INSERT_PAUSES
+                                            .lock()
+                                            .unwrap()
+                                            .remove(&observation.id);
+                                        if let Some((reached, paused)) = pause {
+                                            if reached.send(()).is_ok() {
+                                                let _ = paused.await;
+                                            }
+                                        }
+                                    }
                                     match record_observation(db.clone(), observation.clone()) {
                                         Ok(attachment) => {
                                             warn_unattached(&observation.id, &attachment);
@@ -2576,6 +2709,13 @@ where
                                             ..identity
                                         })
                                         .map_err(crate::execution::cache::ObservationWriteError::Transient)
+                                        }
+                                        Err(error @ crate::execution::cache::ObservationWriteError::Refused(_))
+                                            if replay.is_some() =>
+                                        {
+                                            find_recorded()
+                                                .await
+                                                .and_then(|existing| existing.ok_or(error))
                                         }
                                         Err(error) => Err(error),
                                     }

@@ -882,7 +882,13 @@ async fn file_inner(
         if let Some(recording) = &mut live.item.recording_plan {
             recording.producer = live.producer.clone();
         }
-        spawn(orch, db, id.clone(), Drive::Planned(Some(Box::new(live))));
+        spawn(
+            orch,
+            db,
+            id.clone(),
+            Drive::Planned(Some(Box::new(live))),
+            true,
+        );
     }
     Ok(FiledRequest {
         uri: request_uri(&spec.project_key, accepted.number),
@@ -916,12 +922,26 @@ pub async fn launch_as_filed(
 }
 
 pub(super) async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: &CheckRequestRow) -> bool {
-    match context(db, &row.id).await {
-        Ok(Some(_)) => {
-            spawn(orch, db.clone(), row.id.clone(), Drive::Planned(None));
+    let base = payloads::context_base("check_requests");
+    let planned = db
+        .query_opt(
+            format!("SELECT json_type({base},'$.write_lane') FROM check_requests WHERE id=?1"),
+            (row.id.clone(),),
+            |row| row.opt_text(0),
+        )
+        .await;
+    match planned {
+        Ok(Some(Some(_))) => {
+            spawn(
+                orch,
+                db.clone(),
+                row.id.clone(),
+                Drive::Planned(None),
+                write_preparation(row),
+            );
             true
         }
-        Ok(None) => false,
+        Ok(_) => false,
         Err(error) => {
             log::error!("{error}; keeping {} unanswered", row.id);
             true
@@ -1006,12 +1026,23 @@ pub fn drive_passes_for_test(id: &str) -> usize {
     DRIVE_PASSES.lock().unwrap().get(id).copied().unwrap_or(0)
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub async fn drive(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: &str,
     live: Option<Box<PlannedCheckRequest>>,
+) {
+    drive_admitted(orch, db, id, live, None).await;
+}
+
+pub(super) async fn drive_admitted(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    id: &str,
+    live: Option<Box<PlannedCheckRequest>>,
+    mut preparation: Option<PreparationPermit>,
 ) {
     let mut retained: Option<String> = None;
     loop {
@@ -1023,8 +1054,14 @@ pub async fn drive(
                 .entry(id.to_string())
                 .or_default() += 1;
         }
-        match cairn_platform::stack::off_frame(|| drive_inner(orch, db.clone(), id, live.clone()))
-            .await
+        let permit = match preparation.take() {
+            Some(permit) => permit,
+            None => prepare(orch, id).await,
+        };
+        match cairn_platform::stack::off_frame(|| {
+            drive_prepared(orch, db.clone(), id, live.clone(), permit)
+        })
+        .await
         {
             Ok(()) => return,
             Err(error) => {
@@ -1056,10 +1093,22 @@ pub async fn drive_inner(
     id: &str,
     live: Option<Box<PlannedCheckRequest>>,
 ) -> Result<(), String> {
+    let permit = prepare(orch, id).await;
+    cairn_platform::stack::off_frame(|| drive_prepared(orch, db, id, live, permit)).await
+}
+
+async fn drive_prepared(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    id: &str,
+    live: Option<Box<PlannedCheckRequest>>,
+    permit: PreparationPermit,
+) -> Result<(), String> {
     let row = load_request_by_id(&db, id)
         .await?
         .ok_or("write request vanished")?;
     if row.state == "cancelled" {
+        drop(permit);
         return withdraw_cancelled_write(orch, &row).await;
     }
     let mut c = Box::new(
@@ -1080,6 +1129,7 @@ pub async fn drive_inner(
         };
     }
     if c.recorded {
+        drop(permit);
         if let Some(mut terminal) = c.terminal.clone() {
             terminal.observation_id = row.observation_id.clone();
             settle(
@@ -1155,8 +1205,14 @@ pub async fn drive_inner(
     } else if request.item.sealed_workspace_check.is_some() {
         return Err("InTree request carries a Workspace preparation seal".into());
     }
+    let claim = if c.returned.is_none() {
+        claim_for(orch, &row).await?
+    } else {
+        None
+    };
+    drop(permit);
     if c.returned.is_none() {
-        let (claim, foreign) = match claim_for(orch, &row).await? {
+        let (claim, foreign) = match claim {
             Some(claim) if !claim.check_names.contains(&row.suite) => (None, Some(claim)),
             claim => (claim, None),
         };

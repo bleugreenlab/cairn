@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use crate::execution::check_placement::CheckPlacementOverride;
 use crate::orchestrator::Orchestrator;
@@ -713,6 +713,7 @@ pub(crate) async fn file_pin_bump_request(
             db.clone(),
             accepted.id,
             Some(ManualCheckRevision::Captured(Box::new(capture))),
+            false,
         );
     }
     Ok(())
@@ -836,7 +837,13 @@ async fn file_requested(
     };
     delivery::arm_requester_wake(orch, spec.cadence, spec.requester_job_id.as_deref(), &uri).await;
     if !accepted.joined {
-        spawn_driver(orch, db, accepted.id.clone(), Some(revision));
+        spawn_driver(
+            orch,
+            db,
+            accepted.id.clone(),
+            Some(revision),
+            spec.cadence == Some("write"),
+        );
     }
     Ok(FiledRequest {
         uri,
@@ -1376,6 +1383,178 @@ async fn attach_transport(
 
 use cairn_fleet::execution_lifetime::{CancelCause, PlacementStop};
 
+const PREPARATION_SLOTS: usize = 4;
+struct PreparationWork {
+    #[cfg(any(test, feature = "test-utils"))]
+    id: String,
+    start: Box<dyn FnOnce(PreparationPermit) + Send>,
+}
+
+#[derive(Default)]
+struct PreparationQueue {
+    active: usize,
+    ordinary: VecDeque<PreparationWork>,
+    write: VecDeque<PreparationWork>,
+    #[cfg(any(test, feature = "test-utils"))]
+    probe: Option<PreparationProbeState>,
+}
+
+impl PreparationQueue {
+    fn permit(&self, gate: Arc<PreparationGate>, _work: &PreparationWork) -> PreparationPermit {
+        PreparationPermit {
+            gate,
+            #[cfg(any(test, feature = "test-utils"))]
+            pause: self.probe.as_ref().map(|probe| {
+                let _ = probe.admitted.send((_work.id.clone(), self.active));
+                probe.pause.clone()
+            }),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+struct PreparationProbeState {
+    admitted: tokio::sync::mpsc::UnboundedSender<(String, usize)>,
+    pause: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub struct PreparationProbe {
+    pub admitted: tokio::sync::mpsc::UnboundedReceiver<(String, usize)>,
+    pub pause: Arc<tokio::sync::Semaphore>,
+    gate: Arc<PreparationGate>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Drop for PreparationProbe {
+    fn drop(&mut self) {
+        self.gate.lock().unwrap().probe = None;
+        self.pause.close();
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn probe_preparation_for_test(orch: &Orchestrator) -> PreparationProbe {
+    let gate = preparation_gate(orch);
+    let (send, admitted) = tokio::sync::mpsc::unbounded_channel();
+    let pause = Arc::new(tokio::sync::Semaphore::new(0));
+    gate.lock().unwrap().probe = Some(PreparationProbeState {
+        admitted: send,
+        pause: pause.clone(),
+    });
+    PreparationProbe {
+        admitted,
+        pause,
+        gate,
+    }
+}
+
+type PreparationGate = Mutex<PreparationQueue>;
+static PREPARATION: LazyLock<Mutex<HashMap<usize, Weak<PreparationGate>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn preparation_gate(orch: &Orchestrator) -> Arc<PreparationGate> {
+    let key = Arc::as_ptr(&orch.db.local) as usize;
+    let mut gates = PREPARATION.lock().unwrap();
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    let gate = Arc::new(PreparationGate::default());
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+pub(super) struct PreparationPermit {
+    gate: Arc<PreparationGate>,
+    #[cfg(any(test, feature = "test-utils"))]
+    pause: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl PreparationPermit {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(super) async fn pause_for_test(&self) {
+        if let Some(pause) = &self.pause {
+            if let Ok(open) = pause.acquire().await {
+                open.forget();
+            }
+        }
+    }
+}
+
+impl Drop for PreparationPermit {
+    fn drop(&mut self) {
+        let gate = self.gate.clone();
+        {
+            let mut queue = gate.lock().unwrap();
+            if queue.ordinary.is_empty() && queue.write.is_empty() {
+                queue.active -= 1;
+                return;
+            }
+        }
+        // WHY: Invalidated drivers can return the slot immediately. Dispatch across a task
+        // boundary so returning consecutive cancelled slots cannot recurse through the backlog.
+        cairn_common::task::spawn(async move {
+            let (next, permit) = {
+                let mut queue = gate.lock().unwrap();
+                let Some(next) = queue
+                    .ordinary
+                    .pop_front()
+                    .or_else(|| queue.write.pop_front())
+                else {
+                    queue.active -= 1;
+                    return;
+                };
+                let permit = queue.permit(gate.clone(), &next);
+                (next, permit)
+            };
+            (next.start)(permit);
+        });
+    }
+}
+
+pub(super) fn queue_preparation(
+    orch: &Orchestrator,
+    _id: &str,
+    write: bool,
+    start: impl FnOnce(PreparationPermit) + Send + 'static,
+) {
+    let gate = preparation_gate(orch);
+    let work = PreparationWork {
+        #[cfg(any(test, feature = "test-utils"))]
+        id: _id.to_string(),
+        start: Box::new(start),
+    };
+    let permit = {
+        let mut queue = gate.lock().unwrap();
+        if queue.active == PREPARATION_SLOTS {
+            if write {
+                &mut queue.write
+            } else {
+                &mut queue.ordinary
+            }
+            .push_back(work);
+            return;
+        }
+        queue.active += 1;
+        queue.permit(gate.clone(), &work)
+    };
+    (work.start)(permit);
+}
+
+pub(super) async fn prepare(orch: &Orchestrator, id: &str) -> PreparationPermit {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    queue_preparation(orch, id, true, move |permit| {
+        let _ = send.send(permit);
+    });
+    receive.await.expect("preparation queue retains the sender")
+}
+
+static PENDING_DRIVERS: LazyLock<Mutex<HashMap<String, Arc<PlacementStop>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 #[doc(hidden)]
 pub struct RequestDriver {
     #[cfg(any(test, feature = "test-utils"))]
@@ -1385,11 +1564,14 @@ pub struct RequestDriver {
 
 #[doc(hidden)]
 pub fn request_placement_stop(id: &str) -> Option<Arc<PlacementStop>> {
-    DRIVERS
-        .lock()
-        .unwrap()
-        .get(id)
-        .map(|driver| driver.stop.clone())
+    let pending = PENDING_DRIVERS.lock().unwrap();
+    pending.get(id).cloned().or_else(|| {
+        DRIVERS
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|driver| driver.stop.clone())
+    })
 }
 
 #[doc(hidden)]
@@ -1405,12 +1587,15 @@ pub fn subscribe_settlements() -> tokio::sync::watch::Receiver<u64> {
 
 #[doc(hidden)]
 pub fn driving(id: &str) -> bool {
-    DRIVERS.lock().unwrap().contains_key(id)
+    let pending = PENDING_DRIVERS.lock().unwrap();
+    pending.contains_key(id) || DRIVERS.lock().unwrap().contains_key(id)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn forget_driver_for_test(id: &str) {
+    let mut pending = PENDING_DRIVERS.lock().unwrap();
+    pending.remove(id);
     if let Some(driver) = DRIVERS.lock().unwrap().remove(id) {
         driver.abort.abort();
     }
@@ -1436,28 +1621,74 @@ fn spawn_driver(
     db: Arc<LocalDb>,
     id: String,
     revision: Option<ManualCheckRevision>,
+    write: bool,
 ) {
-    spawn(orch, db, id, Drive::Fresh(revision));
+    spawn(orch, db, id, Drive::Fresh(revision), write);
 }
 
-fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive) {
-    let mut drivers = DRIVERS.lock().unwrap();
-    if drivers.contains_key(&id) {
+fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive, write: bool) {
+    let stop = Arc::new(PlacementStop::default());
+    {
+        let mut pending = PENDING_DRIVERS.lock().unwrap();
+        if pending.contains_key(&id) || DRIVERS.lock().unwrap().contains_key(&id) {
+            return;
+        }
+        pending.insert(id.clone(), stop.clone());
+    }
+    if matches!(drive, Drive::Adopt(..)) {
+        launch_driver(orch, db, id, drive, stop, None);
         return;
     }
+    let task_orch = orch.clone();
+    queue_preparation(orch, &id.clone(), write, move |permit| {
+        launch_driver(&task_orch, db, id, drive, stop, Some(permit));
+    });
+}
+
+fn launch_driver(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    id: String,
+    drive: Drive,
+    stop: Arc<PlacementStop>,
+    preparation: Option<PreparationPermit>,
+) {
+    let mut pending = PENDING_DRIVERS.lock().unwrap();
+    if !pending
+        .get(&id)
+        .is_some_and(|queued| Arc::ptr_eq(queued, &stop))
+    {
+        return;
+    }
+    pending.remove(&id);
+    let mut drivers = DRIVERS.lock().unwrap();
     let (start, started) = tokio::sync::oneshot::channel::<()>();
-    let stop = Arc::new(PlacementStop::default());
     let driver_stop = stop.clone();
     let task_orch = orch.clone();
     let task_id = id.clone();
     let _task = cairn_common::task::spawn(async move {
         let _ = started.await;
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(permit) = &preparation {
+            permit.pause_for_test().await;
+        }
         match drive {
             Drive::Planned(live) => {
-                off_frame(|| planned::drive(&task_orch, db, &task_id, live)).await
+                off_frame(|| planned::drive_admitted(&task_orch, db, &task_id, live, preparation))
+                    .await
             }
             Drive::Fresh(revision) => {
-                off_frame(|| drive_fresh(&task_orch, db, &task_id, revision, &driver_stop)).await
+                off_frame(|| {
+                    drive_fresh_admitted(
+                        &task_orch,
+                        db,
+                        &task_id,
+                        revision,
+                        &driver_stop,
+                        preparation,
+                    )
+                })
+                .await
             }
             Drive::Adopt(claim, item_index) => {
                 off_frame(|| drive_adopted(&task_orch, db, &task_id, *claim, item_index)).await
@@ -1474,6 +1705,7 @@ fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive) {
         },
     );
     drop(drivers);
+    drop(pending);
     let _ = start.send(());
 }
 
@@ -1609,13 +1841,25 @@ async fn leave_running(
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
-pub async fn drive_fresh(
+pub fn drive_fresh<'a>(
+    orch: &'a Orchestrator,
+    db: Arc<LocalDb>,
+    id: &'a str,
+    revision: Option<ManualCheckRevision>,
+    stop: &'a PlacementStop,
+) -> impl std::future::Future<Output = ()> + 'a {
+    drive_fresh_admitted(orch, db, id, revision, stop, None)
+}
+
+async fn drive_fresh_admitted(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: &str,
     revision: Option<ManualCheckRevision>,
     stop: &PlacementStop,
+    preparation: Option<PreparationPermit>,
 ) {
     let Some(row) = load_for_drive(&db, id).await else {
         return;
@@ -1655,6 +1899,9 @@ pub async fn drive_fresh(
         .await;
         return;
     };
+    if stop.is_stopped() {
+        return;
+    }
     let redrive = revision.is_none();
     let revision = match revision {
         Some(revision) => revision,
@@ -1681,41 +1928,36 @@ pub async fn drive_fresh(
         id.to_string(),
         (row.cadence.as_deref() == Some(PIN_BUMP_CADENCE)).then(|| job_id.clone()),
     );
-    let result = off_frame(|| async {
-        let execution = off_frame(|| {
-            super::run_manual_configured_check_with_progress(
-                orch,
-                &job_id,
-                super::ManualCheckRequest {
-                    check_name: &row.suite,
-                    revision,
-                    placement: row.placement(),
-                    retry: row.retry,
-                    selection: row.selection,
-                    check_request: Some(super::ManualCheckRequestRow {
-                        id,
-                        number: row.number,
-                    }),
-                    seat,
-                },
-                progress,
-            )
-        });
-        // WHY: A progress update can expose the fleet ID before submission. Dropping execution
-        // prevents a late submission and releases any fleet subscription already acquired.
-        stop.until(execution).await
+    let result = off_frame(|| {
+        super::manual::drive_manual_configured_check(
+            orch,
+            &job_id,
+            super::ManualCheckRequest {
+                check_name: &row.suite,
+                revision,
+                placement: row.placement(),
+                retry: row.retry,
+                selection: row.selection,
+                check_request: Some(super::ManualCheckRequestRow {
+                    id,
+                    number: row.number,
+                }),
+                seat,
+            },
+            progress,
+            preparation.map(|permit| (permit, stop)),
+        )
     })
     .await;
-    let Some(result) = result else {
+    if matches!(&result, Err(ManualCheckError::RequestClosed)) {
         writer.abort();
         return;
-    };
+    }
     let _ = writer.await;
     let answer = match result {
         Ok(result) => CheckRequestAnswer::Complete {
             result: Box::new(result),
         },
-        Err(ManualCheckError::RequestClosed) => return,
         Err(error) => answer_from_error(error),
     };
     off_frame(|| conclude(orch, &db, id, row, answer)).await;
@@ -2505,13 +2747,14 @@ pub async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: &str) {
 #[doc(hidden)]
 pub async fn rearm_at_boot(orch: &Orchestrator) {
     orch.fleet.await_restart_adoptions_loaded().await;
-    for db in orch.db.all_dbs().await {
+    let dbs = orch.db.all_dbs().await;
+    let mut pending = Vec::new();
+    for db in &dbs {
         let rows = match db
             .query_all(
                 format!(
                     "SELECT {ROW_COLUMNS} FROM check_requests
-                      WHERE state IN {OPEN_STATES} AND COALESCE(driven_by,?1)=?1
-                      ORDER BY accepted_at_ms"
+                      WHERE state IN {OPEN_STATES} AND COALESCE(driven_by,?1)=?1"
                 ),
                 (this_runner(),),
                 CheckRequestRow::from_row,
@@ -2524,9 +2767,19 @@ pub async fn rearm_at_boot(orch: &Orchestrator) {
                 continue;
             }
         };
-        for row in rows {
-            rearm(orch, &db, row).await;
-        }
+        pending.extend(rows.into_iter().map(|row| (db, row)));
+    }
+    pending.sort_unstable_by(|(_, a), (_, b)| {
+        (write_preparation(a), a.accepted_at_ms, &a.id).cmp(&(
+            write_preparation(b),
+            b.accepted_at_ms,
+            &b.id,
+        ))
+    });
+    for (db, row) in pending {
+        rearm(orch, db, row).await;
+    }
+    for db in dbs {
         planned::rearm_deliveries(orch, &db).await;
     }
     withdraw_settled_request_adopters(orch).await;
@@ -2587,6 +2840,10 @@ async fn withdraw_settled_request_adopters(orch: &Orchestrator) {
         )
         .await;
     }
+}
+
+fn write_preparation(row: &CheckRequestRow) -> bool {
+    row.cadence.as_deref() == Some("write") || row.consumer == "write"
 }
 
 #[doc(hidden)]
@@ -2755,6 +3012,7 @@ pub async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow)
                 db.clone(),
                 row.id.clone(),
                 Drive::Adopt(Box::new(claim), item_index),
+                false,
             );
         }
         Some((claim, _)) if claim.state == "lost" => {
@@ -2787,7 +3045,13 @@ pub async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow)
                 row.consumer
             );
         }
-        _ => spawn_driver(orch, db.clone(), row.id.clone(), None),
+        _ => spawn_driver(
+            orch,
+            db.clone(),
+            row.id.clone(),
+            None,
+            write_preparation(&row),
+        ),
     }
 }
 

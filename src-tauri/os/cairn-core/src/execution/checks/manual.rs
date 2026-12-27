@@ -1645,14 +1645,18 @@ pub async fn run_manual_configured_check_with_progress(
     request: ManualCheckRequest<'_>,
     progress: ManualCheckProgress,
 ) -> Result<ManualConfiguredCheckResult, ManualCheckError> {
-    off_frame(|| drive_manual_configured_check(orch, job_id, request, progress)).await
+    off_frame(|| drive_manual_configured_check(orch, job_id, request, progress, None)).await
 }
 
-async fn drive_manual_configured_check(
+pub(super) async fn drive_manual_configured_check(
     orch: &Orchestrator,
     job_id: &str,
     request: ManualCheckRequest<'_>,
     progress: ManualCheckProgress,
+    preparation: Option<(
+        super::requests::PreparationPermit,
+        &cairn_fleet::execution_lifetime::PlacementStop,
+    )>,
 ) -> Result<ManualConfiguredCheckResult, ManualCheckError> {
     let ManualCheckRequest {
         check_name,
@@ -1702,7 +1706,7 @@ async fn drive_manual_configured_check(
         return Ok(request_pin_refused_result(check_name, *contract, refusal));
     }
     off_frame(|| {
-        execute_check_contract(
+        execute_prepared_check_contract(
             orch,
             db,
             *contract,
@@ -1723,10 +1727,10 @@ async fn drive_manual_configured_check(
             },
             retry,
             progress,
+            preparation,
         )
     })
     .await
-    .map_err(Into::into)
 }
 
 fn request_pin_refusal(
@@ -2196,18 +2200,38 @@ pub async fn execute_check_contract(
     retry: bool,
     progress: ManualCheckProgress,
 ) -> Result<ManualConfiguredCheckResult, String> {
+    execute_prepared_check_contract(orch, db, contract, producer, retry, progress, None)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn execute_prepared_check_contract(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    contract: CheckContractSnapshot,
+    producer: CheckRunProducer,
+    retry: bool,
+    progress: ManualCheckProgress,
+    preparation: Option<(
+        super::requests::PreparationPermit,
+        &cairn_fleet::execution_lifetime::PlacementStop,
+    )>,
+) -> Result<ManualConfiguredCheckResult, ManualCheckError> {
     if let Some(adopt) = &producer.adopt {
+        drop(preparation);
         let claim = orch
             .fleet
             .check_claim(&(adopt.request_id.clone(), adopt.attempt_id.clone()))
-            .ok_or("the adopted physical grant has no open durable claim")?;
+            .ok_or_else(|| "the adopted physical grant has no open durable claim".to_string())?;
         if claim.executor_id != adopt.executor_id
             || claim.check_names.len() != adopt.item_count
             || claim.check_names.get(adopt.item_index) != Some(&contract.plan.name)
             || claim.input_hashes.get(adopt.item_index) != Some(&contract.context.input_hash)
         {
             return Err(
-                "the rebuilt check contract does not match its adopted physical item".into(),
+                "the rebuilt check contract does not match its adopted physical item"
+                    .to_string()
+                    .into(),
             );
         }
         let mut result = execute_adopted_check_item(orch, db, &claim, adopt.item_index).await?;
@@ -2265,116 +2289,132 @@ pub async fn execute_check_contract(
     let submission_tool = tool_use_id.clone();
     let attempts = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
     let submitted_attempts = attempts.clone();
-    let outcomes = run_planned_checks_with_board(
-        db.clone(),
-        &project_id,
-        CheckRunCommit {
-            evaluated: &commit_sha,
-            governing_revision: &contract.governing_revision,
-        },
-        &context.tree_hash,
-        &job_id,
-        &keyed,
-        &sealed_coordinates,
-        &infra_scopes,
-        &tool_use_id,
-        &producer_identity,
-        CheckExecMode::Shared,
-        Some(orch),
-        Some(status_board.clone()),
-        &[],
-        retry,
-        move |_index, command, stream_id| {
-            let orch = submission_orch.clone();
-            let submission = submission.clone();
-            let tool_use_id = submission_tool.clone();
-            let snapshot_command = snapshot_command.clone();
-            let status_board = status_board.clone();
-            let attempts = submitted_attempts.clone();
-            async move {
-                require_snapshot_command(&snapshot_command, &command)?;
-                let mut batch_outcome = super::planning::submit_admitted_check_batch(
-                    &orch,
-                    submission.request(command, stream_id, Some(status_board)),
-                )
-                .await?;
-                if let Some(request) = &batch_outcome.request {
-                    attempts
-                        .lock()
-                        .unwrap()
-                        .push((request.request_id.clone(), request.attempt_id.clone()));
-                }
-                batch_outcome.results.remove(&0).ok_or_else(|| {
-                    CheckExecutionFailure::substrate(
-                        SubstrateFailureShape::Result,
-                        format!("missing manual batch outcome for {tool_use_id}"),
+    // WHY: Finish in-flight repository preparation before releasing its slot, even if the
+    // request was cancelled. The placement stop still prevents any late fleet submission.
+    let stop = preparation.map(|(permit, stop)| {
+        drop(permit);
+        stop
+    });
+    let execution = async {
+        let outcomes = run_planned_checks_with_board(
+            db.clone(),
+            &project_id,
+            CheckRunCommit {
+                evaluated: &commit_sha,
+                governing_revision: &contract.governing_revision,
+            },
+            &context.tree_hash,
+            &job_id,
+            &keyed,
+            &sealed_coordinates,
+            &infra_scopes,
+            &tool_use_id,
+            &producer_identity,
+            CheckExecMode::Shared,
+            Some(orch),
+            Some(status_board.clone()),
+            &[],
+            retry,
+            move |_index, command, stream_id| {
+                let orch = submission_orch.clone();
+                let submission = submission.clone();
+                let tool_use_id = submission_tool.clone();
+                let snapshot_command = snapshot_command.clone();
+                let status_board = status_board.clone();
+                let attempts = submitted_attempts.clone();
+                async move {
+                    require_snapshot_command(&snapshot_command, &command)?;
+                    let mut batch_outcome = super::planning::submit_admitted_check_batch(
+                        &orch,
+                        submission.request(command, stream_id, Some(status_board)),
                     )
-                })?
-            }
-        },
-        move |_| {},
-    )
-    .await;
-    let outcome = outcomes.into_iter().next().ok_or_else(|| {
-        format!("Cairn lost the result of {check_name}. Run the same command again.")
-    })?;
-    let attempts = attempts.lock().unwrap().clone();
-    for identity in attempts {
-        if let Some(claim) = orch.fleet.check_claim(&identity) {
-            if let Some(recorded) = &outcome.recorded {
-                orch.fleet
-                    .record_check_claim_observation(&identity, check_name, &recorded.id)
                     .await?;
-            } else if outcome.left_running.is_none()
-                && orch.fleet.adoption_owner(&identity).is_some()
-            {
-                let evidence = outcome
-                    .not_recorded
-                    .as_deref()
-                    .unwrap_or("the check recorder returned no durable observation");
-                cairn_core_base::storage::check_lane_adoptions::transition(
-                    &orch.db.local,
-                    &identity.0,
-                    &identity.1,
-                    "lost",
-                    Some(evidence),
-                    None,
-                    None,
-                )
-                .await
-                .map_err(|error| format!("could not record lost check claim: {error}"))?;
-                orch.fleet
-                    .cancel_adopted(&identity.0, &identity.1, &claim.executor_id);
+                    if let Some(request) = &batch_outcome.request {
+                        attempts
+                            .lock()
+                            .unwrap()
+                            .push((request.request_id.clone(), request.attempt_id.clone()));
+                    }
+                    batch_outcome.results.remove(&0).ok_or_else(|| {
+                        CheckExecutionFailure::substrate(
+                            SubstrateFailureShape::Result,
+                            format!("missing manual batch outcome for {tool_use_id}"),
+                        )
+                    })?
+                }
+            },
+            move |_| {},
+        )
+        .await;
+        let outcome = outcomes.into_iter().next().ok_or_else(|| {
+            format!("Cairn lost the result of {check_name}. Run the same command again.")
+        })?;
+        let attempts = attempts.lock().unwrap().clone();
+        for identity in attempts {
+            if let Some(claim) = orch.fleet.check_claim(&identity) {
+                if let Some(recorded) = &outcome.recorded {
+                    orch.fleet
+                        .record_check_claim_observation(&identity, check_name, &recorded.id)
+                        .await?;
+                } else if outcome.left_running.is_none()
+                    && orch.fleet.adoption_owner(&identity).is_some()
+                {
+                    let evidence = outcome
+                        .not_recorded
+                        .as_deref()
+                        .unwrap_or("the check recorder returned no durable observation");
+                    cairn_core_base::storage::check_lane_adoptions::transition(
+                        &orch.db.local,
+                        &identity.0,
+                        &identity.1,
+                        "lost",
+                        Some(evidence),
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_err(|error| format!("could not record lost check claim: {error}"))?;
+                    orch.fleet
+                        .cancel_adopted(&identity.0, &identity.1, &claim.executor_id);
+                }
             }
         }
+        let selection = related
+            .as_ref()
+            .map(|related| related.label(outcome.parsed.as_ref()));
+        let mut result = manual_configured_check_result(
+            check_name,
+            &context.project_key,
+            commit_sha,
+            context.tree_hash,
+            context.input_hash,
+            Some(plan.command.as_str()),
+            outcome,
+        );
+        result.selection = selection;
+        let machine = result.observation_id.as_deref().and_then(|id| {
+            crate::execution::cache::get_check_observation_machine(db.clone(), &project_id, id)
+                .ok()
+                .flatten()
+        });
+        let instruments = keyed[0]
+            .0
+            .verdict_runtime
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        enrich_manual_check_result(orch, &mut result, machine, &placement, &instruments);
+        result.capture = capture;
+        Ok::<_, String>(result)
+    };
+    match stop {
+        Some(stop) => stop
+            .until(execution)
+            .await
+            .ok_or(ManualCheckError::RequestClosed)?,
+        None => execution.await,
     }
-    let selection = related
-        .as_ref()
-        .map(|related| related.label(outcome.parsed.as_ref()));
-    let mut result = manual_configured_check_result(
-        check_name,
-        &context.project_key,
-        commit_sha,
-        context.tree_hash,
-        context.input_hash,
-        Some(plan.command.as_str()),
-        outcome,
-    );
-    result.selection = selection;
-    let machine = result.observation_id.as_deref().and_then(|id| {
-        crate::execution::cache::get_check_observation_machine(db.clone(), &project_id, id)
-            .ok()
-            .flatten()
-    });
-    let instruments = keyed[0]
-        .0
-        .verdict_runtime
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect::<Vec<_>>();
-    enrich_manual_check_result(orch, &mut result, machine, &placement, &instruments);
-    result.capture = capture;
-    Ok(result)
+    .map_err(Into::into)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
