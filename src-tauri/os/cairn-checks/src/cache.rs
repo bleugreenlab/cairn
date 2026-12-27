@@ -8995,7 +8995,7 @@ pub async fn head_verdicts_conn(
         };
         if crate::lint_baseline::subtracts_base_findings(name)
             || by_name.get(name).is_some_and(|lane| {
-                entry_existence(&lane.row).answers_the_lane()
+                (lane.row.passed && entry_existence(&lane.row).answers_the_lane())
                     || lane.row.failure_kind.as_deref()
                         == Some(CheckFailureKind::UnknownExecutorName.as_str())
             })
@@ -9018,19 +9018,16 @@ pub async fn head_verdicts_conn(
         if !answers_a_scoped_lane(&reused.entry) {
             continue;
         }
-        let newer_attempt = by_name
-            .remove(name)
-            .map(|lane| lane.row)
-            .filter(|attempt| attempt.ran_at > reused.entry.ran_at);
-        by_name.insert(
-            name.clone(),
-            LaneRow {
-                row: reused.entry,
-                newer_attempt,
-                held: None,
-                earlier_build: None,
-            },
-        );
+        let own = by_name.remove(name);
+        let earlier_build = own.as_ref().and_then(|lane| lane.earlier_build.clone());
+        let candidates = own
+            .into_iter()
+            .flat_map(|lane| std::iter::once(lane.row).chain(lane.newer_attempt))
+            .chain(std::iter::once(reused.entry));
+        if let Some(mut lane) = select_lane_row(candidates) {
+            lane.earlier_build = earlier_build.filter(|_| lane.row.input_hash != *input_hash);
+            by_name.insert(name.clone(), lane);
+        }
     }
     let mut rows: Vec<LaneRow> = by_name.into_values().collect();
     for lane in &mut rows {

@@ -1481,21 +1481,18 @@ async fn only_a_complete_full_selection_green_answers_a_scoped_lane() {
         whole_suite_observation("full-green", "ih-full", true, FULL_GREEN),
     )
     .unwrap();
-    let mut own = whole_suite_observation(
-        "lane-red",
-        "ih-scoped",
-        false,
-        &FULL_GREEN
-            .replace("full", "filtered")
-            .replace(r#""passed":3,"failed":0"#, r#""passed":2,"failed":1"#),
-    );
-    own.ran_at = 50;
-    record_fresh_check_observation(db.clone(), own).unwrap();
-    assert_eq!(
-        shown(db),
-        vec![("ih-scoped".to_string(), false)],
-        "the lane's own answer stands over a newer whole-suite green"
-    );
+    let scoped_failure = FULL_GREEN
+        .replace("full", "filtered")
+        .replace(r#""passed":3,"failed":0"#, r#""passed":2,"failed":1"#);
+    for (id, ran_at, input, passed) in [
+        ("older-lane-red", 50, "ih-full", true),
+        ("newer-lane-red", 200, "ih-scoped", false),
+    ] {
+        let mut own = whole_suite_observation(id, "ih-scoped", false, &scoped_failure);
+        own.ran_at = ran_at;
+        record_fresh_check_observation(db.clone(), own).unwrap();
+        assert_eq!(shown(db.clone()), vec![(input.to_string(), passed)]);
+    }
 }
 
 #[test]

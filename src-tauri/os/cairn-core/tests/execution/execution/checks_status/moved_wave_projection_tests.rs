@@ -1018,6 +1018,19 @@ async fn a_carried_heads_whole_suite_green_answers_its_scoped_lane() {
     }
     assert_eq!(snapshot["unverified"], serde_json::json!(["tests-a"]));
 
+    f.complete = false;
+    f.results_json = r#"{"parser":"vitest","complete":false,"selection":"full","passed":2,"failed":1,"skipped":0,"failures":[]}"#.into();
+    f.observe_at_cadence(&lane, false, "incomplete-lane-red", "review");
+    let (at_head, settled, _) = read(&f, &head, "test-incomplete-lane-red").await;
+    for state in [at_head, settled] {
+        assert_eq!(
+            state,
+            Some((NodeCheckState::Failed, Some("incomplete-lane-red".into())))
+        );
+    }
+
+    f.complete = true;
+    f.ran_at = 200;
     f.results_json = r#"{"parser":"vitest","complete":true,"selection":"full","passed":3,"failed":0,"skipped":0,"failures":[]}"#.into();
     f.observe_at_cadence(&whole_suite, true, "request-full", "manual");
     let (at_head, settled, snapshot) = read(&f, &head, "test-full-green").await;
@@ -1037,13 +1050,29 @@ async fn a_carried_heads_whole_suite_green_answers_its_scoped_lane() {
         .is_none_or(serde_json::Value::is_null));
 
     f.results_json = r#"{"parser":"vitest","complete":true,"selection":"filtered","passed":2,"failed":1,"skipped":0,"failures":[]}"#.into();
-    f.observe_at_cadence(&lane, false, "lane-red", "review");
-    let (at_head, _, _) = read(&f, &head, "test-own-red").await;
-    assert_eq!(
-        at_head,
-        Some((NodeCheckState::Failed, Some("lane-red".into()))),
-        "the lane's own answer is never displaced by the whole suite's"
-    );
+    for (ran_at, id) in [(200, "tied-lane-red"), (300, "newer-lane-red")] {
+        f.ran_at = ran_at;
+        f.observe_at_cadence(&lane, false, id, "review");
+        let (at_head, settled, _) = read(&f, &head, "test-own-red").await;
+        for state in [at_head, settled] {
+            assert_eq!(state, Some((NodeCheckState::Failed, Some(id.into()))));
+        }
+    }
+
+    f.ran_at = 400;
+    f.results_json = r#"{"parser":"vitest","complete":true,"selection":"filtered","passed":2,"failed":0,"skipped":0,"failures":[]}"#.into();
+    f.observe_at_cadence(&lane, true, "scoped-green", "review");
+    f.ran_at = 500;
+    f.results_json = r#"{"parser":"vitest","complete":true,"selection":"full","passed":3,"failed":0,"skipped":0,"failures":[]}"#.into();
+    f.observe_at_cadence(&whole_suite, true, "newer-full-green", "manual");
+
+    let (at_head, settled, _) = read(&f, &head, "test-own-green").await;
+    for state in [at_head, settled] {
+        assert_eq!(
+            state,
+            Some((NodeCheckState::Passed, Some("scoped-green".into())))
+        );
+    }
 }
 
 #[tokio::test]

@@ -56,6 +56,10 @@ pub struct Fixture {
     pub name: String,
     #[doc(hidden)]
     pub results_json: String,
+    #[doc(hidden)]
+    pub ran_at: i64,
+    #[doc(hidden)]
+    pub complete: bool,
 }
 
 impl Fixture {
@@ -96,6 +100,8 @@ impl Fixture {
             observation_platform: crate::execution::check_identity::gating_platform().into(),
             name: name.into(),
             results_json: r#"{"parser":"tsc","complete":true,"passed":0,"failed":0,"skipped":0,"failures":[]}"#.into(),
+            ran_at: 100,
+            complete: true,
         }
     }
     #[doc(hidden)]
@@ -193,13 +199,13 @@ impl Fixture {
                 exit_code: if passed { 0 } else { 1 },
                 verdict: if passed { "passed" } else { "failed" }.into(),
                 failure_kind: None,
-                complete: true,
-                reusable: true,
+                complete: self.complete,
+                reusable: self.complete,
                 non_reusable_reason: None,
                 parser_version: crate::execution::check_identity::CHECK_PARSER_VERSION as i64,
                 result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
                     as i64,
-                ran_at: 100,
+                ran_at: self.ran_at,
                 duration_ms: 10,
                 job_id: Some("job-a".into()),
                 run_id: None,
