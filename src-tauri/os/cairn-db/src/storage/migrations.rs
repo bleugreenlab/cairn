@@ -4902,11 +4902,17 @@ mod tests {
         let db = LocalDb::open_unsynced_for_test(temp.path().join("kill-cause.db"))
             .await
             .unwrap();
+        let name = "memory_kill_cause";
         let previous = TURSO_MIGRATIONS
             .iter()
+            .take_while(|migration| migration.name() != name)
             .copied()
-            .filter(|migration| migration.name() != "memory_kill_cause")
             .collect::<Vec<_>>();
+        let target = TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == name)
+            .copied()
+            .expect("memory_kill_cause is in the private lineage");
         MigrationRunner::new(previous).run(&db).await.unwrap();
         db.execute_script(
             "INSERT INTO command_resource_profiles
@@ -4922,8 +4928,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let runner = MigrationRunner::new(TURSO_MIGRATIONS.to_vec());
-        let applied = runner.run(&db).await.unwrap();
+        let applied = MigrationRunner::new(vec![target]).run(&db).await.unwrap();
         assert_eq!(applied.len(), 1, "{applied:?}");
         assert_eq!(
             query_i64(&db, "SELECT COUNT(*) FROM command_resource_profiles WHERE oom_alone_machine_bytes IS NOT NULL").await.unwrap(),
@@ -4969,6 +4974,8 @@ mod tests {
                 .unwrap(),
             0
         );
+        let runner = MigrationRunner::new(TURSO_MIGRATIONS.to_vec());
+        runner.run(&db).await.unwrap();
         assert!(runner.run(&db).await.unwrap().is_empty());
     }
 
