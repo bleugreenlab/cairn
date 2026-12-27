@@ -7046,6 +7046,12 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/11246 does not move the number. The executor's node report refresh is
+/// split into a Linux function and a pass-through for other platforms, so that
+/// neither build warns of an unused `mut`. Each platform advertises exactly
+/// what it did before; no frame, field or variant changes, and a runner talking
+/// to an older executor gets nothing wrong.
+///
 /// cairn/9448 does not move the number. The runner times out an unanswered
 /// offer after its own short bound rather than the link-freshness bound,
 /// judges a link's liveness by the executor's heartbeats rather than by any
