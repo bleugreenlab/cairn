@@ -64,6 +64,8 @@ pub struct Challenge {
     pub key_id: String,
     pub client_data_hash: [u8; 32],
     pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<crate::remote_approval::Shown>,
 }
 
 impl Challenge {

@@ -1506,6 +1506,23 @@ struct AppearanceSnapshotWire {
 }
 
 impl AppearanceSnapshot {
+    pub fn carries_operator_verification(&self) -> bool {
+        let evidence = &self.evidence;
+        match evidence.transport {
+            AppearanceTransport::AuthenticatedDesktop => true,
+            AppearanceTransport::RemoteClient => {
+                matches!(evidence.address, Address::Device { .. })
+                    && evidence.verification.status() == VerificationStatus::Verified
+                    && evidence
+                        .verification
+                        .method()
+                        .properties()
+                        .is_some_and(|method| method.per_act && method.runner_verifies_signature)
+            }
+            _ => false,
+        }
+    }
+
     pub fn new(
         principal: PrincipalRef,
         evidence: AppearanceEvidence,

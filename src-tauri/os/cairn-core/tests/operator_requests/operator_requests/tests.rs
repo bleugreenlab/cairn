@@ -7040,11 +7040,16 @@ mod secret_slot_supply {
             }
         };
 
-        let challenge =
-            secret_slot::prepare_supply_with_key(&orch, &input(None), &scope, Signer::SecurityKey)
-                .await
-                .map(fido)
-                .unwrap();
+        let challenge = secret_slot::prepare_supply_with_key(
+            &orch,
+            &input(None),
+            &scope,
+            &template,
+            Signer::SecurityKey,
+        )
+        .await
+        .map(fido)
+        .unwrap();
         let mut forged = challenge.clone();
         forged.client_data_hash = Sha256::digest(b"").into();
         let refused = secret_slot::supply(
@@ -7070,11 +7075,16 @@ mod secret_slot_supply {
             }))
             .await
             .unwrap();
-        let challenge =
-            secret_slot::prepare_supply_with_key(&orch, &input(None), &scope, Signer::SecurityKey)
-                .await
-                .map(fido)
-                .unwrap();
+        let challenge = secret_slot::prepare_supply_with_key(
+            &orch,
+            &input(None),
+            &scope,
+            &template,
+            Signer::SecurityKey,
+        )
+        .await
+        .map(fido)
+        .unwrap();
         let lost = authenticator.tap(&challenge, 3);
         let failed =
             secret_slot::supply(&orch, input(keyed(lost.clone())), &principal, &template).await;
@@ -7105,11 +7115,16 @@ mod secret_slot_supply {
         let claim = claims::get(&orch.db.local, &scope, &id).await.unwrap();
         assert_eq!(claim.unwrap().outcome, ClaimOutcome::Claimed);
 
-        let challenge =
-            secret_slot::prepare_supply_with_key(&orch, &input(None), &scope, Signer::SecurityKey)
-                .await
-                .map(fido)
-                .unwrap();
+        let challenge = secret_slot::prepare_supply_with_key(
+            &orch,
+            &input(None),
+            &scope,
+            &template,
+            Signer::SecurityKey,
+        )
+        .await
+        .map(fido)
+        .unwrap();
         let presented = authenticator.tap(&challenge, 5);
         let done = accepted(
             secret_slot::supply(
@@ -11370,6 +11385,127 @@ mod security_key_acceptance {
         );
         assert!(submit_proof(&orch, &card, &presented).await.is_err());
         assert_eq!(proof_attempts(&orch).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_enrolled_devices_signature_accepts_the_card_whose_text_it_was_shown() {
+        const DEVICE: &str = "approving-mac";
+        let orch = fixture().await;
+        let (card, _consumer) = filed_card(&orch).await;
+        let (_, owner) = device_owner(chrono::Utc::now().timestamp_millis());
+        let mac = TestMacKey::new(6);
+        mac.enroll(&orch.db.local, &scope(&orch), &owner).await;
+        let (principal, _) = desktop();
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO executor_enrollments
+                 (device_kind, enrolled_endpoint_id, device_id, runner_device_id, credential_hash,
+                  enrolled_at, updated_at, expires_at, enrolling_principal, remote_display_name,
+                  remote_public_key, remote_asserted_key_backing, credential_generation)
+                 VALUES ('remote_client', ?1, ?1, ?2, 'hash', 1, 1, ?3, ?4, 'Laptop', x'04',
+                         'os_backed', 1)",
+                cairn_db::turso::params![
+                    DEVICE,
+                    orch.anon_device_manager.device_id(),
+                    chrono::Utc::now().timestamp() + 300,
+                    serde_json::to_string(&principal).unwrap()
+                ],
+            )
+            .await
+            .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::RemoteClient,
+            Address::Device {
+                enrollment_id: DEVICE.into(),
+            },
+            VerificationRecord::enrolled_device_credential(
+                DEVICE.into(),
+                "1".into(),
+                CredentialRef::new(format!("remote-client:{DEVICE}")).unwrap(),
+                cairn_common::identity::KeyBackingEvidence::new(
+                    cairn_common::identity::KeyBacking::OsBacked,
+                    cairn_common::identity::KeyBacking::OsBacked,
+                ),
+                1,
+            )
+            .unwrap(),
+            1,
+            None,
+        )
+        .unwrap();
+        let template = AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap();
+        let version = card.facts.as_ref().unwrap().version;
+        assert!(accept(
+            &orch,
+            &card.id,
+            card.revision,
+            version,
+            &principal,
+            &template
+        )
+        .await
+        .is_err());
+
+        let RequestKeyChallenge::Issued(IssuedChallenge::MacKey(challenge)) =
+            prepare_request_key_verification(
+                &orch,
+                &card.id,
+                card.revision,
+                version,
+                &principal,
+                &template,
+                Signer::MacKey,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("a Mac key challenge");
+        };
+        let shown = challenge.remote.as_ref().unwrap();
+        assert!(shown.covers(DEVICE, &challenge.ceremony_id, &challenge.client_data_hash));
+        assert!(shown.text.contains(&act().command), "{}", shown.text);
+        let presented = PresentedProof::MacKey(mac.answer(&challenge));
+        assert!(submit_proof(&orch, &card, &presented).await.is_err());
+        assert!(proof_attempts(&orch).await.is_empty());
+
+        let RequestKeyChallenge::Issued(IssuedChallenge::MacKey(challenge)) =
+            prepare_request_key_verification(
+                &orch,
+                &card.id,
+                card.revision,
+                version,
+                &principal,
+                &template,
+                Signer::MacKey,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("a Mac key challenge");
+        };
+        let outcome = accept_request_key_verification(
+            &orch,
+            &card.id,
+            card.revision,
+            version,
+            &principal,
+            &template,
+            &PresentedProof::MacKey(mac.answer(&challenge)),
+        )
+        .await;
+        assert_eq!(accepted(outcome).unwrap().state, RequestState::Accepted);
+        let attempts = proof_attempts(&orch).await;
+        let attempt = store::get_attempt(&orch.db.local, &attempts[0])
+            .await
+            .unwrap()
+            .unwrap();
+        let evidence = attempt.acceptance.appearance.evidence();
+        assert_eq!(evidence.transport, AppearanceTransport::RemoteClient);
+        assert_eq!(
+            evidence.verification.method(),
+            VerificationMethod::MacSecureEnclaveUserPresence
+        );
     }
 
     async fn ceremony(orch: &Orchestrator, challenge: &ActChallenge) -> CeremonyState {

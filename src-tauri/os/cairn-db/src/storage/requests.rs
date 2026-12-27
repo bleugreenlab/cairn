@@ -2142,7 +2142,7 @@ fn operator(actor: &PrincipalRef, appearance: &AppearanceSnapshot) -> DbResult<(
                     | AppearanceTransport::AuthenticatedOperator
             )
             || matches!(actor, PrincipalRef::Machine { .. })
-                && appearance.evidence().transport == AppearanceTransport::AuthenticatedDesktop)
+                && appearance.carries_operator_verification())
         || appearance.evidence().verification.status() != VerificationStatus::Verified
         || !appearance.delegation().is_empty()
         || appearance.terminal_represented().is_some()
@@ -2727,7 +2727,7 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
                     .all(|byte| byte.is_ascii_hexdigit())
                 || !nonblank(&draft.summary)
                 || !a.binding.names(&settings_draft_digest(target))
-                || a.appearance.evidence().transport != AppearanceTransport::AuthenticatedDesktop
+                || !a.appearance.carries_operator_verification()
                 || !appearance_meets_request_floor(&a.appearance, draft.floor)
                 || a.chained_from.is_some()
                 || a.carried_from.is_some()
@@ -2849,7 +2849,7 @@ fn key_proof_matches(appearance: &AppearanceSnapshot, proof: &KeyProof) -> bool 
     };
     verification.method() == method
         && verification.status() == VerificationStatus::Verified
-        && evidence.transport == AppearanceTransport::AuthenticatedDesktop
+        && appearance.carries_operator_verification()
         && appearance.delegation().is_empty()
         && verification.session() == Some(proof.ceremony_id.as_str())
         && verification.credential_ref().map(|r| r.as_str()) == Some(proof.key_id.as_str())
@@ -10132,6 +10132,7 @@ mod tests {
                         coverage: PROJECTION,
                     }),
                     client_data_hash: hash,
+                    remote: None,
                     created_at_ms,
                     expires_at_ms: created_at_ms + CEREMONY_LIFETIME_MS,
                 },

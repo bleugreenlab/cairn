@@ -244,6 +244,12 @@ impl CeremonySigner {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteBinding {
+    pub enrollment_id: String,
+    pub text: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewCeremony {
     pub id: CeremonyId,
@@ -251,6 +257,7 @@ pub struct NewCeremony {
     pub signer: CeremonySigner,
     pub context: CeremonyContext,
     pub client_data_hash: [u8; 32],
+    pub remote: Option<RemoteBinding>,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
 }
@@ -262,14 +269,48 @@ pub struct Ceremony {
     pub signer: CeremonySigner,
     pub context: CeremonyContext,
     pub client_data_hash: [u8; 32],
+    pub remote: Option<RemoteBinding>,
     pub state: CeremonyState,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
     pub settled_at_ms: Option<i64>,
 }
 
+impl Ceremony {
+    pub fn signed_hash(&self) -> [u8; 32] {
+        signed_hash(
+            &self.scope,
+            &self.id,
+            &self.client_data_hash,
+            self.remote.as_ref(),
+        )
+    }
+}
+
+pub fn signed_hash(
+    scope: &SecurityKeyScope,
+    id: &CeremonyId,
+    client_data_hash: &[u8; 32],
+    remote: Option<&RemoteBinding>,
+) -> [u8; 32] {
+    match remote {
+        Some(RemoteBinding {
+            enrollment_id,
+            text: Some(text),
+        }) => cairn_common::remote_approval::signed_hash(
+            scope.installation_id(),
+            enrollment_id,
+            id.as_str(),
+            client_data_hash,
+            text,
+        ),
+        _ => *client_data_hash,
+    }
+}
+
 const COLUMNS: &str = "id,installation_id,credential_scope,purpose,client_data_hash,\
-     context_json,state,created_at_ms,expires_at_ms,settled_at_ms,signer,key_id";
+     context_json,state,created_at_ms,expires_at_ms,settled_at_ms,signer,key_id,\
+     remote_enrollment_id,remote_text";
 
 fn ceremony(row: &Row) -> DbResult<Ceremony> {
     let id = row.text(0)?;
@@ -297,6 +338,14 @@ fn ceremony(row: &Row) -> DbResult<Ceremony> {
             .blob(4)?
             .try_into()
             .map_err(|_| refused("unreadable ceremony hash"))?,
+        remote: match (row.opt_text(12)?, row.opt_text(13)?) {
+            (None, None) => None,
+            (Some(enrollment_id), text) => Some(RemoteBinding {
+                enrollment_id,
+                text,
+            }),
+            (None, Some(_)) => return Err(refused("unreadable ceremony remote client")),
+        },
         state: CeremonyState::parse(&row.text(6)?)?,
         created_at_ms: row.i64(7)?,
         expires_at_ms: row.i64(8)?,
@@ -339,6 +388,13 @@ pub async fn prepare_conn(conn: &TrackedConnection, new: &NewCeremony) -> DbResu
             "a ceremony's signer does not fit what it was issued for",
         ));
     }
+    if let Some(remote) = &new.remote {
+        if let Some(text) = &remote.text {
+            cairn_common::remote_approval::check_text(text).map_err(|e| refused(e.to_string()))?;
+        }
+        remote_client_may_approve(conn, &new.scope, &remote.enrollment_id, new.created_at_ms)
+            .await?;
+    }
     let context = serde_json::to_string(&new.context)
         .map_err(|e| refused(format!("ceremony context encoding: {e}")))?;
     conn.execute(
@@ -349,7 +405,7 @@ pub async fn prepare_conn(conn: &TrackedConnection, new: &NewCeremony) -> DbResu
     )
     .await?;
     conn.execute(
-        &format!("INSERT INTO security_key_ceremonies({COLUMNS}) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,NULL,?9,?10)"),
+        &format!("INSERT INTO security_key_ceremonies({COLUMNS}) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,NULL,?9,?10,?11,?12)"),
         vec![
             Value::Text(new.id.0.clone()),
             Value::Text(new.scope.installation_id().to_string()),
@@ -363,6 +419,13 @@ pub async fn prepare_conn(conn: &TrackedConnection, new: &NewCeremony) -> DbResu
             new.signer
                 .key_id()
                 .map_or(Value::Null, |id| Value::Text(id.as_str().to_string())),
+            new.remote
+                .as_ref()
+                .map_or(Value::Null, |remote| Value::Text(remote.enrollment_id.clone())),
+            new.remote
+                .as_ref()
+                .and_then(|remote| remote.text.clone())
+                .map_or(Value::Null, Value::Text),
         ],
     )
     .await?;
@@ -442,6 +505,32 @@ pub async fn burn_conn(
     Ok(changed == 1)
 }
 
+pub const REMOTE_APPROVAL_REFUSAL: &str = "this device's enrollment cannot approve: it was revoked or expired, or it does not require a hardware-backed device key; enroll it again with one";
+
+async fn remote_client_may_approve(
+    conn: &TrackedConnection,
+    scope: &SecurityKeyScope,
+    enrollment_id: &str,
+    now_ms: i64,
+) -> DbResult<()> {
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM executor_enrollments WHERE device_kind='remote_client' \
+             AND runner_device_id=?1 AND enrolled_endpoint_id=?2 AND revoked_at IS NULL \
+             AND expires_at>?3 AND COALESCE(remote_permitted_key_backing,'os_backed')='os_backed'",
+            vec![
+                Value::Text(scope.installation_id().to_string()),
+                Value::Text(enrollment_id.to_string()),
+                Value::Integer(now_ms / 1000),
+            ],
+        )
+        .await?;
+    match rows.next().await? {
+        Some(_) => Ok(()),
+        None => Err(refused(REMOTE_APPROVAL_REFUSAL)),
+    }
+}
+
 pub async fn consume_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -467,6 +556,9 @@ pub async fn consume_conn(
         return Err(refused(
             "the security-key ceremony expired; start a new one",
         ));
+    }
+    if let Some(remote) = &ceremony.remote {
+        remote_client_may_approve(conn, scope, &remote.enrollment_id, now_ms).await?;
     }
     let changed = conn
         .execute(

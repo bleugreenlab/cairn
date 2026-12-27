@@ -1,6 +1,5 @@
 use cairn_common::identity::{
-    AppearanceSnapshot, AppearanceTransport, PrincipalRef, SignedCoverage, VerificationMethod,
-    VerificationStatus,
+    AppearanceSnapshot, PrincipalRef, SignedCoverage, VerificationMethod, VerificationStatus,
 };
 use cairn_common::mac_key::{self, Challenge, Enrollment, MLDSA65_PUBLIC_KEY_LEN};
 use cairn_common::operator_act::OperatorActType;
@@ -21,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::local_verification::{self, CarveOut};
 use super::mac_key_verification::{self as verifier, EnrolledMacKey};
-use super::security_keys::{is_timestamp, require_device_owner};
+use super::security_keys::{is_timestamp, remote_ceremony, require_device_owner};
 
 const ENROLLMENT_DOMAIN: &[u8] = b"cairn.mac_key.enrollment.v1\0";
 
@@ -84,7 +83,7 @@ fn require_direct(
     crate::operator_requests::validate_operator(principal, appearance)?;
     let presented = appearance.evidence();
     let verification = &presented.verification;
-    if presented.transport != AppearanceTransport::AuthenticatedDesktop
+    if !appearance.carries_operator_verification()
         || !evidence.admits(verification.method())
         || verification.status() != VerificationStatus::Verified
         || !appearance.delegation().is_empty()
@@ -135,6 +134,7 @@ pub async fn prepare_at(
                 .into(),
         );
     };
+    let remote = remote_ceremony(appearance);
     let id = SecurityKeyId::mint_mac();
     let record = id
         .mac_record_id()
@@ -153,6 +153,7 @@ pub async fn prepare_at(
             appearance: appearance.clone(),
         },
         client_data_hash,
+        remote,
         created_at_ms: now,
         expires_at_ms: now + CEREMONY_LIFETIME_MS,
     };
@@ -188,6 +189,7 @@ pub async fn prepare_at(
         key_id: record,
         client_data_hash,
         expires_at_ms: new.expires_at_ms,
+        remote: None,
     })
 }
 

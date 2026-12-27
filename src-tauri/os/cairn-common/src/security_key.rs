@@ -228,6 +228,8 @@ pub struct ActChallenge {
     pub client_data_hash: [u8; 32],
     pub allow_credentials: Vec<Vec<u8>>,
     pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<crate::remote_approval::Shown>,
 }
 
 impl std::fmt::Debug for ActChallenge {

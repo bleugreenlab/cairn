@@ -417,7 +417,7 @@ pub enum EncodingError {
     InvalidPlanDigest,
 }
 
-fn ascii(text: &str) -> String {
+pub(crate) fn ascii(text: &str) -> String {
     let mut escaped = String::new();
     for ch in text.chars() {
         match ch {

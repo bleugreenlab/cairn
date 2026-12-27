@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::{
     accept_with, changed, consumer, name_requesters, publish, reask, require_request, store,
-    uncovered_commits, validate_operator, ActorFacts, FACTS_REPLACED,
+    uncovered_commits, ActorFacts, FACTS_REPLACED,
 };
 use crate::orchestrator::Orchestrator;
 use crate::security::security_key_acts::{self as acts, IssuedChallenge, PresentedProof, Signer};
@@ -28,6 +28,17 @@ fn scope(orch: &Orchestrator) -> Result<SecurityKeyScope, String> {
     crate::security::local_verification::operator_scope(orch)
 }
 
+pub(super) fn presenting_operator(
+    principal: &PrincipalRef,
+    template: &AppearanceSnapshot,
+) -> Result<acts::Presenter, String> {
+    template.validate().map_err(|error| error.to_string())?;
+    if template.principal() != principal {
+        return Err("Operator request decisions require proven operator attribution".into());
+    }
+    acts::presenter(template)
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -41,8 +52,7 @@ pub async fn prepare_request_key_verification(
     template: &AppearanceSnapshot,
     signer: Signer,
 ) -> Result<RequestKeyChallenge, String> {
-    validate_operator(principal, template)?;
-    acts::desktop_template(template)?;
+    let presenter = presenting_operator(principal, template)?;
     let scope = scope(orch)?;
     let request = require_request(orch, id).await?;
     if request.kind == RequestKind::SettingsChange
@@ -141,6 +151,10 @@ pub async fn prepare_request_key_verification(
             .map_err(|error| error.to_string())?
             .coverage(),
     });
+    let remote = match presenter {
+        acts::Presenter::Desktop => None,
+        remote => remote.bind(&super::approval_text::request(request.kind, &shown)?)?,
+    };
     acts::issue(
         &orch.db.local,
         &scope,
@@ -148,6 +162,7 @@ pub async fn prepare_request_key_verification(
         ceremony,
         context,
         signed.digest(),
+        remote,
     )
     .await
     .map(RequestKeyChallenge::Issued)
@@ -162,7 +177,7 @@ pub async fn accept_request_key_verification(
     template: &AppearanceSnapshot,
     presented: &PresentedProof,
 ) -> Result<AcceptOutcome, String> {
-    validate_operator(principal, template)?;
+    presenting_operator(principal, template)?;
     let scope = scope(orch)?;
     let db = &orch.db.local;
     let ceremony_id =

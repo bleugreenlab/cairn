@@ -3,17 +3,19 @@ use std::sync::Mutex;
 
 use cairn_common::identity::KeyBacking;
 use cairn_common::identity::{
-    AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef, PrincipalRef,
-    ProofAlgorithm, SecretActPurpose, SignedCoverage, SignedDigest, VerificationMethod,
-    VerificationRecord, VerificationStatus,
+    Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
+    PrincipalRef, ProofAlgorithm, SecretActPurpose, SignedCoverage, SignedDigest,
+    VerificationMethod, VerificationRecord, VerificationStatus,
 };
 use cairn_common::mac_key;
+use cairn_common::remote_approval::{self, Shown};
 use cairn_common::security_key::{ActAssertion, ActChallenge, KeyAlgorithm};
 use cairn_core_base::account::executor_host::{admit, ExecutorHosts, HostFacts, MAX_HOST_FACTS};
 use cairn_db::storage::mac_keys;
 use cairn_db::storage::security_key_ceremonies::{
     self as ceremonies, Burn, Ceremony, CeremonyContext, CeremonyId, CeremonyPurpose,
-    CeremonySigner, CeremonyState, KeyProof, NewCeremony, ProofKeyAlgorithm, CEREMONY_LIFETIME_MS,
+    CeremonySigner, CeremonyState, KeyProof, NewCeremony, ProofKeyAlgorithm, RemoteBinding,
+    CEREMONY_LIFETIME_MS,
 };
 use cairn_db::storage::security_keys::{self as keys, SecurityKeyScope, SecurityKeyState};
 use cairn_db::storage::LocalDb;
@@ -258,6 +260,7 @@ pub async fn prepare(
     id: CeremonyId,
     context: CeremonyContext,
     act: &SecretAct<'_>,
+    remote: Option<RemoteBinding>,
 ) -> Result<IssuedChallenge, String> {
     let mut salt = Zeroizing::new([0u8; 32]);
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, salt.as_mut());
@@ -270,7 +273,16 @@ pub async fn prepare(
             (salt, created_at_ms + CEREMONY_LIFETIME_MS),
         );
     });
-    let issued = issue(db, scope, signer, id.clone(), context, client_data_hash).await;
+    let issued = issue(
+        db,
+        scope,
+        signer,
+        id.clone(),
+        context,
+        client_data_hash,
+        remote,
+    )
+    .await;
     if issued.is_err() {
         salts(|salts| salts.remove(id.as_str()));
     }
@@ -284,10 +296,22 @@ pub(crate) async fn issue(
     id: CeremonyId,
     context: CeremonyContext,
     client_data_hash: [u8; 32],
+    remote: Option<RemoteBinding>,
 ) -> Result<IssuedChallenge, String> {
-    issue_at(db, scope, signer, id, context, client_data_hash, now_ms()).await
+    issue_at(
+        db,
+        scope,
+        signer,
+        id,
+        context,
+        client_data_hash,
+        remote,
+        now_ms(),
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn issue_at(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -295,9 +319,19 @@ async fn issue_at(
     id: CeremonyId,
     context: CeremonyContext,
     client_data_hash: [u8; 32],
+    remote: Option<RemoteBinding>,
     created_at_ms: i64,
 ) -> Result<IssuedChallenge, String> {
     let expires_at_ms = created_at_ms + CEREMONY_LIFETIME_MS;
+    let signed_hash = ceremonies::signed_hash(scope, &id, &client_data_hash, remote.as_ref());
+    let shown = remote.as_ref().and_then(|remote| {
+        Some(Shown {
+            installation_id: scope.installation_id().to_string(),
+            enrollment_id: remote.enrollment_id.clone(),
+            act_hash: client_data_hash,
+            text: remote.text.clone()?,
+        })
+    });
     let (ceremony_signer, challenge) = match signer {
         Signer::SecurityKey => {
             let active = keys::active_keys(db, scope)
@@ -312,9 +346,10 @@ async fn issue_at(
                 CeremonySigner::SecurityKey,
                 IssuedChallenge::SecurityKey(ActChallenge {
                     ceremony_id: id.as_str().to_string(),
-                    client_data_hash,
+                    client_data_hash: signed_hash,
                     allow_credentials: active.into_iter().map(|key| key.credential_id).collect(),
                     expires_at_ms,
+                    remote: shown,
                 }),
             )
         }
@@ -333,8 +368,9 @@ async fn issue_at(
                 IssuedChallenge::MacKey(mac_key::Challenge {
                     ceremony_id: id.as_str().to_string(),
                     key_id: record,
-                    client_data_hash,
+                    client_data_hash: signed_hash,
                     expires_at_ms,
+                    remote: shown,
                 }),
             )
         }
@@ -347,6 +383,7 @@ async fn issue_at(
             signer: ceremony_signer,
             context,
             client_data_hash,
+            remote,
             created_at_ms,
             expires_at_ms,
         },
@@ -369,12 +406,15 @@ pub async fn prepare_operator_act(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     signer: Signer,
+    template: &AppearanceSnapshot,
     command: &str,
     encode: impl FnOnce(&CeremonyId, i64, i64) -> Result<cairn_common::operator_act::EncodedAct, String>,
 ) -> Result<(IssuedChallenge, String), String> {
+    let presenter = presenter(template)?;
     let id = CeremonyId::mint();
     let now = now_ms();
     let encoded = encode(&id, now, now + CEREMONY_LIFETIME_MS)?;
+    let remote = presenter.bind(&encoded.summary)?;
     let context = CeremonyContext::OperatorAct {
         act_type: encoded.act_type,
         version: u32::from(cairn_common::operator_act::VERSION),
@@ -387,6 +427,7 @@ pub async fn prepare_operator_act(
         id,
         context,
         encoded.client_data_hash(),
+        remote,
         now,
     )
     .await?;
@@ -627,7 +668,7 @@ async fn verify_operator_act(
     template: &AppearanceSnapshot,
     encode: impl FnOnce(&CeremonyId, i64, i64) -> Result<cairn_common::operator_act::EncodedAct, String>,
 ) -> Result<(VerifiedAct, CeremonyContext), Refusal> {
-    desktop_template(template).map_err(Refusal::Refused)?;
+    presenter(template).map_err(Refusal::Refused)?;
     let id = CeremonyId::parse(presented.ceremony_id())
         .ok_or_else(|| Refusal::Refused(NOT_A_CEREMONY.into()))?;
     let ceremony = open_ceremony(db, scope, &id, CeremonyPurpose::OperatorAct).await?;
@@ -680,7 +721,64 @@ impl From<Refusal> for String {
     }
 }
 
-pub(crate) fn desktop_template(template: &AppearanceSnapshot) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presenter {
+    Desktop,
+    RemoteClient { enrollment_id: String },
+}
+
+impl Presenter {
+    pub fn enrollment_id(&self) -> Option<&str> {
+        match self {
+            Self::Desktop => None,
+            Self::RemoteClient { enrollment_id } => Some(enrollment_id),
+        }
+    }
+
+    pub fn bind(&self, text: &str) -> Result<Option<RemoteBinding>, String> {
+        let Self::RemoteClient { enrollment_id } = self else {
+            return Ok(None);
+        };
+        remote_approval::check_text(text).map_err(|error| error.to_string())?;
+        Ok(Some(RemoteBinding {
+            enrollment_id: enrollment_id.clone(),
+            text: Some(text.to_string()),
+        }))
+    }
+
+    pub fn issued(&self, ceremony: &Ceremony) -> bool {
+        ceremony
+            .remote
+            .as_ref()
+            .map(|remote| remote.enrollment_id.as_str())
+            == self.enrollment_id()
+    }
+}
+
+pub fn presenter(template: &AppearanceSnapshot) -> Result<Presenter, String> {
+    let evidence = template.evidence();
+    let verification = &evidence.verification;
+    if evidence.transport != AppearanceTransport::RemoteClient {
+        desktop_template(template)?;
+        return Ok(Presenter::Desktop);
+    }
+    match &evidence.address {
+        Address::Device { enrollment_id }
+            if template.delegation().is_empty()
+                && template.terminal_represented().is_none()
+                && verification.method() == VerificationMethod::EnrolledDeviceCredential
+                && verification.status() == VerificationStatus::Verified
+                && matches!(template.principal(), PrincipalRef::Machine { .. }) =>
+        {
+            Ok(Presenter::RemoteClient {
+                enrollment_id: enrollment_id.clone(),
+            })
+        }
+        _ => Err("A key approves only for the operator's own enrolled device".into()),
+    }
+}
+
+fn desktop_template(template: &AppearanceSnapshot) -> Result<(), String> {
     let evidence = template.evidence();
     let verification = &evidence.verification;
     let direct = template.delegation().is_empty() && template.terminal_represented().is_none();
@@ -706,7 +804,7 @@ pub async fn verify(
     template: &AppearanceSnapshot,
 ) -> Result<VerifiedAct, Refusal> {
     let refused = |why: &str| Refusal::Refused(why.to_string());
-    desktop_template(template).map_err(Refusal::Refused)?;
+    presenter(template).map_err(Refusal::Refused)?;
     let id = CeremonyId::parse(presented.ceremony_id()).ok_or_else(|| refused(NOT_A_CEREMONY))?;
     // WHY: taken, not read: whatever follows, this ceremony is never verified again, so a
     // duplicate completion cannot reach the effect.
@@ -767,7 +865,7 @@ pub(crate) async fn verify_issued(
     purpose: CeremonyPurpose,
     template: &AppearanceSnapshot,
 ) -> Result<VerifiedAct, Refusal> {
-    desktop_template(template).map_err(Refusal::Refused)?;
+    presenter(template).map_err(Refusal::Refused)?;
     let id = CeremonyId::parse(presented.ceremony_id())
         .ok_or_else(|| Refusal::Refused(NOT_A_CEREMONY.into()))?;
     let ceremony = open_ceremony(db, scope, &id, purpose).await?;
@@ -812,6 +910,15 @@ async fn verify_ceremony(
         burn(db, scope, &id, Burn::Failed).await;
         return Err(refused("An enrollment ceremony approves no act"));
     };
+    if !presenter(template)
+        .map_err(Refusal::Refused)?
+        .issued(ceremony)
+    {
+        burn(db, scope, &id, Burn::Failed).await;
+        return Err(refused(
+            "This approval was issued to another device; nothing was done",
+        ));
+    }
     let now = now_ms();
     let identity_error = |error: cairn_common::identity::IdentityValidationError| {
         Refusal::Refused(error.to_string())
@@ -839,7 +946,7 @@ async fn verify_ceremony(
     };
     let evidence = template.evidence();
     let evidence = AppearanceEvidence::new(
-        AppearanceTransport::AuthenticatedDesktop,
+        evidence.transport,
         evidence.address.clone(),
         record,
         now,
@@ -884,7 +991,7 @@ async fn verify_security_key(
         &key.credential_id,
         &key.public_key,
         key.algorithm(),
-        &ceremony.client_data_hash,
+        &ceremony.signed_hash(),
         assertion,
     )
     .and_then(|checked| {
@@ -962,7 +1069,7 @@ async fn verify_mac_key(
         &enrolled,
         &presented.key_id,
         id.as_str(),
-        &ceremony.client_data_hash,
+        &ceremony.signed_hash(),
         &presented.signatures,
     ) {
         burn(db, scope, id, Burn::Failed).await;

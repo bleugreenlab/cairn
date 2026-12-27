@@ -1814,10 +1814,8 @@ pub(crate) fn register(orch: &Orchestrator) -> Result<(), String> {
 pub(super) fn require_desktop(
     appearance: &cairn_common::identity::AppearanceSnapshot,
 ) -> Result<(), String> {
-    if appearance.evidence().transport
-        != cairn_common::identity::AppearanceTransport::AuthenticatedDesktop
-    {
-        return Err("Settings drafts can only be confirmed on the Cairn desktop".into());
+    if !appearance.carries_operator_verification() {
+        return Err("Settings drafts can only be confirmed on the Cairn desktop, or signed from an enrolled device".into());
     }
     Ok(())
 }

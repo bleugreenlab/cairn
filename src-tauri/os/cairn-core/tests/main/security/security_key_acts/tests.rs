@@ -76,6 +76,7 @@ async fn prepare_fido(
         CeremonyId::mint(),
         context,
         act,
+        None,
     )
     .await?
     {
@@ -370,7 +371,17 @@ mod mac_signer {
         context: CeremonyContext,
         act: &SecretAct<'_>,
     ) -> Result<mac_key::Challenge, String> {
-        match prepare(db, scope, Signer::MacKey, CeremonyId::mint(), context, act).await? {
+        match prepare(
+            db,
+            scope,
+            Signer::MacKey,
+            CeremonyId::mint(),
+            context,
+            act,
+            None,
+        )
+        .await?
+        {
             IssuedChallenge::MacKey(challenge) => Ok(challenge),
             IssuedChallenge::SecurityKey(_) => panic!("a Mac key prepare issued a FIDO2 challenge"),
         }
@@ -462,6 +473,7 @@ mod mac_signer {
             key_id: challenge.key_id.clone(),
             client_data_hash: fido_challenge.client_data_hash,
             expires_at_ms: fido_challenge.expires_at_ms,
+            remote: None,
         };
         assert!(verify(
             &db,

@@ -1532,7 +1532,10 @@ pub(crate) fn is_operator_transport(transport: AppearanceTransport) -> bool {
 fn winner_settled_for_a_later_answer(
     winner: &crate::authorization::ask_resolution::AskResolution,
 ) -> bool {
-    winner.domain_resolved || stored_winner_transport(winner).is_some_and(is_operator_transport)
+    winner.domain_resolved
+        || stored_winner_transport(winner).is_some_and(|transport| {
+            is_operator_transport(transport) || transport == AppearanceTransport::RemoteClient
+        })
 }
 
 pub(crate) use crate::authorization::handoff::answerer_label;
@@ -2102,6 +2105,7 @@ async fn resolve_permission_request_impl(
                     resolution_transport,
                     AppearanceTransport::AuthenticatedOperator
                         | AppearanceTransport::AuthenticatedDesktop
+                        | AppearanceTransport::RemoteClient
                 ) && answer.operator_approval().is_some()
                     && winner.winner_surface == resolution_surface
                     && winner.winner_actor == resolution_actor.as_deref().unwrap_or_default() =>

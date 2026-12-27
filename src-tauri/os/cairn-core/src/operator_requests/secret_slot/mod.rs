@@ -504,8 +504,10 @@ pub async fn prepare_supply_with_key(
     orch: &Orchestrator,
     input: &Supply,
     scope: &SecurityKeyScope,
+    template: &AppearanceSnapshot,
     signer: Signer,
 ) -> Result<IssuedChallenge, String> {
+    let presenter = remote_source(key_acts::presenter(template)?, input)?;
     let request = super::require_request(orch, &input.id).await?;
     if request.kind != RequestKind::SecretSlot || request.state != RequestState::Open {
         return Err("Only an open secret_slot request can be supplied".into());
@@ -557,8 +559,30 @@ pub async fn prepare_supply_with_key(
         id,
         terms.ceremony(&request, input.facts_version, spec),
         &terms.act(projection.digest(), &spec.name, input),
+        match presenter {
+            key_acts::Presenter::Desktop => None,
+            remote => remote.bind(&super::approval_text::secret_slot(
+                spec,
+                &input.binding,
+                input.source_path.as_deref(),
+            )?)?,
+        },
     )
     .await
+}
+
+fn remote_source(
+    presenter: key_acts::Presenter,
+    input: &Supply,
+) -> Result<key_acts::Presenter, String> {
+    if presenter != key_acts::Presenter::Desktop
+        && (input.source == SlotSource::File || input.source_path.is_some())
+    {
+        return Err(
+            "An enrolled device supplies typed values only; import a file on the desktop".into(),
+        );
+    }
+    Ok(presenter)
 }
 
 // WHY: Serialize the read, secret-store write and database commit by destination slot. Otherwise two supplies can write the same generation under the winner's grant.
@@ -581,9 +605,14 @@ pub async fn supply(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<AcceptOutcome, String> {
-    super::validate_operator(principal, appearance)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
-    if input.security_key.is_none() {
+    if input.security_key.is_some() {
+        remote_source(
+            super::security_key::presenting_operator(principal, appearance)?,
+            &input,
+        )?;
+    } else {
+        super::validate_operator(principal, appearance)?;
         super::meets_policy(RequestKind::SecretSlot, appearance, Some(now_ms))?;
         crate::security::local_verification::admit_appearance(orch, appearance, None).await?;
     }

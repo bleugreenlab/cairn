@@ -1,3 +1,4 @@
+mod approval_text;
 #[doc(hidden)]
 pub mod carry;
 #[doc(hidden)]
@@ -12,7 +13,7 @@ pub mod not_started;
 pub mod operator_origin;
 pub mod registry;
 pub mod remote;
-pub use remote::remote_project_for_request;
+pub use remote::{remote_project_for_approval, remote_project_for_request};
 #[doc(hidden)]
 pub mod republish;
 pub mod resolution;
@@ -1559,10 +1560,8 @@ pub(crate) fn validate_operator(
 ) -> Result<(), String> {
     appearance.validate().map_err(|error| error.to_string())?;
     if appearance.principal() != principal
-        || !matches!(
-            appearance.evidence().transport,
-            AppearanceTransport::AuthenticatedOperator | AppearanceTransport::AuthenticatedDesktop
-        )
+        || !(appearance.evidence().transport == AppearanceTransport::AuthenticatedOperator
+            || appearance.carries_operator_verification())
     {
         return Err("Operator request decisions require proven operator attribution".into());
     }

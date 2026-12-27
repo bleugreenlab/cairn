@@ -67,11 +67,19 @@ fn require_remote_reader(origin: &DispatchOrigin) -> Result<(), String> {
     }
 }
 
-fn stored_project_key(request: &OperatorRequest) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Page,
+    Approval,
+}
+
+fn stored_project_key(request: &OperatorRequest, reach: Reach) -> Option<String> {
     let mut owner: Option<String> = None;
     for requester in &request.requesters {
-        for address in [&requester.origin_uri, &requester.owner_uri] {
-            let resource = parse_uri(address)?;
+        let origin = parse_uri(&requester.origin_uri)?;
+        let chained = matches!(origin, CairnResource::Request { .. });
+        let origin = (reach == Reach::Page || !chained).then_some(origin);
+        for resource in origin.into_iter().chain([parse_uri(&requester.owner_uri)?]) {
             if !matches!(resource, CairnResource::Issue { .. })
                 && cairn_uri::thread_root(&resource).is_none()
             {
@@ -90,8 +98,9 @@ fn stored_project_key(request: &OperatorRequest) -> Option<String> {
 async fn project_for_card(
     orch: &Orchestrator,
     request: &OperatorRequest,
+    reach: Reach,
 ) -> Result<Option<String>, String> {
-    let Some(key) = stored_project_key(request) else {
+    let Some(key) = stored_project_key(request, reach) else {
         return Ok(None);
     };
     let project = orch
@@ -118,8 +127,23 @@ pub async fn remote_project_for_request(
     orch: &Orchestrator,
     id: &str,
 ) -> Result<Option<String>, String> {
+    project_for_id(orch, id, Reach::Page).await
+}
+
+pub async fn remote_project_for_approval(
+    orch: &Orchestrator,
+    id: &str,
+) -> Result<Option<String>, String> {
+    project_for_id(orch, id, Reach::Approval).await
+}
+
+async fn project_for_id(
+    orch: &Orchestrator,
+    id: &str,
+    reach: Reach,
+) -> Result<Option<String>, String> {
     match lookup(orch, id).await? {
-        Some(request) => project_for_card(orch, &request).await,
+        Some(request) => project_for_card(orch, &request, reach).await,
         None => Ok(None),
     }
 }
@@ -153,7 +177,7 @@ pub async fn list(
     .map_err(|error| error.to_string())?;
     let mut cards = Vec::with_capacity(requests.len());
     for request in requests {
-        if stored_project_key(&request).as_deref() == Some(key.as_str())
+        if stored_project_key(&request, Reach::Page).as_deref() == Some(key.as_str())
             && (request.kind != RequestKind::UpstreamContribution
                 || crate::models::contribution_filing::decode(request.target.as_deref())
                     .is_ok_and(|filing| filing.project_id == project_id))
@@ -173,7 +197,7 @@ pub async fn get(
     let Some(request) = lookup(orch, id).await? else {
         return Ok(None);
     };
-    let Some(project_id) = project_for_card(orch, &request).await? else {
+    let Some(project_id) = project_for_card(orch, &request, Reach::Page).await? else {
         return Ok(None);
     };
     project_card(orch, request, project_id).await.map(Some)
@@ -183,7 +207,10 @@ pub(super) async fn require_owned(
     orch: &Orchestrator,
     request: &OperatorRequest,
 ) -> Result<(), String> {
-    if project_for_card(orch, request).await?.is_none() {
+    if project_for_card(orch, request, Reach::Page)
+        .await?
+        .is_none()
+    {
         return Err("An enrolled device can only change a project-owned request card".into());
     }
     Ok(())

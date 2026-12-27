@@ -99,12 +99,13 @@ async fn signed(
     act: OperatorAct<'_>,
     answer: impl FnOnce(&IssuedChallenge) -> PresentedProof,
 ) -> Result<AppearanceSnapshot, Refusal> {
-    let (challenge, _) = prepare_operator_act(db, &scope(), signer, "an_act", |id, i, e| {
-        encode(&act, id, i, e)
-    })
-    .await
-    .map_err(Refusal::Refused)?;
     let template = desktop(VerificationMethod::DesktopCredential, now_ms());
+    let (challenge, _) =
+        prepare_operator_act(db, &scope(), signer, &template, "an_act", |id, i, e| {
+            encode(&act, id, i, e)
+        })
+        .await
+        .map_err(Refusal::Refused)?;
     claim_operator_act(
         db,
         &scope(),

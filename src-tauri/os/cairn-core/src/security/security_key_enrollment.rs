@@ -211,6 +211,7 @@ pub async fn prepare_at(
                     signer: CeremonySigner::SecurityKey,
                     context,
                     client_data_hash,
+                    remote: super::security_keys::remote_ceremony(&appearance),
                     created_at_ms: now,
                     expires_at_ms: now + CEREMONY_LIFETIME_MS,
                 };
@@ -372,6 +373,7 @@ async fn stage_inner(
                             appearance,
                         },
                         client_data_hash,
+                        remote: consumed.remote,
                         created_at_ms: now,
                         expires_at_ms: consumed.expires_at_ms,
                     },

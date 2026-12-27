@@ -1235,7 +1235,7 @@ pub fn appearance_meets_request_floor(
     appearance: &AppearanceSnapshot,
     floor: VerificationLevel,
 ) -> bool {
-    use crate::identity::{AppearanceTransport, SignedCoverage, VerificationStatus};
+    use crate::identity::{SignedCoverage, VerificationStatus};
 
     let evidence = appearance.evidence();
     let verification = &evidence.verification;
@@ -1245,7 +1245,7 @@ pub fn appearance_meets_request_floor(
             .level()
             .is_some_and(|level| level.satisfies(floor))
         && (floor == VerificationLevel::OperatorCredential
-            || (evidence.transport == AppearanceTransport::AuthenticatedDesktop
+            || (appearance.carries_operator_verification()
                 && verification.signed().is_none_or(|signed| {
                     matches!(signed.coverage(), SignedCoverage::MaterialProjection { .. })
                 })))

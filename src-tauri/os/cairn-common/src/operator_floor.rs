@@ -1093,6 +1093,7 @@ pub enum RemoteClientScope {
     NotificationDismissals,
     ProjectRequestList,
     ProjectRequestId(&'static str),
+    ApprovedRequestId(&'static str),
     PostId,
     ReadResource,
     ProjectId(&'static str),
@@ -1118,6 +1119,9 @@ pub enum RemoteClientScope {
     ActionRunId,
     ActionRunOwner,
     ActionRunIds,
+    Installation,
+    PermissionId,
+    AgentDefinition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1296,7 +1300,99 @@ pub const REMOTE_CLIENT_COMMANDS: &[(&str, RemoteClientScope, RemoteClientEffect
     ]
 };
 
+pub const REMOTE_APPROVAL_COMMANDS: &[(&str, RemoteClientScope)] = {
+    use RemoteClientScope::*;
+
+    &[
+        ("operator_act_key_prepare", Installation),
+        ("operator_act_describe", Installation),
+        ("security_key_ceremony_cancel", Installation),
+        ("security_key_ceremony_status", Installation),
+        ("mac_key_status", Installation),
+        ("security_keys_list", Installation),
+        (
+            "accept_operator_request_key_prepare",
+            ApprovedRequestId("id"),
+        ),
+        ("accept_operator_request", ApprovedRequestId("id")),
+        ("supply_secret_slot_key_prepare", ApprovedRequestId("id")),
+        ("supply_secret_slot", ApprovedRequestId("id")),
+        ("respond_to_permission", PermissionId),
+        ("set_fence_command_accepted", ProjectId("projectId")),
+        ("update_execution_agent", ExecutionId),
+        ("operator_settings_save", AgentDefinition),
+        ("set_conversation_agent_text", Installation),
+        ("set_human_base_merge_policy", ProjectId("projectId")),
+        ("mint_capacity_grant", Installation),
+        ("storage_backup_save", Installation),
+        ("remote_client_enroll", Installation),
+        ("remote_client_list", Installation),
+        ("remote_client_revoke", Installation),
+        ("security_keys_prepare_enrollment", Installation),
+        ("security_keys_stage_registration", Installation),
+        ("security_keys_finish_enrollment", Installation),
+        ("security_keys_cancel_enrollment", Installation),
+        ("security_keys_revoke", Installation),
+        ("mac_key_prepare_enrollment", Installation),
+        ("mac_key_finish_enrollment", Installation),
+        ("mac_key_remove", Installation),
+        ("mac_key_cancel_forced_removal", Installation),
+    ]
+};
+
+pub const REMOTE_APPROVAL_REFUSALS: &[(&str, &str)] = &[
+    (
+        "mac_key_request_forced_removal",
+        "it rests on a local check the runner cannot verify; recover on the orchestrator's own machine instead",
+    ),
+    ("storage_backend_save", STORAGE_REVIEW),
+    ("storage_destination_save", STORAGE_REVIEW),
+    ("storage_destination_remove", STORAGE_REVIEW),
+    ("secret_store_issue_recovery_code", SECRET_CUSTODY),
+    ("secret_store_configure_backup", SECRET_CUSTODY),
+    ("secret_store_restore", SECRET_CUSTODY),
+    ("secret_store_reset", SECRET_CUSTODY),
+    ("workspace_export", HOST_ACT),
+    ("workspace_reset", HOST_ACT),
+    ("workspace_uninstall", HOST_ACT),
+];
+
+const STORAGE_REVIEW: &str =
+    "its review checks folders, slots and connections that only the desktop can check";
+const SECRET_CUSTODY: &str = "it changes who holds the secret store itself";
+const HOST_ACT: &str = "it acts on the orchestrator's own machine";
+
+pub fn remote_approval_scope(command: &str) -> Option<RemoteClientScope> {
+    REMOTE_APPROVAL_COMMANDS
+        .iter()
+        .find(|(declared, _)| *declared == command)
+        .map(|(_, scope)| *scope)
+}
+
+pub fn remote_approval_refusal(command: &str) -> Option<String> {
+    REMOTE_APPROVAL_REFUSALS
+        .iter()
+        .find(|(declared, _)| *declared == command)
+        .map(|(_, reason)| format!("{command} is not available from an enrolled device: {reason}"))
+}
+
+pub fn is_permission_refusal(command: &str, args: &Value) -> bool {
+    command == "respond_to_permission"
+        && args["response"]["behavior"]
+            .as_str()
+            .and_then(PermissionBehavior::parse)
+            .is_some_and(|behavior| {
+                matches!(
+                    behavior,
+                    PermissionBehavior::Deny | PermissionBehavior::Cancel
+                )
+            })
+}
+
 pub fn remote_client_scope(command: &str) -> Option<RemoteClientScope> {
+    if let Some(scope) = remote_approval_scope(command) {
+        return Some(scope);
+    }
     let &(_, scope, effect) = REMOTE_CLIENT_COMMANDS
         .iter()
         .find(|(declared, _, _)| *declared == command)?;
@@ -1465,6 +1561,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_act_that_can_need_local_verification_declares_its_remote_rule() {
+        let floored: std::collections::BTreeSet<_> = OPERATOR_FLOORS
+            .iter()
+            .filter(|entry| entry.rule.maximum() > OperatorCredential)
+            .map(|entry| entry.command)
+            .collect();
+        let approved: std::collections::BTreeSet<_> = REMOTE_APPROVAL_COMMANDS
+            .iter()
+            .map(|(command, _)| *command)
+            .collect();
+        let refused: std::collections::BTreeSet<_> = REMOTE_APPROVAL_REFUSALS
+            .iter()
+            .map(|(command, _)| *command)
+            .collect();
+        assert_eq!(approved.len(), REMOTE_APPROVAL_COMMANDS.len());
+        assert_eq!(refused.len(), REMOTE_APPROVAL_REFUSALS.len());
+        assert!(approved.is_disjoint(&refused));
+        assert_eq!(
+            floored,
+            approved
+                .intersection(&floored)
+                .chain(&refused)
+                .copied()
+                .collect()
+        );
+        for command in &refused {
+            assert_eq!(remote_client_scope(command), None, "{command}");
+        }
+        for (command, _, _) in REMOTE_CLIENT_COMMANDS {
+            assert!(!approved.contains(command), "{command} is declared twice");
+        }
+    }
+
+    #[test]
     fn remote_operator_admission_is_explicit_and_does_not_inherit_native_authority() {
         let mut declared = std::collections::BTreeSet::new();
         for &(command, scope, effect) in REMOTE_CLIENT_COMMANDS {
@@ -1493,10 +1623,16 @@ mod tests {
             Some(RemoteClientScope::ThreadId("threadId"))
         );
         for command in [
-            "a_future_command",
             "accept_operator_request",
-            "proceed_operator_request",
             "respond_to_permission",
+            "remote_client_enroll",
+        ] {
+            assert!(!declared.contains(command), "{command}");
+            assert!(remote_approval_scope(command).is_some(), "{command}");
+        }
+        for command in [
+            "a_future_command",
+            "proceed_operator_request",
             "read_db",
             "inline_page_read",
             "inline_page_save",
@@ -1506,7 +1642,6 @@ mod tests {
             "close_pty",
             "read_channel_resource",
             "write_channel_resource",
-            "remote_client_enroll",
             "secret_store_restore",
             "secret_store_configure_backup",
             "secret_store_configure_backup_key_prepare",

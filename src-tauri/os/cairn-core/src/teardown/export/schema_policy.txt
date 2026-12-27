@@ -326,7 +326,7 @@ search_results search_id:0o rank:0o uri:0o kind:0o opened_at:0o
 search_source_cursors source:0o project_id:0o stamp:0o updated_at:0o
 secret_slots slot_ref:0o workspace_id:0o scope:0o name:0o description:0o fields_json:0o grant_id:0o requester_run_id:0o source:0o source_path:0o request_id:0o created_at:0o
 secret_store_escrow_events id:0v act:0v outcome:0v principal_json:0p appearance_json:0a detail_json:0o at:0v
-security_key_ceremonies id:0o installation_id:0o credential_scope:0o purpose:0o signer:0o key_id:0o client_data_hash:0o context_json:0o state:0o created_at_ms:0o expires_at_ms:0o settled_at_ms:0o
+security_key_ceremonies id:0o installation_id:0o credential_scope:0o purpose:0o signer:0o key_id:0o client_data_hash:0o context_json:0o state:0o created_at_ms:0o expires_at_ms:0o settled_at_ms:0o remote_enrollment_id:0o remote_text:0o
 security_key_effect_claims ceremony_id:0o act:0o key_id:0o algorithm:0o protocol:0o user_verified:0o sign_count:0o coverage_json:0o client_data_hash:0o authenticator_data:0o signature:0o pq_signature:0o claimed_at_ms:0o outcome:0o settled_at_ms:0o
 security_key_events id:0v key_id:0v act:0v principal_json:0p appearance_json:0a at_ms:0v
 security_key_proofs ceremony_id:0o attempt_id:0o authorization_event_id:0o key_id:0o algorithm:0o protocol:0o user_verified:0o sign_count:0o coverage_json:0o client_data_hash:0o authenticator_data:0o signature:0o pq_signature:0o verified_at_ms:0o

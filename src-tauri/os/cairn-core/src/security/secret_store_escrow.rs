@@ -827,6 +827,7 @@ pub async fn prepare_with_key(
         CeremonyId::mint(),
         CeremonyContext::SecretStore(act.stored()),
         &act.encoded(),
+        None,
     )
     .await
 }

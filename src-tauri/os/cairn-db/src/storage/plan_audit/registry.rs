@@ -244,6 +244,8 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("security_key_events_no_delete", "security_key_events", IMMUTABLE),
     trigger("security_key_ceremonies_settle_once", "security_key_ceremonies", ROW_CHECK),
     trigger("security_key_ceremonies_consumed_in_time", "security_key_ceremonies", ROW_CHECK),
+    trigger("security_key_ceremonies_remote_whole", "security_key_ceremonies", ROW_CHECK),
+    trigger("security_key_ceremonies_remote_immutable", "security_key_ceremonies", ROW_CHECK),
     trigger(
         "security_key_proofs_settle_consumed",
         "security_key_proofs",

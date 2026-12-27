@@ -1,6 +1,7 @@
 use cairn_common::identity::{
-    AppearanceSnapshot, AppearanceTransport, PrincipalRef, VerificationMethod, VerificationStatus,
+    Address, AppearanceSnapshot, PrincipalRef, VerificationMethod, VerificationStatus,
 };
+use cairn_db::storage::security_key_ceremonies::RemoteBinding;
 use cairn_db::storage::security_keys::{
     self as store, SecurityKeyEvent, SecurityKeyId, SecurityKeyScope,
 };
@@ -28,7 +29,7 @@ pub(crate) fn require_device_owner(
         }
         _ => false,
     };
-    if evidence.transport != AppearanceTransport::AuthenticatedDesktop
+    if !appearance.carries_operator_verification()
         || !cairn_common::operator_floor::Evidence::DeviceOwner.admits(method)
         || verification.status() != VerificationStatus::Verified
         || !credential_fits
@@ -42,6 +43,16 @@ pub(crate) fn require_device_owner(
         );
     }
     Ok(())
+}
+
+pub(crate) fn remote_ceremony(appearance: &AppearanceSnapshot) -> Option<RemoteBinding> {
+    match &appearance.evidence().address {
+        Address::Device { enrollment_id } => Some(RemoteBinding {
+            enrollment_id: enrollment_id.clone(),
+            text: None,
+        }),
+        _ => None,
+    }
 }
 
 pub(crate) fn is_timestamp(appearance: &AppearanceSnapshot) -> bool {
