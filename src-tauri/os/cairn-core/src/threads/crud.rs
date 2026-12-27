@@ -85,7 +85,7 @@ pub async fn update_with_lifecycle(
             db,
             &session_job_id,
             &selection.backend,
-            None,
+            crate::sessions::queries::JobModelUpdate::AlreadySeated(selection.model.as_str()),
         )
         .await
         .map_err(CairnError::Internal)?;

@@ -2,6 +2,7 @@ use cairn_db::turso::params;
 
 use crate::models::AgentSnapshot;
 use crate::orchestrator::Orchestrator;
+use crate::sessions::queries::JobModelUpdate;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub async fn update_execution_agent(
@@ -100,14 +101,18 @@ pub async fn update_execution_agent(
 
     if let Some(selection) = model_edit.as_ref() {
         for job_id in &job_ids {
-            let unseated_model = (!thread_pins.iter().any(|(id, _)| id == job_id))
-                .then_some(selection.model.as_str());
+            let model = selection.model.as_str();
+            let update = if thread_pins.iter().any(|(id, _)| id == job_id) {
+                JobModelUpdate::AlreadySeated(model)
+            } else {
+                JobModelUpdate::Write(model)
+            };
             crate::execution::provider_change::apply_for_job(
                 orch,
                 db,
                 job_id,
                 &selection.backend,
-                unseated_model,
+                update,
             )
             .await?;
         }

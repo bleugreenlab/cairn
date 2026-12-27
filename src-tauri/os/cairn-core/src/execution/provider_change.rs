@@ -3,7 +3,7 @@ use cairn_models::types::catalog::VerbKind;
 
 use crate::models::{Model, ModelSelection, SessionStatus};
 use crate::orchestrator::Orchestrator;
-use crate::sessions::queries::RotationCommit;
+use crate::sessions::queries::{JobModelUpdate, RotationCommit};
 use cairn_core_base::storage::LocalDb;
 
 pub fn resolve_model_edit(
@@ -53,7 +53,7 @@ pub async fn apply_for_job(
     db: &LocalDb,
     job_id: &str,
     to_backend: &str,
-    model: Option<&str>,
+    model: JobModelUpdate<'_>,
 ) -> Result<bool, String> {
     let open_session = match db
         .query_opt_text(
@@ -70,7 +70,9 @@ pub async fn apply_for_job(
     let Some(session) = open_session.filter(|session| {
         session.status == SessionStatus::Open && !session.backend.eq_ignore_ascii_case(to_backend)
     }) else {
-        set_job_model(db, job_id, model).await?;
+        if let Some(model) = model.unwritten() {
+            set_job_model(db, job_id, model).await?;
+        }
         return Ok(false);
     };
 
@@ -127,10 +129,7 @@ pub async fn apply_for_job(
     Ok(true)
 }
 
-async fn set_job_model(db: &LocalDb, job_id: &str, model: Option<&str>) -> Result<(), String> {
-    let Some(model) = model else {
-        return Ok(());
-    };
+async fn set_job_model(db: &LocalDb, job_id: &str, model: &str) -> Result<(), String> {
     let job_id = job_id.to_string();
     let model = model.to_string();
     db.write(|conn| {
@@ -232,6 +231,85 @@ pub(crate) mod tests {
             resolve(Some("inference"), QWEN_LOCAL),
             pinned("inference", QWEN_LOCAL)
         );
+    }
+
+    async fn apply_to_claude_job(
+        to_backend: &str,
+        update: JobModelUpdate<'_>,
+    ) -> (bool, Option<String>, Option<String>, Vec<serde_json::Value>) {
+        use cairn_core_base::storage::RowExt;
+        let orch = orchestrator().await;
+        let db = &orch.db.local;
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+              VALUES ('p', 'default', 'Project', 'PC', '/tmp/pc', 1, 1);
+             INSERT INTO jobs(id, project_id, status, model, selection, current_session_id, created_at, updated_at)
+              VALUES ('j', 'p', 'running', 'concurrent', '{}', 's', 1, 1);
+             INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+              VALUES ('s', 'j', 'claude', 'open', 1, 1, 1);
+             INSERT INTO runs(id, job_id, session_id, status, created_at, updated_at)
+              VALUES ('r', 'j', 's', 'exited', 1, 1);",
+        )
+        .await
+        .unwrap();
+
+        let rotated = apply_for_job(&orch, db, "j", to_backend, update)
+            .await
+            .unwrap();
+        let (model, selection) = db
+            .query_one(
+                "SELECT model, selection FROM jobs WHERE id = 'j'",
+                (),
+                |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap();
+        let boundaries = db
+            .query_all(
+                "SELECT data FROM events WHERE event_type = 'system:session_boundary'",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|data| {
+                serde_json::from_str::<serde_json::Value>(data).unwrap()["raw"]["model"].clone()
+            })
+            .collect();
+        (rotated, model, selection, boundaries)
+    }
+
+    #[tokio::test]
+    async fn an_already_seated_model_is_announced_without_rewriting_the_job() {
+        let kept = (Some("concurrent".to_string()), Some("{}".to_string()));
+        let seated = JobModelUpdate::AlreadySeated("gpt-5-codex");
+
+        let (rotated, model, selection, boundaries) = apply_to_claude_job("codex", seated).await;
+        assert!(rotated);
+        assert_eq!((model, selection), kept);
+        assert_eq!(boundaries, ["gpt-5-codex"]);
+
+        let (rotated, model, selection, boundaries) = apply_to_claude_job("claude", seated).await;
+        assert!(!rotated);
+        assert_eq!((model, selection), kept);
+        assert!(boundaries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unseated_model_is_written_whether_or_not_the_session_rotates() {
+        let written = (Some("next".to_string()), None);
+        let unseated = JobModelUpdate::Write("next");
+
+        let (rotated, model, selection, boundaries) = apply_to_claude_job("codex", unseated).await;
+        assert!(rotated);
+        assert_eq!((model, selection), written);
+        assert_eq!(boundaries, ["next"]);
+
+        let (rotated, model, selection, boundaries) = apply_to_claude_job("claude", unseated).await;
+        assert!(!rotated);
+        assert_eq!((model, selection), written);
+        assert!(boundaries.is_empty());
     }
 
     #[tokio::test]

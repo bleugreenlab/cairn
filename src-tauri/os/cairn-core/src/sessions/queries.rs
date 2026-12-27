@@ -133,6 +133,27 @@ pub async fn list_unconfirmed_spawned_launch_sessions(
     .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobModelUpdate<'a> {
+    Write(&'a str),
+    AlreadySeated(&'a str),
+}
+
+impl<'a> JobModelUpdate<'a> {
+    pub(crate) fn model(self) -> &'a str {
+        match self {
+            Self::Write(model) | Self::AlreadySeated(model) => model,
+        }
+    }
+
+    pub(crate) fn unwritten(self) -> Option<&'a str> {
+        match self {
+            Self::Write(model) => Some(model),
+            Self::AlreadySeated(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RotationCommit {
     pub model: Option<String>,
@@ -152,11 +173,11 @@ impl RotationCommit {
     pub(crate) fn provider_change(
         from_backend: &str,
         to_backend: &str,
-        model: Option<&str>,
+        model: JobModelUpdate<'_>,
         run_id: Option<String>,
     ) -> Self {
         Self {
-            model: model.map(str::to_string),
+            model: model.unwritten().map(str::to_string),
             boundary: run_id.map(|run_id| BoundaryCommit {
                 run_id,
                 turn_id: None,
@@ -164,7 +185,7 @@ impl RotationCommit {
                     "kind": "provider_change",
                     "fromBackend": from_backend,
                     "toBackend": to_backend,
-                    "model": model,
+                    "model": model.model(),
                 }),
             }),
             adopt_pending_turn: None,
@@ -419,7 +440,7 @@ mod tests {
         Some(RotationCommit::provider_change(
             "claude",
             "codex",
-            Some("gpt-5-codex"),
+            JobModelUpdate::Write("gpt-5-codex"),
             Some("run-pc".to_string()),
         ))
     }
