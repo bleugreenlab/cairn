@@ -507,7 +507,7 @@ async fn produce_sql_resource(
         }) => sql_read_failure(
             format!(
                 "{} Narrow it (an indexed predicate, a LIMIT) so it finishes between folds, or \
-                 run it against a clone (docs/database.md, \"Taking a census\").",
+                 run it against a clone (docs/retention.md, \"Taking a census\").",
                 cairn_core::internal::resource_support::sql_values::maintenance_interruption(
                     elapsed,
                     attempts,

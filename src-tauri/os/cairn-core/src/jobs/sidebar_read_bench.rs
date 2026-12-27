@@ -1148,7 +1148,7 @@ async fn sidebar_reads_at_production_row_counts() {
 }
 
 // WHY: Production clone reads require the monitored issue-projection route in
-// docs/database.md; never point this probe at a live database.
+// docs/retention.md; never point this probe at a live database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "measurement against an external database; set CAIRN_MEASURE_DB"]
 async fn projection_cost_on_a_database_clone() {

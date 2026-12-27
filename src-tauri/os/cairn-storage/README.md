@@ -11,7 +11,7 @@ Provides object storage, disposable local content caching, and reusable backup p
 
 The direct workspace dependencies are `cairn-db` for content-store interfaces and `cairn-tls` for TLS. `cairn-core-base` composes storage into its archival services, and `cairn-core` uses it from application flows. Application backup scheduling and credential policy stay with callers.
 
-The content storage and backup design is in `docs/database.md` in the private repository.
+In the private repository, the content storage design is in `docs/retention.md` and the backup design is in `docs/database.md`.
 
 ## Testing
 

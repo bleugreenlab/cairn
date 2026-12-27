@@ -108,7 +108,7 @@ fn check_db(path: &str) -> Res<()> {
     let dir = canonical_parent(Path::new(path));
     if live_dirs().iter().any(|live| Some(live) == dir.as_ref()) {
         return Err(format!(
-            "{path} is in a live Cairn data directory; clone it first (see \"Taking a census\" in docs/database.md)"
+            "{path} is in a live Cairn data directory; clone it first (see \"Taking a census\" in docs/retention.md)"
         ));
     }
     Ok(())
