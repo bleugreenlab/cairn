@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
@@ -11,10 +10,7 @@ static ADMISSION_STATES: OnceLock<Mutex<HashMap<&'static str, (&'static str, Str
     OnceLock::new();
 static IMESSAGE_ADMISSION_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
 static TELEGRAM_ADMISSION_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
-static OPERATOR_PRESENCE_STATE: OnceLock<Mutex<OperatorPresenceState>> = OnceLock::new();
-static DESKTOP_ACTIVITY_STATE: OnceLock<Mutex<DesktopActivityState>> = OnceLock::new();
 const ADMISSION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
-const DESKTOP_ACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn telegram_admission_wake() -> &'static tokio::sync::Notify {
     TELEGRAM_ADMISSION_WAKE.get_or_init(tokio::sync::Notify::new)
@@ -42,91 +38,6 @@ pub fn provider_notify_fit(
         runtime.notify_overflow(context_header, body),
         runtime.capabilities().max_text_len,
     ))
-}
-
-fn resolve_presence_with_lock(
-    state: &mut OperatorPresenceState,
-    inferred: OperatorPresence,
-    locked: bool,
-    now: Instant,
-) -> OperatorPresence {
-    if locked && state.mode == OperatorPresenceMode::Active {
-        state.mode = OperatorPresenceMode::Auto;
-    }
-    resolve_presence(state, inferred, now)
-}
-
-fn select_inferred_presence(
-    desktop: Option<OperatorPresence>,
-    channel_fallback: OperatorPresence,
-) -> OperatorPresence {
-    desktop.unwrap_or(channel_fallback)
-}
-
-#[derive(Debug, Default)]
-struct DesktopActivityState {
-    last_sample: Option<DesktopPresenceSample>,
-}
-
-type PresenceClock = tokio::time::Instant;
-
-#[derive(Debug, Clone, Copy)]
-struct DesktopPresenceSample {
-    sampled_at: PresenceClock,
-    idle_seconds: u64,
-    locked: bool,
-}
-
-fn desktop_activity_state() -> &'static Mutex<DesktopActivityState> {
-    DESKTOP_ACTIVITY_STATE.get_or_init(|| Mutex::new(DesktopActivityState::default()))
-}
-
-pub fn report_desktop_presence(idle_seconds: u64, locked: bool) {
-    desktop_activity_state()
-        .lock()
-        .expect("operator presence state lock poisoned")
-        .last_sample = Some(DesktopPresenceSample {
-        sampled_at: PresenceClock::now(),
-        idle_seconds,
-        locked,
-    });
-}
-
-fn desktop_inferred_presence(
-    sample: Option<DesktopPresenceSample>,
-    now: PresenceClock,
-) -> Option<(OperatorPresence, bool)> {
-    sample.map(|sample| {
-        let sample_age = now.saturating_duration_since(sample.sampled_at);
-        let effective_idle = Duration::from_secs(sample.idle_seconds).saturating_add(sample_age);
-        let presence = if !sample.locked && effective_idle < DESKTOP_ACTIVITY_TIMEOUT {
-            OperatorPresence::Present
-        } else {
-            OperatorPresence::Away
-        };
-        (presence, sample.locked)
-    })
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OperatorPresenceStatus {
-    pub mode: OperatorPresenceMode,
-    pub presence: OperatorPresence,
-}
-
-pub async fn operator_presence_status() -> OperatorPresenceStatus {
-    let runtime = runtime_slot()
-        .lock()
-        .expect("channel runtime lock poisoned")
-        .clone();
-    let provider = runtime.get("imessage").or_else(|| runtime.values().next());
-    let presence = operator_presence(provider.map(|provider| provider.as_ref())).await;
-    let mode = presence_state()
-        .lock()
-        .expect("operator presence state lock poisoned")
-        .mode;
-    OperatorPresenceStatus { mode, presence }
 }
 
 fn admission_state_slot() -> &'static Mutex<HashMap<&'static str, (&'static str, String)>> {
@@ -253,92 +164,6 @@ pub fn register_test_runtime(
     Registered(provider)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum OperatorPresenceMode {
-    #[default]
-    Auto,
-    Active,
-    Idle,
-}
-
-#[derive(Debug)]
-struct OperatorPresenceState {
-    mode: OperatorPresenceMode,
-}
-
-impl Default for OperatorPresenceState {
-    fn default() -> Self {
-        Self {
-            mode: OperatorPresenceMode::Auto,
-        }
-    }
-}
-
-fn presence_state() -> &'static Mutex<OperatorPresenceState> {
-    OPERATOR_PRESENCE_STATE.get_or_init(|| Mutex::new(OperatorPresenceState::default()))
-}
-
-fn resolve_presence(
-    state: &mut OperatorPresenceState,
-    inferred: OperatorPresence,
-    _now: Instant,
-) -> OperatorPresence {
-    match state.mode {
-        OperatorPresenceMode::Auto => inferred,
-        OperatorPresenceMode::Active => OperatorPresence::Present,
-        OperatorPresenceMode::Idle => OperatorPresence::Away,
-    }
-}
-
-pub fn operator_presence_mode() -> OperatorPresenceMode {
-    presence_state()
-        .lock()
-        .expect("operator presence state lock poisoned")
-        .mode
-}
-
-pub fn set_operator_presence_mode(mode: OperatorPresenceMode) {
-    let mut state = presence_state()
-        .lock()
-        .expect("operator presence state lock poisoned");
-    state.mode = mode;
-}
-
-pub async fn operator_presence(provider: Option<&dyn ChannelProvider>) -> OperatorPresence {
-    let mode = presence_state()
-        .lock()
-        .expect("operator presence state lock poisoned")
-        .mode;
-    let desktop_inferred = desktop_inferred_presence(
-        desktop_activity_state()
-            .lock()
-            .expect("desktop activity state lock poisoned")
-            .last_sample,
-        PresenceClock::now(),
-    );
-    let channel_fallback = match desktop_inferred {
-        Some(_) => OperatorPresence::Away,
-        None => match provider {
-            Some(provider) => provider.operator_presence().await,
-            None if mode == OperatorPresenceMode::Active => OperatorPresence::Present,
-            None => OperatorPresence::Away,
-        },
-    };
-    let inferred = select_inferred_presence(
-        desktop_inferred.map(|(presence, _)| presence),
-        channel_fallback,
-    );
-    resolve_presence_with_lock(
-        &mut presence_state()
-            .lock()
-            .expect("operator presence state lock poisoned"),
-        inferred,
-        desktop_inferred.is_some_and(|(_, locked)| locked),
-        Instant::now(),
-    )
-}
-
 const TELEGRAM_OWN_ID_GUIDANCE: &str =
     "This is the bot's own ID; use your Telegram user ID — message @userinfobot to get it";
 
@@ -370,9 +195,16 @@ pub mod bindings;
 pub mod default_project;
 pub mod label;
 pub mod ledger;
+mod presence;
 pub mod settings;
 pub mod submission;
 pub mod titles;
+
+pub use presence::{
+    operator_presence, operator_presence_mode, operator_presence_status, report_desktop_presence,
+    report_external_presence, set_operator_presence_mode, ExternalPresence, OperatorPresenceMode,
+    OperatorPresenceStatus,
+};
 
 pub use cairn_channels::{
     address, conversation_capabilities, telegram, ChannelCapabilities, ChannelHealth,
@@ -384,105 +216,6 @@ pub use cairn_channels::{
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    #[serial_test::serial(operator_presence)]
-    async fn presence_status_remains_operable_without_a_channel_runtime() {
-        assert!(runtime_slot().lock().unwrap().is_empty());
-
-        set_operator_presence_mode(OperatorPresenceMode::Active);
-        let active = operator_presence_status().await;
-        assert_eq!(active.mode, OperatorPresenceMode::Active);
-        assert_eq!(active.presence, OperatorPresence::Present);
-
-        set_operator_presence_mode(OperatorPresenceMode::Idle);
-        let idle = operator_presence_status().await;
-        assert_eq!(idle.mode, OperatorPresenceMode::Idle);
-        assert_eq!(idle.presence, OperatorPresence::Away);
-
-        set_operator_presence_mode(OperatorPresenceMode::Auto);
-    }
-
-    #[test]
-    fn desktop_inference_is_independent_of_remote_channel_residency() {
-        assert_eq!(
-            select_inferred_presence(Some(OperatorPresence::Present), OperatorPresence::Away,),
-            OperatorPresence::Present
-        );
-        assert_eq!(
-            select_inferred_presence(Some(OperatorPresence::Away), OperatorPresence::Present),
-            OperatorPresence::Away
-        );
-    }
-
-    #[test]
-    fn desktop_activity_expires_after_the_presence_window() {
-        let start = PresenceClock::now();
-        assert_eq!(desktop_inferred_presence(None, start), None);
-        let sample = DesktopPresenceSample {
-            sampled_at: start,
-            idle_seconds: 0,
-            locked: false,
-        };
-        assert_eq!(
-            desktop_inferred_presence(
-                Some(sample),
-                start + DESKTOP_ACTIVITY_TIMEOUT - Duration::from_millis(1),
-            ),
-            Some((OperatorPresence::Present, false))
-        );
-        assert_eq!(
-            desktop_inferred_presence(Some(sample), start + DESKTOP_ACTIVITY_TIMEOUT),
-            Some((OperatorPresence::Away, false))
-        );
-    }
-
-    #[test]
-    fn manual_presence_remains_pinned_despite_contrary_inference() {
-        let start = Instant::now();
-        let mut state = OperatorPresenceState {
-            mode: OperatorPresenceMode::Idle,
-        };
-
-        assert_eq!(
-            resolve_presence(&mut state, OperatorPresence::Present, start),
-            OperatorPresence::Away
-        );
-        assert_eq!(
-            resolve_presence(
-                &mut state,
-                OperatorPresence::Present,
-                start + Duration::from_secs(3_600)
-            ),
-            OperatorPresence::Away
-        );
-        assert_eq!(state.mode, OperatorPresenceMode::Idle);
-    }
-
-    #[test]
-    fn screen_lock_releases_a_manual_active_pin() {
-        let mut state = OperatorPresenceState {
-            mode: OperatorPresenceMode::Active,
-        };
-        assert_eq!(
-            resolve_presence_with_lock(&mut state, OperatorPresence::Away, true, Instant::now()),
-            OperatorPresence::Away
-        );
-        assert_eq!(state.mode, OperatorPresenceMode::Auto);
-    }
-
-    #[test]
-    fn matching_inference_does_not_clear_a_manual_presence() {
-        let start = Instant::now();
-        let mut state = OperatorPresenceState {
-            mode: OperatorPresenceMode::Active,
-        };
-        assert_eq!(
-            resolve_presence(&mut state, OperatorPresence::Present, start),
-            OperatorPresence::Present
-        );
-        assert_eq!(state.mode, OperatorPresenceMode::Active);
-    }
 
     #[tokio::test]
     async fn admission_failures_are_paced_collapsed_and_recover_promptly() {

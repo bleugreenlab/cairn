@@ -1,5 +1,7 @@
 use cairn_common::query::QueryParam;
-use cairn_core::channels::{ledger, ConversationAddress, ConversationProvider};
+use cairn_core::channels::{
+    ledger, ConversationAddress, ConversationProvider, OperatorPresence, OperatorPresenceStatus,
+};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::ReadLimits;
@@ -49,17 +51,50 @@ async fn sender_home(
     Ok(Some(agent.home))
 }
 
+fn elapsed(ms: i64) -> Option<String> {
+    let minutes = ms / 60_000;
+    match minutes {
+        ..=0 => None,
+        1..=59 => Some(format!("{minutes}m")),
+        60..=1_439 => Some(format!("{}h {}m", minutes / 60, minutes % 60)),
+        _ => Some(format!("{}d {}h", minutes / 1_440, minutes % 1_440 / 60)),
+    }
+}
+
+fn presence_line(status: &OperatorPresenceStatus, now_ms: i64) -> String {
+    let at_desk = status.presence == OperatorPresence::Present;
+    let details: Vec<String> = status
+        .since_ms
+        .and_then(|since| elapsed(now_ms.saturating_sub(since)))
+        .into_iter()
+        .chain((at_desk && status.screen_locked == Some(true)).then(|| "screen locked".into()))
+        .collect();
+    let mut line = format!("- presence: {}", if at_desk { "at desk" } else { "away" });
+    if !details.is_empty() {
+        line.push_str(&format!(" ({})", details.join(", ")));
+    }
+    match status.source.as_deref() {
+        Some(source) => line.push_str(&format!(" · {source}")),
+        None if !at_desk => line.push_str(" · nothing is reporting"),
+        None => {}
+    }
+    line
+}
+
 pub async fn render_operator(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     params: &[QueryParam],
     limits: ReadLimits,
 ) -> Result<String, String> {
+    let status = cairn_core::channels::operator_presence_status().await;
+    let presence = presence_line(&status, chrono::Utc::now().timestamp_millis());
     render(
         orch,
         request,
         &ConversationProvider::ALL,
         "cairn://operator",
+        Some(&presence),
         params,
         limits,
     )
@@ -75,7 +110,7 @@ pub async fn render_transport(
 ) -> Result<String, String> {
     let uri = format!("cairn://operator/{provider}");
     let provider = provider_named(provider)?;
-    render(orch, request, &[provider], &uri, params, limits).await
+    render(orch, request, &[provider], &uri, None, params, limits).await
 }
 
 async fn render(
@@ -83,6 +118,7 @@ async fn render(
     request: &McpCallbackRequest,
     providers: &[ConversationProvider],
     uri: &str,
+    presence: Option<&str>,
     params: &[QueryParam],
     limits: ReadLimits,
 ) -> Result<String, String> {
@@ -95,6 +131,9 @@ async fn render(
     let limit = bounded_limit(params, uri, limits, 20, 200)?;
     let home = sender_home(orch, request).await?;
     let mut out = String::from("# Operator\n\nAppend {content} to a transport address to send the operator a direct message.\n");
+    if let Some(presence) = presence {
+        out.push_str(&format!("\n{presence}\n"));
+    }
     for &provider in providers {
         let destination = destination(orch, provider);
         let status = transport_status(orch, provider, &destination).await;
@@ -147,4 +186,64 @@ async fn render(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_core::channels::OperatorPresenceMode;
+
+    #[test]
+    fn presence_is_one_line_with_only_what_was_observed() {
+        const MINUTE: i64 = 60_000;
+        let now = 1_800_000_000_000;
+        let line = |presence, source: Option<&str>, screen_locked, minutes: Option<i64>| {
+            let status = OperatorPresenceStatus {
+                mode: OperatorPresenceMode::Auto,
+                presence,
+                source: source.map(str::to_string),
+                screen_locked,
+                since_ms: minutes.map(|minutes| now - minutes * MINUTE),
+            };
+            presence_line(&status, now)
+        };
+        use OperatorPresence::{Away, Present};
+        let sensor = Some("home-assistant");
+        for (rendered, expected) in [
+            (
+                line(Present, Some("desktop"), Some(false), None),
+                "- presence: at desk · desktop",
+            ),
+            (
+                line(Present, sensor, None, Some(14)),
+                "- presence: at desk (14m) · home-assistant",
+            ),
+            (
+                line(Present, sensor, Some(true), None),
+                "- presence: at desk (screen locked) · home-assistant",
+            ),
+            (
+                line(Present, sensor, Some(true), Some(14)),
+                "- presence: at desk (14m, screen locked) · home-assistant",
+            ),
+            (
+                line(Away, Some("manual"), Some(true), Some(0)),
+                "- presence: away · manual",
+            ),
+            (
+                line(Away, sensor, None, Some(125)),
+                "- presence: away (2h 5m) · home-assistant",
+            ),
+            (
+                line(Away, sensor, None, Some(3_000)),
+                "- presence: away (2d 2h) · home-assistant",
+            ),
+            (
+                line(Away, None, None, None),
+                "- presence: away · nothing is reporting",
+            ),
+        ] {
+            assert_eq!(rendered, expected);
+        }
+    }
 }

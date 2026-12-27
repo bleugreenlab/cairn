@@ -285,6 +285,24 @@ pub(crate) fn clauses_need_hydration<'c>(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[serial_test::serial(operator_presence)]
+    async fn routes_see_the_blended_presence() {
+        use crate::channels::{report_external_presence, ExternalPresence};
+        for (state, presence) in [
+            (ExternalPresence::Present, Presence::Active),
+            (ExternalPresence::Away, Presence::Away),
+            (ExternalPresence::Present, Presence::Active),
+            (ExternalPresence::Unknown, Presence::Away),
+        ] {
+            report_external_presence("home-assistant", state, None).unwrap();
+            assert_eq!(
+                presence_str(operator_presence().await),
+                presence_str(presence)
+            );
+        }
+    }
+
     #[test]
     fn stored_fields_drop_hydrated_and_unregistered_fields_and_bound_the_rest() {
         let registry = FactRegistry::default();

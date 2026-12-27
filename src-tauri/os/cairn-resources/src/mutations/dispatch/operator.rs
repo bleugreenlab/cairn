@@ -234,6 +234,30 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(operator_presence)]
+    async fn the_operator_page_leads_with_presence_and_a_transport_page_omits_it() {
+        use cairn_core::channels::{
+            report_desktop_presence, report_external_presence, ExternalPresence,
+        };
+        let orch = orchestrator().await;
+        report_desktop_presence(5, true);
+        report_external_presence("home-assistant", ExternalPresence::Present, None).unwrap();
+        let page = crate::channels::operator_read(&orch, "cairn://operator")
+            .await
+            .unwrap();
+        let transport = crate::channels::operator_read(&orch, "cairn://operator/imessage")
+            .await
+            .unwrap();
+        report_external_presence("home-assistant", ExternalPresence::Unknown, None).unwrap();
+
+        let presence = page
+            .find("\n- presence: at desk (screen locked) · home-assistant\n")
+            .unwrap_or_else(|| panic!("{page}"));
+        assert!(presence < page.find("\n## ").unwrap(), "{page}");
+        assert!(!transport.contains("- presence:"), "{transport}");
+    }
+
+    #[tokio::test]
     async fn direct_appends_queue_plain_text_without_purpose_settings() {
         let orch = orchestrator().await;
         let content = "x".repeat(500);
