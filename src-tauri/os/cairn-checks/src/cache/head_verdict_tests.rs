@@ -271,13 +271,19 @@ async fn the_newest_answer_wins_across_the_expanded_and_template_keys() {
             .unwrap();
     };
     record("expanded-green", "ih-expanded", true, 100);
+    record("suite-tied", "ih-suite", true, 200);
     record("template-red", "ih-template", false, 200);
-    record("suite-green", "ih-suite", true, 300);
     let whole_suite = HashMap::from([("frontend".to_string(), "ih-suite".to_string())]);
     assert_eq!(
         read(&whole_suite),
         answer("template-red", false),
-        "neither an older related green nor the whole suite hides the recorded red"
+        "neither an older related green nor a tied whole-suite green hides the recorded red"
+    );
+    record("suite-green", "ih-suite", true, 300);
+    assert_eq!(
+        read(&whole_suite),
+        answer("suite-green", true),
+        "a strictly newer whole-suite green supersedes the template-keyed red"
     );
     record("expanded-newer", "ih-expanded", true, 400);
     assert_eq!(read(&whole_suite), answer("expanded-newer", true));
