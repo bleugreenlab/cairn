@@ -1,6 +1,7 @@
 pub mod db_job;
 pub mod destination;
 pub mod jj_job;
+pub mod migrate;
 mod restore;
 #[doc(hidden)]
 pub mod scheduler;
@@ -100,7 +101,22 @@ pub struct SignedContext {
     pub cause: StorageCause,
 }
 
+#[derive(Clone)]
+pub struct SnapshotSource {
+    pub backend: Arc<dyn BlobBackend>,
+    pub prefix: String,
+    pub instance_id: String,
+}
+
 impl JobContext {
+    pub fn source(&self) -> SnapshotSource {
+        SnapshotSource {
+            backend: self.backend.clone(),
+            prefix: self.prefix.clone(),
+            instance_id: self.source_instance.clone(),
+        }
+    }
+
     pub async fn for_destination(
         orch: &Orchestrator,
         destination: &BackupDestination,

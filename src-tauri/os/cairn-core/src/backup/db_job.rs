@@ -16,14 +16,14 @@ use sha2::{Digest, Sha256};
 
 use super::{
     backup_error, list_snapshots, remove_tree, BackupJob, JobContext, RestoreOptions,
-    SnapshotSummary, Subject, DB_SUBJECT,
+    SnapshotSource, SnapshotSummary, Subject, DB_SUBJECT,
 };
 use cairn_core_base::storage::{db_set_paths, LocalDb, RowExt, TURSO_MIGRATIONS};
 
 pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(30);
 pub const COMPACT_MEMORY_HEADROOM: u64 = 2 << 30;
 const OBJECT_NAME: &str = "cairn-db.tar.zst";
-const SET_NAME: &str = "cairn.db";
+pub(crate) const SET_NAME: &str = "cairn.db";
 
 pub struct DbJob;
 
@@ -42,16 +42,16 @@ fn source_prefix(ctx: &JobContext) -> String {
 }
 
 fn object_key(ctx: &JobContext, snapshot: &SnapshotId, name: &str) -> Result<String, String> {
-    key_in(ctx, &ctx.instance_id, snapshot, name)
+    key_in(&ctx.prefix, &ctx.instance_id, snapshot, name)
 }
 
 fn key_in(
-    ctx: &JobContext,
+    prefix: &str,
     instance: &str,
     snapshot: &SnapshotId,
     name: &str,
 ) -> Result<String, String> {
-    keys::backup_db_key(&ctx.prefix, &format!("{instance}/{snapshot}/{name}"))
+    keys::backup_db_key(prefix, &format!("{instance}/{snapshot}/{name}"))
         .map_err(|error| error.to_string())
 }
 
@@ -106,7 +106,7 @@ async fn migration_head(db: &LocalDb) -> Result<Option<String>, String> {
     .map_err(|error| format!("read the migration head: {error}"))
 }
 
-async fn open_store(path: &Path) -> Result<LocalDb, String> {
+pub(crate) async fn open_store(path: &Path) -> Result<LocalDb, String> {
     #[cfg(any(test, feature = "test-utils"))]
     let opened = LocalDb::open_unsynced_for_test(path).await;
     #[cfg(not(any(test, feature = "test-utils")))]
@@ -449,16 +449,24 @@ pub async fn prune_for_test(
     prune(ctx, now, pinned).await
 }
 
-async fn read_manifest(ctx: &JobContext, snapshot: &SnapshotId) -> Result<DbManifest, String> {
-    let key = key_in(ctx, &ctx.source_instance, snapshot, manifest::MANIFEST_NAME)?;
-    let manifest = manifest::read::<DbManifest>(ctx.backend.as_ref(), &key)
+async fn read_manifest(
+    source: &SnapshotSource,
+    snapshot: &SnapshotId,
+) -> Result<DbManifest, String> {
+    let key = key_in(
+        &source.prefix,
+        &source.instance_id,
+        snapshot,
+        manifest::MANIFEST_NAME,
+    )?;
+    let manifest = manifest::read::<DbManifest>(source.backend.as_ref(), &key)
         .await
         .map_err(backup_error)?
         .ok_or_else(|| {
             format!(
                 "no committed cairn.db snapshot {snapshot} for instance {}; \
                  `cairn storage backup instances` lists the instances in the bucket",
-                ctx.source_instance
+                source.instance_id
             )
         })?;
     if manifest.snapshot_id != *snapshot {
@@ -542,6 +550,44 @@ pub(crate) async fn verify_restored(
     Ok(counts)
 }
 
+pub(crate) struct RestoredSet {
+    pub manifest: DbManifest,
+    pub downloaded: pipeline::StreamReport,
+    pub counts: Vec<(String, i64)>,
+}
+
+pub(crate) async fn restore_set(
+    source: &SnapshotSource,
+    snapshot: &SnapshotId,
+    into: &Path,
+    quick: bool,
+) -> Result<RestoredSet, String> {
+    let manifest = read_manifest(source, snapshot).await?;
+    let target = into.to_path_buf();
+    let (written, downloaded) = pipeline::download_decompressed(
+        source.backend.as_ref(),
+        &manifest.object_key,
+        expected(&manifest),
+        move |input| pipeline::unpack_tar(input, &target),
+    )
+    .await
+    .map_err(backup_error)?;
+    if !written.iter().any(|name| name == Path::new(SET_NAME)) {
+        return Err(format!("the snapshot's tar holds no {SET_NAME}"));
+    }
+    let counts = verify_restored(
+        &into.join(SET_NAME),
+        quick,
+        manifest.migration_head.as_deref(),
+    )
+    .await?;
+    Ok(RestoredSet {
+        manifest,
+        downloaded,
+        counts,
+    })
+}
+
 fn swap_instructions(into: &Path, live: &Path) -> String {
     let live_dir = live
         .parent()
@@ -592,7 +638,7 @@ impl BackupJob for DbJob {
             .map_err(backup_error)?;
         let mut out = Vec::new();
         for snapshot in snapshots.iter().rev().filter(|snapshot| snapshot.committed) {
-            let Ok(manifest) = read_manifest(ctx, &snapshot.id).await else {
+            let Ok(manifest) = read_manifest(&ctx.source(), &snapshot.id).await else {
                 continue;
             };
             out.push(SnapshotSummary {
@@ -620,7 +666,7 @@ impl BackupJob for DbJob {
         snapshot: &str,
     ) -> Result<String, String> {
         let snapshot = SnapshotId::parse(snapshot)?;
-        let manifest = read_manifest(ctx, &snapshot).await?;
+        let manifest = read_manifest(&ctx.source(), &snapshot).await?;
         let (_, report) = pipeline::download_decompressed(
             ctx.backend.as_ref(),
             &manifest.object_key,
@@ -645,27 +691,14 @@ impl BackupJob for DbJob {
         publish_as: &Path,
         options: &RestoreOptions,
     ) -> Result<String, String> {
-        let into = work;
-        let manifest = read_manifest(ctx, snapshot).await?;
-        let target = into.to_path_buf();
-        let downloaded = pipeline::download_decompressed(
-            ctx.backend.as_ref(),
-            &manifest.object_key,
-            expected(&manifest),
-            move |input| pipeline::unpack_tar(input, &target),
-        )
-        .await
-        .map_err(backup_error)?;
-        let (written, report) = downloaded;
-        let restored = into.join(SET_NAME);
-        if !written.iter().any(|name| name == Path::new(SET_NAME)) {
-            return Err(format!("the snapshot's tar holds no {SET_NAME}"));
-        }
-        let counts =
-            verify_restored(&restored, options.quick, manifest.migration_head.as_deref()).await?;
+        let RestoredSet {
+            manifest,
+            downloaded: report,
+            counts,
+        } = restore_set(&ctx.source(), snapshot, work, options.quick).await?;
         let mut forked = None;
         if options.fork_instance {
-            let db = LocalDb::open(&restored)
+            let db = LocalDb::open(work.join(SET_NAME))
                 .await
                 .map_err(|error| format!("open the restored database: {error}"))?;
             forked = Some(

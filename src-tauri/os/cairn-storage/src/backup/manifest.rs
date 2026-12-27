@@ -124,6 +124,49 @@ impl Manifest for JjManifest {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovedProject {
+    pub id: String,
+    pub key: String,
+    pub workspace: bool,
+    pub repo_path: String,
+    pub store_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotId>,
+    pub git_config: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveManifest {
+    pub format_version: u32,
+    pub kind: String,
+    pub snapshot_id: SnapshotId,
+    pub instance_id: String,
+    pub device_id: String,
+    pub created_at: String,
+    pub cairn_version: String,
+    pub source_home: String,
+    pub storage_backend: String,
+    pub custom_archive: bool,
+    pub db_snapshot: SnapshotId,
+    pub projects: Vec<MovedProject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_yaml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blobs: Option<IndexObject>,
+}
+
+impl MoveManifest {
+    pub const KIND: &'static str = "home-move";
+}
+
+impl Manifest for MoveManifest {
+    const KIND: &'static str = MoveManifest::KIND;
+    fn snapshot_id(&self) -> &SnapshotId {
+        &self.snapshot_id
+    }
+}
+
 pub fn parse<M: Manifest>(bytes: &[u8]) -> Result<M, BackupError> {
     #[derive(Deserialize)]
     struct Head {

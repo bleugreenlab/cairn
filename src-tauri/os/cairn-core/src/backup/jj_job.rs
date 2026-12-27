@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use cairn_config::storage::BackupSettings;
 use cairn_db::storage::backups::{BackupOutcome, BackupRun, BackupStream, RunFinish};
-use cairn_storage::backend::Payload;
+use cairn_storage::backend::{BlobBackend, Payload};
 use cairn_storage::backup::id::SnapshotId;
 use cairn_storage::backup::manifest::{
     self, GitSummary, IndexObject, JjManifest, StateObject, TreeTotals, FORMAT_VERSION,
@@ -19,8 +19,9 @@ use sha2::{Digest, Sha256};
 
 use super::{
     apply_retention, backup_error, list_snapshots, remove_tree, BackupJob, JobContext,
-    RestoreOptions, SnapshotSummary, Subject,
+    RestoreOptions, SnapshotSource, SnapshotSummary, Subject,
 };
+use cairn_core_base::jj::JjEnv;
 use cairn_core_base::storage::RowExt;
 
 pub struct JjJob;
@@ -232,7 +233,7 @@ fn tree_files(
     Ok(out)
 }
 
-fn generation(jj: &Path, git: &Path) -> std::io::Result<String> {
+pub(crate) fn generation(jj: &Path, git: &Path) -> std::io::Result<String> {
     let mut files = Vec::new();
     for (root, prefix) in [
         (jj.join("repo/op_heads/heads"), "op"),
@@ -288,7 +289,7 @@ pub fn ref_lines(git: &Path) -> Vec<String> {
         .collect()
 }
 
-fn refs_digest(lines: &[String]) -> String {
+pub(crate) fn refs_digest(lines: &[String]) -> String {
     sha256_hex(lines.join("\n").as_bytes())
 }
 
@@ -637,15 +638,15 @@ async fn capture(
 }
 
 fn tree_keys(ctx: &JobContext, project_id: &str) -> TreeKeys {
-    keys_in(ctx, &ctx.instance_id, project_id)
+    keys_in(&ctx.prefix, &ctx.instance_id, project_id)
 }
 
-fn source_keys(ctx: &JobContext, project_id: &str) -> TreeKeys {
-    keys_in(ctx, &ctx.source_instance, project_id)
+fn source_keys(source: &SnapshotSource, project_id: &str) -> TreeKeys {
+    keys_in(&source.prefix, &source.instance_id, project_id)
 }
 
-fn keys_in(ctx: &JobContext, instance: &str, project_id: &str) -> TreeKeys {
-    TreeKeys::new(format!("{}backups/jj/{instance}/{project_id}/", ctx.prefix))
+fn keys_in(prefix: &str, instance: &str, project_id: &str) -> TreeKeys {
+    TreeKeys::new(format!("{prefix}backups/jj/{instance}/{project_id}/"))
 }
 
 fn snapshot_key(keys: &TreeKeys, snapshot: &SnapshotId, name: &str) -> String {
@@ -657,27 +658,29 @@ fn cache_dir(ctx: &JobContext, project_id: &str) -> PathBuf {
 }
 
 async fn read_manifest(
-    ctx: &JobContext,
+    backend: &dyn BlobBackend,
     keys: &TreeKeys,
     snapshot: &SnapshotId,
 ) -> Result<Option<JjManifest>, BackupError> {
     manifest::read::<JjManifest>(
-        ctx.backend.as_ref(),
+        backend,
         &snapshot_key(keys, snapshot, manifest::MANIFEST_NAME),
     )
     .await
 }
 
-async fn read_index(ctx: &JobContext, manifest: &JjManifest) -> Result<Index, BackupError> {
-    let bytes = ctx
-        .backend
-        .get_bytes(&manifest.index.key)
+pub(crate) async fn read_index(
+    backend: &dyn BlobBackend,
+    index: &IndexObject,
+) -> Result<Index, BackupError> {
+    let bytes = backend
+        .get_bytes(&index.key)
         .await?
-        .ok_or_else(|| BackupError::Missing(manifest.index.key.clone()))?;
-    if sha256_hex(&bytes) != manifest.index.sha256 {
+        .ok_or_else(|| BackupError::Missing(index.key.clone()))?;
+    if sha256_hex(&bytes) != index.sha256 {
         return Err(BackupError::Integrity(format!(
             "index {} does not match its manifest",
-            manifest.index.key
+            index.key
         )));
     }
     Index::from_bytes(&bytes)
@@ -706,8 +709,9 @@ async fn previous_index(
     let Some(latest) = snapshots.iter().rev().find(|snapshot| snapshot.committed) else {
         return Ok(None);
     };
-    match read_manifest(ctx, keys, &latest.id).await? {
-        Some(manifest) => read_index(ctx, &manifest).await.map(Some),
+    let backend = ctx.backend.as_ref();
+    match read_manifest(backend, keys, &latest.id).await? {
+        Some(manifest) => read_index(backend, &manifest.index).await.map(Some),
         None => Ok(None),
     }
 }
@@ -729,7 +733,7 @@ fn write_cache(ctx: &JobContext, project_id: &str, snapshot: &SnapshotId, index:
 }
 
 fn jj_version(ctx: &JobContext, cwd: &Path) -> String {
-    cairn_core_base::jj::environment(&ctx.orch.jj_binary_path, &ctx.orch.config_dir)
+    jj_env(ctx)
         .run(cwd, &["--version"], "jj --version")
         .unwrap_or_else(|_| "unknown".into())
 }
@@ -1084,12 +1088,12 @@ async fn prune(
     }
     let mut referenced = BTreeSet::new();
     for kept in &pruned.kept {
-        let manifest = read_manifest(ctx, keys, kept)
+        let manifest = read_manifest(ctx.backend.as_ref(), keys, kept)
             .await
             .map_err(backup_error)?
             .ok_or_else(|| format!("kept snapshot {kept} lost its manifest"))?;
         referenced.extend(
-            read_index(ctx, &manifest)
+            read_index(ctx.backend.as_ref(), &manifest.index)
                 .await
                 .map_err(backup_error)?
                 .referenced_keys(),
@@ -1126,20 +1130,20 @@ async fn project_key(ctx: &JobContext, project_id: &str) -> Result<String, Strin
         .ok_or_else(|| format!("no project {project_id}"))
 }
 
-async fn committed_manifest(
-    ctx: &JobContext,
+pub(crate) async fn committed_manifest(
+    source: &SnapshotSource,
     project_id: &str,
     snapshot: &SnapshotId,
-) -> Result<(TreeKeys, JjManifest), String> {
-    let keys = source_keys(ctx, project_id);
-    let manifest = read_manifest(ctx, &keys, snapshot)
+) -> Result<JjManifest, String> {
+    let keys = source_keys(source, project_id);
+    let manifest = read_manifest(source.backend.as_ref(), &keys, snapshot)
         .await
         .map_err(backup_error)?
         .ok_or_else(|| {
             format!(
                 "no committed jj snapshot {snapshot} of project {project_id} for instance {}; \
                  `cairn storage backup instances` lists the instances in the bucket",
-                ctx.source_instance
+                source.instance_id
             )
         })?;
     if manifest.snapshot_id != *snapshot || manifest.project_id != project_id {
@@ -1147,10 +1151,10 @@ async fn committed_manifest(
             "the manifest of {snapshot} commits another snapshot"
         ));
     }
-    Ok((keys, manifest))
+    Ok(manifest)
 }
 
-fn run_git(git: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_git(git: &Path, args: &[&str]) -> Result<String, String> {
     let output = cairn_platform::env::git()
         .arg("--git-dir")
         .arg(git)
@@ -1172,7 +1176,7 @@ fn run_git(git: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn git_ref_lines(git: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn git_ref_lines(git: &Path) -> Result<Vec<String>, String> {
     let listed = run_git(
         git,
         &[
@@ -1196,22 +1200,26 @@ fn git_ref_lines(git: &Path) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-async fn restore_into(
-    ctx: &JobContext,
+pub(crate) async fn restore_into(
+    source: &SnapshotSource,
+    jj: JjEnv,
     project_id: &str,
     snapshot: &SnapshotId,
     into: &Path,
     display: &Path,
 ) -> Result<String, String> {
-    let (_, manifest) = committed_manifest(ctx, project_id, snapshot).await?;
-    let index = read_index(ctx, &manifest).await.map_err(backup_error)?;
+    let backend = source.backend.as_ref();
+    let manifest = committed_manifest(source, project_id, snapshot).await?;
+    let index = read_index(backend, &manifest.index)
+        .await
+        .map_err(backup_error)?;
     let tree_dir = into.join(".restore-tree");
-    let restored = tree::restore_tree(ctx.backend.as_ref(), &index, &tree_dir)
+    let restored = tree::restore_tree(backend, &index, &tree_dir)
         .await
         .map_err(backup_error)?;
     let target = tree_dir.clone();
     let (state_files, _) = pipeline::download_decompressed(
-        ctx.backend.as_ref(),
+        backend,
         &manifest.state.key,
         Expected {
             sha256_compressed: Some(manifest.state.sha256_compressed.clone()),
@@ -1272,7 +1280,6 @@ async fn restore_into(
             return Err(format!("the restored store lacks operation head {head}"));
         }
     }
-    let jj = cairn_core_base::jj::environment(&ctx.orch.jj_binary_path, &ctx.orch.config_dir);
     let store_for = store.clone();
     let op = tokio::task::spawn_blocking(move || {
         jj.run(
@@ -1294,6 +1301,10 @@ async fn restore_into(
         state_files.len(),
         op.lines().next().unwrap_or("").trim(),
     ))
+}
+
+fn jj_env(ctx: &JobContext) -> JjEnv {
+    cairn_core_base::jj::environment(&ctx.orch.jj_binary_path, &ctx.orch.config_dir)
 }
 
 #[async_trait]
@@ -1320,13 +1331,14 @@ impl BackupJob for JjJob {
     }
 
     async fn list(&self, ctx: &JobContext, subject: &str) -> Result<Vec<SnapshotSummary>, String> {
-        let keys = source_keys(ctx, subject);
+        let keys = source_keys(&ctx.source(), subject);
         let snapshots = list_snapshots(ctx.backend.as_ref(), &keys.snapshots())
             .await
             .map_err(backup_error)?;
         let mut out = Vec::new();
         for snapshot in snapshots.iter().rev().filter(|snapshot| snapshot.committed) {
-            let Ok(Some(manifest)) = read_manifest(ctx, &keys, &snapshot.id).await else {
+            let Ok(Some(manifest)) = read_manifest(ctx.backend.as_ref(), &keys, &snapshot.id).await
+            else {
                 continue;
             };
             if manifest.snapshot_id != snapshot.id {
@@ -1359,9 +1371,17 @@ impl BackupJob for JjJob {
             .staging_root()
             .join(format!("verify-jj-{subject}-{snapshot}"));
         remove_tree(&scratch);
-        let report = restore_into(ctx, subject, &snapshot, &scratch, &scratch).await;
+        let restored = restore_into(
+            &ctx.source(),
+            jj_env(ctx),
+            subject,
+            &snapshot,
+            &scratch,
+            &scratch,
+        )
+        .await;
         remove_tree(&scratch);
-        report.map(|report| format!("Verified (nothing kept): {report}"))
+        restored.map(|report| format!("Verified (nothing kept): {report}"))
     }
 
     async fn restore(
@@ -1373,7 +1393,15 @@ impl BackupJob for JjJob {
         publish_as: &Path,
         _options: &RestoreOptions,
     ) -> Result<String, String> {
-        let mut report = restore_into(ctx, subject, snapshot, work, publish_as).await?;
+        let mut report = restore_into(
+            &ctx.source(),
+            jj_env(ctx),
+            subject,
+            snapshot,
+            work,
+            publish_as,
+        )
+        .await?;
         let into = publish_as;
         let live = project_repo(ctx, subject)
             .await

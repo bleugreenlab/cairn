@@ -12,7 +12,7 @@ use tokio::sync::{Mutex, MutexGuard, OnceCell};
 use crate::backend::*;
 use crate::file::{sync_dir, FileBackend};
 
-const INTERNAL: &str = ".small-cas";
+pub const INTERNAL: &str = ".small-cas";
 const MAX_SMALL: usize = 64 * 1024;
 const MAX_TRANSACTION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSACTION_KEYS: usize = 4096;

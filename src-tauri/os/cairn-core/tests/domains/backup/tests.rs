@@ -24,7 +24,7 @@ use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 
-async fn orchestrator(jj: Option<&str>) -> (Orchestrator, PathBuf) {
+pub(super) async fn orchestrator(jj: Option<&str>) -> (Orchestrator, PathBuf) {
     let root = tempfile::tempdir().unwrap().keep();
     let local = LocalDb::open_migrated_for_test(root.join("cairn.db"))
         .await
@@ -85,7 +85,7 @@ async fn backups_use_the_booted_backend_and_the_saved_backup_section() {
     assert!(!summary.active);
 }
 
-fn settings() -> StorageSettings {
+pub(super) fn settings() -> StorageSettings {
     serde_json::from_value(serde_json::json!({"backend": {
         "kind": "s3", "endpoint": "http://127.0.0.1:9", "region": "region",
         "bucket": "bucket", "prefix": "team", "credentials": {"slot": "s3.cairn"}
@@ -93,12 +93,15 @@ fn settings() -> StorageSettings {
     .unwrap()
 }
 
-fn destination() -> cairn_config::storage::BackupDestination {
+pub(super) fn destination() -> cairn_config::storage::BackupDestination {
     let settings = settings();
     settings.destinations(&settings.backend).remove(0)
 }
 
-async fn context(orch: &Orchestrator, s3: &MockS3) -> (Arc<JobContext>, watch::Sender<bool>) {
+pub(super) async fn context(
+    orch: &Orchestrator,
+    s3: &MockS3,
+) -> (Arc<JobContext>, watch::Sender<bool>) {
     let (cancel, cancelled) = watch::channel(false);
     let backend = Arc::new(s3.backend(MockS3::small_part_options()));
     let ctx = JobContext::with_backend(orch, backend, &destination(), cancelled)
@@ -170,7 +173,7 @@ async fn settle(orch: &Orchestrator, id: &str) -> RestoreStatus {
     panic!("restore {id} did not settle");
 }
 
-fn cow_supported(dir: &Path) -> bool {
+pub(super) fn cow_supported(dir: &Path) -> bool {
     let supported = cairn_common::cow::probe(dir).is_supported();
     if !supported {
         eprintln!("skipping: {} cannot clone by copy-on-write", dir.display());

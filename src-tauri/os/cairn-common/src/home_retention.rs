@@ -23,6 +23,8 @@ pub const BLOB_CACHE_DIR: &str = "blob-cache";
 
 pub const BUCKET_BLOBS_DIR: &str = "bucket-blobs";
 
+pub const HOST_MOVE_DIR: &str = ".host-move";
+
 pub const IMPACT_GRAPHS_DIR: &str = "impact-graphs";
 
 pub const SEGMENT_IDS_DIR: &str = "segment-ids";
@@ -458,6 +460,17 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
             keyed_on: "one backup pass",
             enforcer: "cairn-core backup removes each pass's directory when it ends and \
                        wipes the whole entry when its scheduler starts",
+        },
+    ),
+    dir(
+        HOST_MOVE_DIR,
+        "cairn-core backup::migrate: a home being restored onto this host, and the receipt of what \
+         it has placed",
+        "storage",
+        Lifecycle {
+            keyed_on: "one host move's restore",
+            enforcer: "the restore removes it when it finishes or fails; the same move run again \
+                       after an interruption undoes and removes it first",
         },
     ),
     dir(
