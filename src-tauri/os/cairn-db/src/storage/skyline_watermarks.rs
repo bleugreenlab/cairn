@@ -1,5 +1,29 @@
 use super::{DbResult, RowExt, TrackedConnection};
 
+async fn warn_if_count_too_low(
+    conn: &TrackedConnection,
+    stored_count_sql: &str,
+    counter: &str,
+    owner_id: &str,
+    count_delta: i64,
+) -> DbResult<()> {
+    if count_delta >= 0 {
+        return Ok(());
+    }
+    let mut rows = conn.query(stored_count_sql, [owner_id]).await?;
+    let stored = match rows.next().await? {
+        Some(row) => row.i64(0)?,
+        None => 0,
+    };
+    drop(rows);
+    if stored.saturating_add(count_delta) < 0 {
+        log::warn!(
+            "skyline {counter} count for {owner_id} was too low: stored {stored}, changing by {count_delta}; floored at 0"
+        );
+    }
+    Ok(())
+}
+
 pub async fn record_event_change(
     conn: &TrackedConnection,
     session_id: &str,
@@ -12,9 +36,19 @@ pub async fn record_event_change(
         [session_id],
     )
     .await?;
+    warn_if_count_too_low(
+        conn,
+        "SELECT event_count FROM session_skyline_watermarks WHERE session_id = ?1",
+        "session event",
+        session_id,
+        count_delta,
+    )
+    .await?;
+    // WHY: a drifted count only degrades a cache hint, so it must not fail the event deletion
+    // it shares a transaction with.
     conn.execute(
         "UPDATE session_skyline_watermarks SET
-            event_count = event_count + ?2,
+            event_count = MAX(0, event_count + ?2),
             event_revision = event_revision + 1,
             event_reset_revision = CASE WHEN ?3 = 1 THEN event_revision + 1 ELSE event_reset_revision END
          WHERE session_id = ?1",
@@ -28,9 +62,17 @@ pub async fn record_job_event_change(
     job_id: &str,
     count_delta: i64,
 ) -> DbResult<()> {
+    warn_if_count_too_low(
+        conn,
+        "SELECT event_count FROM job_skyline_watermarks WHERE job_id = ?1",
+        "job event",
+        job_id,
+        count_delta,
+    )
+    .await?;
     conn.execute(
         "UPDATE job_skyline_watermarks
-         SET event_count = event_count + ?2, event_revision = event_revision + 1,
+         SET event_count = MAX(0, event_count + ?2), event_revision = event_revision + 1,
              event_reset_revision = event_revision + 1
          WHERE job_id = ?1",
         turso::params![job_id, count_delta],
@@ -175,9 +217,17 @@ pub async fn record_vibe_change(
         [session_id],
     )
     .await?;
+    warn_if_count_too_low(
+        conn,
+        "SELECT vibe_count FROM session_skyline_watermarks WHERE session_id = ?1",
+        "session vibe",
+        session_id,
+        count_delta,
+    )
+    .await?;
     conn.execute(
         "UPDATE session_skyline_watermarks SET
-            vibe_count = vibe_count + ?2,
+            vibe_count = MAX(0, vibe_count + ?2),
             vibe_revision = vibe_revision + 1 WHERE session_id = ?1",
         turso::params![session_id, count_delta],
     )
@@ -339,6 +389,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(journal().await.unwrap(), (2, None));
+    }
+
+    #[tokio::test]
+    async fn a_count_lower_than_its_decrement_floors_at_zero_and_still_moves_the_revision() {
+        let (_temp, db) = fixture().await;
+        db.execute(
+            "INSERT INTO job_skyline_watermarks(job_id, event_count, event_revision) VALUES('job',1,1)",
+            (),
+        )
+        .await
+        .unwrap();
+        db.write(|conn| {
+            Box::pin(async move {
+                record_job_event_change(conn, "job", -2).await?;
+                record_event_change(conn, "a", -2, true).await?;
+                record_vibe_change(conn, "a", "e", -2).await
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(snapshot(&db, "a").await, [0, 2, 2, 0, 2]);
+        let job = db
+            .query_one(
+                "SELECT event_count, event_revision, event_reset_revision
+                 FROM job_skyline_watermarks WHERE job_id = 'job'",
+                (),
+                |row| Ok((row.i64(0)?, row.i64(1)?, row.i64(2)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(job, (0, 2, 2));
     }
 
     async fn fixture() -> (tempfile::TempDir, LocalDb) {

@@ -3464,6 +3464,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skyline_counts_that_are_too_low_do_not_block_a_returned_delivery() {
+        let db = migrated_db().await;
+        seed(&db).await;
+        let id = deliver_on_queued_turn(&db).await;
+        add_claimed_queue_input(&db).await;
+        db.execute_script(
+            "INSERT INTO event_vibes(event_id, session_id, css_color, phase, friction, model, created_at)
+               VALUES('brief-q','sess2','red',0,0,'test',1);
+             UPDATE job_skyline_watermarks SET event_count=1 WHERE job_id='child-job';
+             UPDATE session_skyline_watermarks SET event_count=1, vibe_count=0 WHERE session_id='sess2';",
+        )
+        .await
+        .unwrap();
+        let marks = || async {
+            db.query_one(
+                "SELECT j.event_count, s.event_count, s.vibe_count,
+                        j.event_revision, s.event_revision, s.vibe_revision
+                 FROM job_skyline_watermarks j, session_skyline_watermarks s
+                 WHERE j.job_id='child-job' AND s.session_id='sess2'",
+                (),
+                |row| (0..6).map(|i| row.i64(i)).collect::<Result<Vec<_>, _>>(),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(marks().await, [1, 1, 0, 2, 2, 0]);
+
+        assert_eq!(
+            revert_turn_deliveries(&db, "turn-q", TurnDelivery::Unknown)
+                .await
+                .unwrap(),
+            2
+        );
+
+        assert!(queue_input_is_pending(&db).await);
+        assert_eq!(delivered_event(&db, &id).await, None);
+        assert_eq!(list_pending(&db, "watcher").await.unwrap().len(), 1);
+        assert!(!event_exists(&db, "brief-q").await);
+        assert!(!event_exists(&db, "input-q").await);
+        assert_eq!(marks().await, [0, 0, 0, 4, 4, 1]);
+    }
+
+    #[tokio::test]
     async fn a_turn_whose_run_went_live_keeps_its_delivery() {
         let db = migrated_db().await;
         seed(&db).await;
