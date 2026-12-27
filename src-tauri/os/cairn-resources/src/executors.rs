@@ -2357,6 +2357,9 @@ pub(crate) fn render_executor_with_kills(
             capabilities.service_bounds.as_ref()
         )
     ));
+    if let Some(cgroups) = &capabilities.command_cgroups {
+        out.push_str(&format!("- Command cgroups: {}\n", cgroups.describe()));
+    }
     out.push_str(&render_planning_memory(capabilities.memory_budget_bytes));
     out.push_str(&format!(
         "- Memory pressure: {}\n",
@@ -12428,6 +12431,7 @@ pub(crate) mod tests {
             standing_bytes: Some(2_900_000_000),
             standing_window_ms: 3_600_000,
             oom_kills: vec![OomKillReport {
+                victim_unidentified: false,
                 killed_at_unix_ms: CAPTURED_AT - 120_000,
                 pid: 2_597_426,
                 process_name: Some("rustc".into()),

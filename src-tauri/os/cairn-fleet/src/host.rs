@@ -79,6 +79,12 @@ pub trait FleetHost: CallbackSink {
         project_id: &'a str,
     ) -> BoxFuture<'a, Result<std::sync::Arc<cairn_db::storage::LocalDb>, String>>;
 
+    fn mark_superseded_check_request<'a>(
+        &'a self,
+        project_id: &'a str,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
     fn annotate_placement_refusal<'a>(
         &'a self,
         outcome: &'a mut cairn_common::executor_protocol::CellOutcome,

@@ -369,6 +369,7 @@ pub fn adopted_release_metadata(
         finished_at_unix_ms: measured.finished_at_unix_ms,
         duration_ms: Some(measured.duration_ms),
         peak_rss_bytes: measured.peak_rss_bytes,
+        cgroup_memory_peak_bytes: None,
         peak_physical_footprint_bytes: None,
         peak_process: measured.peak_process.clone(),
         disk_delta_bytes: None,

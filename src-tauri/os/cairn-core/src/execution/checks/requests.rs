@@ -19,6 +19,7 @@ pub mod delivery;
 pub mod planned;
 pub mod seat;
 mod supersession;
+mod withdrawal;
 pub use answered::reuse_note;
 pub(crate) use answered::{note_at_resolution, observation_recorded, NOT_PLACED_BOUND_MS};
 pub(crate) use delivery::Unplaced;
@@ -28,6 +29,16 @@ pub(crate) use planned::{
     file_planned_check_request, finalize_planned_check_request, load_planned_fold, planned_filing,
     record_planned_fold, retire_settled_requests, supersede_planned_check_request, WriteLanePhase,
 };
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) use withdrawal::pause_branch_race;
+pub use withdrawal::withdraw_requests_of_ended_tasks;
+pub(crate) use withdrawal::{
+    mark_superseded_at_dispatch, withdraw_superseded_own_head_requests, withdrawn_since_capture,
+};
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use withdrawal::{BranchRacePause, BRANCH_RACE_PAUSES};
 
 pub enum CheckRequestInput {
     Requested(Box<CheckRequestSpec>),
@@ -44,8 +55,7 @@ impl From<CheckRequestSpec> for CheckRequestInput {
 }
 
 pub(crate) const OPEN_STATES: &str = "('accepted','queued','granted','running')";
-const TARGET_WITHDRAWAL_ELIGIBLE: &str =
-    "cadence='requested' AND state IN ('accepted','queued','running')
+const WITHDRAWAL_ELIGIBLE: &str = "cadence='requested' AND state IN ('accepted','queued','running')
     AND executor IS NULL
     AND cancel_requested_by IS NULL AND open_key IS NOT NULL
     AND queued_replacement_reason IS NULL AND observation_id IS NULL";
@@ -841,6 +851,10 @@ async fn file_requested(
         Vec::new()
     };
     delivery::arm_requester_wake(orch, spec.cadence, spec.requester_job_id.as_deref(), &uri).await;
+    if filed_at_own_head {
+        off_frame(|| withdrawn_since_capture(orch, &db, &spec.subject_job_id, &accepted.id))
+            .await?;
+    }
     if !accepted.joined {
         spawn_driver(
             orch,
@@ -2470,6 +2484,9 @@ fn cancelled_reason(row: &CheckRequestRow, by: &str) -> String {
     if let Some(target) = by.strip_prefix(TARGET_RESOLUTION_CANCEL) {
         return format!("withdrawn: {target} before this was placed");
     }
+    if let Some(reason) = withdrawal::reason(by) {
+        return reason;
+    }
     match (row.state.as_str(), row.executor.as_deref()) {
         ("running" | "granted", Some(machine)) => format!(
             "cancelled by {by} while running on {machine}; incomplete, not a verdict and not reusable"
@@ -2774,7 +2791,7 @@ pub(crate) async fn mark_resolved_targets(
         .query(
             format!(
                 "SELECT id,revision_spec,requester_job_id FROM check_requests
-                  WHERE project_id=?1 AND ({TARGET_WITHDRAWAL_ELIGIBLE})
+                  WHERE project_id=?1 AND ({WITHDRAWAL_ELIGIBLE})
                     AND (revision_spec IS NOT NULL OR subject_job_id IN (
                         SELECT j.id FROM jobs j LEFT JOIN executions e ON e.id=j.execution_id
                          WHERE j.project_id=?1 AND COALESCE(j.issue_id,e.issue_id)=?2))"
@@ -2834,7 +2851,7 @@ pub(crate) async fn mark_resolved_targets(
                 conn,
                 format!(
                     "UPDATE check_requests SET cancel_requested_by=?2,open_key=NULL,updated_ms=?3
-                          WHERE id=?1 AND ({TARGET_WITHDRAWAL_ELIGIBLE})
+                          WHERE id=?1 AND ({WITHDRAWAL_ELIGIBLE})
                             AND commit_sha IS NULL AND request_id IS NULL"
                 ),
                 cairn_db::turso::params![id.as_str(), by.as_str(), now_ms()],
@@ -2893,7 +2910,7 @@ pub(crate) async fn settle_requests_targeting_resolution(
             format!(
                 "SELECT {ROW_COLUMNS} FROM check_requests
                   WHERE project_id=?1 AND state IN {OPEN_STATES}
-                    AND (cancel_requested_by=?2 OR (target_resolution=?2 AND ({TARGET_WITHDRAWAL_ELIGIBLE})))
+                    AND (cancel_requested_by=?2 OR (target_resolution=?2 AND ({WITHDRAWAL_ELIGIBLE})))
                   ORDER BY accepted_at_ms,id"
             ),
             (project.clone(), by.clone()),
@@ -2906,44 +2923,14 @@ pub(crate) async fn settle_requests_targeting_resolution(
     for row in rows {
         let uri = row.uri(&key);
         if row.cancel_requested_by.is_none() {
-            let cause = crate::fleet::resolution_cancel_cause(resolution);
-            let durable_db = orch.db.local.clone();
-            let request_db = request_db(orch, &project).await?;
-            let id = row.id.clone();
-            let intent = by.clone();
-            let requester = row.requester_job_id.clone();
-            let won = orch
-                .fleet
-                .withdraw_queued_check_request(&row.id, cause, true, async move {
-                    if request_has_durable_grant(&durable_db, &id).await? {
-                        return Ok(false);
-                    }
-                    request_db
-                        .write(move |conn| {
-                            let (id, intent, requester) =
-                                (id.clone(), intent.clone(), requester.clone());
-                            Box::pin(async move {
-                                let marked = cairn_db::storage::check_request_writes::check_request_change_conn(
-                                    conn,
-                                    format!(
-                                        "UPDATE check_requests SET cancel_requested_by=?2,open_key=NULL,
-                                           target_resolution=NULL,updated_ms=?3
-                                         WHERE id=?1 AND target_resolution=?2 AND ({TARGET_WITHDRAWAL_ELIGIBLE})"
-                                    ),
-                                    cairn_db::turso::params![id.as_str(), intent.as_str(), now_ms()],
-                                )
-                                .await?;
-                                if let (true, Some(job)) = (marked > 0, requester.as_deref()) {
-                                    let _ = cairn_db::stored_status::jobs::add_open_check_requests(conn, job, -1)
-                                        .await?;
-                                }
-                                Ok(marked > 0)
-                            })
-                        })
-                        .await
-                        .map_err(|error| error.to_string())
-                })
-                .await?;
+            let won = withdrawal::mark_unplaced(
+                orch,
+                &row,
+                &by,
+                crate::fleet::resolution_cancel_cause(resolution),
+                "target_resolution=?2",
+            )
+            .await?;
             if !won {
                 if request_has_durable_grant(&orch.db.local, &row.id).await? {
                     continue;
@@ -3027,6 +3014,10 @@ pub async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: &str) {
 #[doc(hidden)]
 pub async fn rearm_at_boot(orch: &Orchestrator) {
     orch.fleet.await_restart_adoptions_loaded().await;
+    let withdrawn = off_frame(|| withdraw_requests_of_ended_tasks(orch)).await;
+    if withdrawn > 0 {
+        log::info!("withdrew {withdrawn} unplaced check request(s) of ended tasks at boot");
+    }
     let dbs = orch.db.all_dbs().await;
     let mut pending = Vec::new();
     for db in &dbs {
@@ -3846,6 +3837,7 @@ pub mod testing {
             finished_at_unix_ms: 2,
             duration_ms: 1,
             peak_rss_bytes: None,
+            cgroup_memory_peak_bytes: None,
             peak_process: None,
             cpu: None,
             granted_units: None,
@@ -3885,6 +3877,7 @@ pub mod testing {
                 finished_at_unix_ms: 2,
                 duration_ms: Some(1),
                 peak_rss_bytes: None,
+                cgroup_memory_peak_bytes: None,
                 peak_physical_footprint_bytes: None,
                 peak_process: None,
                 cpu: None,

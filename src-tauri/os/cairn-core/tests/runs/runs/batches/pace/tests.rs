@@ -20,6 +20,7 @@ fn item(
         finished_at_unix_ms: started + duration_ms,
         duration_ms,
         peak_rss_bytes: None,
+        cgroup_memory_peak_bytes: None,
         peak_process: None,
         cpu: cpu_ms.map(CpuTime::sampled),
         granted_units: None,

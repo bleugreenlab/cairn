@@ -1,7 +1,8 @@
 use cairn_core_base::browsers::close_browsers_of_ended_jobs;
 
-fn ended_job_sweep_sender(
-) -> &'static std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>> {
+use crate::execution::checks::requests::withdraw_requests_of_ended_tasks;
+
+fn sweep_sender() -> &'static std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>> {
     static SENDER: std::sync::OnceLock<
         std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
     > = std::sync::OnceLock::new();
@@ -9,16 +10,16 @@ fn ended_job_sweep_sender(
 }
 
 fn notify_job_ended() {
-    if let Ok(sender) = ended_job_sweep_sender().lock() {
+    if let Ok(sender) = sweep_sender().lock() {
         if let Some(sender) = sender.as_ref() {
             let _ = sender.send(());
         }
     }
 }
 
-pub fn spawn_ended_job_browser_sweep(orch: crate::orchestrator::Orchestrator) {
+pub fn spawn_ended_job_sweeps(orch: crate::orchestrator::Orchestrator) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    if let Ok(mut sender) = ended_job_sweep_sender().lock() {
+    if let Ok(mut sender) = sweep_sender().lock() {
         *sender = Some(tx);
     }
     cairn_db::job_end_hint::install(notify_job_ended);
@@ -36,6 +37,10 @@ pub fn spawn_ended_job_browser_sweep(orch: crate::orchestrator::Orchestrator) {
                 Ok(0) => {}
                 Ok(count) => log::info!("Closed {count} browser(s) of ended jobs"),
                 Err(error) => log::warn!("Failed to close browsers of ended jobs: {error}"),
+            }
+            match withdraw_requests_of_ended_tasks(&orch).await {
+                0 => {}
+                count => log::info!("Withdrew {count} unplaced check request(s) of ended tasks"),
             }
         }
     });

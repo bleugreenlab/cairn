@@ -1336,6 +1336,7 @@ pub async fn observe_suite_with_budget(
         process_name,
         bound_bytes,
         pid,
+        victim_unidentified,
         ..
     }) = &metadata.stop
     {
@@ -1369,7 +1370,7 @@ pub async fn observe_suite_with_budget(
         }
         kills = KillsSeen::Killed(SuiteKill {
             event: Some(MemoryKillEvent {
-                pid: Some(*pid),
+                pid: (!victim_unidentified).then_some(*pid),
                 victim_resident_bytes: *rss_bytes,
                 killed_at_unix_ms: metadata.finished_at_unix_ms,
                 bound_bytes: *bound_bytes,
@@ -1515,7 +1516,7 @@ pub async fn observe_suite_kill(
         victim,
         KillsSeen::Killed(SuiteKill {
             event: Some(MemoryKillEvent {
-                pid: Some(kill.pid),
+                pid: (!kill.victim_unidentified).then_some(kill.pid),
                 victim_resident_bytes: kill.footprint_bytes,
                 killed_at_unix_ms: kill.killed_at_unix_ms,
                 bound_bytes: None,
@@ -2971,6 +2972,7 @@ pub async fn observe_memory_kill(
         rss_bytes: victim_resident_bytes,
         bound_bytes,
         pid,
+        victim_unidentified,
         ..
     }) = &metadata.stop
     else {
@@ -2985,7 +2987,7 @@ pub async fn observe_memory_kill(
             killed_at_unix_ms: metadata.finished_at_unix_ms,
             alone_on_machine_bytes: None,
             event: Some(MemoryKillEvent {
-                pid: Some(*pid),
+                pid: (!victim_unidentified).then_some(*pid),
                 victim_resident_bytes: *victim_resident_bytes,
                 killed_at_unix_ms: metadata.finished_at_unix_ms,
                 bound_bytes: *bound_bytes,
@@ -3181,6 +3183,7 @@ pub fn oom_killed_for_test(
         finished_at_unix_ms,
         duration_ms: Some(1_263_640),
         peak_rss_bytes: Some(victim_resident_bytes),
+        cgroup_memory_peak_bytes: None,
         peak_physical_footprint_bytes: None,
         peak_process: None,
         cpu: None,
@@ -3207,6 +3210,7 @@ pub fn oom_killed_for_test(
             machine_total_bytes,
             process_name: None,
             bound_bytes: None,
+            victim_unidentified: false,
         }),
         cell_origin: None,
         checkout_commit: None,
@@ -6889,6 +6893,7 @@ mod tests {
             terminal_command_hold: false,
             service_recovery: false,
             service_bounds: None,
+            command_cgroups: None,
             fence_unavailable: None,
             isolated_bucket_projections: false,
             memory_limited_cargo_jobs: false,
@@ -7328,6 +7333,7 @@ mod tests {
             finished_at_unix_ms: 2,
             duration_ms: Some(10),
             peak_rss_bytes: Some(100),
+            cgroup_memory_peak_bytes: None,
             peak_physical_footprint_bytes: None,
             peak_process: None,
             cpu: None,
@@ -7411,6 +7417,7 @@ mod tests {
             finished_at_unix_ms: 11,
             duration_ms: Some(10),
             peak_rss_bytes: Some(100),
+            cgroup_memory_peak_bytes: None,
             peak_physical_footprint_bytes: None,
             peak_process: None,
             cpu: None,
@@ -8088,6 +8095,7 @@ mod tests {
             finished_at_unix_ms: finished,
             duration_ms: Some(duration_ms),
             peak_rss_bytes: Some(100),
+            cgroup_memory_peak_bytes: None,
             peak_physical_footprint_bytes: None,
             peak_process: None,
             cpu: None,

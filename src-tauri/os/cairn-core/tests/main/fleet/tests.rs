@@ -4164,6 +4164,7 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
         health.memory_record.oom_kills = [11, 12]
             .into_iter()
             .map(|pid| cairn_common::executor_protocol::OomKillReport {
+                victim_unidentified: false,
                 killed_at_unix_ms: killed_at,
                 pid,
                 process_name: Some("rustc".into()),
@@ -5364,6 +5365,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
                 finished_at_unix_ms: 2,
                 duration_ms: 1,
                 peak_rss_bytes: Some(peak),
+                cgroup_memory_peak_bytes: None,
                 peak_process: Some(cairn_common::executor_protocol::PeakProcess {
                     bytes: peak,
                     name: None,
@@ -5394,6 +5396,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
                 machine_total_bytes: Some(13_000_000_000),
                 process_name: Some("rustc".into()),
                 bound_bytes: None,
+                victim_unidentified: false,
             })
         };
         let outcomes = vec![
@@ -5601,6 +5604,7 @@ async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
             finished_at_unix_ms: 2,
             duration_ms: 1,
             peak_rss_bytes: Some(peak),
+            cgroup_memory_peak_bytes: None,
             peak_process: Some(cairn_common::executor_protocol::PeakProcess {
                 bytes: peak,
                 name: Some("rustc".into()),
@@ -7066,6 +7070,7 @@ fn passed_check_batch(request: &CellRequest, generation: u64) -> CellOutcome {
             finished_at_unix_ms: 2,
             duration_ms: 1,
             peak_rss_bytes: None,
+            cgroup_memory_peak_bytes: None,
             peak_process: None,
             cpu: None,
             granted_units: None,

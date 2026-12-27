@@ -576,7 +576,7 @@ pub fn systemd_unit_contents(spec: &ServiceSpec) -> String {
         None => String::new(),
     };
     let delegation = if spec.unit_name == EXECUTOR_UNIT {
-        "Delegate=cpu\nDelegateSubgroup=supervisor\n"
+        "Delegate=yes\nDelegateSubgroup=supervisor\n"
     } else {
         ""
     };

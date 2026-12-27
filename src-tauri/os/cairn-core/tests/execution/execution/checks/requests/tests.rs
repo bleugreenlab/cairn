@@ -10,8 +10,8 @@ use cairn_core::execution::checks::requests::{
     record_progress, request_answer, request_at, request_placement_stop, request_uri,
     requests_of_requester, requests_pinned_to, revision_for_redrive, seat, settle,
     settle_requests_for_resolution, settle_row, standing, subscribe_settlements, watch_request,
-    CheckRequestAnswer, CheckRequestInput, CheckRequestRow, Coordinate, RequestDriver,
-    RequestWatch, DRIVERS,
+    withdraw_requests_of_ended_tasks, CheckRequestAnswer, CheckRequestInput, CheckRequestRow,
+    Coordinate, RequestDriver, RequestWatch, DRIVERS,
 };
 use cairn_core::execution::checks::ManualCheckProgressUpdate;
 use cairn_core::internal::fleet::{
@@ -4163,4 +4163,638 @@ async fn requested_cache_provenance_survives_exact_commit_redrive() {
                 .contains("authenticated check caller"));
         }
     }
+}
+
+const ENDED_TASK: &str = "parent_job_id='x',recipe_node_id='delegated-pkt-agent'";
+
+async fn unplaced(orch: &Orchestrator, name: &str, set: &str) -> String {
+    let extra = if set.is_empty() {
+        String::new()
+    } else {
+        format!(",{set}")
+    };
+    insert_request(
+        orch,
+        "queued",
+        &format!("cadence='requested',open_key='{name}'{extra}"),
+    )
+    .await
+}
+
+async fn set_job(orch: &Orchestrator, set: &str) {
+    orch.db
+        .local
+        .execute(format!("UPDATE jobs SET {set} WHERE id='j'"), ())
+        .await
+        .unwrap();
+}
+
+async fn count(orch: &Orchestrator, sql: &'static str) -> i64 {
+    orch.db
+        .local
+        .query_one(sql, (), |row| row.i64(0))
+        .await
+        .unwrap()
+}
+
+async fn park(orch: &Orchestrator, job: &str, request: &str) {
+    let condition = serde_json::json!({
+        "kind": "check_requests", "uri": "unused", "project_id": "p", "ids": [request],
+    })
+    .to_string();
+    orch.db
+        .local
+        .execute_script(format!(
+            "INSERT INTO sessions(id,job_id,status,sequence,created_at,updated_at) VALUES('s-{job}','{job}','open',1,1,1);
+             INSERT INTO runs(id,project_id,job_id,created_at,updated_at) VALUES('parked-{job}','p','{job}',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
+               VALUES('t-{job}','s-{job}','parked-{job}','{job}',1,'yielded','initial',1,1,1);
+             INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
+               VALUES('w-{job}','{job}','parked-{job}','s-{job}','t-{job}','tool','{condition}','pending',1,'check_requests');"
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_ended_tasks_unplaced_request_is_withdrawn_without_waking_the_task() {
+    for status in ["complete", "failed", "cancelled"] {
+        let (_root, orch) = row_fixture().await;
+        seed_waiting_node(&orch).await;
+        set_job(&orch, ENDED_TASK).await;
+        let queued = unplaced(&orch, "queued", "").await;
+        let placed = insert_request(
+            &orch,
+            "running",
+            "cadence='requested',open_key='placed',executor='bgsrv-ub',request_id='fleet'",
+        )
+        .await;
+        let sibling = unplaced(&orch, "sibling", "requester_job_id='x'").await;
+        let uri = row(&orch, &queued).await.uri("proj");
+        cairn_core::internal::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &uri)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            withdraw_requests_of_ended_tasks(&orch).await,
+            0,
+            "still running"
+        );
+        assert_eq!(row(&orch, &queued).await.state, "queued");
+
+        set_job(&orch, &format!("status='{status}'")).await;
+        assert_eq!(withdraw_requests_of_ended_tasks(&orch).await, 1, "{status}");
+        let settled = row(&orch, &queued).await;
+        assert_eq!(settled.state, "cancelled");
+        let evidence = settled.evidence.unwrap();
+        assert!(
+            evidence.contains(&format!(
+                "cancelled: requester task job {NODE_URI} settled as {status}"
+            )),
+            "{evidence}"
+        );
+        assert_eq!(
+            count(&orch, "SELECT COUNT(*) FROM wake_subscriptions WHERE job_id='j' AND source_ref LIKE '%/check-requests/%'").await,
+            0
+        );
+        assert!(settle_notices(&orch).await.is_empty());
+        assert_eq!(
+            count(&orch, "SELECT open_check_requests FROM jobs WHERE id='j'").await,
+            1,
+            "only the placed check is still open"
+        );
+        assert_eq!(row(&orch, &placed).await.state, "running");
+        assert_eq!(row(&orch, &sibling).await.state, "queued");
+        assert_eq!(
+            withdraw_requests_of_ended_tasks(&orch).await,
+            0,
+            "idempotent"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_an_ended_task_loses_its_unplaced_request() {
+    let (_root, orch) = row_fixture().await;
+    let id = unplaced(&orch, "kept", "").await;
+    for keeper in [
+        "status='complete'",
+        "status='idle'",
+        "status='complete',parent_job_id='x',recipe_node_id='review-node'",
+        "status='idle',parent_job_id='x',recipe_node_id='delegated-pkt-agent'",
+        "status='running',parent_job_id='x',recipe_node_id=NULL",
+    ] {
+        set_job(&orch, keeper).await;
+        assert_eq!(withdraw_requests_of_ended_tasks(&orch).await, 0, "{keeper}");
+        assert_eq!(row(&orch, &id).await.state, "queued", "{keeper}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_another_job_awaits_outlives_its_task() {
+    let (_root, orch) = row_fixture().await;
+    seed_waiting_node(&orch).await;
+    seed_watching_node(&orch).await;
+    set_job(&orch, &format!("status='complete',{ENDED_TASK}")).await;
+    let awaited = unplaced(&orch, "awaited", "").await;
+    let watched = unplaced(&orch, "watched", "").await;
+    park(&orch, "x", &awaited).await;
+    let uri = row(&orch, &watched).await.uri("proj");
+    let request = request_at(&orch, &uri).await.unwrap().unwrap();
+    watch_request(&orch, "x", "agent", &request).await.unwrap();
+
+    assert_eq!(withdraw_requests_of_ended_tasks(&orch).await, 0);
+    assert_eq!(row(&orch, &awaited).await.state, "queued");
+    assert_eq!(row(&orch, &watched).await.state, "queued");
+}
+
+#[tokio::test]
+async fn boot_withdraws_an_ended_tasks_request_instead_of_driving_it() {
+    let (_root, orch) = row_fixture().await;
+    seed_waiting_node(&orch).await;
+    set_job(&orch, &format!("status='complete',{ENDED_TASK}")).await;
+    let id = unplaced(&orch, "zombie", "commit_sha='old-commit'").await;
+    rearm_at_boot(&orch).await;
+    assert!(!driving(&id));
+    let settled = row(&orch, &id).await;
+    assert_eq!(settled.state, "cancelled");
+    assert!(settled.evidence.unwrap().contains("settled as complete"));
+}
+
+#[tokio::test]
+async fn a_task_reduced_to_complete_withdraws_its_request_live() {
+    let (_root, orch) = row_fixture().await;
+    seed_waiting_node(&orch).await;
+    set_job(&orch, "parent_job_id='x'").await;
+    let packet = cairn_core::execution::delegation::create_call_packet(
+        cairn_core::execution::delegation::CreateCallPacketInput {
+            parent_job_id: "x",
+            parent_turn_id: None,
+            parent_tool_use_id: None,
+            title: "task",
+            problem_statement: "task",
+            agent_config_id: "agent",
+            read_only: None,
+            cwd: "/unused",
+            output_contract: cairn_core::execution::delegation::resolve_delegated_output_contract(
+                None,
+            )
+            .unwrap(),
+            result_artifact_job_id: "j",
+            task_index: None,
+            models: None,
+            background: false,
+        },
+    );
+    cairn_workflow::delegated_packets::insert_db(&orch.db.local, "e", &packet)
+        .await
+        .unwrap();
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO sessions(id,job_id,created_at,updated_at) VALUES('s','j',1,1);
+             INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES('t','s','j',1,'complete','initial',1,1);
+             UPDATE runs SET session_id='s',status='exited' WHERE id='j-run';
+             INSERT INTO artifacts(id,job_id,artifact_type,data,version,output_name,created_at,updated_at)
+               VALUES('a','j','return','{}',1,'return',1,1);",
+        )
+        .await
+        .unwrap();
+    let id = unplaced(&orch, "live", "").await;
+    cairn_core::ended_jobs::spawn_ended_job_sweeps(orch.clone());
+    assert_eq!(
+        cairn_core::execution::advancement::reduce_delegated_child_job(&orch, "j").unwrap(),
+        Some(cairn_core::models::JobStatus::Complete)
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while row(&orch, &id).await.state != "cancelled" {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the job-end hint withdrew the task's request");
+}
+
+fn race_pause(
+    orch: &Orchestrator,
+    point: &'static str,
+) -> cairn_core::execution::checks::requests::BranchRacePause {
+    let pause = cairn_core::execution::checks::requests::BranchRacePause {
+        reached: Arc::new(tokio::sync::Semaphore::new(0)),
+        resume: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    cairn_core::execution::checks::requests::BRANCH_RACE_PAUSES
+        .lock()
+        .unwrap()
+        .insert((orch.config_dir.clone(), point), pause.clone());
+    pause
+}
+
+async fn reached(pause: &cairn_core::execution::checks::requests::BranchRacePause) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.reached.acquire())
+        .await
+        .expect("the race point was reached")
+        .unwrap()
+        .forget();
+}
+
+fn agent_commits(repo: &std::path::Path, names: &[&str]) {
+    use cairn_core_base::jj::testing::git;
+    git(repo, &["checkout", "-q", AGENT_BRANCH]);
+    for name in names {
+        git(repo, &["checkout", "-q", "-b", name]);
+        commit(repo, &[(&format!("{name}.rs"), "next\n")], name);
+    }
+    git(repo, &["checkout", "-q", "main"]);
+}
+
+async fn advance_agent(bin: &str, fixture: &BranchFixture, name: &str) -> String {
+    let target = cairn_vcs::resolve_coordinate(&fixture.store, name)
+        .await
+        .unwrap();
+    let moved = std::process::Command::new(bin)
+        .args(["--ignore-working-copy", "bookmark", "set", AGENT_BRANCH])
+        .args(["-r", target.as_str(), "--allow-backwards", "-R"])
+        .arg(&fixture.store)
+        .env("JJ_CONFIG", fixture.store.join("no-such-config.toml"))
+        .output()
+        .unwrap();
+    assert!(moved.status.success(), "{moved:?}");
+    assert_eq!(fixture.tips().await[1], target);
+    target
+}
+
+#[tokio::test]
+async fn a_capture_overtaken_before_it_is_recorded_never_reaches_placement() {
+    for swept_first in [true, false] {
+        overtaken_capture(swept_first).await;
+    }
+}
+
+async fn overtaken_capture(swept_first: bool) {
+    use cairn_core::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = branch_fixture_from(
+        &bin,
+        |repo| declare_suites(repo, "linux", "macos"),
+        |repo| agent_commits(repo, &["second"]),
+        "",
+    )
+    .await;
+    let orch = &fixture.orch;
+    let pause = race_pause(orch, "captured");
+    let filed = file_check_request(orch, spec("unit", None)).await.unwrap();
+    reached(&pause).await;
+    let head = advance_agent(&bin, &fixture, "second").await;
+    if swept_first {
+        cancel_stale_review_on_branch_advance(orch, "j", BranchAdvance::Commit).await;
+    }
+    let captured = row(orch, &filed.id).await;
+    assert!(captured.is_open());
+    assert_eq!(
+        captured.commit_sha, None,
+        "the head moved before the commit was recorded"
+    );
+
+    pause.resume.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while driving(&filed.id) || row(orch, &filed.id).await.is_open() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the overtaken request settled");
+    let settled = row(orch, &filed.id).await;
+    assert_eq!(settled.state, "cancelled", "{:?}", settled.evidence);
+    assert_eq!(settled.commit_sha.as_deref(), Some(fixture.agent.as_str()));
+    assert!(settled.evidence.unwrap().contains(&head[..12]));
+    assert_eq!(settled.request_id, None, "nothing was submitted");
+}
+
+#[tokio::test]
+async fn a_delayed_advance_keeps_a_request_filed_for_a_newer_head() {
+    use cairn_core::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture =
+        branch_fixture_with(&bin, |repo| agent_commits(repo, &["second", "third"]), "").await;
+    let orch = fixture.orch.clone();
+    let old = &fixture.agent;
+    let stale = unplaced(
+        &orch,
+        "stale",
+        &format!("revision_spec='{old}',filed_at_own_head=1,commit_sha='{old}'"),
+    )
+    .await;
+    advance_agent(&bin, &fixture, "second").await;
+    let pause = race_pause(&orch, "sweep");
+    let delayed = cairn_common::task::spawn({
+        let orch = orch.clone();
+        async move { cancel_stale_review_on_branch_advance(&orch, "j", BranchAdvance::Commit).await }
+    });
+    reached(&pause).await;
+    let head = advance_agent(&bin, &fixture, "third").await;
+    let fresh = unplaced(
+        &orch,
+        "fresh",
+        &format!("revision_spec='{head}',filed_at_own_head=1,commit_sha='{head}'"),
+    )
+    .await;
+    pause.resume.add_permits(1);
+    delayed.await.unwrap();
+
+    assert_eq!(row(&orch, &stale).await.state, "cancelled");
+    let fresh = row(&orch, &fresh).await;
+    assert_eq!(fresh.state, "queued", "{:?}", fresh.evidence);
+    assert_eq!(fresh.cancel_requested_by, None);
+}
+
+#[tokio::test]
+async fn a_commit_that_moves_an_edit_between_identical_blocks_supersedes_the_request() {
+    use cairn_core::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
+    use cairn_core::internal::orchestrator::base_advance::{read_replayed_patch, ReplayComparison};
+    use cairn_core_base::jj::testing::git;
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    let blocks = |first: &str, second: &str| {
+        let pad = "same\n".repeat(8);
+        format!("{pad}{first}\n{pad}{second}\n{pad}")
+    };
+    let (seed, first, second) = (
+        blocks("old", "old"),
+        blocks("new", "old"),
+        blocks("old", "new"),
+    );
+    let fixture = branch_fixture_from(
+        &bin,
+        |repo| {
+            commit(repo, &[("blocks.txt", &seed)], "identical blocks");
+        },
+        |repo| {
+            git(repo, &["checkout", "-q", "-b", "first", AGENT_BRANCH]);
+            commit(repo, &[("blocks.txt", &first)], "edit the first block");
+            git(repo, &["checkout", "-q", "-b", "second"]);
+            commit(repo, &[("blocks.txt", &second)], "edit the second block");
+            git(repo, &["checkout", "-q", "main"]);
+        },
+        "",
+    )
+    .await;
+    let orch = &fixture.orch;
+    let old = advance_agent(&bin, &fixture, "first").await;
+    let id = unplaced(
+        orch,
+        "moved",
+        &format!("revision_spec='{old}',filed_at_own_head=1,commit_sha='{old}'"),
+    )
+    .await;
+    let head = advance_agent(&bin, &fixture, "second").await;
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    assert_eq!(
+        read_replayed_patch(&jj, &fixture.store, Some(&old), Some(&head), &fixture.main).0,
+        ReplayComparison::Unchanged,
+        "the patch text alone cannot tell the two edits apart"
+    );
+    cancel_stale_review_on_branch_advance(orch, "j", BranchAdvance::Commit).await;
+    assert_eq!(row(orch, &id).await.state, "cancelled");
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn a_request_overtaken_at_the_submission_boundary_is_never_offered() {
+    overtaken_submission(false);
+    overtaken_submission(true);
+}
+
+fn overtaken_submission(joined: bool) {
+    use cairn_common::executor_protocol::ExecutorMessage;
+    use cairn_core::execution::checks::planning::SUBMISSION_GATES;
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    cairn_core::stack_headroom::within_budget(
+        "overtake a check request as it is submitted",
+        move || async move {
+            let os = std::env::consts::OS;
+            let other = if os == "linux" { "macos" } else { "linux" };
+            let fixture = branch_fixture_from(
+                &bin,
+                |repo| declare_suites(repo, os, other),
+                |repo| agent_commits(repo, &["second"]),
+                "",
+            )
+            .await;
+            let orch = &fixture.orch;
+            let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+            orch.fleet.attach_announced_executor(sender);
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            SUBMISSION_GATES
+                .lock()
+                .unwrap()
+                .insert(orch.config_dir.clone(), gate.clone());
+            let filed = file_check_request(orch, spec("unit", None)).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while row(orch, &filed.id).await.request_id.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the request reached the submission boundary");
+            let ready = row(orch, &filed.id).await;
+            assert_eq!(ready.commit_sha.as_deref(), Some(fixture.agent.as_str()));
+            assert!(ready.is_open());
+            let admitted = race_pause(orch, "admitted");
+            let in_flight = || {
+                orch.fleet
+                    .in_flight
+                    .lock()
+                    .unwrap()
+                    .subscriber_for_request(ready.request_id.as_deref().unwrap())
+                    .0
+                    .is_some()
+            };
+            assert!(!in_flight());
+            let head = if joined {
+                gate.add_permits(1);
+                reached(&admitted).await;
+                assert!(
+                    in_flight(),
+                    "the head is read only after the check has joined"
+                );
+                advance_agent(&bin, &fixture, "second").await
+            } else {
+                let head = advance_agent(&bin, &fixture, "second").await;
+                gate.add_permits(1);
+                head
+            };
+            admitted.resume.add_permits(1);
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while driving(&filed.id) || row(orch, &filed.id).await.is_open() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the overtaken request settled");
+            SUBMISSION_GATES.lock().unwrap().remove(&orch.config_dir);
+            let settled = row(orch, &filed.id).await;
+            assert_eq!(settled.state, "cancelled", "{:?}", settled.evidence);
+            assert!(settled.evidence.unwrap().contains(&head[..12]));
+            assert!(!in_flight(), "the refused check left the fleet");
+            while let Ok(message) = machine.try_recv() {
+                assert!(
+                    !matches!(message, ExecutorMessage::Offer { .. }),
+                    "the superseded check was offered to a machine"
+                );
+            }
+        },
+    );
+}
+
+#[tokio::test]
+async fn a_delayed_advance_keeps_a_request_whose_patch_a_carry_preserved() {
+    use cairn_core::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
+    use cairn_core::internal::orchestrator::base_advance::ReplayComparison;
+    use cairn_core_base::jj::testing::git;
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = branch_fixture_with(
+        &bin,
+        |repo| {
+            agent_commits(repo, &["second"]);
+            commit(repo, &[("base.rs", "base\n")], "advance main");
+            git(repo, &["checkout", "-q", "-b", "carried"]);
+            git(repo, &["cherry-pick", AGENT_BRANCH, "second"]);
+            git(repo, &["checkout", "-q", "main"]);
+        },
+        "",
+    )
+    .await;
+    let orch = fixture.orch.clone();
+    let at = |commit: &str| {
+        format!("revision_spec='{commit}',filed_at_own_head=1,commit_sha='{commit}'")
+    };
+    let stale = unplaced(&orch, "stale", &at(&fixture.agent)).await;
+    let second = advance_agent(&bin, &fixture, "second").await;
+    let pause = race_pause(&orch, "sweep");
+    let delayed = cairn_common::task::spawn({
+        let orch = orch.clone();
+        async move { cancel_stale_review_on_branch_advance(&orch, "j", BranchAdvance::Commit).await }
+    });
+    reached(&pause).await;
+    let preserved = unplaced(&orch, "preserved", &at(&second)).await;
+    let carried = advance_agent(&bin, &fixture, "carried").await;
+    assert_ne!(carried, second);
+    cancel_stale_review_on_branch_advance(
+        &orch,
+        "j",
+        BranchAdvance::BaseReplay {
+            comparison: ReplayComparison::Unchanged,
+        },
+    )
+    .await;
+    pause.resume.add_permits(1);
+    delayed.await.unwrap();
+
+    assert_eq!(row(&orch, &stale).await.state, "cancelled");
+    let preserved = row(&orch, &preserved).await;
+    assert_eq!(preserved.state, "queued", "{:?}", preserved.evidence);
+    assert_eq!(preserved.cancel_requested_by, None);
+}
+
+#[tokio::test]
+async fn a_commit_withdraws_only_unplaced_requests_for_the_superseded_own_head() {
+    use cairn_core::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
+    use cairn_core_base::jj::testing::git;
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = branch_fixture_with(
+        &bin,
+        |repo| {
+            git(repo, &["checkout", "-q", AGENT_BRANCH]);
+            commit(repo, &[("next.rs", "next\n")], "next agent commit");
+            git(repo, &["checkout", "-q", "main"]);
+        },
+        "",
+    )
+    .await;
+    let orch = &fixture.orch;
+    let (old, main) = (&fixture.agent, &fixture.main);
+    let head = fixture.tips().await.remove(1);
+    assert_ne!(&head, old);
+
+    let implicit = unplaced(
+        orch,
+        "implicit",
+        &format!("filing_sha='{old}',commit_sha='{old}'"),
+    )
+    .await;
+    let explicit = unplaced(
+        orch,
+        "explicit",
+        &format!("revision_spec='{old}',filed_at_own_head=1,commit_sha='{old}'"),
+    )
+    .await;
+    let mut kept = Vec::new();
+    for (name, set) in [
+        (
+            "base sha",
+            format!("revision_spec='{main}',commit_sha='{main}'"),
+        ),
+        (
+            "base from an empty branch",
+            format!("revision_spec='main',filed_at_own_head=1,commit_sha='{main}'"),
+        ),
+        (
+            "older on purpose",
+            format!("revision_spec='{old}',commit_sha='{old}'"),
+        ),
+        ("not captured", format!("filing_sha='{old}'")),
+        (
+            "current",
+            format!("filing_sha='{head}',commit_sha='{head}'"),
+        ),
+        (
+            "placed",
+            format!("filing_sha='{old}',commit_sha='{old}',state='running',executor='bgsrv-ub'"),
+        ),
+        ("parked", format!("filing_sha='{old}',commit_sha='{old}'")),
+    ] {
+        kept.push((name, unplaced(orch, name, &set).await));
+    }
+    park(orch, "j", &kept.last().unwrap().1).await;
+    let uri = row(orch, &implicit).await.uri("proj");
+    cairn_core::internal::orchestrator::wakes::hand_settle_wake_to(orch, "j", &uri)
+        .await
+        .unwrap();
+
+    cancel_stale_review_on_branch_advance(orch, "j", BranchAdvance::MergePreserved).await;
+    assert!(
+        row(orch, &implicit).await.is_open(),
+        "the patch is unchanged"
+    );
+
+    cancel_stale_review_on_branch_advance(orch, "j", BranchAdvance::Commit).await;
+    for id in [&implicit, &explicit] {
+        let settled = row(orch, id).await;
+        assert_eq!(settled.state, "cancelled");
+        let evidence = settled.evidence.unwrap();
+        assert!(evidence.contains(&head[..12]), "{evidence}");
+    }
+    for (name, id) in &kept {
+        let row = row(orch, id).await;
+        assert!(row.is_open(), "{name}: {:?}", row.evidence);
+        assert_eq!(row.cancel_requested_by, None, "{name}");
+    }
+    let notices = settle_notices(orch).await;
+    assert!(
+        notices.iter().any(|notice| notice.contains(&uri)),
+        "the filer is told: {notices:?}"
+    );
 }

@@ -12216,6 +12216,18 @@ pub struct LearnedResourceEstimate {
 /// The executor dependency closure also includes durable accepted scratch
 /// reference custody, pre-start recovery bookkeeping, and conditional withdrawal
 /// acknowledged by the executor before command startup.
+///
+/// The runner refuses a requested check at admission when its branch has moved
+/// past the commit it captured. The refusal comes before the check can be
+/// offered, so no executor hears of it, and every check that is admitted sends
+/// the same messages as before.
+///
+/// Linux executors that own a delegated memory cgroup report it as an optional
+/// capability, report the kernel's exact per-command memory peak beside the
+/// sampled one, and mark an out-of-memory stop or kill report whose victim no
+/// census saw. An older executor omits all three: the capability and peak read
+/// as unmeasured, and its stops and reports always name a sampled victim. No
+/// request changes and no runner decision depends on the new fields being present.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]
@@ -13553,6 +13565,8 @@ pub struct ExecutorCapabilities {
     pub service_recovery: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_bounds: Option<ServiceBounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_cgroups: Option<crate::wire_vocabulary::CommandCgroupEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -17375,6 +17389,8 @@ pub struct CellExecutionMeta {
     pub commands_exited_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_memory_peak_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_physical_footprint_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25790,11 +25806,21 @@ pub struct OomKillReport {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_class: Option<CellCommandClass>,
+    // WHY: as on `CommandStop::OomKilled`: the owner's cgroup counted the kill, no census saw the
+    // process, and `pid` is the tree's leader.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub victim_unidentified: bool,
 }
 
 impl OomKillReport {
     pub fn describe(&self) -> String {
         let victim = match &self.process_name {
+            _ if self.victim_unidentified => {
+                format!(
+                    "an unidentified process of the tree led by pid {}",
+                    self.pid
+                )
+            }
             Some(name) => format!("{name} (pid {})", self.pid),
             None => format!("pid {}", self.pid),
         };
@@ -27659,8 +27685,12 @@ impl CommandStop {
                 machine_total_bytes,
                 process_name,
                 bound_bytes,
+                victim_unidentified,
             } => {
                 let victim = match process_name {
+                    _ if *victim_unidentified => {
+                        format!("an unidentified process of the command led by pid {pid}")
+                    }
                     Some(name) => format!("{name} (pid {pid})"),
                     None => format!("pid {pid}"),
                 };
@@ -27765,6 +27795,8 @@ pub struct ProcessBatchItemOutcome {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_memory_peak_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_process: Option<PeakProcess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31843,6 +31875,7 @@ mod tests {
                 terminal_command_hold: false,
                 service_recovery: false,
                 service_bounds: None,
+                command_cgroups: None,
                 fence_unavailable: None,
                 isolated_bucket_projections: false,
                 memory_limited_cargo_jobs: false,
@@ -33456,6 +33489,7 @@ mod tests {
                         finished_at_unix_ms: 33,
                         duration_ms: Some(1),
                         peak_rss_bytes: Some(34),
+                        cgroup_memory_peak_bytes: None,
                         peak_physical_footprint_bytes: Some(35),
                         peak_process: None,
                         cpu: Some(CpuTime::sampled(37)),
@@ -35904,6 +35938,7 @@ mod tests {
                 finished_at_unix_ms: 4,
                 duration_ms: None,
                 peak_rss_bytes: None,
+                cgroup_memory_peak_bytes: None,
                 peak_physical_footprint_bytes: None,
                 peak_process: None,
                 cpu: None,

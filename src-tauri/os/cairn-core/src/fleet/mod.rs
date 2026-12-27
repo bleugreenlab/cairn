@@ -446,6 +446,7 @@ impl CoreFleetExt for Fleet {
                 terminal_command_hold: false,
                 service_recovery: false,
                 service_bounds: None,
+                command_cgroups: None,
             },
             current_load: 0,
             node_scratches: Vec::new(),

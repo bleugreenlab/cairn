@@ -84,6 +84,45 @@ pub struct OperatorEnvironment {
     pub names: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum CommandCgroupEvidence {
+    Available {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        controllers: Vec<String>,
+    },
+    Unavailable {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        controllers: Vec<String>,
+    },
+}
+
+impl CommandCgroupEvidence {
+    pub fn describe(&self) -> String {
+        let offered = |controllers: &[String]| {
+            if controllers.is_empty() {
+                String::new()
+            } else {
+                format!(" (unit offers {})", controllers.join(", "))
+            }
+        };
+        match self {
+            Self::Available { controllers } => format!(
+                "one per command and resident: exact memory peak, own OOM count, whole-tree kill{}",
+                offered(controllers)
+            ),
+            Self::Unavailable {
+                reason,
+                controllers,
+            } => format!(
+                "unavailable: {reason}; process sampling and signals are used{}",
+                offered(controllers)
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceBounds {
@@ -338,6 +377,10 @@ pub enum CommandStop {
         process_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bound_bytes: Option<u64>,
+        // WHY: the command's own cgroup counted the kill but no census saw the process, so `pid`
+        // is the command's leader and not the victim.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        victim_unidentified: bool,
     },
 }
 

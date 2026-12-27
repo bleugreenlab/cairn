@@ -389,6 +389,7 @@ mod tests {
                 finished_at_unix_ms: 4,
                 duration_ms: None,
                 peak_rss_bytes: None,
+                cgroup_memory_peak_bytes: None,
                 peak_physical_footprint_bytes: None,
                 peak_process: None,
                 cpu: None,

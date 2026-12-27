@@ -1681,6 +1681,8 @@ pub(super) async fn drive_manual_configured_check(
         })
         .await?,
     );
+    #[cfg(any(test, feature = "test-utils"))]
+    super::requests::pause_branch_race(orch, "captured").await;
     let (seat, judged_seat) = seat.resolve(orch, &contract.context.commit_sha).await;
     let check_request = check_request.map(|request| request.id);
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
@@ -1691,6 +1693,11 @@ pub(super) async fn drive_manual_configured_check(
     if let Some(handle) = check_request {
         off_frame(|| record_request_resolution(&db, handle, &contract, judged_seat.as_ref()))
             .await?;
+        if off_frame(|| super::requests::withdrawn_since_capture(orch, &db, &job_id, handle))
+            .await?
+        {
+            return Err(ManualCheckError::RequestClosed);
+        }
         if let Some(refusal) = request_pin_refusal {
             return Ok(request_pin_refused_result(check_name, *contract, refusal));
         }

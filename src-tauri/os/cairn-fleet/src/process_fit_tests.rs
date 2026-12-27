@@ -624,6 +624,7 @@ async fn an_old_kill_still_posted_is_never_counted_again() {
         .capabilities
         .memory_budget_bytes = Some(11_042_782_208);
     let kill = |pid: u32, at: u64, command: &str| cairn_common::executor_protocol::OomKillReport {
+        victim_unidentified: false,
         killed_at_unix_ms: at,
         pid,
         process_name: Some("rustc".into()),

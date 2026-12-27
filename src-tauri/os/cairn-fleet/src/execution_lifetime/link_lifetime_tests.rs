@@ -484,6 +484,7 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
             finished_at_unix_ms: 2,
             duration_ms: None,
             peak_rss_bytes: None,
+            cgroup_memory_peak_bytes: None,
             peak_physical_footprint_bytes: None,
             peak_process: None,
             cpu: None,

@@ -55,6 +55,51 @@ pub(super) async fn requester_parked(orch: &Orchestrator, row: &CheckRequestRow)
     }
 }
 
+pub(super) async fn awaited_by_another_job(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: &CheckRequestRow,
+) -> Result<bool, String> {
+    let requester = row.requester_job_id.as_deref();
+    for waits in orch.db.all_dbs().await {
+        let conditions = waits
+            .query_all(
+                crate::runs::durable_suspend::ORPHANED_PENDING_SQL,
+                (super::now_ms(),),
+                |row| Ok((row.text(1)?, row.text(6)?)),
+            )
+            .await
+            .map_err(|error| format!("read who waits on check request {}: {error}", row.id))?;
+        if conditions.iter().any(|(job_id, condition)| {
+            Some(job_id.as_str()) != requester && waits_on(condition, &row.id)
+        }) {
+            return Ok(true);
+        }
+    }
+    let Some(project_key) = db
+        .query_opt_text(
+            "SELECT key FROM projects WHERE id=?1",
+            (row.project_id.clone(),),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    orch.db
+        .local
+        .query_opt(
+            "SELECT 1 FROM wake_subscriptions
+              WHERE source_kind='condition' AND source_ref=?1 AND state='active'
+                AND job_id IS NOT ?2 LIMIT 1",
+            (row.uri(&project_key), row.requester_job_id.clone()),
+            |_| Ok(()),
+        )
+        .await
+        .map(|watch| watch.is_some())
+        .map_err(|error| format!("read who watches check request {}: {error}", row.id))
+}
+
 fn waits_on(condition_json: &str, request_id: &str) -> bool {
     let Ok(condition) = serde_json::from_str::<serde_json::Value>(condition_json) else {
         return false;
@@ -92,12 +137,11 @@ pub(super) async fn announce(
     let uri = row.uri(&project_key);
     if let (true, Some(job_id)) = (requester_parked, row.requester_job_id.as_deref()) {
         crate::orchestrator::wakes::take_settle_wake_back(orch, job_id, &uri).await;
-    } else if row
-        .cancel_requested_by
-        .as_deref()
-        .is_some_and(|by| by.starts_with(super::TARGET_RESOLUTION_CANCEL))
-    {
-        // WHY: The target can resolve between the request row's insertion and the filer's wake registration.
+    } else if row.cancel_requested_by.as_deref().is_some_and(|by| {
+        by.starts_with(super::TARGET_RESOLUTION_CANCEL)
+            || by.starts_with(super::withdrawal::SUPERSEDED_HEAD_CANCEL)
+    }) {
+        // WHY: The target can resolve or advance between the request row's insertion and the filer's wake registration.
         arm_requester_wake(
             orch,
             row.cadence.as_deref(),

@@ -295,6 +295,7 @@ fn test_executor_advertisement(
             terminal_command_hold: false,
             service_recovery: false,
             service_bounds: None,
+            command_cgroups: None,
             fence_unavailable: None,
             isolated_bucket_projections: false,
             memory_limited_cargo_jobs: false,

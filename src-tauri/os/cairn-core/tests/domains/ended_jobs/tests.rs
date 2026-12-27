@@ -141,7 +141,7 @@ async fn ended_jobs_close_their_browsers_and_live_ones_keep_theirs() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_job_status_write_that_ends_the_job_hints_the_browser_sweep() {
+async fn a_job_status_write_that_ends_the_job_hints_the_ended_job_sweeps() {
     let (orch, _rx, _dir) = orch_with_jobs().await;
     let write = |status: &'static str| {
         orch.db.local.write(move |conn| {

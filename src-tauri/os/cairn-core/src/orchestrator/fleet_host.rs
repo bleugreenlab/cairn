@@ -82,6 +82,18 @@ impl FleetHost for Orchestrator {
         })
     }
 
+    fn mark_superseded_check_request<'a>(
+        &'a self,
+        project_id: &'a str,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let db = self.owning_project_db(project_id).await?;
+            crate::execution::checks::requests::mark_superseded_at_dispatch(self, &db, request_id)
+                .await
+        })
+    }
+
     fn annotate_placement_refusal<'a>(
         &'a self,
         outcome: &'a mut cairn_common::executor_protocol::CellOutcome,

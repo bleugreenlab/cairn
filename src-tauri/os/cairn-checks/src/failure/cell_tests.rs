@@ -1046,6 +1046,7 @@ fn an_out_of_memory_stop_is_stored_as_its_shape_and_names_the_victim() {
             machine_total_bytes: Some(13_000_000_000),
             process_name: Some("rustc".into()),
             bound_bytes: None,
+            victim_unidentified: false,
         },
         "error: could not compile `cairn-core`",
         serde_json::from_value(serde_json::json!({
@@ -1672,6 +1673,7 @@ fn a_macos_row_records_the_lanes_attested_nested_seatbelt_state() {
             finished_at_unix_ms: 2,
             duration_ms: None,
             peak_rss_bytes: None,
+            cgroup_memory_peak_bytes: None,
             peak_physical_footprint_bytes: None,
             peak_process: None,
             cpu: None,

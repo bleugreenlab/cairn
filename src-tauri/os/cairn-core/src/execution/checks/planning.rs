@@ -1728,9 +1728,13 @@ pub(crate) async fn cancel_stale_review_on_branch_advance_except(
                         "branch advanced",
                     )
                     .await;
+                    off_frame(|| {
+                        super::requests::withdraw_superseded_own_head_requests(orch, &db, stale)
+                    })
+                    .await;
                 }
                 (db, head) => log::warn!(
-                    "could not locate stale pinBump requests for {stale}: {:?}, {:?}",
+                    "could not locate superseded check requests for {stale}: {:?}, {:?}",
                     db.err(),
                     head.err(),
                 ),

@@ -140,6 +140,7 @@ pub(super) fn result(orch: &Orchestrator) -> cairn_fleet::execution_lifetime::Un
         finished_at_unix_ms: 30,
         duration_ms: 20,
         peak_rss_bytes: None,
+        cgroup_memory_peak_bytes: None,
         peak_process: None,
         cpu: None,
         granted_units: None,

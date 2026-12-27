@@ -121,6 +121,7 @@ async fn a_renamed_machine_answers_only_to_its_enrolled_name() {
             terminal_command_hold: false,
             service_recovery: false,
             service_bounds: None,
+            command_cgroups: None,
             fence_unavailable: None,
             isolated_bucket_projections: false,
             memory_limited_cargo_jobs: false,

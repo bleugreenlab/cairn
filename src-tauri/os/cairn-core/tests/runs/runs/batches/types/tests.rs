@@ -62,6 +62,7 @@ fn cell_batch_outcome_conversion_preserves_tracked_modifications() {
         finished_at_unix_ms: 2,
         duration_ms: 1,
         peak_rss_bytes: None,
+        cgroup_memory_peak_bytes: None,
         peak_process: None,
         cpu: None,
         granted_units: None,
