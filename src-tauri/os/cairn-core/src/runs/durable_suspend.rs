@@ -4113,6 +4113,10 @@ pub(crate) fn spawn_scheduler(orch: Orchestrator) {
                     if lost > 0 {
                         log::warn!("{lost} detached run batch(es) can no longer report and were settled as lost");
                     }
+                    let closed = crate::runs::batches::open_requests::close_ended(&orch).await;
+                    if closed > 0 {
+                        log::info!("closed {closed} run batch request(s) whose call had ended");
+                    }
                 }
             }
         }

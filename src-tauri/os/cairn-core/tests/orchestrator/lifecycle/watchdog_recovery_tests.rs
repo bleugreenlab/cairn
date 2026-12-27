@@ -4101,6 +4101,20 @@ async fn previous_boot_outage_recovery_answers_calls_without_spending_provider_b
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_never_placed_call_reads_so_after_its_request_row_was_closed() {
+    let (orch, identity) = outage_acceptance_fixture("runner-outage-closed-row", true).await;
+    assert_eq!(
+        cairn_core::runs::batches::open_requests::close_ended(&orch).await,
+        1
+    );
+    let _ = recover_provider_watchdog(&orch, &identity, 300);
+    let answer = recovery_answer(&orch, "queued-call").await;
+    let text = answer["toolResult"].as_str().unwrap();
+    assert!(text.contains("never placed"), "{text}");
+    assert_eq!(answer["raw"]["effect"], "none");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn same_boot_provider_silence_recovery_still_spends_provider_budget() {
     let (orch, identity) = outage_acceptance_fixture("same-boot-provider-attribution", false).await;
     let _ = recover_provider_watchdog(&orch, &identity, 300);

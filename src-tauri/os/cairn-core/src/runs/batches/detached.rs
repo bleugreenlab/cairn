@@ -1598,7 +1598,7 @@ pub async fn sweep_unreported(orch: &Orchestrator) -> usize {
     settled
 }
 
-async fn never_queued(orch: &Orchestrator, request_id: &str) -> bool {
+pub(super) async fn never_queued(orch: &Orchestrator, request_id: &str) -> bool {
     match orch
         .db
         .local

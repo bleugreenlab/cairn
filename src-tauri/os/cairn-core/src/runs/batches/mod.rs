@@ -10,6 +10,7 @@ pub mod held;
 pub mod ledger;
 pub mod occupancy;
 pub mod open_calls;
+pub mod open_requests;
 pub mod output;
 pub mod pace;
 pub mod process_env;

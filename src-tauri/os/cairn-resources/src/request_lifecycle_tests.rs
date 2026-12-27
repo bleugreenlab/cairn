@@ -673,6 +673,53 @@ async fn an_open_call_from_an_earlier_runner_reads_lost_to_that_runners_end() {
     assert_eq!(open, "open");
 }
 
+#[tokio::test]
+async fn a_row_closed_after_its_runner_ended_names_that_end() {
+    use cairn_core::internal::runs::batches::open_requests::RUNNER_ENDED;
+    let db = fixture("lifecycle-closed-restart.db").await;
+    seed::seed(&db, REQUEST, "toolu_restart", "job", "run", "p", 1_000).await;
+    seed::seed_end(&db, REQUEST, End::Dropped, Some(RUNNER_ENDED), 5_000).await;
+    let lifecycle = lifecycle(&db, REQUEST, &context()).await;
+    assert_eq!(lifecycle.end.kind, "lost");
+    assert_eq!(lifecycle.end.at_ms, Some(5_000));
+    assert!(
+        lifecycle.end.sentence.starts_with(RUNNER_ENDED),
+        "{}",
+        lifecycle.end.sentence
+    );
+}
+
+#[tokio::test]
+async fn a_row_closed_by_its_items_approval_still_reads_the_approval() {
+    use cairn_core::internal::runs::batches::open_requests::APPROVAL_ENDED;
+    for (end, state, started, kind) in [
+        (End::Resumed, "running", Some(6_455), "delivered"),
+        (End::Dropped, "cancelled", None, "lost"),
+    ] {
+        let db = fixture(&format!("lifecycle-closed-approval-{kind}.db")).await;
+        seed::seed(&db, REQUEST, "toolu_fence", "job", "run", "p", 1_000_000).await;
+        file_permission(&db, "toolu_fence", 1_001).await;
+        answer_permission(&db, "denied", 6_454).await;
+        continue_into(&db, state).await;
+        db.execute(
+            "UPDATE turns SET started_at=?1 WHERE id='successor'",
+            (started,),
+        )
+        .await
+        .unwrap();
+        let detail = format!("{APPROVAL_ENDED}denied");
+        seed::seed_end(&db, REQUEST, end, Some(&detail), 6_454_000).await;
+        let lifecycle = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(lifecycle.end.kind, kind, "{:?}", lifecycle.end);
+        assert!(
+            lifecycle.end.sentence.contains("permission `perm-1`")
+                && lifecycle.end.sentence.contains("turn `successor`"),
+            "{}",
+            lifecycle.end.sentence
+        );
+    }
+}
+
 async fn lifecycle_open(db: &LocalDb) -> &'static str {
     lifecycle(db, REQUEST, &context()).await.end.kind
 }

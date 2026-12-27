@@ -633,6 +633,16 @@ mod adoption {
     async fn a_parked_batch_that_survives_a_restart_delivers_its_real_result_once() {
         let (orch, base, _) = durable_env().await;
         let record = run_batch_record(&base, false);
+        cairn_core::runs::batches::ledger::testing::seed(
+            &orch.db.local,
+            "request-1",
+            "tool-1",
+            "job-1",
+            "run-1",
+            "p",
+            1,
+        )
+        .await;
         park_record(&orch, &record).await;
         orch.db
             .local
@@ -691,6 +701,20 @@ mod adoption {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(adopted_state(&orch).await.as_deref(), Some("delivered"));
+        cairn_core::runs::batches::open_requests::close_ended(&orch).await;
+        assert_eq!(
+            orch.db
+                .local
+                .query_text(
+                    "SELECT \"end\" FROM run_batch_requests WHERE request_id='request-1' AND ended_ms IS NOT NULL",
+                    (),
+                )
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("resumed"),
+            "the runner that received it never ended its row"
+        );
         assert_eq!(
             detached::load(&orch.db.local, "request-1")
                 .await

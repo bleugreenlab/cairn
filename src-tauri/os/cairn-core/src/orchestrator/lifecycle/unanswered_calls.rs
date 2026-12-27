@@ -1044,9 +1044,15 @@ async fn lost_call_results(
                      ) AND NOT EXISTS (
                        SELECT 1 FROM run_batch_requests WHERE run_id=?1 AND tool_use_id=?2
                          AND (machine IS NOT NULL OR executor_id IS NOT NULL OR attempt_id IS NOT NULL
-                           OR started_ms IS NOT NULL OR ended_ms IS NOT NULL OR \"end\" IS NOT NULL)
+                           OR started_ms IS NOT NULL
+                           OR (\"end\" IS NOT NULL AND COALESCE(end_detail, '') <> ?3))
                      )",
-                    (run_id.to_string(), tool.id.clone()), |_| Ok(()),
+                    (
+                        run_id.to_string(),
+                        tool.id.clone(),
+                        crate::runs::batches::open_requests::RUNNER_ENDED,
+                    ),
+                    |_| Ok(()),
                 ).await.map_err(|error| error.to_string())?.is_some();
                 if never_placed {
                     answer.text = format!("{} This call was never placed, so nothing ran or was committed; rerun it if still needed.", outage.opening());

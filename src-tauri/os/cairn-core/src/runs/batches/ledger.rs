@@ -561,6 +561,13 @@ impl Drop for ProgressClaim {
     }
 }
 
+pub(super) fn has_writer(id: &str) -> bool {
+    PROGRESS_WRITERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(id)
+}
+
 // WHY: a batch an earlier runner process received can outlive it; following
 // it keeps it persisted, emitted and readable live as before the restart.
 pub(crate) fn start_progress_followers(orch: &Orchestrator) {
@@ -1038,7 +1045,7 @@ async fn record_result(db: &LocalDb, id: &str, result: &ExecutionResult) -> Resu
     .map_err(|error| error.to_string())
 }
 
-async fn end(
+pub(super) async fn end(
     db: &LocalDb,
     id: &str,
     end: End,
@@ -1134,6 +1141,11 @@ pub mod testing {
         )
         .await
         .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn claim_writer(id: &str) -> impl Drop {
+        ProgressClaim::take(id).expect("no writer holds it")
     }
 
     pub async fn seed_description(db: &LocalDb, request_id: &str, description: &Description) {

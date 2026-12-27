@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::detached;
+use cairn_core::internal::runs::batches::open_requests::{APPROVAL_ENDED, RUNNER_ENDED};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 const ID_KINDS: &[(&str, &str)] = &[
@@ -1584,6 +1585,17 @@ fn derive_end(facts: &Facts, context: &Context) -> EndFact {
     }
     if let Some(row) = ledger {
         match row.end.as_deref() {
+            Some("dropped") if row.end_detail.as_deref() == Some(RUNNER_ENDED) => {
+                return ended(
+                    "lost",
+                    format!(
+                        "{RUNNER_ENDED}; the runner restarted at {}",
+                        clock_of(row.ended_ms)
+                    ),
+                    row.ended_ms,
+                    "run_batch_requests",
+                );
+            }
             Some("dropped") => {
                 let stage = row.end_detail.as_deref().unwrap_or("an unrecorded stage");
                 let sentence = match facts.run.as_ref().and_then(run_exit) {
@@ -1624,9 +1636,7 @@ fn derive_end(facts: &Facts, context: &Context) -> EndFact {
                 .unwrap_or_default();
             return ended(
                 "lost",
-                format!(
-                    "no end recorded: the runner that received it ended with its call still open{restarted}"
-                ),
+                format!("no end recorded: {RUNNER_ENDED}{restarted}"),
                 facts.restart_ms,
                 "run_batch_requests, runner_events",
             );
@@ -1774,6 +1784,14 @@ fn handoff_end(facts: &Facts, context: &Context) -> Option<EndFact> {
         |permission: &&PermissionRow| permission.created_ms + 999 >= row.received_ms;
     let (permission, marker_ms) = match row.end.as_deref() {
         None if !context.in_flight => (facts.permissions.iter().find(raised_by_call)?, None),
+        Some("resumed" | "dropped")
+            if row
+                .end_detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with(APPROVAL_ENDED)) =>
+        {
+            (facts.permissions.iter().find(raised_by_call)?, None)
+        }
         Some("answered") => {
             let answered = row.ended_ms?;
             let permission =

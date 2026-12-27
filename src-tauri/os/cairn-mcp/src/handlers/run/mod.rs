@@ -52,6 +52,8 @@ use cairn_core::operator_requests::fenced_command::direct_run::NestedRun;
 use cairn_db::storage::tool_calls::Caller;
 #[cfg(test)]
 mod bucket_projection_tests;
+#[cfg(test)]
+mod cancel_running_tests;
 mod capture;
 mod embed;
 #[cfg(any(test, feature = "test-utils"))]
