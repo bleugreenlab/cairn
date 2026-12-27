@@ -987,7 +987,23 @@ fn spawn_idle_close(session: &Arc<StorageUse>) {
     });
 }
 
-pub struct ArchiveSigner {
+#[derive(Clone, Copy)]
+pub enum CoalescedS3Purpose {
+    Archive,
+    Bucket,
+}
+
+impl CoalescedS3Purpose {
+    fn purposes(self) -> (StorageUsePurpose, StorageUsePurpose) {
+        use StorageUsePurpose::{ArchiveRead, ArchiveWrite, BucketRead, BucketWrite};
+        match self {
+            Self::Archive => (ArchiveRead, ArchiveWrite),
+            Self::Bucket => (BucketRead, BucketWrite),
+        }
+    }
+}
+
+pub struct CoalescedS3Signer {
     binding: Arc<SlotS3Binding>,
     cause: StorageCause,
     policy: WindowPolicy,
@@ -998,18 +1014,30 @@ pub struct ArchiveSigner {
     shut: std::sync::atomic::AtomicBool,
 }
 
-impl ArchiveSigner {
-    pub fn new(binding: Arc<SlotS3Binding>, cause: StorageCause) -> Arc<Self> {
-        Self::with_policy(binding, cause, WindowPolicy::PRODUCTION, wall_clock())
+impl CoalescedS3Signer {
+    pub fn new(
+        purpose: CoalescedS3Purpose,
+        binding: Arc<SlotS3Binding>,
+        cause: StorageCause,
+    ) -> Arc<Self> {
+        Self::with_policy(
+            purpose,
+            binding,
+            cause,
+            WindowPolicy::PRODUCTION,
+            wall_clock(),
+        )
     }
 
     #[doc(hidden)]
     pub fn with_policy(
+        purpose: CoalescedS3Purpose,
         binding: Arc<SlotS3Binding>,
         cause: StorageCause,
         policy: WindowPolicy,
         clock: Clock,
     ) -> Arc<Self> {
+        let (read, write) = purpose.purposes();
         let gate = RefusalGate::new(policy);
         let session = |purpose| {
             binding.gated_session(
@@ -1021,8 +1049,8 @@ impl ArchiveSigner {
             )
         };
         Arc::new(Self {
-            read: Mutex::new(session(StorageUsePurpose::ArchiveRead)),
-            write: Mutex::new(session(StorageUsePurpose::ArchiveWrite)),
+            read: Mutex::new(session(read)),
+            write: Mutex::new(session(write)),
             binding,
             cause,
             policy,
@@ -1063,11 +1091,11 @@ impl ArchiveSigner {
         locked(&self.read).clone()
     }
 
-    fn slot(&self, method: &reqwest::Method) -> (&Mutex<Arc<StorageUse>>, StorageUsePurpose) {
+    fn slot(&self, method: &reqwest::Method) -> &Mutex<Arc<StorageUse>> {
         if matches!(*method, reqwest::Method::GET | reqwest::Method::HEAD) {
-            (&self.read, StorageUsePurpose::ArchiveRead)
+            &self.read
         } else {
-            (&self.write, StorageUsePurpose::ArchiveWrite)
+            &self.write
         }
     }
 
@@ -1075,7 +1103,6 @@ impl ArchiveSigner {
         &self,
         slot: &Mutex<Arc<StorageUse>>,
         ended: &Arc<StorageUse>,
-        purpose: StorageUsePurpose,
     ) -> Option<Arc<StorageUse>> {
         let mut current = locked(slot);
         if self.shut.load(Ordering::SeqCst) {
@@ -1083,7 +1110,7 @@ impl ArchiveSigner {
         }
         if Arc::ptr_eq(&current, ended) {
             *current = self.binding.gated_session(
-                purpose,
+                ended.journal.purpose,
                 self.cause.clone(),
                 self.policy,
                 self.clock.clone(),
@@ -1101,12 +1128,12 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[async_trait::async_trait]
-impl S3RequestSigner for ArchiveSigner {
+impl S3RequestSigner for CoalescedS3Signer {
     async fn sign_request(
         &self,
         request: &SignableS3Request,
     ) -> Result<SignedS3Headers, SignerError> {
-        let (slot, purpose) = self.slot(&request.method);
+        let slot = self.slot(&request.method);
         let session = locked(slot).clone();
         if self.shut.load(Ordering::SeqCst) {
             return Err(session.denied());
@@ -1137,7 +1164,7 @@ impl S3RequestSigner for ArchiveSigner {
                 };
                 match self
                     .binding
-                    .admit_use(&*backend, asking, &label(purpose))
+                    .admit_use(&*backend, asking, &label(session.journal.purpose))
                     .await
                 {
                     Ok(_) => {}
@@ -1150,7 +1177,7 @@ impl S3RequestSigner for ArchiveSigner {
             SlotUseEnded::Finished | SlotUseEnded::Shutdown => return Err(session.denied()),
         }
         session.flush().await;
-        let Some(fresh) = self.replace(slot, &session, purpose) else {
+        let Some(fresh) = self.replace(slot, &session) else {
             return Err(session.denied());
         };
         match fresh.sign_inner(request).await {

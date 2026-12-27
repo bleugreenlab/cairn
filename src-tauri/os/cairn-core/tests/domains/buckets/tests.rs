@@ -1187,6 +1187,134 @@ async fn gc_retries_a_partly_deleted_local_batch_after_reopen() {
 }
 
 #[tokio::test]
+async fn signed_bucket_commit_and_gc_flush_directional_usage_on_shutdown() {
+    use cairn_common::authorization::{
+        AuthorityPrincipal, PresignRecipient, SlotUseEnded, SlotUsePhase, SlotUseRecord,
+        StorageUsePurpose,
+    };
+    use cairn_storage::testing::Op;
+
+    const SECRET: &str = "signed-bucket-journal-mock-secret";
+    let mock = MockS3::start_with_secret(SECRET).await;
+    let (orch, _) = fixture().await;
+    let db = &orch.db.local;
+    let store = Arc::new(testing::s3_store(db, mock.endpoint()).await);
+    let caller = callback("thread-run");
+    testing::supply_s3_slot(&orch, &caller, mock.endpoint(), "AKIDBUCKETJOURNAL", SECRET).await;
+    let service = BucketService::new(&orch, store.clone());
+    let who = actor(&orch, "thread-run").await;
+    let bytes = b"signed bucket bytes";
+    let digest = sha(bytes);
+    let path = p("signed");
+    let blob = store.blob_key(&digest).unwrap();
+    let grant = service
+        .begin_upload(&who, "b1", &path, Create, &digest, bytes.len() as u64, None)
+        .await
+        .unwrap();
+    let Transfer::Presigned { method: "PUT", url } = grant.transfer else {
+        panic!("expected a presigned staging PUT");
+    };
+    let staging = store.staging_key(&grant.upload_id);
+    let url = url.expose().unwrap();
+    assert_eq!(
+        url.path(),
+        format!("/{}/{staging}", cairn_storage::testing::BUCKET)
+    );
+    cairn_tls::client()
+        .put(url.clone())
+        .body(bytes.as_slice())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(mock.object(&staging).unwrap().as_ref(), bytes);
+
+    mock.clear_requests();
+    service.commit(&who, &grant.upload_id).await.unwrap();
+    assert_eq!(mock.object(&blob).unwrap().as_ref(), bytes);
+    let commit_ops = mock.operations();
+    assert!(commit_ops.contains(&(Op::Head, staging)));
+    assert!(commit_ops.contains(&(Op::Get, store.snapshot_key(&grant.upload_id))));
+    assert!(commit_ops.contains(&(Op::Copy, blob.clone())));
+
+    service.delete_path(&who, "b1", &path).await.unwrap();
+    let report = gc::pass(db, &store, &mut GcState::default(), now_ms() + 3 * DAY_MS).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.blobs_collected, 1, "{report:?}");
+    assert!(mock.operations()[commit_ops.len()..].contains(&(Op::Delete, blob.clone())));
+    assert!(mock.object(&blob).is_none());
+
+    store.finish_journal().await;
+    let rows: Vec<(AuthorityPrincipal, SlotUseRecord)> = db
+        .query_all(
+            "SELECT principal_json, slot_use_json FROM authorization_events
+             WHERE slot_use_json IS NOT NULL",
+            (),
+            |row| {
+                Ok((
+                    serde_json::from_str(&row.text(0)?).unwrap(),
+                    serde_json::from_str(&row.text(1)?).unwrap(),
+                ))
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        rows.iter().all(|(_, record)| matches!(
+            record.purpose,
+            StorageUsePurpose::BucketRead
+                | StorageUsePurpose::BucketWrite
+                | StorageUsePurpose::Presign
+        )),
+        "{rows:?}"
+    );
+
+    let presigns: Vec<_> = rows
+        .iter()
+        .filter(|(_, record)| record.purpose == StorageUsePurpose::Presign)
+        .collect();
+    let [(principal, presign)] = presigns.as_slice() else {
+        panic!("expected only the staging presign: {presigns:?}");
+    };
+    assert_eq!(principal.actor.as_ref(), Some(who.principal()));
+    assert_eq!(presign.phase, SlotUsePhase::Act);
+    assert_eq!(presign.appearance.as_ref(), Some(who.appearance()));
+    assert_eq!(
+        presign.recipient,
+        Some(PresignRecipient::Principal(who.principal().clone()))
+    );
+    assert!(presign.window.is_none());
+
+    let requests = mock.requests();
+    let reads = requests
+        .iter()
+        .filter(|(method, _)| matches!(method.as_str(), "GET" | "HEAD"))
+        .count();
+    let writes = requests.len() - reads;
+    assert_ne!(
+        reads, writes,
+        "the counts must distinguish the two directions"
+    );
+    for (purpose, count) in [
+        (StorageUsePurpose::BucketRead, reads),
+        (StorageUsePurpose::BucketWrite, writes),
+    ] {
+        let windows: Vec<_> = rows
+            .iter()
+            .filter(|(_, record)| record.purpose == purpose)
+            .filter_map(|(_, record)| record.window.as_ref())
+            .collect();
+        let [window] = windows.as_slice() else {
+            panic!("expected one shutdown window for {purpose:?}: {windows:?}");
+        };
+        assert!(window.is_final);
+        assert_eq!(window.ended, Some(SlotUseEnded::Shutdown));
+        assert_eq!(window.use_count, count as u64, "{purpose:?}");
+    }
+}
+
+#[tokio::test]
 async fn staging_is_the_only_writable_key_and_strays_are_reaped() {
     let mock = MockS3::start().await;
     let s3: Arc<dyn BlobBackend> = Arc::new(mock.backend(MockS3::small_part_options()));

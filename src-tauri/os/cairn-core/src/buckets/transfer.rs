@@ -580,7 +580,10 @@ impl BucketService<'_> {
             actor.principal().clone(),
             actor.appearance().clone(),
         );
-        let session = presigner.binding.session(StorageUsePurpose::Presign, cause);
+        let session = presigner
+            .signer
+            .binding()
+            .session(StorageUsePurpose::Presign, cause);
         let signed = session
             .presign(
                 &request,
@@ -913,7 +916,10 @@ impl BucketService<'_> {
             actor.principal().clone(),
             actor.appearance().clone(),
         );
-        let session = presigner.binding.session(StorageUsePurpose::Presign, cause);
+        let session = presigner
+            .signer
+            .binding()
+            .session(StorageUsePurpose::Presign, cause);
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| BucketError::Unavailable("the clock is before 1970".into()))?

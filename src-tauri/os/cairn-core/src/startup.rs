@@ -11,7 +11,7 @@ type ConfiguredArchive = (Arc<dyn BlobBackend>, Option<Arc<dyn ArchiveAuthority>
 #[doc(hidden)]
 pub struct SignedArchive {
     pub backend: cairn_storage::s3::S3Backend,
-    pub signer: Arc<crate::security::broker::slot::storage_use::ArchiveSigner>,
+    pub signer: Arc<crate::security::broker::slot::storage_use::CoalescedS3Signer>,
 }
 
 #[async_trait::async_trait]

@@ -7,7 +7,7 @@ use cairn_storage::local_cas::LocalCasBackend;
 use cairn_storage::s3::S3Backend;
 use tokio::sync::Semaphore;
 
-use crate::security::broker::slot::SlotS3Binding;
+use crate::security::broker::slot::storage_use::CoalescedS3Signer;
 use cairn_core_base::storage::LocalDb;
 
 use super::BucketError;
@@ -16,7 +16,7 @@ const CONCURRENT_VERIFICATIONS: usize = 4;
 const SNAPSHOT_SUFFIX: &str = ".verified";
 
 pub(crate) struct Presigner {
-    pub(crate) binding: Arc<SlotS3Binding>,
+    pub(crate) signer: Arc<CoalescedS3Signer>,
     pub(crate) urls: S3Backend,
 }
 
@@ -66,17 +66,23 @@ impl BucketBlobStore {
     }
 
     #[doc(hidden)]
-    pub fn s3(backend: S3Backend, prefix: &str, binding: Arc<SlotS3Binding>) -> Self {
+    pub fn s3(backend: S3Backend, prefix: &str, signer: Arc<CoalescedS3Signer>) -> Self {
         Self {
             backend: Arc::new(backend.clone()),
             prefix: prefix.to_string(),
             presigner: Some(Presigner {
-                binding,
+                signer,
                 urls: backend,
             }),
             verifications: Semaphore::new(CONCURRENT_VERIFICATIONS),
             committing: Default::default(),
             tickets: Default::default(),
+        }
+    }
+
+    pub async fn finish_journal(&self) {
+        if let Some(presigner) = &self.presigner {
+            presigner.signer.finish().await;
         }
     }
 
@@ -220,14 +226,10 @@ async fn open(
         .await
         .map_err(|error| format!("this installation's machine id: {error}"))?;
     let cause = crate::security::broker::slot::storage_use::StorageCause::orchestrator(&device_id);
-    let (backend, signer) = crate::object_storage::archive_backend(local.clone(), settings, cause)
+    let (backend, signer) = crate::object_storage::bucket_backend(local.clone(), settings, cause)
         .await?
         .ok_or_else(|| "storage.backend is not S3".to_string())?;
     let prefix = format!("{storage_prefix}buckets/");
     log::info!("buckets: S3 store under prefix {prefix:?}");
-    Ok(BucketBlobStore::s3(
-        backend,
-        &prefix,
-        signer.binding().clone(),
-    ))
+    Ok(BucketBlobStore::s3(backend, &prefix, signer))
 }

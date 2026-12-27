@@ -7772,7 +7772,7 @@ mod secret_slot_supply {
         PresignRecipient, SlotUseEnded, SlotUsePhase, SlotUseRecord, StorageUsePurpose,
     };
     use cairn_core::security::broker::slot::storage_use::{
-        ArchiveSigner, Clock, StorageCause, StorageUse, WindowPolicy,
+        Clock, CoalescedS3Purpose, CoalescedS3Signer, StorageCause, StorageUse, WindowPolicy,
     };
     use cairn_core::security::broker::slot::SlotS3Binding;
 
@@ -8355,20 +8355,24 @@ mod secret_slot_supply {
         )
         .await;
         let store = Watched::over_process_store();
-        let binding = binding_for(&orch, &store, name).await;
+        let signer = CoalescedS3Signer::new(
+            CoalescedS3Purpose::Bucket,
+            binding_for(&orch, &store, name).await,
+            StorageCause::orchestrator("bucket-presign-test"),
+        );
         let urls = cairn_storage::s3::S3Backend::new(
             url::Url::parse(AUDIENCE).unwrap(),
             "cairn".into(),
             "us-east-1".into(),
             true,
-            checking(&binding),
+            signer.clone(),
             cairn_storage::s3::S3Options::default(),
         )
         .unwrap();
         let store = Arc::new(cairn_core::buckets::BucketBlobStore::s3(
             urls,
             "tenant/buckets/",
-            binding,
+            signer,
         ));
         sql(
             &orch,
@@ -8521,7 +8525,8 @@ mod secret_slot_supply {
         let name = "s3.rotating";
         supplied(&orch, name, SECRET).await;
         let store = Watched::over_process_store();
-        let signer = ArchiveSigner::new(
+        let signer = CoalescedS3Signer::new(
+            CoalescedS3Purpose::Archive,
             binding_for(&orch, &store, name).await,
             StorageCause::orchestrator("rotation-test"),
         );
@@ -9138,7 +9143,8 @@ mod secret_slot_supply {
         let name = "s3.archive-rotation";
         supplied(&orch, name, SECRET).await;
         let store = Watched::over_process_store();
-        let signer = ArchiveSigner::new(
+        let signer = CoalescedS3Signer::new(
+            CoalescedS3Purpose::Archive,
             binding_for(&orch, &store, name).await,
             StorageCause::orchestrator("archive-test"),
         );
@@ -9170,6 +9176,9 @@ mod secret_slot_supply {
                 (SlotUsePhase::Open, None),
             ]
         );
+        assert!(uses
+            .iter()
+            .all(|row| row.record().purpose == StorageUsePurpose::ArchiveRead));
         assert_ne!(uses[0].grant_id, uses[2].grant_id);
         assert_ne!(uses[0].record().operation_id, uses[2].record().operation_id);
         assert_eq!(uses[0].grant_id, uses[1].grant_id);
@@ -9183,7 +9192,8 @@ mod secret_slot_supply {
         supplied(&orch, name, SECRET).await;
         let store = Watched::over_process_store();
         let (clock, read) = clock_at(1_800_000_000_000);
-        let signer = ArchiveSigner::with_policy(
+        let signer = CoalescedS3Signer::with_policy(
+            CoalescedS3Purpose::Archive,
             binding_for(&orch, &store, name).await,
             StorageCause::orchestrator("archive-test"),
             WindowPolicy::PRODUCTION,
@@ -9212,6 +9222,9 @@ mod secret_slot_supply {
             ("allowed_by_grant", SlotUsePhase::Open)
         );
         assert_eq!(forbidden(&uses), 2);
+        assert!(uses
+            .iter()
+            .all(|row| row.record().purpose == StorageUsePurpose::ArchiveWrite));
     }
 
     fn forbidden(rows: &[UseRow]) -> usize {
@@ -9246,7 +9259,8 @@ mod secret_slot_supply {
         let archive_name = "s3.burst-archive";
         supplied(&orch, archive_name, SECRET).await;
         revoke_slot(&orch, archive_name).await;
-        let signer = ArchiveSigner::new(
+        let signer = CoalescedS3Signer::new(
+            CoalescedS3Purpose::Archive,
             binding_for(&orch, &store, archive_name).await,
             StorageCause::orchestrator("burst-test"),
         );
@@ -9277,7 +9291,8 @@ mod secret_slot_supply {
         let name = "s3.archive-both";
         supplied(&orch, name, SECRET).await;
         let store = Watched::over_process_store();
-        let signer = ArchiveSigner::new(
+        let signer = CoalescedS3Signer::new(
+            CoalescedS3Purpose::Archive,
             binding_for(&orch, &store, name).await,
             StorageCause::orchestrator("both-test"),
         );
@@ -9468,7 +9483,8 @@ mod secret_slot_supply {
         let name = "s3.archive-shut";
         supplied(&orch, name, SECRET).await;
         let store = Watched::over_process_store();
-        let signer = ArchiveSigner::new(
+        let signer = CoalescedS3Signer::new(
+            CoalescedS3Purpose::Archive,
             binding_for(&orch, &store, name).await,
             StorageCause::orchestrator("shutdown-test"),
         );
@@ -9493,7 +9509,8 @@ mod secret_slot_supply {
         let name = "s3.archive-shutdown-drain";
         supplied(&orch, name, SECRET).await;
         let store = Watched::over_process_store();
-        let signer = ArchiveSigner::new(
+        let signer = CoalescedS3Signer::new(
+            CoalescedS3Purpose::Archive,
             binding_for(&orch, &store, name).await,
             StorageCause::orchestrator("shutdown-drain-test"),
         );
@@ -9668,7 +9685,11 @@ mod secret_slot_supply {
             .await
             .unwrap(),
         );
-        let signer = ArchiveSigner::new(binding, StorageCause::orchestrator("drain-test"));
+        let signer = CoalescedS3Signer::new(
+            CoalescedS3Purpose::Archive,
+            binding,
+            StorageCause::orchestrator("drain-test"),
+        );
         let backend = cairn_storage::s3::S3Backend::new(
             s3.endpoint().clone(),
             BUCKET.into(),

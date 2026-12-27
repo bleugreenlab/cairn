@@ -6,7 +6,9 @@ use cairn_storage::backend::BlobBackend;
 use cairn_storage::s3::S3Backend;
 
 pub use crate::security::broker::slot::storage_use::StorageCause;
-use crate::security::broker::slot::storage_use::{ArchiveSigner, StorageUse};
+use crate::security::broker::slot::storage_use::{
+    CoalescedS3Purpose, CoalescedS3Signer, StorageUse,
+};
 use crate::security::broker::slot::{s3_binding, SlotS3Binding};
 use cairn_core_base::object_storage::{
     location_bucket_prefix, location_target, s3_origin, signed_s3_backend, BackendCheck, S3Target,
@@ -76,11 +78,28 @@ pub async fn archive_backend(
     db: Arc<LocalDb>,
     settings: &StorageSettings,
     cause: StorageCause,
-) -> Result<Option<(S3Backend, Arc<ArchiveSigner>)>, String> {
+) -> Result<Option<(S3Backend, Arc<CoalescedS3Signer>)>, String> {
+    coalesced_backend(db, settings, cause, CoalescedS3Purpose::Archive).await
+}
+
+pub(crate) async fn bucket_backend(
+    db: Arc<LocalDb>,
+    settings: &StorageSettings,
+    cause: StorageCause,
+) -> Result<Option<(S3Backend, Arc<CoalescedS3Signer>)>, String> {
+    coalesced_backend(db, settings, cause, CoalescedS3Purpose::Bucket).await
+}
+
+async fn coalesced_backend(
+    db: Arc<LocalDb>,
+    settings: &StorageSettings,
+    cause: StorageCause,
+    purpose: CoalescedS3Purpose,
+) -> Result<Option<(S3Backend, Arc<CoalescedS3Signer>)>, String> {
     let Some((binding, target)) = s3_binding_for(db, settings).await? else {
         return Ok(None);
     };
-    let signer = ArchiveSigner::new(binding, cause);
+    let signer = CoalescedS3Signer::new(purpose, binding, cause);
     Ok(Some((signed_s3_backend(target, signer.clone())?, signer)))
 }
 
