@@ -140,6 +140,15 @@ export const actionManifest = [
   },
 
   {
+    id: "workspace.searchPane",
+    reserveBeforeTarget: true,
+    label: "Search in the current pane",
+    category: "navigation",
+    contexts: ["issueDetail", "jobSelected"],
+    defaultSequence: keySequence(keybind("k", "meta", "shift")),
+  },
+
+  {
     id: "chat.jumpToTop",
     label: "Jump to top of chat",
     category: "chat",

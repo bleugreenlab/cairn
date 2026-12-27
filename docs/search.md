@@ -586,8 +586,17 @@ The retired spellings (`cairn://p/PROJECT?search=`, `cairn://posts?search=`,
 
 ## App navigation
 
-`src/components/navigation/` owns the Cmd+K composition. Its results page and
-interactive detail are mutually exclusive. An empty query shows individual live
+`src/components/navigation/` owns one navigation surface, `NavigationSession`,
+shown in two hosts: the Cmd+K dialog (`NavigationPalette`) and a workspace pane
+(`SearchPane`, Cmd+Shift+K). The host decides what choosing, placing and
+dismissing do; everything else is shared. In a pane, choosing a placeable result
+swaps that pane to it, placing and dragging leave the search mounted, and clicking
+a bar in an agent card's skyline opens the detail at that moment inside the pane.
+Each session scopes its element IDs, and a pane's Escape acts only while that pane
+is focused. How a pane remembers what it replaced is in
+`docs/issue-workspace-hierarchy.md`.
+
+The results page and interactive detail are mutually exclusive. An empty query shows individual live
 agents, including agents awaiting an unanswered question or permission, rather
 than a recent-issues list. Surviving cards retain their opening order as activity
 changes; new cards append deterministically. The census aggregates authorized
