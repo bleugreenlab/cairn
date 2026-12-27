@@ -2290,7 +2290,7 @@ landing:
   # replay falls inside these globs, the replay lands taking the branch's bytes,
   # marks them stale, and a batch placed on a machine matching `executor` runs
   # `regenerate` then `check` at the branch head and seals the result as its own
-  # commit (docs/jj-migration.md, "Declared regenerable paths"). Any other conflict
+  # commit (docs/jj-store.md, "Declared regenerable paths"). Any other conflict
   # stays a conflict. Read from the commit being landed onto.
   regenerate:
   # The URI grammar's generated wasm pair; uri-parity owns it and the uri-wasm

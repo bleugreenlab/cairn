@@ -33,7 +33,7 @@ pub struct DbJob {
     pub branch: Option<String>,
     // WHY: an archival record of where the branch was last anchored, not where the
     // job's work sits; resolve that live with `branch::resolve_current_for_read`.
-    // docs/jj-migration.md names the sanctioned readers.
+    // docs/jj-store.md names the sanctioned readers.
     pub base_commit: Option<String>,
     pub pack_anchor: Option<String>,
     pub current_session_id: Option<String>,

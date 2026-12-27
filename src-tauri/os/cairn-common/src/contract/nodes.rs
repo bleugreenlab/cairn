@@ -313,7 +313,7 @@ pub(crate) const NODE_REBASE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::NodeRebase,
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/rebase",
     name: "Node rebase",
-    description: "The active conflict resolution session for this node's branch: what advanced the base, the three-way coordinates, the incoming file list flagged conflicting or clean-on-retry, whether markers are in the checkout, the sanctioned next action, and any acceptance the branch still owes. view=base-ours is what your branch did, view=base-theirs what arrived. A patch moves this branch's ancestry on request. Design: docs/jj-migration.md.",
+    description: "The active conflict resolution session for this node's branch: what advanced the base, the three-way coordinates, the incoming file list flagged conflicting or clean-on-retry, whether markers are in the checkout, the sanctioned next action, and any acceptance the branch still owes. view=base-ours is what your branch did, view=base-theirs what arrived. A patch moves this branch's ancestry on request. Design: docs/jj-store.md.",
     read_projections: &[
         ProjectionSpec {
             key: "view",

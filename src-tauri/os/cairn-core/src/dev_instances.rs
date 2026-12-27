@@ -541,7 +541,7 @@ pub async fn resolve_launch_coordinate(
             })?;
     let managed_store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repository_path);
     // WHY: the import writes local bookmarks, so it runs under the per-store lock; inside
-    // another writer's rollback window it would be rewound (docs/jj-migration.md).
+    // another writer's rollback window it would be rewound (docs/jj-store.md).
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = managed_store.clone();
     let repository = repository_path.clone();
