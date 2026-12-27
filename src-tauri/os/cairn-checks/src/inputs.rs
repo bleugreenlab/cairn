@@ -768,7 +768,7 @@ struct ClosureMatcher {
 
 impl ClosureMatcher {
     fn matches(&self, path: &str) -> bool {
-        if self.nodes.globals.contains(path) {
+        if self.nodes.globals.contains(path) || self.nodes.member_manifests.contains(path) {
             return true;
         }
         if self.extra.as_ref().is_some_and(|set| set.is_match(path)) {
@@ -819,6 +819,9 @@ struct DomainGraph {
     nodes: BTreeMap<String, DomainNode>,
     related_rust_runner: bool,
     globals: BTreeSet<String>,
+    // WHY: Cargo holds the lockfile to every member's manifest under `--locked`, so each one keys every
+    // scope. They stay out of `globals`, which would also widen `{targets}` to the whole suite.
+    member_manifests: BTreeSet<String>,
     conduits: Vec<String>,
     unmodeled: Option<String>,
 }
@@ -1147,6 +1150,7 @@ fn derive_rust_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
             return None;
         };
         parsed.push((name.to_string(), dir, doc));
+        graph.member_manifests.insert(manifest_path);
     }
 
     let member_names: BTreeSet<&str> = parsed.iter().map(|(name, _, _)| name.as_str()).collect();
@@ -2597,6 +2601,11 @@ mid = { path = "os/mid", package = "cairn-mid" }
         assert_eq!(
             affected(&fixture, &["src-tauri/os/mid/src/lib.rs"]),
             names(&["app", "cairn-mid"])
+        );
+        assert_eq!(
+            affected(&fixture, &["src-tauri/os/mid/Cargo.toml"]),
+            names(&["app", "cairn-mid"]),
+            "a member manifest keys every scope but selects only its dependents"
         );
         assert_eq!(
             affected(&fixture, &["src-tauri/os/top/tests/it.rs"]),

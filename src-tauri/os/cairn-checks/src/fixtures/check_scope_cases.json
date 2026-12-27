@@ -139,11 +139,16 @@
       "selects": [
         "src-tauri/os/dev/src/lib.rs",
         "src-tauri/os/unix/src/lib.rs",
-        "sql/1.sql"
+        "sql/1.sql",
+        "src-tauri/os/lone/Cargo.toml",
+        "src-tauri/os/hack/Cargo.toml"
       ],
       "ignores": [
         "src-tauri/os/base/src/lib.rs",
-        "src-tauri/os/lone/src/lib.rs"
+        "src-tauri/os/lone/src/lib.rs",
+        "src-tauri/os/hack/src/lib.rs",
+        "src-tauri/os/stray/Cargo.toml",
+        "lone.sql"
       ]
     }
   ],
