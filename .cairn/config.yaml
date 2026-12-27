@@ -1560,16 +1560,29 @@ checks:
     - src/fixtures/remoteGuiInvokes.json
     - rust-toolchain*
     - .cairn/config.yaml
-    - .cairn/services/echo/**
-    - .cairn/services/judge/**
+    - .cairn/services/echo/main.ts
+    - .cairn/services/echo/service.yaml
+    - .cairn/services/judge/main.ts
+    - .cairn/services/judge/service.yaml
     - fixtures/approvals/phone-contract-v1.json
     - fixtures/approvals/runner-routes-v2.json
-    - fixtures/pq/**
+    - fixtures/pq/hpke-rfc9180-a2.json
+    - fixtures/pq/ml-dsa-65-acvp.json
+    - fixtures/pq/relay-sealed-v3.json
+    - fixtures/pq/xwing-draft-06.json
+    - fixtures/pq/xwing-low-order-shares.json
     - fixtures/executor-protocol-ledger-cases.json
-    - fixtures/executor-protocol-peers/**
-    - fixtures/run-admission/**
+    - fixtures/executor-protocol-peers/v205/hello.json
+    - fixtures/executor-protocol-peers/v206/hello.json
+    - fixtures/executor-protocol-peers/v207/hello.json
+    - fixtures/executor-protocol-peers/v208/hello.json
+    - fixtures/executor-protocol-peers/v209/hello.json
+    - fixtures/executor-protocol-peers/v210/claim_report.json
+    - fixtures/executor-protocol-peers/v210/hello.json
+    - fixtures/executor-protocol-peers/v210/process_batch_result.json
+    - fixtures/run-admission/item.json
+    - fixtures/run-admission/call.json
     - fixtures/executor-wire-vocabulary-frames.json
-    - fixtures/pq/**
     - fixtures/substrate-health-snapshot.json
     - packages/*/package.json
     - packages/*/tsconfig.json
@@ -1585,20 +1598,24 @@ checks:
     - web/package.json
     - web/tsconfig.json
     # Scripts crates declare under extraInputs.
-    - scripts/cross-linux/*.lock
+    - scripts/cross-linux/sysroot-aarch64.lock
+    - scripts/cross-linux/sysroot-x86_64.lock
+    - scripts/cross-linux/zig.lock
     - scripts/executor-wire-paths.json
     - scripts/cache-wrapper.sh
     - scripts/stage-workflow-runtime.ts
-    - scripts/setup-self-hosted-runner-*
+    - scripts/setup-self-hosted-runner-linux.sh
+    - scripts/setup-self-hosted-runner-macos.sh
+    - scripts/setup-self-hosted-runner-windows.ps1
     - scripts/provision-node-linux.sh
     - scripts/lib/node-provision.py
     - scripts/check-runner-isolation.sh
     - scripts/check-runner-isolation.ps1
+    - scripts/lib/package-cache.sh
     - scripts/lib/runner-isolation.ps1
-    - scripts/lib/*.sudoers-command
-    - scripts/lib/*.sh
+    - scripts/lib/runner-isolation.sh
+    - scripts/lib/volume-discard.sh
     - scripts/lib/volume-discard.sudoers-command
-    - scripts/install-orch.sh
     - scripts/lib/fence-violation-stream.sudoers-command
     - scripts/lib/pinned-sources.ts
     - scripts/prepare-parakeet-source.ts
@@ -2163,27 +2180,20 @@ extraInputs:
   - src-tauri/os/cairn-core/tests/main/common/repo.rs
   - src-tauri/os/cairn-core/tests/main/common/runner.rs
   - src-tauri/os/cairn-core/tests/main/watch_attention_fixtures.rs
-  # Gateway instruction census checks all production callback consumers.
-  - src-tauri/os/cairn-core/src/**
-  - src-tauri/os/cairn-pr/src/**
-  - src-tauri/os/cairn-resources/src/**
-  - src-tauri/os/cairn-search/src/**
-  - src-tauri/cairn-transport/src/**
   rust:cairn-core:
-  - src-tauri/os/cairn-checks/src/fixtures/**
+  - src-tauri/os/cairn-checks/src/fixtures/rust_lint_result.json
   - src-tauri/os/cairn-checks/src/failure/git_credential_fetch_specimens.rs
   - src-tauri/os/cairn-checks/src/failure/host_ended_compile_specimens.rs
   # Handoff audits compare the stored projections with the engine's transition sites.
   - src-tauri/os/cairn-core-base/src/jobs/queries.rs
   - src-tauri/os/cairn-fleet/src/project_services/rows.rs
-  # Permission reply census inspects the callback dispatcher's handler call sites.
-  - src-tauri/os/cairn-mcp/src/**
+  # The settled-resource audit walks workspace Rust sources; detached.rs also reads run/mod.rs.
+  - src-tauri/os/cairn-mcp/src/**/*.rs
   - src-tauri/os/cairn-pr/src/action_node.rs
-  - bench/execution-placement/preregistration.json
   - scripts/executor-wire-paths.json
   # ingress/seal.rs opens the shared relay sealed-v3 interop vectors.
-  - fixtures/pq/**
-  # execution/checks.rs tests include the live config and package.json;
+  - fixtures/pq/relay-sealed-v3.json
+  # The check plumbing reads the project config and package scripts;
   # build.rs generates its action table from the UI action manifest.
   - .cairn/config.yaml
   - package.json
@@ -2206,8 +2216,10 @@ extraInputs:
   - scripts/lib/extra-inputs.ts
   rust:cairn-fleet:
   - bench/execution-placement/preregistration.json
-  - .cairn/services/echo/**
-  - .cairn/services/judge/**
+  - .cairn/services/echo/main.ts
+  - .cairn/services/echo/service.yaml
+  - .cairn/services/judge/main.ts
+  - .cairn/services/judge/service.yaml
   - src-tauri/packs/axon/services/axon/service.yaml
   - src-tauri/packs/matlab/services/matlab-mcp-server/service.yaml
   rust:cairn-search:
@@ -2243,50 +2255,64 @@ extraInputs:
   rust:cairn-common:
   - docs/security/operator-act-encoding.md
   - packages/ui/src/generated/query-keys.json
-  # pq/ is held to the shared post-quantum known-answer and interop vectors.
-  - fixtures/pq/**
+  - fixtures/pq/hpke-rfc9180-a2.json
+  - fixtures/pq/ml-dsa-65-acvp.json
+  - fixtures/pq/xwing-draft-06.json
+  - fixtures/pq/xwing-low-order-shares.json
   - fixtures/approvals/phone-contract-v1.json
   - fixtures/approvals/runner-routes-v2.json
   - fixtures/executor-protocol-ledger-cases.json
-  - fixtures/executor-protocol-peers/**
+  - fixtures/executor-protocol-peers/v205/hello.json
+  - fixtures/executor-protocol-peers/v206/hello.json
+  - fixtures/executor-protocol-peers/v207/hello.json
+  - fixtures/executor-protocol-peers/v208/hello.json
+  - fixtures/executor-protocol-peers/v209/hello.json
+  - fixtures/executor-protocol-peers/v210/claim_report.json
+  - fixtures/executor-protocol-peers/v210/hello.json
+  - fixtures/executor-protocol-peers/v210/process_batch_result.json
   # The run grammar reads the run-admission item every SDK sends.
-  - fixtures/run-admission/**
+  - fixtures/run-admission/item.json
+  - fixtures/run-admission/call.json
   - fixtures/executor-wire-vocabulary-frames.json
   - fixtures/substrate-health-snapshot.json
-  # pq::sig's FIPS 204 known-answer tests.
-  - fixtures/pq/**
   rust:cairn-db:
   # The fleet plan audit reads the production query literals.
   - src-tauri/os/cairn-fleet/src/runner_events.rs
   - src-tauri/os/cairn-fleet/src/absence.rs
-  # render.rs pins its output to the read batch renderer's.
-  - src-tauri/os/cairn-mcp/src/handlers/read/batch.rs
   rust:cairn-exec:
-  - scripts/cross-linux/*.lock
+  - scripts/cross-linux/sysroot-aarch64.lock
+  - scripts/cross-linux/sysroot-x86_64.lock
+  - scripts/cross-linux/zig.lock
   # build_prerequisites.rs include_str!s the runner setup scripts, and
   # publish_isolation.rs the isolation script; build.rs embeds the libraries
   # they source and the sudoers pins the isolation library reads.
-  - scripts/setup-self-hosted-runner-*
+  - scripts/setup-self-hosted-runner-linux.sh
+  - scripts/setup-self-hosted-runner-macos.sh
+  - scripts/setup-self-hosted-runner-windows.ps1
   - scripts/check-runner-isolation.sh
   - scripts/check-runner-isolation.ps1
+  - scripts/lib/fence-violation-stream.sudoers-command
+  - scripts/lib/package-cache.sh
   - scripts/lib/runner-isolation.ps1
-  - scripts/lib/*.sudoers-command
-  - scripts/lib/*.sh
+  - scripts/lib/runner-isolation.sh
+  - scripts/lib/volume-discard.sh
   - scripts/lib/volume-discard.sudoers-command
   rust:cairn-llm-wire:
   # The stream parser is pinned to cairn-models' captured init frames.
-  - src-tauri/os/cairn-models/tests/fixtures/claude_init_*.json
+  - src-tauri/os/cairn-models/tests/fixtures/claude_init_json_schema-2.1.311.json
+  - src-tauri/os/cairn-models/tests/fixtures/claude_init_tools_none-2.1.311.json
   rust:cairn-models:
   # The real-CLI interrupt-context cases pin the host suspension markers.
   - src-tauri/os/cairn-mcp/src/handlers/owned_wait.rs
   - src-tauri/os/cairn-core/src/runs/batches/settlement.rs
   rust:cairn-orch:
-  - scripts/install-orch.sh
   # remote_provision/node.rs embeds the node script; build.rs embeds what it reads.
   - scripts/provision-node-linux.sh
+  - scripts/lib/fence-violation-stream.sudoers-command
   - scripts/lib/node-provision.py
-  - scripts/lib/*.sudoers-command
-  - scripts/lib/*.sh
+  - scripts/lib/runner-isolation.sh
+  - scripts/lib/volume-discard.sh
+  - scripts/lib/volume-discard.sudoers-command
   rust:cairn-sandbox:
   - scripts/lib/fence-violation-stream.sudoers-command
   rust:cairn-voice:
