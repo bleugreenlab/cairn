@@ -455,7 +455,7 @@ pub mod statements {
     pub const TURN_START: &str =
         "SELECT MIN(sequence) FROM events WHERE turn_id = ?1 AND +run_id = ?2";
     pub const JOB_RUN_ORDINALS: &str =
-        "SELECT id, run_seq FROM runs WHERE job_id = ?1 ORDER BY run_seq ASC";
+        "SELECT id, run_seq, session_id FROM runs WHERE job_id = ?1 ORDER BY run_seq ASC";
     pub const HOT_JOB_RUN_WATERMARKS: &str =
         "SELECT runs.id, (SELECT rowid FROM events WHERE run_id = runs.id ORDER BY rowid DESC LIMIT 1)
          FROM runs WHERE job_id = ?1";

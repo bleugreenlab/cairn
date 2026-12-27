@@ -69,6 +69,34 @@ pub struct Rollover {
     pub summary: String,
 }
 
+// WHY: a run on another session before the source session began was carried in by that session's
+// seed, so it is covered; filtering the range to the source session would drop it.
+pub fn unseen_runs<'a>(
+    source_session_id: &str,
+    from: JournalPosition,
+    through: JournalPosition,
+    job_runs: impl IntoIterator<Item = (i64, Option<&'a str>)>,
+) -> Vec<i64> {
+    let job_runs: Vec<_> = job_runs.into_iter().collect();
+    // WHY: the source session's first run may hold no events, which leaves it before the range.
+    let began = job_runs
+        .iter()
+        .filter(|(_, session)| *session == Some(source_session_id))
+        .map(|(run_seq, _)| *run_seq)
+        .min();
+    job_runs
+        .into_iter()
+        .filter(|(run_seq, _)| (from.run_seq..=through.run_seq).contains(run_seq))
+        .filter(|(run_seq, session)| match session {
+            Some(session) => {
+                *session != source_session_id && began.is_some_and(|began| *run_seq > began)
+            }
+            None => true,
+        })
+        .map(|(run_seq, _)| run_seq)
+        .collect()
+}
+
 const COLUMNS: &str = "id, job_id, source_session_id, successor_session_id,
     from_run_seq, from_sequence, from_event_id,
     through_run_seq, through_sequence, through_event_id, through_turn_id, summary";
@@ -386,6 +414,42 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn a_range_leaves_out_only_the_runs_its_session_never_saw() {
+        let unseen = |from: i64, through: i64, runs: &[(i64, Option<&'static str>)]| {
+            unseen_runs(
+                "s",
+                edge(from, 0).position,
+                edge(through, 9).position,
+                runs.iter().copied(),
+            )
+        };
+        let returned = [
+            (1, Some("s")),
+            (2, Some("other")),
+            (3, None),
+            (4, Some("s")),
+            (5, Some("other")),
+        ];
+        assert_eq!(unseen(1, 4, &returned), vec![2, 3]);
+        assert_eq!(
+            unseen(2, 4, &returned),
+            vec![2, 3],
+            "the session began in a run without events, before the range"
+        );
+        let carried = [
+            (1, Some("before")),
+            (2, Some("before")),
+            (3, None),
+            (4, Some("s")),
+        ];
+        assert_eq!(
+            unseen(2, 4, &carried),
+            vec![3],
+            "the seed carried the earlier session's turns over"
+        );
     }
 
     #[tokio::test]

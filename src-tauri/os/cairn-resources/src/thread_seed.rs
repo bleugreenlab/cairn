@@ -1,7 +1,9 @@
 use cairn_core::internal::resource_support::values::{
     seed_tokens, NodeSeed, SeedPolicy, ThreadSeed, VerbatimTurns,
 };
-use cairn_db::storage::session_rollovers::seeding_handoff;
+use cairn_db::storage::events::history::statements::JOB_RUN_ORDINALS;
+use cairn_db::storage::message_replacements::JournalPosition;
+use cairn_db::storage::session_rollovers::{seeding_handoff, unseen_runs, Rollover};
 use cairn_db::turso::params;
 use cairn_platform::stack::BoxFuture;
 use cairn_tokenize::Family;
@@ -214,7 +216,7 @@ pub(crate) async fn compose_thread_seed_with_policy(
         &marks,
         &open_children,
         &prior_entries,
-        blocks.len().saturating_sub(RECENCY_FLOOR_TURNS),
+        |index| index >= blocks.len().saturating_sub(RECENCY_FLOOR_TURNS),
         &mentions,
     );
 
@@ -989,7 +991,7 @@ fn plan_chapters(
     marks: &[ChildMark],
     open_children: &[String],
     prior_entries: &[TocEntry],
-    recency_start: usize,
+    carried_in_full: impl Fn(usize) -> bool,
     mentions: &Mentions<'_, '_>,
 ) -> ChapterPlan {
     let already_compacted = |index: usize| {
@@ -1008,7 +1010,7 @@ fn plan_chapters(
             }
             continue;
         }
-        if index >= recency_start {
+        if carried_in_full(index) {
             if let Some(chapter) = open.take() {
                 chapters.push(chapter);
             }
@@ -1196,12 +1198,14 @@ fn degrade_to_budget(
         budget.saturating_sub(reserve + seed_tokens(store) + seed_tokens(&eras)),
     );
     let framing = seed_tokens(&census) + seed_tokens(store) + seed_tokens(&eras);
+    let newest: Vec<usize> =
+        (blocks.len().saturating_sub(RECENCY_FLOOR_TURNS)..blocks.len()).collect();
     let recent = bounded_recent(
         blocks,
+        &newest,
         budget.saturating_sub(framing),
         chat_uri,
         meta,
-        RECENCY_FLOOR_TURNS,
     );
 
     let body = format!("{census}{store}{eras}{}", recent.section);
@@ -1212,7 +1216,7 @@ fn degrade_to_budget(
         };
     }
 
-    let recent = bounded_recent(blocks, budget, chat_uri, meta, RECENCY_FLOOR_TURNS);
+    let recent = bounded_recent(blocks, &newest, budget, chat_uri, meta);
     let mut body = recent.section;
     if seed_tokens(&body) > budget {
         body.truncate(seed_cut(&body, budget));
@@ -1413,23 +1417,23 @@ struct BoundedRecent {
 
 fn bounded_recent(
     blocks: &[TurnBlock<'_>],
+    candidates: &[usize],
     budget: usize,
     chat_uri: &str,
     meta: &DigestMeta<'_>,
-    max_turns: usize,
 ) -> BoundedRecent {
-    let Some(newest) = blocks.len().checked_sub(1) else {
+    let Some(&newest) = candidates.last() else {
         return BoundedRecent {
             section: String::from("## Recent\n\n"),
             selected: Vec::new(),
         };
     };
 
-    let window = |count: usize| -> Vec<usize> { (blocks.len() - count..blocks.len()).collect() };
-    let count = largest_fitting(1, max_turns.clamp(1, blocks.len()), |count| {
-        recent_section_tokens(blocks, &window(count), chat_uri, meta) <= budget
+    let window = |count: usize| &candidates[candidates.len() - count..];
+    let count = largest_fitting(1, candidates.len(), |count| {
+        recent_section_tokens(blocks, window(count), chat_uri, meta) <= budget
     });
-    let selected = window(count);
+    let selected = window(count).to_vec();
 
     let mut section = String::from("## Recent\n\n");
     section.push_str(&render_gap_markers(&selected, blocks.len(), chat_uri));
@@ -3405,11 +3409,44 @@ const NODE_TOC_SHARE: usize = 25;
 
 const HANDOFF_NOTICE: &str = "_You wrote this at the end of the last turn listed below, just before this session took over. It holds what the transcript doesn't say. Every earlier turn is still readable at the addresses below, and `cairn:~/search` finds text in them._";
 
-fn covered_blocks(blocks: &[TurnBlock<'_>], through_turn_id: &str) -> Option<usize> {
-    blocks
+// WHY: a block is judged by its first event, so a row recorded late under a covered turn, before the
+// next one begins, does not bring that whole turn back.
+async fn blocks_after_handoff(
+    db: &LocalDb,
+    job_id: &str,
+    handoff: &Rollover,
+    blocks: &[TurnBlock<'_>],
+) -> DbResult<Vec<usize>> {
+    let runs = db
+        .query_all(JOB_RUN_ORDINALS, (job_id.to_string(),), |row| {
+            Ok((row.text(0)?, row.i64(1)?, row.opt_text(2)?))
+        })
+        .await?;
+    let unseen = unseen_runs(
+        &handoff.source_session_id,
+        handoff.from.position,
+        handoff.through.position,
+        runs.iter()
+            .map(|(_, run_seq, session)| (*run_seq, session.as_deref())),
+    );
+    let run_seqs: HashMap<&str, i64> = runs
         .iter()
-        .rposition(|block| block.turn_id == Some(through_turn_id))
-        .map(|index| index + 1)
+        .map(|(id, run_seq, _)| (id.as_str(), *run_seq))
+        .collect();
+    let covered = |block: &TurnBlock<'_>| {
+        block.events.first().is_some_and(|event| {
+            run_seqs.get(event.run_id.as_str()).is_some_and(|&run_seq| {
+                let at = JournalPosition {
+                    run_seq,
+                    sequence: i64::from(event.sequence),
+                };
+                at <= handoff.through.position && !unseen.contains(&run_seq)
+            })
+        })
+    };
+    Ok((0..blocks.len())
+        .filter(|&index| !covered(&blocks[index]))
+        .collect())
 }
 
 pub(crate) async fn compose_node_seed(
@@ -3480,19 +3517,34 @@ pub(crate) async fn compose_node_seed(
     let handoff = seeding_handoff(db, &job.id, source_session_id)
         .await
         .map_err(|error| format!("Cannot compose a seed: its handoff could not be read: {error}"))?
-        .and_then(|handoff| {
-            let covered = covered_blocks(&blocks, &handoff.through_turn_id)?;
-            Some((handoff.id, handoff.summary, covered))
+        .filter(|handoff| {
+            blocks
+                .iter()
+                .any(|block| block.turn_id == Some(handoff.through_turn_id.as_str()))
         });
-    let (selected, framing, covered) = match handoff {
-        Some((id, summary, covered)) => (
-            Some(id),
-            format!("## Handoff\n\n{HANDOFF_NOTICE}\n\n{summary}\n\n{documents}"),
-            covered,
-        ),
-        None => (None, documents, 0),
+    let (selected, framing, uncovered) = match handoff {
+        Some(handoff) => {
+            let uncovered = blocks_after_handoff(db, &job.id, &handoff, &blocks)
+                .await
+                .map_err(|error| {
+                    format!("Cannot compose a seed: this node's runs could not be read: {error}")
+                })?;
+            let framing = format!(
+                "## Handoff\n\n{HANDOFF_NOTICE}\n\n{}\n\n{documents}",
+                handoff.summary
+            );
+            (Some(handoff.id), framing, uncovered)
+        }
+        None => (None, documents, (0..blocks.len()).collect()),
     };
-    let seed = compose_node_body_after(covered, budget_tokens, &framing, &blocks, &chat_uri, &meta);
+    let seed = compose_node_body_of(
+        &uncovered,
+        budget_tokens,
+        &framing,
+        &blocks,
+        &chat_uri,
+        &meta,
+    );
     Ok(Some(NodeSeed {
         handoff: selected,
         ..seed
@@ -3506,11 +3558,12 @@ fn compose_node_body(
     chat_uri: &str,
     meta: &DigestMeta<'_>,
 ) -> NodeSeed {
-    compose_node_body_after(0, budget, documents, blocks, chat_uri, meta)
+    let all: Vec<usize> = (0..blocks.len()).collect();
+    compose_node_body_of(&all, budget, documents, blocks, chat_uri, meta)
 }
 
-fn compose_node_body_after(
-    covered: usize,
+fn compose_node_body_of(
+    uncovered: &[usize],
     budget: usize,
     documents: &str,
     blocks: &[TurnBlock<'_>],
@@ -3518,22 +3571,21 @@ fn compose_node_body_after(
     meta: &DigestMeta<'_>,
 ) -> NodeSeed {
     let available = budget.saturating_sub(seed_tokens(documents));
-    let later = blocks.len() - covered;
-    let newest = |budget: usize| match later {
-        0 => BoundedRecent {
+    let newest = |budget: usize| match uncovered {
+        [] => BoundedRecent {
             section: String::new(),
             selected: Vec::new(),
         },
-        later => bounded_recent(blocks, budget, chat_uri, meta, later),
+        uncovered => bounded_recent(blocks, uncovered, budget, chat_uri, meta),
     };
     let whole = newest(available);
-    let (recent, toc) = if whole.selected.first() == Some(&0) {
+    let (recent, toc) = if whole.selected.len() == blocks.len() {
         (whole, String::new())
     } else {
         let recent = newest(available - available * NODE_TOC_SHARE / 100);
         let toc = earlier_turns(
             blocks,
-            recent_start(&recent, blocks.len()),
+            &recent.selected,
             chat_uri,
             available.saturating_sub(seed_tokens(&recent.section)),
         );
@@ -3552,7 +3604,7 @@ fn compose_node_body_after(
         };
     }
 
-    let toc = earlier_turns(blocks, recent_start(&recent, blocks.len()), chat_uri, 0);
+    let toc = earlier_turns(blocks, &recent.selected, chat_uri, 0);
     let mut body = format!("{documents}{toc}{}", recent.section);
     if seed_tokens(&body) > budget {
         body.truncate(seed_cut(&body, budget));
@@ -3564,36 +3616,53 @@ fn compose_node_body_after(
     }
 }
 
-fn recent_start(recent: &BoundedRecent, total: usize) -> usize {
-    recent.selected.first().copied().unwrap_or(total)
-}
-
-fn earlier_turns(blocks: &[TurnBlock<'_>], end: usize, chat_uri: &str, budget: usize) -> String {
-    if end == 0 {
+fn earlier_turns(
+    blocks: &[TurnBlock<'_>],
+    in_full: &[usize],
+    chat_uri: &str,
+    budget: usize,
+) -> String {
+    let in_full: HashSet<usize> = in_full.iter().copied().collect();
+    let entries: Vec<TocEntry> = plan_chapters(
+        blocks,
+        &[],
+        &[],
+        &[],
+        |index| in_full.contains(&index),
+        &Mentions::none(blocks),
+    )
+    .chapters
+    .iter()
+    .map(|chapter| build_entry(chapter, blocks, &[], chat_uri))
+    .collect();
+    if entries.is_empty() {
         return String::new();
     }
-    let entries: Vec<TocEntry> = plan_chapters(blocks, &[], &[], &[], end, &Mentions::none(blocks))
-        .chapters
-        .iter()
-        .map(|chapter| build_entry(chapter, blocks, &[], chat_uri))
-        .collect();
 
     let best = largest_fitting(0, entries.len(), |take| {
-        seed_tokens(&render_earlier_turns(&entries, take, end, chat_uri)) <= budget
+        seed_tokens(&render_earlier_turns(&entries, take, chat_uri)) <= budget
     });
-    render_earlier_turns(&entries, best, end, chat_uri)
+    render_earlier_turns(&entries, best, chat_uri)
 }
 
-fn render_earlier_turns(entries: &[TocEntry], take: usize, end: usize, chat_uri: &str) -> String {
+fn render_earlier_turns(entries: &[TocEntry], take: usize, chat_uri: &str) -> String {
     let mut out = String::from("## Earlier turns\n\n");
     out.push_str(EARLIER_TURNS_NOTICE);
     out.push_str("\n\n");
-    let kept = &entries[entries.len() - take..];
-    let collapsed_end = kept
-        .first()
-        .map_or(end, |entry| entry.start_block.max(0) as usize);
-    if collapsed_end > 0 {
-        out.push_str(&omitted_range_marker(0, collapsed_end, chat_uri));
+    let (dropped, kept) = entries.split_at(entries.len() - take);
+    let mut omitted: Vec<(i64, i64)> = Vec::new();
+    for entry in dropped {
+        match omitted.last_mut() {
+            Some((_, end)) if *end == entry.start_block => *end = entry.end_block + 1,
+            _ => omitted.push((entry.start_block, entry.end_block + 1)),
+        }
+    }
+    for (start, end) in omitted {
+        out.push_str(&omitted_range_marker(
+            start as usize,
+            end as usize,
+            chat_uri,
+        ));
     }
     for entry in kept {
         let (start, last) = (entry.start_block + 1, entry.end_block + 1);
@@ -6543,8 +6612,8 @@ mod tests {
                VALUES ('job-node','e-node',{issue},'p','running','coordinator','coordinator','sess-n',1,1);
              INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
                VALUES ('sess-n','job-node','claude','open',1,1,1);
-             INSERT INTO runs(id, job_id, issue_id, status, created_at, updated_at)
-               VALUES ('run-n','job-node','i-node','running',1,1);
+             INSERT INTO runs(id, job_id, issue_id, session_id, status, created_at, updated_at)
+               VALUES ('run-n','job-node','i-node','sess-n','running',1,1);
              INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at, confirmed)
                VALUES ('a-plan','job-node','plan',1,'{{}}',1,'plan',1,1,1);"
         ))
@@ -7021,6 +7090,57 @@ mod tests {
         assert!(seed.contains("## Earlier turns"), "{seed}");
         assert!(!seed.contains("## Recent"), "{seed}");
         assert!(!seed.contains("NEWEST_TURN_MARKER"), "{seed}");
+    }
+
+    #[tokio::test]
+    async fn a_late_row_of_a_covered_turn_leaves_the_next_turn_in_full() {
+        let db = node_fixture("node-seed-handoff-late.db", 6, "short", true).await;
+        hand_off(&db, 4, "ready").await;
+        db.execute(
+            "INSERT INTO events(id, run_id, sequence, timestamp, event_type, data, created_at, turn_id)
+             VALUES ('ev-late','run-n',52,52,'assistant','{\"content\":\"LATE_ROW\"}',52,'turn-4')",
+            (),
+        )
+        .await
+        .unwrap();
+        let seed = node_seed(&db, 12_000).await;
+        for later in ["Reply 5. short", "LATE_ROW", "NEWEST_TURN_MARKER short"] {
+            assert!(seed.contains(later), "{later}: {seed}");
+        }
+        assert!(!seed.contains("Reply 4. short"), "{seed}");
+    }
+
+    #[tokio::test]
+    async fn a_run_the_handoffs_session_never_saw_is_seeded_in_full() {
+        let db = node_fixture("node-seed-handoff-unseen.db", 4, "short", true).await;
+        db.execute_script(
+            "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('sess-x','job-node','claude','closed',2,1,1);
+             INSERT INTO runs(id, job_id, session_id, run_seq, status, created_at, updated_at)
+               VALUES ('run-x','job-node','sess-x',2,'exited',2,2),
+                      ('run-back','job-node','sess-n',3,'exited',3,3);
+             UPDATE events SET run_id = 'run-x' WHERE turn_id = 'turn-2';
+             UPDATE events SET run_id = 'run-back' WHERE turn_id IN ('turn-3','turn-4');",
+        )
+        .await
+        .unwrap();
+        hand_off(&db, 3, "ready").await;
+        db.execute(
+            "UPDATE session_rollovers SET through_run_seq = 3 WHERE id = 'x'",
+            (),
+        )
+        .await
+        .unwrap();
+        let seed = node_seed(&db, 12_000).await;
+        let (index, recent) = seed.split_once("## Recent").expect("a recent section");
+        for in_full in ["Reply 2. short", "NEWEST_TURN_MARKER short"] {
+            assert!(recent.contains(in_full), "{in_full}: {seed}");
+        }
+        for covered in [1, 3] {
+            assert!(index.contains(&format!("- Turn {covered}: ")), "{seed}");
+            assert!(!seed.contains(&format!("Reply {covered}. short")), "{seed}");
+        }
+        assert!(!index.contains("- Turn 2: "), "{seed}");
     }
 
     #[tokio::test]

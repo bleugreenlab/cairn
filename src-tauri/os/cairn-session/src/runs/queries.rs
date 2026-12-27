@@ -14,7 +14,7 @@ use cairn_db::storage::message_replacements::{
     installed_revision, positioned_layout, retained_carrier_items, HistoryReplacement,
     JournalPosition, JournalRejected, SuffixPlacement,
 };
-use cairn_db::storage::session_rollovers::{applied_for_job, RolloverEdge};
+use cairn_db::storage::session_rollovers::{applied_for_job, unseen_runs, RolloverEdge};
 use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::{params, Row, Value};
 use cairn_domain::{CodexRetryTerminal, Event, Prompt, Run, RunStatus, TurnEndReason};
@@ -93,11 +93,17 @@ pub struct TranscriptRollover {
     pub id: String,
     pub from: TranscriptPosition,
     pub through: TranscriptPosition,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unseen_runs: Vec<i64>,
     pub summary: String,
     pub successor_session_id: Option<String>,
 }
 
-async fn live_rollovers(db: &LocalDb, job_id: &str) -> Result<Vec<TranscriptRollover>, CairnError> {
+async fn live_rollovers(
+    db: &LocalDb,
+    job_id: &str,
+    runs: &[JobRun],
+) -> Result<Vec<TranscriptRollover>, CairnError> {
     let position = |edge: &RolloverEdge| TranscriptPosition {
         run_seq: edge.position.run_seq,
         sequence: edge.position.sequence,
@@ -107,6 +113,13 @@ async fn live_rollovers(db: &LocalDb, job_id: &str) -> Result<Vec<TranscriptRoll
         .map_err(CairnError::from)?
         .into_iter()
         .map(|rollover| TranscriptRollover {
+            unseen_runs: unseen_runs(
+                &rollover.source_session_id,
+                rollover.from.position,
+                rollover.through.position,
+                runs.iter()
+                    .map(|run| (run.ordinal, run.session_id.as_deref())),
+            ),
             from: position(&rollover.from),
             through: position(&rollover.through),
             id: rollover.id,
@@ -243,7 +256,7 @@ async fn read_job_transcript_window(
     let rollovers = if history_notice.is_some() {
         Vec::new()
     } else {
-        live_rollovers(db, job_id).await?
+        live_rollovers(db, job_id, &job_runs).await?
     };
 
     Ok(JobTranscriptWindow {
@@ -629,6 +642,7 @@ pub async fn active_stream_event_for_session(
 struct JobRun {
     id: String,
     ordinal: i64,
+    session_id: Option<String>,
 }
 
 async fn load_job_run_ordinals(db: &LocalDb, job_id: &str) -> Result<Vec<JobRun>, CairnError> {
@@ -636,6 +650,7 @@ async fn load_job_run_ordinals(db: &LocalDb, job_id: &str) -> Result<Vec<JobRun>
         Ok(JobRun {
             id: row.text(0)?,
             ordinal: row.i64(1)?,
+            session_id: row.opt_text(2)?,
         })
     })
     .await
@@ -3589,6 +3604,7 @@ mod tests {
                 run_seq: 1,
                 sequence: 3,
             },
+            unseen_runs: Vec::new(),
             summary: "the handoff".into(),
             successor_session_id: Some("sess-1".into()),
         }];
@@ -3615,6 +3631,42 @@ mod tests {
         .await
         .unwrap();
         assert!(page(&db, after).await.rollovers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_handoff_names_the_runs_its_session_never_saw() {
+        let db = cairn_db::storage::migrated_test_db("transcript-unseen-runs.db").await;
+        seed_job_run(&db, "sess-1").await;
+        db.execute_script(
+            "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+             VALUES ('sess-2', 'job-1', 'claude', 'closed', 2, 2, 2);
+             INSERT INTO runs(id, job_id, session_id, status, run_seq, created_at, updated_at)
+             VALUES ('run-2', 'job-1', 'sess-2', 'exited', 2, 2, 2),
+                    ('run-3', 'job-1', NULL, 'crashed', 3, 3, 3),
+                    ('run-4', 'job-1', 'sess-1', 'exited', 4, 4, 4);
+             INSERT INTO session_rollovers (id, job_id, source_session_id, successor_session_id,
+                 status, trigger, from_run_seq, from_sequence, from_event_id, through_run_seq,
+                 through_sequence, through_event_id, through_turn_id, history_revision,
+                 summary, backend, created_at)
+             VALUES ('returned', 'job-1', 'sess-1', 'next', 'applied', 'window', 1, 1, 'a', 4, 3, 'b',
+                     't', 0, 'the handoff', 'claude', 1),
+                    ('carried', 'job-1', 'sess-2', 'later', 'applied', 'window', 1, 2, 'a', 2, 3, 'b',
+                     't', 0, 'the handoff', 'claude', 1);",
+        )
+        .await
+        .unwrap();
+        let unseen: HashMap<_, _> = page(&db, TranscriptWindow::Tail { limit: 2 })
+            .await
+            .rollovers
+            .into_iter()
+            .map(|rollover| (rollover.id, rollover.unseen_runs))
+            .collect();
+        assert_eq!(unseen["returned"], vec![2, 3]);
+        assert_eq!(
+            unseen["carried"],
+            Vec::<i64>::new(),
+            "turns carried over from the session before stay covered"
+        );
     }
 
     async fn insert_row(

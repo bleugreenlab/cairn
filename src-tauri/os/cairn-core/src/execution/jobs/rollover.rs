@@ -304,11 +304,19 @@ async fn plan_conn(
         return Ok(None);
     };
 
+    // WHY: a late tool result can be recorded under this turn after the next one began, and a range
+    // ending there would cover the start of a turn the fork never saw.
     let mut rows = conn
         .query(
             "SELECT id, sequence FROM events WHERE run_id = ?1 AND turn_id = ?2
+               AND sequence < COALESCE(
+                   (SELECT MIN(e.sequence) FROM turns later
+                    JOIN events e ON e.turn_id = later.id AND e.run_id = ?1
+                    WHERE later.session_id = ?3
+                      AND later.sequence > (SELECT sequence FROM turns WHERE id = ?2)),
+                   ?4)
              ORDER BY sequence DESC LIMIT 1",
-            params![run_id.as_str(), turn_id],
+            params![run_id.as_str(), turn_id, session_id.as_str(), i64::MAX],
         )
         .await?;
     let Some(row) = rows.next().await? else {
@@ -490,28 +498,45 @@ async fn turn_index(
         cairn_db::storage::address_lookup::job_turn_number_map(conn, &rollover.job_id).await?;
     let mut rows = conn
         .query(
-            "SELECT id FROM runs WHERE job_id = ?1 AND run_seq BETWEEN ?2 AND ?3 ORDER BY run_seq",
-            params![
-                rollover.job_id.as_str(),
-                rollover.from.position.run_seq,
-                rollover.through.position.run_seq
-            ],
+            "SELECT id, run_seq, session_id FROM runs
+             WHERE job_id = ?1 AND run_seq <= ?2 ORDER BY run_seq",
+            params![rollover.job_id.as_str(), rollover.through.position.run_seq],
         )
         .await?;
     let mut runs = Vec::new();
     while let Some(row) = rows.next().await? {
-        runs.push(row.text(0)?);
+        runs.push((row.text(0)?, row.i64(1)?, row.opt_text(2)?));
     }
     drop(rows);
+    let (from, through) = (rollover.from.position, rollover.through.position);
+    let unseen = store::unseen_runs(
+        &rollover.source_session_id,
+        from,
+        through,
+        runs.iter()
+            .map(|(_, run_seq, session)| (*run_seq, session.as_deref())),
+    );
+    runs.retain(|(_, run_seq, _)| *run_seq >= from.run_seq && !unseen.contains(run_seq));
     let mut listed = std::collections::HashSet::new();
     let mut lines = Vec::new();
-    for run in runs {
+    for (run, run_seq, _) in runs {
+        let first = if run_seq == from.run_seq {
+            from.sequence
+        } else {
+            i64::MIN
+        };
+        let last = if run_seq == through.run_seq {
+            through.sequence
+        } else {
+            i64::MAX
+        };
         let mut rows = conn
             .query(
                 "SELECT turn_id, data FROM events
                  WHERE run_id = ?1 AND event_type = 'user' AND turn_id IS NOT NULL
+                   AND sequence BETWEEN ?2 AND ?3
                  ORDER BY sequence",
-                params![run.as_str()],
+                params![run.as_str(), first, last],
             )
             .await?;
         while let Some(row) = rows.next().await? {
@@ -876,6 +901,73 @@ mod tests {
         assert_eq!(plan.pin.as_deref(), Some("anchor-1"));
         assert!(!plan.rollover.measure_only);
         assert_eq!(plan.source_backend_id, "b1");
+    }
+
+    #[tokio::test]
+    async fn a_late_row_of_the_covered_turn_does_not_stretch_its_range_over_the_next() {
+        let db = fixture("rollover-plan-late").await;
+        db.execute(
+            "INSERT INTO events (id, run_id, session_id, turn_id, sequence, timestamp, event_type, data, created_at)
+             VALUES ('b4', 'r2', 's1', 't1', 4, 3, 'tool_result', '{}', 3)",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            plan(&db, "t1").await.unwrap().rollover.through.event_id,
+            "b2"
+        );
+    }
+
+    async fn index_of(db: &LocalDb, rollover: &NewRollover) -> String {
+        db.read(|conn| {
+            let rollover = rollover.clone();
+            Box::pin(async move { turn_index(conn, &rollover).await })
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_handoff_request_stops_at_the_end_of_its_range() {
+        let db = fixture("rollover-plan-index-end").await;
+        db.execute_script(
+            r#"UPDATE events SET event_type = 'user', turn_id = 't1', data = '{"content":"covered prompt"}'
+               WHERE id = 'b0';
+               UPDATE events SET event_type = 'user', data = '{"content":"next prompt"}'
+               WHERE id = 'b3';"#,
+        )
+        .await
+        .unwrap();
+        let rollover = plan(&db, "t1").await.unwrap().rollover;
+        let index = index_of(&db, &rollover).await;
+        assert!(index.contains("covered prompt"), "{index}");
+        assert!(!index.contains("next prompt"), "{index}");
+    }
+
+    #[tokio::test]
+    async fn the_handoff_request_lists_no_turn_its_session_never_saw() {
+        let db = fixture("rollover-plan-index").await;
+        db.execute_script(
+            r#"INSERT INTO runs (id, job_id, session_id, project_id, status, run_seq, created_at, updated_at)
+               VALUES ('r3', 'j', 's0', 'project', 'exited', 3, 4, 4),
+                      ('r4', 'j', 's1', 'project', 'live', 4, 5, 5);
+               INSERT INTO turns (id, session_id, job_id, run_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('t3', 's0', 'j', 'r3', 2, 'complete', 'follow_up', 4, 4),
+                      ('t4', 's1', 'j', 'r4', 3, 'complete', 'follow_up', 5, 5);
+               INSERT INTO events (id, run_id, session_id, turn_id, sequence, timestamp, event_type, data, created_at)
+               VALUES ('c0', 'r3', 's0', 't3', 0, 4, 'user', '{"content":"elsewhere"}', 4),
+                      ('d0', 'r4', 's1', 't4', 0, 5, 'user', '{"content":"back again"}', 5),
+                      ('d1', 'r4', 's1', 't4', 1, 5, 'assistant',
+                       '{"eventType":"assistant","content":"done","isError":false,"raw":{"uuid":"anchor-4"}}', 5);"#,
+        )
+        .await
+        .unwrap();
+        let rollover = plan(&db, "t4").await.unwrap().rollover;
+        assert_eq!(rollover.from.event_id, "b0");
+        let index = index_of(&db, &rollover).await;
+        assert!(index.contains("back again"), "{index}");
+        assert!(!index.contains("elsewhere"), "{index}");
     }
 
     #[tokio::test]
