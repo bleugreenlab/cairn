@@ -191,33 +191,18 @@ pub fn delete_route(
     id: &str,
     layer: Option<&Origin>,
 ) -> Result<Option<PathBuf>, String> {
-    let (origin, path) = match layer {
+    let located = match layer {
         Some(origin @ (Origin::Project { .. } | Origin::Workspace)) => {
-            let Some(path) = route_file_in(roots, origin, id)? else {
-                return Ok(None);
-            };
-            (origin.clone(), path)
+            route_file_in(roots, origin, id)?.map(|path| (origin.clone(), path))
         }
-        Some(origin) => match roots.resolve_in(LibraryKind::Route, origin, id, load_route_in) {
-            Ok(resolved) => (resolved.origin, resolved.item.file_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
-        None => match resolve_route(roots, id) {
-            Ok(resolved) => (resolved.origin, resolved.item.file_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
+        Some(pack) => library::located(
+            roots.resolve_in(LibraryKind::Route, pack, id, load_route_in),
+            |route| route.file_path,
+        )?,
+        None => library::located(resolve_route(roots, id), |route| route.file_path)?,
+    };
+    let Some((origin, path)) = located else {
+        return Ok(None);
     };
     library::remove_definition(roots, LibraryKind::Route, id, &origin, &path).map(Some)
 }

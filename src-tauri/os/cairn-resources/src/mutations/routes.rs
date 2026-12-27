@@ -213,9 +213,10 @@ pub(super) async fn delete(
     let layer = super::write_layer(pay, &roots, p)?;
     let exists = match &layer {
         Some(origin) => cairn_core::config::routes::route_file_in(&roots, origin, id)?.is_some(),
-        None => cairn_core::config::routes::get_route(&roots, id)
-            .map(|route| route.is_some())
-            .unwrap_or(false),
+        None => {
+            let resolved = cairn_core::config::routes::resolve_route(&roots, id);
+            cairn_config::library::located(resolved, |route| route.file_path)?.is_some()
+        }
     };
     if !exists {
         return Err(format!("Route not found: {id}"));

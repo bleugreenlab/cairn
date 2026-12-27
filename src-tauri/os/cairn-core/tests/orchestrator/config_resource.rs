@@ -466,6 +466,10 @@ mod context_lists {
             .unwrap();
         assert!(f.agent_ids().contains(&"helper".to_string()), "created");
 
+        let stale = f.orch.delete_agent_config("helper", Some("p1"), None, None);
+        assert!(stale.unwrap_err().contains("not found in project proj"));
+        assert!(f.agent_ids().contains(&"helper".to_string()), "kept");
+
         f.warm();
         f.orch
             .delete_agent_config("helper", None, Some("default"), None)

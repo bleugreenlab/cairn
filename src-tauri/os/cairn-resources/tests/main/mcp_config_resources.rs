@@ -468,6 +468,77 @@ async fn agent_project_scope_create_while_untrusted_says_not_in_force() {
 }
 
 #[tokio::test]
+async fn a_project_definition_that_no_longer_parses_can_be_deleted_at_its_address() {
+    use cairn_config::library::{test_support, LibraryKind};
+
+    let (temp, _db, orch, repo) = project_resource_fixture("proj").await;
+    trust_project_library(&orch, "project-proj").await;
+    let project = test_support::project_root(&repo);
+    test_support::write_item(
+        &config_dir(&temp),
+        LibraryKind::Agent,
+        "extra",
+        "---\nname: Workspace extra\ndescription: beneath\n---\n\np",
+    );
+    for (kind, body) in [
+        (
+            LibraryKind::Agent,
+            "---\nname: Old\ndescription: d\ntier: lg\n---\n\np",
+        ),
+        (LibraryKind::Recipe, "name: ["),
+        (LibraryKind::Skill, "no frontmatter"),
+    ] {
+        let broken = test_support::write_item(&project, kind, "extra", body);
+        let deleted = change(
+            &orch,
+            json!([{ "target": format!("cairn://p/proj/{}/extra", kind.dir()), "mode": "delete" }]),
+        )
+        .await;
+        assert!(deleted.contains("Deleted"), "{kind}: {deleted}");
+        assert!(!broken.exists(), "{kind}");
+    }
+    let item = read(&orch, "cairn://agents/extra").await;
+    assert!(item.contains("beneath"), "{item}");
+}
+
+#[tokio::test]
+async fn a_bare_delete_removes_a_definition_of_any_kind_that_no_longer_parses() {
+    use cairn_config::library::{test_support, LibraryKind};
+    use cairn_config::pack::{lock::read_lock, PackItemKind};
+
+    let (temp, db) = common::migrated_db().await;
+    let orch = orchestrator(&temp, Arc::new(db));
+    let cfg = config_dir(&temp);
+    test_support::install_pack_lock(&cfg, "core", &[]);
+    for kind in [
+        LibraryKind::Recipe,
+        LibraryKind::Skill,
+        LibraryKind::Route,
+        LibraryKind::Response,
+    ] {
+        let broken = test_support::write_item(&cfg, kind, "extra", "name: [");
+        let deleted = change(
+            &orch,
+            json!([{ "target": format!("cairn://{}/extra", kind.dir()), "mode": "delete" }]),
+        )
+        .await;
+        assert!(deleted.contains("Deleted"), "{kind}: {deleted}");
+        assert!(!broken.exists(), "{kind}");
+    }
+
+    test_support::write_pack_item(&cfg, "core", LibraryKind::Addon, "extra", "name: [");
+    let removed = change(
+        &orch,
+        json!([{ "target": "cairn://addons/extra", "mode": "delete" }]),
+    )
+    .await;
+    assert!(removed.contains("Removed addon"), "{removed}");
+    assert!(read_lock(&cfg, "core")
+        .unwrap()
+        .is_removed(PackItemKind::Addon, "extra"));
+}
+
+#[tokio::test]
 async fn action_workspace_create_read_patch_delete_roundtrip() {
     let (_temp, db, orch) = resource_orchestrator_fixture().await;
 

@@ -1,5 +1,5 @@
 use cairn_common::identity::PrincipalRef;
-use cairn_config::library::{LibraryRoots, Origin};
+use cairn_config::library::{located, LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
 use crate::config::{recipes as config_recipes, ConfigResult};
@@ -9,7 +9,7 @@ use crate::models::{
     CURRENT_CAIRN_VERSION,
 };
 
-use super::config_resource::{self, merge_optional, ConfigResource};
+use super::config_resource::{self, merge_optional, scope_origin, ConfigResource};
 use super::config_store_write::ProjectWrite;
 use super::Orchestrator;
 
@@ -104,6 +104,16 @@ impl ConfigResource for RecipeResource {
         config_recipes::get_recipe(roots, id)
     }
 
+    fn locate(
+        roots: &LibraryRoots,
+        layer: &Origin,
+        id: &str,
+    ) -> Result<Option<(Origin, PathBuf)>, String> {
+        located(config_recipes::find_recipe_in(roots, layer, id), |recipe| {
+            recipe.file_path
+        })
+    }
+
     fn save_file(
         roots: &LibraryRoots,
         file: &Self::File,
@@ -113,7 +123,7 @@ impl ConfigResource for RecipeResource {
     }
 
     fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String> {
-        config_recipes::delete_recipe(roots, id, None)
+        config_recipes::delete_recipe(roots, id, Some(&scope_origin(roots)))
     }
 
     fn file_origin(file: &Self::File) -> Origin {

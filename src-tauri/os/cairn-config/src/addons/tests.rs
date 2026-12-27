@@ -77,7 +77,7 @@ fn resolves_and_lists_each_layer_with_canonical_id_and_shadowing() {
     );
     assert!(matches!(
         resolve_and_pin_addon(&project(ProjectTrust::Trusted), "focus"),
-        Err(ResolveError::Invalid { .. })
+        Err(ResolveError::Broken { .. })
     ));
     assert!(matches!(
         resolve_and_pin_addon(&roots, "nothing-here"),

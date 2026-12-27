@@ -447,43 +447,24 @@ pub fn delete_recipe(
     id: &str,
     layer: Option<&Origin>,
 ) -> Result<Option<PathBuf>, String> {
-    let resolved = match layer {
-        Some(layer) => match layer {
-            Origin::Project { .. } | Origin::Workspace => {
-                if !is_recipe_id(id) {
-                    return Err(recipe_id_refusal(roots, id));
-                }
-                let dir = roots
-                    .layer_dir(LibraryKind::Recipe, layer)
-                    .ok_or_else(|| format!("No {layer} layer to delete recipe `{id}` from"))?;
-                match recipe_file_in(&dir, id)? {
-                    Some(path) => (layer.clone(), path),
-                    None => return Ok(None),
-                }
+    let located = match layer {
+        Some(layer @ (Origin::Project { .. } | Origin::Workspace)) => {
+            if !is_recipe_id(id) {
+                return Err(recipe_id_refusal(roots, id));
             }
-            Origin::Pack { .. } => match resolve_recipe_in(roots, layer, id) {
-                Ok(resolved) => (resolved.origin, resolved.item.file_path),
-                Err(ResolveError::Invalid {
-                    path,
-                    origin: Some(origin),
-                    ..
-                }) => (origin, path),
-                Err(error) if error.is_not_found() => return Ok(None),
-                Err(error) => return Err(error.to_string()),
-            },
-        },
-        None => match resolve_recipe(roots, id) {
-            Ok(resolved) => (resolved.origin, resolved.item.file_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
+            let dir = roots
+                .layer_dir(LibraryKind::Recipe, layer)
+                .ok_or_else(|| format!("No {layer} layer to delete recipe `{id}` from"))?;
+            recipe_file_in(&dir, id)?.map(|path| (layer.clone(), path))
+        }
+        Some(pack) => library::located(resolve_recipe_in(roots, pack, id), |recipe| {
+            recipe.file_path
+        })?,
+        None => library::located(resolve_recipe(roots, id), |recipe| recipe.file_path)?,
     };
-    let (origin, path) = resolved;
+    let Some((origin, path)) = located else {
+        return Ok(None);
+    };
     let canonical = id_from_path(&path).unwrap_or_else(|| id.to_string());
     library::remove_definition(roots, LibraryKind::Recipe, &canonical, &origin, &path).map(Some)
 }

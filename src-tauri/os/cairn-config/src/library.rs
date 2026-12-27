@@ -75,6 +75,14 @@ impl Origin {
         }
     }
 
+    pub fn place(&self) -> String {
+        match self {
+            Origin::Project { key } => format!("project {key}"),
+            Origin::Workspace => "the workspace".to_string(),
+            Origin::Pack { id } => format!("pack {id}"),
+        }
+    }
+
     fn encode(&self) -> String {
         match self {
             Origin::Project { key } => format!("@{key}"),
@@ -326,11 +334,96 @@ pub enum ResolveError {
         error: String,
         origin: Option<Origin>,
     },
+    Broken {
+        kind: LibraryKind,
+        name: String,
+        origin: Origin,
+        path: Box<Path>,
+        package: Box<Path>,
+        error: String,
+    },
 }
 
 impl ResolveError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, ResolveError::NotFound { .. })
+    }
+
+    fn from_entry(
+        dir: &Path,
+        kind: LibraryKind,
+        origin: Origin,
+        path: PathBuf,
+        error: String,
+    ) -> Self {
+        let package = path
+            .strip_prefix(dir)
+            .ok()
+            .and_then(|relative| relative.iter().next())
+            .map(|entry| dir.join(entry));
+        match definition_id(dir, kind, &path)
+            .map(str::to_owned)
+            .zip(package)
+        {
+            Some((name, package)) => ResolveError::Broken {
+                kind,
+                name,
+                origin,
+                path: path.into(),
+                package: package.into(),
+                error,
+            },
+            None => ResolveError::Invalid {
+                path,
+                error,
+                origin: Some(origin),
+            },
+        }
+    }
+}
+
+pub fn located<T>(
+    resolved: Result<Resolved<T>, ResolveError>,
+    path_of: impl FnOnce(T) -> PathBuf,
+) -> Result<Option<(Origin, PathBuf)>, String> {
+    match resolved {
+        Ok(resolved) => Ok(Some((resolved.origin, path_of(resolved.item)))),
+        Err(ResolveError::Broken {
+            origin, package, ..
+        }) => Ok(Some((origin, package.into()))),
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn broken_definition_step(kind: LibraryKind, name: &str, origin: &Origin, path: &Path) -> String {
+    let file = match origin {
+        Origin::Project { .. } => crate::project_source::tree_rel(&kind.item_rel_path(name)),
+        _ => path.display().to_string(),
+    };
+    let blocks = format!(
+        "This is {}'s {kind} `{name}` ({file}), and no other definition of `{name}` is used while it is broken.",
+        origin.place()
+    );
+    if kind == LibraryKind::Workflow {
+        return format!("{blocks} Fix that file, or remove it.");
+    }
+    let delete = |payload: &str| {
+        format!(
+            "write {{target:\"cairn://{}/{name}\", mode:\"delete\"{payload}}}",
+            kind.dir()
+        )
+    };
+    match origin {
+        Origin::Workspace => format!(
+            "{blocks} To use the next one, delete this with {}.",
+            delete(", payload:{layer:\"workspace\"}")
+        ),
+        Origin::Project { .. } => format!(
+            "{blocks} To use the next one, delete this from a job with its own branch, with {}.",
+            delete(", payload:{layer:\"project\"}")
+        ),
+        Origin::Pack { .. } => format!("{blocks} To remove it from the pack, {}.", delete("")),
     }
 }
 
@@ -397,6 +490,19 @@ impl fmt::Display for ResolveError {
                 pack_item_uri(pack, *kind, name)
             ),
             ResolveError::Invalid { error, .. } => f.write_str(error),
+            ResolveError::Broken {
+                kind,
+                name,
+                origin,
+                path,
+                package: _,
+                error,
+            } => write!(
+                f,
+                "{}. {}",
+                error.trim_end().trim_end_matches('.'),
+                broken_definition_step(*kind, name, origin, path)
+            ),
         }
     }
 }
@@ -596,17 +702,15 @@ impl LibraryRoots {
             kind,
             name: name.to_string(),
         };
-        let into = |origin: Origin, entry: ConfigResult<T>| match entry {
+        let into = |dir: &Path, origin: Origin, entry: ConfigResult<T>| match entry {
             ConfigResult::Ok(item) => Ok(Resolved {
                 item,
                 origin,
                 shadows: Vec::new(),
             }),
-            ConfigResult::Err { path, error } => Err(ResolveError::Invalid {
-                path,
-                error,
-                origin: Some(origin),
-            }),
+            ConfigResult::Err { path, error } => {
+                Err(ResolveError::from_entry(dir, kind, origin, path, error))
+            }
         };
         match layer {
             Origin::Pack { id } => self.resolve(
@@ -618,9 +722,9 @@ impl LibraryRoots {
                 load,
             ),
             Origin::Workspace => {
-                let entry =
-                    load(&self.workspace.join(kind.dir()), name, layer).ok_or_else(not_found)?;
-                into(Origin::Workspace, entry)
+                let dir = self.workspace.join(kind.dir());
+                let entry = load(&dir, name, layer).ok_or_else(not_found)?;
+                into(&dir, Origin::Workspace, entry)
             }
             Origin::Project { .. } => {
                 let (Some(dir), Some(origin)) = (self.project_dir(kind), self.project_origin())
@@ -633,7 +737,7 @@ impl LibraryRoots {
                     let path = entry_path(&entry, &dir, kind, &canonical);
                     self.project_gate(kind, &canonical, &path)?;
                 }
-                into(origin, entry)
+                into(&dir, origin, entry)
             }
         }
     }
@@ -644,13 +748,15 @@ impl LibraryRoots {
         reference: &LibraryRef,
         load: impl Fn(&Path, &str, &Origin) -> Option<ConfigResult<T>>,
     ) -> Result<Resolved<T>, ResolveError> {
-        let into_item = |entry: ConfigResult<T>, origin: &Origin| match entry {
+        let into_item = |entry: ConfigResult<T>, dir: &Path, origin: &Origin| match entry {
             ConfigResult::Ok(item) => Ok(item),
-            ConfigResult::Err { path, error } => Err(ResolveError::Invalid {
+            ConfigResult::Err { path, error } => Err(ResolveError::from_entry(
+                dir,
+                kind,
+                origin.clone(),
                 path,
                 error,
-                origin: Some(origin.clone()),
-            }),
+            )),
         };
         if let Some(missing) = self.missing_pinned_view() {
             return Err(missing);
@@ -684,7 +790,7 @@ impl LibraryRoots {
                             });
                         }
                         Ok(Resolved {
-                            item: into_item(entry, &origin)?,
+                            item: into_item(entry, &dir, &origin)?,
                             origin,
                             shadows: Vec::new(),
                         })
@@ -698,7 +804,7 @@ impl LibraryRoots {
             LibraryRef::Bare(name) => name,
         };
 
-        let mut found: Option<(Origin, ConfigResult<T>)> = None;
+        let mut found: Option<(Origin, PathBuf, ConfigResult<T>)> = None;
         let mut shadows = Vec::new();
         let mut untrusted: Option<String> = None;
 
@@ -707,7 +813,7 @@ impl LibraryRoots {
                 let canonical = entry_name(&entry, &dir, kind, name);
                 let path = entry_path(&entry, &dir, kind, &canonical);
                 match self.project_gate(kind, &canonical, &path) {
-                    Ok(()) => found = Some((origin, entry)),
+                    Ok(()) => found = Some((origin, dir, entry)),
                     Err(ResolveError::Untrusted { path, .. }) => untrusted = Some(path),
                     Err(error) => return Err(error),
                 }
@@ -715,9 +821,10 @@ impl LibraryRoots {
         }
 
         let workspace = Origin::Workspace;
-        if let Some(entry) = load(&self.workspace.join(kind.dir()), name, &workspace) {
+        let dir = self.workspace.join(kind.dir());
+        if let Some(entry) = load(&dir, name, &workspace) {
             if found.is_none() {
-                found = Some((workspace, entry));
+                found = Some((workspace, dir, entry));
             } else {
                 shadows.push(workspace);
             }
@@ -742,18 +849,18 @@ impl LibraryRoots {
                     }
                     continue;
                 }
-                pack_hits.push((origin, entry));
+                pack_hits.push((origin, dir, entry));
             }
         }
         if found.is_some() {
-            shadows.extend(pack_hits.into_iter().map(|(origin, _)| origin));
+            shadows.extend(pack_hits.into_iter().map(|(origin, ..)| origin));
         } else if pack_hits.len() > 1 {
             return Err(ResolveError::Collision {
                 kind,
                 name: name.clone(),
                 packs: pack_hits
                     .into_iter()
-                    .filter_map(|(origin, _)| origin.pack_id().map(str::to_string))
+                    .filter_map(|(origin, ..)| origin.pack_id().map(str::to_string))
                     .collect(),
             });
         } else {
@@ -761,8 +868,8 @@ impl LibraryRoots {
         }
 
         match found {
-            Some((origin, entry)) => Ok(Resolved {
-                item: into_item(entry, &origin)?,
+            Some((origin, dir, entry)) => Ok(Resolved {
+                item: into_item(entry, &dir, &origin)?,
                 origin,
                 shadows,
             }),

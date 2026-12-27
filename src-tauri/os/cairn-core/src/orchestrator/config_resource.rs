@@ -233,6 +233,11 @@ pub trait ConfigResource {
         Vec::new()
     }
     fn get_file(roots: &LibraryRoots, id: &str) -> Result<Option<Self::File>, String>;
+    fn locate(
+        roots: &LibraryRoots,
+        layer: &Origin,
+        id: &str,
+    ) -> Result<Option<(Origin, PathBuf)>, String>;
     fn save_file(
         roots: &LibraryRoots,
         file: &Self::File,
@@ -314,6 +319,7 @@ pub struct InvalidConfig {
     pub entity_type: String,
     pub path: String,
     pub project_id: Option<String>,
+    pub origin: Origin,
     pub error: String,
 }
 
@@ -350,6 +356,7 @@ pub fn forget_warned(loaded: &[PathBuf]) {
 }
 
 fn record_invalid<R: ConfigResource>(
+    roots: &LibraryRoots,
     path: &Path,
     error: String,
     project_id: Option<String>,
@@ -361,6 +368,7 @@ fn record_invalid<R: ConfigResource>(
         entity_type: R::ENTITY_TYPE.to_string(),
         path: path.to_string_lossy().into_owned(),
         project_id,
+        origin: layer_of(roots, path),
         error,
     });
 }
@@ -383,7 +391,8 @@ fn list_configs_with_invalid<R: ConfigResource>(
     let now = now_timestamp();
 
     if workspace_id.is_none() && project_id.is_none() {
-        for result in R::list_files(&LibraryRoots::workspace(&orch.config_dir))? {
+        let workspace = LibraryRoots::workspace(&orch.config_dir);
+        for result in R::list_files(&workspace)? {
             match result {
                 ConfigResult::Ok(file) => {
                     if !R::file_is_project_scoped(&file) {
@@ -396,7 +405,7 @@ fn list_configs_with_invalid<R: ConfigResource>(
                     }
                 }
                 ConfigResult::Err { path, error } => {
-                    record_invalid::<R>(&path, error, None, &mut invalid)
+                    record_invalid::<R>(&workspace, &path, error, None, &mut invalid)
                 }
             }
         }
@@ -411,7 +420,8 @@ fn list_configs_with_invalid<R: ConfigResource>(
                     }
                     ConfigResult::Err { path, error } => {
                         if in_project_layer(&roots, &path) {
-                            record_invalid::<R>(&path, error, Some(pid.clone()), &mut invalid);
+                            let pid = Some(pid.clone());
+                            record_invalid::<R>(&roots, &path, error, pid, &mut invalid);
                         }
                     }
                 }
@@ -451,7 +461,7 @@ fn list_configs_with_invalid<R: ConfigResource>(
                         let pid = is_project_err
                             .then(|| project_id.map(|s| s.to_string()))
                             .flatten();
-                        record_invalid::<R>(&path, error, pid, &mut invalid);
+                        record_invalid::<R>(&roots, &path, error, pid, &mut invalid);
                     }
                 }
             }
@@ -468,6 +478,19 @@ fn in_project_layer(roots: &LibraryRoots, path: &Path) -> bool {
         .project
         .as_ref()
         .is_some_and(|project| path.starts_with(&project.definitions_root))
+}
+
+pub(super) fn layer_of(roots: &LibraryRoots, path: &Path) -> Origin {
+    if in_project_layer(roots, path) {
+        return scope_origin(roots);
+    }
+    roots
+        .packs
+        .iter()
+        .find(|pack| path.starts_with(&pack.root))
+        .map_or(Origin::Workspace, |pack| Origin::Pack {
+            id: pack.id.clone(),
+        })
 }
 
 pub(crate) fn get_config<R: ConfigResource>(
@@ -899,29 +922,29 @@ pub(crate) fn delete_config<R: ConfigResource>(
         .filter(|_| project.as_ref().is_some_and(ProjectWrite::is_operator_save))
         .map(|pid| orch.library_roots(Some(pid)))
         .transpose()?;
+    let layer = scope_origin(roots);
     if let Some(live_roots) = &live_roots {
-        if let Some(real) = R::get_file(live_roots, id)? {
-            if R::file_origin(&real).is_project() {
-                crate::config::operator_save::stage_ignored(&R::package_path(&real))?;
-            }
+        if let Some((_, package)) = R::locate(live_roots, &layer, id)? {
+            crate::config::operator_save::stage_ignored(&package)?;
         }
     }
-    let existing_is_project = match R::get_file(roots, id)? {
-        Some(existing) if R::file_origin(&existing).is_project() => {
-            crate::config::operator_save::ensure_write_allowed(
-                R::primary_path(&existing).parent(),
-            )?;
-            true
-        }
-        _ => false,
-    };
+    let (_, package) = R::locate(roots, &layer, id)?.ok_or_else(|| {
+        format!(
+            "{} not found in {}: {id}",
+            title_case(R::ENTITY_TYPE),
+            layer.place()
+        )
+    })?;
+    if layer.is_project() {
+        crate::config::operator_save::ensure_write_allowed(package.parent())?;
+    }
     if let Some(changed) = R::delete_file(roots, id)? {
         let message = config_commit_message::<R>("delete", id);
         match project {
-            Some(ProjectWrite::Store(staging)) if existing_is_project => {
+            Some(ProjectWrite::Store(staging)) => {
                 staging.commit(orch, &message)?;
             }
-            Some(ProjectWrite::Operator { .. }) if existing_is_project => {
+            Some(ProjectWrite::Operator { .. }) => {
                 if let Some(live_roots) = live_roots {
                     let name = id.to_owned();
                     crate::config::operator_save::describe_reset(id, move || {

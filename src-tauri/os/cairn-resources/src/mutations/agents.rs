@@ -1,4 +1,4 @@
-use cairn_config::library::{LibraryKind, LibraryRoots, Origin, ResolveError, Resolved};
+use cairn_config::library::{located, LibraryKind, LibraryRoots, Origin, ResolveError, Resolved};
 use std::path::PathBuf;
 
 use cairn_uri::{build_agent_uri, build_project_agent_uri};
@@ -261,21 +261,14 @@ pub(super) async fn apply_agent_delete(
     let roots = super::scope_roots(orch, request, explicit_project).await?;
     let origin = match super::write_layer(payload, &roots, explicit_project)? {
         Some(layer) if explicit_project.is_none() => layer,
-        _ => match resolve_addressed_agent(&roots, agent_id, explicit_project) {
-            Ok(resolved) => resolved.origin,
-            Err(ResolveError::Invalid {
-                origin: Some(origin),
-                ..
-            }) if AgentClassification::from_id(agent_id) == AgentClassification::System
-                && origin.pack_id() != Some("core") =>
-            {
-                origin
-            }
-            Err(error) if error.is_not_found() => {
-                return Err(not_found(agent_id, explicit_project))
-            }
-            Err(error) => return Err(error.to_string()),
-        },
+        _ => {
+            located(
+                resolve_addressed_agent(&roots, agent_id, explicit_project),
+                |agent| agent.file_path,
+            )?
+            .ok_or_else(|| not_found(agent_id, explicit_project))?
+            .0
+        }
     };
     let changed = config_agents::delete_agent(
         &roots,

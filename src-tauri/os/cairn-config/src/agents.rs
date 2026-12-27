@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::agent_markdown::{
-    agent_to_markdown, parse_agent_markdown_in, validate_agent_id, validate_system_flag,
-    AgentExportData,
+    agent_to_markdown, parse_agent_markdown_in, stated_fence, validate_agent_id,
+    validate_system_flag, AgentExportData,
 };
 use crate::agent_pins::{self, AgentPin};
 use crate::allotment::AllotmentEntry;
@@ -373,7 +373,7 @@ fn resolve_for_write(
     target: &Origin,
     id: &str,
     omitted: Option<&Origin>,
-) -> Result<Option<Resolved<FileAgent>>, String> {
+) -> Option<Result<Resolved<FileAgent>, ResolveError>> {
     let workspace;
     let roots = if !target.is_project() && roots.project.is_some() {
         workspace = LibraryRoots {
@@ -395,14 +395,24 @@ fn resolve_for_write(
             }
         },
     ) {
-        Ok(resolved) => Ok(Some(resolved)),
         Err(
             ResolveError::NotFound { .. }
             | ResolveError::Untrusted { .. }
             | ResolveError::Collision { .. },
-        ) => Ok(None),
-        Err(error) => Err(error.to_string()),
+        ) => None,
+        resolved => Some(resolved),
     }
+}
+
+fn locate_for_write(
+    roots: &LibraryRoots,
+    target: &Origin,
+    id: &str,
+    omitted: Option<&Origin>,
+) -> Result<Option<(Origin, PathBuf)>, String> {
+    resolve_for_write(roots, target, id, omitted).map_or(Ok(None), |resolved| {
+        library::located(resolved, |agent| agent.file_path)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,8 +420,57 @@ fn resolve_for_write(
 pub struct AgentFenceWidening {
     pub id: String,
     pub layer: Origin,
-    pub previous: Fence,
-    pub next: Fence,
+    pub previous: Option<Fence>,
+    pub next: Option<Fence>,
+    pub uncovers: Option<Origin>,
+}
+
+impl AgentFenceWidening {
+    fn by_uncovering(
+        id: &str,
+        layer: &Origin,
+        deleted: Option<Fence>,
+        (beneath, path): (Origin, PathBuf),
+    ) -> Option<Self> {
+        let next = fence_in_file(&path);
+        next.unwrap_or(Fence::Allow)
+            .widens(deleted.unwrap_or(Fence::Deny))
+            .then(|| AgentFenceWidening {
+                id: id.to_owned(),
+                layer: layer.clone(),
+                previous: deleted,
+                next,
+                uncovers: Some(beneath),
+            })
+    }
+
+    fn refusal(&self) -> String {
+        let Some(beneath) = &self.uncovers else {
+            return Fence::WIDENING_REFUSAL.into();
+        };
+        let stated = |fence: Option<Fence>, counts_as: Fence| match fence {
+            Some(fence) => format!("has fence `{}`", fence.label()),
+            None => format!(
+                "has a fence that can't be read, which counts as `{}`",
+                counts_as.label()
+            ),
+        };
+        format!(
+            "{} Agent `{}` in {} {}, and the definition beneath it in {} {}, so nothing was deleted. Ask the operator, with a cairn:~/questions append, to delete it in the Library.",
+            Fence::WIDENING_RULE,
+            self.id,
+            self.layer.place(),
+            stated(self.previous, Fence::Deny),
+            beneath.place(),
+            stated(self.next, Fence::Allow),
+        )
+    }
+}
+
+fn fence_in_file(path: &Path) -> Option<Fence> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|content| stated_fence(&content))
 }
 
 pub enum AgentFenceGate<'a> {
@@ -433,7 +492,7 @@ impl AgentFenceGate<'_> {
             (Self::Verified(_), _) => {
                 Err("The agent's fence changed; review the edit and verify it again".into())
             }
-            (Self::Unverified, Some(_)) => Err(Fence::WIDENING_REFUSAL.into()),
+            (Self::Unverified, Some(widening)) => Err(widening.refusal()),
         }
     }
 }
@@ -489,7 +548,9 @@ pub fn save_agent(
     } else {
         None
     };
-    let in_force = resolve_for_write(roots, target, &agent.id, None)?
+    let in_force = resolve_for_write(roots, target, &agent.id, None)
+        .transpose()
+        .map_err(|error| error.to_string())?
         .map(|active| active.item.fence.unwrap_or_default());
     let mut previous = previous.or(in_force).unwrap_or_default();
     if let Some(active) = in_force.filter(|active| previous.widens(*active)) {
@@ -499,8 +560,9 @@ pub fn save_agent(
     gate.check(next.widens(previous).then(|| AgentFenceWidening {
         id: agent.id.clone(),
         layer: target.clone(),
-        previous,
-        next,
+        previous: Some(previous),
+        next: Some(next),
+        uncovers: None,
     }))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
@@ -631,26 +693,16 @@ pub fn delete_agent(
             };
             (origin.clone(), path)
         }
-        Some(origin @ Origin::Pack { .. }) => match find_agent_in(roots, origin, id) {
-            Ok(resolved) => (resolved.origin, resolved.item.file_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
-        None => match resolve_agent(roots, id) {
-            Ok(resolved) => (resolved.origin, resolved.item.file_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
+        _ => {
+            let resolved = match layer {
+                Some(pack) => find_agent_in(roots, pack, id),
+                None => resolve_agent(roots, id),
+            };
+            match library::located(resolved, |agent| agent.file_path)? {
+                Some(located) => located,
+                None => return Ok(None),
+            }
+        }
     };
     let canonical = id_from_path(&path).unwrap_or_else(|| id.to_owned());
     if validate_agent_id(&canonical, &origin).is_err() {
@@ -659,23 +711,11 @@ pub fn delete_agent(
             .map(Some);
     }
     let mut widening = None;
-    if let Some(fallback) = resolve_for_write(roots, &origin, id, Some(&origin))? {
-        let active = resolve_for_write(roots, &origin, id, None)?;
-        if active
-            .as_ref()
-            .is_none_or(|active| active.origin != fallback.origin)
-        {
-            let previous = match load_agent_file(&path, origin.clone()) {
-                ConfigResult::Ok(file) => file.fence.unwrap_or_default(),
-                ConfigResult::Err { error, .. } => return Err(error),
-            };
-            let next = fallback.item.fence.unwrap_or_default();
-            widening = next.widens(previous).then(|| AgentFenceWidening {
-                id: id.to_owned(),
-                layer: origin.clone(),
-                previous,
-                next,
-            });
+    if let Some(beneath) = locate_for_write(roots, &origin, id, Some(&origin))? {
+        let active = locate_for_write(roots, &origin, id, None)?;
+        if active.is_none_or(|(active, _)| active != beneath.0) {
+            widening =
+                AgentFenceWidening::by_uncovering(id, &origin, fence_in_file(&path), beneath);
         }
     }
     gate.check(widening)?;
@@ -687,6 +727,18 @@ pub fn delete_agent(
         agent_pins::save_pins(&roots.workspace, &pins)?;
     }
     Ok(Some(changed))
+}
+
+pub fn refuse_uncovering_a_wider_fence(
+    beneath: &LibraryRoots,
+    layer: &Origin,
+    id: &str,
+    deleted: &[u8],
+) -> Result<(), String> {
+    let widening = locate_for_write(beneath, &Origin::Workspace, id, None)?.and_then(|beneath| {
+        AgentFenceWidening::by_uncovering(id, layer, stated_fence(deleted), beneath)
+    });
+    AgentFenceGate::Unverified.check(widening)
 }
 
 fn load_agent_file(path: &Path, origin: Origin) -> ConfigResult<FileAgent> {
@@ -939,7 +991,7 @@ mod tests {
 
             assert!(matches!(
                 resolve_agent(&roots, id),
-                Err(ResolveError::Invalid { .. })
+                Err(ResolveError::Broken { .. })
             ));
             let observed = OnceLock::new();
             let preview = delete_agent(&roots, id, layer, AgentFenceGate::Inspect(&observed));
@@ -983,7 +1035,7 @@ mod tests {
         let approved = observed.get().unwrap().as_ref().unwrap();
         assert_eq!(
             (approved.previous, approved.next),
-            (Fence::Deny, Fence::Ask)
+            (Some(Fence::Deny), Some(Fence::Ask))
         );
 
         std::fs::write(
@@ -997,6 +1049,17 @@ mod tests {
             personal.exists(),
             "the earlier proof cannot expose a wider fallback"
         );
+
+        std::fs::write(&personal, "---\nname: [\nfence: ask\n---\n").unwrap();
+        let observed = OnceLock::new();
+        delete_agent(&roots, "audit", None, AgentFenceGate::Inspect(&observed)).unwrap_err();
+        let unreadable = observed.get().unwrap().as_ref().unwrap();
+        assert_eq!(
+            (unreadable.previous, unreadable.next),
+            (None, Some(Fence::Allow))
+        );
+        delete_agent(&roots, "audit", None, AgentFenceGate::Verified(unreadable)).unwrap();
+        assert!(!personal.exists());
     }
 
     #[test]
@@ -1045,7 +1108,7 @@ mod tests {
         let roots = LibraryRoots::workspace(config_dir);
         assert!(matches!(
             resolve_agent(&roots, "broken"),
-            Err(ResolveError::Invalid { .. })
+            Err(ResolveError::Broken { .. })
         ));
 
         let changed = delete_agent(&roots, "broken", Some(&core), AgentFenceGate::Unverified)
@@ -1081,7 +1144,7 @@ mod tests {
             delete_agent(&roots, "audit", Some(&origin), AgentFenceGate::Unverified)
         };
 
-        assert_eq!(remove("narrow").unwrap_err(), Fence::WIDENING_REFUSAL);
+        assert!(Fence::is_widening_refusal(&remove("narrow").unwrap_err()));
         assert!(crate::pack::lock::read_lock(config_dir, "narrow")
             .unwrap()
             .removed

@@ -209,6 +209,17 @@ pub fn get_workflow(roots: &LibraryRoots, id: &str) -> Result<Option<FileWorkflo
     }
 }
 
+pub fn workflow_dir_in(
+    roots: &LibraryRoots,
+    layer: &Origin,
+    id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let dir = roots
+        .layer_dir(LibraryKind::Workflow, layer)
+        .ok_or_else(|| format!("No {layer} layer for workflow `{id}`"))?;
+    library::matching_definition(&dir, id, workflow_definition)
+}
+
 fn parse_workflow_manifest(content: &str) -> Result<WorkflowManifest, String> {
     let manifest: WorkflowManifest =
         serde_yaml::from_str(content).map_err(|e| format!("Invalid {MANIFEST_FILE}: {e}"))?;
@@ -313,36 +324,17 @@ pub fn delete_workflow(
     id: &str,
     layer: Option<&Origin>,
 ) -> Result<Option<PathBuf>, String> {
-    let (origin, dir) = match layer {
+    let located = match layer {
         Some(origin @ (Origin::Project { .. } | Origin::Workspace)) => {
-            let dir = roots
-                .layer_dir(LibraryKind::Workflow, origin)
-                .ok_or_else(|| format!("No {origin} layer to delete workflow `{id}` from"))?;
-            let Some(dir) = library::matching_definition(&dir, id, workflow_definition)? else {
-                return Ok(None);
-            };
-            (origin.clone(), dir)
+            workflow_dir_in(roots, origin, id)?.map(|dir| (origin.clone(), dir))
         }
-        Some(origin) => match resolve_workflow_in(roots, origin, id) {
-            Ok(resolved) => (resolved.origin, resolved.item.dir_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path.parent().map(Path::to_path_buf).unwrap_or(path)),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
-        None => match resolve_workflow(roots, id) {
-            Ok(resolved) => (resolved.origin, resolved.item.dir_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path.parent().map(Path::to_path_buf).unwrap_or(path)),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
+        Some(pack) => library::located(resolve_workflow_in(roots, pack, id), |workflow| {
+            workflow.dir_path
+        })?,
+        None => library::located(resolve_workflow(roots, id), |workflow| workflow.dir_path)?,
+    };
+    let Some((origin, dir)) = located else {
+        return Ok(None);
     };
     library::remove_definition(roots, LibraryKind::Workflow, id, &origin, &dir).map(Some)
 }

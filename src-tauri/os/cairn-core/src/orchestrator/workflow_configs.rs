@@ -9,7 +9,7 @@ use crate::config::ConfigResult;
 use crate::models::{slugify, SaveWorkflowConfig, WorkflowConfig, WorkflowConfigDetail};
 use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect, WorkspaceSnapshot};
 
-use super::config_resource::InvalidConfig;
+use super::config_resource::{layer_of, scope_origin, InvalidConfig};
 use super::Orchestrator;
 
 fn store_package_path(id: &str, file: &str) -> String {
@@ -331,29 +331,26 @@ impl Orchestrator {
                 Some((staged, _)) => (staged, true),
                 None => (checkout_roots.clone(), false),
             };
+        let layer = scope_origin(&roots);
         if operator_save {
-            if let Some(existing) = config_workflows::get_workflow(&checkout_roots, id)? {
-                if existing.origin.is_project() {
-                    crate::config::operator_save::stage_ignored(&existing.dir_path)?;
-                }
+            if let Some(dir) = config_workflows::workflow_dir_in(&checkout_roots, &layer, id)? {
+                crate::config::operator_save::stage_ignored(&dir)?;
             }
         }
-        let mut deletes_project_package = false;
-        if let Some(existing) = config_workflows::get_workflow(&roots, id)? {
-            if existing.origin.is_project() {
-                crate::config::operator_save::ensure_write_allowed(Some(&existing.dir_path))?;
-                deletes_project_package = true;
-            }
+        let dir = config_workflows::workflow_dir_in(&roots, &layer, id)?
+            .ok_or_else(|| format!("Workflow not found in {}: {id}", layer.place()))?;
+        if layer.is_project() {
+            crate::config::operator_save::ensure_write_allowed(Some(&dir))?;
         }
-        let changed = config_workflows::delete_workflow(&roots, id, None)?;
-        if operator_save && deletes_project_package && changed.is_some() {
+        let changed = config_workflows::delete_workflow(&roots, id, Some(&layer))?;
+        if operator_save && changed.is_some() {
             let name = id.to_owned();
             crate::config::operator_save::describe_reset(id, move || {
                 config_workflows::get_workflow(&checkout_roots, &name)
                     .map(|workflow| workflow.map(|workflow| workflow.origin))
             });
         }
-        if let Some(changed) = changed.filter(|_| !(operator_save && deletes_project_package)) {
+        if let Some(changed) = changed.filter(|_| !operator_save) {
             let root: &Path = project_path.unwrap_or(self.config_dir.as_path());
             crate::config::commit_and_maybe_push(
                 std::slice::from_ref(&changed),
@@ -480,22 +477,22 @@ impl Orchestrator {
         project_id: Option<&str>,
     ) -> Result<Vec<InvalidConfig>, String> {
         let mut invalid = Vec::new();
-        let mut push = |path: &Path, error: String, pid: Option<String>| {
+        let mut push = |roots: &LibraryRoots, path: &Path, error: String, pid: Option<String>| {
             invalid.push(InvalidConfig {
                 id: invalid_id(path),
                 entity_type: "workflow".to_string(),
                 path: path.to_string_lossy().into_owned(),
                 project_id: pid,
+                origin: layer_of(roots, path),
                 error,
             });
         };
 
         if workspace_id.is_none() && project_id.is_none() {
-            for result in
-                config_workflows::list_workflows(&LibraryRoots::workspace(&self.config_dir))?
-            {
+            let workspace = LibraryRoots::workspace(&self.config_dir);
+            for result in config_workflows::list_workflows(&workspace)? {
                 if let ConfigResult::Err { path, error } = result {
-                    push(&path, error, None);
+                    push(&workspace, &path, error, None);
                 }
             }
             for (pid, roots) in self.all_project_library_roots()? {
@@ -505,7 +502,7 @@ impl Orchestrator {
                 for result in config_workflows::list_workflows(&roots)? {
                     if let ConfigResult::Err { path, error } = result {
                         if path.starts_with(&definitions_root) {
-                            push(&path, error, Some(pid.clone()));
+                            push(&roots, &path, error, Some(pid.clone()));
                         }
                     }
                 }
@@ -528,7 +525,7 @@ impl Orchestrator {
                         let pid = is_project_err
                             .then(|| project_id.map(str::to_string))
                             .flatten();
-                        push(&path, error, pid);
+                        push(&roots, &path, error, pid);
                     }
                 }
             }

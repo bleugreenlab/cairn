@@ -140,39 +140,21 @@ pub fn delete_response(
     id: &str,
     layer: Option<&Origin>,
 ) -> Result<Option<PathBuf>, String> {
-    let (origin, path) = match layer {
+    let located = match layer {
         Some(origin @ (Origin::Project { .. } | Origin::Workspace)) => {
             let dir = roots
                 .layer_dir(LibraryKind::Response, origin)
                 .ok_or_else(|| format!("No {origin} layer to delete response `{id}` from"))?;
-            let Some(path) = library::matching_definition(&dir, id, |path| {
-                library::file_definition(path, "md")
-            })?
-            else {
-                return Ok(None);
-            };
-            (origin.clone(), path)
+            library::matching_definition(&dir, id, |path| library::file_definition(path, "md"))?
+                .map(|path| (origin.clone(), path))
         }
-        Some(origin) => match resolve_response_in(roots, origin, id) {
-            Ok(resolved) => (resolved.origin, resolved.item.file_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
-        None => match resolve_response(roots, id) {
-            Ok(resolved) => (resolved.origin, resolved.item.file_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
+        Some(pack) => library::located(resolve_response_in(roots, pack, id), |response| {
+            response.file_path
+        })?,
+        None => library::located(resolve_response(roots, id), |response| response.file_path)?,
+    };
+    let Some((origin, path)) = located else {
+        return Ok(None);
     };
     library::remove_definition(roots, LibraryKind::Response, id, &origin, &path).map(Some)
 }

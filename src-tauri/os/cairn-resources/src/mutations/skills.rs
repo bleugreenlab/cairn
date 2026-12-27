@@ -1,4 +1,4 @@
-use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
+use cairn_config::library::{located, LibraryKind, LibraryRoots, Origin, ResolveError, Resolved};
 use cairn_core::config::skills::{self as config_skills, FileSkill, SkillMetaUpdate};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -159,18 +159,29 @@ pub(super) async fn apply_skill_create(
     ))
 }
 
+fn resolve_addressed_skill(
+    roots: &LibraryRoots,
+    skill_id: &str,
+    explicit_project: Option<&str>,
+) -> Result<Resolved<FileSkill>, ResolveError> {
+    if explicit_project.is_none() {
+        return config_skills::resolve_skill(roots, skill_id);
+    }
+    let layer = roots
+        .project_origin()
+        .ok_or_else(|| ResolveError::NotFound {
+            kind: LibraryKind::Skill,
+            name: skill_id.to_string(),
+        })?;
+    config_skills::find_skill_in(roots, &layer, skill_id)
+}
+
 fn addressed_skill(
     roots: &LibraryRoots,
     skill_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<Option<FileSkill>, String> {
-    if explicit_project.is_none() {
-        return config_skills::get_skill(roots, skill_id);
-    }
-    let Some(layer) = roots.project_origin() else {
-        return Ok(None);
-    };
-    match config_skills::find_skill_in(roots, &layer, skill_id) {
+    match resolve_addressed_skill(roots, skill_id, explicit_project) {
         Ok(found) => Ok(Some(found.item)),
         Err(error) if error.is_not_found() => Ok(None),
         Err(error) => Err(error.to_string()),
@@ -282,9 +293,12 @@ pub(super) async fn apply_skill_delete(
     let origin = match super::write_layer(payload, &roots, explicit_project)? {
         Some(layer) if explicit_project.is_none() => layer,
         _ => {
-            addressed_skill(&roots, skill_id, explicit_project)?
-                .ok_or_else(|| skill_not_found_message(skill_id, explicit_project))?
-                .origin
+            located(
+                resolve_addressed_skill(&roots, skill_id, explicit_project),
+                |skill| skill.dir_path,
+            )?
+            .ok_or_else(|| skill_not_found_message(skill_id, explicit_project))?
+            .0
         }
     };
     reject_project_skill_write_from_agent(request, skill_id, origin.is_project())?;

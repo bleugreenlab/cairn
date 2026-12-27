@@ -1,11 +1,11 @@
 use cairn_common::identity::PrincipalRef;
-use cairn_config::library::{LibraryRoots, Origin};
+use cairn_config::library::{located, LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
 use crate::config::{skills as config_skills, ConfigResult};
 use crate::models::{slugify, CreateSkillConfig, SkillConfig, UpdateSkillConfig};
 
-use super::config_resource::{self, merge_optional, ConfigResource};
+use super::config_resource::{self, merge_optional, scope_origin, ConfigResource};
 use super::config_store_write::ProjectWrite;
 use super::Orchestrator;
 
@@ -51,6 +51,16 @@ impl ConfigResource for SkillResource {
         config_skills::get_skill(roots, id)
     }
 
+    fn locate(
+        roots: &LibraryRoots,
+        layer: &Origin,
+        id: &str,
+    ) -> Result<Option<(Origin, PathBuf)>, String> {
+        located(config_skills::find_skill_in(roots, layer, id), |skill| {
+            skill.dir_path
+        })
+    }
+
     fn save_file(
         roots: &LibraryRoots,
         file: &Self::File,
@@ -60,7 +70,7 @@ impl ConfigResource for SkillResource {
     }
 
     fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String> {
-        config_skills::delete_skill(roots, id, None)
+        config_skills::delete_skill(roots, id, Some(&scope_origin(roots)))
     }
 
     fn file_origin(file: &Self::File) -> Origin {

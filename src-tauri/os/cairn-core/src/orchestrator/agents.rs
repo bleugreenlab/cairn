@@ -1,11 +1,11 @@
 use cairn_common::identity::PrincipalRef;
-use cairn_config::library::{LibraryRoots, Origin};
+use cairn_config::library::{located, LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
 use crate::config::{agents as config_agents, ConfigResult};
 use crate::models::{AgentConfig, CreateAgentConfig, UpdateAgentConfig};
 
-use super::config_resource::{self, merge_optional, ConfigResource};
+use super::config_resource::{self, merge_optional, scope_origin, ConfigResource};
 use super::Orchestrator;
 
 fn file_agent_to_config(
@@ -82,6 +82,16 @@ impl ConfigResource for AgentResource {
         config_agents::get_agent(roots, id)
     }
 
+    fn locate(
+        roots: &LibraryRoots,
+        layer: &Origin,
+        id: &str,
+    ) -> Result<Option<(Origin, PathBuf)>, String> {
+        located(config_agents::find_agent_in(roots, layer, id), |agent| {
+            agent.file_path
+        })
+    }
+
     fn save_file(
         roots: &LibraryRoots,
         file: &Self::File,
@@ -94,7 +104,7 @@ impl ConfigResource for AgentResource {
 
     fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String> {
         crate::config::operator_save::with_agent_fence_gate(|gate| {
-            config_agents::delete_agent(roots, id, None, gate)
+            config_agents::delete_agent(roots, id, Some(&scope_origin(roots)), gate)
         })
     }
 

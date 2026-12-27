@@ -3914,8 +3914,98 @@ async fn agent_resource_delete_cannot_expose_a_wider_fence() {
 
     let delete = change_item("cairn://agents/fence-fixture", ChangeMode::Delete, None);
     let error = apply_as_run(&orch, &delete, &run_id).await.unwrap_err();
-    assert!(error.error.contains("in Settings"), "{error:?}");
+    assert!(error.error.contains("cairn:~/questions"), "{error:?}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+fn write_agent_layers(orch: &Orchestrator, workspace: &str, pack: &str) -> std::path::PathBuf {
+    use cairn_config::library::{test_support::*, LibraryKind};
+
+    write_fence_agent_pack(orch, "ask");
+    write_item(
+        &pack_root(&orch.config_dir, "fixture"),
+        LibraryKind::Agent,
+        "fence-fixture",
+        pack,
+    );
+    write_item(
+        &orch.config_dir,
+        LibraryKind::Agent,
+        "fence-fixture",
+        workspace,
+    )
+}
+
+const PACK_AGENT: &str = "---\nname: Packed\ndescription: d\n---\n\nPacked";
+const RETIRED_KEY_AGENT: &str = "---\nname: Old\ndescription: d\ntier: lg\n---\n\nOld";
+
+#[tokio::test]
+async fn agents_can_delete_a_definition_that_no_longer_parses() {
+    use cairn_core::config::agents::resolve_agent;
+
+    let orch = seeded_orch().await;
+    let (_, _, run_id) = seed_running_node(&orch).await;
+    let roots = || cairn_config::library::LibraryRoots::workspace(&orch.config_dir);
+    for broken in [
+        RETIRED_KEY_AGENT,
+        "---\nname: Old\ndescription: d\nmodel: opus\n---\n\nOld",
+        "no frontmatter",
+    ] {
+        for payload in [None, Some(serde_json::json!({"layer": "workspace"}))] {
+            for beneath in [PACK_AGENT, RETIRED_KEY_AGENT] {
+                let path = write_agent_layers(&orch, broken, beneath);
+                let blocked = resolve_agent(&roots(), "fence-fixture").unwrap_err();
+                assert!(blocked.to_string().contains("mode:\"delete\""), "{blocked}");
+
+                let delete = change_item(
+                    "cairn://agents/fence-fixture",
+                    ChangeMode::Delete,
+                    payload.clone(),
+                );
+                apply_as_run(&orch, &delete, &run_id).await.unwrap();
+                assert!(!path.exists());
+                match resolve_agent(&roots(), "fence-fixture") {
+                    Ok(resolved) => {
+                        assert_eq!(beneath, PACK_AGENT);
+                        assert_eq!(resolved.item.name, "Packed");
+                    }
+                    Err(error) => {
+                        assert_eq!(beneath, RETIRED_KEY_AGENT);
+                        assert!(error.to_string().contains("`tier:`"), "{error}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn agents_cannot_widen_a_fence_by_deleting_around_a_definition_that_does_not_parse() {
+    let orch = seeded_orch().await;
+    let (_, _, run_id) = seed_running_node(&orch).await;
+    let deny = "---\nname: Old\ndescription: d\nfence: deny\n---\n\nOld";
+    let unreadable = "---\nname: [Old\nfence: deny\n---\n\nOld";
+    for (deleted, beneath) in [
+        (
+            "---\nname: Old\ndescription: d\ntier: lg\nfence: deny\n---\n\nOld",
+            PACK_AGENT,
+        ),
+        (unreadable, PACK_AGENT),
+        (
+            "---\nname: Old\ndescription: d\nfence: narrow\n---\n\nOld",
+            PACK_AGENT,
+        ),
+        (deny, RETIRED_KEY_AGENT),
+        (RETIRED_KEY_AGENT, unreadable),
+    ] {
+        let path = write_agent_layers(&orch, deleted, beneath);
+        for payload in [None, Some(serde_json::json!({"layer": "workspace"}))] {
+            let delete = change_item("cairn://agents/fence-fixture", ChangeMode::Delete, payload);
+            let error = apply_as_run(&orch, &delete, &run_id).await.unwrap_err();
+            assert!(error.error.contains("cairn:~/questions"), "{error:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), deleted);
+        }
+    }
 }
 
 #[tokio::test]

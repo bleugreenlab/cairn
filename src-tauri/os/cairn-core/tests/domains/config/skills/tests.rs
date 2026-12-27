@@ -411,6 +411,22 @@ fn test_delete_skill() {
         Some(d.clone())
     );
     assert!(!d.exists());
+
+    let skills = cfg.join("skills");
+    let package = skills.join("SKILL");
+    write_skill_md(&package, "no frontmatter");
+    std::fs::write(package.join("notes.txt"), "asset").unwrap();
+    let flat = skills.join("flat.md");
+    std::fs::write(&flat, "no frontmatter").unwrap();
+    for (id, removed) in [("flat", &flat), ("SKILL", &package)] {
+        assert!(removed.exists());
+        assert_eq!(
+            delete_skill(&LibraryRoots::workspace(cfg), id, None).unwrap(),
+            Some(removed.clone())
+        );
+        assert!(!removed.exists());
+        assert!(skills.is_dir());
+    }
 }
 
 #[test]

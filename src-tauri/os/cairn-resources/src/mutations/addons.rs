@@ -1,4 +1,4 @@
-use cairn_config::library::{LibraryKind, Origin};
+use cairn_config::library::{located, LibraryKind, Origin};
 use cairn_core::config::addons;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::{
@@ -84,8 +84,10 @@ async fn apply(
             if workspace_path.exists() {
                 Origin::Workspace
             } else {
-                let resolved = addons::resolve_addon(&roots, id).map_err(|e| e.to_string())?;
-                if let Origin::Pack { id: pack } = &resolved.origin {
+                let (origin, path) =
+                    located(addons::resolve_addon(&roots, id), |addon| addon.file_path)?
+                        .ok_or_else(|| format!("Addon not found: {id}"))?;
+                if let Origin::Pack { id: pack } = &origin {
                     if item.mode == ChangeMode::Delete {
                         if dry_run {
                             return Ok(format!("Would remove addon '{id}' from pack {pack}"));
@@ -94,7 +96,9 @@ async fn apply(
                             orch,
                             pack,
                             cairn_core::config::pack::PackItemKind::Addon,
-                            &resolved.item.id,
+                            path.file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .unwrap_or(id),
                         )
                         .map(|result| result.summary);
                     }
@@ -104,7 +108,7 @@ async fn apply(
                         pack,
                     ));
                 }
-                resolved.origin
+                origin
             }
         }
     };

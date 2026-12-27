@@ -723,38 +723,19 @@ pub fn delete_skill(
     id: &str,
     layer: Option<&Origin>,
 ) -> Result<Option<PathBuf>, String> {
-    let (origin, dir) = match layer {
+    let located = match layer {
         Some(origin @ (Origin::Project { .. } | Origin::Workspace)) => {
             let dir = roots
                 .layer_dir(LibraryKind::Skill, origin)
                 .ok_or_else(|| format!("No {origin} layer to delete skill `{id}` from"))?;
-            let Some(path) =
-                library::matching_definition(&dir, id, |path| skill_definition(path, origin))?
-            else {
-                return Ok(None);
-            };
-            (origin.clone(), path)
+            library::matching_definition(&dir, id, |path| skill_definition(path, origin))?
+                .map(|path| (origin.clone(), path))
         }
-        Some(origin) => match resolve_skill_in(roots, origin, id) {
-            Ok(resolved) => (resolved.origin, resolved.item.dir_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path.parent().map(Path::to_path_buf).unwrap_or(path)),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
-        None => match resolve_skill(roots, id) {
-            Ok(resolved) => (resolved.origin, resolved.item.dir_path),
-            Err(ResolveError::Invalid {
-                path,
-                origin: Some(origin),
-                ..
-            }) => (origin, path.parent().map(Path::to_path_buf).unwrap_or(path)),
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        },
+        Some(pack) => library::located(resolve_skill_in(roots, pack, id), |skill| skill.dir_path)?,
+        None => library::located(resolve_skill(roots, id), |skill| skill.dir_path)?,
+    };
+    let Some((origin, dir)) = located else {
+        return Ok(None);
     };
     library::remove_definition(roots, LibraryKind::Skill, id, &origin, &dir).map(Some)
 }

@@ -233,6 +233,7 @@ impl Orchestrator {
                             entity_type: "addon".into(),
                             path: path.display().to_string(),
                             project_id: pid.filter(|_| is_project).map(str::to_string),
+                            origin: row.origin,
                             error,
                         }),
                     }

@@ -52,6 +52,66 @@ async fn invalid_agent_file_surfaces_through_list_path() {
 }
 
 #[tokio::test]
+async fn the_library_deletes_definitions_that_no_longer_parse() {
+    use cairn_config::library::{test_support, LibraryKind, LibraryRoots};
+
+    let config_dir = tempfile::tempdir().unwrap();
+    let root = config_dir.path();
+    test_support::install_pack_lock(root, "core", &[]);
+    test_support::write_pack_item(
+        root,
+        "core",
+        LibraryKind::Agent,
+        "extra",
+        "---\nname: Packed\ndescription: d\n---\n\np",
+    );
+    let write = |kind, body| test_support::write_item(root, kind, "extra", body);
+    let retired = "---\nname: Old\ndescription: d\ntier: lg\n---\n\np";
+    let orch = build_orch(root.to_path_buf()).await;
+
+    let agent = write(LibraryKind::Agent, retired);
+    test_support::write_pack_item(root, "core", LibraryKind::Agent, "packed", retired);
+    let origins: Vec<_> = orch
+        .list_invalid_configs(None, None, Some("agent"))
+        .unwrap()
+        .into_iter()
+        .map(|invalid| (invalid.id, invalid.origin.label()))
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            ("extra".to_string(), "~".to_string()),
+            ("packed".to_string(), "pack:core".to_string())
+        ]
+    );
+    orch.delete_agent_config("extra", None, None, None).unwrap();
+    assert!(!agent.exists());
+    let stale = orch.delete_agent_config("extra", None, None, None);
+    assert!(stale.unwrap_err().contains("not found in the workspace"));
+    let roots = LibraryRoots::workspace(root);
+    assert_eq!(
+        cairn_config::agents::resolve_agent(&roots, "extra")
+            .unwrap()
+            .item
+            .name,
+        "Packed"
+    );
+
+    let recipe = write(LibraryKind::Recipe, "name: [");
+    orch.delete_recipe("extra", None, None, None).unwrap();
+    assert!(!recipe.exists());
+
+    let skill = write(LibraryKind::Skill, "no frontmatter");
+    orch.delete_skill_config("extra", None, None, None).unwrap();
+    assert!(!skill.exists());
+
+    let workflow = write(LibraryKind::Workflow, "name: [");
+    orch.delete_workflow_config("extra", None, None, None)
+        .unwrap();
+    assert!(!workflow.exists());
+}
+
+#[tokio::test]
 async fn ui_created_agent_lists_without_invalid() {
     use cairn_core::models::CreateAgentConfig;
 

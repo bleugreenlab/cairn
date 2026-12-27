@@ -323,6 +323,19 @@ pub(crate) async fn plan(
                 return Err(fail(index,"Project library writes require a job with its own branch. Create a child issue / branch so the definition arrives by review, or use the workspace layer. To validate without persistence, use preview:true.".to_string()));
             }
         }
+        if let (LibraryKind::Agent, ChangeMode::Delete, true, Some(path)) =
+            (kind, item.mode, context.is_workspace(), &existing)
+        {
+            cairn_core::config::agents::refuse_uncovering_a_wider_fence(
+                &cairn_config::library::LibraryRoots::workspace(&orch.config_dir),
+                &cairn_config::library::Origin::Project {
+                    key: project_key.clone(),
+                },
+                id.as_deref().unwrap_or_default(),
+                bytes.get(path).map(Vec::as_slice).unwrap_or_default(),
+            )
+            .map_err(|e| fail(index, e))?;
+        }
         let mut inputs = files.clone();
         let mut inherited = None;
         let mut inherited_package = BTreeMap::new();
@@ -923,6 +936,22 @@ mod tests {
             assert!(error.contains("attributed store transaction"), "{error}");
         }
         assert_eq!(store.snapshot().unwrap().sha(), before);
+
+        cairn_config::library::test_support::write_item(
+            &orch.config_dir,
+            LibraryKind::Agent,
+            "stored",
+            "---\nname: Beneath\ndescription: d\n---\n\np",
+        );
+        let mut delete = changes.clone();
+        delete[1].mode = ChangeMode::Delete;
+        delete[1].payload = None;
+        plan(&orch, &request, &delete, true, &[]).await.unwrap();
+        delete[0].payload.as_mut().unwrap()["fence"] = serde_json::json!("deny");
+        let refused = plan(&orch, &request, &delete, true, &[]).await;
+        let error = refused.err().expect("uncovering a wider fence is refused");
+        assert!(error.error.contains("cairn:~/questions"), "{error:?}");
+
         assert_eq!(
             std::fs::read_to_string(checkout.join(".cairn/agents/stored.md")).unwrap(),
             "planted checkout bytes"

@@ -17,8 +17,22 @@ impl Fence {
         )
     }
 
+    pub const WIDENING_RULE: &'static str = "Only the operator can widen an agent's fence.";
+
     pub const WIDENING_REFUSAL: &'static str =
         "Only the operator can widen an agent's fence. Set the fence in Settings.";
+
+    pub fn is_widening_refusal(error: &str) -> bool {
+        error.starts_with(Self::WIDENING_RULE)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Fence::Deny => "deny",
+            Fence::Ask => "ask",
+            Fence::Allow => "allow",
+        }
+    }
 
     pub fn from_legacy(sandbox: Option<LegacySandbox>, on_escape: Option<LegacyOnEscape>) -> Self {
         match sandbox.unwrap_or_default() {

@@ -81,6 +81,39 @@ pub(crate) fn validate_system_flag(system: bool, origin: &Origin) -> Result<(), 
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FenceKeys {
+    #[serde(default)]
+    fence: Option<Fence>,
+    #[serde(default)]
+    sandbox: Option<LegacySandbox>,
+    #[serde(default)]
+    on_escape: Option<LegacyOnEscape>,
+}
+
+impl FenceKeys {
+    fn stated(self) -> Fence {
+        self.fence
+            .unwrap_or_else(|| Fence::from_legacy(self.sandbox, self.on_escape))
+    }
+}
+
+pub(crate) fn stated_fence(content: &[u8]) -> Option<Fence> {
+    let content = std::str::from_utf8(content).ok()?;
+    let keys = crate::markdown_frontmatter::split_yaml_frontmatter(content)
+        .ok()
+        .and_then(|(frontmatter, _)| serde_yaml::from_str::<FenceKeys>(frontmatter).ok());
+    if let Some(keys) = keys {
+        return Some(keys.stated());
+    }
+    let content = content.to_ascii_lowercase();
+    let mentions_fence = ["fence", "sandbox", "onescape"]
+        .iter()
+        .any(|key| content.contains(key));
+    (!mentions_fence).then(Fence::default)
+}
+
 pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
     parse_agent_markdown_in(content, None, &Origin::Workspace)
 }
@@ -132,12 +165,14 @@ pub fn parse_agent_markdown_in(
     let id = canonical_id.map_or(id, str::to_owned);
     validate_agent_id(&id, origin)?;
 
-    let fence = frontmatter.fence.or_else(|| {
-        Some(Fence::from_legacy(
-            frontmatter.sandbox,
-            frontmatter.on_escape,
-        ))
-    });
+    let fence = Some(
+        FenceKeys {
+            fence: frontmatter.fence,
+            sandbox: frontmatter.sandbox,
+            on_escape: frontmatter.on_escape,
+        }
+        .stated(),
+    );
 
     Ok(ParsedAgent {
         id,
@@ -224,6 +259,25 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fence_is_read_from_a_file_whose_definition_does_not_parse() {
+        let retired = |keys: &str| format!("---\nname: A\ntier: lg\n{keys}---\n\nfence: allow");
+        for (content, fence) in [
+            (retired(""), Some(Fence::Ask)),
+            (retired("fence: deny\n"), Some(Fence::Deny)),
+            (retired("sandbox: full\n"), Some(Fence::Allow)),
+            (retired("onEscape: deny\n"), Some(Fence::Deny)),
+            (retired("fence: narrow\n"), None),
+            ("no frontmatter".into(), Some(Fence::Ask)),
+            ("---\nname: [A\n---\n\np".into(), Some(Fence::Ask)),
+            ("---\nname: [A\nfence: ask\n---\n\np".into(), None),
+            ("---\nname: A\nonEscape: deny".into(), None),
+        ] {
+            assert_eq!(stated_fence(content.as_bytes()), fence, "{content}");
+        }
+        assert_eq!(stated_fence(b"name: \xff"), None);
+    }
 
     #[test]
     fn reservation_uses_the_filename_and_non_core_files_cannot_claim_system_status() {

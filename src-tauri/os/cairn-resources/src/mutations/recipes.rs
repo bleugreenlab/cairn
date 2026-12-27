@@ -1,4 +1,4 @@
-use cairn_config::library::{self, LibraryKind, LibraryRoots, Origin};
+use cairn_config::library::{self, LibraryKind, LibraryRoots, Origin, ResolveError, Resolved};
 
 use cairn_uri::{build_project_recipe_uri, build_recipe_uri};
 
@@ -19,16 +19,23 @@ fn recipe_file_exists(roots: &LibraryRoots, id: &str, layer: &Origin) -> bool {
         })
 }
 
+fn resolve_addressed_recipe(
+    roots: &LibraryRoots,
+    recipe_id: &str,
+    explicit_project: Option<&str>,
+) -> Result<Resolved<FileRecipe>, ResolveError> {
+    match (explicit_project, roots.project_origin()) {
+        (Some(_), Some(layer)) => config_recipes::find_recipe_in(roots, &layer, recipe_id),
+        _ => config_recipes::resolve_recipe(roots, recipe_id),
+    }
+}
+
 fn addressed_recipe(
     roots: &LibraryRoots,
     recipe_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<FileRecipe, String> {
-    let resolved = match (explicit_project, roots.project_origin()) {
-        (Some(_), Some(layer)) => config_recipes::find_recipe_in(roots, &layer, recipe_id),
-        _ => config_recipes::resolve_recipe(roots, recipe_id),
-    };
-    match resolved {
+    match resolve_addressed_recipe(roots, recipe_id, explicit_project) {
         Ok(resolved) => Ok(resolved.item),
         Err(error) if error.is_not_found() => Err(not_found(recipe_id, explicit_project)),
         Err(error) => Err(error.to_string()),
@@ -195,7 +202,14 @@ pub(super) async fn apply_recipe_delete(
     let roots = super::scope_roots(orch, request, explicit_project).await?;
     let origin = match super::write_layer(payload, &roots, explicit_project)? {
         Some(layer) if explicit_project.is_none() => layer,
-        _ => addressed_recipe(&roots, recipe_id, explicit_project)?.origin,
+        _ => {
+            library::located(
+                resolve_addressed_recipe(&roots, recipe_id, explicit_project),
+                |recipe| recipe.file_path,
+            )?
+            .ok_or_else(|| not_found(recipe_id, explicit_project))?
+            .0
+        }
     };
     let changed = config_recipes::delete_recipe(&roots, recipe_id, Some(&origin))?
         .ok_or_else(|| not_found(recipe_id, explicit_project))?;
