@@ -136,7 +136,7 @@ pub const PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         supports_mcp_install: false,
         built_in: false,
         opt_in: true,
-        keywords: &["antigravity", "agy", "gemini", "google", "neon", "carbon", "hydrogen"],
+        keywords: &["antigravity", "agy", "gemini", "google", "neon", "carbon", "hydrogen", "helium"],
         maker: Some(Cow::Borrowed("google")),
         effort: AGY_EFFORT,
     },
@@ -393,7 +393,7 @@ pub struct AgyModelSpec {
     pub context_window: i64,
 }
 
-pub const AGY_MODEL_SPECS: [AgyModelSpec; 3] = [
+pub const AGY_MODEL_SPECS: [AgyModelSpec; 4] = [
     AgyModelSpec {
         id: "gemini-4-neon",
         display_name: "Gemini 4 Neon",
@@ -415,9 +415,21 @@ pub const AGY_MODEL_SPECS: [AgyModelSpec; 3] = [
         efforts: &["low", "medium", "high", "xhigh"],
         context_window: AGY_GEMINI_4_CONTEXT_WINDOW,
     },
+    AgyModelSpec {
+        id: "gemini-helium",
+        display_name: "Gemini Helium",
+        default_effort: "high",
+        efforts: &["low", "medium", "high", "xhigh"],
+        context_window: AGY_GEMINI_4_CONTEXT_WINDOW,
+    },
 ];
 
-pub const AGY_MODELS: [&str; 3] = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
+pub const AGY_MODELS: [&str; 4] = [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-helium",
+];
 
 pub fn split_agy_slug(model: &str) -> Option<(&'static AgyModelSpec, Option<&'static str>)> {
     let trimmed = model.trim();
@@ -1398,6 +1410,11 @@ mod tests {
             "gemini-4-hydrogen-medium",
             "gemini-4-hydrogen-high",
             "gemini-4-hydrogen-xhigh",
+            "gemini-helium",
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
         ] {
             assert_eq!(backend_for_model(slug), None, "{slug}");
             assert!(is_agy_model(slug), "{slug}");

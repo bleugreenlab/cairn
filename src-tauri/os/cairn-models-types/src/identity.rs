@@ -386,6 +386,28 @@ mod tests {
     }
 
     #[test]
+    fn gemini_helium_and_its_effort_slugs_share_one_google_identity() {
+        for slug in [
+            "gemini-helium",
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+        ] {
+            assert_eq!(
+                for_offer("agy", slug, None),
+                Some("gemini-helium"),
+                "{slug}"
+            );
+        }
+        assert_eq!(for_offer("agy", "gemini-helium-ultra", None), None);
+        assert_eq!(
+            canonical("gemini-helium").and_then(|m| m.maker.as_deref()),
+            Some("google")
+        );
+    }
+
+    #[test]
     fn leaderboard_names_resolve_to_canonical_models() {
         let at = |scaffold, name| resolve(scaffold, name).map(|t| t.model.as_str());
         assert_eq!(at("terminus-2", "claude-opus-4-6"), Some("claude-opus-4.6"));

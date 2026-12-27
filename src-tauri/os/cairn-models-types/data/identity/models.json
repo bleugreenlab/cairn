@@ -205,6 +205,7 @@
     {"id": "gemini-exp-1114", "maker": "google"},
     {"id": "gemini-exp-1121", "maker": "google"},
     {"id": "gemini-exp-1206", "maker": "google"},
+    {"id": "gemini-helium", "maker": "google"},
     {"id": "gemma-1.1-7b", "maker": "google"},
     {"id": "gemma-2-27b", "maker": "google"},
     {"id": "gemma-2-27b-it-simpo-37k-100steps-aalf", "maker": null},

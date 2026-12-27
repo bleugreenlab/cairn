@@ -170,11 +170,13 @@ const GPT_6_1_TERRA: ModelPrice = ModelPrice::new(1.0, 0.05, 1.25, 5.0);
 const GEMINI_4_NEON: ModelPrice = ModelPrice::new(3.0, 0.15, 3.0, 15.0);
 const GEMINI_4_CARBON: ModelPrice = ModelPrice::new(4.0, 0.20, 4.0, 20.0);
 const GEMINI_4_HYDROGEN: ModelPrice = ModelPrice::new(1.50, 0.075, 1.50, 7.50);
+const GEMINI_HELIUM: ModelPrice = ModelPrice::new(1.50, 0.075, 1.50, 7.50);
 
 const PRICES: &[(&str, ModelPrice)] = &[
     ("gemini-4-neon", GEMINI_4_NEON),
     ("gemini-4-carbon", GEMINI_4_CARBON),
     ("gemini-4-hydrogen", GEMINI_4_HYDROGEN),
+    ("gemini-helium", GEMINI_HELIUM),
     ("claude-fable-5", FABLE),
     ("claude-fable-5.1", FABLE_5_1),
     ("claude-fable-5.2", FABLE_5_2),
@@ -302,11 +304,12 @@ mod tests {
     }
 
     #[test]
-    fn gemini_four_prices_families_and_every_declared_effort() {
+    fn antigravity_prices_families_and_every_declared_effort() {
         for (family, rates) in [
             ("gemini-4-neon", [3.0, 0.15, 3.0, 15.0]),
             ("gemini-4-carbon", [4.0, 0.20, 4.0, 20.0]),
             ("gemini-4-hydrogen", [1.50, 0.075, 1.50, 7.50]),
+            ("gemini-helium", [1.50, 0.075, 1.50, 7.50]),
         ] {
             let spec = cairn_models_types::catalog::agy_model_spec(family).unwrap();
             for slug in std::iter::once(family.to_string()).chain(

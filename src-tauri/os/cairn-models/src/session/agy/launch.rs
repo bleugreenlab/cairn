@@ -494,6 +494,19 @@ mod tests {
             ("gemini-4-neon".to_string(), Some("low".to_string()))
         );
         assert!(resolve_acp_model(Some("gemini-4-carbon"), Some("xhigh")).is_err());
+        for (slug, effort) in [
+            ("gemini-helium", "high"),
+            ("gemini-helium-low", "low"),
+            ("gemini-helium-medium", "medium"),
+            ("gemini-helium-high", "high"),
+            ("gemini-helium-xhigh", "xhigh"),
+        ] {
+            assert_eq!(
+                resolve_acp_model(Some(slug), None).unwrap(),
+                ("gemini-helium".to_string(), Some(effort.to_string())),
+                "{slug}"
+            );
+        }
         assert_eq!(
             resolve_acp_model(Some("custom-gemini"), Some("high")).unwrap(),
             ("custom-gemini".to_string(), Some("high".to_string()))
