@@ -1105,10 +1105,15 @@ mod queued_withdrawal {
         };
         let (entered_tx, mut entered_rx) = oneshot::channel();
         let (persist_tx, persist_rx) = oneshot::channel();
-        let mut withdrawal = Box::pin(pool.withdraw_queued_check_request("own-row", async move {
-            entered_tx.send(()).unwrap();
-            Ok(persist_rx.await.unwrap())
-        }));
+        let mut withdrawal = Box::pin(pool.withdraw_queued_check_request(
+            "own-row",
+            CancelCause::Superseded,
+            false,
+            async move {
+                entered_tx.send(()).unwrap();
+                Ok(persist_rx.await.unwrap())
+            },
+        ));
         tokio::select! {
             entered = &mut entered_rx => entered.unwrap(),
             result = &mut withdrawal => panic!("withdrawal returned before persistence: {result:?}"),
@@ -1184,8 +1189,13 @@ mod queued_withdrawal {
             }
             let consumer = if shared { "other-row" } else { "own-row" };
             assert_eq!(
-                pool.withdraw_queued_check_request(consumer, async { panic!("claim has won") })
-                    .await,
+                pool.withdraw_queued_check_request(
+                    consumer,
+                    CancelCause::Superseded,
+                    false,
+                    async { panic!("claim has won") }
+                )
+                .await,
                 Ok(false)
             );
             assert!(executor_rx.try_recv().is_err());

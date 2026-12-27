@@ -77,6 +77,80 @@ async fn a_check_waits_for_a_sibling_preparation_holding_the_branch() {
 }
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
+async fn requested_capture_reads_original_head_when_retirement_wins_before_install() {
+    use cairn_core::issues::status::revocation_store_lock_with;
+    use cairn_core::runs::branch::{
+        capture_revision, CapturePurpose, RevisionAuthority, TypedRevision,
+    };
+
+    let h = harness_or_skip!("prep_retirement_race");
+    h.commit(&h.branch_ws, BRANCH, "own.txt", "own\n");
+    let head = h.tip(BRANCH);
+    h.advance_main("base.txt", "base\n");
+
+    let (ready, paused) = tokio::sync::oneshot::channel();
+    let (resume, released) = std::sync::mpsc::channel();
+    let mut ready = Some(ready);
+    barriers().lock().unwrap().insert(
+        h.store.clone(),
+        Box::new(move |_| {
+            if let Some(ready) = ready.take() {
+                ready.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+        }),
+    );
+    let orch = h.orch.clone();
+    let store = h.store.clone();
+    let revision = TypedRevision {
+        project_id: "proj-1".into(),
+        project_path: h.repo.clone(),
+        default_branch: "main".into(),
+        requested: BRANCH.into(),
+        authority: RevisionAuthority::Managed {
+            branch: BRANCH.into(),
+            owner_job_id: Some(JOB.into()),
+        },
+    };
+    let capture = cairn_common::task::spawn(async move {
+        capture_revision(
+            &orch,
+            revision,
+            store,
+            CapturePurpose::CheckRequest {
+                named: "retirement-race".into(),
+                requester_job_id: None,
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), paused)
+        .await
+        .expect("check reached its detached install")
+        .unwrap();
+    let guard = revocation_store_lock_with(&h.orch, "issue-1", || async {
+        Ok(Some(h.repo.to_string_lossy().into_owned()))
+    })
+    .await
+    .unwrap()
+    .expect("resolution shares the project store lock");
+    h.db.execute_script("UPDATE issues SET status = 'merged' WHERE id = 'issue-1';".to_string())
+        .await
+        .unwrap();
+    drop(guard);
+    resume.send(()).unwrap();
+
+    let captured = tokio::time::timeout(Duration::from_secs(30), capture)
+        .await
+        .expect("check returned a snapshot after retirement")
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured.commit_id, head);
+    assert!(captured.prepared_for_test().is_none());
+    assert_eq!(h.tip(BRANCH), head);
+}
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
 async fn an_unmanaged_or_ambiguous_branch_is_refused_before_touching_the_store() {
     let h = harness_or_skip!("prep_unmanaged");
     let op = cairn_core_base::jj::operation_id(&h.jj, &h.store).unwrap();

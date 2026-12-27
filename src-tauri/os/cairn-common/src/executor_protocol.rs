@@ -12174,6 +12174,11 @@ pub struct LearnedResourceEstimate {
 /// report eligibility through the existing host capability. The bucket manifest,
 /// capability field and object channel are unchanged; older executors receive
 /// the same requests and remain ineligible unless they advertise isolation.
+///
+/// The runner withdraws an unclaimed check consumer when its target resolves.
+/// A peer still receives the existing offer and claim replies; if the runner
+/// withdraws the last consumer during a claim, it answers with the existing
+/// `Lost` message. No new fields or peer behavior are required.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 224;
 
 #[cfg(test)]

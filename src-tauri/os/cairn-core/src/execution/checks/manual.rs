@@ -1540,7 +1540,7 @@ pub async fn record_request_resolution(
         .allows_key_reuse()
         .then(|| super::planning::effective_verdict_environment_hash(&contract.plan, &[]));
     let open_only = if seat.is_some() {
-        format!(" AND state IN {OPEN_STATES}")
+        format!(" AND state IN {OPEN_STATES} AND cancel_requested_by IS NULL")
     } else {
         String::new()
     };
@@ -1596,7 +1596,8 @@ pub async fn record_request_resolution(
             .query_opt_i64(
                 format!(
                     "SELECT 1 FROM check_requests
-                      WHERE project_id=?1 AND id=?2 AND state NOT IN {OPEN_STATES}"
+                      WHERE project_id=?1 AND id=?2
+                        AND (state NOT IN {OPEN_STATES} OR cancel_requested_by IS NOT NULL)"
                 ),
                 (contract.context.project_id.clone(), handle.to_string()),
             )

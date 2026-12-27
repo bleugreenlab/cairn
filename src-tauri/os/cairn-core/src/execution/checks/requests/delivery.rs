@@ -92,6 +92,19 @@ pub(super) async fn announce(
     let uri = row.uri(&project_key);
     if let (true, Some(job_id)) = (requester_parked, row.requester_job_id.as_deref()) {
         crate::orchestrator::wakes::take_settle_wake_back(orch, job_id, &uri).await;
+    } else if row
+        .cancel_requested_by
+        .as_deref()
+        .is_some_and(|by| by.starts_with(super::TARGET_RESOLUTION_CANCEL))
+    {
+        // WHY: The target can resolve between the request row's insertion and the filer's wake registration.
+        arm_requester_wake(
+            orch,
+            row.cadence.as_deref(),
+            row.requester_job_id.as_deref(),
+            &uri,
+        )
+        .await;
     }
     crate::orchestrator::wakes::retire_check_request_notices(orch, &uri).await;
     if !crate::orchestrator::wakes::check_request_watched(orch, &uri).await {

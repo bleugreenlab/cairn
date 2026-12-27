@@ -44,6 +44,11 @@ impl From<CheckRequestSpec> for CheckRequestInput {
 }
 
 pub(crate) const OPEN_STATES: &str = "('accepted','queued','granted','running')";
+const TARGET_WITHDRAWAL_ELIGIBLE: &str =
+    "cadence='requested' AND state IN ('accepted','queued','running')
+    AND executor IS NULL
+    AND cancel_requested_by IS NULL AND open_key IS NOT NULL
+    AND queued_replacement_reason IS NULL AND observation_id IS NULL";
 
 const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,consumer,
     requester_ref,requester_job_id,state,commit_sha,request_id,executor,diagnostic,held_by,held_at_ms,
@@ -2341,10 +2346,21 @@ pub async fn settle_row(
                     (outcome.clone(), evidence.clone(), observation_id.clone());
                 Box::pin(async move {
                     use cairn_db::storage::check_request_payloads as payloads;
+                    let counted = if requester.is_some() {
+                        let mut rows = conn
+                            .query(
+                                "SELECT 1 FROM check_requests WHERE id=?1 AND open_key IS NOT NULL",
+                                (id.as_str(),),
+                            )
+                            .await?;
+                        rows.next().await?.is_some()
+                    } else {
+                        false
+                    };
                     let settled = cairn_db::storage::check_request_writes::check_request_change_conn(
                         conn,
                         format!(
-                            "UPDATE check_requests SET state=?2,evidence=?3,open_key=NULL,
+                            "UPDATE check_requests SET state=?2,evidence=?3,open_key=NULL,target_resolution=NULL,
                                 observation_id=CASE WHEN ?2='cancelled' THEN NULL ELSE (
                                     SELECT o.id FROM check_result_observations o
                                      WHERE o.project_id=?5 AND o.id=COALESCE(?4,check_requests.observation_id)
@@ -2370,7 +2386,7 @@ pub async fn settle_row(
                         payloads::put(conn, &id, payloads::OUTCOME, &outcome).await?;
                         planned::strip_request_transport(conn, &id).await?;
                     }
-                    if let (true, Some(job)) = (settled > 0, requester.as_deref()) {
+                    if let (true, Some(job)) = (settled > 0 && counted, requester.as_deref()) {
                         let _ = cairn_db::stored_status::jobs::add_open_check_requests(conn, job, -1)
                             .await?;
                     }
@@ -2451,6 +2467,9 @@ fn cancelled_answer(row: &CheckRequestRow, by: &str) -> CheckRequestAnswer {
 }
 
 fn cancelled_reason(row: &CheckRequestRow, by: &str) -> String {
+    if let Some(target) = by.strip_prefix(TARGET_RESOLUTION_CANCEL) {
+        return format!("withdrawn: {target} before this was placed");
+    }
     match (row.state.as_str(), row.executor.as_deref()) {
         ("running" | "granted", Some(machine)) => format!(
             "cancelled by {by} while running on {machine}; incomplete, not a verdict and not reusable"
@@ -2719,6 +2738,267 @@ pub async fn settle_requests_for_resolution(
     Ok(resources)
 }
 
+pub(super) const TARGET_RESOLUTION_CANCEL: &str = "target resolution: ";
+
+fn target_resolution_cancel(
+    key: &str,
+    number: i64,
+    resolution: crate::transitions::Resolution,
+) -> String {
+    format!(
+        "{TARGET_RESOLUTION_CANCEL}{key}/{number} {}",
+        resolution.status()
+    )
+}
+
+pub(crate) async fn mark_resolved_targets(
+    conn: &cairn_db::storage::TrackedConnection,
+    issue_id: &str,
+    resolution: crate::transitions::Resolution,
+) -> cairn_core_base::storage::DbResult<()> {
+    let mut issue = conn
+        .query(
+            "SELECT i.project_id,p.key,i.number,p.default_branch
+           FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.id=?1",
+            cairn_db::turso::params![issue_id],
+        )
+        .await?;
+    let Some(row) = issue.next().await? else {
+        return Ok(());
+    };
+    let (project, key, number, default_branch) =
+        (row.text(0)?, row.text(1)?, row.i64(2)?, row.opt_text(3)?);
+    drop(issue);
+
+    let mut rows = conn
+        .query(
+            format!(
+                "SELECT id,revision_spec,requester_job_id FROM check_requests
+                  WHERE project_id=?1 AND ({TARGET_WITHDRAWAL_ELIGIBLE})
+                    AND (revision_spec IS NOT NULL OR subject_job_id IN (
+                        SELECT j.id FROM jobs j LEFT JOIN executions e ON e.id=j.execution_id
+                         WHERE j.project_id=?1 AND COALESCE(j.issue_id,e.issue_id)=?2))"
+            ),
+            cairn_db::turso::params![project.as_str(), issue_id],
+        )
+        .await?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next().await? {
+        candidates.push((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?));
+    }
+    drop(rows);
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let mut rows = conn
+        .query(
+            "SELECT DISTINCT j.branch FROM jobs j LEFT JOIN executions e ON e.id=j.execution_id
+          WHERE j.project_id=?1 AND COALESCE(j.issue_id,e.issue_id)=?2 AND j.branch IS NOT NULL",
+            cairn_db::turso::params![project.as_str(), issue_id],
+        )
+        .await?;
+    let mut branches = std::collections::HashSet::new();
+    while let Some(row) = rows.next().await? {
+        branches.insert(row.text(0)?);
+    }
+    drop(rows);
+
+    let by = target_resolution_cancel(&key, number, resolution);
+    for (id, revision, requester) in candidates {
+        let targets_issue = revision.as_deref().is_none_or(|revision| {
+            let revision = revision.trim();
+            match cairn_uri::parse_uri(revision) {
+                Some(cairn_uri::CairnResource::Node {
+                    project,
+                    number: target,
+                    ..
+                })
+                | Some(cairn_uri::CairnResource::Task {
+                    project,
+                    number: target,
+                    ..
+                }) => cairn_uri::canonical_project(&project) == key && i64::from(target) == number,
+                Some(_) => false,
+                None => {
+                    revision != "main"
+                        && default_branch.as_deref() != Some(revision)
+                        && !((7..=64).contains(&revision.len())
+                            && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                        && branches.contains(revision)
+                }
+            }
+        });
+        if targets_issue {
+            let marked = cairn_db::storage::check_request_writes::check_request_change_conn(
+                conn,
+                format!(
+                    "UPDATE check_requests SET cancel_requested_by=?2,open_key=NULL,updated_ms=?3
+                          WHERE id=?1 AND ({TARGET_WITHDRAWAL_ELIGIBLE})
+                            AND commit_sha IS NULL AND request_id IS NULL"
+                ),
+                cairn_db::turso::params![id.as_str(), by.as_str(), now_ms()],
+            )
+            .await?;
+            if marked == 0 {
+                mark_submitted_target_candidate(conn, &id, &by).await?;
+            }
+            if let (true, Some(job)) = (marked > 0, requester.as_deref()) {
+                let _ =
+                    cairn_db::stored_status::jobs::add_open_check_requests(conn, job, -1).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn mark_submitted_target_candidate(
+    conn: &cairn_db::storage::TrackedConnection,
+    id: &str,
+    resolution: &str,
+) -> cairn_core_base::storage::DbResult<()> {
+    cairn_db::storage::check_request_writes::check_request_change_conn(
+        conn,
+        "UPDATE check_requests SET target_resolution=?2,open_key='target-resolution:' || id
+           WHERE id=?1 AND open_key IS NOT NULL",
+        (id, resolution),
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn settle_requests_targeting_resolution(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    issue_id: &str,
+    resolution: crate::transitions::Resolution,
+) -> Result<Vec<crate::issues::status::SettlementResource>, String> {
+    use crate::issues::status::{SettlementOutcome, SettlementResource};
+
+    let issue = db
+        .query_opt(
+            "SELECT i.project_id,p.key,i.number
+           FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.id=?1",
+            (issue_id.to_string(),),
+            |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?)),
+        )
+        .await
+        .map_err(|error| format!("read resolved check target: {error}"))?;
+    let Some((project, key, number)) = issue else {
+        return Ok(Vec::new());
+    };
+    let by = target_resolution_cancel(&key, number, resolution);
+    let rows = db
+        .query_all(
+            format!(
+                "SELECT {ROW_COLUMNS} FROM check_requests
+                  WHERE project_id=?1 AND state IN {OPEN_STATES}
+                    AND (cancel_requested_by=?2 OR (target_resolution=?2 AND ({TARGET_WITHDRAWAL_ELIGIBLE})))
+                  ORDER BY accepted_at_ms,id"
+            ),
+            (project.clone(), by.clone()),
+            CheckRequestRow::from_row,
+        )
+        .await
+        .map_err(|error| format!("read check target withdrawals: {error}"))?;
+
+    let mut resources = Vec::new();
+    for row in rows {
+        let uri = row.uri(&key);
+        if row.cancel_requested_by.is_none() {
+            let cause = crate::fleet::resolution_cancel_cause(resolution);
+            let durable_db = orch.db.local.clone();
+            let request_db = request_db(orch, &project).await?;
+            let id = row.id.clone();
+            let intent = by.clone();
+            let requester = row.requester_job_id.clone();
+            let won = orch
+                .fleet
+                .withdraw_queued_check_request(&row.id, cause, true, async move {
+                    if request_has_durable_grant(&durable_db, &id).await? {
+                        return Ok(false);
+                    }
+                    request_db
+                        .write(move |conn| {
+                            let (id, intent, requester) =
+                                (id.clone(), intent.clone(), requester.clone());
+                            Box::pin(async move {
+                                let marked = cairn_db::storage::check_request_writes::check_request_change_conn(
+                                    conn,
+                                    format!(
+                                        "UPDATE check_requests SET cancel_requested_by=?2,open_key=NULL,
+                                           target_resolution=NULL,updated_ms=?3
+                                         WHERE id=?1 AND target_resolution=?2 AND ({TARGET_WITHDRAWAL_ELIGIBLE})"
+                                    ),
+                                    cairn_db::turso::params![id.as_str(), intent.as_str(), now_ms()],
+                                )
+                                .await?;
+                                if let (true, Some(job)) = (marked > 0, requester.as_deref()) {
+                                    let _ = cairn_db::stored_status::jobs::add_open_check_requests(conn, job, -1)
+                                        .await?;
+                                }
+                                Ok(marked > 0)
+                            })
+                        })
+                        .await
+                        .map_err(|error| error.to_string())
+                })
+                .await?;
+            if !won {
+                if request_has_durable_grant(&orch.db.local, &row.id).await? {
+                    continue;
+                }
+                if load_request_by_id(db, &row.id).await?.is_some_and(|row| {
+                    row.executor.is_none()
+                        && matches!(row.state.as_str(), "accepted" | "queued" | "running")
+                }) {
+                    resources.push(SettlementResource {
+                        uri,
+                        outcome: SettlementOutcome::CleanupPending,
+                        diagnostic: Some("Waiting for the check placement decision".into()),
+                    });
+                }
+                continue;
+            }
+        }
+        let answer = cancelled_answer(&row, &by);
+        if let Some(stop) = request_placement_stop(&row.id) {
+            stop.stop_because(crate::fleet::resolution_cancel_cause(resolution));
+        }
+        let (outcome, diagnostic) = if settle_row(orch, db, &row, answer.clone()).await {
+            (SettlementOutcome::Cancelled, answer.evidence())
+        } else if load_request_by_id(db, &row.id)
+            .await?
+            .is_some_and(|row| !row.is_open())
+        {
+            (SettlementOutcome::AlreadySettled, None)
+        } else {
+            (
+                SettlementOutcome::CleanupPending,
+                Some("Check request withdrawal was not recorded".into()),
+            )
+        };
+        resources.push(SettlementResource {
+            uri,
+            outcome,
+            diagnostic,
+        });
+    }
+    Ok(resources)
+}
+
+async fn request_has_durable_grant(db: &LocalDb, id: &str) -> Result<bool, String> {
+    db.query_opt(
+        "SELECT 1 FROM check_lane_adoption_waiters
+          WHERE consumer='requested' AND consumer_ref=?1 LIMIT 1",
+        (id.to_owned(),),
+        |_| Ok(()),
+    )
+    .await
+    .map(|row| row.is_some())
+    .map_err(|error| error.to_string())
+}
+
 #[doc(hidden)]
 pub async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: &str) {
     for db in orch.db.all_dbs().await {
@@ -2898,6 +3178,22 @@ pub async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow)
                 "check request {} has a recorded observation it cannot read back ({error}); re-driving it",
                 row.id
             ),
+        }
+    }
+    if row.executor.is_none() && matches!(row.state.as_str(), "accepted" | "queued" | "running") {
+        let owed = db
+            .query_opt_text(
+                "SELECT target_resolution FROM check_requests WHERE id=?1 AND target_resolution IS NOT NULL",
+                (row.id.clone(),),
+            )
+            .await;
+        if matches!(owed, Ok(Some(_)))
+            && !matches!(
+                request_has_durable_grant(&orch.db.local, &row.id).await,
+                Ok(true)
+            )
+        {
+            return;
         }
     }
     let claim = match &row.request_id {

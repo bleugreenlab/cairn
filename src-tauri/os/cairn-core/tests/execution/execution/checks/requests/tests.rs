@@ -2586,6 +2586,465 @@ async fn resolution_cancels_completed_producers_queued_requests_idempotently() {
     assert_eq!(row(&orch, &unrelated).await, other);
 }
 #[tokio::test]
+async fn resolution_withdraws_only_uncaptured_requests_targeting_the_child() {
+    use cairn_core::transitions::Resolution;
+
+    let Some(jj) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = branch_fixture_with(
+        &jj,
+        |repo| {
+            commit(repo, &[("main-only.rs", "new base\n")], "advance main");
+        },
+        "",
+    )
+    .await;
+    let orch = &fixture.orch;
+    let db = &orch.db.local;
+    db.execute_script(
+        "INSERT INTO threads(id,project_id,name,created_at,updated_at)
+             VALUES('request-thread','p','requester',1,1);
+         INSERT INTO jobs(id,project_id,thread_id,status,created_at,updated_at)
+             VALUES('request-job','p','request-thread','running',1,1);
+         INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+             VALUES('request-run','p','request-job','running',1,1);
+         UPDATE issues SET parent_thread_id='request-thread' WHERE id='i';",
+    )
+    .await
+    .unwrap();
+    let tips = fixture.tips().await;
+    let request = |suite, revision| {
+        let mut request = spec(suite, Some(revision));
+        request.requester_ref = "cairn://p/proj/requester".into();
+        request.requester_job_id = Some("request-job".into());
+        request
+    };
+    let node = request("node-target", NODE_URI);
+    let branch = request("branch-target", AGENT_BRANCH);
+    let mut addressed = request("addressed-target", NODE_URI);
+    addressed.revision = None;
+    let addressed_before = accept(db, &addressed, "addressed-target", &Coordinate::Unresolved)
+        .await
+        .unwrap();
+    let exact = request("exact-target", fixture.agent.as_str());
+    let granted = request("granted-target", NODE_URI);
+    let node_before = accept(db, &node, "node-target", &Coordinate::Unresolved)
+        .await
+        .unwrap();
+    let branch_before = accept(db, &branch, "branch-target", &Coordinate::Unresolved)
+        .await
+        .unwrap();
+    let exact_before = accept(
+        db,
+        &exact,
+        "exact-target",
+        &Coordinate::Commit(fixture.agent.clone()),
+    )
+    .await
+    .unwrap();
+    let granted_before = accept(db, &granted, "granted-target", &Coordinate::Unresolved)
+        .await
+        .unwrap();
+    db.execute(
+        "UPDATE check_requests SET state='granted' WHERE id=?1",
+        (granted_before.id.clone(),),
+    )
+    .await
+    .unwrap();
+    cairn_core::internal::orchestrator::wakes::hand_settle_wake_to(
+        orch,
+        "request-job",
+        &request_uri("proj", node_before.number),
+    )
+    .await
+    .unwrap();
+
+    cairn_core::issues::crud::resolve_recording(
+        db,
+        &*orch.services.clock,
+        "i",
+        Resolution::Merged,
+        None,
+        "test",
+    )
+    .await
+    .unwrap();
+    let open_count = || async {
+        db.query_opt(
+            "SELECT open_check_requests FROM jobs WHERE id=?1",
+            ("request-job",),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(open_count().await, Some(2));
+    let node_after = accept(db, &node, "node-target", &Coordinate::Unresolved)
+        .await
+        .unwrap();
+    assert_ne!(node_after.id, node_before.id);
+
+    for _ in 0..2 {
+        cairn_core::execution::teardown::settle_issue_resources(orch, db, "i", Resolution::Merged)
+            .await;
+    }
+
+    assert_eq!(open_count().await, Some(3));
+    for id in [&node_before.id, &branch_before.id, &addressed_before.id] {
+        let withdrawn = row(orch, id).await;
+        assert_eq!(withdrawn.state, "cancelled");
+        assert!(withdrawn.evidence.unwrap().contains("proj/7 merged"));
+        assert!(withdrawn.request_id.is_none());
+    }
+    assert_eq!(row(orch, &node_after.id).await.state, "accepted");
+    assert_eq!(
+        row(orch, &exact_before.id).await.commit_sha.as_deref(),
+        Some(fixture.agent.as_str())
+    );
+    assert_eq!(row(orch, &exact_before.id).await.state, "accepted");
+    assert_eq!(row(orch, &granted_before.id).await.state, "granted");
+    let notices = settle_notices(orch).await;
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|notice| notice.contains("node-target"))
+            .count(),
+        1
+    );
+    assert!(notices
+        .iter()
+        .any(|notice| notice.contains("node-target") && notice.contains("proj/7 merged")));
+    assert_eq!(fixture.tips().await, tips);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FiledTarget {
+    Node,
+    Branch,
+    ChildChecks,
+    ExactCommit,
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn resolution_withdraws_a_submitted_unclaimed_request_naming_the_child() {
+    submitted_request_across_resolution(FiledTarget::Node, LaneAt::Offered);
+    submitted_request_across_resolution(FiledTarget::Branch, LaneAt::Offered);
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn resolution_withdraws_a_submitted_unclaimed_request_filed_on_the_childs_checks() {
+    submitted_request_across_resolution(FiledTarget::ChildChecks, LaneAt::Offered);
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn resolution_leaves_a_submitted_unclaimed_exact_commit_request_to_its_verdict() {
+    submitted_request_across_resolution(FiledTarget::ExactCommit, LaneAt::Offered);
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn a_claim_that_beats_resolution_keeps_the_childs_request_to_its_verdict() {
+    submitted_request_across_resolution(FiledTarget::Node, LaneAt::Granted);
+    submitted_request_across_resolution(FiledTarget::ChildChecks, LaneAt::Granted);
+}
+
+fn submitted_request_across_resolution(target: FiledTarget, at: LaneAt) {
+    use cairn_common::executor_protocol::ExecutorMessage;
+    use cairn_core::transitions::Resolution;
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    cairn_core::stack_headroom::within_budget(
+        "resolve the target of a submitted check request",
+        move || async move {
+            let case = format!("{target:?} {at:?}");
+            let os = std::env::consts::OS;
+            let other = if os == "linux" { "macos" } else { "linux" };
+            let fixture = branch_fixture_from(
+                &bin,
+                |repo| declare_suites(repo, os, other),
+                |repo| {
+                    commit(repo, &[("base.rs", "base\n")], "advance main");
+                },
+                "INSERT INTO threads(id,project_id,name,created_at,updated_at)
+                   VALUES('request-thread','p','requester',1,1);
+                 INSERT INTO jobs(id,project_id,thread_id,status,created_at,updated_at)
+                   VALUES('request-job','p','request-thread','running',1,1);
+                 INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+                   VALUES('request-run','p','request-job','running',1,1);
+                 UPDATE issues SET parent_thread_id='request-thread' WHERE id='i';",
+            )
+            .await;
+            let orch = &fixture.orch;
+            let db = &orch.db.local;
+            let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+            let generation = orch.fleet.attach_announced_executor(sender);
+            let open_count = || async {
+                db.query_one(
+                    "SELECT open_check_requests FROM jobs WHERE id='request-job'",
+                    (),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap()
+            };
+            macro_rules! offered {
+                ($id:expr) => {
+                    match tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                        loop {
+                            if let ExecutorMessage::Offer { entry_id, .. } =
+                                machine.recv().await.unwrap()
+                            {
+                                break entry_id;
+                            }
+                        }
+                    })
+                    .await
+                    {
+                        Ok(entry_id) => entry_id,
+                        Err(_) => panic!(
+                            "{case}: the request was never offered: {:?}",
+                            row(orch, $id).await
+                        ),
+                    }
+                };
+            }
+            macro_rules! queued {
+                ($id:expr) => {
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        loop {
+                            let current = row(orch, $id).await;
+                            assert!(current.is_open(), "{case}: {current:?}");
+                            if current.state == "queued" && current.request_id.is_some() {
+                                break current;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("the submitted request records its lane")
+                };
+            }
+            macro_rules! claim {
+                ($entry_id:expr) => {
+                    orch.fleet.handle_executor_message(
+                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                        generation,
+                        ExecutorMessage::Claim {
+                            entry_id: $entry_id.clone(),
+                        },
+                    )
+                };
+            }
+            macro_rules! granted {
+                () => {
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        loop {
+                            if let ExecutorMessage::Granted {
+                                request,
+                                batch: Some(batch),
+                                ..
+                            } = machine.recv().await.unwrap()
+                            {
+                                break (request, batch);
+                            }
+                        }
+                    })
+                    .await
+                    .expect("the claimed lane is granted")
+                };
+            }
+
+            let filing = || {
+                let revision = match target {
+                    FiledTarget::Node => Some(NODE_URI),
+                    FiledTarget::Branch => Some(AGENT_BRANCH),
+                    FiledTarget::ChildChecks => None,
+                    FiledTarget::ExactCommit => Some(fixture.agent.as_str()),
+                };
+                let mut filing = spec("unit", revision);
+                filing.requester_ref = "cairn://p/proj/requester".into();
+                filing.requester_job_id = Some("request-job".into());
+                filing
+            };
+            let filed = file_check_request(orch, filing()).await.unwrap();
+            let entry_id = offered!(&filed.id);
+            let submitted = queued!(&filed.id);
+            assert!(submitted.commit_sha.is_some(), "{case}: captured");
+            assert_eq!(submitted.executor, None, "{case}: unplaced");
+            assert_eq!(open_count().await, 1, "{case}");
+
+            let mut lane = None;
+            if at == LaneAt::Granted {
+                claim!(entry_id);
+                lane = Some(granted!());
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while row(orch, &filed.id).await.state == "queued" {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the grant reaches the request's row");
+                // WHY: Progress is written behind the grant, so resolution can read a claimed lane as queued.
+                db.execute(
+                    "UPDATE check_requests SET state='queued',executor=NULL WHERE id=?1",
+                    (filed.id.clone(),),
+                )
+                .await
+                .unwrap();
+            }
+            if target == FiledTarget::Branch {
+                // WHY: Check progress reports `running` before any machine takes the lane.
+                db.execute(
+                    "UPDATE check_requests SET state='running',executor=NULL WHERE id=?1",
+                    (filed.id.clone(),),
+                )
+                .await
+                .unwrap();
+            }
+            let tips = fixture.tips().await;
+
+            cairn_core::issues::crud::resolve_recording(
+                db,
+                &*orch.services.clock,
+                "i",
+                Resolution::Merged,
+                None,
+                "test",
+            )
+            .await
+            .unwrap();
+            for _ in 0..2 {
+                cairn_core::execution::teardown::settle_issue_resources(
+                    orch,
+                    db,
+                    "i",
+                    Resolution::Merged,
+                )
+                .await;
+            }
+
+            if target != FiledTarget::ExactCommit && at == LaneAt::Offered {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while row(orch, &filed.id).await.is_open() || driving(&filed.id) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the unclaimed request was not withdrawn"));
+                let withdrawn = row(orch, &filed.id).await;
+                assert_eq!(withdrawn.state, "cancelled", "{case}");
+                assert!(withdrawn.observation_id.is_none(), "{case}");
+                let evidence = withdrawn.evidence.unwrap();
+                assert!(evidence.contains("proj/7 merged"), "{case}: {evidence}");
+                assert_eq!(open_count().await, 0, "{case}");
+
+                claim!(entry_id);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        match machine.recv().await.unwrap() {
+                            ExecutorMessage::Lost { entry_id: lost } if lost == entry_id => break,
+                            ExecutorMessage::Granted { .. } => {
+                                panic!("{case}: the withdrawn offer was granted")
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("the stale claim is rejected");
+
+                let refiled = file_check_request(orch, filing()).await.unwrap();
+                assert!(!refiled.joined, "{case}");
+                offered!(&refiled.id);
+                queued!(&refiled.id);
+                cairn_core::execution::teardown::settle_issue_resources(
+                    orch,
+                    db,
+                    "i",
+                    Resolution::Merged,
+                )
+                .await;
+                let kept = row(orch, &refiled.id).await;
+                assert!(kept.is_open(), "{case}: {:?}", kept.evidence);
+                assert_eq!(kept.cancel_requested_by, None, "{case}");
+                assert_eq!(open_count().await, 1, "{case}");
+                forget_driver_for_test(&refiled.id);
+            } else {
+                while let Ok(Some(frame)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), machine.recv())
+                        .await
+                {
+                    assert!(
+                        !matches!(
+                            frame,
+                            ExecutorMessage::Cancel { .. } | ExecutorMessage::Lost { .. }
+                        ),
+                        "{case}: resolution took the lane back"
+                    );
+                }
+                let kept = row(orch, &filed.id).await;
+                assert!(kept.is_open(), "{case}: {:?}", kept.evidence);
+                assert_eq!(kept.cancel_requested_by, None, "{case}");
+                assert_eq!(open_count().await, 1, "{case}");
+                assert!(settle_notices(orch).await.is_empty(), "{case}");
+
+                let (request, batch) = match lane {
+                    Some(lane) => lane,
+                    None => {
+                        claim!(entry_id);
+                        granted!()
+                    }
+                };
+                orch.fleet.handle_executor_message(
+                    cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                    generation,
+                    ExecutorMessage::Result {
+                        request_id: request.request_id.clone(),
+                        attempt_id: request.attempt_id.clone(),
+                        outcome: passed_batch(&request, &batch.items[0].header, generation),
+                    },
+                );
+                tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    while driving(&filed.id) {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("the request's driver returns");
+                let recorded = row(orch, &filed.id).await;
+                assert_eq!(
+                    recorded.state, "recorded",
+                    "{case}: {:?}",
+                    recorded.evidence
+                );
+                assert!(recorded.observation_id.is_some(), "{case}");
+                assert_eq!(open_count().await, 0, "{case}");
+            }
+
+            let notices = settle_notices(orch).await;
+            assert_eq!(notices.len(), 1, "{case}: {notices:?}");
+            assert!(notices[0].contains(&filed.uri), "{case}: {}", notices[0]);
+            assert_eq!(
+                notices[0].contains("proj/7 merged"),
+                target != FiledTarget::ExactCommit && at == LaneAt::Offered,
+                "{case}: {}",
+                notices[0]
+            );
+            assert_eq!(
+                fixture.tips().await,
+                tips,
+                "{case}: the branches stayed put"
+            );
+        },
+    );
+}
+
+#[tokio::test]
 async fn resolution_cancels_a_request_without_waiting_for_its_driver() {
     use cairn_core::issues::status::SettlementOutcome;
     use cairn_core::transitions::Resolution;

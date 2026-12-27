@@ -949,6 +949,10 @@ pub async fn resolve_recording(
                 },
             )
             .await?;
+            if resolved > 0 {
+                crate::execution::checks::requests::mark_resolved_targets(conn, &id, resolution)
+                    .await?;
+            }
             crate::execution::resolution_cleanups::record_issue(conn, &id, resolution).await?;
             if let Some(project_id) = project_id.as_deref() {
                 crate::authorization::buckets::lapse_for_resolved_issue_conn(

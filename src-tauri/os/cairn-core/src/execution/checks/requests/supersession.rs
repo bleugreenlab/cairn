@@ -160,10 +160,14 @@ async fn reconcile_inner(
             (row.id.clone(), successor.id.clone(), reason.clone());
         let won = orch
             .fleet
-            .withdraw_queued_check_request(&row.id, async move {
-                persist_db
-                    .execute(
-                        "UPDATE check_requests SET queued_replacement_reason=?3,updated_ms=?4,
+            .withdraw_queued_check_request(
+                &row.id,
+                super::CancelCause::Superseded,
+                false,
+                async move {
+                    persist_db
+                        .execute(
+                            "UPDATE check_requests SET queued_replacement_reason=?3,updated_ms=?4,
                             filing_sha=COALESCE(filing_sha,?5)
                   WHERE id=?1 AND replacement_candidate_for=?2
                     AND state IN ('accepted','queued') AND queued_replacement_reason IS NULL
@@ -171,18 +175,19 @@ async fn reconcile_inner(
                     AND EXISTS (SELECT 1 FROM check_requests successor
                         WHERE successor.id=?2 AND successor.open_key IS NOT NULL
                           AND successor.cancel_requested_by IS NULL)",
-                        cairn_db::turso::params![
-                            old_id,
-                            successor_id,
-                            durable_reason,
-                            now_ms(),
-                            durable_filing_sha,
-                        ],
-                    )
-                    .await
-                    .map(|count| count > 0)
-                    .map_err(|error| error.to_string())
-            })
+                            cairn_db::turso::params![
+                                old_id,
+                                successor_id,
+                                durable_reason,
+                                now_ms(),
+                                durable_filing_sha,
+                            ],
+                        )
+                        .await
+                        .map(|count| count > 0)
+                        .map_err(|error| error.to_string())
+                },
+            )
             .await;
         match won {
             Ok(true) => {

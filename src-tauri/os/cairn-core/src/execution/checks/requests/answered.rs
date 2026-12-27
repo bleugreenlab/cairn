@@ -620,6 +620,8 @@ async fn settle_from_record(
         .fleet
         .withdraw_queued_check_request(
             &row.id,
+            super::CancelCause::Superseded,
+            false,
             attach(db.clone(), row.id.clone(), observation_id.to_string()),
         )
         .await;

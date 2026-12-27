@@ -394,6 +394,35 @@ impl DispatchFleetInternal for Fleet {
         }
         let (adoption_gate, joining_metadata) = self.check_adoption_template_and_gate(&leader);
         let adoption_admission = adoption_gate.lock().await;
+        if let Some(source) = joining_metadata
+            .as_ref()
+            .filter(|claim| claim.consumer == "requested")
+        {
+            let handle = source.consumer_ref.clone();
+            let unplaceable = off_frame(|| async {
+                let db = orch.owning_project_db(&request.project_id).await?;
+                db.query_opt(
+                    "SELECT 1 FROM check_requests WHERE id=?1 AND cadence='requested'
+                       AND (cancel_requested_by IS NOT NULL OR state NOT IN ('accepted','queued','granted','running'))",
+                    (handle,),
+                    |_| Ok(()),
+                )
+                .await
+                .map(|row| row.is_some())
+                .map_err(|error| error.to_string())
+            })
+            .await;
+            match unplaceable {
+                Ok(false) => {}
+                outcome => {
+                    self.select_check_adoption_template(&leader, None);
+                    return Err(match outcome {
+                        Err(error) => CoalescedWaitError::refused(executor_unavailable(error)),
+                        Ok(_) => CoalescedWaitError::Cancelled(CancelCause::Unrecorded),
+                    });
+                }
+            }
+        }
         let wait_horizon_unix_ms = request.wait_horizon_unix_ms;
         let mut manual_publications = Vec::new();
         let mut keys = Vec::new();

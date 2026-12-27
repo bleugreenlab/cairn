@@ -329,10 +329,15 @@ async fn settle_job_resources(
     match timed(
         &mut steps,
         "check requests",
-        settlement_step(issue_id, "check requests", || {
-            crate::execution::checks::requests::settle_requests_for_resolution(
-                orch, db, job_ids, resolution,
-            )
+        settlement_step(issue_id, "check requests", || async {
+            use crate::execution::checks::requests;
+            let mut checks =
+                requests::settle_requests_for_resolution(orch, db, job_ids, resolution).await?;
+            checks.extend(
+                requests::settle_requests_targeting_resolution(orch, db, issue_id, resolution)
+                    .await?,
+            );
+            Ok::<_, String>(checks)
         }),
     )
     .await

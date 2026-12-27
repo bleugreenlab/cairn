@@ -6057,13 +6057,17 @@ impl<H: Send + 'static> FleetRuntime<H> {
     pub async fn withdraw_queued_check_request(
         self: &Arc<Self>,
         row_id: &str,
+        cause: CancelCause,
+        allow_unsubmitted: bool,
         persist: impl std::future::Future<Output = Result<bool, String>> + Send + 'static,
     ) -> Result<bool, String> {
         let fleet = self.clone();
         let row_id = row_id.to_string();
         let (send, receive) = oneshot::channel();
         self.spawn_placement_task(async move {
-            let result = fleet.withdraw_queued_check_consumer(row_id, persist).await;
+            let result = fleet
+                .withdraw_queued_check_consumer(row_id, cause, allow_unsubmitted, persist)
+                .await;
             let _ = send.send(result);
         });
         receive
@@ -6074,12 +6078,17 @@ impl<H: Send + 'static> FleetRuntime<H> {
     async fn withdraw_queued_check_consumer(
         self: &Arc<Self>,
         row_id: String,
+        cause: CancelCause,
+        allow_unsubmitted: bool,
         persist: impl std::future::Future<Output = Result<bool, String>> + Send,
     ) -> Result<bool, String> {
         let gate = self.check_adoption_mutation();
         let _adoption = gate.lock().await;
+        let subscribers = self.requested_subscribers(&row_id);
+        if allow_unsubmitted && subscribers.is_empty() {
+            return persist.await;
+        }
         let (subscriber, leader, reservation) = {
-            let subscribers = self.requested_subscribers(&row_id);
             let registry = self.in_flight.lock().unwrap();
             let mut candidates = subscribers.iter().filter_map(|subscriber| {
                 let key = registry.subscriber_keys.get(subscriber)?;
@@ -6107,9 +6116,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             return Ok(false);
         }
         self.retire_queued_adoption_consumer(&subscriber);
-        let retired = match self
-            .detach_coalesced_subscriber(&subscriber, Some(CancelCause::Superseded))
-        {
+        let retired = match self.detach_coalesced_subscriber(&subscriber, Some(cause)) {
             crate::coalescing::Detachment::Retired { .. } => true,
             crate::coalescing::Detachment::Released { .. } => false,
             crate::coalescing::Detachment::Unknown => !self
@@ -6123,7 +6130,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
         if retired {
             self.queue.withdraw(
                 &leader,
-                "withdrawn: superseded before any machine claimed it".into(),
+                "withdrawn before any machine claimed it".into(),
                 unix_time_ms(),
             );
         }

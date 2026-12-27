@@ -1272,7 +1272,7 @@ pub async fn capture_revision(
     purpose: CapturePurpose,
 ) -> Result<CapturedRevision, RevisionCaptureError> {
     use crate::orchestrator::base_advance::preparation::{
-        prepare_branch, prepare_for_check_request, PreparationRequest,
+        prepare_branch, prepare_for_check_request, PreparationRefusal, PreparationRequest,
     };
     if let Some(diagnostic) = orch
         .startup_readiness
@@ -1326,6 +1326,7 @@ pub async fn capture_revision(
             prepared: None,
         });
     };
+    let branch = branch.clone();
     let (project_id, owner) = (revision.project_id.clone(), owner_job_id.clone());
     let check_request = matches!(purpose, CapturePurpose::CheckRequest { .. });
     let request = match purpose {
@@ -1348,47 +1349,73 @@ pub async fn capture_revision(
         },
         CapturePurpose::Run => PreparationRequest::for_run(project_id, branch.clone(), owner),
     };
-    let preparation = if check_request {
-        off_frame(|| prepare_for_check_request(orch, request)).await
-    } else {
-        off_frame(|| prepare_branch(orch, request)).await
-    };
-    let prepared = preparation.map_err(|refusal| RevisionCaptureError::Preparation {
-        branch: branch.clone(),
-        refusal: Box::new(refusal),
-    })?;
-    use crate::orchestrator::base_advance::preparation::PreparedExport;
-    let mut warnings = prepared.warnings.clone();
-    if let PreparedExport::Failed { error, recorded } = &prepared.export {
-        warnings.push(match recorded {
-            Some(intent) => format!(
-                "the prepared head is installed but its Git export failed ({error}); the next \
-                 preparation of this branch recovers it from record {intent}"
-            ),
-            None => format!(
-                "the prepared head is installed but its Git export failed ({error}) and no \
-                 recovery record could be kept"
-            ),
-        });
-    }
-    let captured = PreparedCapture {
-        branch: branch.clone(),
-        head_before: prepared.head_before.clone(),
-        head_after: prepared.head_after.clone(),
-        base_branch: prepared.base_branch().to_string(),
-        base_commit: prepared.base_commit.clone(),
-        git_tree: prepared.tree.clone(),
-        advanced: prepared.advanced,
-        attempts: prepared.attempts,
-        warnings,
-        declined_carry: prepared.declined_carry.clone(),
-    };
-    Ok(CapturedRevision {
-        revision,
-        store: prepared.store.clone(),
-        commit_id: captured.head_after.clone(),
-        prepared: Some(captured),
+    off_frame(|| async move {
+        let preparation = if check_request {
+            off_frame(|| prepare_for_check_request(orch, request)).await
+        } else {
+            off_frame(|| prepare_branch(orch, request)).await
+        };
+        let prepared = match preparation {
+            Ok(prepared) => prepared,
+            Err(
+                PreparationRefusal::RetiredCheckTarget(_) | PreparationRefusal::Unmanaged { .. },
+            ) if check_request => {
+                let commit_id = off_frame(|| cairn_vcs::resolve_coordinate(&store, &branch))
+                    .await
+                    .map_err(|error| {
+                        RevisionCaptureError::Resolution(map_coordinate_error(
+                            error,
+                            &revision.requested,
+                        ))
+                    })?;
+                return Ok(CapturedRevision {
+                    revision,
+                    store,
+                    commit_id,
+                    prepared: None,
+                });
+            }
+            Err(refusal) => {
+                return Err(RevisionCaptureError::Preparation {
+                    branch,
+                    refusal: Box::new(refusal),
+                });
+            }
+        };
+        use crate::orchestrator::base_advance::preparation::PreparedExport;
+        let mut warnings = prepared.warnings.clone();
+        if let PreparedExport::Failed { error, recorded } = &prepared.export {
+            warnings.push(match recorded {
+                Some(intent) => format!(
+                    "the prepared head is installed but its Git export failed ({error}); the next \
+                     preparation of this branch recovers it from record {intent}"
+                ),
+                None => format!(
+                    "the prepared head is installed but its Git export failed ({error}) and no \
+                     recovery record could be kept"
+                ),
+            });
+        }
+        let captured = PreparedCapture {
+            branch,
+            head_before: prepared.head_before.clone(),
+            head_after: prepared.head_after.clone(),
+            base_branch: prepared.base_branch().to_string(),
+            base_commit: prepared.base_commit.clone(),
+            git_tree: prepared.tree.clone(),
+            advanced: prepared.advanced,
+            attempts: prepared.attempts,
+            warnings,
+            declined_carry: prepared.declined_carry.clone(),
+        };
+        Ok(CapturedRevision {
+            revision,
+            store: prepared.store.clone(),
+            commit_id: captured.head_after.clone(),
+            prepared: Some(captured),
+        })
     })
+    .await
 }
 
 pub(crate) fn run_revision_store(orch: &Orchestrator, project_path: &Path) -> PathBuf {

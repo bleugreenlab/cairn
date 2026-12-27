@@ -566,6 +566,7 @@ pub enum PreparationRefusal {
         what: String,
     },
     AlreadyPublished,
+    RetiredCheckTarget(Box<crate::runs::branch::BranchRetired>),
     AmbiguousOwnership {
         branch: String,
         commit: String,
@@ -598,6 +599,7 @@ impl PreparationRefusal {
             Self::RetriesExhausted { .. } => "retries exhausted",
             Self::Moved { .. } => "moved",
             Self::AlreadyPublished => "already published",
+            Self::RetiredCheckTarget(_) => "retired check target",
             Self::AmbiguousOwnership { .. } => "ambiguous ownership",
             Self::Fenced { .. } => "fenced",
             Self::Repository(_) => "repository error",
@@ -672,6 +674,12 @@ impl std::fmt::Display for PreparationRefusal {
                 write!(f, "the branch must be reserved before it is prepared")
             }
             Self::AlreadyPublished => write!(f, "this write was already published"),
+            Self::RetiredCheckTarget(target) => write!(
+                f,
+                "branch `{}` is retired ({}); check preparation left its head unchanged",
+                target.branch,
+                target.cause.as_str()
+            ),
             Self::Cooldown {
                 fingerprint,
                 retry_at,
@@ -2479,6 +2487,7 @@ impl Context<'_> {
 
         *self.pinned.lock().unwrap() = request.exact_destination.clone();
         let guard = self.lock("snapshot").await?;
+        off_frame(|| self.refuse_retired_check_target(&guard)).await?;
         self.refuse_published(&guard).await?;
         let merge_mode = crate::orchestrator::catch_up::mode_for(
             self.db,
@@ -3314,6 +3323,7 @@ impl Context<'_> {
         let install_started = std::time::Instant::now();
         self.ensure_reserved().await?;
         let guard = self.lock("install").await?;
+        off_frame(|| self.refuse_retired_check_target(&guard)).await?;
         self.refuse_published(&guard).await?;
         let current = self.relationship().await?;
         if !current.same_base(&relationship) {
@@ -4248,6 +4258,37 @@ impl Context<'_> {
                         .map(|status| status.describe_holder()),
                 })
             })
+    }
+
+    async fn refuse_retired_check_target(
+        &self,
+        guard: &JjStoreGuard,
+    ) -> Result<(), PreparationRefusal> {
+        use crate::runs::branch::{publication_authority_in, PublicationAuthority};
+
+        if self.request.purpose != PreparationPurpose::Check {
+            return Ok(());
+        }
+        // WHY: Resolution revokes publication under this writer lock, including while
+        // preparation is computing outside the lock.
+        debug_assert!(guard.covers(&self.store));
+        let branch = &self.request.branch;
+        let owner = match &self.request.owner_job_id {
+            Some(owner) => owner.clone(),
+            None => live_branch_owner(self.db, &self.request.project_id, branch)
+                .await
+                .map_err(PreparationRefusal::Repository)?
+                .ok_or_else(|| PreparationRefusal::Unmanaged {
+                    branch: branch.clone(),
+                })?,
+        };
+        match publication_authority_in(self.db, &owner, None, Some(branch)).await {
+            PublicationAuthority::Authorized => Ok(()),
+            PublicationAuthority::Retired(target) => {
+                Err(PreparationRefusal::RetiredCheckTarget(Box::new(target)))
+            }
+            PublicationAuthority::Unknown(error) => Err(PreparationRefusal::Repository(error)),
+        }
     }
 
     async fn relationship(&self) -> Result<BaseRelationship, PreparationRefusal> {
