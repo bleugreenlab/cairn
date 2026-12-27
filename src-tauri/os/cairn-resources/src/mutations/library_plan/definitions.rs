@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cairn_config::library::{LibraryKind, Origin};
+use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use cairn_core::agents::{agent_to_markdown, AgentExportData};
 use cairn_core::config::agents::FileAgent;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
@@ -18,6 +18,8 @@ pub(super) fn plan(
     id: Option<&str>,
     payload: &Value,
     files: &BTreeMap<String, String>,
+    layer: &Origin,
+    beneath: Option<&LibraryRoots>,
 ) -> Result<Vec<ChangeItem>, String> {
     if !matches!(
         mode,
@@ -92,7 +94,7 @@ pub(super) fn plan(
                 .next()
                 .and_then(|file| file.strip_suffix(".md"))
                 .unwrap_or(&id);
-            agent(canonical_id, source, payload)?
+            agent(canonical_id, source, payload, layer, beneath)?
         }
         LibraryKind::Addon => {
             let content = crate::mutations::addons::content(payload)?;
@@ -243,7 +245,13 @@ pub(super) fn existing_path(
     }
 }
 
-fn agent(id: &str, source: Option<&str>, payload: &Value) -> Result<String, String> {
+fn agent(
+    id: &str,
+    source: Option<&str>,
+    payload: &Value,
+    layer: &Origin,
+    beneath: Option<&LibraryRoots>,
+) -> Result<String, String> {
     use cairn_config::agent_markdown::parse_agent_markdown_in;
     let mut agent = if let Some(source) = source {
         let parsed = parse_agent_markdown_in(source, Some(id), &Origin::Workspace)?;
@@ -288,11 +296,15 @@ fn agent(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
     if let Some(name) = payload_trimmed_non_empty_str(payload, "name", &[]) {
         agent.name = name.to_string();
     }
-    let stored_fence = agent.fence.unwrap_or_default();
+    let replaced = source.map(|_| agent.fence.unwrap_or_default());
     super::super::agents::apply_fields(&mut agent, payload)?;
-    if agent.fence.unwrap_or_default().widens(stored_fence) {
-        return Err(cairn_core::models::Fence::WIDENING_REFUSAL.into());
-    }
+    cairn_core::config::agents::refuse_saving_a_wider_fence(
+        beneath,
+        layer,
+        id,
+        replaced,
+        agent.fence,
+    )?;
     let markdown = agent_to_markdown(AgentExportData {
         id: &agent.id,
         name: &agent.name,
@@ -511,6 +523,8 @@ mod tests {
             Some("build"),
             &Value::Null,
             &files,
+            &Origin::Workspace,
+            None,
         )
         .unwrap();
         assert_eq!(changes[0].target, "file:.cairn/recipes/Build.yaml");
@@ -522,6 +536,8 @@ mod tests {
             Some("build"),
             &Value::Null,
             &ambiguous,
+            &Origin::Workspace,
+            None,
         )
         .is_err());
     }
@@ -546,6 +562,8 @@ mod tests {
             Some("rust-dev"),
             &Value::Null,
             &files,
+            &Origin::Workspace,
+            None,
         )
         .unwrap();
         assert_eq!(changes.len(), 3);
@@ -565,6 +583,8 @@ mod tests {
             Some("custom"),
             &json!({"name": "Renamed", "prompt": "New prompt"}),
             &files,
+            &Origin::Workspace,
+            None,
         )
         .unwrap();
         assert_eq!(changes[0].target, "file:.cairn/agents/custom.md");
@@ -600,6 +620,8 @@ mod legacy_tests {
             Some("example"),
             &json!({"prompt":"New prompt"}),
             &files,
+            &Origin::Workspace,
+            None,
         )
         .unwrap();
         assert_eq!(changes[0].target, "file:.cairn/skills/example/SKILL.md");

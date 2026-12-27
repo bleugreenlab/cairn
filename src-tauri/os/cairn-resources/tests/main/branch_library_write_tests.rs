@@ -195,6 +195,185 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
     assert_main_untouched();
 }
 
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn workspace_held_agent_writes_cannot_widen_the_fence_they_cover() {
+    use cairn_common::identity::PrincipalRef;
+    use cairn_config::library::{test_support, LibraryKind};
+    use cairn_core::config::operator_save;
+    use cairn_core::models::{CreateAgentConfig, Fence};
+    use cairn_core_base::project_config_store::ProjectConfigStore;
+
+    let repo = ChangeTestRepo::try_new()
+        .await
+        .expect("the integration lane provisions jj");
+    let db = &repo.orch.db.local;
+    let project_id = db
+        .query_opt_text("SELECT id FROM projects WHERE UPPER(key) = 'CHG'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    let operator = PrincipalRef::Machine {
+        device_id: "agent-fence-fixture".into(),
+    };
+    let store = ProjectConfigStore::initialize(repo.config.path(), &project_id, &operator).unwrap();
+    db.execute(
+        "UPDATE projects SET config_source = 'workspace' WHERE id = ?1",
+        (project_id.clone(),),
+    )
+    .await
+    .unwrap();
+    let sha = || store.snapshot().unwrap().sha().to_string();
+    let stored = |path: &str| {
+        let bytes = store.snapshot().unwrap().file(path).unwrap();
+        bytes.map(|bytes| String::from_utf8(bytes).unwrap())
+    };
+    let create = |name: &str, fence: Option<&str>| {
+        let mut payload = json!({"name": name, "description": "Fixture", "prompt": "Fixture"});
+        if let Some(fence) = fence {
+            payload["fence"] = json!(fence);
+        }
+        json!({"changes":[{"target":"cairn://p/chg/agents","mode":"create","payload":payload}]})
+    };
+    let edit = |id: &str, payload: serde_json::Value| {
+        json!({"changes":[{
+            "target":format!("cairn://p/chg/agents/{id}"),"mode":"patch","payload":payload
+        }]})
+    };
+
+    let pack = test_support::pack_root(repo.config.path(), "fence-test");
+    test_support::install_pack_lock(repo.config.path(), "fence-test", &[]);
+    let states =
+        |fence: &str| format!("---\nname: Beneath\ndescription: d\nfence: {fence}\n---\n\np");
+    let deny = states("deny");
+    let retired_deny =
+        "---\nname: Old\ndescription: d\ntier: lg\nfence: deny\n---\n\np".to_string();
+    let unreadable = "---\nname: [Old\nfence: deny\n---\n\np".to_string();
+    let mut wrong = Vec::new();
+    for (layer, root) in [("workspace", repo.config.path()), ("pack", pack.as_path())] {
+        for (case, beneath, fence, allowed) in [
+            ("ask over deny", Some(&deny), Some("ask"), false),
+            ("unstated over deny", Some(&deny), None, false),
+            ("allow over deny", Some(&deny), Some("allow"), false),
+            (
+                "ask over retired deny",
+                Some(&retired_deny),
+                Some("ask"),
+                false,
+            ),
+            ("ask over unreadable", Some(&unreadable), Some("ask"), false),
+            ("unstated over unreadable", Some(&unreadable), None, false),
+            ("allow over ask", Some(&states("ask")), Some("allow"), false),
+            ("allow over nothing", None, Some("allow"), false),
+            ("deny over deny", Some(&deny), Some("deny"), true),
+            (
+                "deny over unreadable",
+                Some(&unreadable),
+                Some("deny"),
+                true,
+            ),
+            ("ask over ask", Some(&states("ask")), Some("ask"), true),
+            (
+                "allow over allow",
+                Some(&states("allow")),
+                Some("allow"),
+                true,
+            ),
+            ("unstated over nothing", None, None, true),
+        ] {
+            let name = format!("{layer} {case}");
+            let id = name.replace(' ', "-");
+            if let Some(beneath) = beneath {
+                test_support::write_item(root, LibraryKind::Agent, &id, beneath);
+            }
+            let before = sha();
+            let report = repo.change_raw(create(&name, fence)).await;
+            let created = stored(&format!("agents/{id}.md")).is_some();
+            let refused = report.contains(Fence::WIDENING_REFUSAL) && sha() == before;
+            if created != allowed || refused == allowed {
+                wrong.push(format!("{name}: {report}"));
+            }
+        }
+    }
+
+    let operator_create = |id: &str, fence: Fence| {
+        repo.orch.create_agent_config(
+            CreateAgentConfig {
+                id: id.into(),
+                read_only: false,
+                name: id.into(),
+                description: "Fixture".into(),
+                prompt: "Fixture".into(),
+                models: Vec::new(),
+                workspace_id: None,
+                project_id: Some(project_id.clone()),
+                skills: None,
+                fence: Some(fence),
+                sandbox: None,
+                on_escape: None,
+                icon: None,
+            },
+            Some(&operator),
+        )
+    };
+    operator_create("Audit", Fence::Deny).unwrap();
+    let before = sha();
+    let beside = repo.change_raw(create("audit", Some("ask"))).await;
+    if sha() != before || !beside.contains("case-aliasing") {
+        wrong.push(format!("audit beside Audit: {beside}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let widened = repo
+        .change_raw(edit("Audit", json!({"fence": "ask"})))
+        .await;
+    assert!(widened.contains(Fence::WIDENING_REFUSAL), "{widened}");
+    assert_eq!(sha(), before);
+
+    test_support::write_item(repo.config.path(), LibraryKind::Agent, "Cased", &deny);
+    test_support::write_item(&pack, LibraryKind::Agent, "cased", &states("ask"));
+    let before = sha();
+    let widened = repo
+        .change_raw(edit("cased", json!({"fence": "ask"})))
+        .await;
+    assert!(widened.contains(Fence::WIDENING_REFUSAL), "{widened}");
+    assert_eq!(sha(), before);
+    let inherited = repo
+        .change_report(edit("cased", json!({"description": "Edited"})))
+        .await;
+    assert_successful_change(&inherited, 1);
+    let inherited = stored("agents/cased.md").unwrap();
+    assert!(inherited.contains("fence: deny"), "{inherited}");
+
+    let first = repo.change_report(create("Kept Ask", Some("ask"))).await;
+    assert_successful_change(&first, 1);
+    test_support::write_item(repo.config.path(), LibraryKind::Agent, "kept-ask", &deny);
+    let unrelated = repo
+        .change_report(edit("kept-ask", json!({"description": "Edited"})))
+        .await;
+    assert_successful_change(&unrelated, 1);
+    assert!(stored("agents/kept-ask.md").unwrap().contains("Edited"));
+    let before = sha();
+    let widened = repo
+        .change_raw(edit("kept-ask", json!({"fence": "allow"})))
+        .await;
+    assert!(widened.contains(Fence::WIDENING_REFUSAL), "{widened}");
+    assert_eq!(sha(), before);
+
+    test_support::write_item(repo.config.path(), LibraryKind::Agent, "verified", &deny);
+    let unverified = operator_create("verified", Fence::Ask).unwrap_err();
+    assert!(Fence::is_widening_refusal(&unverified), "{unverified}");
+    let (_, observed) =
+        operator_save::inspect_agent_fence(async { operator_create("verified", Fence::Ask) }).await;
+    let widening = observed.unwrap().unwrap();
+    operator_save::with_verified_agent_fence(widening, async {
+        operator_create("verified", Fence::Ask)
+    })
+    .await
+    .unwrap();
+    assert!(stored("agents/verified.md").is_some());
+}
+
 async fn exercise_skill_bytes(repo: &ChangeTestRepo) {
     let prompts = [
         ("exact-tail", "No trailing newline"),

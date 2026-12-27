@@ -3894,6 +3894,49 @@ async fn agent_resource_create_cannot_shadow_a_narrower_fence() {
     let error = apply_as_run(&orch, &item, &run_id).await.unwrap_err();
     assert!(error.error.contains("in Settings"), "{error:?}");
     assert!(!orch.config_dir.join("agents/fence-fixture.md").exists());
+
+    let path = write_agent_layers(&orch, PACK_AGENT, UNREADABLE_FENCE_AGENT);
+    std::fs::remove_file(&path).unwrap();
+    let create = |fence: Option<&str>| {
+        let mut payload = serde_json::json!({
+            "name": "Fence Fixture", "description": "Fixture", "prompt": "Fixture"
+        });
+        if let Some(fence) = fence {
+            payload["fence"] = serde_json::json!(fence);
+        }
+        change_item("cairn://agents", ChangeMode::Create, Some(payload))
+    };
+    for fence in [Some("ask"), None] {
+        let error = apply_as_run(&orch, &create(fence), &run_id)
+            .await
+            .unwrap_err();
+        assert!(error.error.contains("in Settings"), "{error:?}");
+        assert!(error.error.contains("can't be read"), "{error:?}");
+        assert!(!path.exists());
+    }
+    apply_as_run(&orch, &create(Some("deny")), &run_id)
+        .await
+        .unwrap();
+    assert!(path.exists());
+}
+
+#[tokio::test]
+async fn agent_resource_create_never_replaces_a_broken_file_at_its_own_path() {
+    let orch = seeded_orch().await;
+    let (_, _, run_id) = seed_running_node(&orch).await;
+    for broken in [RETIRED_KEY_AGENT, UNREADABLE_FENCE_AGENT] {
+        let path = write_agent_layers(&orch, broken, PACK_AGENT);
+        let create = change_item(
+            "cairn://agents",
+            ChangeMode::Create,
+            Some(serde_json::json!({
+                "name": "Fence Fixture", "description": "Fixture", "prompt": "Fixture", "fence": "deny"
+            })),
+        );
+        let error = apply_as_run(&orch, &create, &run_id).await.unwrap_err();
+        assert!(error.error.contains("already exists"), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    }
 }
 
 #[tokio::test]
@@ -3938,6 +3981,7 @@ fn write_agent_layers(orch: &Orchestrator, workspace: &str, pack: &str) -> std::
 
 const PACK_AGENT: &str = "---\nname: Packed\ndescription: d\n---\n\nPacked";
 const RETIRED_KEY_AGENT: &str = "---\nname: Old\ndescription: d\ntier: lg\n---\n\nOld";
+const UNREADABLE_FENCE_AGENT: &str = "---\nname: [Old\nfence: deny\n---\n\nOld";
 
 #[tokio::test]
 async fn agents_can_delete_a_definition_that_no_longer_parses() {
@@ -3984,7 +4028,7 @@ async fn agents_cannot_widen_a_fence_by_deleting_around_a_definition_that_does_n
     let orch = seeded_orch().await;
     let (_, _, run_id) = seed_running_node(&orch).await;
     let deny = "---\nname: Old\ndescription: d\nfence: deny\n---\n\nOld";
-    let unreadable = "---\nname: [Old\nfence: deny\n---\n\nOld";
+    let unreadable = UNREADABLE_FENCE_AGENT;
     for (deleted, beneath) in [
         (
             "---\nname: Old\ndescription: d\ntier: lg\nfence: deny\n---\n\nOld",

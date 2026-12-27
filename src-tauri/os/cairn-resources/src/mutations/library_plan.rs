@@ -260,6 +260,12 @@ pub(crate) async fn plan(
     let mut lowered = changes.to_vec();
     let mut replacements = Vec::new();
     let mut preceding = 0;
+    let project_layer = cairn_config::library::Origin::Project {
+        key: project_key.clone(),
+    };
+    let unreviewed_beneath = context
+        .is_workspace()
+        .then(|| cairn_config::library::LibraryRoots::workspace(&orch.config_dir));
     for (index, kind, project, id) in addressed {
         for earlier in &changes[preceding..index] {
             if !context.is_workspace()
@@ -323,14 +329,12 @@ pub(crate) async fn plan(
                 return Err(fail(index,"Project library writes require a job with its own branch. Create a child issue / branch so the definition arrives by review, or use the workspace layer. To validate without persistence, use preview:true.".to_string()));
             }
         }
-        if let (LibraryKind::Agent, ChangeMode::Delete, true, Some(path)) =
-            (kind, item.mode, context.is_workspace(), &existing)
+        if let (LibraryKind::Agent, ChangeMode::Delete, Some(beneath), Some(path)) =
+            (kind, item.mode, &unreviewed_beneath, &existing)
         {
             cairn_core::config::agents::refuse_uncovering_a_wider_fence(
-                &cairn_config::library::LibraryRoots::workspace(&orch.config_dir),
-                &cairn_config::library::Origin::Project {
-                    key: project_key.clone(),
-                },
+                beneath,
+                &project_layer,
                 id.as_deref().unwrap_or_default(),
                 bytes.get(path).map(Vec::as_slice).unwrap_or_default(),
             )
@@ -358,8 +362,16 @@ pub(crate) async fn plan(
             kind,
             LibraryKind::Agent | LibraryKind::Addon | LibraryKind::Recipe | LibraryKind::Skill
         ) {
-            definitions::plan(kind, item.mode, id.as_deref(), payload, &inputs)
-                .map_err(|e| fail(index, e))?
+            definitions::plan(
+                kind,
+                item.mode,
+                id.as_deref(),
+                payload,
+                &inputs,
+                &project_layer,
+                unreviewed_beneath.as_ref().filter(|_| existing.is_none()),
+            )
+            .map_err(|e| fail(index, e))?
         } else {
             plan_other(
                 orch,
@@ -685,8 +697,15 @@ fn inherited_definition(
                 .map(|(_, tail)| tail)
                 .unwrap_or(&relative);
             let mut path = dir.join(relative);
-            if kind == LibraryKind::Recipe {
-                match cairn_core::config::recipes::recipe_file_in(dir, name) {
+            if matches!(kind, LibraryKind::Recipe | LibraryKind::Agent) {
+                let found = if kind == LibraryKind::Agent {
+                    cairn_config::library::matching_definition(dir, name, |path| {
+                        cairn_config::library::file_definition(path, "md")
+                    })
+                } else {
+                    cairn_core::config::recipes::recipe_file_in(dir, name)
+                };
+                match found {
                     Ok(Some(found)) => path = found,
                     Ok(None) => return None,
                     Err(error) => {
