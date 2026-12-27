@@ -12190,6 +12190,11 @@ pub struct LearnedResourceEstimate {
 /// A peer still receives the existing offer and claim replies; if the runner
 /// withdraws the last consumer during a claim, it answers with the existing
 /// `Lost` message. No new fields or peer behavior are required.
+///
+/// An executor spaces out its process censuses when one outlasts the command
+/// poll interval. This is local scheduling: output, process and result messages
+/// keep their forms and meaning, and an older executor only supervises commands
+/// less efficiently on a loaded machine.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 224;
 
 #[cfg(test)]
