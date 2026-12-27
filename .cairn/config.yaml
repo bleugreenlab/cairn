@@ -200,12 +200,8 @@ checks:
     - linux
     - macos
     timeout: 1800
-    scope: rust:cairn-models
-    # The two backends are not compiled by the contract target; they start the
-    # lane because they are the Codex client code the contract describes.
+    scope: rust:cairn-session
     impact:
-    - src-tauri/os/cairn-session/src/backends/codex/**
-    - src-tauri/os/cairn-core/src/backends/codex/**
     - scripts/tool-contract.ts
     - scripts/tool-pin.ts
     - scripts/lib/managed-tools.ts

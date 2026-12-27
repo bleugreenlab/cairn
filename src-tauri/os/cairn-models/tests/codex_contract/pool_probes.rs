@@ -17,29 +17,14 @@ use serde_json::{json, Value};
 
 use crate::cases::{completed_status, run_turn, turn_completed, TURN};
 use crate::env::{
-    bun, fixture_mcp, method_of, thread_of, CaseFailure, CaseResult, Check, ContractEnv,
-    FixtureLog, Open, Stream, FAKE_MODEL,
+    bun, fixture_mcp, method_of, record_probe as record, thread_of, CaseFailure, CaseResult, Check,
+    ContractEnv, FixtureLog, Open, Stream, FAKE_MODEL,
 };
 use crate::fake_responses::{Gate, Mode};
 use crate::proc_tree::ProcessTree;
 
 fn marker(probe: &str, thread: &str) -> String {
     format!("[[{probe}-{thread}]]")
-}
-
-fn record(probe: &str, observed: Value) {
-    let line = json!({ "probe": probe, "observed": observed }).to_string();
-    eprintln!("CODEX_POOL_PROBE {line}");
-    if let Some(path) = std::env::var_os("CAIRN_CODEX_PROBE_RECORD") {
-        use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = writeln!(file, "{line}");
-        }
-    }
 }
 
 fn status_name(done: &Value) -> String {

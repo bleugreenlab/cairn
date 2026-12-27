@@ -1937,6 +1937,7 @@ dependencies = [
 name = "cairn-session"
 version = "0.14.13"
 dependencies = [
+ "base64 0.22.1",
  "cairn-analytics",
  "cairn-attention",
  "cairn-common",
@@ -1953,7 +1954,9 @@ dependencies = [
  "libc",
  "log",
  "nix 0.29.0",
+ "rcgen",
  "regex",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",

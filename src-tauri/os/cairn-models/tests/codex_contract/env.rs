@@ -34,6 +34,25 @@ use crate::fake_responses::FakeResponses;
 
 pub const ROOT_ENV: &str = "CAIRN_CODEX_CONTRACT_ROOT";
 
+pub fn record_probe(probe: &str, observed: Value) {
+    let line = json!({
+        "probe": probe,
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "observed": observed,
+    });
+    eprintln!("CODEX_POOL_PROBE {line}");
+    if let Some(path) = std::env::var_os("CAIRN_CODEX_PROBE_RECORD") {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = file.write_all(format!("{line}\n").as_bytes());
+        }
+    }
+}
+
 pub const FAKE_MODEL: &str = "fake-model";
 
 pub const MCP_ELICITATION: &str = "mcpServer/elicitation/request";
@@ -165,7 +184,11 @@ pub fn bun() -> String {
 }
 
 fn suite_file(name: &str) -> String {
-    format!("{}/tests/codex_contract/{name}", env!("CARGO_MANIFEST_DIR"))
+    // WHY: the pool contract includes this module from a sibling crate.
+    format!(
+        "{}/../cairn-models/tests/codex_contract/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    )
 }
 
 pub fn fixture_mcp() -> McpServers {
@@ -889,6 +912,21 @@ impl ContractEnv {
         mcp: Option<&McpServers>,
         login: Option<&Secret<Value>>,
     ) -> Result<Arc<AppServerClient>, String> {
+        let client = self.launch_unrouted(mcp, login)?;
+        let (router, events) = ThreadRouter::start_owned(client.clone(), |_, _| Scoped::Passed);
+        self.servers.lock().unwrap().push(Server {
+            client: client.clone(),
+            router,
+            events,
+        });
+        Ok(client)
+    }
+
+    pub fn launch_unrouted(
+        &self,
+        mcp: Option<&McpServers>,
+        login: Option<&Secret<Value>>,
+    ) -> Result<Arc<AppServerClient>, String> {
         let host = self.host();
         let cli = host.resolve_cli(Cli::Codex)?;
         let home = host.prepare_codex_home(CodexModels::Keep)?;
@@ -923,7 +961,7 @@ impl ContractEnv {
         let secrets = SecretEnv::new().with(PROVIDER_KEY_ENV, "contract");
         let none = McpServers::new(Vec::new()).expect("an empty server set is valid");
         let started = Instant::now();
-        let client = CodexAppServer
+        CodexAppServer
             .start_server(
                 &host,
                 ServerLaunch {
@@ -941,14 +979,7 @@ impl ContractEnv {
                     started.elapsed(),
                     self.stderr_tail()
                 )
-            })?;
-        let (router, events) = ThreadRouter::start_owned(client.clone(), |_, _| Scoped::Passed);
-        self.servers.lock().unwrap().push(Server {
-            client: client.clone(),
-            router,
-            events,
-        });
-        Ok(client)
+            })
     }
 
     fn server(&self, client: &Arc<AppServerClient>) -> (Arc<ThreadRouter>, Receiver<Value>) {
