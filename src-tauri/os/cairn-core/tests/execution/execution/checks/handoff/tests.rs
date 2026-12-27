@@ -9,6 +9,9 @@ use cairn_core::execution::checks::requests::testing::{commit, passed_batch};
 use cairn_core::execution::checks::requests::{
     load_request, subscribe_settlements, CheckRequestAnswer, CheckRequestRow, FiledRequest,
 };
+use cairn_core::execution::gates::vocabulary::{
+    CheckVerdictFact, GateContext, GateFact as _, GateOutcome,
+};
 use cairn_core::internal::fleet::{
     CoreFleetExt as _, DispatchFleetExt as _, ListenerFleetExt as _,
 };
@@ -867,4 +870,411 @@ async fn only_a_commit_the_node_owns_is_measured_from_the_nodes_base() {
             "{id}"
         );
     }
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn related_rust_request_answers_the_branch_head_and_review_lane() {
+    related_rust_wave_fixture(true, "filtered");
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn related_rust_review_observation_answers_the_settled_branch_head() {
+    related_rust_wave_fixture(false, "filtered");
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn related_rust_review_observation_answers_a_check_verdict_gate() {
+    related_rust_wave_fixture(false, "full");
+}
+
+fn related_rust_wave_fixture(manual_first: bool, parsed_selection: &'static str) {
+    use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, ProcessBatchItemOutcome};
+    use cairn_common::wire_vocabulary::CellPriority;
+    use cairn_core::execution::checks::manual::{
+        classify_manual_check_revision, resolve_manual_check_contract_snapshot,
+    };
+    use cairn_core::execution::checks::CheckConsumer;
+    use cairn_core::execution::checks_turn_end::TURN_END_EFFECTIVE_ENV;
+    use cairn_fleet::check_declaration::RequestedSelection;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    cairn_core::stack_headroom::within_budget("related Rust request", move || async move {
+        let suite = "rust-tests";
+        let f = fixture_with(
+            &bin,
+            "checks:
+  rust-tests:
+    command: bun run test:rust {changedFiles}
+    executor: {requiredToolchains: [bun]}
+    when: review
+    policy: gate
+    impact: [a/**]
+",
+        )
+        .await;
+        let head = &f.agent;
+        let revision = classify_manual_check_revision(&f.orch, "j", head)
+            .await
+            .unwrap();
+        let contract = resolve_manual_check_contract_snapshot(
+            &f.orch,
+            "j",
+            suite,
+            revision,
+            None,
+            None,
+            RequestedSelection::Related,
+        )
+        .await
+        .unwrap();
+        assert_eq!(contract.change.base, f.main);
+        assert!(contract.related.is_some());
+        use cairn_checks::selection::{
+            effective_verdict_environment_hash, plan_checks, turn_end_plans,
+        };
+        use cairn_core::execution::checks_turn_end::turn_end_input_hashes;
+        use cairn_core::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot};
+
+        let runtime = cairn_checkenv::expected_toolchain_identity_in(&f.repo);
+        let change = &contract.change;
+        let entries =
+            cairn_core_base::jj::tree_entries(&change.jj, &change.repository, head).unwrap();
+        let blobs = TreeBlobs {
+            jj: &change.jj,
+            repository: &change.repository,
+        };
+        let checks = HashMap::from([(suite.to_string(), contract.configured_check.clone())]);
+        let inputs = ResolvedInputs::resolve(
+            &checks,
+            &HashMap::new(),
+            &TreeSnapshot::new(Some(&entries), &blobs),
+        );
+        let plans = turn_end_plans(
+            plan_checks(&checks, &inputs, &change.changed, &runtime),
+            &checks,
+        );
+        let hashes = turn_end_input_hashes(
+            &checks,
+            &plans,
+            &inputs,
+            Some(&entries),
+            &contract.context.tree_hash,
+            change.basis(),
+        );
+        let candidate: Vec<_> = plans
+            .into_iter()
+            .map(|plan| {
+                let key = hashes[&plan.name].clone();
+                (plan, key)
+            })
+            .collect();
+        let [(review_plan, review_key)] = candidate.as_slice() else {
+            panic!("expected one review candidate");
+        };
+        assert_eq!(review_key, &contract.context.input_hash);
+        let review_environment =
+            effective_verdict_environment_hash(review_plan, TURN_END_EFFECTIVE_ENV);
+        crate::execution::arm(&f.orch);
+        let grants = Arc::new(AtomicUsize::new(0));
+        let machine_grants = grants.clone();
+        let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+        let generation = f
+            .orch
+            .fleet
+            .attach_executor_with_toolchains(sender, &["bun"]);
+        let fleet = f.orch.fleet.clone();
+        let executor_id = cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID;
+        fleet.announce_room_for_test(executor_id, generation);
+        let executor = cairn_common::task::spawn(async move {
+            while let Some(message) = machine.recv().await {
+                match message {
+                    ExecutorMessage::Offer { entry_id, .. } => {
+                        fleet.handle_executor_message(
+                            executor_id,
+                            generation,
+                            ExecutorMessage::Claim { entry_id },
+                        );
+                    }
+                    ExecutorMessage::Granted {
+                        request,
+                        batch: Some(batch),
+                        ..
+                    } => {
+                        machine_grants.fetch_add(1, Ordering::Relaxed);
+                        let item = &batch.items[0];
+                        let mut outcome = passed_batch(&request, &item.header, generation);
+                        let CellOutcome::Completed { output, .. } = &mut outcome else {
+                            unreachable!()
+                        };
+                        let mut items: Vec<ProcessBatchItemOutcome> =
+                            serde_json::from_str(output).unwrap();
+                        items[0].toolchain_fingerprint = Some(runtime.clone());
+                        items[0].verdict_platform = Some(std::env::consts::OS.into());
+                        items[0].verdict_arch = Some(std::env::consts::ARCH.into());
+                        items[0].verdict_environment_hash =
+                            Some(cairn_checkenv::verdict_environment_hash(
+                                item.verdict_environment_names.clone(),
+                                |name| std::env::var(name).ok(),
+                            ));
+                        let artifact = serde_json::json!({
+                            "schemaVersion": 1, "parser": "nextest", "complete": true,
+                            "selection": parsed_selection, "undeclaredSkips": 0,
+                            "tests": [{
+                                "id": "fixture::passes", "status": "passed", "durationMs": 1,
+                                "attempts": 1, "retried": false, "flaky": false
+                            }]
+                        });
+                        items[0].body = format!(
+                            "Summary [ 1s] 1 test run: 1 passed, 0 skipped\n{}{artifact}",
+                            cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER,
+                        );
+                        *output = serde_json::to_string(&items).unwrap();
+                        fleet.handle_executor_message(
+                            executor_id,
+                            generation,
+                            ExecutorMessage::Result {
+                                request_id: request.request_id.clone(),
+                                attempt_id: request.attempt_id.clone(),
+                                outcome,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if !manual_first {
+            run_related_review_wave(&f, review_key).await;
+            assert_eq!(grants.load(Ordering::Relaxed), 1);
+            let (recorded_key, recorded_environment, reusable) = f
+                .local
+                .query_one(
+                    "SELECT input_hash, verdict_environment_hash, reusable
+                     FROM check_result_observations WHERE commit_sha=?1 AND check_name=?2
+                       AND cadence='review'",
+                    (head.clone(), suite.to_owned()),
+                    |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(&recorded_key, review_key);
+            assert_eq!(recorded_environment, review_environment);
+            assert_eq!(reusable, 1);
+            assert_related_head_passes(&f, suite, &recorded_key).await;
+            let template_key = turn_end_input_hashes(
+                &checks,
+                &[],
+                &inputs,
+                Some(&entries),
+                &contract.context.tree_hash,
+                change.basis(),
+            )
+            .remove(suite)
+            .unwrap();
+            assert_gate_reads_related_and_template_keys(
+                &f,
+                &recorded_key,
+                &template_key,
+                parsed_selection == "full",
+            )
+            .await;
+            executor.abort();
+            return;
+        }
+        let filed = requests::file_check_request(
+            &f.orch,
+            requests::CheckRequestSpec {
+                consumer: CheckConsumer::Requested,
+                cadence: None,
+                priority: CellPriority::ReviewCheck,
+                project_id: "p".into(),
+                project_key: "proj".into(),
+                suite: suite.into(),
+                revision: Some(head.clone()),
+                subject_job_id: "j".into(),
+                placement: None,
+                retry: false,
+                requester_ref: HOME.into(),
+                requester_job_id: Some("j".into()),
+                selection: RequestedSelection::Related,
+                paced_origin: false,
+            },
+        )
+        .await
+        .unwrap();
+        settle_all(&f.local, std::slice::from_ref(&filed.id)).await;
+        assert_eq!(disposition(&f.local, &filed).await, "fresh");
+        let row = load_request(&f.local, "p", &filed.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let observation = row.observation_id.unwrap();
+        let keys = f
+            .local
+            .query_one(
+                "SELECT r.input_hash, r.reuse_environment_hash, o.input_hash,
+                    o.verdict_environment_hash, o.reusable
+             FROM check_requests r JOIN check_result_observations o ON o.id=r.observation_id
+             WHERE r.id=?1 AND o.id=?2 AND o.cadence='manual'",
+                (filed.id.clone(), observation.clone()),
+                |row| {
+                    Ok((
+                        row.text(0)?,
+                        row.text(1)?,
+                        row.text(2)?,
+                        row.text(3)?,
+                        row.i64(4)?,
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(keys.0, contract.context.input_hash);
+        assert_eq!(keys.0, keys.2);
+        assert_eq!(keys.1, review_environment);
+        assert_eq!(keys.1, keys.3);
+        assert_eq!(keys.4, 1);
+
+        assert_related_head_passes(&f, suite, &keys.0).await;
+        assert_eq!(grants.load(Ordering::Relaxed), 1);
+        run_related_review_wave(&f, &keys.0).await;
+        assert_eq!(
+            grants.load(Ordering::Relaxed),
+            1,
+            "the actual review wave must not submit the covered Rust lane"
+        );
+        executor.abort();
+    });
+}
+
+async fn check_gate(f: &Fixture, verdict: &str) -> GateOutcome {
+    let clause = serde_json::from_value(serde_json::json!({
+        "fact": "check_verdict", "check": "rust-tests",
+        "issue": "cairn://p/proj/7", "verdict": verdict,
+    }))
+    .unwrap();
+    CheckVerdictFact
+        .resolve(&GateContext::new(&f.orch, 0), &clause)
+        .await
+        .unwrap()
+}
+
+async fn rekey_cached_verdict(f: &Fixture, from: &str, to: &str) {
+    let moved = f
+        .local
+        .execute(
+            "UPDATE check_result_cache SET input_hash=?2
+              WHERE input_hash=?1 AND check_name='rust-tests'",
+            (from.to_owned(), to.to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved, 1);
+}
+
+async fn assert_gate_reads_related_and_template_keys(
+    f: &Fixture,
+    related: &str,
+    template: &str,
+    eligible: bool,
+) {
+    assert_ne!(related, template);
+    let when_eligible = |outcome| {
+        if eligible {
+            outcome
+        } else {
+            GateOutcome::NoEvidence
+        }
+    };
+    let satisfied = when_eligible(GateOutcome::Satisfied);
+    let refuted = when_eligible(GateOutcome::Refuted);
+    assert_eq!(check_gate(f, "passed").await, satisfied);
+    assert_eq!(check_gate(f, "failed").await, refuted);
+
+    rekey_cached_verdict(f, related, "another-input").await;
+    assert_eq!(check_gate(f, "passed").await, GateOutcome::NoEvidence);
+    rekey_cached_verdict(f, "another-input", template).await;
+    assert_eq!(check_gate(f, "passed").await, satisfied);
+
+    f.local
+        .execute("UPDATE jobs SET base_branch='no-such-base'", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        check_gate(f, "passed").await,
+        satisfied,
+        "an unknown base still reads the configured command's key"
+    );
+    rekey_cached_verdict(f, template, related).await;
+    assert_eq!(
+        check_gate(f, "passed").await,
+        GateOutcome::NoEvidence,
+        "an unknown base forms no related key"
+    );
+}
+
+async fn run_related_review_wave(f: &Fixture, key: &str) {
+    use cairn_core::execution::checks_turn_end::{
+        request_turn_end_attempt, run_turn_end_checks, transition_turn_end_attempt,
+    };
+
+    let attempt = request_turn_end_attempt(&f.orch, "j").unwrap();
+    transition_turn_end_attempt(&f.orch, "j", &attempt, "claimed", None).unwrap();
+    let slot = f.orch.try_begin_turn_end_checks("j", &attempt).unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run_turn_end_checks(f.orch.clone(), "j".into(), slot),
+    )
+    .await
+    .expect("the turn-end wave settles");
+    let (wave_key, reason) = f
+        .local
+        .query_one(
+            "SELECT json_extract(plan_json, '$.inputHashes.rust-tests'), reason
+             FROM turn_end_check_attempts WHERE id = ?1",
+            (attempt,),
+            |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wave_key.as_deref(), Some(key), "{reason:?}");
+}
+
+async fn assert_related_head_passes(f: &Fixture, suite: &str, expected_key: &str) {
+    use cairn_core::execution::checks_status::{node_check_statuses_at_head, NodeCheckState};
+
+    let head = &f.agent;
+    let statuses = node_check_statuses_at_head(&f.orch, "j", head)
+        .await
+        .unwrap();
+    let [range] = f
+        .orch
+        .node_check_status_cache
+        .remembered_ranges()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        range.input_hashes.get(suite).map(String::as_str),
+        Some(expected_key)
+    );
+    let lane = statuses.iter().find(|lane| lane.name == suite).unwrap();
+    assert_eq!(lane.state, NodeCheckState::Passed, "{lane:?}");
+    let snapshot = cairn_core::merge_requests::lane_snapshot::lane_snapshot_for_test(
+        &f.orch, &f.local, "j", head, head,
+    )
+    .await;
+    assert!(
+        snapshot["systematicChecks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|lane| lane["name"] == suite && lane["state"] == "passed"),
+        "{snapshot}"
+    );
 }

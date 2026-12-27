@@ -2031,6 +2031,30 @@ fn summarize_command(command: &str) -> String {
 pub const TURN_END_EFFECTIVE_ENV: &[(String, String)] = &[];
 
 #[doc(hidden)]
+pub fn turn_end_input_hashes(
+    checks: &std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
+    plans: &[CheckPlan],
+    inputs: &ResolvedInputs,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    basis: crate::execution::checks::ChangeBasis<'_>,
+) -> std::collections::HashMap<String, String> {
+    let mut executed = std::borrow::Cow::Borrowed(checks);
+    for plan in plans {
+        let check = &checks[&plan.name];
+        let command = crate::execution::selection::related_check_command(check, Some(plan));
+        if command != check.command {
+            executed
+                .to_mut()
+                .get_mut(&plan.name)
+                .expect("configured check")
+                .command = command.to_owned();
+        }
+    }
+    check_input_hashes(&executed, inputs, entries, tree_hash, basis)
+}
+
+#[doc(hidden)]
 pub fn lanes_to_submit(
     lanes: &[(CheckPlan, String)],
     covered: impl Fn(&CheckPlan, &str) -> bool,
@@ -2567,8 +2591,9 @@ async fn run_turn_end_checks_inner(
             base_entries: base_entries.as_deref(),
             base_findings: base_findings.as_ref(),
         };
-        let mut input_hashes = check_input_hashes(
+        let mut input_hashes = turn_end_input_hashes(
             &planning_checks,
+            &plans,
             &inputs,
             entries.as_deref(),
             &tree_hash,

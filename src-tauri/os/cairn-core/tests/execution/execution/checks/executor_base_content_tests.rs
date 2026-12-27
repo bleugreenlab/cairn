@@ -1,13 +1,16 @@
 use cairn_checks::check_identity::{EXECUTOR_PROTOCOL_CHECK, EXECUTOR_PROTOCOL_SOURCE};
 use cairn_common::executor_protocol::MutationPolicy;
 use cairn_common::wire_vocabulary::CellPriority;
-use cairn_core::config::project_settings::{CheckCommand, CheckResourceClass};
+use cairn_core::config::project_settings::CheckCommand;
 use cairn_core::execution::cache::InfraScopes;
 use cairn_core::execution::checks::{
     check_transport_env, manual::manual_check_batch_item, PlannedCheckBatchItem,
     PlannedCheckBatchRequest,
 };
+use cairn_core::execution::inputs::{ResolvedInputs, TreeSnapshot};
+use cairn_core::execution::selection::plan_checks;
 use cairn_core_base::jj::GraphFileChange;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 fn changed_file(path: &str) -> GraphFileChange {
@@ -36,10 +39,21 @@ fn manual_check_wire(
     check_name: &str,
     transport: Vec<(String, String)>,
 ) -> cairn_core::execution::wire::CheckBatchWire {
+    let command = if check_name == "rust-tests" {
+        "bun run test:rust:full"
+    } else {
+        "bun run check:executor-protocol"
+    };
     let check: CheckCommand = serde_json::from_value(serde_json::json!({
-        "command": "bun run check:executor-protocol",
+        "command": command,
+        "verdictEnvironment": ["CHECK_MODE"],
     }))
     .unwrap();
+    let checks = HashMap::from([(check_name.to_string(), check.clone())]);
+    let inputs = ResolvedInputs::resolve(&checks, &HashMap::new(), &TreeSnapshot::empty());
+    let plan = plan_checks(&checks, &inputs, &[], "toolchain")
+        .pop()
+        .unwrap();
     let item = PlannedCheckBatchItem {
         explicit_executor_name: None,
         command: check.command.clone(),
@@ -55,8 +69,7 @@ fn manual_check_wire(
                 |_| None,
             )
             .unwrap(),
-            CheckResourceClass::Shared,
-            cairn_fleet::check_declaration::MemoryClass::Heavy,
+            &plan,
             0,
             InfraScopes::head_only("job", "commit"),
             transport,
@@ -99,6 +112,19 @@ fn manual_check_wire(
         Vec::new(),
         Vec::new(),
     )
+}
+
+#[test]
+fn manual_check_batch_ships_configured_and_inferred_verdict_environment() {
+    let explicit = manual_check_wire(EXECUTOR_PROTOCOL_CHECK, Vec::new());
+    assert_eq!(
+        explicit.items[0].process.verdict_environment_names,
+        ["CHECK_MODE"]
+    );
+    let rust = manual_check_wire("rust-tests", Vec::new());
+    let names = &rust.items[0].process.verdict_environment_names;
+    assert!(names.iter().any(|name| name == "CHECK_MODE"));
+    assert!(names.iter().any(|name| name == "CAIRN_JJ_TESTS_OPTIONAL"));
 }
 
 #[test]

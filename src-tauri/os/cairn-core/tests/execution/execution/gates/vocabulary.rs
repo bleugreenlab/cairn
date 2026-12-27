@@ -607,6 +607,7 @@ mod tests {
             project_id: "p1".to_string(),
             check_name: "rust-fmt".to_string(),
             input_hash: input.to_string(),
+            template_input_hash: None,
             governing_revision: ConfigRevision::InTreeCommit("commit-gated".to_string()),
             verdict_platforms: vec!["linux".to_string()],
             verdict_environment_hash: ENVIRONMENT.to_string(),
@@ -750,6 +751,48 @@ mod tests {
                 check_verdict_evidence(db.clone(), &coordinate(input), Some(&passed())).unwrap(),
                 GateOutcome::NoEvidence,
                 "{input} is a passed row, not a verdict"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_newest_of_the_related_and_template_rows_decides_a_check_gate() {
+        let (_orch, db) = gate_env("gate-check-template-key.db").await;
+        let row = |id: &str, input: &str, ran_at: i64, green: bool| {
+            let mut row = observation(id, input);
+            row.ran_at = ran_at;
+            if !green {
+                row.exit_code = 1;
+                row.verdict = "failed".to_string();
+            }
+            row
+        };
+        for observed in [
+            row("template-stale-green", "template-a", 100, true),
+            row("related-new-red", "related-a", 200, false),
+            row("related-stale-green", "related-b", 100, true),
+            row("template-new-red", "template-b", 200, false),
+            row("template-full-green", "template-c", 100, true),
+            parsed_as(
+                row("related-new-filtered", "related-c", 200, true),
+                "filtered",
+            ),
+            row("template-only", "template-d", 100, true),
+        ] {
+            record_fresh_check_observation(db.clone(), reseal(observed)).unwrap();
+        }
+        for (case, expected) in [
+            ("a", GateOutcome::Refuted),
+            ("b", GateOutcome::Refuted),
+            ("c", GateOutcome::NoEvidence),
+            ("d", GateOutcome::Satisfied),
+        ] {
+            let mut gate = coordinate(&format!("related-{case}"));
+            gate.template_input_hash = Some(format!("template-{case}"));
+            assert_eq!(
+                check_verdict_evidence(db.clone(), &gate, Some(&passed())).unwrap(),
+                expected,
+                "case {case}"
             );
         }
     }

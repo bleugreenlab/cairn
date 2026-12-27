@@ -548,10 +548,6 @@ impl ResolvedInputs {
             .get(name)
             .unwrap_or_else(|| EVERYTHING.get_or_init(InputSelector::everything))
     }
-
-    pub fn resolve_for_tree(&self, check: &CheckCommand, tree: &TreeSnapshot<'_>) -> InputSelector {
-        resolve_one(check, &self.extra_inputs, tree)
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

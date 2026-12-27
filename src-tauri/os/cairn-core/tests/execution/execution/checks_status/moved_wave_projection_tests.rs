@@ -1,7 +1,7 @@
 use cairn_config::project_source::ConfigRevision;
 use cairn_core::execution::cache::OwnedHeadVerdictKeys;
 use cairn_core::execution::checks_status::projection_testing::{
-    captured_keys, captured_whole_suite_keys, Fixture,
+    captured_keys, captured_keys_under, captured_whole_suite_keys, Fixture,
 };
 use cairn_core::execution::checks_status::*;
 use cairn_core::execution::checks_turn_end::WavePlan;
@@ -1251,10 +1251,14 @@ struct RangeFixture {
 }
 
 async fn range_fixture(config_on_base: bool) -> Option<RangeFixture> {
+    configured_range_fixture(RANGE_CONFIG, config_on_base).await
+}
+
+async fn configured_range_fixture(config: &str, config_on_base: bool) -> Option<RangeFixture> {
     let bin = jj_bin()?;
     let mut f = Fixture::new("migrations").await;
     f.orch.jj_binary_path = bin.clone();
-    f.checks = cairn_core::config::project_settings::parse_project_settings(RANGE_CONFIG)
+    f.checks = cairn_core::config::project_settings::parse_project_settings(config)
         .unwrap()
         .0
         .checks
@@ -1268,13 +1272,13 @@ async fn range_fixture(config_on_base: bool) -> Option<RangeFixture> {
     std::fs::write(&sql, "original\n").unwrap();
     std::fs::write(repo.join("src/app.ts"), "export {};\n").unwrap();
     if config_on_base {
-        std::fs::write(repo.join(".cairn/config.yaml"), RANGE_CONFIG).unwrap();
+        std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
     }
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "base"]);
     let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
     git(&repo, &["checkout", "-qb", "review-branch"]);
-    std::fs::write(repo.join(".cairn/config.yaml"), RANGE_CONFIG).unwrap();
+    std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
     std::fs::write(&sql, "branch\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "branch work"]);
@@ -1308,6 +1312,78 @@ async fn range_fixture(config_on_base: bool) -> Option<RangeFixture> {
         head,
         base,
     })
+}
+
+#[tokio::test]
+async fn a_related_lane_still_reads_the_verdict_recorded_under_its_command_template() {
+    const CONFIG: &str = "checks:\n  tests-a:\n    command: bunx vitest related {changedFiles}\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: gate\n    impact: [src-tauri/**]\n";
+    const EARLIER: &str = "semantics-v1:earlier";
+    let current = cairn_checkenv::check_semantics_identity();
+    for (passed, semantics) in [
+        (false, current),
+        (true, current),
+        (false, EARLIER),
+        (true, EARLIER),
+    ] {
+        let Some(RangeFixture {
+            mut f,
+            store,
+            jj,
+            head,
+            base,
+            ..
+        }) = configured_range_fixture(CONFIG, true).await
+        else {
+            return;
+        };
+        f.name = "tests-a".into();
+        let results = |passed: bool| {
+            let (green, red) = if passed { (3, 0) } else { (2, 1) };
+            format!(
+                r#"{{"parser":"vitest","complete":true,"selection":"filtered","passed":{green},"failed":{red},"skipped":0,"failures":[]}}"#
+            )
+        };
+        let state = |passed: bool| {
+            if passed {
+                NodeCheckState::Passed
+            } else {
+                NodeCheckState::Failed
+            }
+        };
+
+        let template = captured_keys_under(&f, &jj, &store, &head, &base, semantics);
+        f.results_json = results(passed);
+        f.observe_recorded(&template, passed, "template-row", "review", semantics);
+        let statuses = node_check_statuses_at_head(&f.orch, "job-a", &head)
+            .await
+            .unwrap();
+        let [lane] = statuses.as_slice() else {
+            panic!("expected one lane: {statuses:?}");
+        };
+        assert_eq!(lane.state, state(passed), "{semantics}: {lane:?}");
+        assert_eq!(lane.observation_id.as_deref(), Some("template-row"));
+        assert_eq!(
+            lane.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains(EARLIER)),
+            semantics == EARLIER,
+            "{:?}",
+            lane.notice
+        );
+
+        f.checks.get_mut("tests-a").unwrap().command =
+            "bunx vitest related src-tauri/turso_migrations/0291_shared.sql".into();
+        let expanded = captured_keys(&f, &jj, &store, &head, &base);
+        assert_ne!(expanded.input_hashes, template.input_hashes);
+        f.results_json = results(!passed);
+        f.observe(&expanded, !passed, "expanded-row");
+        f.orch.invalidate_project_check_results("project-a");
+        let statuses = node_check_statuses_at_head(&f.orch, "job-a", &head)
+            .await
+            .unwrap();
+        assert_eq!(statuses[0].state, state(!passed), "{semantics}");
+        assert_eq!(statuses[0].observation_id.as_deref(), Some("expanded-row"));
+    }
 }
 
 #[tokio::test]

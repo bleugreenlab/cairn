@@ -2370,12 +2370,31 @@ fn derive_range_keys(
         },
         None => ChangeBasis::Unknown,
     };
-    let hashes_under = |semantics: &str| {
+    let mut executed_checks = std::borrow::Cow::Borrowed(checks);
+    let mut template_checks = HashMap::new();
+    if let Some(changed) = changed.as_deref() {
+        let toolchain =
+            crate::execution::check_identity::expected_planning_toolchain(checks, project_root);
+        for plan in plan_checks(checks, &inputs, changed, &toolchain) {
+            let check = &checks[&plan.name];
+            let command =
+                crate::execution::selection::related_check_command(check, Some(&plan)).to_string();
+            if command != check.command {
+                executed_checks
+                    .to_mut()
+                    .get_mut(&plan.name)
+                    .expect("plan retains its check")
+                    .command = command;
+                template_checks.insert(plan.name, check.clone());
+            }
+        }
+    }
+    let hashes_of = |checks_as_keyed: &HashMap<String, CheckCommand>, semantics: &str| {
         let (Some(tree_hash), None) = (&head_tree, &runner_refusal) else {
             return HashMap::new();
         };
         let mut input_hashes = check_input_hashes_under_semantics(
-            checks,
+            checks_as_keyed,
             &inputs,
             entries.as_deref(),
             tree_hash,
@@ -2393,6 +2412,13 @@ fn derive_range_keys(
             }
         }
         input_hashes
+    };
+    let hashes_under = |semantics: &str| hashes_of(&executed_checks, semantics);
+    let template_keys = |build: &str| {
+        (!template_checks.is_empty()).then(|| BuildInputHashes {
+            build: build.to_string(),
+            input_hashes: hashes_of(&template_checks, build),
+        })
     };
     let input_hashes = timed(phases, "blocking.input_hashes", || {
         hashes_under(cairn_checkenv::check_semantics_identity())
@@ -2419,6 +2445,15 @@ fn derive_range_keys(
         match (&head_tree, &runner_refusal) {
             (Some(tree_hash), None) => {
                 earlier_semantics_keys(db, project_id, tree_hash, head, hashes_under)
+                    .map(|earlier| {
+                        template_keys(cairn_checkenv::check_semantics_identity())
+                            .into_iter()
+                            .chain(earlier.into_iter().flat_map(|keys| {
+                                let template = template_keys(&keys.build);
+                                std::iter::once(keys).chain(template)
+                            }))
+                            .collect()
+                    })
                     .inspect_err(|error| log::debug!("check status: {error}"))
                     .ok()
             }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::check_identity::check_result_key;
 use crate::inputs::TreeSnapshot;
 use cairn_config::project_settings::CheckResourceClass;
 use cairn_config::project_source::ConfigRevision;
@@ -147,12 +148,61 @@ fn delta_for(
         baseline,
         current,
         check,
+        None,
         &selector(check),
         &selector(check),
         TEST_PLATFORM,
         TEST_TOOLCHAIN,
         cumulative,
     )
+}
+
+#[test]
+fn a_baseline_keyed_by_its_range_command_anchors_only_when_that_command_is_known() {
+    let baseline = vec![("src/a.ts".to_string(), "a1".to_string())];
+    let current = vec![
+        ("src/a.ts".to_string(), "a1".to_string()),
+        ("src/b.ts".to_string(), "b1".to_string()),
+    ];
+    let frontend = check(
+        "bunx vitest related {changedFiles}",
+        Some(&["src/**"]),
+        CheckWhen::Write,
+    );
+    let cumulative = vec![change("src/a.ts"), change("src/b.ts")];
+    let ran = "bunx vitest related src/a.ts";
+    let mut passing = cache_entry("frontend", "tree-a", true);
+    passing.input_hash = check_result_key_for_executed_command(
+        &frontend,
+        ran,
+        &selector(&frontend),
+        Some(&baseline),
+        "tree-a",
+        TEST_PLATFORM,
+        TEST_TOOLCHAIN,
+        CheckChange::unknown("frontend"),
+    );
+    let selected = |baseline_command| {
+        baseline_delta_changed_files(
+            Some(&passing),
+            Some(&baseline),
+            Some(&current),
+            &frontend,
+            baseline_command,
+            &selector(&frontend),
+            &selector(&frontend),
+            TEST_PLATFORM,
+            TEST_TOOLCHAIN,
+            &cumulative,
+        )
+        .into_iter()
+        .map(|change| change.path)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(selected(Some(ran)), ["src/b.ts"]);
+    for unproven in [None, Some("bunx vitest related src/other.ts")] {
+        assert_eq!(selected(unproven), ["src/a.ts", "src/b.ts"], "{unproven:?}");
+    }
 }
 
 #[test]

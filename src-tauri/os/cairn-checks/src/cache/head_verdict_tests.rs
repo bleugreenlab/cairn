@@ -192,6 +192,121 @@ async fn a_verdict_from_another_verdict_environment_answers_no_other_head() {
     assert!(frontend_head_verdicts(db, "tree-other", "job-b", "commit-other").is_empty());
 }
 
+fn related_head_verdicts(
+    db: Arc<LocalDb>,
+    tree_hash: &str,
+    commit_sha: &str,
+    whole_suite: &HashMap<String, String>,
+) -> Vec<(Option<String>, bool, Option<String>)> {
+    let checks = HashMap::from([(
+        "frontend".to_string(),
+        serde_yaml::from_str(
+            "command: bunx vitest related {changedFiles}\nexecutor: {requiredToolchains: [bun, rust]}",
+        )
+        .unwrap(),
+    )]);
+    let keyed = |hash: &str| HashMap::from([("frontend".to_string(), hash.to_string())]);
+    head_verdicts(
+        db,
+        "project-a",
+        &checks,
+        crate::cache::HeadVerdictKeys {
+            base_lint: None,
+            tree_hash,
+            input_hashes: &keyed("ih-expanded"),
+            job_id: "job-a",
+            commit_sha,
+            base_commit: None,
+            earlier_builds: &[crate::cache::BuildInputHashes {
+                build: cairn_checkenv::check_semantics_identity().to_string(),
+                input_hashes: keyed("ih-template"),
+            }],
+            governing_revision: &ConfigRevision::InTreeCommit(commit_sha.into()),
+            expected_toolchain: test_expected_toolchain(),
+        },
+        whole_suite,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|lane| {
+        (
+            lane.row.source_observation_id,
+            lane.row.passed,
+            lane.earlier_build,
+        )
+    })
+    .collect()
+}
+
+fn related_observation(
+    id: &str,
+    input_hash: &str,
+    passed: bool,
+    ran_at: i64,
+) -> FreshCheckObservationWrite {
+    let mut row = reusable_observation_for(
+        "frontend",
+        input_hash,
+        current_check_environment_fingerprint(),
+    );
+    row.id = id.to_string();
+    row.public_handle = format!("handle-{id}");
+    row.ran_at = ran_at;
+    if !passed {
+        row.exit_code = 1;
+        row.verdict = "failed".to_string();
+    }
+    row
+}
+
+#[tokio::test]
+async fn the_newest_answer_wins_across_the_expanded_and_template_keys() {
+    let db = cache_db().await;
+    let read = |whole_suite: &HashMap<String, String>| {
+        related_head_verdicts(db.clone(), "tree-source", "commit-source", whole_suite)
+    };
+    let answer = |id: &str, passed: bool| vec![(Some(id.to_string()), passed, None)];
+    let record = |id: &str, hash: &str, passed: bool, ran_at: i64| {
+        record_fresh_check_observation(db.clone(), related_observation(id, hash, passed, ran_at))
+            .unwrap();
+    };
+    record("expanded-green", "ih-expanded", true, 100);
+    record("template-red", "ih-template", false, 200);
+    record("suite-green", "ih-suite", true, 300);
+    let whole_suite = HashMap::from([("frontend".to_string(), "ih-suite".to_string())]);
+    assert_eq!(
+        read(&whole_suite),
+        answer("template-red", false),
+        "neither an older related green nor the whole suite hides the recorded red"
+    );
+    record("expanded-newer", "ih-expanded", true, 400);
+    assert_eq!(read(&whole_suite), answer("expanded-newer", true));
+}
+
+#[tokio::test]
+async fn a_template_keyed_verdict_reuses_only_within_its_environment_and_platform() {
+    type Change = fn(&mut FreshCheckObservationWrite);
+    let cases: [(Change, bool); 3] = [
+        (|_| {}, true),
+        (
+            |row| row.verdict_environment_hash = Some("another-environment".to_string()),
+            false,
+        ),
+        (
+            |row| row.verdict_platform = Some("plan9".to_string()),
+            false,
+        ),
+    ];
+    for (change, answers) in cases {
+        let db = cache_db().await;
+        let mut row = related_observation("template-green", "ih-template", true, 100);
+        change(&mut row);
+        record_fresh_check_observation(db.clone(), row).unwrap();
+        let rows = related_head_verdicts(db, "tree-other", "commit-other", &HashMap::new());
+        assert_eq!(!rows.is_empty(), answers);
+    }
+}
+
 use crate::inputs::{ResolvedInputs, TreeSnapshot};
 use crate::selection::{observed_verdict_environment_hash, plan_checks, CheckPlan};
 

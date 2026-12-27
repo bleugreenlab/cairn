@@ -278,6 +278,7 @@ pub(crate) mod complete_input_projection_tests {
                     project_id: "project-a".into(),
                     check_name: self.name.clone(),
                     input_hash: head.input_hashes[&self.name].clone(),
+                    template_input_hash: None,
                     governing_revision: head.governing_revision.clone(),
                     verdict_platforms: cairn_core::execution::check_identity::verdict_platforms(
                         &self.checks[&self.name],

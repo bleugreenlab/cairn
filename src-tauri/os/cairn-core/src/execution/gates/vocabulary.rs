@@ -12,15 +12,17 @@ use crate::execution::cache::{
     get_exact_check_observation, get_reusable_check_result, ReusableCheckLookup,
 };
 use crate::execution::check_identity::{
-    verdict_environment_names, verdict_platforms, workspace_input_hash, workspace_inputs_reusable,
-    CHECK_RESULT_SCHEMA_VERSION,
+    check_result_key_for_executed_command, verdict_environment_names, verdict_platforms,
+    workspace_input_hash, workspace_inputs_reusable, CHECK_RESULT_SCHEMA_VERSION,
 };
 use crate::execution::check_parsers::ParsedCheckResult;
 use crate::execution::checks::{
-    check_platform_identity, check_result_key, check_toolchain_identity, is_base_relative,
-    load_checks_contract_at_commit, ChangeBasis, CheckChange, CommitChecksContract,
+    check_platform_identity, check_toolchain_identity, is_base_relative,
+    load_checks_contract_at_commit, replan_one_check, ChangeBasis, CheckChange,
+    CommitChecksContract,
 };
 use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot};
+use crate::execution::selection::{related_check_command, whole_suite_command};
 use crate::issues::relations::{canonicalize_issue_uri, resolve_issue_uri};
 use crate::models::IssueStatus;
 use crate::orchestrator::Orchestrator;
@@ -1583,10 +1585,27 @@ pub struct CheckVerdictCoordinate {
     pub project_id: String,
     pub check_name: String,
     pub input_hash: String,
+    pub template_input_hash: Option<String>,
     pub governing_revision: ConfigRevision,
     pub verdict_platforms: Vec<String>,
     pub verdict_environment_hash: String,
     pub scope: CheckVerdictScope,
+}
+
+impl CheckVerdictCoordinate {
+    fn lookup<'a>(&'a self, input_hash: &'a str) -> ReusableCheckLookup<'a> {
+        ReusableCheckLookup {
+            project_id: &self.project_id,
+            check_name: &self.check_name,
+            input_hash,
+            verdict_platforms: &self.verdict_platforms,
+            executor_ids: None,
+            check_semantics_id: cairn_checkenv::check_semantics_identity(),
+            verdict_environment_hash: &self.verdict_environment_hash,
+            result_schema_version: CHECK_RESULT_SCHEMA_VERSION as i64,
+            governing_revision: &self.governing_revision,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1602,22 +1621,37 @@ pub fn check_verdict_evidence(
     coordinate: &CheckVerdictCoordinate,
     expected: Option<&Value>,
 ) -> Result<GateOutcome, String> {
-    let lookup = ReusableCheckLookup {
-        project_id: &coordinate.project_id,
-        check_name: &coordinate.check_name,
-        input_hash: &coordinate.input_hash,
-        verdict_platforms: &coordinate.verdict_platforms,
-        executor_ids: None,
-        check_semantics_id: cairn_checkenv::check_semantics_identity(),
-        verdict_environment_hash: &coordinate.verdict_environment_hash,
-        result_schema_version: CHECK_RESULT_SCHEMA_VERSION as i64,
-        governing_revision: &coordinate.governing_revision,
-    };
+    let lookup = coordinate.lookup(&coordinate.input_hash);
+    let template_lookup = coordinate
+        .template_input_hash
+        .as_deref()
+        .map(|input_hash| coordinate.lookup(input_hash));
     let evidence = match &coordinate.scope {
-        CheckVerdictScope::ByKey => get_reusable_check_result(db, lookup)?
-            .map(|result| (result.entry.passed, result.entry.target_results_json)),
+        CheckVerdictScope::ByKey => {
+            let mut newest = get_reusable_check_result(db.clone(), lookup)?;
+            if let Some(template_lookup) = template_lookup {
+                let templated = get_reusable_check_result(db, template_lookup)?;
+                newest = match (newest, templated) {
+                    (Some(related), Some(templated))
+                        if templated.entry.ran_at > related.entry.ran_at =>
+                    {
+                        Some(templated)
+                    }
+                    (related, templated) => related.or(templated),
+                };
+            }
+            newest.map(|result| (result.entry.passed, result.entry.target_results_json))
+        }
         CheckVerdictScope::ExactHead { commit, tree_hash } => {
-            get_exact_check_observation(db, lookup, commit, tree_hash)?
+            match (
+                get_exact_check_observation(db.clone(), lookup, commit, tree_hash)?,
+                template_lookup,
+            ) {
+                (None, Some(template_lookup)) => {
+                    get_exact_check_observation(db, template_lookup, commit, tree_hash)?
+                }
+                (evidence, _) => evidence,
+            }
         }
     };
     let Some((passed, parsed)) = evidence else {
@@ -1710,10 +1744,12 @@ async fn check_verdict_coordinate(
     }
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
     let subtracts = crate::execution::lint_baseline::subtracts_base_findings(check_name);
+    let judged_against_base = is_base_relative(check_name, check) || subtracts;
+    let templated = whole_suite_command(check).is_ok_and(|whole| whole != check.command);
     let mut changed = None;
     let mut base_entries = None;
     let mut base_findings = None;
-    if is_base_relative(check_name, check) || subtracts {
+    if judged_against_base || templated {
         if let Ok(fork) =
             cairn_vcs::merge_base(&coordinate_repository, &commit, &integration_target).await
         {
@@ -1724,14 +1760,16 @@ async fn check_verdict_coordinate(
                 &commit,
             )
             .ok();
-            base_entries = crate::execution::checks::key_base_entries(
-                &checks,
-                &jj,
-                &coordinate_repository,
-                &fork.base,
-                &commit,
-                changed.as_deref().unwrap_or(&[]),
-            );
+            if judged_against_base {
+                base_entries = crate::execution::checks::key_base_entries(
+                    &checks,
+                    &jj,
+                    &coordinate_repository,
+                    &fork.base,
+                    &commit,
+                    changed.as_deref().unwrap_or(&[]),
+                );
+            }
             if subtracts {
                 let (jj, object_repository, repository, base, head, label, name, project) = (
                     jj.clone(),
@@ -1782,33 +1820,46 @@ async fn check_verdict_coordinate(
         },
         None => ChangeBasis::Unknown,
     };
-    let input_hash = check_result_key(
-        check,
-        inputs.for_check(check_name),
-        entries.as_deref(),
-        &tree_hash,
-        &check_platform_identity(),
-        check_toolchain_identity(),
-        CheckChange {
-            name: check_name,
-            basis,
-        },
-    );
-    let input_hash = match &workspace_policy {
-        Some(policy) => workspace_input_hash(&input_hash, check, policy, &extra_inputs),
-        None => input_hash,
+    let key = |command: &str| {
+        let input_hash = check_result_key_for_executed_command(
+            check,
+            command,
+            inputs.for_check(check_name),
+            entries.as_deref(),
+            &tree_hash,
+            &check_platform_identity(),
+            check_toolchain_identity(),
+            CheckChange {
+                name: check_name,
+                basis,
+            },
+        );
+        match &workspace_policy {
+            Some(policy) => workspace_input_hash(&input_hash, check, policy, &extra_inputs),
+            None => input_hash,
+        }
     };
+    let expected_toolchain = cairn_checkenv::expected_toolchain_identity_in(&repository);
+    let plan = changed
+        .as_deref()
+        .filter(|_| templated)
+        .and_then(|changed| {
+            replan_one_check(check_name, check, &inputs, changed, &expected_toolchain)
+        });
+    let command = related_check_command(check, plan.as_ref());
+    let input_hash = key(command);
+    let template_input_hash = (command != check.command).then(|| key(&check.command));
     let runtime = crate::execution::check_identity::verdict_runtime(check);
     let scope = if runtime.reuse_refusal().is_some() {
         CheckVerdictScope::ExactHead { commit, tree_hash }
     } else {
         CheckVerdictScope::ByKey
     };
-    let expected_toolchain = cairn_checkenv::expected_toolchain_identity_in(&repository);
     Some(CheckVerdictCoordinate {
         project_id,
         check_name: check_name.to_string(),
         input_hash,
+        template_input_hash,
         governing_revision,
         scope,
         verdict_platforms: verdict_platforms(check),

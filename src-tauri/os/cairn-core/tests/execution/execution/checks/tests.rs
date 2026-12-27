@@ -1577,9 +1577,46 @@ fn main_impact_moves_mains_full_key_and_a_partial_verdict_never_stands_in() {
     let refused = plan_at(&base, Some(&[change("docs/x.md")]))
         .expect_err("a docs-only branch change owes no branch verdict");
     assert_eq!(refused, not_applicable_to_change("rust-tests"));
-    let (related, related_key) =
-        plan_at(&base, Some(&[change("src/a.rs")])).expect("a source change plans a related run");
+    let changed = [change("src/a.rs")];
+    let basis = ChangeBasis::Against {
+        changed: &changed,
+        base_entries: None,
+        base_findings: None,
+    };
+    let head = tree("2", "1", "1");
+    let (related, related_key) = manual_check_plan(
+        &checks,
+        &resolved,
+        Some(&head),
+        "tree",
+        "rust-tests",
+        temp.path(),
+        basis,
+        Some(&changed),
+    )
+    .expect("a source change plans a related run");
     assert_eq!(related.scope, CheckScope::Partial);
+
+    let expected = cairn_checks::check_identity::expected_planning_toolchain(&checks, temp.path());
+    let review = key_review_tree_plans(
+        plan_checks(&checks, &resolved, &changed, &expected),
+        &checks,
+        &resolved,
+        &head,
+        "tree",
+        &cairn_checks::check_identity::check_platform_identity(),
+        check_toolchain_identity(),
+        basis,
+    );
+    let [(review_plan, review_key)] = review.as_slice() else {
+        panic!("expected one review lane");
+    };
+    assert_eq!(&related_key, review_key);
+    assert!(!related.verdict_environment_names.is_empty());
+    assert_eq!(
+        effective_verdict_environment_hash(&related, &[]),
+        effective_verdict_environment_hash(review_plan, &[]),
+    );
     assert_ne!(
         related_key, covered,
         "a related verdict never answers main's whole-suite question"

@@ -254,6 +254,27 @@ pub fn captured_keys(
     keys_by(f, jj, store, head, base, check_input_hashes)
 }
 
+#[doc(hidden)]
+pub fn captured_keys_under(
+    f: &Fixture,
+    jj: &cairn_core_base::jj::JjEnv,
+    store: &Path,
+    head: &str,
+    base: &str,
+    semantics: &str,
+) -> OwnedHeadVerdictKeys {
+    keys_by(
+        f,
+        jj,
+        store,
+        head,
+        base,
+        |checks, inputs, entries, tree_hash, basis| {
+            check_input_hashes_under_semantics(checks, inputs, entries, tree_hash, basis, semantics)
+        },
+    )
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn captured_whole_suite_keys(

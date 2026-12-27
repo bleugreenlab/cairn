@@ -296,6 +296,43 @@ pub struct PlannedWriteWave {
     pub(super) transport_ref: Option<String>,
 }
 
+struct RangeKeying<'a> {
+    inputs: &'a ResolvedInputs,
+    entries: Option<&'a [(String, String)]>,
+    tree_hash: &'a str,
+    basis: ChangeBasis<'a>,
+    workspace_policy: Option<&'a crate::config::project_settings::ExecutionProjectPolicy>,
+    extra_inputs: &'a HashMap<String, Vec<String>>,
+}
+
+impl RangeKeying<'_> {
+    // WHY: The wave may run a narrower baseline delta, but its verdict answers for the whole branch range.
+    fn key(&self, name: &str, check: &CheckCommand, range_plan: Option<&CheckPlan>) -> String {
+        let key = crate::execution::check_identity::check_result_key_for_executed_command(
+            check,
+            crate::execution::selection::related_check_command(check, range_plan),
+            self.inputs.for_check(name),
+            self.entries,
+            self.tree_hash,
+            &check_platform_identity(),
+            check_toolchain_identity(),
+            CheckChange {
+                name,
+                basis: self.basis,
+            },
+        );
+        match self.workspace_policy {
+            Some(policy) => crate::execution::check_identity::workspace_input_hash(
+                &key,
+                check,
+                policy,
+                self.extra_inputs,
+            ),
+            None => key,
+        }
+    }
+}
+
 // WHY: VCS inspection and cache reads block on subprocesses and joined threads; async callers must offload planning.
 #[doc(hidden)]
 pub fn plan_write_wave(planning: WriteWavePlanning) -> Option<Result<PlannedWriteWave, String>> {
@@ -398,6 +435,14 @@ pub fn plan_write_wave(planning: WriteWavePlanning) -> Option<Result<PlannedWrit
             .into_iter()
             .map(|row| (row.check_name.clone(), row))
             .collect();
+    let keying = RangeKeying {
+        inputs: &inputs,
+        entries: entries.as_deref(),
+        tree_hash: &tree_hash,
+        basis,
+        workspace_policy: workspace_policy.as_ref(),
+        extra_inputs: &extra_inputs,
+    };
     let keyed: Vec<(CheckPlan, String)> = plans
         .into_iter()
         .map(|plan| {
@@ -405,27 +450,7 @@ pub fn plan_write_wave(planning: WriteWavePlanning) -> Option<Result<PlannedWrit
                 .get(&plan.name)
                 .expect("planned check must retain its configured definition");
             let selector = inputs.for_check(&plan.name);
-            let input_hash = check_input_hash(
-                check,
-                selector,
-                entries.as_deref(),
-                &tree_hash,
-                CheckChange {
-                    name: &plan.name,
-                    basis,
-                },
-            );
-            let input_hash = workspace_policy
-                .as_ref()
-                .map(|policy| {
-                    crate::execution::check_identity::workspace_input_hash(
-                        &input_hash,
-                        check,
-                        policy,
-                        &extra_inputs,
-                    )
-                })
-                .unwrap_or(input_hash);
+            let input_hash = keying.key(&plan.name, check, Some(&plan));
             let should_reselect =
                 get_check_result(db.clone(), &project_id, &plan.name, &input_hash)
                     .ok()
@@ -435,8 +460,9 @@ pub fn plan_write_wave(planning: WriteWavePlanning) -> Option<Result<PlannedWrit
                 let selected_changed = selected_changed_files_for_miss(
                     baseline_by_check.get(&plan.name),
                     entries.as_deref(),
+                    &base,
                     check,
-                    &inputs,
+                    &extra_inputs,
                     selector,
                     &changed,
                     &blobs,
@@ -2899,33 +2925,23 @@ pub fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String> {
         base_entries: base_entries.as_deref(),
         base_findings: base_findings.as_ref(),
     };
+    let keying = RangeKeying {
+        inputs: &inputs,
+        entries: entries.as_deref(),
+        tree_hash: &tree_hash,
+        basis,
+        workspace_policy: workspace_policy.as_ref(),
+        extra_inputs: &extra_inputs,
+    };
     let mut rekeyed = Vec::with_capacity(plans.len());
     let mut invalidated = Vec::new();
     for (index, plan) in plans.into_iter().enumerate() {
         let check = checks
             .get(&plan.name)
             .expect("planned check must retain its configured definition");
-        let key_after = check_input_hash(
-            check,
-            inputs.for_check(&plan.name),
-            entries.as_deref(),
-            &tree_hash,
-            CheckChange {
-                name: &plan.name,
-                basis,
-            },
-        );
-        let key_after = workspace_policy
-            .as_ref()
-            .map(|policy| {
-                crate::execution::check_identity::workspace_input_hash(
-                    &key_after,
-                    check,
-                    policy,
-                    &extra_inputs,
-                )
-            })
-            .unwrap_or(key_after);
+        let range_plan =
+            replan_one_check(&plan.name, check, &inputs, &changed, &expected_toolchain);
+        let key_after = keying.key(&plan.name, check, range_plan.as_ref());
         if verdict_survives_fix(
             fix_landed_on_tested_base,
             index == folded_by,
@@ -2938,9 +2954,7 @@ pub fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String> {
             rekeyed.push((plan, key_after));
             continue;
         }
-        let mut replanned =
-            replan_one_check(&plan.name, check, &inputs, &changed, &expected_toolchain)
-                .unwrap_or_else(|| plan.clone());
+        let mut replanned = range_plan.unwrap_or(plan);
         if let Some(policy) = &workspace_policy {
             replanned.workspace_inputs_reusable =
                 crate::execution::check_identity::workspace_inputs_reusable(policy);

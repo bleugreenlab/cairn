@@ -473,6 +473,199 @@ async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
     let _ = moved_to;
 }
 
+const RELATED_CONFIG: &str = "checks:\n  related:\n    command: tool related {changedFiles}\n    impact:\n      - src/**\n    when: write\n";
+
+fn record_pass(db: &Arc<LocalDb>, key: &str, tree: &str, commit: &str) {
+    cairn_core::execution::cache::store_check_result(
+        db.clone(),
+        cairn_core::execution::cache::CheckResultCacheWrite {
+            project_id: "project".into(),
+            tree_hash: tree.into(),
+            input_hash: key.into(),
+            check_name: "related".into(),
+            exit_code: 0,
+            passed: true,
+            output_tail: String::new(),
+            duration_ms: 1,
+            target_results_json: None,
+            job_id: Some("job".into()),
+            cached: Some(false),
+            failure_kind: None,
+            executor_id: None,
+            executor_device_id: None,
+            executor_connection_generation: None,
+            executor_cell_id: None,
+            executor_lease_epoch: None,
+            executor_started_at_unix_ms: None,
+            executor_finished_at_unix_ms: None,
+            toolchain_fingerprint: None,
+            defined_by_commit_sha: Some(commit.into()),
+            environment_fingerprint: String::new(),
+            verdict_platform: None,
+            verdict_arch: None,
+            verdict_environment_hash: None,
+            transient_within_grace: false,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(jj)]
+async fn a_wave_narrowed_to_its_baseline_delta_keys_the_whole_branch_range() {
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let repo = project.path().to_path_buf();
+    init_project(&repo);
+    cairn_core::config::trust_for_test(&repo, "project");
+    let base = commit(
+        &repo,
+        &[
+            (".cairn/config.yaml", RELATED_CONFIG),
+            ("src/lib.rs", "lib\n"),
+        ],
+        "main",
+    );
+    git(&repo, &["checkout", "-q", "-b", "agent/feature"]);
+    let first = commit(&repo, &[("src/a.rs", "a\n")], "first write");
+    let second = commit(&repo, &[("src/b.rs", "b\n")], "second write");
+    let fixed = commit(&repo, &[("src/c.rs", "c\n")], "a fixer's fold");
+
+    let jj = cairn_core_base::jj::environment(&bin, home.path());
+    let coordinates = {
+        let (jj, home, repo) = (jj.clone(), home.path().to_path_buf(), repo.clone());
+        tokio::task::spawn_blocking(move || coordinate(&jj, &home, &repo))
+            .await
+            .unwrap()
+    };
+    let recorded = Arc::new(cairn_core_base::storage::migrated_test_db("range-key.db").await);
+    recorded
+        .execute_script(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('project','default','Project','project','/tmp/project',1,1);
+             INSERT INTO jobs(id,project_id,branch,status,created_at,updated_at)
+               VALUES('job','project','agent/feature','running',1,1);",
+        )
+        .await
+        .unwrap();
+    let fresh = Arc::new(cairn_core_base::storage::migrated_test_db("range-key-fresh.db").await);
+    let plan = |db: &Arc<LocalDb>, head: &str| {
+        let planning = wave_planning(&jj, &coordinates, &repo, db, &base, head);
+        async move {
+            tokio::task::spawn_blocking(move || plan_write_wave(planning))
+                .await
+                .unwrap()
+                .expect("related applies to a src change")
+                .unwrap()
+        }
+    };
+
+    let at_first = plan(&recorded, &first).await;
+    assert_eq!(at_first.keyed[0].0.command, "tool related src/a.rs");
+    record_pass(
+        &recorded,
+        key_of(&at_first.keyed, "related"),
+        &at_first.tree_hash,
+        &first,
+    );
+
+    let narrowed = plan(&recorded, &second).await;
+    let whole = plan(&fresh, &second).await;
+    assert_eq!(
+        narrowed.keyed[0].0.command, "tool related src/b.rs",
+        "the pass at the first write leaves only the second write's file to run"
+    );
+    assert_eq!(whole.keyed[0].0.command, "tool related src/a.rs src/b.rs");
+    assert_eq!(
+        key_of(&narrowed.keyed, "related"),
+        key_of(&whole.keyed, "related"),
+        "narrowing the run does not move the verdict's coordinate"
+    );
+
+    let checks = wave_planning(&jj, &coordinates, &repo, &fresh, &base, &second)
+        .contract
+        .checks;
+    let entries = cairn_core_base::jj::tree_entries(&jj, &coordinates, &second).unwrap();
+    let inputs = cairn_core::execution::inputs::ResolvedInputs::resolve(
+        &checks,
+        &HashMap::new(),
+        &cairn_core::execution::inputs::TreeSnapshot::empty(),
+    );
+    let changed =
+        cairn_core_base::jj::logical_changed_files(&jj, &coordinates, &base, &second).unwrap();
+    let (_, manual_key) = cairn_core::execution::selection::manual_check_plan(
+        &checks,
+        &inputs,
+        Some(&entries),
+        &whole.tree_hash,
+        "related",
+        &repo,
+        cairn_core::execution::check_identity::ChangeBasis::Unknown,
+        Some(&changed),
+    )
+    .unwrap();
+    assert_eq!(
+        key_of(&narrowed.keyed, "related"),
+        manual_key,
+        "a related manual run at the same head answers for the wave"
+    );
+
+    let replan = |head: &str| {
+        let planning = FixReplanning {
+            governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
+                head.to_string(),
+            ),
+            workspace_policy: None,
+            jj: jj.clone(),
+            repository: coordinates.clone(),
+            object_repository: repo.clone(),
+            base: base.clone(),
+            head: head.to_string(),
+            checks: checks.clone(),
+            extra_inputs: HashMap::new(),
+            plans: narrowed
+                .keyed
+                .iter()
+                .map(|(plan, _)| plan.clone())
+                .collect(),
+            keys_before: narrowed.keyed.iter().map(|(_, key)| key.clone()).collect(),
+            folded_by: 0,
+            fixed_paths: Vec::new(),
+            fix_landed_on_tested_base: false,
+            db: recorded.clone(),
+            project_id: "project".into(),
+        };
+        async move {
+            tokio::task::spawn_blocking(move || replan_onto_fix(planning))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let (unmoved, invalidated, _, _) = replan(&second).await;
+    assert!(
+        invalidated.is_empty(),
+        "rekeying a narrowed lane at its own head finds its own key"
+    );
+    assert_eq!(unmoved[0].0.command, "tool related src/b.rs");
+
+    let (rekeyed, invalidated, _, _) = replan(&fixed).await;
+    let at_fix = plan(&fresh, &fixed).await;
+    assert_eq!(invalidated, [0]);
+    assert_eq!(
+        rekeyed[0].0.command,
+        "tool related src/a.rs src/b.rs src/c.rs"
+    );
+    assert_eq!(
+        key_of(&rekeyed, "related"),
+        key_of(&at_fix.keyed, "related"),
+        "the rekeyed lane is keyed as the fixed commit's own wave keys it"
+    );
+}
+
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses_the_parent() {

@@ -2,8 +2,8 @@ use cairn_checks::cache::CheckReuseScope;
 pub(crate) use cairn_checks::cache::{head_verdicts, head_verdicts_conn};
 pub use cairn_checks::check_identity::check_toolchain_identity;
 pub(crate) use cairn_checks::check_identity::{
-    check_input_hash, check_platform_identity, check_result_key, is_base_relative,
-    needs_executor_base_content, transport_paths, ChangeBasis, CheckChange,
+    check_platform_identity, is_base_relative, needs_executor_base_content, transport_paths,
+    ChangeBasis, CheckChange,
 };
 use cairn_fleet::check_declaration::{BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1429,11 +1429,38 @@ pub(crate) use cairn_checks::selection::{
     replan_one_check, retain_gating_platform_plans, turn_end_plans,
 };
 
+fn baseline_range_command(
+    latest: &CheckResultCacheEntry,
+    base: &str,
+    check: &CheckCommand,
+    baseline_inputs: &ResolvedInputs,
+    tree: &TreeBlobs<'_>,
+) -> Option<String> {
+    use crate::execution::selection::{related_check_command, whole_suite_command};
+    if whole_suite_command(check).ok()? == check.command {
+        return None;
+    }
+    let commit = latest.governing_revision.as_ref()?.in_tree_commit()?;
+    let changed = logical_changed_files(tree.jj, tree.repository, base, commit)
+        .inspect_err(|error| {
+            log::warn!(
+                "when:write checks: the range {base}..{commit} that {}'s baseline was keyed on is \
+                 unreadable: {error}; using cumulative selection",
+                latest.check_name
+            )
+        })
+        .ok()?;
+    let plan = replan_one_check(&latest.check_name, check, baseline_inputs, &changed, "");
+    Some(related_check_command(check, plan.as_ref()).to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn selected_changed_files_for_miss(
     latest: Option<&CheckResultCacheEntry>,
     current_entries: Option<&[(String, String)]>,
+    base: &str,
     check: &CheckCommand,
-    inputs: &ResolvedInputs,
+    extra_inputs: &HashMap<String, Vec<String>>,
     selector: &InputSelector,
     cumulative: &[GraphFileChange],
     tree: &TreeBlobs<'_>,
@@ -1458,13 +1485,19 @@ fn selected_changed_files_for_miss(
         }
     };
     let baseline_snapshot = TreeSnapshot::new(Some(&baseline_entries), tree);
-    let baseline_selector = inputs.resolve_for_tree(check, &baseline_snapshot);
+    let baseline_inputs = ResolvedInputs::resolve(
+        &HashMap::from([(latest.check_name.clone(), check.clone())]),
+        extra_inputs,
+        &baseline_snapshot,
+    );
+    let baseline_command = baseline_range_command(latest, base, check, &baseline_inputs, tree);
     baseline_delta_changed_files(
         Some(latest),
         Some(&baseline_entries),
         Some(current_entries),
         check,
-        &baseline_selector,
+        baseline_command.as_deref(),
+        baseline_inputs.for_check(&latest.check_name),
         selector,
         &check_platform_identity(),
         check_toolchain_identity(),

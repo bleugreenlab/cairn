@@ -2271,8 +2271,7 @@ fn filed_request_restart_before_grant_for(
                 &contract.context.input_hash,
                 &contract.configured_check,
                 &contract.placement,
-                contract.plan.resource_class,
-                contract.plan.memory_class,
+                &contract.plan,
                 contract.timeout_ms,
                 cairn_core::execution::cache::InfraScopes::head_only(
                     SUBJECT_JOB,

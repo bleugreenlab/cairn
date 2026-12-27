@@ -1186,7 +1186,7 @@ mod tests {
 }
 
 use crate::cache::CheckResultCacheEntry;
-use crate::check_identity::{check_result_key, ChangeBasis, CheckChange};
+use crate::check_identity::{ChangeBasis, CheckChange};
 use cairn_config::project_settings::{CheckPolicy, CheckWhen};
 use std::collections::BTreeMap;
 
@@ -1289,19 +1289,26 @@ fn baseline_matches_current_contract(
     baseline: &CheckResultCacheEntry,
     baseline_entries: &[(String, String)],
     check: &CheckCommand,
+    baseline_command: Option<&str>,
     baseline_selector: &InputSelector,
     platform: &str,
     toolchain: &str,
 ) -> bool {
-    check_result_key(
-        check,
-        baseline_selector,
-        Some(baseline_entries),
-        &baseline.tree_hash,
-        platform,
-        toolchain,
-        CheckChange::unknown(&baseline.check_name),
-    ) == baseline.input_hash
+    [Some(check.command.as_str()), baseline_command]
+        .into_iter()
+        .flatten()
+        .any(|command| {
+            check_result_key_for_executed_command(
+                check,
+                command,
+                baseline_selector,
+                Some(baseline_entries),
+                &baseline.tree_hash,
+                platform,
+                toolchain,
+                CheckChange::unknown(&baseline.check_name),
+            ) == baseline.input_hash
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1310,6 +1317,7 @@ pub fn baseline_delta_changed_files(
     baseline_entries: Option<&[(String, String)]>,
     current_entries: Option<&[(String, String)]>,
     check: &CheckCommand,
+    baseline_command: Option<&str>,
     baseline_selector: &InputSelector,
     current_selector: &InputSelector,
     platform: &str,
@@ -1326,6 +1334,7 @@ pub fn baseline_delta_changed_files(
         latest,
         baseline,
         check,
+        baseline_command,
         baseline_selector,
         platform,
         toolchain,
@@ -1386,6 +1395,13 @@ use crate::check_identity::{
 };
 use std::path::Path;
 
+pub fn related_check_command<'a>(check: &'a CheckCommand, plan: Option<&'a CheckPlan>) -> &'a str {
+    plan.filter(|plan| {
+        plan.applies && plan.scope == CheckScope::Partial && plan.config_error.is_none()
+    })
+    .map_or(check.command.as_str(), |plan| plan.command.as_str())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn manual_check_plan(
     checks: &HashMap<String, CheckCommand>,
@@ -1422,9 +1438,14 @@ pub fn manual_check_plan(
             "configured check {check_name:?} is unrunnable: {error}"
         ));
     }
+    let command = if plan.scope == CheckScope::Partial {
+        related_check_command(check, Some(&plan))
+    } else {
+        &plan.command
+    };
     let key = check_result_key_for_executed_command(
         check,
-        &plan.command,
+        command,
         inputs.for_check(check_name),
         entries,
         tree_hash,

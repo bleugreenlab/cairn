@@ -50,7 +50,7 @@ pub async fn list_check_results_for_inputs_conn(
     lanes.sort();
     let sql = head_rows_sql();
     let mut out = Vec::new();
-    for (check_name, input_hash) in lanes {
+    for (check_name, _) in lanes {
         let platforms = checks
             .get(check_name)
             .map(crate::check_identity::verdict_platforms)
@@ -59,8 +59,12 @@ pub async fn list_check_results_for_inputs_conn(
             suppression: &scope,
             platforms: &platforms,
         };
-        let rows =
-            own_lane_rows(conn, &sql, project_id, check_name, input_hash, head, scope).await?;
+        let mut rows = Vec::new();
+        for input_hash in head.current_hashes(check_name) {
+            rows.extend(
+                own_lane_rows(conn, &sql, project_id, check_name, input_hash, head, scope).await?,
+            );
+        }
         let current = crate::verdict::select_lane_row(rows);
         let answered = current
             .as_ref()
@@ -193,16 +197,20 @@ async fn earlier_build_lane(
 ) -> DbResult<Option<crate::verdict::LaneRow>> {
     use crate::verdict::{entry_existence, select_lane_row};
     let mut attempt = None;
-    for build in head.earlier_builds {
-        let Some(input_hash) = build.input_hashes.get(check_name) else {
-            continue;
-        };
-        let rows =
-            own_lane_rows(conn, sql, project_id, check_name, input_hash, head, scope).await?;
+    for (build, keyed) in head.earlier_build_hashes() {
+        let mut rows = Vec::new();
+        for input_hash in keyed
+            .iter()
+            .filter_map(|keys| keys.input_hashes.get(check_name))
+        {
+            rows.extend(
+                own_lane_rows(conn, sql, project_id, check_name, input_hash, head, scope).await?,
+            );
+        }
         let Some(mut lane) = select_lane_row(rows) else {
             continue;
         };
-        lane.earlier_build = Some(build.build.clone());
+        lane.earlier_build = Some(build.to_string());
         if entry_existence(&lane.row).answers_the_lane() {
             return Ok(Some(lane));
         }
@@ -592,10 +600,42 @@ pub struct HeadVerdictKeys<'a> {
     pub expected_toolchain: &'a str,
 }
 
+impl<'a> HeadVerdictKeys<'a> {
+    // WHY: Rows recorded before related lanes were keyed by their expanded command
+    // carry the configured template's key. Those keys arrive as an extra entry under
+    // the semantics that recorded them, which can be the current semantics.
+    fn current_hashes(self, check_name: &str) -> Vec<&'a str> {
+        self.input_hashes
+            .get(check_name)
+            .into_iter()
+            .chain(
+                self.earlier_builds
+                    .iter()
+                    .filter(|keys| keys.is_current())
+                    .filter_map(|keys| keys.input_hashes.get(check_name)),
+            )
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn earlier_build_hashes(self) -> impl Iterator<Item = (&'a str, &'a [BuildInputHashes])> {
+        self.earlier_builds
+            .chunk_by(|left, right| left.build == right.build)
+            .filter(|keyed| !keyed[0].is_current())
+            .map(|keyed| (keyed[0].build.as_str(), keyed))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildInputHashes {
     pub build: String,
     pub input_hashes: std::collections::HashMap<String, String>,
+}
+
+impl BuildInputHashes {
+    fn is_current(&self) -> bool {
+        self.build == cairn_checkenv::check_semantics_identity()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -8928,7 +8968,7 @@ pub async fn head_verdicts_conn(
         head.governing_revision,
         cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. }
     );
-    for (name, input_hash) in head.input_hashes {
+    for name in head.input_hashes.keys() {
         let Some(check) = checks.get(name) else {
             continue;
         };
@@ -8937,32 +8977,38 @@ pub async fn head_verdicts_conn(
         }) {
             continue;
         }
-        let reused = reusable_verdict_for_check_conn(
-            conn,
-            project_id,
-            head.governing_revision,
-            name,
-            check,
-            input_hash,
-            head.expected_toolchain,
-        )
-        .await;
+        let current = head.current_hashes(name);
+        let mut reused = Vec::new();
+        for input_hash in &current {
+            reused.extend(
+                reusable_verdict_for_check_conn(
+                    conn,
+                    project_id,
+                    head.governing_revision,
+                    name,
+                    check,
+                    input_hash,
+                    head.expected_toolchain,
+                )
+                .await
+                .map(|reused| reused.entry),
+            );
+        }
         let subtracting = crate::lint_baseline::subtracts_base_findings(name);
-        if reused.is_none() && !subtracting {
+        if reused.is_empty() && !subtracting {
             continue;
         }
-        let reused = reused.map(|reused| reused.entry);
         let own = by_name.remove(name);
         let earlier_build = own.as_ref().and_then(|own| own.earlier_build.clone());
         let mut candidates: Vec<_> = match own {
-            Some(own) if earlier_build.is_some() && reused.is_some() => {
+            Some(own) if earlier_build.is_some() && !reused.is_empty() => {
                 reused.into_iter().chain(own.newer_attempt).collect()
             }
             Some(own) => std::iter::once(own.row)
                 .chain(reused)
                 .chain(own.newer_attempt)
                 .collect(),
-            None => reused.into_iter().collect(),
+            None => reused,
         };
         if subtracting {
             let platforms = crate::check_identity::verdict_platforms(check);
@@ -8985,7 +9031,8 @@ pub async fn head_verdicts_conn(
             candidates = judged;
         }
         if let Some(mut lane) = select_lane_row(candidates) {
-            lane.earlier_build = earlier_build.filter(|_| lane.row.input_hash != *input_hash);
+            lane.earlier_build =
+                earlier_build.filter(|_| !current.contains(&lane.row.input_hash.as_str()));
             by_name.insert(name.clone(), lane);
         }
     }
