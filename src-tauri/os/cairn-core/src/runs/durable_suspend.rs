@@ -3352,18 +3352,26 @@ impl<'a> From<&'a String> for Answer<'a> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Resolvers {
+    live: std::sync::Mutex<HashSet<String>>,
+    released: tokio::sync::Notify,
+}
+
 #[doc(hidden)]
 pub struct ResolverGuard {
-    resolvers: Arc<std::sync::Mutex<HashSet<String>>>,
+    resolvers: Arc<Resolvers>,
     id: String,
 }
 
 impl Drop for ResolverGuard {
     fn drop(&mut self) {
         self.resolvers
+            .live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.id);
+        self.resolvers.released.notify_waiters();
     }
 }
 
@@ -3371,6 +3379,7 @@ impl Drop for ResolverGuard {
 pub fn claim_resolver(orch: &Orchestrator, id: &str) -> Option<ResolverGuard> {
     let claimed = orch
         .suspension_resolvers
+        .live
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(id.to_string());
@@ -3380,8 +3389,21 @@ pub fn claim_resolver(orch: &Orchestrator, id: &str) -> Option<ResolverGuard> {
     })
 }
 
+async fn await_resolver(orch: &Orchestrator, id: &str) -> ResolverGuard {
+    loop {
+        // WHY: a `Notified` hears every `notify_waiters` after its creation, so it must exist before
+        // the claim is tried or a release between the two is missed.
+        let released = orch.suspension_resolvers.released.notified();
+        if let Some(guard) = claim_resolver(orch, id) {
+            return guard;
+        }
+        released.await;
+    }
+}
+
 pub fn live_resolvers(orch: &Orchestrator) -> HashSet<String> {
     orch.suspension_resolvers
+        .live
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
@@ -3421,12 +3443,19 @@ pub async fn drive_resolution<'a>(
     replay: bool,
 ) {
     let result = result.into();
-    let Some(guard) = claim_resolver(orch, &record.id) else {
-        log::info!(
-            "suspension {} already has a live resolver in this host; deferring to it",
-            record.id
-        );
-        return;
+    let guard = if replay {
+        // WHY: this caller already moved the row to `resolving`, and the guard's holder may stand
+        // down on seeing that, so deferring to it could leave the row with no driver.
+        await_resolver(orch, &record.id).await
+    } else {
+        let Some(guard) = claim_resolver(orch, &record.id) else {
+            log::info!(
+                "suspension {} already has a live resolver in this host; deferring to it",
+                record.id
+            );
+            return;
+        };
+        guard
     };
     drive_claimed(orch, db, record, result, replay, &guard).await;
 }

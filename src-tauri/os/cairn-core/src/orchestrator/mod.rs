@@ -926,7 +926,7 @@ impl OrchestratorBuilder {
             codemap_refresh_in_flight: Arc::new(Mutex::new(HashSet::new())),
             impact_graphs: Arc::default(),
             session_reseed_fallback_attempted: Arc::new(Mutex::new(HashSet::new())),
-            suspension_resolvers: Arc::new(Mutex::new(HashSet::new())),
+            suspension_resolvers: Arc::default(),
             wait_triggers: Arc::new(Mutex::new(HashSet::new())),
             adoption: Arc::default(),
             turn_end_checks_in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -1681,7 +1681,7 @@ pub struct Orchestrator {
     // `--resume`, so a second attempt is a duplicate or an unfixable failure.
     pub(crate) session_reseed_fallback_attempted: Arc<Mutex<HashSet<String>>>,
 
-    pub(crate) suspension_resolvers: Arc<Mutex<HashSet<String>>>,
+    pub(crate) suspension_resolvers: Arc<crate::runs::durable_suspend::Resolvers>,
     pub(crate) wait_triggers: Arc<Mutex<HashSet<String>>>,
     #[doc(hidden)]
     pub adoption: Arc<crate::runs::batches::adopted::AdoptionState>,

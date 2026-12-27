@@ -5713,6 +5713,79 @@ async fn a_timer_and_a_notice_racing_leave_one_answer_and_one_successor() {
         .await;
 }
 
+async fn notice_claims_under_a_held_guard() -> (Orchestrator, Record, ResolverGuard) {
+    let (orch, base, _) = durable_env().await;
+    let wait = ten_minute_wait(base);
+    insert(&orch.db.local, &wait).await.unwrap();
+    register_warm(&orch);
+    seed_system_direct(
+        &orch,
+        "chk-1",
+        cairn_core::internal::orchestrator::attention_push::Wake::Wake,
+        CHECK_SETTLED,
+    )
+    .await;
+    let holder = claim_resolver(&orch, &wait.id).unwrap();
+    assert_eq!(
+        nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue).unwrap(),
+        NudgeOutcome::SupersededWait {
+            labels: vec!["waitFor: duration".into()]
+        }
+    );
+    // WHY: on the current-thread runtime one yield polls the notice's spawned drive, which reaches
+    // the held guard before its first await.
+    tokio::task::yield_now().await;
+    assert_eq!(wait_state(&orch).await, "resolving");
+    (orch, wait, holder)
+}
+
+async fn assert_the_notice_answered_once(orch: &Orchestrator) {
+    eventually_resolved_turns(orch, 1).await;
+    assert_eq!(tool_result_count(orch).await, 1, "one answer");
+    assert_eq!(resolution(orch).await["outcome"], "superseded_by_notice");
+    assert_eq!(resume_cause(orch).await, "system");
+    assert_eq!(wait_state(orch).await, "resolved");
+}
+
+#[tokio::test]
+async fn a_notice_that_claims_under_a_timers_guard_drives_once_the_timer_stands_down() {
+    let (orch, wait, timer) = notice_claims_under_a_held_guard().await;
+    resolve(&orch, &orch.db.local, &wait, ELAPSED, false)
+        .await
+        .unwrap();
+    assert_eq!(wait_state(&orch).await, "resolving", "the timer stood down");
+    assert_eq!(tool_result_count(&orch).await, 0);
+    drop(timer);
+    assert_the_notice_answered_once(&orch).await;
+}
+
+#[tokio::test]
+async fn a_claimed_wait_is_driven_when_the_guards_holder_leaves_without_driving() {
+    let (orch, _, holder) = notice_claims_under_a_held_guard().await;
+    drop(holder);
+    assert_the_notice_answered_once(&orch).await;
+}
+
+#[tokio::test]
+async fn a_drive_that_waited_for_the_guard_adds_nothing_to_a_finished_wait() {
+    let (orch, wait, holder) = notice_claims_under_a_held_guard().await;
+    let waiting = cairn_common::task::spawn({
+        let (orch, wait) = (orch.clone(), wait.clone());
+        async move { drive_resolution(&orch, &orch.db.local, &wait, ELAPSED, true).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "it waits for the guard");
+    resolve(&orch, &orch.db.local, &wait, ELAPSED, true)
+        .await
+        .unwrap();
+    drop(holder);
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the released guard wakes the waiting drive")
+        .unwrap();
+    assert_the_notice_answered_once(&orch).await;
+}
+
 #[tokio::test]
 async fn a_notice_resumes_a_codex_duration_park_with_its_goal_reactivated() {
     let (orch, batch, requests, goal_status) = owned_goal_env().await;
