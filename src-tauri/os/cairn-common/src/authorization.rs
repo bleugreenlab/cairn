@@ -937,7 +937,10 @@ impl AuthorityRequest {
         self.is_queue_move()
             || matches!(
                 (&self.scope.place, self.scope.action),
-                (AuthorityPlace::Executor { .. }, AuthorityAction::Write)
+                (
+                    AuthorityPlace::Executor { .. },
+                    AuthorityAction::Write | AuthorityAction::Enroll
+                )
             )
     }
 }
@@ -1704,6 +1707,7 @@ pub enum AuthorityReason {
     BranchCatchUpMode,
     ProjectLibraryTrust,
     MachineServiceSelection,
+    NodeProfile,
     ExecutorLease,
     SecretSlotUse,
     BucketAccess,
@@ -1727,6 +1731,7 @@ impl AuthorityReason {
             AuthorityReason::BranchCatchUpMode => "branch_catch_up_mode",
             AuthorityReason::ProjectLibraryTrust => "project_library_trust",
             AuthorityReason::MachineServiceSelection => "machine_service_selection",
+            AuthorityReason::NodeProfile => "node_profile",
             AuthorityReason::ExecutorLease => "executor_lease",
             AuthorityReason::SecretSlotUse => "secret_slot_use",
             AuthorityReason::BucketAccess => "bucket_access",

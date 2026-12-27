@@ -12217,6 +12217,10 @@ pub struct LearnedResourceEstimate {
 /// reference custody, pre-start recovery bookkeeping, and conditional withdrawal
 /// acknowledged by the executor before command startup.
 ///
+/// Executors on a dedicated node report its measured host profile in an additive,
+/// defaulted capability field. No placement or admission decision reads it. An
+/// older executor omits it and the runner shows that no profile was reported.
+///
 /// The runner refuses a requested check at admission when its branch has moved
 /// past the commit it captured. The refusal comes before the check can be
 /// offered, so no executor hears of it, and every check that is admitted sends
@@ -13573,6 +13577,8 @@ pub struct ExecutorCapabilities {
     pub isolated_bucket_projections: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub memory_limited_cargo_jobs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Box<crate::node_profile::NodeStatus>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -31879,6 +31885,7 @@ mod tests {
                 fence_unavailable: None,
                 isolated_bucket_projections: false,
                 memory_limited_cargo_jobs: false,
+                node: None,
             },
             current_load: 1,
             observed_at_unix_ms: 4,

@@ -44,6 +44,12 @@ pub(crate) const EXECUTOR_MACHINE_SERVICES: KeySpec = KeySpec::with_aliases(
     KeyType::Object,
     "{\"<pack>/<service>\": {} | {override:{command:\"/abs/path\"}} | null}: select the pack's artifact, an absolute override outside agent-writable directories, or unselect; send it on its own patch",
 );
+pub(crate) const EXECUTOR_NODE_PROFILE: KeySpec = KeySpec::with_aliases(
+    "nodeProfile",
+    &["node_profile"],
+    KeyType::Object,
+    "alone, remotely enrolled general Linux machines only: {admin?:\"user@host\", buildDevice?:\"/dev/...\" (formatted), orchAccount?, orchPort?, packageCache?:[\"IP:PORT\"]} ({} for defaults) makes it a dedicated node: drains it, waits for its work, applies the profile as root, restarts its executor and re-measures. preview:true lists what is pending without asking. The page shows its progress",
+);
 pub(crate) const EXECUTOR_REPAIRED: KeySpec = KeySpec::new(
     "repaired",
     KeyType::Bool,

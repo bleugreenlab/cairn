@@ -1,6 +1,7 @@
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::fleet::management;
+use cairn_core::internal::fleet::management::node::{self, NodeAuthority, NodeOptions};
 #[cfg(test)]
 use cairn_core::internal::fleet::ListenerFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -132,6 +133,101 @@ pub(crate) async fn machine_services_authority(
     Some(Prepared::Authority(management::machine_service_request(
         orch, &plan,
     )))
+}
+
+fn node_options(item: &ChangeItem) -> Option<Result<NodeOptions, String>> {
+    let payload = item.payload.as_ref()?.as_object()?;
+    let options = payload
+        .get("nodeProfile")
+        .or_else(|| payload.get("node_profile"))?;
+    if payload.len() != 1 {
+        return Some(Err(
+            "nodeProfile must be supplied alone; nothing changed".into()
+        ));
+    }
+    Some(
+        serde_json::from_value::<NodeOptions>(options.clone())
+            .map_err(|error| format!("invalid nodeProfile: {error}"))
+            .and_then(|options| options.validate().map(|()| options)),
+    )
+}
+
+pub(crate) async fn node_profile_authority(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    item: &ChangeItem,
+) -> Option<cairn_core::authorization::prepare::Prepared> {
+    use cairn_core::authorization::prepare::Prepared;
+    if item.mode != ChangeMode::Patch {
+        return None;
+    }
+    let options = node_options(item)?;
+    let CairnResource::Executor { name } =
+        super::super::target_resource_for_request(orch, request, item)
+            .await
+            .ok()?
+    else {
+        return None;
+    };
+    Some(
+        match options.and_then(|options| {
+            node::node_target(orch, &name)
+                .map(|target| node::node_authority_request(orch, &target, &options))
+        }) {
+            Ok(authority) => Prepared::Authority(authority),
+            Err(refusal) => Prepared::Refused(refusal),
+        },
+    )
+}
+
+async fn set_node_profile(
+    orch: &Orchestrator,
+    callback: &McpCallbackRequest,
+    name: &str,
+    options: NodeOptions,
+    dry_run: bool,
+) -> Result<String, String> {
+    use cairn_common::authorization::AuthorityDecision;
+    if dry_run {
+        return node::preview_node(orch, name, &options).await;
+    }
+    let target = node::node_target(orch, name)?;
+    let request = node::node_authority_request(orch, &target, &options);
+    let actor = cairn_core::authorization::resolve_actor(orch, callback)
+        .await
+        .ok_or_else(|| {
+            format!(
+                "Denied: making a machine a dedicated node acts as root on it, so it is the operator's to approve, and this request comes from no run that could ask. The operator runs `cairn node add {name}` in their own terminal, or an agent asks with this same patch, which raises their card. Asked: {}",
+                request.summary
+            )
+        })?;
+    let (decision, _event) =
+        cairn_core::authorization::authorize_recorded(&actor, &request).await?;
+    let grant_id = match decision {
+        AuthorityDecision::AllowedByGrant { grant_id, .. } => grant_id,
+        AuthorityDecision::Direct => {
+            return Err(
+                "Refused: applying a node profile was classified as direct work, which it never is; nothing changed"
+                    .into(),
+            )
+        }
+        AuthorityDecision::ApprovalRequired(reason) | AuthorityDecision::Forbidden(reason) => {
+            return Err(format!(
+                "{}. Send this same patch from an agent's `write` to raise the operator's card, or ask the operator to run `cairn node add {name}`.",
+                cairn_core::authorization::refusal_message(&request, reason)
+            ))
+        }
+    };
+    let started = node::provision_node(
+        orch,
+        &target.executor_id,
+        options,
+        &NodeAuthority::Approved { grant_id },
+    )?;
+    Ok(format!(
+        "Making {} a dedicated node: operation {} started. Read {} for its progress and result.",
+        started.name, started.operation_id, started.uri
+    ))
 }
 
 async fn machine_service_authority(
@@ -360,13 +456,20 @@ pub(super) async fn dispatch(
                     .map(Some)
                     .map_err(|error| build_failure(index, item, error));
             }
+            if let Some(options) = node_options(item) {
+                let options = options.map_err(|error| build_failure(index, item, error))?;
+                return set_node_profile(orch, callback, name, options, dry_run)
+                    .await
+                    .map(Some)
+                    .map_err(|error| build_failure(index, item, error));
+            }
             let request: ConfigureRequest =
                 serde_json::from_value(payload.clone()).map_err(|error| {
                     build_failure(
                         index,
                         item,
                         format!(
-                            "invalid executor configuration: {error}. A patch accepts newName, runtimePolicy, draining, reason, refs, or notice alone; role ({}), machineServices ({{\"<pack>/<service>\": {{}} | {{override:{{command}}}} | null}}), repaired, buildRoot, weightRoots ([absolute paths]), memoryDiagnostic ({{runId,durationMs}} or null), and expectedGeneration.",
+                            "invalid executor configuration: {error}. A patch accepts newName, runtimePolicy, draining, reason, refs, or notice or nodeProfile alone; role ({}), machineServices ({{\"<pack>/<service>\": {{}} | {{override:{{command}}}} | null}}), repaired, buildRoot, weightRoots ([absolute paths]), memoryDiagnostic ({{runId,durationMs}} or null), and expectedGeneration.",
                             cairn_common::executor_protocol::MachineRole::ALL
                                 .map(cairn_common::executor_protocol::MachineRole::as_str)
                                 .join(", ")
@@ -738,6 +841,25 @@ mod rename_tests {
                 attach_state: "offline".into(),
                 left_on_host: None,
             })
+        }
+
+        async fn check_node(
+            &self,
+            _: &str,
+            _: &NodeOptions,
+            _: bool,
+        ) -> Result<node::NodeCheck, String> {
+            unreachable!("rename must not check a node")
+        }
+
+        async fn provision_node(
+            &self,
+            _: &str,
+            _: &NodeOptions,
+            _: &cairn_common::identity::PrincipalRef,
+            _: &EnrollmentProgress,
+        ) -> Result<String, String> {
+            unreachable!("rename must not provision a node")
         }
     }
 
@@ -1205,6 +1327,212 @@ mod machine_service_door_tests {
         }
         write(&orch, &run_id, &item).await.unwrap_err();
         assert!(held(&orch).is_none());
+    }
+}
+
+#[cfg(test)]
+mod node_profile_door_tests {
+    use super::super::issue_mutation_tests::{change_item, seed_running_node};
+    use super::*;
+    use cairn_common::authorization::{
+        AuthorityConstraintSet, AuthorityLifetimeKind, AuthorityProvenance,
+    };
+    use cairn_common::executor_protocol::RemotePlatform;
+    use cairn_common::identity::PrincipalRef;
+    use cairn_config::fleet::{RemoteExecutorConfig, RemoteExecutorDeclaration};
+    use cairn_core::authorization::prepare::Prepared;
+    use cairn_core::authorization::{issue_grant, resolve_actor, GrantIssue};
+    use management::{
+        EnrollmentPhase, EnrollmentProgress, OperationKind, RemoteExecutorLifecycle,
+        RemoteExecutorMutationResult,
+    };
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct NodeLifecycle(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl RemoteExecutorLifecycle for NodeLifecycle {
+        async fn add(
+            &self,
+            _: RemoteExecutorDeclaration,
+            _: EnrollmentProgress,
+        ) -> Result<RemoteExecutorMutationResult, String> {
+            unreachable!("a node patch must not enroll")
+        }
+        async fn remove(
+            &self,
+            _: &str,
+            _: bool,
+            _: &management::RemovalApplication,
+        ) -> Result<RemoteExecutorMutationResult, String> {
+            unreachable!("a node patch must not remove")
+        }
+        async fn rename(&self, _: &str, _: &str) -> Result<RemoteExecutorMutationResult, String> {
+            unreachable!("a node patch must not rename")
+        }
+        async fn check_node(
+            &self,
+            _: &str,
+            options: &NodeOptions,
+            as_root: bool,
+        ) -> Result<node::NodeCheck, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("check root={as_root} admin={:?}", options.admin));
+            Ok(node::NodeCheck {
+                settled: false,
+                changes: vec!["create the command account".into()],
+                route_refusal: None,
+            })
+        }
+        async fn provision_node(
+            &self,
+            executor_id: &str,
+            _: &NodeOptions,
+            _: &PrincipalRef,
+            _: &EnrollmentProgress,
+        ) -> Result<String, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("provision {executor_id}"));
+            Ok("done".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_reaches_root_only_through_a_card_for_exactly_this_act() {
+        let orch = crate::test_support::seeded_orchestrator().await;
+        let (_number, _job, run_id) = seed_running_node(&orch).await;
+        management::mutate_fleet(&orch, |fleet| {
+            fleet.remote_executors.insert(
+                "halo-id".into(),
+                RemoteExecutorConfig {
+                    host: "halo.example".into(),
+                    ssh_user: "dev".into(),
+                    platform: RemotePlatform::LinuxX86_64,
+                    binary_path: "/home/dev/.local/bin/cairn-exec".into(),
+                    cairn_home: "/home/dev/.cairn-exec".into(),
+                    executor_id: "halo-id".into(),
+                    device_id: "halo-device".into(),
+                    display_name: "halo".into(),
+                    project_ids: Vec::new(),
+                    bootstrapped_at_unix_ms: None,
+                    legacy_retired_at_unix_ms: None,
+                    legacy_tunnel_port: None,
+                    extra_ssh_args: Vec::new(),
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let lifecycle = Arc::new(NodeLifecycle::default());
+        orch.fleet.management().install(lifecycle.clone());
+        let callback = |run_id: Option<&str>| -> McpCallbackRequest {
+            serde_json::from_value(json!({
+                "cwd": "/tmp", "tool": "change", "payload": {}, "run_id": run_id
+            }))
+            .unwrap()
+        };
+        let agent = callback(Some(&run_id));
+        let patch = |options: serde_json::Value| {
+            change_item(
+                "cairn://executors/halo",
+                ChangeMode::Patch,
+                Some(json!({"nodeProfile": options})),
+            )
+        };
+        let resource = CairnResource::Executor {
+            name: "halo".into(),
+        };
+        let item = patch(json!({"admin": "root@halo.example"}));
+
+        for caller in [&agent, &callback(None)] {
+            dispatch(&orch, caller, 0, &item, false, &resource)
+                .await
+                .unwrap_err();
+        }
+        assert!(lifecycle.0.lock().unwrap().is_empty());
+
+        dispatch(&orch, &agent, 0, &item, true, &resource)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut *lifecycle.0.lock().unwrap()),
+            ["check root=false admin=None"],
+            "an unapproved preview uses neither root nor the admin account"
+        );
+
+        let Some(Prepared::Authority(request)) = node_profile_authority(&orch, &agent, &item).await
+        else {
+            panic!("a node patch raises a card");
+        };
+        let actor = resolve_actor(&orch, &agent).await.unwrap();
+        issue_grant(
+            &orch.db.local,
+            GrantIssue {
+                request: request.clone(),
+                principal: actor.principal.clone(),
+                audience: actor.audience.clone(),
+                lifetime: AuthorityLifetimeKind::Once,
+                request_id: Some("perm-1".into()),
+                turn_id: actor.context.turn_id.clone(),
+                session_id: actor.context.session_id.clone(),
+                expires_at: None,
+                provenance: AuthorityProvenance {
+                    issuer: "operator_prompt".into(),
+                    ..Default::default()
+                },
+                constraints: AuthorityConstraintSet::for_approval(
+                    &request,
+                    request.bind_act().as_ref(),
+                    AuthorityLifetimeKind::Once,
+                )
+                .unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let formats = patch(json!({"admin": "root@halo.example", "buildDevice": "/dev/sdb"}));
+        dispatch(&orch, &agent, 0, &formats, false, &resource)
+            .await
+            .expect_err("the approval does not cover formatting a device");
+        assert!(lifecycle.0.lock().unwrap().is_empty());
+
+        dispatch(&orch, &agent, 0, &item, false, &resource)
+            .await
+            .unwrap();
+        let operation = || {
+            orch.fleet
+                .management()
+                .operations()
+                .latest_of(OperationKind::NodeProfile, "halo")
+                .unwrap()
+        };
+        while operation().phase != EnrollmentPhase::Ready {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*lifecycle.0.lock().unwrap(), ["provision halo-id"]);
+    }
+
+    #[tokio::test]
+    async fn a_node_patch_with_other_fields_or_bad_options_is_refused_before_any_card() {
+        let orch = crate::test_support::bare_orchestrator().await;
+        let callback = super::super::issue_mutation_tests::request();
+        for payload in [
+            json!({"nodeProfile": {}, "draining": false}),
+            json!({"nodeProfile": {"buildDevice": "/dev/sdb;reboot"}}),
+            json!({"nodeProfile": {}}),
+        ] {
+            let item = change_item("cairn://executors/local", ChangeMode::Patch, Some(payload));
+            assert!(matches!(
+                node_profile_authority(&orch, &callback, &item).await,
+                Some(Prepared::Refused(_))
+            ));
+        }
     }
 }
 

@@ -131,7 +131,7 @@ fn the_short_form_keeps_typed_keys_and_names_the_full_contract() {
     );
     assert!(!short.contains(cairn_common::contract::OPERATOR_WAIT_CLAUSE));
     assert!(full.contains(&format!(
-        "[configure an enrolled machine; selecting a machine service on it{}]",
+        "[configure an enrolled machine; selecting a machine service on it, or nodeProfile,{}]",
         cairn_common::contract::OPERATOR_WAIT_CLAUSE
     )));
 

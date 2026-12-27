@@ -970,6 +970,7 @@ pub mod resident_callback_testing {
                         fence_unavailable: None,
                         isolated_bucket_projections: false,
                         memory_limited_cargo_jobs: false,
+                        node: None,
                     },
                     current_load: 0,
                     observed_at_unix_ms: chrono::Utc::now().timestamp_millis() as u64,

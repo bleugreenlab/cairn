@@ -80,6 +80,9 @@ pub fn classify(scope: &AuthorityScope, owned_by_actor: bool) -> AuthorityPolicy
         (AuthorityPlace::Executor { .. }, AuthorityAction::Write) => {
             AuthorityPolicy::RequiresApproval(AuthorityReason::MachineServiceSelection)
         }
+        (AuthorityPlace::Executor { .. }, AuthorityAction::Enroll) => {
+            AuthorityPolicy::RequiresApproval(AuthorityReason::NodeProfile)
+        }
         (AuthorityPlace::Executor { .. }, AuthorityAction::Lease) => {
             AuthorityPolicy::RequiresApproval(AuthorityReason::ExecutorLease)
         }

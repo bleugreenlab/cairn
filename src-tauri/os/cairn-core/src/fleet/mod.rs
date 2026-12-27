@@ -430,6 +430,7 @@ impl CoreFleetExt for Fleet {
                 fence_unavailable: None,
                 isolated_bucket_projections: false,
                 memory_limited_cargo_jobs: false,
+                node: None,
                 disk_budget_bytes: None,
                 memory_budget_bytes: None,
                 sandbox: None,

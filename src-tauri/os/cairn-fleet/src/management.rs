@@ -4,9 +4,11 @@ use std::sync::{Mutex, OnceLock};
 
 use async_trait::async_trait;
 use cairn_common::executor_protocol::{executor_names_match, RemotePlatform};
+use cairn_common::identity::PrincipalRef;
 use cairn_config::fleet::{RemoteExecutorConfig, RemoteExecutorDeclaration};
 use serde::{Deserialize, Serialize};
 
+use crate::node_provision::{NodeCheck, NodeOptions};
 use crate::unix_time_ms;
 
 const RETAINED_TERMINAL_OPERATIONS: usize = 8;
@@ -128,6 +130,21 @@ pub trait RemoteExecutorLifecycle: Send + Sync {
         executor_id: &str,
         new_name: &str,
     ) -> Result<RemoteExecutorMutationResult, String>;
+
+    async fn check_node(
+        &self,
+        executor_id: &str,
+        options: &NodeOptions,
+        as_root: bool,
+    ) -> Result<NodeCheck, String>;
+
+    async fn provision_node(
+        &self,
+        executor_id: &str,
+        options: &NodeOptions,
+        principal: &PrincipalRef,
+        progress: &EnrollmentProgress,
+    ) -> Result<String, String>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +161,11 @@ pub enum EnrollmentPhase {
     VerifyingReach,
     RegisteringService,
     AwaitingFirstDial,
+    CheckingNodeProfile,
+    AwaitingIdle,
+    ApplyingNodeProfile,
+    RestartingExecutor,
+    VerifyingNodeProfile,
     Ready,
     CleaningUp,
     Failed,
@@ -164,6 +186,11 @@ impl EnrollmentPhase {
             Self::VerifyingReach => "verifying the machine can reach this runner",
             Self::RegisteringService => "asking the machine to register its executor service",
             Self::AwaitingFirstDial => "waiting for the machine to dial in",
+            Self::CheckingNodeProfile => "checking the host and the route to root on it",
+            Self::AwaitingIdle => "draining, waiting for running work to finish",
+            Self::ApplyingNodeProfile => "applying the dedicated-node profile as root",
+            Self::RestartingExecutor => "restarting the executor",
+            Self::VerifyingNodeProfile => "waiting for new measurements from the machine",
             Self::Ready => "ready",
             Self::CleaningUp => "rolling back after a failure",
             Self::Failed => "failed",
@@ -184,10 +211,20 @@ pub enum EnrollmentCleanup {
     Incomplete,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OperationKind {
+    #[default]
+    Enrollment,
+    NodeProfile,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollmentOperation {
     pub id: String,
+    #[serde(default)]
+    pub kind: OperationKind,
     pub name: String,
     pub host: String,
     pub executor_id: String,
@@ -235,6 +272,11 @@ impl EnrollmentProgress {
             .record(&self.id, phase, Some(diagnostic.into()), Some(cleanup));
     }
 
+    pub fn finished(&self, account: impl Into<String>) {
+        self.operations
+            .record(&self.id, EnrollmentPhase::Ready, Some(account.into()), None);
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -254,11 +296,22 @@ impl EnrollmentOperations {
     // start in the same millisecond; the per-machine gate serializes their work, not their
     // arrival, and a shared id would strand the second at `queued`.
     pub fn start(&self, name: &str, host: &str, executor_id: &str) -> EnrollmentOperation {
+        self.start_kind(OperationKind::Enrollment, name, host, executor_id)
+    }
+
+    pub fn start_kind(
+        &self,
+        kind: OperationKind,
+        name: &str,
+        host: &str,
+        executor_id: &str,
+    ) -> EnrollmentOperation {
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = unix_time_ms();
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let operation = EnrollmentOperation {
             id: format!("enroll-{now}-{sequence}-{name}"),
+            kind,
             name: name.to_string(),
             host: host.to_string(),
             executor_id: executor_id.to_string(),
@@ -403,15 +456,19 @@ impl EnrollmentOperations {
     pub fn in_flight(&self) -> Vec<EnrollmentOperation> {
         self.current()
             .iter()
-            .filter(|entry| !entry.phase.is_terminal())
+            .filter(|entry| entry.kind == OperationKind::Enrollment && !entry.phase.is_terminal())
             .cloned()
             .collect()
     }
 
     pub fn latest_for(&self, name: &str) -> Option<EnrollmentOperation> {
+        self.latest_of(OperationKind::Enrollment, name)
+    }
+
+    pub fn latest_of(&self, kind: OperationKind, name: &str) -> Option<EnrollmentOperation> {
         self.current()
             .iter()
-            .rfind(|entry| executor_names_match(&entry.name, name))
+            .rfind(|entry| entry.kind == kind && executor_names_match(&entry.name, name))
             .cloned()
     }
 

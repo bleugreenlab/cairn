@@ -15,7 +15,7 @@ mod executions;
 mod executor_lease;
 pub(crate) use executor_lease::executor_lease_authority;
 mod executors;
-pub(crate) use executors::machine_services_authority;
+pub(crate) use executors::{machine_services_authority, node_profile_authority};
 mod feed;
 mod grants;
 mod inference;

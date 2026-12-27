@@ -1013,6 +1013,8 @@ checks:
     - scripts/check-runner-isolation.ps1
     - scripts/lib/runner-isolation.ps1
     - scripts/setup-self-hosted-runner-*
+    - scripts/provision-node-linux.sh
+    - scripts/lib/node-provision.py
     - scripts/lib/*.sudoers-command
     # check-rust.ts and its import closure: the scripts that decide the verdict,
     # held whole by input-reads.test.ts.
@@ -1088,6 +1090,8 @@ checks:
     - scripts/check-runner-isolation.ps1
     - scripts/lib/runner-isolation.ps1
     - scripts/setup-self-hosted-runner-*
+    - scripts/provision-node-linux.sh
+    - scripts/lib/node-provision.py
     - scripts/lib/*.sudoers-command
     - scripts/check-rust.ts
     - scripts/rust-cache-env.ts
@@ -1586,6 +1590,8 @@ checks:
     - scripts/cache-wrapper.sh
     - scripts/stage-workflow-runtime.ts
     - scripts/setup-self-hosted-runner-*
+    - scripts/provision-node-linux.sh
+    - scripts/lib/node-provision.py
     - scripts/check-runner-isolation.sh
     - scripts/check-runner-isolation.ps1
     - scripts/lib/runner-isolation.ps1
@@ -2274,6 +2280,11 @@ extraInputs:
   - src-tauri/os/cairn-core/src/runs/batches/settlement.rs
   rust:cairn-orch:
   - scripts/install-orch.sh
+  # remote_provision/node.rs embeds the node script; build.rs embeds what it reads.
+  - scripts/provision-node-linux.sh
+  - scripts/lib/node-provision.py
+  - scripts/lib/*.sudoers-command
+  - scripts/lib/*.sh
   rust:cairn-sandbox:
   - scripts/lib/fence-violation-stream.sudoers-command
   rust:cairn-voice:

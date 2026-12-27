@@ -53,6 +53,7 @@ pub mod maintenance;
 pub mod mcp_readiness;
 pub mod memory;
 pub mod net;
+pub mod node_profile;
 pub mod object_grant;
 pub mod operator_act;
 pub mod operator_floor;

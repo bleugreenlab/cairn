@@ -19,6 +19,7 @@ mod http_sink;
 mod invoke_client;
 mod mcp_enrollment;
 mod mcp_registration;
+mod node;
 mod shell;
 mod storage;
 
@@ -364,6 +365,11 @@ enum Command {
         #[command(subcommand)]
         command: executor::ExecutorCommand,
     },
+    /// Set up dedicated Cairn nodes.
+    Node {
+        #[command(subcommand)]
+        command: node::NodeCommand,
+    },
     /// Install, enroll and open the Cairn GUI on an SSH-reachable device.
     Gui {
         #[command(subcommand)]
@@ -517,6 +523,7 @@ async fn async_main() -> Result<()> {
             | Some(Command::Watch { .. })
             | Some(Command::Check { .. })
             | Some(Command::Executor { .. })
+            | Some(Command::Node { .. })
             | Some(Command::Gui { .. })
             | Some(Command::Auth { .. })
             | Some(Command::Storage { .. })
@@ -570,6 +577,10 @@ async fn async_main() -> Result<()> {
         }
         Some(Command::Executor { command }) => {
             let ok = executor::run(command.clone()).await;
+            std::process::exit(if ok { 0 } else { 1 });
+        }
+        Some(Command::Node { command }) => {
+            let ok = node::run(command.clone()).await;
             std::process::exit(if ok { 0 } else { 1 });
         }
         Some(Command::Gui { command }) => {

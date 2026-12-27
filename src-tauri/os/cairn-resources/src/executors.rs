@@ -1097,6 +1097,25 @@ fn stranded_summary(enrolled: &[&EnrolledRemote]) -> String {
     )
 }
 
+pub(crate) fn render_node_operation(
+    operation: Option<&EnrollmentOperation>,
+    captured_at_unix_ms: u64,
+) -> String {
+    let Some(operation) = operation else {
+        return String::new();
+    };
+    let mut out = format!(
+        "\n## Dedicated-node operation\n\n- Phase: {} ({})\n- Operation: {}\n",
+        operation.phase.label(),
+        age(operation.elapsed_ms(captured_at_unix_ms)),
+        operation.id
+    );
+    if let Some(account) = &operation.diagnostic {
+        out.push_str(&format!("- Result: {account}\n"));
+    }
+    out
+}
+
 pub(crate) fn render_enrollment(
     operation: &EnrollmentOperation,
     captured_at_unix_ms: u64,
@@ -2179,6 +2198,7 @@ pub(crate) fn render_executor_with_kills(
         &executor.project_eligibility,
         executor.captured_at_unix_ms,
     ));
+    out.push_str(&render_node_profile(capabilities));
     out.push_str(&render_containment(
         capabilities,
         executor.colocated,
@@ -8458,6 +8478,103 @@ fn render_containment(
     out
 }
 
+fn render_node_profile(capabilities: &ExecutorCapabilities) -> String {
+    use cairn_common::node_profile::{CommandIdentity, FenceState, Measured};
+    let Some(node) = capabilities.node.as_deref() else {
+        return "- Host profile: shared (this executor reported no node profile)\n".to_string();
+    };
+    let answer = |measured: Measured| match measured {
+        Measured::Yes => "yes",
+        Measured::No => "no",
+        Measured::Unmeasured => "unmeasured",
+    };
+    let mut out = String::from("- Host profile: dedicated\n");
+    if let Some(error) = &node.profile_error {
+        out.push_str(&format!("  - Node profile REFUSED: {}\n", one_line(error)));
+    }
+    let active = node.command_identity == CommandIdentity::Active;
+    if let Some(profile) = &node.profile {
+        out.push_str(&format!(
+            "  - Executor account: {} (UID {}); command account: {} (UID {}), {}\n",
+            profile.executor.account,
+            profile.executor.uid,
+            profile.command.account,
+            profile.command.uid,
+            if active {
+                "active"
+            } else {
+                "provisioned but NOT active: agent commands still run as the executor account"
+            }
+        ));
+        if let Some(orchestrator) = &profile.orchestrator {
+            out.push_str(&format!(
+                "  - Orchestrator account: {} (UID {})\n",
+                orchestrator.account, orchestrator.uid
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "  - Commands can read the executor's credential: {}\n",
+        answer(node.commands_read_executor_credential)
+    ));
+    out.push_str(&format!(
+        "  - reflink: {}\n",
+        match &node.reflink {
+            cairn_common::cow::CowSupport::Supported { filesystem } =>
+                format!("available ({filesystem})"),
+            cairn_common::cow::CowSupport::Unsupported { filesystem, .. } =>
+                format!("unavailable ({filesystem})"),
+        }
+    ));
+    let Some(report) = &node.report else {
+        out.push_str(&format!(
+            "  - Root measurements: unmeasured ({})\n",
+            one_line(node.report_error.as_deref().unwrap_or("no report"))
+        ));
+        return out;
+    };
+    out.push_str(&format!(
+        "  - Command-account egress: {} ({}){}\n",
+        match report.egress.state {
+            FenceState::Enforced => "fenced",
+            FenceState::Open => "OPEN",
+            FenceState::Unmeasured => "unmeasured",
+        },
+        one_line(&report.egress.detail),
+        if active {
+            ""
+        } else {
+            "; ordinary agent commands do not use this account yet and are not fenced by it"
+        }
+    ));
+    for privilege in &report.privileges {
+        out.push_str(&format!(
+            "  - {}: sudo {}; admin groups {}\n",
+            privilege.account,
+            answer(privilege.sudo),
+            list_or(&privilege.admin_groups, "none")
+        ));
+    }
+    for reach in &report.local_ssh_reach {
+        out.push_str(&format!(
+            "  - SSH key {} can log in to {} on this machine\n",
+            reach.key, reach.account
+        ));
+    }
+    for reason in &report.ssh_unmeasured {
+        out.push_str(&format!("  - SSH reach unmeasured: {}\n", one_line(reason)));
+    }
+    for setting in &report.settings {
+        out.push_str(&format!(
+            "  - {}: {} ({})\n",
+            setting.name,
+            answer(setting.applied),
+            one_line(&setting.detail)
+        ));
+    }
+    out
+}
+
 fn withheld_login_line(capabilities: &ExecutorCapabilities) -> String {
     use cairn_common::executor_protocol::{EdgeDisposition, EdgeId};
     const LINE: &str = "- Operator GitHub login from fenced runs";
@@ -12058,6 +12175,67 @@ pub(crate) mod tests {
             ),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn a_node_profile_never_reads_as_protection_agent_commands_do_not_have() {
+        use cairn_common::node_profile::{CommandIdentity, Measured, NodeStatus};
+
+        let mut executor = inspection("halo", false);
+        assert!(render_executor(&executor).contains("- Host profile: shared"));
+
+        let mut node = NodeStatus {
+            profile: Some(
+                serde_json::from_value(serde_json::json!({
+                    "version": 1,
+                    "executor": {"account": "dev", "uid": 1000, "gid": 1000},
+                    "command": {"account": "cairn-cmd", "uid": 971, "gid": 970},
+                    "checkoutGroup": {"name": "cairn-checkout", "gid": 969}
+                }))
+                .unwrap(),
+            ),
+            profile_error: None,
+            command_identity: CommandIdentity::Provisioned,
+            commands_read_executor_credential: Measured::Yes,
+            reflink: cairn_common::cow::CowSupport::Unsupported {
+                filesystem: "ext4".into(),
+                reason: "no reflink".into(),
+            },
+            report: Some(
+                serde_json::from_value(serde_json::json!({
+                    "version": 1, "bootId": "now", "measuredAtUnixMs": 1,
+                    "egress": {"state": "enforced", "detail": "relay reached"},
+                    "privileges": [{"account": "dev", "sudo": "yes"}]
+                }))
+                .unwrap(),
+            ),
+            report_error: None,
+        };
+        executor.health.advertisement.capabilities.node = Some(Box::new(node.clone()));
+        let rendered = render_executor(&executor);
+        for line in [
+            "- Host profile: dedicated\n",
+            "command account: cairn-cmd (UID 971), provisioned but NOT active",
+            "Commands can read the executor's credential: yes\n",
+            "reflink: unavailable (ext4)\n",
+            "egress: fenced (relay reached); ordinary agent commands do not use this account yet",
+            "dev: sudo yes; admin groups none\n",
+        ] {
+            assert!(rendered.contains(line), "{line:?} missing from {rendered}");
+        }
+
+        node.command_identity = CommandIdentity::Active;
+        node.commands_read_executor_credential = Measured::No;
+        node.report = None;
+        node.report_error = Some("the report is from an earlier boot".into());
+        executor.health.advertisement.capabilities.node = Some(Box::new(node));
+        let rendered = render_executor(&executor);
+        assert!(rendered.contains("(UID 971), active\n"), "{rendered}");
+        assert!(
+            rendered.contains("unmeasured (the report is from an earlier boot)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("fenced ("), "{rendered}");
     }
 
     #[test]

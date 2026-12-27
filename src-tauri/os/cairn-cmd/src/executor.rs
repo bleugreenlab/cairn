@@ -320,7 +320,7 @@ fn prepare_ssh_auth(request: &AddRequest) -> Result<(), String> {
     }
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct AddRequest {
     host: String,
@@ -365,14 +365,14 @@ struct LeftOnHost {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EnrollmentStarted {
+pub(crate) struct EnrollmentStarted {
     operation_id: String,
     name: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct EnrollmentOperation {
+pub(crate) struct EnrollmentOperation {
     id: String,
     name: String,
     uri: String,
@@ -389,12 +389,21 @@ impl EnrollmentOperation {
             "ready" | "failed" | "retryRemoveRequired"
         )
     }
+
+    pub(crate) fn into_account(self) -> Result<String, String> {
+        let account = self.diagnostic.unwrap_or_else(|| self.phase.clone());
+        if self.phase == "ready" {
+            Ok(account)
+        } else {
+            Err(account)
+        }
+    }
 }
 
-async fn follow_enrollment(
+pub(crate) async fn follow_operation(
     client: &InvokeClient,
     started: &EnrollmentStarted,
-) -> Result<String, String> {
+) -> Result<EnrollmentOperation, String> {
     let mut last_phase = String::new();
     loop {
         let operations: Vec<EnrollmentOperation> = client
@@ -405,7 +414,7 @@ async fn follow_enrollment(
             .find(|operation| operation.id == started.operation_id)
         else {
             return Err(format!(
-                "the runner stopped reporting enrollment {} for {}",
+                "the runner stopped reporting operation {} for {}",
                 started.operation_id, started.name
             ));
         };
@@ -414,29 +423,63 @@ async fn follow_enrollment(
             last_phase = operation.phase.clone();
         }
         if operation.is_terminal() {
-            return match operation.phase.as_str() {
-                "ready" => Ok(format!(
-                    "Enrolled {}: ready ({})",
-                    operation.name, operation.uri
-                )),
-                _ => Err(format!(
-                    "{}{}",
-                    operation
-                        .diagnostic
-                        .unwrap_or_else(|| "enrollment failed".into()),
-                    if operation.cleanup == "incomplete" {
-                        format!(
-                            " Run `cairn executor remove {}` to clear what the rollback could not.",
-                            operation.name
-                        )
-                    } else {
-                        String::new()
-                    }
-                )),
-            };
+            return Ok(operation);
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
+}
+
+async fn follow_enrollment(
+    client: &InvokeClient,
+    started: &EnrollmentStarted,
+) -> Result<String, String> {
+    let operation = follow_operation(client, started).await?;
+    if operation.phase == "ready" {
+        return Ok(format!(
+            "Enrolled {}: ready ({})",
+            operation.name, operation.uri
+        ));
+    }
+    Err(format!(
+        "{}{}",
+        operation
+            .diagnostic
+            .unwrap_or_else(|| "enrollment failed".into()),
+        if operation.cleanup == "incomplete" {
+            format!(
+                " Run `cairn executor remove {}` to clear what the rollback could not.",
+                operation.name
+            )
+        } else {
+            String::new()
+        }
+    ))
+}
+
+async fn enroll(client: &InvokeClient, request: AddRequest) -> Result<String, String> {
+    if shares_callers_ssh_environment(std::env::var("CAIRN_CALLBACK_URL").ok().as_deref()) {
+        prepare_ssh_auth(&request)?;
+    }
+    let started = client
+        .invoke::<EnrollmentStarted>(
+            "add_remote_executor",
+            serde_json::to_value(request).unwrap(),
+        )
+        .await?;
+    follow_enrollment(client, &started).await
+}
+
+pub(crate) async fn enroll_target(client: &InvokeClient, target: &str) -> Result<String, String> {
+    let (ssh_user, host) = parse_target(target)?;
+    enroll(
+        client,
+        AddRequest {
+            host,
+            ssh_user,
+            ..AddRequest::default()
+        },
+    )
+    .await
 }
 
 // WHY: mirrors EnrollmentPhase::label in cairn-core, which this crate does not depend on; an
@@ -454,6 +497,11 @@ fn phase_label(phase: &str) -> &str {
         "verifyingReach" => "verifying the machine can reach this runner",
         "registeringService" => "asking the machine to register its executor service",
         "awaitingFirstDial" => "waiting for the machine to dial in",
+        "checkingNodeProfile" => "checking the host and the route to root on it",
+        "awaitingIdle" => "draining, waiting for running work to finish",
+        "applyingNodeProfile" => "applying the dedicated-node profile as root",
+        "restartingExecutor" => "restarting the executor",
+        "verifyingNodeProfile" => "waiting for new measurements from the machine",
         "ready" => "ready",
         "cleaningUp" => "rolling back after a failure",
         "failed" => "failed",
@@ -529,23 +577,9 @@ pub(crate) async fn run(command: ExecutorCommand) -> bool {
                 Ok(request) => request,
                 Err(error) => return emit_error("add", &error),
             };
-            if shares_callers_ssh_environment(std::env::var("CAIRN_CALLBACK_URL").ok().as_deref()) {
-                if let Err(error) = prepare_ssh_auth(&request) {
-                    return emit_error("add", &error);
-                }
-            }
-            match client
-                .invoke::<EnrollmentStarted>(
-                    "add_remote_executor",
-                    serde_json::to_value(request).unwrap(),
-                )
+            enroll(&client, request)
                 .await
-            {
-                Ok(started) => follow_enrollment(&client, &started)
-                    .await
-                    .map_err(|error| ("add", error)),
-                Err(error) => Err(("add", error)),
-            }
+                .map_err(|error| ("add", error))
         }
         ExecutorCommand::Remove {
             name,

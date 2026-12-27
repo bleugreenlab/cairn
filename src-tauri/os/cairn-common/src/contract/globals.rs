@@ -299,6 +299,7 @@ pub(crate) const EXECUTOR_CONTRACT: ResourceContract =
                     KeySpec::new("notice", KeyType::Any, "alone: {text, refs?, until?} sets your standing notice here; null clears it"),
                     EXECUTOR_ROLE,
                     EXECUTOR_MACHINE_SERVICES,
+                    EXECUTOR_NODE_PROFILE,
                     EXECUTOR_REPAIRED,
                     EXECUTOR_BUILD_ROOT,
                     EXECUTOR_WEIGHT_ROOTS,
@@ -308,7 +309,7 @@ pub(crate) const EXECUTOR_CONTRACT: ResourceContract =
                 ],
                 label: "configure an enrolled machine",
                 authority: Authority::OperatorApproval {
-                    when: "; selecting a machine service on it",
+                    when: "; selecting a machine service on it, or nodeProfile,",
                     after: "",
                 },
                 example: r#"write({changes:[{target:"cairn://executors/bglab-ub",mode:"patch",payload:{draining:true}}]})"#,

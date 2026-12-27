@@ -447,6 +447,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Changes a machine's advertised service assignments",
     ),
     fixed(
+        "provision_node",
+        OperatorCredential,
+        Evidence::Any,
+        "Runs the dedicated-node provisioning script as root on an enrolled machine",
+    ),
+    fixed(
         "copy_event_endpoint_secret",
         OperatorCredential,
         Evidence::Any,

@@ -5,6 +5,7 @@ pub mod lease_residency;
 pub mod link_clock;
 pub mod load;
 pub mod management;
+pub mod node_provision;
 pub mod output_guard;
 pub mod placement;
 pub mod project_services;

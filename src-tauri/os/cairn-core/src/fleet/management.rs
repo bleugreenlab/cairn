@@ -13,10 +13,12 @@ use super::{FleetConfig, RemoteExecutorDeclaration};
 use crate::orchestrator::Orchestrator;
 use cairn_fleet::unix_time_ms;
 
+pub mod node;
+
 pub use cairn_fleet::management::{
     EnrollmentCleanup, EnrollmentOperation, EnrollmentOperations, EnrollmentPhase,
-    EnrollmentProgress, ExecutorManagementState, LeftOnHost, RemoteExecutorLifecycle,
-    RemoteExecutorMutationResult, ENROLLMENT_OPERATION_ABANDONED_AFTER,
+    EnrollmentProgress, ExecutorManagementState, LeftOnHost, OperationKind,
+    RemoteExecutorLifecycle, RemoteExecutorMutationResult, ENROLLMENT_OPERATION_ABANDONED_AFTER,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

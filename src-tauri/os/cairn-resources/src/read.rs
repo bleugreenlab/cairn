@@ -5380,6 +5380,7 @@ async fn executor_page(
                         );
                     }
                     rendered.push_str(&render_machine_services(orch, &name));
+                    rendered.push_str(&node_operation(orch, &name, captured_at));
                     rendered
                 }
                 (Some("placements"), _) => crate::executors::render_placements(executor),
@@ -5467,6 +5468,7 @@ async fn executor_page(
                         &orch.fleet.blocked_questions(Some(&remote.executor_id), captured_at),
                         None,
                     ));
+                    rendered.push_str(&node_operation(orch, &name, captured_at));
                     rendered
                 }
                 None => match orch.fleet.management().operations().latest_for(&name) {
@@ -5489,6 +5491,18 @@ async fn executor_page(
             Ok(format!("{notices}{rendered}"))
         }
     }
+}
+
+fn node_operation(orch: &Orchestrator, name: &str, captured_at: u64) -> String {
+    use cairn_core::internal::fleet::management::OperationKind;
+    crate::executors::render_node_operation(
+        orch.fleet
+            .management()
+            .operations()
+            .latest_of(OperationKind::NodeProfile, name)
+            .as_ref(),
+        captured_at,
+    )
 }
 
 async fn tenet_proposing_thread(orch: &Orchestrator, project: &str, key: &str) -> Option<String> {

@@ -205,6 +205,11 @@ impl ResourcePort for ResourcesHost {
                 prepared.push(outcome);
             }
             if let Some(outcome) =
+                crate::mutations::node_profile_authority(orch, request, item).await
+            {
+                prepared.push(outcome);
+            }
+            if let Some(outcome) =
                 crate::mutations::executor_lease_authority(orch, request, item).await
             {
                 prepared.push(outcome);
