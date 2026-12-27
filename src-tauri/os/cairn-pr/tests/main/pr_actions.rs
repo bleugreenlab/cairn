@@ -55,7 +55,7 @@ fn provision_jj_conflict(bin: &str, config_dir: &Path, repo: &Path) {
     std::fs::write(store.join("shared.txt"), "main-advanced\n").unwrap();
     jj_cmd(&["describe", "-m", "main advances shared"]);
     jj_cmd(&["bookmark", "set", "main", "-r", "@"]);
-    // WHY: `rebase_branch_onto` rolls a conflicting rebase back, and this fixture needs the conflict recorded.
+    // WHY: raw jj records the conflict that detached replay would refuse to install.
     jj_cmd(&[
         "rebase",
         "-b",

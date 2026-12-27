@@ -1135,7 +1135,7 @@ pub fn compute_branch_advance_with_declared(
     declared: Option<&DeclaredMergeEdits>,
     budget: impl Into<ComputeBudget>,
 ) -> Result<BranchAdvanceCandidate, AdvanceComputeError> {
-    compute_with_recovery(jj, snapshot, resolution, declared, budget, false)
+    compute_with_recovery(jj, snapshot, resolution, declared, budget)
 }
 
 pub fn compute_branch_merge_advance(
@@ -2163,22 +2163,12 @@ pub(super) fn compute_branch_squash(
     ))
 }
 
-pub(super) fn compute_legacy_replay(
-    jj: &super::JjEnv,
-    snapshot: BranchAdvanceSnapshot,
-    resolution: Option<&super::ResolutionCarry>,
-    budget: impl Into<ComputeBudget>,
-) -> Result<BranchAdvanceCandidate, AdvanceComputeError> {
-    compute_with_recovery(jj, snapshot, resolution, None, budget, true)
-}
-
 fn compute_with_recovery(
     jj: &super::JjEnv,
     snapshot: BranchAdvanceSnapshot,
     resolution: Option<&super::ResolutionCarry>,
     declared: Option<&DeclaredMergeEdits>,
     budget: impl Into<ComputeBudget>,
-    legacy: bool,
 ) -> Result<BranchAdvanceCandidate, AdvanceComputeError> {
     if declared.is_some_and(|plan| {
         plan.expected_head != snapshot.coordinate.head
@@ -2187,11 +2177,7 @@ fn compute_with_recovery(
         return Err(AdvanceComputeError::CoordinatesChanged);
     }
     let deadline = Deadline::for_replay(jj, &snapshot, budget);
-    let patience = if legacy {
-        jj.clone()
-    } else {
-        deadline.scope(jj)
-    };
+    let patience = deadline.scope(jj);
     let (head, healing, dropped_commit_ids, stale_regenerable) =
         super::packed_refs::with_packed_refs_patience_for(
             &patience,
@@ -4264,13 +4250,6 @@ pub fn install_branch_advance_exported(
         .map(|local| export_installed_branch_advance(jj, local))
 }
 
-pub(super) fn install_legacy_replay(
-    jj: &super::JjEnv,
-    candidate: BranchAdvanceCandidate,
-) -> Result<InstalledBranchAdvance, AdvanceInstallError> {
-    install_branch_advance_local(jj, candidate).map(|local| export_installed(jj, local, true))
-}
-
 pub fn install_branch_advance_local(
     _jj: &super::JjEnv,
     candidate: BranchAdvanceCandidate,
@@ -4375,22 +4354,10 @@ pub fn export_installed_branch_advance(
     jj: &super::JjEnv,
     local: LocallyInstalledBranchAdvance,
 ) -> InstalledBranchAdvance {
-    export_installed(jj, local, false)
-}
-
-fn export_installed(
-    jj: &super::JjEnv,
-    local: LocallyInstalledBranchAdvance,
-    legacy: bool,
-) -> InstalledBranchAdvance {
     let candidate = &local.candidate;
     let snapshot = &candidate.snapshot;
     super::reached_step("rebase: before export");
-    let export_env = if legacy {
-        jj.clone()
-    } else {
-        Deadline::at(candidate.expires_at).scope(jj).cleanup_env()
-    };
+    let export_env = Deadline::at(candidate.expires_at).scope(jj).cleanup_env();
     let export = export_accepted_branch(
         &export_env,
         &snapshot.store,
@@ -4404,11 +4371,7 @@ fn export_installed(
             candidate.healing.dropped.join(", ")
         );
     }
-    let recoveries = if legacy {
-        Vec::new()
-    } else {
-        export_env.take_recoveries()
-    };
+    let recoveries = export_env.take_recoveries();
     InstalledBranchAdvance {
         coordinate: local.coordinate,
         head: local.head,
@@ -7652,21 +7615,6 @@ mod tests {
                 "{step}: no partial result is exported"
             );
         }
-        let budget = ReplayBudget::expire_at(&fixture.store, "ancestry heal: commit resolved");
-        let error =
-            super::super::rebase_branch_onto(&fixture.jj, &fixture.store, "feature", "main")
-                .unwrap_err();
-        assert!(budget.reached());
-        assert_eq!(reconcile_failure_kind(&error), RECONCILE_TIMEOUT);
-        assert_eq!(operation_id(&fixture.jj, &fixture.store).unwrap(), before);
-        assert_eq!(
-            bookmark_commit(&fixture.jj, &fixture.store, "feature").unwrap(),
-            live
-        );
-        assert_eq!(
-            git_stdout(fixture.project.path(), &["rev-parse", "feature"]),
-            git_before
-        );
         assert_eq!(
             conflicted_commits(&fixture.jj, &fixture.store, "prior..feature").len(),
             2,

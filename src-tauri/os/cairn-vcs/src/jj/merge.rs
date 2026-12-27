@@ -25,142 +25,6 @@ pub struct MergedCatchUp {
     pub resolved: bool,
 }
 
-pub fn base_conflict_refusal(target_branch: &str, source_branch: &str, paths: &[String]) -> String {
-    let files = if paths.is_empty() {
-        String::new()
-    } else {
-        format!("\nConflicting file(s): {}.", paths.join(", "))
-    };
-    format!(
-        "Refusing to merge: `{target_branch}` advanced, and `{source_branch}`'s content conflicts \
-         with the new tip. The automatic rebase was rolled back, so `{source_branch}` is exactly \
-         where it was and no work was lost.{files}\nBring the new `{target_branch}` into \
-         `{source_branch}` yourself: read both versions of each file above, write the merged \
-         result with ordinary edits, commit it on `{source_branch}`, then merge again."
-    )
-}
-
-pub fn conflicted_ancestry_refusal(
-    target_branch: &str,
-    source_branch: &str,
-    paths: &[String],
-) -> String {
-    let files = if paths.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\nFile(s) recorded as conflicted in that history: {}.",
-            paths.join(", ")
-        )
-    };
-    format!(
-        "Refusing to merge: `{source_branch}` rebases cleanly onto `{target_branch}`, but its own \
-         history still contains commit(s) recorded as conflicted, and this merge preserves every \
-         commit — so those would land on `{target_branch}` and make it unpushable.{files}\nRebuild \
-         `{source_branch}` on clean content (one commit carrying your current tree on top of the \
-         live `{target_branch}`), then merge again."
-    )
-}
-
-pub fn merge_into_bookmark(
-    jj: &JjEnv,
-    store: &Path,
-    integration_branch: &str,
-    child_branch: &str,
-) -> Result<(), String> {
-    if let Some(refusal) = landing_parse_refusal(jj, store, integration_branch, child_branch) {
-        return Err(refusal);
-    }
-    fold_into_bookmark(jj, store, integration_branch, child_branch)
-}
-
-pub fn fold_validated_into_bookmark(
-    jj: &JjEnv,
-    store: &Path,
-    integration_branch: &str,
-    child_branch: &str,
-    expected_tree: &str,
-) -> Result<(), String> {
-    let child = bookmark_commit(jj, store, child_branch)
-        .ok_or_else(|| format!("bookmark `{child_branch}` did not resolve to one commit"))?;
-    let tree = sealed_tree_hash_via_git(jj, store, &child)?;
-    if tree != expected_tree {
-        return Err(format!(
-            "Refusing to fold `{child_branch}` into `{integration_branch}`: its tree {tree} is not \
-             the tree {expected_tree} that was judged for this landing. Merge again so the tree \
-             that lands is the one judged."
-        ));
-    }
-    fold_into_bookmark(jj, store, integration_branch, child_branch)
-}
-
-fn fold_into_bookmark(
-    jj: &JjEnv,
-    store: &Path,
-    integration_branch: &str,
-    child_branch: &str,
-) -> Result<(), String> {
-    let child_rev = format!("bookmarks(exact:{child_branch:?})");
-    if let Err(e) = jj.run(
-        store,
-        &[
-            "bookmark",
-            "set",
-            integration_branch,
-            "-r",
-            &child_rev,
-            "--ignore-working-copy",
-        ],
-        "jj bookmark set (merge fold)",
-    ) {
-        // WHY: jj's refusal suggests `--allow-backwards`, which would move the target backward over
-        // the commits that advanced it, so that stderr is never echoed.
-        let lowered = e.to_lowercase();
-        if lowered.contains("backwards") || lowered.contains("sideways") {
-            return Err(format!(
-                "Refusing to fold `{child_branch}` into `{integration_branch}`: the source is not a descendant of the target (the target advanced past the source's fork point). Rebase the source onto the current target tip and let it re-seal, then merge again."
-            ));
-        }
-        return Err(e);
-    }
-    // WHY: children provisioned off the target resolve their base through the git ref, and a
-    // refused export exits 0, so the export is verified rather than trusted.
-    export_bookmark_advance(
-        jj,
-        store,
-        true,
-        integration_branch,
-        "jj git export (merge fold)",
-    )
-}
-
-pub fn rebase_then_fold_into(
-    jj: &JjEnv,
-    store: &Path,
-    target_branch: &str,
-    source_branch: &str,
-    dest: &str,
-) -> Result<(), String> {
-    match rebase_branch_onto(jj, store, source_branch, dest)? {
-        RebaseOutcome::Rebased => {}
-        RebaseOutcome::Conflicted { diagnostic } => {
-            if let Some(refusal) = &diagnostic.validation {
-                return Err(unparseable_landing_refusal(
-                    target_branch,
-                    source_branch,
-                    &refusal.failures,
-                ));
-            }
-            return Err(base_conflict_refusal(
-                target_branch,
-                source_branch,
-                &diagnostic.conflicting_paths(),
-            ));
-        }
-    }
-    merge_into_bookmark(jj, store, target_branch, source_branch)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SquashReport {
     pub squashed_commit: String,
@@ -439,21 +303,6 @@ impl ConflictDiagnostic {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RebaseOutcome {
-    Rebased,
-    Conflicted { diagnostic: Box<ConflictDiagnostic> },
-}
-
-pub fn rebase_branch_onto(
-    jj: &JjEnv,
-    store: &Path,
-    branch: &str,
-    dest: &str,
-) -> Result<RebaseOutcome, String> {
-    rebase_branch_onto_with_resolution(jj, store, branch, dest, None)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CarriedContent {
     FromTip,
     Text(String),
@@ -475,83 +324,6 @@ impl ResolutionCarry {
                 .collect(),
         }
     }
-}
-
-pub(crate) fn roll_back_rebase(
-    jj: &JjEnv,
-    store: &Path,
-    branch: &str,
-    pre_op: &str,
-    failure: String,
-) -> String {
-    let cleanup = jj.cleanup_env();
-    let jj = &cleanup;
-    let undone = super::reconcile::restore_operation_and_export(
-        jj,
-        store,
-        pre_op,
-        branch,
-        "jj git export (failed rebase rolled back)",
-    );
-    match undone {
-        Ok(()) => format!(
-            "{failure}\nThe rebase was rolled back to operation {pre_op}, so the branch is unchanged."
-        ),
-        Err(rollback) => format!(
-            "{failure}\n{}",
-            rollback_incomplete(&format!(
-                "rolling the rebase back to operation {pre_op} also failed: {rollback}. The branch \
-                 may sit on the rebased tip in the store and not in git; do not publish it."
-            ))
-        ),
-    }
-}
-
-pub(crate) fn rebase_branch_onto_with_resolution(
-    jj: &JjEnv,
-    store: &Path,
-    branch: &str,
-    dest: &str,
-    resolution: Option<&ResolutionCarry>,
-) -> Result<RebaseOutcome, String> {
-    // WHY: the detached engine never tracks or repairs live names, so this locked repair runs
-    // before capture.
-    if let Err(error) = track_own_remote_of_same_lineage(jj, store, branch) {
-        log::warn!("jj replay: could not inspect or track own remote for {branch}: {error}");
-    }
-    let snapshot = super::advance::capture_replay(store, branch, dest, false)?;
-    let coordinate = snapshot.coordinate().clone();
-    let budget = jj
-        .operation_deadline
-        .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
-        .unwrap_or(super::env::JJ_DEFAULT_TIMEOUT);
-    let candidate = match super::advance::compute_legacy_replay(jj, snapshot, resolution, budget) {
-        Ok(candidate) => candidate,
-        Err(AdvanceComputeError::Conflict(diagnostic)) => {
-            return Ok(RebaseOutcome::Conflicted { diagnostic })
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    let installed =
-        super::advance::install_legacy_replay(jj, candidate).map_err(|error| error.to_string())?;
-    if let Err(error) = installed.export {
-        return Err(roll_back_rebase(
-            jj,
-            store,
-            branch,
-            &coordinate.operation,
-            error,
-        ));
-    }
-    let selection = rebase_side_selection(
-        jj,
-        store,
-        &coordinate.base,
-        &coordinate.head,
-        &installed.head,
-    );
-    log_rebase_side_selection(branch, dest, &coordinate.head, &installed.head, &selection);
-    Ok(RebaseOutcome::Rebased)
 }
 
 pub fn merge_side_patch(
@@ -587,12 +359,6 @@ pub fn merge_side_patch(
     jj.run(store, &args, "jj diff --git (conflict merge side)")
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RebaseSideSelection {
-    pub changed: Vec<(String, String)>,
-    pub overlapping: Vec<String>,
-}
-
 pub fn diff_name_status(jj: &JjEnv, store: &Path, from: &str, to: &str) -> Vec<(String, String)> {
     jj.run(
         store,
@@ -605,7 +371,7 @@ pub fn diff_name_status(jj: &JjEnv, store: &Path, from: &str, to: &str) -> Vec<(
             "--to",
             to,
         ],
-        "jj diff --summary (rebase side selection)",
+        "jj diff --summary (name status)",
     )
     .unwrap_or_default()
     .lines()
@@ -614,88 +380,4 @@ pub fn diff_name_status(jj: &JjEnv, store: &Path, from: &str, to: &str) -> Vec<(
         (!path.is_empty()).then(|| (status.to_string(), path.to_string()))
     })
     .collect()
-}
-
-pub(crate) fn rebase_side_selection(
-    jj: &JjEnv,
-    store: &Path,
-    dest: &str,
-    pre_tip: &str,
-    post_tip: &str,
-) -> RebaseSideSelection {
-    let changed = diff_name_status(jj, store, pre_tip, post_tip);
-    let fork_point = jj
-        .run(
-            store,
-            &[
-                "log",
-                "-r",
-                &format!("heads(::{pre_tip} & ::({dest}))"),
-                "--no-graph",
-                "--ignore-working-copy",
-                "-T",
-                "commit_id ++ \"\\n\"",
-            ],
-            "jj log (rebase fork point)",
-        )
-        .ok()
-        .and_then(|out| out.lines().next().map(str::trim).map(ToOwned::to_owned))
-        .filter(|commit| !commit.is_empty());
-    let Some(fork_point) = fork_point else {
-        return RebaseSideSelection {
-            changed,
-            overlapping: Vec::new(),
-        };
-    };
-    let own: std::collections::BTreeSet<String> = diff_name_status(jj, store, &fork_point, pre_tip)
-        .into_iter()
-        .map(|(_, path)| path)
-        .collect();
-    let overlapping = changed
-        .iter()
-        .map(|(_, path)| path)
-        .filter(|path| own.contains(*path))
-        .cloned()
-        .collect();
-    RebaseSideSelection {
-        changed,
-        overlapping,
-    }
-}
-
-fn log_rebase_side_selection(
-    branch: &str,
-    dest: &str,
-    pre_tip: &str,
-    post_tip: &str,
-    selection: &RebaseSideSelection,
-) {
-    const MAX_LISTED: usize = 60;
-    let listed: Vec<String> = selection
-        .changed
-        .iter()
-        .take(MAX_LISTED)
-        .map(|(status, path)| format!("{status} {path}"))
-        .collect();
-    let elided = selection.changed.len().saturating_sub(listed.len());
-    log::info!(
-        "jj rebase: `{branch}` moved {pre_tip} -> {post_tip} onto `{dest}`; {} file(s) differ: {}{}",
-        selection.changed.len(),
-        listed.join(", "),
-        if elided > 0 {
-            format!(" (and {elided} more)")
-        } else {
-            String::new()
-        }
-    );
-    if selection.overlapping.is_empty() {
-        return;
-    }
-    log::warn!(
-        "jj rebase: `{branch}` — the rebase changed {} file(s) that the branch had itself modified \
-         against its old base, WITHOUT recording a conflict: {}. jj chose a side for each; compare \
-         them against the pre-rebase tip {pre_tip} before trusting the result.",
-        selection.overlapping.len(),
-        selection.overlapping.join(", ")
-    );
 }

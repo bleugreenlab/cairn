@@ -1068,8 +1068,9 @@ fn a_whole_file_restore_that_would_drop_incoming_work_is_detected_and_remediable
 
     advance_main(THEIRS, "main rewrites the header and appends config");
 
-    let RebaseOutcome::Conflicted { diagnostic } =
-        rebase_branch_onto(&jj, &store, branch, "main").unwrap()
+    let snapshot = capture_branch_advance(&store, branch, "main").unwrap();
+    let Err(AdvanceComputeError::Conflict(diagnostic)) =
+        compute_branch_advance(&jj, snapshot, None, Duration::from_secs(60))
     else {
         panic!("precondition: the two header edits must conflict");
     };
@@ -4767,8 +4768,13 @@ fn a_base_advance_rebases_a_branch_whose_origin_copy_was_untracked() {
     assert_eq!(origin_tracking(&jj, &store, branch), Some(false));
     let new_base = advance_store_main(&jj, &store);
 
-    let outcome = rebase_branch_onto(&jj, &store, branch, "main").unwrap();
-    assert_eq!(outcome, RebaseOutcome::Rebased);
+    assert!(track_own_remote_of_same_lineage(&jj, &store, branch).unwrap());
+    let snapshot = capture_branch_advance(&store, branch, "main").unwrap();
+    let candidate = compute_branch_advance(&jj, snapshot, None, Duration::from_secs(60)).unwrap();
+    install_branch_advance_exported(&jj, candidate)
+        .unwrap()
+        .export
+        .unwrap();
     assert!(branch_carries_commit(&jj, &store, branch, &new_base));
     assert_eq!(origin_tracking(&jj, &store, branch), Some(true));
 
@@ -5308,15 +5314,23 @@ fn child_merge_push_refused_without_target_flatten() {
     let hub = setup_wedged_hub(&bin);
     let child = hub.child;
 
-    // WHY: unguarded on purpose: this is the pre-flatten wedge that
-    // `rebase_branch_onto` now rolls back rather than lands.
+    // WHY: raw jj records the conflict that detached replay would refuse to install.
     rebase_recording_conflict(&hub.jj, &hub.store, child, hub.int);
     let checkout = resolve_backing_checkout(&hub.store).expect("backing checkout");
     let int_ref = format!("refs/heads/{}", hub.int);
     let int_ref_before = git_stdout(&checkout, &["rev-parse", &int_ref]);
 
-    let err = merge_into_bookmark(&hub.jj, &hub.store, hub.int, child)
-        .expect_err("a fold onto conflicted ancestry never reaches git");
+    let target_tip = bookmark_commit(&hub.jj, &hub.store, hub.int).unwrap();
+    let child_tip = bookmark_commit(&hub.jj, &hub.store, child).unwrap();
+    install_default_landing(&hub.store, &[(hub.int, &target_tip, &child_tip)]).unwrap();
+    let err = export_git_verified(
+        &hub.jj,
+        &hub.store,
+        true,
+        "advance landing bookmarks",
+        &[(hub.int, &child_tip)],
+    )
+    .expect_err("conflict scaffolding must not reach Git");
     assert!(err.contains(CONFLICT_SCAFFOLDING_EXPORT_REFUSAL), "{err}");
     assert_eq!(
         git_stdout(&checkout, &["rev-parse", &int_ref]),
@@ -5502,7 +5516,15 @@ fn a_fold_repairs_a_frozen_integration_ref_instead_of_reporting_success() {
         &["update-ref", &format!("refs/heads/{integration}"), &outside],
     );
 
-    merge_into_bookmark(&jj, &store, integration, child).unwrap();
+    install_default_landing(&store, &[(integration, &base, &child_tip)]).unwrap();
+    export_git_verified(
+        &jj,
+        &store,
+        true,
+        "advance landing bookmarks",
+        &[(integration, &child_tip)],
+    )
+    .unwrap();
 
     assert_eq!(
         bookmark_commit(&jj, &store, integration).as_deref(),
@@ -5722,11 +5744,11 @@ fn rewrite_published_branch(jj: &JjEnv, store: &Path, workspaces: &Path, branch:
         "advanced.rs",
         "advanced\n",
     );
-    assert!(matches!(
-        rebase_branch_onto(jj, store, branch, "main").unwrap(),
-        RebaseOutcome::Rebased
-    ));
-    bookmark_commit(jj, store, branch).unwrap()
+    let snapshot = capture_branch_advance(store, branch, "main").unwrap();
+    let candidate = compute_branch_advance(jj, snapshot, None, Duration::from_secs(60)).unwrap();
+    let installed = install_branch_advance_exported(jj, candidate).unwrap();
+    installed.export.unwrap();
+    installed.head
 }
 
 fn run_offered_command(fx: &TrackedOrigin, line: &str) {

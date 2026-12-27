@@ -78,18 +78,6 @@ pub(super) fn introduced_parse_failures_with(
     failures
 }
 
-pub fn landing_parse_refusal(
-    jj: &JjEnv,
-    store: &Path,
-    target: &str,
-    source: &str,
-) -> Option<String> {
-    let (target_rev, source_rev) = (bookmark_rev(target), bookmark_rev(source));
-    let changed = listed_changes(jj, store, &target_rev, &source_rev)?;
-    let failures = introduced_parse_failures(jj, store, &source_rev, &[&target_rev], &changed);
-    (!failures.is_empty()).then(|| unparseable_landing_refusal(target, source, &failures))
-}
-
 pub fn branch_parse_refusal(
     jj: &JjEnv,
     store: &Path,

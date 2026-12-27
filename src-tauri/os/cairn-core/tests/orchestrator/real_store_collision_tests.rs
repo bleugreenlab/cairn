@@ -133,8 +133,15 @@ fn sibling_insertions_into_one_registry_list_prove_a_clean_structural_merge() {
         );
     };
     let replay = |branch: &str| {
-        let cairn_core_base::jj::RebaseOutcome::Conflicted { diagnostic } =
-            cairn_core_base::jj::rebase_branch_onto(&fx.jj, &fx.store, branch, "main").unwrap()
+        let snapshot =
+            cairn_core_base::jj::capture_branch_advance(&fx.store, branch, "main").unwrap();
+        let Err(cairn_core_base::jj::AdvanceComputeError::Conflict(diagnostic)) =
+            cairn_core_base::jj::compute_branch_advance(
+                &fx.jj,
+                snapshot,
+                None,
+                std::time::Duration::from_secs(60),
+            )
         else {
             panic!("insertions at one place in one list must conflict line-wise")
         };
@@ -220,8 +227,14 @@ fn unregistered_real_store_conflict_is_declined_unchanged() {
         cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, destination_branch).unwrap();
     set_main(&fx, &destination);
 
-    let cairn_core_base::jj::RebaseOutcome::Conflicted { diagnostic } =
-        cairn_core_base::jj::rebase_branch_onto(&fx.jj, &fx.store, branch, "main").unwrap()
+    let snapshot = cairn_core_base::jj::capture_branch_advance(&fx.store, branch, "main").unwrap();
+    let Err(cairn_core_base::jj::AdvanceComputeError::Conflict(diagnostic)) =
+        cairn_core_base::jj::compute_branch_advance(
+            &fx.jj,
+            snapshot,
+            None,
+            std::time::Duration::from_secs(60),
+        )
     else {
         panic!("outside path must conflict")
     };
