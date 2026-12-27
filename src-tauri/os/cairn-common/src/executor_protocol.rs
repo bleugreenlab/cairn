@@ -892,9 +892,10 @@ pub enum EdgeId {
     BucketBlobConsume,
     ExecutorBucketTransfer,
     ExecutorScratchTransfer,
+    LinuxBucketProjection,
 }
 impl EdgeId {
-    pub const COUNT: usize = 83;
+    pub const COUNT: usize = 84;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -3058,6 +3059,29 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
+    EdgeDefinition {
+        id: EdgeId::LinuxBucketProjection,
+        key: EdgeKey {
+            source: TrustDomain::ExecutorHost,
+            destination: TrustDomain::Cell,
+            direction: Direction::DestToGuest,
+            carrier: Carrier::Filesystem,
+            process_class: ProcessClass::BatchSpawn,
+            effect: EffectClass::Consume,
+            policy_mode: PolicyMode::Confined,
+        },
+        authentication: Authentication::RunnerGrant,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::SandboxProfile,
+        scoping: EdgeScoping::Batch,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Process,
+        audit_evidence: AuditEvidence::FilesystemProbe,
+        revocation: Revocation::ProcessExit,
+        invalidation_inputs: EXECUTOR_PRIVATE_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3149,6 +3173,7 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::BucketBlobConsume,
     EdgeId::ExecutorBucketTransfer,
     EdgeId::ExecutorScratchTransfer,
+    EdgeId::LinuxBucketProjection,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -12140,6 +12165,15 @@ pub struct LearnedResourceEstimate {
 /// Older executors: gated by [`PeerFeature::EnrolledClientKeyFloor`]. They continue
 /// to execute ordinary work; the runner refuses local enrollment while one can
 /// still run agent code on its machine.
+///
+/// Bucket projections can use the executor's verified warm-cache lookup before
+/// fetching a missing blob. The manifests, fetch authorization and results retain
+/// their existing wire forms, so an older executor receives the same requests.
+///
+/// Linux executors measure their bucket projection filesystem boundary and
+/// report eligibility through the existing host capability. The bucket manifest,
+/// capability field and object channel are unchanged; older executors receive
+/// the same requests and remain ineligible unless they advertise isolation.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 224;
 
 #[cfg(test)]
@@ -26172,7 +26206,7 @@ impl PlacementRejectionReason {
                 "can't run fenced batches: {reason}; it takes only work its fence dial leaves unfenced"
             ),
             Self::BucketProjectionIsolationUnavailable =>
-                "this executor cannot isolate bucket projections from sibling cells; use a fenced macOS executor or cairn bucket get".into(),
+                "this executor cannot isolate bucket projections from sibling cells; use an executor with measured projection isolation or cairn bucket get".into(),
         }
     }
 }

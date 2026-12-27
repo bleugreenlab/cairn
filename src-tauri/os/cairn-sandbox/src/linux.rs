@@ -5,7 +5,7 @@ pub(crate) mod user_runtime;
 use super::{NetworkScope, ReadScope, SandboxPolicy};
 use std::io;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use landlock::{
     Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, Ruleset, RulesetAttr,
@@ -162,6 +162,44 @@ pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy)
         policy,
         fence_unavailable(),
         thread_names::Host::measure(),
+        None,
+    )
+}
+
+pub(crate) fn install_pre_exec_with_bucket_view(
+    cmd: &mut std::process::Command,
+    policy: Option<&SandboxPolicy>,
+    roots: &[user_runtime::LinuxBucketRoot],
+    payload: Option<&Path>,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+) -> io::Result<()> {
+    let view = user_runtime::ProjectionMask::prepare(roots, payload, uid, gid)?;
+    let Some(policy) = policy else {
+        if payload.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "bucket inputs require a fenced Linux command",
+            ));
+        }
+        cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        cmd.env_remove("DBUS_SYSTEM_BUS_ADDRESS");
+        cmd.env_remove("XDG_RUNTIME_DIR");
+        let runtime_mask = user_runtime::bucket_runtime_mask()?;
+        unsafe {
+            cmd.pre_exec(move || {
+                view.install(runtime_mask.as_ref())?;
+                restrict_process_inspection()
+            });
+        }
+        return Ok(());
+    };
+    install_pre_exec_given(
+        cmd,
+        policy,
+        fence_unavailable(),
+        thread_names::Host::measure(),
+        Some(view),
     )
 }
 
@@ -170,6 +208,7 @@ fn install_pre_exec_given(
     policy: &SandboxPolicy,
     unavailable: Option<String>,
     host: thread_names::Host,
+    bucket_view: Option<user_runtime::ProjectionMask>,
 ) -> io::Result<()> {
     cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
     cmd.env_remove("XDG_RUNTIME_DIR");
@@ -180,9 +219,14 @@ fn install_pre_exec_given(
         return Err(io::Error::new(io::ErrorKind::Unsupported, reason));
     }
     require_read_allowlist_abi(&policy.reach.reads, kernel_abi())?;
-    let runtime_mask = match user_runtime::host() {
-        user_runtime::RuntimeMask::Masked(mask) => Some(mask.clone()),
-        _ => None,
+    let runtime_mask = if bucket_view.is_some() {
+        cmd.env_remove("DBUS_SYSTEM_BUS_ADDRESS");
+        user_runtime::bucket_runtime_mask()?
+    } else {
+        match user_runtime::host() {
+            user_runtime::RuntimeMask::Masked(mask) => Some(mask.clone()),
+            _ => None,
+        }
     };
     let (writable, resolvable) = rule_paths(policy);
     let readable = match &policy.reach.reads {
@@ -205,7 +249,9 @@ fn install_pre_exec_given(
     // mutation that would be unsafe across the fork.
     unsafe {
         cmd.pre_exec(move || {
-            if let Some(mask) = &runtime_mask {
+            if let Some(view) = &bucket_view {
+                view.install(runtime_mask.as_ref())?;
+            } else if let Some(mask) = &runtime_mask {
                 mask.install()?;
             }
             restrict(&writable, &resolvable, readable.as_deref(), relay)?;
@@ -220,6 +266,20 @@ fn install_pre_exec_given(
             );
         }
     }
+    Ok(())
+}
+
+fn restrict_process_inspection() -> io::Result<()> {
+    // WHY: A scope-only domain prevents cross-domain procfs inspection without handling
+    // filesystem rights, which would also prevent nested mounts.
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .scope(Scope::AbstractUnixSocket)
+        .map_err(to_io)?
+        .create()
+        .map_err(to_io)?
+        .restrict_self()
+        .map_err(to_io)?;
     Ok(())
 }
 
@@ -373,6 +433,7 @@ mod tests {
             &policy,
             crate::landlock_floor_shortfall(None, false),
             thread_names::Host::measure(),
+            None,
         )
         .expect_err("no fence, no spawn");
         assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
@@ -389,9 +450,14 @@ mod tests {
             Vec::new(),
         );
         let mut command = std::process::Command::new("/bin/true");
-        let refused =
-            install_pre_exec_given(&mut command, &policy, None, thread_names::Host::measure())
-                .expect_err("a glob grant Landlock cannot express is refused");
+        let refused = install_pre_exec_given(
+            &mut command,
+            &policy,
+            None,
+            thread_names::Host::measure(),
+            None,
+        )
+        .expect_err("a glob grant Landlock cannot express is refused");
         assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
         assert_eq!(refused.raw_os_error(), None);
         assert!(
@@ -408,7 +474,14 @@ mod tests {
     fn a_service_policy_without_glob_grants_installs() {
         let policy = SandboxPolicy::for_service(Path::new("/svc/state"), &[], Vec::new());
         let mut command = std::process::Command::new("/bin/true");
-        install_pre_exec_given(&mut command, &policy, None, thread_names::Host::measure()).unwrap();
+        install_pre_exec_given(
+            &mut command,
+            &policy,
+            None,
+            thread_names::Host::measure(),
+            None,
+        )
+        .unwrap();
     }
 
     #[test]

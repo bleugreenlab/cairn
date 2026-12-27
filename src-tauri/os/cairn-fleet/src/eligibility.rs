@@ -1519,7 +1519,7 @@ mod peer_contract_tests {
         let refusal = fence_rejection(&capabilities, scope).unwrap();
         assert_eq!(
             refusal.describe(),
-            "this executor cannot isolate bucket projections from sibling cells; use a fenced macOS executor or cairn bucket get"
+            "this executor cannot isolate bucket projections from sibling cells; use an executor with measured projection isolation or cairn bucket get"
         );
         capabilities.isolated_bucket_projections = true;
         assert!(fence_rejection(&capabilities, scope).is_none());

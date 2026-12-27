@@ -783,6 +783,27 @@ pub(crate) fn wrap_argv_on(
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use linux::user_runtime::LinuxBucketRoot;
+
+#[cfg(target_os = "linux")]
+pub fn install_pre_exec_with_bucket_view(
+    cmd: &mut std::process::Command,
+    policy: Option<&SandboxPolicy>,
+    roots: &[LinuxBucketRoot],
+    payload: Option<&Path>,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+) -> std::io::Result<()> {
+    if let Some(policy) = policy {
+        policy.validate_readonly_projections()?;
+        for name in policy.withheld_logins.iter().flat_map(|tool| tool.env) {
+            cmd.env_remove(name);
+        }
+    }
+    linux::install_pre_exec_with_bucket_view(cmd, policy, roots, payload, uid, gid)
+}
+
 pub fn install_pre_exec(
     cmd: &mut std::process::Command,
     policy: &SandboxPolicy,
