@@ -413,6 +413,7 @@ const SWEEP_EXCLUDED: &[(&str, &str)] = &[
     ("request_requesters", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("request_waiting", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("request_attempts", "install-local operator authorization evidence, which must not be deleted with a project"),
+    ("request_scratch_snapshot_blobs", "install-local scratch pins owned by accepted attempts; released by blob GC after settlement"),
     ("request_attempt_members", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("request_chains", "install-local operator authorization evidence, which must not be deleted with a project"),
     ("request_attempt_carries", "install-local operator authorization evidence, which must not be deleted with a project"),

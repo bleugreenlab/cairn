@@ -434,6 +434,86 @@ async fn a_failed_recheck_or_a_moved_scratch_leaves_one_run_and_says_why() {
         .contains("write-back did not apply"));
 }
 
+#[test]
+fn a_pinned_run_allows_a_rerun_only_on_the_accepted_scratch_plus_its_own_changes() {
+    use cairn_common::executor_protocol::{
+        ScratchAcceptedSnapshotSelector, ScratchConflict, ScratchExecutionTree, ScratchPath,
+        ScratchWriteBackOutcome, ScratchWriteBackReport,
+    };
+    use cairn_core::internal::node_scratch::owner::NodeScratch;
+
+    let live = NodeScratch {
+        id: "scratch".into(),
+        project_id: "project".into(),
+        owner_uri: "cairn://p/p/1/1/builder".into(),
+        thread_id: None,
+        issue_id: None,
+        head_commit: None,
+        manifest_digest: Some("moved".into()),
+        head_bytes: 0,
+        head_seq: 5,
+        written_bytes: 0,
+        head_executor_id: None,
+        closed_at: None,
+    };
+    let mut pinned = live.grant(1);
+    pinned.require_exact_head = true;
+    pinned.manifest_digest = Some("accepted".into());
+    pinned.head_seq = 4;
+    pinned.accepted_snapshot = Some(ScratchAcceptedSnapshotSelector {
+        attempt_id: "att".into(),
+        claim_id: "claim".into(),
+    });
+    let report = |tree, applied: Option<u64>, conflicts: Vec<ScratchConflict>| ScratchSyncReport {
+        execution_tree: tree,
+        applied_head_seq: applied,
+        write_back: applied.map(|_| ScratchWriteBackReport {
+            bytes: 1,
+            ms: 1,
+            outcome: ScratchWriteBackOutcome::Applied {
+                head: "written".into(),
+                conflicts,
+            },
+        }),
+        ..ScratchSyncReport::default()
+    };
+    let shared = Some(ScratchExecutionTree::Shared);
+    let after = |identity: &str, sequence| {
+        Ok(Some(ScratchAfterRun {
+            scratch_id: "scratch".into(),
+            identity: Some(identity.into()),
+            sequence: Some(sequence),
+        }))
+    };
+    let run = |report: &ScratchSyncReport| scratch_after_run(&live, &pinned, Some(report));
+    assert_eq!(run(&report(shared, None, vec![])), after("accepted", 4));
+    assert_eq!(run(&report(shared, Some(5), vec![])), after("written", 5));
+
+    let conflict = ScratchConflict {
+        path: ScratchPath(b"a".to_vec()),
+        written_as: ScratchPath(b"a.conflict".to_vec()),
+    };
+    let private = Some(ScratchExecutionTree::Private);
+    for (report, why) in [
+        (report(private, None, vec![]), "private copy"),
+        (report(private, Some(5), vec![]), "private copy"),
+        (report(None, None, vec![]), "did not report which"),
+        (report(shared, Some(6), vec![]), "another writer"),
+        (report(shared, Some(5), vec![conflict]), "another writer"),
+    ] {
+        let refused = run(&report).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert!(scratch_after_run(&live, &pinned, None).is_err());
+
+    let unpinned = live.grant(1);
+    assert_eq!(scratch_after_run(&live, &unpinned, None), after("moved", 5));
+    assert_eq!(
+        scratch_after_run(&live, &unpinned, Some(&report(None, Some(7), vec![]))),
+        after("written", 7)
+    );
+}
+
 #[tokio::test]
 async fn a_rerun_that_did_not_start_or_was_lost_reports_the_first_run() {
     let (_, report) = perform(
@@ -862,6 +942,46 @@ fn a_result_names_the_unsynced_entries_the_command_could_read() {
         note.contains("`clone-0/`") && note.ends_with("`clone-7/` and 2 more"),
         "{note}"
     );
+}
+
+#[test]
+fn only_pre_admission_disk_refusal_proves_the_command_did_not_run() {
+    use cairn_common::executor_protocol::{StorageFailureKind, StorageFailureStage};
+    let failure = |stage| CellOutcome::StorageFailure {
+        request_id: "request".into(),
+        attempt_id: "attempt".into(),
+        stage,
+        kind: StorageFailureKind::RuntimeFloor,
+        diagnostic: "could not reserve disk for private accepted scratch".into(),
+        slot_retired: false,
+        evidence: None,
+    };
+    assert!(matches!(
+        observe(&failure(StorageFailureStage::PreAdmissionPressure)),
+        Observed::NotRun(detail) if detail.contains("reserve disk")
+    ));
+    assert!(matches!(
+        observe(&failure(StorageFailureStage::RuntimeGuard)),
+        Observed::Unknown(_)
+    ));
+}
+
+#[test]
+fn scratch_result_distinguishes_visible_and_omitted_local_entries() {
+    use cairn_common::executor_protocol::ScratchExecutionTree;
+    let mut report = ScratchSyncReport {
+        execution_tree: Some(ScratchExecutionTree::Shared),
+        unsynced_at_start: vec!["node_modules/".into()],
+        ..ScratchSyncReport::default()
+    };
+    let shared = unsynced_note(&report).unwrap();
+    assert!(shared.contains("shared scratch") && shared.contains("could read"));
+    report.execution_tree = Some(ScratchExecutionTree::Private);
+    let private = unsynced_note(&report).unwrap();
+    assert!(private.contains("private scratch") && private.contains("did not see"));
+    assert!(private.contains("`node_modules/`"));
+    report.unsynced_at_start.clear();
+    assert!(unsynced_note(&report).unwrap().contains("private scratch"));
 }
 
 #[test]

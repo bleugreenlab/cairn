@@ -40,6 +40,8 @@ impl World {
             .json(&ScratchCasManifestRequest {
                 scratch_id: self.scratch_id.clone(),
                 have_digest,
+                accepted_snapshot: None,
+                probe_current_head: false,
             })
             .send()
             .await

@@ -52,6 +52,17 @@ pub async fn prepare_grant(
                 "the node scratch no longer exists".into(),
             )
         })?;
+    if grant.accepted_snapshot.is_some() {
+        if !peer.supports(PeerFeature::AcceptedScratchSnapshots)
+            || !grant.require_exact_head
+            || grant.manifest_digest.is_none()
+        {
+            return Err(temporary(
+                "the executor cannot supply a pinned accepted scratch".into(),
+            ));
+        }
+        return Ok(());
+    }
     if (preserve_head || grant.require_exact_head)
         && (scratch.head_seq != grant.head_seq
             || !scratch.matches_head(
@@ -78,8 +89,10 @@ pub async fn prepare_grant(
         }
     }
     let exact = grant.require_exact_head;
+    let holder_address = grant.holder_address.take();
     *grant = scratch.grant(grant.ceiling_bytes);
     grant.require_exact_head = exact;
+    grant.holder_address = holder_address;
     if legacy_peer {
         grant.manifest_digest = None;
     } else {

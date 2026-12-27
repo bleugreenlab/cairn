@@ -117,6 +117,7 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("request_cohorts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("request_cohort_members", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("request_attempts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("request_scratch_snapshot_blobs", "install-local scratch pins owned by accepted attempts; released by blob GC after settlement"),
     ("request_attempt_members", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("request_facts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("request_outbox", "install-local operator authorization/runtime evidence; must not export or delete with project"),

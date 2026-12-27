@@ -1100,7 +1100,14 @@ impl DispatchFleetExt for Fleet {
                 .into();
             }
         };
-        batch.node_scratch = node_scratch;
+        batch.node_scratch = node_scratch.map(|mut grant| {
+            grant.holder_address = cairn_uri::parse_uri(&grant.owner_uri).and_then(|owner| {
+                owner.project_key().map(|project| {
+                    cairn_uri::build_project_request_uri(project, &request.request_id)
+                })
+            });
+            grant
+        });
         request.fenced_spawn = batch.spawns_fenced();
         let executed = match stop
             .until(self.prepare_execution(orch.residency(), &mut request))

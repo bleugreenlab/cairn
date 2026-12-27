@@ -56,6 +56,9 @@ fn references_sql(sha: &str, now: &str) -> String {
                       WHERE s.manifest_blob_sha256 = {sha} AND s.closed_at IS NULL)
           OR EXISTS (SELECT 1 FROM node_scratch_blob_pins p
                       WHERE p.sha256 = {sha} AND p.expires_at >= {now})
+          OR EXISTS (SELECT 1 FROM request_scratch_snapshot_blobs p
+                      JOIN request_attempts a ON a.id=p.attempt_id
+                      WHERE p.sha256 = {sha} AND a.settled=0)
           OR EXISTS (SELECT 1 FROM bucket_projection_pins p
                       WHERE p.sha256 = {sha} AND p.expires_at >= {now}))"
     )
@@ -193,6 +196,19 @@ pub async fn pass(
         Err(error) => report
             .errors
             .push(format!("expiring bucket projection pins: {error}")),
+    }
+    if let Err(error) = db
+        .execute(
+            "DELETE FROM request_scratch_snapshot_blobs
+         WHERE EXISTS (SELECT 1 FROM request_attempts a
+                       WHERE a.id=request_scratch_snapshot_blobs.attempt_id AND a.settled=1)",
+            (),
+        )
+        .await
+    {
+        report
+            .errors
+            .push(format!("releasing settled scratch snapshots: {error}"));
     }
     abort_ended_multipart(db, store, now, &mut report).await;
     let orphans = remove_dead_leases(db, store, now, &mut report).await;

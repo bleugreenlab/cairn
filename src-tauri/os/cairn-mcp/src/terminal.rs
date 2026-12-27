@@ -3795,14 +3795,16 @@ async fn spawn_terminal_session(
         .clone()
         .ok_or("terminal directory has no residency")?;
     let node_scratch = match target.job_id.as_deref() {
-        Some(job_id) => {
-            cairn_core::internal::node_scratch::grant_for_run(
-                orch,
-                target.run_id.as_deref(),
-                job_id,
-            )
-            .await?
-        }
+        Some(job_id) => cairn_core::internal::node_scratch::grant_for_run(
+            orch,
+            target.run_id.as_deref(),
+            job_id,
+        )
+        .await?
+        .map(|mut grant| {
+            grant.holder_address = Some(resource.to_uri());
+            grant
+        }),
         None => None,
     };
     let rollback = if target.replaces.is_some() {

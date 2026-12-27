@@ -333,6 +333,7 @@ async fn a_repl_ships_only_cairn_identity_to_its_executor() {
         Some(&ctx),
         ReplLang::Python,
         &["numpy".to_string()],
+        "env",
     )
     .await
     .expect("a python REPL's process spec composes without an executor");

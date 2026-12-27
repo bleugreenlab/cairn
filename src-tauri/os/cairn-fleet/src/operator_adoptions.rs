@@ -2,9 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cairn_common::executor_protocol::{CellOutcome, EXECUTOR_PROGRESS_FRESHNESS_MS};
+use cairn_common::executor_protocol::{
+    CellOutcome, ExecutorMessage, FleetSnapshot, PreStartAttemptProof,
+    EXECUTOR_PROGRESS_FRESHNESS_MS,
+};
 use cairn_common::requests::RequestKind;
 use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
+use cairn_core_base::node_scratch::plane::AcceptedScratchAccess;
 use cairn_core_base::storage::RowExt;
 use cairn_db::storage::requests as store;
 
@@ -41,6 +45,22 @@ struct OperatorClaim {
     gone: Option<String>,
     partial_output: PartialOutput,
     relayed_from_start: bool,
+    resumed_wait: Option<ResumedWait>,
+}
+
+pub(crate) struct ResumedWait {
+    pub(crate) plane: Arc<cairn_core_base::object_plane::ObjectPlaneState>,
+    pub(crate) executor_id: String,
+    pub(crate) key: RequestIdentity,
+    pub(crate) generation: u64,
+    pub(crate) scratch: Option<AcceptedScratchAccess>,
+}
+
+impl Drop for ResumedWait {
+    fn drop(&mut self) {
+        self.plane
+            .revoke_request(&self.key.0, &self.key.1, &self.executor_id, self.generation);
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -317,11 +337,257 @@ impl OperatorAdoptions {
                 gone,
                 partial_output: PartialOutput::default(),
                 relayed_from_start: !reloaded,
+                resumed_wait: None,
             })
     }
 }
 
+fn dormant_wait_proof<'a>(
+    snapshot: &'a FleetSnapshot,
+    key: &RequestIdentity,
+) -> Option<&'a PreStartAttemptProof> {
+    if snapshot
+        .recent_completions
+        .iter()
+        .any(|a| (&a.request_id, &a.attempt_id) == (&key.0, &key.1))
+        || snapshot
+            .executing_requests
+            .iter()
+            .any(|a| (&a.request_id, &a.attempt_id) == (&key.0, &key.1))
+        || snapshot
+            .preparing_requests
+            .iter()
+            .any(|a| (&a.request_id, &a.attempt_id) == (&key.0, &key.1))
+        || snapshot
+            .queued_requests
+            .iter()
+            .any(|a| (&a.request_id, &a.attempt_id) == (&key.0, &key.1))
+    {
+        return None;
+    }
+    snapshot
+        .pre_start_attempts
+        .iter()
+        .find(|a| (&a.request_id, &a.attempt_id) == (&key.0, &key.1))
+}
+
+impl OperatorClaim {
+    fn may_resume_wait(&self, executor_id: &str, generation: u64) -> bool {
+        self.executor_id == executor_id
+            && self.generation == Some(generation)
+            && !self.awaiting_account
+            && self.timeout == TimeoutState::Available
+            && self.gone.is_none()
+            && self.first.is_none()
+            && !self.rerun
+            && !self
+                .resumed_wait
+                .as_ref()
+                .is_some_and(|wait| wait.generation == generation)
+    }
+}
+
 impl<H> FleetRuntime<H> {
+    pub fn operator_wait_replay_proof(
+        &self,
+        executor_id: &str,
+        attempt_id: &str,
+    ) -> Option<(crate::connection::SelectedExecutor, PreStartAttemptProof)> {
+        let connections = self.connections.lock();
+        let entry = connections.get(executor_id)?;
+        let state = self.operator_adoptions.lock().unwrap();
+        let claim = state.acts.get(attempt_id)?;
+        if self.runner_stop.at().is_some() || !claim.may_resume_wait(executor_id, entry.generation)
+        {
+            return None;
+        }
+        let key = claim.cells(attempt_id)[0].clone();
+        let proof = dormant_wait_proof(entry.posted_account.as_deref()?, &key)?;
+        Some((crate::connection::selected_executor(entry), proof.clone()))
+    }
+
+    pub(crate) fn send_proven_operator_wait(
+        &self,
+        selected: &crate::connection::SelectedExecutor,
+        proof: &PreStartAttemptProof,
+        message: ExecutorMessage,
+        mut wait: ResumedWait,
+    ) -> Result<bool, String> {
+        let connections = self.connections.lock();
+        let Some(entry) = connections
+            .get(&selected.executor_id)
+            .filter(|entry| entry.generation == selected.generation)
+        else {
+            return Ok(false);
+        };
+        let mut state = self.operator_adoptions.lock().unwrap();
+        let Some(claim) = state.acts.get_mut(&proof.attempt_id) else {
+            return Ok(false);
+        };
+        let key = &claim.cells(&proof.attempt_id)[0];
+        if self.runner_stop.at().is_some()
+            || !claim.may_resume_wait(&selected.executor_id, selected.generation)
+            || !entry
+                .posted_account
+                .as_deref()
+                .and_then(|snapshot| dormant_wait_proof(snapshot, key))
+                .is_some_and(|current| current == proof)
+        {
+            return Ok(false);
+        }
+        entry
+            .sender
+            .send(message)
+            .map_err(|_| "executor connection is closed".to_string())?;
+        if wait.scratch.is_none() {
+            wait.scratch = claim
+                .resumed_wait
+                .as_mut()
+                .and_then(|old| old.scratch.take());
+        }
+        claim.resumed_wait = Some(wait);
+        Ok(true)
+    }
+
+    pub(crate) fn rebind_replay_scratch(
+        &self,
+        selected: &crate::connection::SelectedExecutor,
+        attempt_id: &str,
+    ) {
+        let state = self.operator_adoptions.lock().unwrap();
+        if let Some(wait) = state
+            .acts
+            .get(attempt_id)
+            .filter(|claim| claim.may_resume_wait(&selected.executor_id, selected.generation))
+            .and_then(|claim| claim.resumed_wait.as_ref())
+        {
+            if let Some(scratch) = &wait.scratch {
+                scratch.rebind(&selected.executor_id, selected.generation);
+            }
+        }
+    }
+
+    pub fn adopt_live_operator_scratch(
+        &self,
+        plane: &cairn_core_base::object_plane::ObjectPlaneState,
+        executor: (&str, &str, u64),
+        scratch_id: &str,
+        selector: &cairn_common::executor_protocol::ScratchAcceptedSnapshotSelector,
+    ) -> bool {
+        let (executor_id, accepted_device_id, generation) = executor;
+        let connections = self.connections.lock();
+        let Some(entry) = connections.get(executor_id).filter(|entry| {
+            entry.generation == generation
+                && entry.identity.device_id == accepted_device_id
+                && entry.peer_protocol.supports(
+                    cairn_common::executor_protocol::PeerFeature::AcceptedScratchSnapshots,
+                )
+        }) else {
+            return false;
+        };
+        let mut state = self.operator_adoptions.lock().unwrap();
+        let Some(claim) = state.acts.get_mut(&selector.attempt_id) else {
+            return false;
+        };
+        let key = claim.cells(&selector.attempt_id)[0].clone();
+        if self.runner_stop.at().is_some()
+            || claim.executor_id != executor_id
+            || claim.awaiting_account
+            || claim.generation != Some(generation)
+            || claim.gone.is_some()
+            || claim.first.is_some()
+            || claim.rerun
+            || !entry.posted_account.as_deref().is_some_and(|snapshot| {
+                let matches =
+                    |request: &String, attempt: &String| (&key.0, &key.1) == (request, attempt);
+                snapshot
+                    .granted_attempts
+                    .iter()
+                    .any(|a| matches(&a.request_id, &a.attempt_id))
+                    && !snapshot
+                        .pre_start_attempts
+                        .iter()
+                        .any(|a| matches(&a.request_id, &a.attempt_id))
+                    && !snapshot
+                        .recent_completions
+                        .iter()
+                        .any(|a| matches(&a.request_id, &a.attempt_id))
+            })
+        {
+            return false;
+        }
+        plane.scratch.authorize(executor_id, generation, scratch_id);
+        if let Some(scratch) =
+            plane
+                .scratch
+                .authorize_accepted_snapshot(executor_id, generation, scratch_id, selector)
+        {
+            claim.resumed_wait = Some(ResumedWait {
+                plane: Arc::new(plane.clone()),
+                executor_id: executor_id.into(),
+                key,
+                generation,
+                scratch: Some(scratch),
+            });
+            true
+        } else {
+            plane
+                .scratch
+                .accepted_snapshot_id(
+                    &cairn_core_base::node_scratch::plane::CasBinding {
+                        scratch_id: scratch_id.into(),
+                        executor_id: executor_id.into(),
+                        generation,
+                        expires_at: 0,
+                    },
+                    selector,
+                )
+                .is_some()
+        }
+    }
+
+    pub(crate) fn rebind_replayed_wait_scratch(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        snapshot: &FleetSnapshot,
+    ) {
+        let state = self.operator_adoptions.lock().unwrap();
+        for claim in state
+            .acts
+            .values()
+            .filter(|claim| claim.executor_id == executor_id)
+        {
+            let Some(wait) = claim
+                .resumed_wait
+                .as_ref()
+                .filter(|wait| wait.generation < generation)
+            else {
+                continue;
+            };
+            let named = |request: &String, attempt: &String| {
+                (&wait.key.0, &wait.key.1) == (request, attempt)
+            };
+            if snapshot
+                .granted_attempts
+                .iter()
+                .any(|a| named(&a.request_id, &a.attempt_id))
+                && !snapshot
+                    .pre_start_attempts
+                    .iter()
+                    .any(|a| named(&a.request_id, &a.attempt_id))
+                && !snapshot
+                    .recent_completions
+                    .iter()
+                    .any(|a| named(&a.request_id, &a.attempt_id))
+            {
+                if let Some(scratch) = &wait.scratch {
+                    scratch.rebind(executor_id, generation);
+                }
+            }
+        }
+    }
+
     pub fn note_operator_grant_record(&self, key: &RequestIdentity, record: GrantRecord) {
         self.operator_adoptions
             .lock()
@@ -1087,6 +1353,103 @@ mod tests {
     use cairn_common::executor_protocol::CellUnavailableReason;
 
     type Fleet = FleetRuntime<()>;
+
+    #[test]
+    fn replay_requires_affirmative_proof_for_the_exact_wait() {
+        let key = identities("attempt")[0].clone();
+        let mut snapshot = FleetSnapshot::default();
+        snapshot
+            .granted_attempts
+            .push(cairn_common::executor_protocol::GrantedAttempt {
+                request_id: key.0.clone(),
+                attempt_id: key.1.clone(),
+            });
+        assert!(dormant_wait_proof(&snapshot, &key).is_none());
+        let proof = PreStartAttemptProof {
+            request_id: key.0.clone(),
+            attempt_id: key.1.clone(),
+            grant_binding: [7; 32],
+            wait_horizon_unix_ms: 100,
+            waiting_since_unix_ms: 1,
+        };
+        snapshot.pre_start_attempts.push(proof.clone());
+        assert_eq!(dormant_wait_proof(&snapshot, &key), Some(&proof));
+        assert!(dormant_wait_proof(&snapshot, &identities("attempt")[1]).is_none());
+        assert!(dormant_wait_proof(&snapshot, &identities("another")[0]).is_none());
+    }
+
+    #[test]
+    fn fresh_runner_adopts_live_scratch_scope_without_sending_a_grant() {
+        use cairn_common::executor_protocol::{GrantedAttempt, ScratchAcceptedSnapshotSelector};
+        use cairn_core_base::{node_scratch::plane::CasBinding, object_plane::ObjectPlaneState};
+
+        let fleet = Fleet::default().open_admission_for_test();
+        fleet.seed_operator_act_for_test("attempt", "executor", true);
+        let (id, mut entry) =
+            crate::testing::fleet_entry_at("executor", "linux", 0, &[], unix_time_ms());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        entry.sender = tx;
+        entry.generation = 2;
+        let key = identities("attempt")[0].clone();
+        let mut account = FleetSnapshot::default();
+        account.granted_attempts.push(GrantedAttempt {
+            request_id: key.0.clone(),
+            attempt_id: key.1.clone(),
+        });
+        entry.posted_account = Some(Arc::new(account));
+        fleet.connections.lock().insert(id, entry);
+        let listed = HashSet::from([key]);
+        fleet.account_operator_acts("executor", 2, true, &listed, &[], |key| {
+            listed.contains(key)
+        });
+
+        let plane = Arc::new(ObjectPlaneState::default());
+        let selector = ScratchAcceptedSnapshotSelector {
+            attempt_id: "attempt".into(),
+            claim_id: "claim".into(),
+        };
+        let binding = CasBinding {
+            scratch_id: "scratch".into(),
+            executor_id: "executor".into(),
+            generation: 2,
+            expires_at: i64::MAX,
+        };
+        assert!(fleet
+            .operator_wait_replay_proof("executor", "attempt")
+            .is_none());
+        assert!(!fleet.adopt_live_operator_scratch(
+            &plane,
+            ("executor", "other-device", 2),
+            "scratch",
+            &selector
+        ));
+        assert!(!fleet.adopt_live_operator_scratch(
+            &plane,
+            ("executor", "device-executor", 1),
+            "scratch",
+            &selector
+        ));
+        assert!(plane
+            .scratch
+            .accepted_snapshot_id(&binding, &selector)
+            .is_none());
+        assert!(fleet.adopt_live_operator_scratch(
+            &plane,
+            ("executor", "device-executor", 2),
+            "scratch",
+            &selector
+        ));
+        assert!(plane
+            .scratch
+            .accepted_snapshot_id(&binding, &selector)
+            .is_some());
+        assert!(rx.try_recv().is_err());
+        fleet.finish_operator_act("attempt");
+        assert!(plane
+            .scratch
+            .accepted_snapshot_id(&binding, &selector)
+            .is_none());
+    }
 
     fn identities(attempt: &str) -> [RequestIdentity; 2] {
         [

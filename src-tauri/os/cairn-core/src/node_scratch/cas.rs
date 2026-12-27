@@ -103,6 +103,155 @@ pub async fn load(orch: &Orchestrator, scratch: &NodeScratch) -> Result<Arc<Tree
     Ok(tree)
 }
 
+pub struct AcceptedScratchSnapshot {
+    pub scratch_id: String,
+    pub manifest_digest: String,
+    pub sequence: u64,
+    pub tree: Arc<Tree>,
+}
+
+pub async fn load_accepted_snapshot(
+    orch: &Orchestrator,
+    attempt_id: &str,
+    claim_id: &str,
+) -> Result<Option<AcceptedScratchSnapshot>, String> {
+    let Some((scratch, blobs)) =
+        cairn_db::storage::requests::accepted_scratch_blobs(&orch.db.local, attempt_id, claim_id)
+            .await
+            .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let mut manifests = blobs
+        .iter()
+        .filter_map(|blob| blob.manifest_digest.as_ref().map(|digest| (blob, digest)));
+    let (manifest, manifest_digest) = manifests
+        .next()
+        .ok_or("accepted scratch manifest missing")?;
+    if manifests.next().is_some() {
+        return Err("accepted scratch has more than one manifest".into());
+    }
+    let compressed = get_bytes(orch, &manifest.sha256, manifest.size).await?;
+    let expected = manifest_digest.clone();
+    let tree = tokio::task::spawn_blocking(move || {
+        let json = codec::decompress(codec::CODEC_ZSTD_V1, &compressed)?;
+        if digest(&json) != expected {
+            return Err("accepted scratch manifest digest mismatch".into());
+        }
+        parse_manifest(&json)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let inventory: BTreeMap<_, _> = blobs.iter().map(|b| (b.sha256.as_str(), b.size)).collect();
+    let mut seen = std::collections::BTreeSet::from([manifest.sha256.as_str()]);
+    for file in tree.values() {
+        if inventory.get(file.oid.as_str()) != Some(&file.size) {
+            return Err("accepted scratch file is absent from its retained inventory".into());
+        }
+        seen.insert(file.oid.as_str());
+    }
+    if seen.len() != inventory.len() {
+        return Err("accepted scratch inventory contains an unrelated blob".into());
+    }
+    Ok(Some(AcceptedScratchSnapshot {
+        scratch_id: scratch.id,
+        manifest_digest: manifest_digest.clone(),
+        sequence: scratch.sequence,
+        tree: Arc::new(tree),
+    }))
+}
+
+pub(crate) async fn prepare_accepted_snapshot(
+    orch: &Orchestrator,
+    reviewed: &NodeScratch,
+    accepted_head: Option<&str>,
+) -> Result<(), String> {
+    let _guard = orch
+        .object_plane
+        .scratch
+        .lock(&reviewed.id)
+        .lock_owned()
+        .await;
+    let mut scratch = super::owner::load(&orch.db.local, &reviewed.id)
+        .await
+        .map_err(|error| error.to_string())?
+        .filter(|scratch| {
+            scratch.closed_at.is_none()
+                && scratch.head_seq == reviewed.head_seq
+                && scratch.matches_head(accepted_head)
+        })
+        .ok_or("the scratch head changed before acceptance")?;
+    if scratch.manifest_digest.is_none() {
+        let pin = StagingPin::new(orch.db.local.clone(), scratch.id.clone());
+        let migrated = migrate(orch, &mut scratch, pin.id()).await;
+        pin.settle(migrated).await?;
+    } else {
+        promote_inline_manifest(orch, &scratch).await?;
+    }
+    Ok(())
+}
+
+async fn promote_inline_manifest(orch: &Orchestrator, scratch: &NodeScratch) -> Result<(), String> {
+    let db = &orch.db.local;
+    let Some(json) = db
+        .query_opt_text(
+            "SELECT m.entries_json FROM node_scratch_manifests m
+         JOIN node_scratches s ON s.id=m.scratch_id
+         WHERE s.id=?1 AND s.manifest_blob_sha256 IS NULL",
+            params![scratch.id.clone()],
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let manifest_digest = digest(json.as_bytes());
+    if scratch.manifest_digest.as_deref() != Some(manifest_digest.as_str()) {
+        return Err("inline scratch manifest failed verification".into());
+    }
+    let compressed = tokio::task::spawn_blocking(move || codec::compress(json.as_bytes()))
+        .await
+        .map_err(|error| error.to_string())??;
+    let pin = StagingPin::new(Arc::clone(db), scratch.id.clone());
+    let sha = stage_bytes(orch, &scratch.id, pin.id(), compressed.into()).await?;
+    let (scratch_id, pin_id) = (scratch.id.clone(), pin.id().to_owned());
+    let result = db
+        .exclusive(move |conn| {
+            let (scratch_id, pin_id, sha, manifest_digest) = (
+                scratch_id.clone(),
+                pin_id.clone(),
+                sha.clone(),
+                manifest_digest.clone(),
+            );
+            Box::pin(async move {
+                let changed = conn
+                    .execute(
+                        "UPDATE node_scratches SET manifest_blob_sha256=?3
+                 WHERE id=?1 AND manifest_digest=?2 AND manifest_blob_sha256 IS NULL
+                   AND closed_at IS NULL",
+                        params![scratch_id.clone(), manifest_digest, sha],
+                    )
+                    .await?;
+                if changed != 1 {
+                    return Err(DbError::Row(
+                        "the scratch head moved before acceptance".into(),
+                    ));
+                }
+                conn.execute(
+                    "DELETE FROM node_scratch_manifests WHERE scratch_id=?1",
+                    params![scratch_id.clone()],
+                )
+                .await?;
+                conn.execute(DELETE_PIN, params![scratch_id, pin_id])
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|error| error.to_string());
+    pin.settle(result).await
+}
+
 fn parse_manifest(json: &[u8]) -> Result<Tree, String> {
     let entries: Vec<ScratchCasEntry> =
         serde_json::from_slice(json).map_err(|error| error.to_string())?;
@@ -856,6 +1005,124 @@ async fn retire_original(orch: &Orchestrator, scratch: &NodeScratch) -> Result<(
 mod tests {
     use super::*;
     use crate::node_scratch::test_sync_fixture::{world, World};
+
+    #[tokio::test]
+    async fn accepted_scratch_snapshot_survives_gc_after_head_moves_until_settlement() {
+        use crate::buckets::gc::{pass, GcState};
+        use cairn_db::storage::requests::{HeldRunInputs, HeldRunScratch};
+
+        let world = world(None).await;
+        let orch = &world.orch;
+        let scratch = seed_pin_test_legacy_head(&world).await;
+        prepare_accepted_snapshot(orch, &scratch, scratch.head_identity())
+            .await
+            .unwrap();
+        let scratch = world.scratch().await;
+        let manifest = scratch.manifest_digest.clone().unwrap();
+        let db = &orch.db.local;
+        db.execute_script(
+            "INSERT INTO request_cohorts(id,workspace_id,kind,state,created_at,updated_at)
+             VALUES('cohort','default','fenced_command','acting',1,1);
+             INSERT INTO authorization_events(
+                 id,scope_key,place_kind,action,scope_json,summary,outcome,reason,
+                 principal_json,audience_json,workspace_id,decided_at)
+             VALUES('auth','scope','install','act','{}','','direct','','{}','{}','default',1);
+             INSERT INTO requests(id,workspace_id,kind,target_identity,cohort_id,state,
+                                  created_at,updated_at,current_attempt,number)
+             VALUES('request','default','fenced_command','executor','cohort','acting',1,1,'attempt',1);
+             INSERT INTO request_attempts(id,cohort_id,authorization_event_id,acceptance_json,
+                                          state,claim_id,updated_at)
+             VALUES('attempt','cohort','auth','{}','acting','claim',1);
+             INSERT INTO request_attempt_members(attempt_id,request_id,contributions_json)
+             VALUES('attempt','request','[]');",
+        ).await.unwrap();
+        let held = HeldRunInputs {
+            request_id: "request".into(),
+            root_attempt_id: "attempt".into(),
+            project_id: scratch.project_id.clone(),
+            commit: "commit".into(),
+            scratch: Some(HeldRunScratch {
+                id: scratch.id.clone(),
+                head: scratch.head_commit.clone(),
+                sequence: scratch.head_seq,
+            }),
+            local_issue: None,
+        };
+        db.execute(
+            "UPDATE request_attempts SET held_run_inputs=?1 WHERE id='attempt'",
+            (serde_json::to_string(&held).unwrap(),),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_scratch_snapshot_blobs(attempt_id,sha256,size_bytes,manifest_digest)
+             SELECT 'attempt',b.sha256,b.size_bytes,s.manifest_digest
+             FROM node_scratches s JOIN bucket_blobs b ON b.sha256=s.manifest_blob_sha256
+             WHERE s.id=?1
+             UNION ALL
+             SELECT 'attempt',b.sha256,b.size_bytes,NULL
+             FROM node_scratch_blob_refs r JOIN bucket_blobs b ON b.sha256=r.sha256
+             WHERE r.scratch_id=?1",
+            (scratch.id.clone(),),
+        ).await.unwrap();
+        let store = orch.buckets().unwrap().store().clone();
+        let old_manifest_blob = db
+            .query_opt_text(
+                "SELECT manifest_blob_sha256 FROM node_scratches WHERE id=?1",
+                (scratch.id.clone(),),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let old_file = digest(b"legacy");
+        let head = load(orch, &scratch).await.unwrap();
+        let write_pin = StagingPin::new(db.clone(), scratch.id.clone());
+        let published = publish_manifest(
+            orch,
+            &scratch,
+            &head,
+            Arc::new(Tree::new()),
+            "writer",
+            0,
+            write_pin.id(),
+        )
+        .await;
+        assert_ne!(write_pin.settle(published).await.unwrap(), manifest);
+
+        let mut gc = GcState::default();
+        let now = chrono::Utc::now().timestamp_millis();
+        let report = pass(db, &store, &mut gc, now).await;
+        assert!(report.errors.is_empty(), "{report:?}");
+        let retained = load_accepted_snapshot(orch, "attempt", "claim")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.tree, head);
+        assert_eq!(retained.manifest_digest, manifest);
+        assert_eq!(
+            get_bytes(orch, &old_file, 6).await.unwrap().as_ref(),
+            b"legacy"
+        );
+
+        db.execute(
+            "UPDATE request_attempts SET state='done',settled=1 WHERE id='attempt'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(load_accepted_snapshot(orch, "attempt", "claim")
+            .await
+            .is_err());
+        let report = pass(db, &store, &mut gc, now).await;
+        assert!(report.errors.is_empty(), "{report:?}");
+        for sha in [old_manifest_blob, old_file] {
+            assert!(db
+                .query_opt_text("SELECT sha256 FROM bucket_blobs WHERE sha256=?1", (sha,))
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
 
     #[tokio::test]
     async fn migration_pin_swaps_to_durable_refs_and_does_not_touch_other_pins() {

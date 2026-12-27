@@ -49,6 +49,8 @@ impl NodeScratch {
             head_seq: self.head_seq,
             ceiling_bytes,
             require_exact_head: false,
+            holder_address: None,
+            accepted_snapshot: None,
         }
     }
 }

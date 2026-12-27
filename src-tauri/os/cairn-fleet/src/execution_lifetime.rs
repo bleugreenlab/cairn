@@ -16,6 +16,7 @@ use cairn_common::executor_protocol::{
     RepositoryLocator, ResidencyHolder, RESIDENCY_ACQUIRE_ATTEMPT_ID,
 };
 use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
+use cairn_core_base::node_scratch::plane::AcceptedScratchAccess;
 use std::collections::HashSet;
 use std::{
     collections::HashMap,
@@ -664,6 +665,14 @@ impl<H> FleetRuntime<H> {
         generation: u64,
     ) -> HashMap<RequestIdentity, queue::HeldClaim> {
         let rebound = self.queue.rebind(executor_id, generation);
+        {
+            let accesses = self.accepted_scratch_accesses.lock().unwrap();
+            for key in rebound.keys() {
+                if let Some(access) = accesses.get(key) {
+                    access.rebind(executor_id, generation);
+                }
+            }
+        }
         for pending in self.pending_residency.lock().unwrap().values_mut() {
             if pending.executor_id == executor_id && pending.granted_entry_id.as_deref().is_some_and(|entry_id|
                 matches!(self.queue.state_of(entry_id), Some(queue::EntryState::Claimed { generation: bound, .. }) if bound == generation)) {
@@ -2690,6 +2699,13 @@ impl<H> FleetRuntime<H> {
         machine_facts_posted: impl FnOnce(&str),
     ) -> bool {
         match message {
+            ExecutorMessage::PreStartCancelled { nonce, cancelled } => {
+                let key = (executor_id.to_string(), generation, nonce);
+                if let Some(waiter) = self.pre_start_cancellations.lock().unwrap().remove(&key) {
+                    let _ = waiter.send(cancelled);
+                }
+                false
+            }
             ExecutorMessage::TransfersReauthorized {
                 request_id,
                 attempt_id,
@@ -3183,6 +3199,21 @@ impl<H: Send + 'static> FleetRuntime<H> {
     }
 }
 
+type PreStartCancellationKey = (String, u64, uuid::Uuid);
+pub(crate) type PreStartCancellations =
+    std::collections::HashMap<PreStartCancellationKey, oneshot::Sender<bool>>;
+
+struct PreStartCancellationWait<'a> {
+    pending: &'a std::sync::Mutex<PreStartCancellations>,
+    key: PreStartCancellationKey,
+}
+
+impl Drop for PreStartCancellationWait<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.key);
+    }
+}
+
 pub(crate) type ReauthorizationWaiter =
     oneshot::Sender<Vec<cairn_common::executor_protocol::ReauthorizedTransfer>>;
 
@@ -3216,6 +3247,39 @@ impl<H> FleetRuntime<H> {
         };
         results.sink = None;
         results.pending.push(result);
+    }
+
+    pub async fn cancel_before_start(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        identity: &RequestIdentity,
+    ) -> Result<bool, String> {
+        let nonce = uuid::Uuid::new_v4();
+        let key = (executor_id.to_string(), generation, nonce);
+        let (tx, rx) = oneshot::channel();
+        self.pre_start_cancellations
+            .lock()
+            .unwrap()
+            .insert(key.clone(), tx);
+        let _wait = PreStartCancellationWait {
+            pending: &self.pre_start_cancellations,
+            key,
+        };
+        self.send_to(
+            executor_id,
+            generation,
+            ExecutorMessage::CancelPreStart {
+                nonce,
+                request_id: identity.0.clone(),
+                attempt_id: identity.1.clone(),
+            },
+        )?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| "the executor did not confirm pre-start cancellation".to_string())
     }
 
     pub fn reauthorize_transfers(
@@ -4300,6 +4364,45 @@ pub fn authorize_command_objects(
     }
 }
 
+fn authorize_accepted_command_scratch(
+    object_plane: &cairn_core_base::object_plane::ObjectPlaneState,
+    selected: &SelectedExecutor,
+    batch: Option<&ProcessBatch>,
+    marker: Option<&GrantMarker>,
+) -> Result<Option<AcceptedScratchAccess>, Box<crate::runtime::AdmissionSendError>> {
+    let Some(grant) = batch.and_then(|batch| batch.node_scratch.as_ref()) else {
+        return Ok(None);
+    };
+    let Some(selector) = &grant.accepted_snapshot else {
+        return Ok(None);
+    };
+    let access = marker
+        .filter(|marker| {
+            marker.attempt_id == selector.attempt_id && marker.claim_id == selector.claim_id
+        })
+        .and_then(|_| {
+            object_plane.scratch.authorize_accepted_snapshot(
+                &selected.executor_id,
+                selected.generation,
+                &grant.scratch_id,
+                selector,
+            )
+        });
+    access.map(Some).ok_or_else(|| {
+        let diagnostic = "the accepted scratch selector has no matching dispatch grant".to_owned();
+        Box::new(crate::runtime::AdmissionSendError {
+            invalid_launch: false,
+            blockers: Vec::new(),
+            reason: cairn_common::executor_protocol::PlacementRejectionReason::Declined {
+                reason: cairn_common::executor_protocol::DeclineReason::Constraint,
+                detail: Some(diagnostic.clone()),
+                declined_at_unix_ms: unix_time_ms(),
+            },
+            diagnostic,
+        })
+    })
+}
+
 pub fn revoke_command_objects(
     object_plane: &cairn_core_base::object_plane::ObjectPlaneState,
     selected: &SelectedExecutor,
@@ -4322,6 +4425,203 @@ pub struct ClaimedCommand<'a, H> {
     pub profile_context: crate::resource_profiles::ProfileContext,
     pub claimed_above_ceiling: Option<AboveMemoryCeiling>,
     pub shared_grant: PendingSharedGrant<'a, H>,
+}
+
+pub struct OperatorWaitReplay<'a> {
+    pub selected: &'a SelectedExecutor,
+    pub proof: &'a cairn_common::executor_protocol::PreStartAttemptProof,
+    pub marker: &'a GrantMarker,
+    pub runner_device_id: &'a str,
+    pub request: CellRequest,
+    pub batch: ProcessBatch,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OperatorWaitReplayOutcome {
+    Sent,
+    NotSent,
+    ChangedAndCancelled,
+}
+
+type PreStartProof = cairn_common::executor_protocol::PreStartAttemptProof;
+
+async fn grant_matches_or_cancel(
+    reconstructed: Option<&PreStartProof>,
+    original: &PreStartProof,
+    cancel: impl AsyncFnOnce() -> Result<bool, String>,
+) -> Result<Option<OperatorWaitReplayOutcome>, String> {
+    if reconstructed == Some(original) {
+        return Ok(None);
+    }
+    match cancel().await {
+        Ok(true) => Ok(Some(OperatorWaitReplayOutcome::ChangedAndCancelled)),
+        Ok(false) => Err("the changed grant was not resent; the executor did not confirm it was cancelled before start".into()),
+        Err(error) => Err(format!("the changed grant was not resent; pre-start cancellation is unconfirmed: {error}")),
+    }
+}
+
+impl<H: Send + 'static> FleetRuntime<H> {
+    pub async fn replay_operator_wait(
+        &self,
+        host: &dyn crate::host::ResidencyHost,
+        prepared: crate::preparation::PreparedExecution,
+        replay: OperatorWaitReplay<'_>,
+    ) -> Result<OperatorWaitReplayOutcome, String> {
+        use cairn_common::executor_protocol::accepted_scratch_pre_start_proof;
+
+        let OperatorWaitReplay {
+            selected,
+            proof,
+            marker,
+            runner_device_id,
+            mut request,
+            batch,
+        } = replay;
+        if !selected
+            .peer_protocol
+            .supports(cairn_common::executor_protocol::PeerFeature::AcceptedScratchSnapshots)
+            || request.pinned_executor_id.as_deref() != Some(selected.executor_id.as_str())
+        {
+            return Err("the original executor cannot resume accepted scratch".into());
+        }
+        request.repository = command_offer_repository(request.repository, None, selected.colocated);
+        request.wait_horizon_unix_ms = proof.wait_horizon_unix_ms;
+        request.waiting_since_unix_ms = proof.waiting_since_unix_ms;
+        let config = prepared.executor_config;
+        let reconstructed = accepted_scratch_pre_start_proof(
+            runner_device_id,
+            &selected.executor_id,
+            &config,
+            &request,
+            Some(&batch),
+        )?;
+        let key = (request.request_id.clone(), request.attempt_id.clone());
+        if key.0 != proof.request_id || key.1 != proof.attempt_id || marker.attempt_id != key.1 {
+            return Ok(OperatorWaitReplayOutcome::NotSent);
+        }
+        if let Some(outcome) = grant_matches_or_cancel(reconstructed.as_ref(), proof, async || {
+            if !self
+                .operator_wait_replay_proof(&selected.executor_id, &proof.attempt_id)
+                .is_some_and(|(current, present)| {
+                    current.generation == selected.generation && present == *proof
+                })
+            {
+                return Ok(false);
+            }
+            self.cancel_before_start(&selected.executor_id, selected.generation, &key)
+                .await
+        })
+        .await?
+        {
+            return Ok(outcome);
+        }
+        let mut message = ExecutorMessage::Granted {
+            entry_id: uuid::Uuid::new_v4().to_string(),
+            config,
+            request: request.clone(),
+            batch: Some(batch),
+            object_routes: Vec::new(),
+        };
+        crate::admission_policy::validate_launch_frame(&message)?;
+        let object_plane = prepared.object_plane;
+        let sent = (|| {
+            let ExecutorMessage::Granted { batch, .. } = &message else {
+                unreachable!()
+            };
+            authorize_command_objects(&object_plane, selected, &request, batch.as_ref());
+            let grant = batch
+                .as_ref()
+                .and_then(|batch| batch.node_scratch.as_ref())
+                .ok_or("the original grant has no accepted scratch scope")?;
+            let selector = grant
+                .accepted_snapshot
+                .as_ref()
+                .filter(|selector| {
+                    selector.attempt_id == marker.attempt_id && selector.claim_id == marker.claim_id
+                })
+                .ok_or("the accepted scratch scope does not match the original claim")?;
+            self.rebind_replay_scratch(selected, &proof.attempt_id);
+            let binding = cairn_core_base::node_scratch::plane::CasBinding {
+                scratch_id: grant.scratch_id.clone(),
+                executor_id: selected.executor_id.clone(),
+                generation: selected.generation,
+                expires_at: 0,
+            };
+            let access = if object_plane
+                .scratch
+                .accepted_snapshot_id(&binding, selector)
+                .is_some()
+            {
+                None
+            } else {
+                authorize_accepted_command_scratch(
+                    &object_plane,
+                    selected,
+                    batch.as_ref(),
+                    Some(marker),
+                )
+                .map_err(|error| error.diagnostic)?
+            };
+            let route = self.attach_object_route(host, &request, selected, &mut message);
+            let wait = crate::operator_adoptions::ResumedWait {
+                plane: object_plane.clone(),
+                executor_id: selected.executor_id.clone(),
+                key: key.clone(),
+                generation: selected.generation,
+                scratch: access,
+            };
+            let sent = self.send_proven_operator_wait(selected, proof, message, wait)?;
+            if let (true, Some(route)) = (sent, route) {
+                route.delivered(&object_plane);
+            }
+            Ok(sent)
+        })();
+        if !matches!(sent, Ok(true)) {
+            revoke_command_objects(&object_plane, selected, &key, selected.generation);
+        }
+        sent.map(|sent| {
+            if sent {
+                OperatorWaitReplayOutcome::Sent
+            } else {
+                OperatorWaitReplayOutcome::NotSent
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn changed_operator_grant_requires_positive_cancellation_acknowledgement() {
+    let original = PreStartProof {
+        request_id: "request".into(),
+        attempt_id: "attempt".into(),
+        grant_binding: [1; 32],
+        wait_horizon_unix_ms: 100,
+        waiting_since_unix_ms: 1,
+    };
+    let changed = PreStartProof {
+        grant_binding: [2; 32],
+        ..original.clone()
+    };
+    let verified = grant_matches_or_cancel(Some(&original), &original, async || {
+        panic!("an exact match must not cancel")
+    })
+    .await;
+    assert_eq!(verified, Ok(None));
+    let refused = grant_matches_or_cancel(Some(&changed), &original, async || Ok(false)).await;
+    assert!(refused.is_err());
+    let lost =
+        grant_matches_or_cancel(
+            Some(&changed),
+            &original,
+            async || Err("link closed".into()),
+        )
+        .await;
+    assert!(lost.is_err());
+    let cancelled = grant_matches_or_cancel(Some(&changed), &original, async || Ok(true)).await;
+    assert_eq!(
+        cancelled,
+        Ok(Some(OperatorWaitReplayOutcome::ChangedAndCancelled))
+    );
 }
 
 fn command_offer_repository(
@@ -4892,6 +5192,21 @@ pub trait CommandGrantObserver: Sync {
     ) -> futures_util::future::BoxFuture<'a, ()>;
 }
 
+struct CommandScratchAccess<'a, H> {
+    runtime: &'a FleetRuntime<H>,
+    key: RequestIdentity,
+}
+
+impl<H> Drop for CommandScratchAccess<'_, H> {
+    fn drop(&mut self) {
+        self.runtime
+            .accepted_scratch_accesses
+            .lock()
+            .unwrap()
+            .remove(&self.key);
+    }
+}
+
 pub struct CommandGrantDelivery<'a, 'runtime, H> {
     pub key: &'a RequestIdentity,
     pub db: &'a cairn_core_base::storage::LocalDb,
@@ -4913,7 +5228,8 @@ impl<'runtime, H> EntryDropGuard<'runtime, H> {
         orch: &dyn crate::host::FleetHost,
         observer: &dyn CommandGrantObserver,
         delivery: CommandGrantDelivery<'_, 'runtime, H>,
-    ) -> Result<CellPlacement, Box<ExecutedRequest>> {
+    ) -> Result<(CellPlacement, Option<CommandScratchAccess<'runtime, H>>), Box<ExecutedRequest>>
+    {
         let CommandGrantDelivery {
             key,
             db,
@@ -4930,15 +5246,38 @@ impl<'runtime, H> EntryDropGuard<'runtime, H> {
         } = delivery;
         let runtime = self.runtime;
         let entry_id = self.entry_id.clone();
-        let home_job = match &message {
-            ExecutorMessage::Granted { request, batch, .. } => {
-                authorize_command_objects(object_plane, selected, request, batch.as_ref())
-            }
+        let (home_job, access) = match &message {
+            ExecutorMessage::Granted { request, batch, .. } => (
+                authorize_command_objects(object_plane, selected, request, batch.as_ref()),
+                authorize_accepted_command_scratch(
+                    object_plane,
+                    selected,
+                    batch.as_ref(),
+                    grant_mark.as_ref().map(|(marker, _)| marker),
+                ),
+            ),
             _ => unreachable!("the preflighted grant is immutable"),
         };
-        let admission = runtime
-            .send_command_grant(orch, object_plane, selected, admission_request, message)
-            .await;
+        let (scratch_access, admission) = match access {
+            Ok(access) => {
+                let access = access.map(|access| {
+                    runtime
+                        .accepted_scratch_accesses
+                        .lock()
+                        .unwrap()
+                        .insert(key.clone(), access);
+                    CommandScratchAccess {
+                        runtime,
+                        key: key.clone(),
+                    }
+                });
+                let sent = runtime
+                    .send_command_grant(orch, object_plane, selected, admission_request, message)
+                    .await;
+                (access, sent)
+            }
+            Err(refusal) => (None, Err(refusal)),
+        };
         let sent = admission.is_ok();
         if sent {
             if let Some(control) = binding.as_ref() {
@@ -4974,6 +5313,7 @@ impl<'runtime, H> EntryDropGuard<'runtime, H> {
             );
         }
         if !sent {
+            drop(scratch_access);
             if let Some((marker, marked_at)) = &grant_mark {
                 runtime
                     .take_back_operator_grant(
@@ -5014,7 +5354,7 @@ impl<'runtime, H> EntryDropGuard<'runtime, H> {
             executed.account.placement = Some(placement);
             return Err(Box::new(executed));
         }
-        Ok(placement)
+        Ok((placement, scratch_access))
     }
 }
 
@@ -5211,7 +5551,7 @@ impl<H> FleetRuntime<H> {
             Ok(marked) => marked,
             Err(executed) => return *executed,
         };
-        let mut placement = match guard
+        let (mut placement, scratch_access) = match guard
             .deliver_command_grant(
                 orch,
                 observer,
@@ -5243,6 +5583,7 @@ impl<H> FleetRuntime<H> {
         } = guard
             .wait_for_command_result(&key, granted_at_unix_ms, rx, &mut placement, binding)
             .await;
+        drop(scratch_access);
         if abandoned_grant.is_some() && !self.owns_operator_act(&key) {
             observer.retire_attempt_publication(&key.0, &key.1);
             revoke_command_objects(&object_plane, &selected, &key, placement.generation);
@@ -5624,7 +5965,18 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 correlation_id,
                 scratch_id,
                 result,
+                finite_holders_only,
             } => {
+                use crate::runtime::ExactScratchAvailability;
+                let result = result.map(|blockers| {
+                    if blockers.is_empty() {
+                        ExactScratchAvailability::Clear
+                    } else if finite_holders_only {
+                        ExactScratchAvailability::FiniteHolders(blockers)
+                    } else {
+                        ExactScratchAvailability::Blocked(blockers)
+                    }
+                });
                 self.complete_exact_scratch_probe(
                     executor_id,
                     generation,

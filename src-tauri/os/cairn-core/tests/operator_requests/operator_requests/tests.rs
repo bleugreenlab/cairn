@@ -3881,6 +3881,13 @@ mod fenced_command_acceptance {
             },
             scratch_head: None,
         });
+        (file_fenced_act(orch, act).await, consumer)
+    }
+
+    pub(super) async fn file_fenced_act(
+        orch: &Orchestrator,
+        act: FencedCommandAct,
+    ) -> OperatorRequest {
         let encoded = fenced_command::encode_act(&act).unwrap();
         let Origin {
             uri: origin_uri,
@@ -3926,10 +3933,7 @@ mod fenced_command_acceptance {
         .await
         .unwrap();
         refresh_facts(orch, &filed.request.id).await.unwrap();
-        (
-            get(orch, &filed.request.id).await.unwrap().unwrap(),
-            consumer,
-        )
+        get(orch, &filed.request.id).await.unwrap().unwrap()
     }
 
     #[tokio::test]
@@ -4393,6 +4397,7 @@ mod fenced_command_acceptance {
             origin_uri: filer.uri,
             wake_destination: filer.home.clone(),
             adjustments: Vec::new(),
+            scratch_notice: None,
         };
         let (text, data) = wait::filed_reply(&filed, &[]);
         let uri = &filed.request.uri;
@@ -4430,6 +4435,7 @@ mod fenced_command_acceptance {
             origin_uri: filer.uri,
             wake_destination: filer.home,
             adjustments: Vec::new(),
+            scratch_notice: None,
         };
         let line = fenced_command::read_alternative::covered_line(
             "cairn://logs?process=orch&date=2026-12-11",
@@ -4722,7 +4728,7 @@ mod raw_act_recovery {
         (orch, card, attempt)
     }
 
-    async fn restart(orch: Orchestrator) -> (Orchestrator, Arc<FencedCommandConsumer>) {
+    pub(super) async fn restart(orch: Orchestrator) -> (Orchestrator, Arc<FencedCommandConsumer>) {
         let db = orch.db.clone();
         let config = orch.config_dir.clone();
         drop(orch);

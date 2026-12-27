@@ -222,14 +222,18 @@ pub async fn evaluate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<C
             let scratch = crate::node_scratch::owner::load(&orch.db.local, &expected.id)
                 .await
                 .map_err(|error| error.to_string())?;
+            let pinned = store::has_accepted_scratch_snapshot(&orch.db.local, &attempt.id)
+                .await
+                .map_err(|error| error.to_string())?;
             let refused = match scratch.filter(|scratch| scratch.closed_at.is_none()) {
                 None => Some((
                     HeldRunInputFailure::ScratchMissing,
                     "The accepted scratch no longer exists",
                 )),
                 Some(scratch)
-                    if !scratch.matches_head(expected.head.as_deref())
-                        || scratch.head_seq != expected.sequence =>
+                    if !pinned
+                        && (!scratch.matches_head(expected.head.as_deref())
+                            || scratch.head_seq != expected.sequence) =>
                 {
                     Some((
                         HeldRunInputFailure::ScratchChanged,

@@ -788,7 +788,7 @@ pub async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> R
             .unwrap_or_default();
         let content = format!(
             "Upstream {state} {pr}{sha}. Operator request {}.",
-            request_uri(orch, intent).await?
+            request_uri(orch, &intent.request_id).await?
         );
         let db = orch.db.for_project(&project).await;
         deliver_issue_notice(
@@ -841,7 +841,7 @@ pub async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> R
             let issue_db = orch.db.for_project(&project).await;
             let mut content = format!(
                 "Operator request {}. Read the request for its decision and report.",
-                request_uri(orch, intent).await?
+                request_uri(orch, &intent.request_id).await?
             );
             if let Some(request) = requests::get_request(&orch.db.local, &intent.request_id)
                 .await
@@ -878,7 +878,11 @@ pub async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> R
     };
     persist_reference(
         &db,
-        reference_event(intent, &run_id, &request_uri(orch, intent).await?),
+        reference_event(
+            intent,
+            &run_id,
+            &request_uri(orch, &intent.request_id).await?,
+        ),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -896,17 +900,12 @@ pub async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> R
     Ok(())
 }
 
-async fn request_uri(orch: &Orchestrator, intent: &RequestOutbox) -> Result<String, String> {
+pub(super) async fn request_uri(orch: &Orchestrator, request_id: &str) -> Result<String, String> {
     use cairn_db::storage::address_numbers::{number_of, Numbered};
-    number_of(
-        &orch.db.local,
-        Numbered::OperatorRequest,
-        None,
-        &intent.request_id,
-    )
-    .await?
-    .map(cairn_uri::build_request_uri)
-    .ok_or_else(|| format!("operator request {} has no number", intent.request_id))
+    number_of(&orch.db.local, Numbered::OperatorRequest, None, request_id)
+        .await?
+        .map(cairn_uri::build_request_uri)
+        .ok_or_else(|| format!("operator request {request_id} has no number"))
 }
 
 #[doc(hidden)]

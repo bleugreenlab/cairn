@@ -28,7 +28,12 @@ fn operator_act_request(act: &OperatorAct) -> CellRequest {
         base_commit: act.base_commit().to_string(),
         publication: None,
         project_caches: None,
-        required_peer_features: Vec::new(),
+        required_peer_features: act
+            .node_scratch()
+            .filter(|grant| grant.accepted_snapshot.is_some())
+            .map(|_| cairn_common::executor_protocol::PeerFeature::AcceptedScratchSnapshots)
+            .into_iter()
+            .collect(),
         fenced_spawn: false,
         command_class: CellCommandClass::classify(&frozen.command),
         placement_work_class: PlacementWorkClass::AgentSessions,

@@ -12205,7 +12205,18 @@ pub struct LearnedResourceEstimate {
 /// the existing `unadoptedCells` report under its existing adoption stage. The
 /// capability and report keep their forms, so an older executor can only
 /// advertise isolation it should have withheld, which it already does.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 224;
+///
+/// Version 225 (cairn/11081) carries durable accepted scratch selectors, queues
+/// exact scratch work independently of its clock, and reports shared or private
+/// execution. Optional holder addresses name the owning Cairn resource in
+/// scratch contention reports. Older peers ignore the display address and must
+/// not receive pinned scratch grants.
+/// Older executors: gated by [`PeerFeature::AcceptedScratchSnapshots`].
+///
+/// The executor dependency closure also includes durable accepted scratch
+/// reference custody, pre-start recovery bookkeeping, and conditional withdrawal
+/// acknowledged by the executor before command startup.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]
 #[test]
@@ -12315,14 +12326,16 @@ pub enum PeerFeature {
     ScratchCasSync,
     BucketProjections,
     EnrolledClientKeyFloor,
+    AcceptedScratchSnapshots,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::BucketTransfers,
         Self::ScratchCasSync,
         Self::BucketProjections,
         Self::EnrolledClientKeyFloor,
+        Self::AcceptedScratchSnapshots,
     ];
 
     pub const fn since(self) -> u32 {
@@ -12335,6 +12348,7 @@ impl PeerFeature {
             Self::ScratchCasSync => "ScratchCasSync",
             Self::BucketProjections => "BucketProjections",
             Self::EnrolledClientKeyFloor => "EnrolledClientKeyFloor",
+            Self::AcceptedScratchSnapshots => "AcceptedScratchSnapshots",
         }
     }
 
@@ -12346,6 +12360,7 @@ impl PeerFeature {
                 "read-only bucket projections (requires executor v223 or newer)"
             }
             Self::EnrolledClientKeyFloor => "outside-agent enrollment key isolation",
+            Self::AcceptedScratchSnapshots => "retained accepted scratch snapshots",
         }
     }
 }
@@ -19863,6 +19878,8 @@ pub struct FleetSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_attempts: Vec<GrantedAttempt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_start_attempts: Vec<PreStartAttemptProof>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unacknowledged_results: Vec<GrantedAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_occupancy: Option<ResidentOccupancyEvidence>,
@@ -19981,6 +19998,79 @@ fn is_zero_u64(value: &u64) -> bool {
 pub struct GrantedAttempt {
     pub request_id: String,
     pub attempt_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct PreStartAttemptProof {
+    pub request_id: String,
+    pub attempt_id: String,
+    pub grant_binding: [u8; 32],
+    pub wait_horizon_unix_ms: u64,
+    pub waiting_since_unix_ms: u64,
+}
+
+pub fn accepted_scratch_pre_start_proof(
+    runner_device_id: &str,
+    executor_id: &str,
+    config: &ExecutorConfig,
+    request: &CellRequest,
+    batch: Option<&ProcessBatch>,
+) -> Result<Option<PreStartAttemptProof>, String> {
+    use sha2::{Digest, Sha256};
+
+    let Some(batch) = batch else {
+        return Ok(None);
+    };
+    let Some(grant) = batch.node_scratch.as_ref() else {
+        return Ok(None);
+    };
+    let Some(selector) = grant.accepted_snapshot.as_ref() else {
+        return Ok(None);
+    };
+    if !grant.require_exact_head || selector.attempt_id != request.attempt_id {
+        return Err("accepted scratch selector does not match the granted attempt".into());
+    }
+    let mut execution = batch.clone();
+    execution.runner_context_id = None;
+    for item in &mut execution.items {
+        item.stream_id.clear();
+    }
+    if let Some(grant) = &mut execution.node_scratch {
+        grant.holder_address = None;
+    }
+    let mut binding = serde_json::to_value(&(
+        "accepted-scratch-v1",
+        runner_device_id,
+        executor_id,
+        config,
+        &request.project_id,
+        &request.repository,
+        &request.base_commit,
+        &request.command,
+        &request.command_class,
+        &request.cwd,
+        &request.env,
+        (
+            request.wait_horizon_unix_ms,
+            request.waiting_since_unix_ms,
+            request.timeout_ms,
+        ),
+        &request.mutation_policy,
+        &request.project_caches,
+        &request.sealed_workspace_check,
+        execution,
+    ))
+    .map_err(|error| error.to_string())?;
+    binding.sort_all_objects();
+    let binding = serde_json::to_vec(&binding).map_err(|error| error.to_string())?;
+    Ok(Some(PreStartAttemptProof {
+        request_id: request.request_id.clone(),
+        attempt_id: request.attempt_id.clone(),
+        grant_binding: Sha256::digest(binding).into(),
+        wait_horizon_unix_ms: request.wait_horizon_unix_ms,
+        waiting_since_unix_ms: request.waiting_since_unix_ms,
+    }))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -26915,6 +27005,10 @@ pub struct NodeScratchGrant {
     pub ceiling_bytes: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub require_exact_head: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_snapshot: Option<ScratchAcceptedSnapshotSelector>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -27029,6 +27123,17 @@ pub fn scratch_manifest_digest(entries: &[ScratchCasEntry]) -> serde_json::Resul
 pub struct ScratchCasManifestRequest {
     pub scratch_id: String,
     pub have_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub probe_current_head: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_snapshot: Option<ScratchAcceptedSnapshotSelector>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchAcceptedSnapshotSelector {
+    pub attempt_id: String,
+    pub claim_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -27171,6 +27276,13 @@ pub struct ScratchRefusal {
     pub oversized: Vec<ScratchEntrySize>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ScratchExecutionTree {
+    Shared,
+    Private,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScratchSyncReport {
@@ -27193,6 +27305,10 @@ pub struct ScratchSyncReport {
     pub not_synced_bytes: Vec<ScratchEntrySize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsynced_at_start: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_tree: Option<ScratchExecutionTree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_recovery_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
 }
@@ -28566,6 +28682,15 @@ pub enum ExecutorMessage {
         request_id: String,
         attempt_id: String,
     },
+    CancelPreStart {
+        nonce: uuid::Uuid,
+        request_id: String,
+        attempt_id: String,
+    },
+    PreStartCancelled {
+        nonce: uuid::Uuid,
+        cancelled: bool,
+    },
     ReauthorizeTransfers {
         request_id: String,
         attempt_id: String,
@@ -28596,6 +28721,8 @@ pub enum ExecutorMessage {
         correlation_id: String,
         scratch_id: String,
         result: Result<Vec<String>, String>,
+        #[serde(default)]
+        finite_holders_only: bool,
     },
     DeleteNodeScratch {
         scratch_id: String,
@@ -30529,6 +30656,15 @@ mod tests {
                 request_id: "r".into(),
                 attempt_id: "a".into(),
             },
+            ExecutorMessage::CancelPreStart {
+                nonce: uuid::Uuid::nil(),
+                request_id: "r".into(),
+                attempt_id: "a".into(),
+            },
+            ExecutorMessage::PreStartCancelled {
+                nonce: uuid::Uuid::nil(),
+                cancelled: true,
+            },
             ExecutorMessage::ReauthorizeTransfers {
                 request_id: "r".into(),
                 attempt_id: "a".into(),
@@ -30548,6 +30684,7 @@ mod tests {
                 correlation_id: "probe".into(),
                 scratch_id: "scratch".into(),
                 result: Ok(vec!["wait for batch batch-id".into()]),
+                finite_holders_only: true,
             },
             ExecutorMessage::DeleteNodeScratch {
                 scratch_id: "scratch".into(),
@@ -30582,7 +30719,7 @@ mod tests {
         ]
     }
 
-    const MESSAGE_VARIANTS: usize = 79;
+    const MESSAGE_VARIANTS: usize = 83;
     fn message_variant_ordinal(message: &ExecutorMessage) -> usize {
         use ExecutorMessage::*;
         match message {
@@ -30667,6 +30804,8 @@ mod tests {
             WorkPolicyApplied { .. } => 78,
             InferenceWitnessRequest { .. } => 79,
             InferenceWitnessResponse { .. } => 80,
+            CancelPreStart { .. } => 81,
+            PreStartCancelled { .. } => 82,
         }
     }
 
@@ -31110,6 +31249,72 @@ mod tests {
         let charged = occupancy.resident_reservation(|_, _| 2_048);
         assert_eq!(charged.concurrency_units, 0);
         assert_eq!(charged.memory_bytes, 2_048);
+    }
+
+    #[test]
+    fn pre_start_proof_binds_execution_but_not_transient_link_context() {
+        let request = sample_request();
+        let config = ExecutorConfig {
+            project_id: request.project_id.clone(),
+            project_key: "project".into(),
+            default_timeout_seconds: 5,
+            setup_commands: vec!["prepare".into()],
+            populate: Default::default(),
+            population_source_root: None,
+        };
+        let batch: ProcessBatch = serde_json::from_value(serde_json::json!({
+            "sequential": true,
+            "stopOnError": false,
+            "sandboxMode": "confined",
+            "runnerContextId": "before",
+            "items": [{
+                "header": "accepted command",
+                "streamId": "before",
+                "program": "sh",
+                "args": ["-c", "true"],
+                "timeoutMs": 1000
+            }],
+            "nodeScratch": {
+                "scratchId": "scratch",
+                "ownerUri": "cairn://p/p/1/1/builder",
+                "headSeq": 5,
+                "ceilingBytes": 1024,
+                "requireExactHead": true,
+                "holderAddress": "before",
+                "acceptedSnapshot": { "attemptId": request.attempt_id, "claimId": "claim" }
+            }
+        }))
+        .unwrap();
+        let prove = |config: &ExecutorConfig, request: &CellRequest, batch: &ProcessBatch| {
+            accepted_scratch_pre_start_proof("runner", "executor", config, request, Some(batch))
+                .unwrap()
+                .unwrap()
+        };
+        let original = prove(&config, &request, &batch);
+        let wire = FleetSnapshot {
+            pre_start_attempts: vec![original.clone()],
+            ..FleetSnapshot::default()
+        };
+        assert_eq!(
+            serde_json::from_value::<FleetSnapshot>(serde_json::to_value(&wire).unwrap()).unwrap(),
+            wire
+        );
+        let mut rebuilt = batch.clone();
+        rebuilt.runner_context_id = Some("new context".into());
+        rebuilt.items[0].stream_id = "new stream".into();
+        rebuilt.node_scratch.as_mut().unwrap().holder_address = Some("new address".into());
+        assert_eq!(prove(&config, &request, &rebuilt), original);
+
+        rebuilt.items[0].args[1] = "false".into();
+        assert_ne!(prove(&config, &request, &rebuilt), original);
+
+        let mut changed = config.clone();
+        changed.setup_commands.clear();
+        assert_ne!(prove(&changed, &request, &batch), original);
+
+        let mut changed = request.clone();
+        changed.wait_horizon_unix_ms += 1;
+        assert_ne!(prove(&config, &changed, &batch), original);
     }
 
     // WHY: Under older spellings these two names decode as absent, read as zero, and evict every
@@ -33175,6 +33380,7 @@ mod tests {
                 finishing_requests: Vec::new(),
                 preparing_requests: Vec::new(),
                 unacknowledged_results: Vec::new(),
+                pre_start_attempts: Vec::new(),
                 cells: vec![cell, branched, detached, service],
                 queued_requests: vec![QueuedCellRequest {
                     command_resource_identity: None,

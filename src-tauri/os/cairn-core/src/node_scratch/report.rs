@@ -124,10 +124,17 @@ pub fn compose(
     earlier_refusal: Option<u64>,
 ) -> Option<String> {
     let mut lines = Vec::new();
+    let private = report.execution_tree
+        == Some(cairn_common::executor_protocol::ScratchExecutionTree::Private);
+    let recovery = report
+        .private_recovery_path
+        .as_ref()
+        .map(|path| format!("Private scratch output is retained on {machine} at `{path}`."));
     if let Some(unavailable) = &report.unavailable {
         lines.push(format!(
             "Scratch: unavailable on {machine} ({unavailable}); what this batch wrote to `$TMPDIR` stays on that machine and does not travel."
         ));
+        lines.extend(recovery);
         return Some(lines.join("\n"));
     }
     let near_ceiling = ceiling_bytes > 0
@@ -140,6 +147,7 @@ pub fn compose(
     if report.materialize.is_none()
         && report.write_back.is_none()
         && report.not_synced.is_empty()
+        && report.private_recovery_path.is_none()
         && held_elsewhere.is_empty()
         && cleared.is_none()
         && !near_ceiling
@@ -148,6 +156,11 @@ pub fn compose(
     }
     let mut parts = Vec::new();
     match &report.materialize {
+        Some(materialized) if private => parts.push(format!(
+            "materialized the accepted snapshot privately on {machine} (+{} in {})",
+            bytes(materialized.bytes),
+            seconds(materialized.ms),
+        )),
         Some(materialized) if materialized.deferred_reason.is_none() => {
             let from = from_machine
                 .map(|from| format!(" from {from}"))
@@ -181,20 +194,29 @@ pub fn compose(
         ceiling(ceiling_bytes)
     ));
     lines.push(format!("Scratch: {}.", parts.join("; ")));
+    lines.extend(recovery);
 
     if let Some(write) = &report.write_back {
         match &write.outcome {
             ScratchWriteBackOutcome::Applied { conflicts, .. } => {
                 for conflict in conflicts {
-                    lines.push(format!(
-                        "Scratch conflict: `{}` was also changed elsewhere; that version stays at `{}` and this batch's is beside it at `{}`.",
-                        conflict.path.display(),
-                        conflict.path.display(),
-                        conflict.written_as.display()
-                    ));
+                    let path = conflict.path.display();
+                    lines.push(if conflict.path == conflict.written_as {
+                        format!("Scratch conflict: `{path}` changed elsewhere and was not deleted.")
+                    } else {
+                        format!(
+                            "Scratch conflict: `{path}` changed elsewhere; saved the incoming version at `{}`.",
+                            conflict.written_as.display()
+                        )
+                    });
                 }
             }
             ScratchWriteBackOutcome::Refused(refusal) => lines.push(refusal_text(refusal, machine)),
+            ScratchWriteBackOutcome::Failed { stage, detail } if private => {
+                lines.push(format!(
+                    "Private scratch write-back was not confirmed ({stage}: {detail})."
+                ));
+            }
             ScratchWriteBackOutcome::Failed { stage, detail } => {
                 lines.push(failed_text(stage, detail, machine))
             }
@@ -268,6 +290,15 @@ pub async fn settle(
 ) -> Option<String> {
     // WHY: a retried write-back can land before this report settles, so an unconfirmed one must not
     // overwrite the replica's recorded state.
+    if report.execution_tree == Some(cairn_common::executor_protocol::ScratchExecutionTree::Private)
+    {
+        let machine = orch
+            .fleet
+            .executor_display_name(executor_id)
+            .unwrap_or_else(|| executor_id.to_owned());
+        let ceiling = owner::ceiling_bytes(orch, &scratch.project_id).await;
+        return compose(report, &machine, None, ceiling, &[], None);
+    }
     if is_unconfirmed(report) {
         return Some(unconfirmed_note(orch, executor_id));
     }

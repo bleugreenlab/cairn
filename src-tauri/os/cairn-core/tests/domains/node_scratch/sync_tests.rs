@@ -257,9 +257,10 @@ async fn exact_work_runs_beside_unsynced_directories_and_reports_them() {
             let mut accepted = world.grant().await;
             accepted.require_exact_head = true;
             assert!(
-                replica::exact_blockers(&world.b.replicas, &world.scratch_id)
+                replica::scratch_filing_probe(&world.b.replicas, &world.scratch_id)
                     .await
                     .unwrap()
+                    .blockers
                     .is_empty(),
                 "{round}"
             );
@@ -291,9 +292,10 @@ async fn exact_work_refuses_real_changes_by_name_until_a_batch_syncs_them() {
     for peer in parity_peers() {
         let world = world_with_peers(None, peer, peer).await;
         assert!(
-            replica::exact_blockers(&world.b.replicas, &world.scratch_id)
+            replica::scratch_filing_probe(&world.b.replicas, &world.scratch_id)
                 .await
                 .unwrap()
+                .blockers
                 .is_empty(),
             "a machine with no replica has nothing to clear"
         );
@@ -312,16 +314,17 @@ async fn exact_work_refuses_real_changes_by_name_until_a_batch_syncs_them() {
         accepted.require_exact_head = true;
         std::fs::write(tree.join("stray"), "unsynced").unwrap();
 
-        let probed = replica::exact_blockers(&world.b.replicas, &world.scratch_id)
+        let probed = replica::scratch_filing_probe(&world.b.replicas, &world.scratch_id)
             .await
             .unwrap();
         let refused = exact(&world.b, &accepted)
             .await
             .err()
             .expect("a real change");
-        assert_eq!(refused.blockers, probed);
+        assert!(!probed.finite_holders_only);
+        assert_eq!(refused.blockers, probed.blockers);
         assert!(
-            probed[0].contains("`stray`") && !probed[0].contains("clone"),
+            probed.blockers[0].contains("`stray`") && !probed.blockers[0].contains("clone"),
             "{probed:?}"
         );
         assert_eq!(read(&tree, "stray").as_deref(), Some("unsynced"));
@@ -1122,6 +1125,8 @@ async fn cas_sync_batches_small_objects_and_streams_large_objects() {
         .json(&ScratchCasManifestRequest {
             scratch_id: world.scratch_id.clone(),
             have_digest: None,
+            accepted_snapshot: None,
+            probe_current_head: false,
         })
         .send()
         .await
@@ -1195,7 +1200,29 @@ async fn cas_http_requires_proof_of_unscoped_digests_and_scopes_snapshot_reads()
     let manifest = ScratchCasManifestRequest {
         scratch_id: world.scratch_id.clone(),
         have_digest: None,
+        accepted_snapshot: None,
+        probe_current_head: false,
     };
+    for probe_current_head in [false, true] {
+        assert_eq!(
+            post(SCRATCH_CAS_MANIFEST)
+                .json(&ScratchCasManifestRequest {
+                    probe_current_head,
+                    accepted_snapshot: Some(
+                        cairn_common::executor_protocol::ScratchAcceptedSnapshotSelector {
+                            attempt_id: "ungranted-attempt".into(),
+                            claim_id: "ungranted-claim".into(),
+                        }
+                    ),
+                    ..manifest.clone()
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN,
+        );
+    }
     let initial: ScratchCasManifest = post(SCRATCH_CAS_MANIFEST)
         .json(&manifest)
         .send()
@@ -1423,6 +1450,8 @@ async fn cas_http_requires_proof_of_unscoped_digests_and_scopes_snapshot_reads()
             .json(&ScratchCasManifestRequest {
                 scratch_id: world.scratch_id.clone(),
                 have_digest: None,
+                accepted_snapshot: None,
+                probe_current_head: false,
             })
             .send()
             .await
@@ -1517,7 +1546,9 @@ async fn cas_http_requires_proof_of_unscoped_digests_and_scopes_snapshot_reads()
             .bearer_auth(legacy.bearer_token)
             .json(&ScratchCasManifestRequest {
                 scratch_id: world.scratch_id.clone(),
-                have_digest: None
+                have_digest: None,
+                accepted_snapshot: None,
+                probe_current_head: false,
             })
             .send()
             .await

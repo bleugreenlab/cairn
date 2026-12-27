@@ -654,9 +654,11 @@ pub(crate) async fn freeze(
 pub(super) async fn check_filing_scratch(
     orch: &Orchestrator,
     act: &FencedCommandAct,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    use cairn_fleet::runtime::ExactScratchAvailability;
+
     let Some(scratch) = node_scratch_now(orch, act).await? else {
-        return Ok(());
+        return Ok(None);
     };
     if scratch.project_id != act.project_id
         || scratch.owner_uri != crate::node_scratch::owner::node_uri(&act.node)
@@ -664,7 +666,7 @@ pub(super) async fn check_filing_scratch(
         return Err("the filing node's scratch is outside the command's project scope".into());
     }
     let name = crate::fleet::management::public_name(orch, &act.executor_id);
-    let blockers = orch
+    let availability = orch
         .fleet
         .probe_exact_scratch(&act.executor_id, &act.device_id, &scratch.id)
         .await
@@ -674,14 +676,18 @@ pub(super) async fn check_filing_scratch(
                 name
             )
         })?;
-    if !blockers.is_empty() {
-        return Err(format!(
+    match availability {
+        ExactScratchAvailability::Clear => Ok(None),
+        ExactScratchAvailability::FiniteHolders(holders) => Ok(Some(format!(
+            "Node scratch on {name} is in use ({}). After acceptance, the command may wait. If the shared scratch changes after acceptance, the command may run in a private tree using the accepted snapshot, without local-only files or directories.",
+            holders.join("; ")
+        ))),
+        ExactScratchAvailability::Blocked(blockers) => Err(format!(
             "The node scratch on {} cannot be supplied to this command yet. No approval was filed. Before filing again: {}.",
             name,
             blockers.join("; ")
-        ));
+        )),
     }
-    Ok(())
 }
 
 pub fn encode_act(act: &FencedCommandAct) -> Result<String, String> {

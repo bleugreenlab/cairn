@@ -29,7 +29,9 @@ use crate::orchestrator::landing::transaction::{
     land_request_commit, RequestCheckout, RequestLandingError,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_fleet::execution_lifetime::{GrantMarker, GrantRecord};
+use cairn_fleet::execution_lifetime::{
+    GrantMarker, GrantRecord, OperatorWaitReplay, OperatorWaitReplayOutcome,
+};
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -392,6 +394,18 @@ pub fn observe(outcome: &CellOutcome) -> Observed {
         CellOutcome::FailedAfterExecution { diagnostic, .. } => Observed::Unknown(format!(
             "the executor failed after the command started: {diagnostic}"
         )),
+        CellOutcome::StorageFailure {
+            stage: cairn_common::executor_protocol::StorageFailureStage::PreAdmissionPressure,
+            diagnostic,
+            evidence,
+            ..
+        } => {
+            let detail = evidence.as_ref().map_or_else(
+                || diagnostic.clone(),
+                |evidence| format!("{diagnostic}. {}", evidence.owner_explanation()),
+            );
+            Observed::NotRun(detail)
+        }
         CellOutcome::StorageFailure {
             diagnostic,
             evidence,
@@ -766,8 +780,12 @@ const UNSYNCED_NAMED: usize = 8;
 #[doc(hidden)]
 pub fn unsynced_note(report: &ScratchSyncReport) -> Option<String> {
     let present = &report.unsynced_at_start;
+    use cairn_common::executor_protocol::ScratchExecutionTree;
     if present.is_empty() {
-        return None;
+        return report.execution_tree.map(|tree| match tree {
+            ScratchExecutionTree::Shared => "The command used the shared scratch.".into(),
+            ScratchExecutionTree::Private => "The command used a private scratch tree from the accepted snapshot because the shared head moved.".into(),
+        });
     }
     let mut named = present
         .iter()
@@ -778,9 +796,17 @@ pub fn unsynced_note(report: &ScratchSyncReport) -> Option<String> {
     if present.len() > UNSYNCED_NAMED {
         named.push_str(&format!(" and {} more", present.len() - UNSYNCED_NAMED));
     }
-    Some(format!(
-        "$TMPDIR also held entries Cairn never syncs when the command started, which it could read and the accepted scratch head does not cover: {named}"
-    ))
+    Some(match report.execution_tree {
+        Some(ScratchExecutionTree::Private) => format!(
+            "The command used a private scratch tree from the accepted snapshot because the shared head moved. It did not see these local-only entries: {named}"
+        ),
+        Some(ScratchExecutionTree::Shared) => format!(
+            "The command used the shared scratch. It could read these local-only entries, which the accepted scratch head does not cover: {named}"
+        ),
+        None => format!(
+            "$TMPDIR also held entries Cairn never syncs when the command started, which it could read and the accepted scratch head does not cover: {named}"
+        ),
+    })
 }
 
 async fn settle_scratch(
@@ -834,13 +860,18 @@ async fn recovered_run(
             node_scratch: Some(report),
             metadata,
             ..
-        } if crate::node_scratch::report::is_unconfirmed(report) => after_unsynced_note(
-            report,
-            Some(crate::node_scratch::report::unconfirmed_note(
-                orch,
-                &metadata.executor_id,
-            )),
-        ),
+        } if crate::node_scratch::report::is_unconfirmed(report)
+            && report.execution_tree
+                != Some(cairn_common::executor_protocol::ScratchExecutionTree::Private) =>
+        {
+            after_unsynced_note(
+                report,
+                Some(crate::node_scratch::report::unconfirmed_note(
+                    orch,
+                    &metadata.executor_id,
+                )),
+            )
+        }
         CellOutcome::Completed {
             node_scratch: Some(report),
             metadata,
@@ -891,11 +922,26 @@ pub async fn node_scratch(
     accepted: &FencedCommandAcceptance,
     attempt_id: &str,
 ) -> Result<Option<(NodeScratch, NodeScratchGrant)>, ScratchRefusal> {
+    resolve_scratch(orch, accepted, attempt_id, None).await
+}
+
+async fn resolve_scratch(
+    orch: &Orchestrator,
+    accepted: &FencedCommandAcceptance,
+    attempt_id: &str,
+    claim_id: Option<&str>,
+) -> Result<Option<(NodeScratch, NodeScratchGrant)>, ScratchRefusal> {
     use cairn_common::requests::HeldRunInputFailure as Failure;
     let held = cairn_db::storage::requests::held_run_inputs(&orch.db.local, attempt_id)
         .await
         .map_err(|error| ScratchRefusal::Held(Failure::TemporarySyncFailure, error.to_string()))?;
     let strict = held.is_some();
+    let pinned = match claim_id.filter(|_| strict) {
+        Some(claim) => crate::node_scratch::cas::load_accepted_snapshot(orch, attempt_id, claim)
+            .await
+            .map_err(|error| ScratchRefusal::Held(Failure::TemporarySyncFailure, error))?,
+        None => None,
+    };
     let scratch = if let Some(held) = held {
         let Some(expected) = held.scratch else {
             return Ok(None);
@@ -912,7 +958,15 @@ pub async fn node_scratch(
                     "the accepted scratch no longer exists".into(),
                 )
             })?;
-        if !scratch.matches_head(expected.head.as_deref()) || scratch.head_seq != expected.sequence
+        if let Some(pin) = &pinned {
+            if pin.scratch_id != expected.id || pin.sequence != expected.sequence {
+                return Err(ScratchRefusal::Held(
+                    Failure::ScratchChanged,
+                    "the retained scratch does not match the accepted scratch".into(),
+                ));
+            }
+        } else if !scratch.matches_head(expected.head.as_deref())
+            || scratch.head_seq != expected.sequence
         {
             return Err(ScratchRefusal::Held(
                 Failure::ScratchChanged,
@@ -936,6 +990,17 @@ pub async fn node_scratch(
     let ceiling = crate::node_scratch::owner::ceiling_bytes(orch, &scratch.project_id).await;
     let mut grant = scratch.grant(ceiling);
     grant.require_exact_head = strict;
+    if let Some(pin) = pinned {
+        grant.head_commit = None;
+        grant.manifest_digest = Some(pin.manifest_digest);
+        grant.head_seq = pin.sequence;
+        grant.accepted_snapshot = claim_id.map(|claim_id| {
+            cairn_common::executor_protocol::ScratchAcceptedSnapshotSelector {
+                attempt_id: attempt_id.to_owned(),
+                claim_id: claim_id.to_owned(),
+            }
+        });
+    }
     Ok(Some((scratch, grant)))
 }
 
@@ -1350,6 +1415,52 @@ impl ScratchAfterRun {
     }
 }
 
+#[doc(hidden)]
+pub fn scratch_after_run(
+    scratch: &NodeScratch,
+    grant: &NodeScratchGrant,
+    report: Option<&ScratchSyncReport>,
+) -> Result<Option<ScratchAfterRun>, String> {
+    use cairn_common::executor_protocol::ScratchExecutionTree;
+    let pinned = grant.accepted_snapshot.is_some();
+    if pinned {
+        match report.and_then(|report| report.execution_tree) {
+            Some(ScratchExecutionTree::Shared) => {}
+            Some(ScratchExecutionTree::Private) => {
+                return Err("the shared $TMPDIR had changed since the approval, so the first run used a private copy of the accepted one, and a rerun would read the changed one".into());
+            }
+            None => {
+                return Err("the executor did not report which $TMPDIR the first run used".into());
+            }
+        }
+    }
+    let write_back = report
+        .and_then(|report| report.write_back.as_ref())
+        .map(|write| &write.outcome);
+    match write_back {
+        None if pinned => Ok(Some(ScratchAfterRun {
+            scratch_id: scratch.id.clone(),
+            identity: grant.manifest_digest.clone(),
+            sequence: Some(grant.head_seq),
+        })),
+        None => Ok(Some(ScratchAfterRun::unchanged(scratch))),
+        Some(ScratchWriteBackOutcome::Applied { head, conflicts }) => {
+            let sequence = report.and_then(|report| report.applied_head_seq);
+            // WHY: each publication advances the head by one, so only the next sequence proves
+            // that the published head is the accepted snapshot plus this run's own changes.
+            if pinned && (sequence != Some(grant.head_seq + 1) || !conflicts.is_empty()) {
+                return Err("another writer changed the shared $TMPDIR during the first run, so its result is not the accepted $TMPDIR plus that run's own changes".into());
+            }
+            Ok(Some(ScratchAfterRun {
+                scratch_id: scratch.id.clone(),
+                identity: Some(head.clone()),
+                sequence,
+            }))
+        }
+        Some(_) => Err("the first run's $TMPDIR write-back did not apply".into()),
+    }
+}
+
 #[async_trait]
 #[doc(hidden)]
 pub trait ActRunner: Send + Sync {
@@ -1608,7 +1719,16 @@ struct FleetAct {
 impl ActRunner for FleetAct {
     async fn run(&self, sandbox: ProcessSandboxMode, cell_attempt_id: &str) -> ActRun {
         let orch = &self.orch;
-        let scratch = self.scratch.lock().await.clone();
+        let mut scratch = self.scratch.lock().await.clone();
+        if let Some((_, grant)) = scratch.as_mut() {
+            for id in &self.context.acceptance().request_ids {
+                if let Ok(address) = crate::operator_requests::delivery::request_uri(orch, id).await
+                {
+                    grant.holder_address = Some(address);
+                    break;
+                }
+            }
+        }
         let act = OperatorAct {
             act: self.accepted.act.clone(),
             repository: self.repository.clone(),
@@ -1630,28 +1750,17 @@ impl ActRunner for FleetAct {
         let (_, outcome) = orch.fleet.submit_operator_act(orch, &act).await;
         let (scratch_note, scratch_after) = match (&scratch, &outcome) {
             (
-                Some((scratch, _)),
+                Some((scratch, grant)),
                 CellOutcome::Completed {
                     node_scratch: Some(report),
                     metadata,
                     ..
                 },
-            ) => {
-                let note = settle_scratch(orch, scratch, report, &metadata.executor_id).await;
-                let after = match report.write_back.as_ref().map(|write| &write.outcome) {
-                    None => Ok(Some(ScratchAfterRun::unchanged(scratch))),
-                    Some(ScratchWriteBackOutcome::Applied { head, .. }) => {
-                        Ok(Some(ScratchAfterRun {
-                            scratch_id: scratch.id.clone(),
-                            identity: Some(head.clone()),
-                            sequence: report.applied_head_seq,
-                        }))
-                    }
-                    Some(_) => Err("the first run's $TMPDIR write-back did not apply".to_string()),
-                };
-                (note, after)
-            }
-            (Some((scratch, _)), _) => (None, Ok(Some(ScratchAfterRun::unchanged(scratch)))),
+            ) => (
+                settle_scratch(orch, scratch, report, &metadata.executor_id).await,
+                scratch_after_run(scratch, grant, Some(report)),
+            ),
+            (Some((scratch, grant)), _) => (None, scratch_after_run(scratch, grant, None)),
             (None, _) => (None, Ok(None)),
         };
         ActRun {
@@ -1750,6 +1859,115 @@ impl ActRunner for FleetAct {
     }
 }
 
+async fn recover_wait(
+    orch: &Orchestrator,
+    attempt: &cairn_common::requests::RequestAttempt,
+    selected: &cairn_fleet::connection::SelectedExecutor,
+    proof: &cairn_common::executor_protocol::PreStartAttemptProof,
+) -> Result<bool, String> {
+    use crate::fleet::operator_act::{attribute_operator_act_request, operator_act_submission};
+
+    let attempt_id = &attempt.acceptance.attempt_id;
+    let accepted = accepted(&attempt.acceptance)?;
+    if accepted.act.declaration.is_some()
+        || accepted.act.device_id != selected.device_id
+        || receipt_id(attempt_id) != proof.request_id
+        || *attempt_id != proof.attempt_id
+        || !store::attempt_granted(&orch.db.local, attempt_id)
+            .await
+            .map_err(|error| error.to_string())?
+    {
+        return Ok(false);
+    }
+    let adapter = orch.operator_requests.consumer(KIND)?;
+    let context = operator_requests::recover_claimed_request(
+        orch,
+        &attempt.authorization_event_id,
+        &attempt.acceptance,
+        adapter,
+    )
+    .await?;
+    let marker = GrantMarker {
+        attempt_id: attempt_id.clone(),
+        claim_id: context.claim_id().to_string(),
+    };
+    let Some((_, grant)) = resolve_scratch(orch, accepted, attempt_id, Some(context.claim_id()))
+        .await
+        .map_err(|error| match error {
+            ScratchRefusal::Held(_, detail) | ScratchRefusal::Unheld(detail) => detail,
+        })?
+        .filter(|(_, grant)| grant.accepted_snapshot.is_some())
+    else {
+        return Err("the original accepted scratch pin is unavailable".into());
+    };
+    let repository = crate::runs::branch::project_repository_path(orch, &accepted.act.project_id)
+        .await?
+        .to_string_lossy()
+        .into_owned();
+    let act = OperatorAct {
+        act: accepted.act.clone(),
+        repository,
+        cell_request_id: proof.request_id.clone(),
+        cell_attempt_id: attempt_id.clone(),
+        node_scratch: Some(grant),
+        base_commit: accepted.act.commit.clone(),
+        mutation_policy: MutationPolicy::PureVerdict,
+        sandbox: filed_sandbox(&accepted.act),
+        grant_record: GrantRecord::AlreadyGranted,
+    };
+    let (mut request, mut batch) = operator_act_submission(&act, String::new());
+    batch.runner_context_id = None;
+    attribute_operator_act_request(&orch.db.local, &act, &mut request).await;
+    let host = orch.residency_ports();
+    let prepared = orch
+        .fleet
+        .prepare_request(host.as_ref(), &mut request)
+        .await
+        .map_err(|error| format!("could not reconstruct the granted command: {error:?}"))?;
+    if !matches!(
+        store::dispatch_disposition(&orch.db.local, &attempt.authorization_event_id)
+            .await
+            .map_err(|error| error.to_string())?,
+        store::DispatchDisposition::Unresolved
+    ) {
+        return Ok(false);
+    }
+    let outcome = orch
+        .fleet
+        .replay_operator_wait(
+            host.as_ref(),
+            prepared,
+            OperatorWaitReplay {
+                selected,
+                proof,
+                marker: &marker,
+                runner_device_id: &attempt.acceptance.install_id,
+                request,
+                batch,
+            },
+        )
+        .await?;
+    match outcome {
+        OperatorWaitReplayOutcome::Sent => Ok(true),
+        OperatorWaitReplayOutcome::NotSent => Ok(false),
+        OperatorWaitReplayOutcome::ChangedAndCancelled => {
+            let name = crate::fleet::management::public_name(orch, &accepted.act.executor_id);
+            let report = report_for(
+                Observed::NotRun("the original grant could not be reconstructed; the executor confirmed it was cancelled before startup".into()),
+                accepted,
+                &name,
+                attempt_id,
+                None,
+            );
+            settle_raw_report(orch, &context, report).await?;
+            orch.fleet
+                .send_result_ack(&accepted.act.executor_id, &proof.request_id, attempt_id);
+            orch.fleet.finish_operator_act(attempt_id);
+            Ok(true)
+        }
+    }
+}
+
 async fn recover_lands(
     orch: &Orchestrator,
     accepted: &FencedCommandAcceptance,
@@ -1836,6 +2054,23 @@ impl FencedCommandConsumer {
         let mut first_error = None;
         for attempt in attempts {
             let attempt_id = attempt.acceptance.attempt_id.clone();
+            if let Some(accepted) = attempt.acceptance.fenced_command.as_ref() {
+                if let Some((selected, proof)) = orch
+                    .fleet
+                    .operator_wait_replay_proof(&accepted.act.executor_id, &attempt_id)
+                {
+                    match recover_wait(orch, &attempt, &selected, &proof).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => record_recovery_error(
+                            &mut first_error,
+                            &attempt_id,
+                            "accepted scratch wait",
+                            error,
+                        ),
+                    }
+                }
+            }
             if self.running.lock().unwrap().contains(&attempt_id) {
                 continue;
             }
@@ -2171,7 +2406,7 @@ impl RequestConsumer for FencedCommandConsumer {
                     })?;
             Ok::<_, Observed>((
                 repository,
-                node_scratch(orch, &accepted, &attempt_id).await?,
+                resolve_scratch(orch, &accepted, &attempt_id, Some(context.claim_id())).await?,
                 held_inputs,
             ))
         }

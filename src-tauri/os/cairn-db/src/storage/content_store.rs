@@ -227,6 +227,8 @@ mod tests {
             "queue_placements.archive_hash",
             "recipe_option_sets.candidates_hash",
             "recipe_resolutions.candidates_hash",
+            "request_scratch_snapshot_blobs.manifest_digest",
+            "request_scratch_snapshot_blobs.sha256",
             "resource_embeddings.text_hash",
             "security_key_ceremonies.client_data_hash",
             "security_key_effect_claims.client_data_hash",

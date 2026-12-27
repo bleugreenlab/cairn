@@ -294,6 +294,7 @@ request_facts cohort_id:0o version:0o revision:0o schema_version:0o observed_at:
 request_outbox id:0o request_id:0o kind:0o destination:0o payload_json:0o created_at:0o delivered_at:0o last_attempt_at:0o last_error:0o
 request_report_receipts id:0o attempt_id:0o claim_id:0o report_json:0o created_at:0o
 request_requesters id:0o request_id:0o origin_uri:0o run_id:0o principal_json:0o wake_destination:0o rationale:0o requirements_json:0o minimum_target:0o normalized_target_json:0o filing_key:0o active:0o satisfied_by_attempt:0o created_at:0o owner_uri:0o answered_by_call:0o withdrawal_json:0o filer_appearance_json:0o
+request_scratch_snapshot_blobs attempt_id:0o sha256:0o size_bytes:0o manifest_digest:0o
 request_waiting contribution_id:0o uri:0o
 requests id:0o workspace_id:0o kind:0o target:0o target_identity:0o coalescing_key:0o cohort_id:0o state:0o revision:0o created_at:0o updated_at:0o current_attempt:0o fulfilled_by_attempt:0o report_json:0o number:0o filing_issue_generation:0o run_request_retained_edge:0o run_request_filing_resolved:0o
 resident_kills_learned executor_class:0o killed_at_unix_ms:0o pid:0o

@@ -95,7 +95,19 @@ pub fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -
         summary.push('\n');
         summary.push_str(&line);
     }
-    cairn_common::adjustment::with_summary(summary, &all_adjustments(filed, adjustments))
+    with_filing_details(summary, filed, adjustments)
+}
+
+fn with_filing_details(
+    mut text: String,
+    filed: &FiledOperatorRequest,
+    adjustments: &[Adjustment],
+) -> String {
+    if let Some(notice) = &filed.scratch_notice {
+        text.push('\n');
+        text.push_str(notice);
+    }
+    cairn_common::adjustment::with_summary(text, &all_adjustments(filed, adjustments))
 }
 
 pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> (String, Value) {
@@ -201,7 +213,7 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
         text.push('\n');
         text.push_str(&line);
     }
-    let text = cairn_common::adjustment::with_summary(text, &all_adjustments(filed, adjustments));
+    let text = with_filing_details(text, filed, adjustments);
     let mut data = request_data(request);
     data["joined"] = Value::Bool(!filed.created);
     (text, data)

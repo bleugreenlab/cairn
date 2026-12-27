@@ -57,6 +57,12 @@ pub struct FleetRuntime<H = ()> {
     pub enrolled_remotes: Arc<Mutex<HashMap<String, EnrolledRemoteRecord>>>,
     pub connections: Arc<ConnectionTable>,
     pub unreconciled_executions: Arc<Mutex<HashMap<String, HeldExecutions>>>,
+    pub(crate) accepted_scratch_accesses: Mutex<
+        HashMap<
+            crate::RequestIdentity,
+            cairn_core_base::node_scratch::plane::AcceptedScratchAccess,
+        >,
+    >,
     pub connection_generations: Arc<Mutex<HashMap<String, u64>>>,
     pub load_rings: Arc<Mutex<HashMap<String, load::LoadRing>>>,
     pub host_memory_history: Arc<Mutex<host_memory::History>>,
@@ -155,6 +161,8 @@ pub struct FleetRuntime<H = ()> {
     pub pending_tree_adoption: Arc<Mutex<HashMap<String, PendingTreeAdoptionResult>>>,
     pub pending_drain: Arc<Mutex<HashMap<String, PendingDrainResult>>>,
     pub(crate) unbound_results: Arc<Mutex<crate::execution_lifetime::UnboundResults>>,
+    pub(crate) pre_start_cancellations:
+        Arc<Mutex<crate::execution_lifetime::PreStartCancellations>>,
     pub(crate) reauthorizations: Arc<
         Mutex<HashMap<crate::RequestIdentity, crate::execution_lifetime::ReauthorizationWaiter>>,
     >,
@@ -183,6 +191,7 @@ impl<H> Default for FleetRuntime<H> {
             connections: Default::default(),
             connection_generations: Default::default(),
             unreconciled_executions: Default::default(),
+            accepted_scratch_accesses: Default::default(),
             load_rings: Default::default(),
             host_memory_history: Default::default(),
             connection_ready: Default::default(),
@@ -275,6 +284,7 @@ impl<H> Default for FleetRuntime<H> {
             pending_tree_adoption: Default::default(),
             pending_drain: Default::default(),
             unbound_results: Default::default(),
+            pre_start_cancellations: Default::default(),
             reauthorizations: Default::default(),
             colocated_substrate_state: Default::default(),
             expected_colocated_nonce: Default::default(),
@@ -573,11 +583,18 @@ impl<H> FleetRuntime<H> {
     }
 }
 
+#[derive(Debug)]
+pub enum ExactScratchAvailability {
+    Clear,
+    FiniteHolders(Vec<String>),
+    Blocked(Vec<String>),
+}
+
 struct PendingExactScratchProbe {
     executor_id: String,
     generation: u64,
     scratch_id: String,
-    waiter: tokio::sync::oneshot::Sender<Result<Vec<String>, String>>,
+    waiter: tokio::sync::oneshot::Sender<Result<ExactScratchAvailability, String>>,
 }
 
 impl<H> FleetRuntime<H> {
@@ -586,7 +603,7 @@ impl<H> FleetRuntime<H> {
         executor_id: &str,
         device_id: &str,
         scratch_id: &str,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<ExactScratchAvailability, String> {
         let (generation, sender) = {
             let connections = self.connections.lock();
             let entry = connections
@@ -647,7 +664,7 @@ impl<H> FleetRuntime<H> {
         generation: u64,
         correlation_id: &str,
         scratch_id: &str,
-        result: Result<Vec<String>, String>,
+        result: Result<ExactScratchAvailability, String>,
     ) {
         let mut pending = self.pending_exact_scratch.lock().unwrap();
         if pending.get(correlation_id).is_some_and(|probe| {

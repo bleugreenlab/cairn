@@ -757,6 +757,7 @@ async fn file_inner(
                     origin_uri,
                     wake_destination,
                     adjustments: Vec::new(),
+                    scratch_notice: None,
                 });
             }
             Some(slot)
@@ -830,6 +831,7 @@ async fn file_inner(
                 origin_uri,
                 wake_destination,
                 adjustments,
+                scratch_notice: None,
             });
         }
     }
@@ -988,10 +990,12 @@ async fn file_inner(
     }
     let filing_issue =
         resolution::filing_issue(orch, input.kind, normalized.target.as_deref()).await?;
-    if filing_issue.is_some() {
+    let scratch_notice = if filing_issue.is_some() {
         let act = fenced_command::decode_act(normalized.target.as_deref())?;
-        fenced_command::check_filing_scratch(orch, &act).await?;
-    }
+        fenced_command::check_filing_scratch(orch, &act).await?
+    } else {
+        None
+    };
     let filing_guard = if let Some(issue) = &filing_issue {
         Some(issue.lock().await)
     } else {
@@ -1024,6 +1028,7 @@ async fn file_inner(
     }
     filed.request = require_request(orch, &filed.request.id).await?;
     filed.adjustments = adjustments;
+    filed.scratch_notice = scratch_notice;
     Ok(filed)
 }
 
@@ -1094,6 +1099,63 @@ async fn withdrawal_actor(
     origin(orch, request)
         .await
         .map_err(|error| format!("{error}; nothing was withdrawn"))
+}
+
+async fn withdraw_granted_before_start(
+    orch: &Orchestrator,
+    request: &OperatorRequest,
+    contribution_ids: &[String],
+) -> Result<Option<store::InterruptedWithdrawal>, String> {
+    let Some(attempt) = request.attempts.iter().find(|attempt| {
+        request.current_attempt.as_deref() == Some(attempt.id.as_str())
+            && attempt.state == RequestState::Acting
+    }) else {
+        return Ok(None);
+    };
+    let Some(accepted) = attempt
+        .acceptance
+        .fenced_command
+        .as_ref()
+        .filter(|accepted| accepted.act.declaration.is_none())
+    else {
+        return Ok(None);
+    };
+    if !store::attempt_granted(&orch.db.local, &attempt.id)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(None);
+    }
+    let active: std::collections::BTreeSet<_> = request
+        .requesters
+        .iter()
+        .filter(|contribution| contribution.active)
+        .map(|contribution| &contribution.id)
+        .collect();
+    if active != contribution_ids.iter().collect() {
+        return Err("The active contributions changed or another contribution stands on this request; nothing was withdrawn".into());
+    }
+    let executor = &accepted.act.executor_id;
+    let generation = orch.fleet.live_generation(executor).ok_or(
+        "The executor is not connected to confirm pre-start withdrawal; the attempt remains under its existing outcome tracking",
+    )?;
+    let identity = (
+        fenced_command_cell_request_id(&attempt.id),
+        attempt.id.clone(),
+    );
+    let confirmed = orch
+        .fleet
+        .cancel_before_start(executor, generation, &identity)
+        .await
+        .map_err(|error| format!("{error}; pre-start withdrawal could not be confirmed"))?;
+    if !confirmed {
+        return Err("The executor could not fence the command before startup; the attempt remains under its existing outcome tracking".into());
+    }
+    Ok(Some(store::InterruptedWithdrawal {
+        attempt: attempt.clone(),
+        acknowledged_pre_start: true,
+        reason: "Withdrawn by its filer before startup; nothing ran".into(),
+    }))
 }
 
 async fn withdraw_as(
@@ -1204,6 +1266,7 @@ async fn withdraw_as(
     let gate = orch.operator_requests.carry_gate();
     let mut interrupted = None;
     let mut retained_withdrawn = None;
+    let mut acknowledged_pre_start = false;
     let mut _issue_guard = None;
     let _gate = if let Some(attempt_id) = retained {
         // WHY: Take the carry gate before the issue resolution guard, matching carry's lock order.
@@ -1240,6 +1303,7 @@ async fn withdraw_as(
             .ok_or("the request no longer holds that attempt; nothing was withdrawn")?;
         interrupted = Some(store::InterruptedWithdrawal {
             attempt,
+            acknowledged_pre_start: false,
             reason: scrub_text(format!(
                 "withdrawn by its owning thread {withdrawer_uri} after its filing issue resolved, before it was sent; nothing ran"
             )),
@@ -1257,10 +1321,19 @@ async fn withdraw_as(
                 .ok_or("the request has no current attempt")?;
             interrupted = Some(store::InterruptedWithdrawal {
                 attempt,
+                acknowledged_pre_start: false,
                 reason: scrub_text(format!(
                     "withdrawn by its filer while it was {waiting}; nothing ran"
                 )),
             });
+        } else if current.kind == RequestKind::FencedCommand
+            && matches!(current.state, RequestState::Accepted | RequestState::Acting)
+        {
+            _issue_guard =
+                resolution::reconcile_target(orch, current.kind, current.target.as_deref()).await?;
+            let current = require_request(orch, id).await?;
+            interrupted = withdraw_granted_before_start(orch, &current, &contribution_ids).await?;
+            acknowledged_pre_start = interrupted.is_some();
         }
         Some(guard)
     } else {
@@ -1293,7 +1366,7 @@ async fn withdraw_as(
             .cancel_request(&cairn_common::requests::fenced_command_cell_request_id(
                 &attempt_id,
             ));
-    } else if let Some(attempt_id) = interrupted_id {
+    } else if let Some(attempt_id) = interrupted_id.filter(|_| !acknowledged_pre_start) {
         orch.fleet.finish_operator_act(&attempt_id);
     }
     delivery::kick();
@@ -1984,6 +2057,15 @@ async fn accept_inner(
                 .as_ref()
                 .ok_or("Missing fenced command facts")?;
             let scratch = fenced_command::node_scratch_now(orch, &accepted.act).await?;
+            if let Some(scratch) = &scratch {
+                crate::node_scratch::cas::prepare_accepted_snapshot(
+                    orch,
+                    scratch,
+                    accepted.scratch_head.as_deref(),
+                )
+                .await
+                .map_err(|error| refused(orch, &request, error))?;
+            }
             let inputs = store::HeldRunInputs {
                 request_id: envelope.request_ids[0].clone(),
                 root_attempt_id: envelope.attempt_id.clone(),

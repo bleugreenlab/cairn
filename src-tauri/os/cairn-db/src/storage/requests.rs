@@ -1236,6 +1236,7 @@ async fn file_conn(
         origin_uri: input.contribution.origin_uri.clone(),
         wake_destination: input.contribution.wake_destination.clone(),
         adjustments: Vec::new(),
+        scratch_notice: None,
     })
 }
 pub async fn file_system_request(
@@ -1512,6 +1513,7 @@ pub async fn file_address_request(
                         origin_uri: c.origin_uri.clone(),
                         wake_destination: c.wake_destination.clone(),
                         adjustments: Vec::new(),
+                        scratch_notice: None,
                     });
                 }
                 return Err(error(format!(
@@ -1562,6 +1564,7 @@ pub struct WithdrawalSelection {
 #[derive(Clone)]
 pub struct InterruptedWithdrawal {
     pub attempt: RequestAttempt,
+    pub acknowledged_pre_start: bool,
     pub reason: String,
 }
 
@@ -1898,7 +1901,17 @@ pub async fn withdraw_selected_request(
                         }
                     }
                     let actual = attempt_conn(conn, &carry.attempt.authorization_event_id).await?;
-                    if actual.as_ref() != Some(&carry.attempt) || attempt_granted_conn(conn, &carry.attempt.id).await? {
+                    let granted = attempt_granted_conn(conn, &carry.attempt.id).await?;
+                    if carry.acknowledged_pre_start
+                        && (!by_filer || !granted || carry.attempt.claim_id.is_none()
+                            || r.kind != RequestKind::FencedCommand
+                            || !carry.attempt.acceptance.fenced_command.as_ref()
+                                .is_some_and(|accepted| accepted.act.declaration.is_none())
+                            || r.requesters.iter().any(|c| c.active && !selection.contribution_ids.contains(&c.id)))
+                    {
+                        return Err(error("the acknowledged withdrawal no longer matches the accepted attempt or contributors"));
+                    }
+                    if actual.as_ref() != Some(&carry.attempt) || (granted && !carry.acknowledged_pre_start) {
                         return Err(error(if by_owner {
                             "the command may already have been sent to a machine; nothing was withdrawn"
                         } else {
@@ -1937,7 +1950,13 @@ pub async fn withdraw_selected_request(
             }
             if let Some((carry, by_owner)) = interrupted {
                 let attempt = &carry.attempt;
-                let (receipt, report) = if by_owner {
+                let (receipt, report) = if carry.acknowledged_pre_start {
+                    (
+                        cairn_common::requests::fenced_command_cell_request_id(&attempt.id),
+                        json!({"phase": "before_start", "error": carry.reason,
+                               "not_run_reason": "withdrawn_by_filer"}),
+                    )
+                } else if by_owner {
                     (
                         format!("owner-withdrawal:{}", attempt.id),
                         json!({"phase": "before_dispatch", "error": carry.reason,
@@ -3637,12 +3656,128 @@ async fn record_run_inputs(
             "The filing scratch changed before acceptance; nothing ran",
         ));
     }
+    if let Some(scratch) = &inputs.scratch {
+        pin_accepted_scratch(conn, &a.attempt_id, &scratch.id).await?;
+    }
     conn.execute(
         "UPDATE request_attempts SET held_run_inputs=?2 WHERE id=?1",
         params![a.attempt_id.clone(), encode(inputs)?],
     )
     .await?;
     Ok(())
+}
+
+async fn pin_accepted_scratch(
+    conn: &TrackedConnection,
+    attempt: &str,
+    scratch: &str,
+) -> DbResult<()> {
+    let manifest = conn.execute(
+        "INSERT INTO request_scratch_snapshot_blobs(attempt_id,sha256,size_bytes,manifest_digest)
+         SELECT ?1,b.sha256,b.size_bytes,s.manifest_digest
+         FROM node_scratches s JOIN bucket_blobs b ON b.sha256=s.manifest_blob_sha256
+         WHERE s.id=?2 AND s.manifest_digest IS NOT NULL AND b.state='present'",
+        params![attempt, scratch],
+    ).await?;
+    if manifest != 1 {
+        return Err(error("the accepted scratch has no verified CAS manifest"));
+    }
+    conn.execute(
+        "INSERT INTO request_scratch_snapshot_blobs(attempt_id,sha256,size_bytes)
+         SELECT ?1,r.sha256,b.size_bytes
+         FROM node_scratch_blob_refs r
+         LEFT JOIN bucket_blobs b ON b.sha256=r.sha256 AND b.state='present'
+         WHERE r.scratch_id=?2
+           AND NOT EXISTS (SELECT 1 FROM request_scratch_snapshot_blobs p
+                           WHERE p.attempt_id=?1 AND p.sha256=r.sha256)",
+        params![attempt, scratch],
+    )
+    .await?;
+    Ok(())
+}
+
+pub struct AcceptedScratchBlob {
+    pub sha256: String,
+    pub size: u64,
+    pub manifest_digest: Option<String>,
+}
+
+pub async fn has_accepted_scratch_snapshot(db: &LocalDb, attempt: &str) -> DbResult<bool> {
+    Ok(db
+        .query_opt(
+            "SELECT 1 FROM request_scratch_snapshot_blobs
+             WHERE attempt_id=?1 AND manifest_digest IS NOT NULL",
+            params![attempt],
+            |_| Ok(()),
+        )
+        .await?
+        .is_some())
+}
+
+pub async fn accepted_scratch_blobs(
+    db: &LocalDb,
+    attempt: &str,
+    claim: &str,
+) -> DbResult<Option<(HeldRunScratch, Vec<AcceptedScratchBlob>)>> {
+    let attempt = attempt.to_owned();
+    let claim = claim.to_owned();
+    db.exclusive(move |conn| {
+        let (attempt, claim) = (attempt.clone(), claim.clone());
+        Box::pin(async move {
+            let Some(data) = text(
+                conn,
+                "SELECT COALESCE(a.held_run_inputs,'null') FROM request_attempts a
+                 WHERE a.id=?1 AND a.claim_id=?2 AND a.state='acting' AND a.settled=0",
+                params![attempt.clone(), claim],
+            )
+            .await?
+            else {
+                return Err(error("no live claim holds the accepted scratch"));
+            };
+            let Some(inputs) = decode::<Option<HeldRunInputs>>(&data)? else {
+                return Ok(None);
+            };
+            if text(
+                conn,
+                "SELECT r.id FROM requests r JOIN request_attempt_members m ON m.request_id=r.id
+                 WHERE r.id=?1 AND r.current_attempt=?2 AND m.attempt_id=?2",
+                params![inputs.request_id, attempt.clone()],
+            )
+            .await?
+            .is_none()
+            {
+                return Err(error(
+                    "the accepted scratch is no longer held by this claim",
+                ));
+            }
+            let Some(scratch) = inputs.scratch else {
+                return Ok(None);
+            };
+            let mut rows = conn
+                .query(
+                    "SELECT p.sha256,p.size_bytes,p.manifest_digest,b.sha256
+                 FROM request_scratch_snapshot_blobs p
+                 LEFT JOIN bucket_blobs b ON b.sha256=p.sha256
+                    AND b.state='present' AND b.size_bytes=p.size_bytes
+                 WHERE p.attempt_id=?1",
+                    params![attempt],
+                )
+                .await?;
+            let mut blobs = Vec::new();
+            while let Some(row) = rows.next().await? {
+                if row.opt_text(3)?.is_none() {
+                    return Err(error("an accepted scratch blob is no longer available"));
+                }
+                blobs.push(AcceptedScratchBlob {
+                    sha256: row.text(0)?,
+                    size: row.i64(1)? as u64,
+                    manifest_digest: row.opt_text(2)?,
+                });
+            }
+            Ok((!blobs.is_empty()).then_some((scratch, blobs)))
+        })
+    })
+    .await
 }
 
 pub async fn install_legacy_run_inputs(db: &LocalDb, inputs: &HeldRunInputs) -> DbResult<()> {
@@ -4324,6 +4459,10 @@ pub async fn carry_attempt(
                 params![parent.id.clone(), child.attempt_id.clone()],
             ).await?;
             conn.execute(
+                "UPDATE request_scratch_snapshot_blobs SET attempt_id=?2 WHERE attempt_id=?1",
+                params![parent.id.clone(), child.attempt_id.clone()],
+            ).await?;
+            conn.execute(
                 "INSERT INTO request_attempt_carries(parent_attempt_id,child_attempt_id,root_event_id,created_at) VALUES(?1,?2,?3,?4)",
                 params![parent.id.clone(), child.attempt_id.clone(), root, now],
             )
@@ -4519,7 +4658,17 @@ pub async fn report_request_conn(
         if r.text(0)? != attempt || r.text(1)? != claim {
             return Err(error("conflicting consumer receipt attribution"));
         }
-        frozen_receipt_matches(&r.text(2)?, &outcome, &report, settled)?;
+        let prior = r.text(2)?;
+        let stored: Value = decode(&prior)?;
+        // WHY: Executor startup was durably fenced before withdrawal. The later cell result
+        // releases custody but does not replace the already-settled withdrawal.
+        if stored
+            .pointer("/report/not_run_reason")
+            .and_then(Value::as_str)
+            != Some("withdrawn_by_filer")
+        {
+            frozen_receipt_matches(&prior, &outcome, &report, settled)?;
+        }
         return Ok(a);
     }
     drop(rows);
@@ -6719,6 +6868,105 @@ mod tests {
         assert_eq!(count(&db, "authorization_events").await, 0);
     }
     #[tokio::test]
+    async fn accepted_scratch_snapshot_is_atomic_and_follows_a_carried_attempt() {
+        let db = db().await;
+        let mut act = chain::declared_then(None);
+        act.declaration = None;
+        let mut accepted = chain::act_parent(&db, "cairn://p/cairn/1/1/builder", act.clone()).await;
+        accepted.fenced_command.as_mut().unwrap().scratch_head = Some("head".into());
+        let inputs = HeldRunInputs {
+            request_id: accepted.request_ids[0].clone(),
+            root_attempt_id: accepted.attempt_id.clone(),
+            project_id: act.project_id,
+            commit: act.commit,
+            scratch: Some(HeldRunScratch {
+                id: "scratch".into(),
+                head: Some("head".into()),
+                sequence: 1,
+            }),
+            local_issue: None,
+        };
+        db.execute_script(
+            "INSERT INTO node_scratches(id,project_id,owner_uri,created_at,
+                                         head_seq,manifest_digest,manifest_blob_sha256)
+             VALUES('scratch','project','cairn://p/cairn/1/1/builder',0,1,'head','manifest');
+             INSERT INTO bucket_blobs(sha256,size_bytes,verified_at,state)
+             VALUES('manifest',10,0,'present');
+             INSERT INTO node_scratch_blob_refs(scratch_id,sha256) VALUES('scratch','file');",
+        )
+        .await
+        .unwrap();
+
+        assert!(accept_request_with_inputs(&db, &accepted, Some(&inputs))
+            .await
+            .is_err());
+        assert_eq!(count(&db, "request_attempts").await, 0);
+        assert_eq!(count(&db, "request_scratch_snapshot_blobs").await, 0);
+        db.execute(
+            "INSERT INTO bucket_blobs(sha256,size_bytes,verified_at,state)
+             VALUES('file',4,0,'present')",
+            (),
+        )
+        .await
+        .unwrap();
+
+        let root = accept_request_with_inputs(&db, &accepted, Some(&inputs))
+            .await
+            .unwrap();
+        assert_eq!(count(&db, "request_scratch_snapshot_blobs").await, 2);
+        db.execute_script(
+            "UPDATE node_scratches SET manifest_digest='new',manifest_blob_sha256=NULL,head_seq=2
+             WHERE id='scratch';
+             DELETE FROM node_scratch_blob_refs WHERE scratch_id='scratch';",
+        )
+        .await
+        .unwrap();
+
+        let child = RequestAcceptance {
+            attempt_id: id(),
+            binding: ActBinding::fresh(&ActDigest::of("request", |e| {
+                e.field("id", &accepted.attempt_id)
+            })),
+            shown_facts_version: Some(accepted.facts_version),
+            rebound: vec![],
+            carried_from: Some(CarriedFrom {
+                parent_attempt_id: accepted.attempt_id.clone(),
+                parent_authorization_event_id: root.authorization_event_id.clone(),
+                parent_binding_digest: accepted.binding.digest.clone(),
+                root_authorization_event_id: root.authorization_event_id,
+                reason: CarryReason::RunnerRestart,
+                carried_at: 9,
+            }),
+            ..accepted
+        };
+        let carried = carry_attempt(&db, None, &child, 9).await.unwrap();
+        claim_request(&db, &carried.authorization_event_id, &child, "claim", 10)
+            .await
+            .unwrap();
+        assert!(accepted_scratch_blobs(&db, &child.attempt_id, "wrong")
+            .await
+            .is_err());
+        let (scratch, blobs) = accepted_scratch_blobs(&db, &child.attempt_id, "claim")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scratch.sequence, 1);
+        assert_eq!(scratch.head.as_deref(), Some("head"));
+        let inventory: std::collections::BTreeMap<_, _> = blobs
+            .into_iter()
+            .map(|blob| (blob.sha256, (blob.size, blob.manifest_digest)))
+            .collect();
+        assert_eq!(
+            inventory,
+            std::collections::BTreeMap::from([
+                ("file".to_owned(), (4, None)),
+                ("manifest".to_owned(), (10, Some("head".to_owned()))),
+            ])
+        );
+        assert_eq!(count(&db, "request_scratch_snapshot_blobs").await, 2);
+    }
+
+    #[tokio::test]
     async fn acceptance_is_atomic_with_journal_members_and_dispatch() {
         let db = db().await;
         let filed = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
@@ -7341,6 +7589,7 @@ mod tests {
                 }),
                 interrupted: Some(InterruptedWithdrawal {
                     attempt: attempt.clone(),
+                    acknowledged_pre_start: false,
                     reason: "withdrawn by its owning thread".into(),
                 }),
             }

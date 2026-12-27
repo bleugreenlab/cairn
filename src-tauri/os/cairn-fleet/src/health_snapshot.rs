@@ -1426,6 +1426,7 @@ impl<H: Send + 'static> crate::runtime::FleetRuntime<H> {
         else {
             return false;
         };
+        self.rebind_replayed_wait_scratch(executor_id, generation, &snapshot);
         self.reconcile_held_executions(executor_id, generation, &snapshot);
         self.reconcile_snapshot_grants(executor_id, generation, &witnessed, &snapshot);
         self.settle_purpose_debts_from_account(

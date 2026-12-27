@@ -98,7 +98,7 @@ pub fn plan(head: &Tree, changes: &[ScratchChange], writer: &str) -> MergePlan {
         if same(in_head, new) {
             continue;
         }
-        if same(in_head, base) || in_head.is_none() {
+        if same(in_head, base) {
             match new {
                 Some(blob) => {
                     result.insert(path.clone(), blob.clone());
@@ -108,10 +108,15 @@ pub fn plan(head: &Tree, changes: &[ScratchChange], writer: &str) -> MergePlan {
                     result.remove(path);
                 }
             }
-        } else if let Some(blob) = new {
-            let written_as = conflict_path(&result, path, writer, blob);
-            result.insert(written_as.clone(), blob.clone());
-            incoming.push(written_as.clone());
+        } else {
+            let written_as = if let Some(blob) = new {
+                let sibling = conflict_path(&result, path, writer, blob);
+                result.insert(sibling.clone(), blob.clone());
+                incoming.push(sibling.clone());
+                sibling
+            } else {
+                path.clone()
+            };
             conflicts.push(ScratchConflict {
                 path: ScratchPath(path.clone()),
                 written_as: ScratchPath(written_as),
@@ -138,10 +143,9 @@ pub fn plan(head: &Tree, changes: &[ScratchChange], writer: &str) -> MergePlan {
             }
         }
         if current != path {
-            match conflicts
-                .iter_mut()
-                .find(|conflict| conflict.written_as.0 == path)
-            {
+            match conflicts.iter_mut().find(|conflict| {
+                conflict.written_as.0 == path && conflict.path != conflict.written_as
+            }) {
                 Some(conflict) => conflict.written_as = ScratchPath(current.clone()),
                 None => conflicts.push(ScratchConflict {
                     path: ScratchPath(path.clone()),
@@ -329,18 +333,53 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_against_a_change_keeps_the_change() {
+    fn delete_after_edit_reports_the_preserved_live_path() {
         let head = tree(&[("data", blob("b", 2))]);
         let kept = plan(&head, &[change("data", Some(blob("a", 1)), None)], "w");
         assert_eq!(kept.result, head);
-        let head = tree(&[]);
-        let kept = plan(
-            &head,
-            &[change("data", Some(blob("a", 1)), Some(blob("c", 3)))],
+        assert!(!kept.changed);
+        assert!(kept.incoming.is_empty());
+        assert_eq!(
+            kept.conflicts,
+            vec![ScratchConflict {
+                path: ScratchPath::from("data"),
+                written_as: ScratchPath::from("data"),
+            }]
+        );
+    }
+
+    #[test]
+    fn edit_after_delete_saves_the_edit_beside_the_deleted_path() {
+        let changes = [change("data", Some(blob("a", 1)), Some(blob("c", 3)))];
+        let merged = plan(&Tree::new(), &changes, "w");
+        assert_eq!(merged.result, tree(&[("data~conflict-w", blob("c", 3))]));
+        assert!(merged.changed);
+        assert_eq!(
+            merged.incoming,
+            vec![(b"data~conflict-w".to_vec(), blob("c", 3))]
+        );
+        assert_eq!(
+            merged.conflicts,
+            vec![ScratchConflict {
+                path: ScratchPath::from("data"),
+                written_as: ScratchPath::from("data~conflict-w"),
+            }]
+        );
+        let replay = plan(&merged.result, &changes, "w");
+        assert_eq!(replay.result, merged.result);
+        assert_eq!(replay.conflicts, merged.conflicts);
+        assert!(!replay.changed);
+    }
+
+    #[test]
+    fn an_already_deleted_path_is_not_a_conflict() {
+        let deleted = plan(
+            &Tree::new(),
+            &[change("data", Some(blob("a", 1)), None)],
             "w",
         );
-        assert_eq!(kept.result, tree(&[("data", blob("c", 3))]));
-        assert!(kept.conflicts.is_empty());
+        assert!(deleted.conflicts.is_empty());
+        assert!(!deleted.changed);
     }
 
     #[test]

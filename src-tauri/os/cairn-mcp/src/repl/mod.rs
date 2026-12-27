@@ -94,6 +94,7 @@ pub async fn process_spec(
     run_context: Option<&RunContext>,
     interpreter: ReplLang,
     deps: &[String],
+    slug: &str,
 ) -> Result<ResidentProcessSpec, String> {
     let (asset, body) = match interpreter {
         ReplLang::Python => ("repl/eval_server.py", PYTHON_EVAL_SERVER),
@@ -174,7 +175,14 @@ pub async fn process_spec(
         run_context.map(|ctx| ctx.run_id.as_str()),
         job_id,
     )
-    .await?;
+    .await?
+    .map(|mut grant| {
+        grant.holder_address = home_uri
+            .as_deref()
+            .map(|home| format!("{home}/repl/{slug}"))
+            .filter(|address| cairn_uri::parse_uri(address).is_some());
+        grant
+    });
     Ok(ResidentProcessSpec {
         preview: None,
         stdout_framing: ResidentStreamFraming::Lines,
@@ -242,6 +250,7 @@ pub async fn spawn_session(
         run_context,
         interpreter,
         deps,
+        slug,
     )
     .await?;
     let fleet_config = cairn_core::config::settings::load_fleet(&orch.config_dir);

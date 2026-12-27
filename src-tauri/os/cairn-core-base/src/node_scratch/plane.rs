@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cairn_common::executor_protocol::ScratchChange;
+use cairn_common::executor_protocol::{ScratchAcceptedSnapshotSelector, ScratchChange};
 
 use super::merge::Tree;
 use super::store;
@@ -60,8 +60,67 @@ struct CasSnapshot {
     hashes: Arc<CasHashes>,
 }
 
+type AcceptedScratchKey = (String, String);
+
+struct AcceptedCasSnapshot {
+    generation: u64,
+    live: bool,
+    id: String,
+    hashes: Option<Arc<CasHashes>>,
+}
+
+#[must_use]
+pub struct AcceptedScratchAccess {
+    state: ScratchPlaneState,
+    key: AcceptedScratchKey,
+    selector: ScratchAcceptedSnapshotSelector,
+    id: String,
+}
+
+impl AcceptedScratchAccess {
+    pub fn rebind(&self, executor_id: &str, generation: u64) {
+        let (executor, scratch) = &self.key;
+        if executor != executor_id {
+            return;
+        }
+        let mut grants = self.state.grants.lock().unwrap();
+        let mut sessions = self.state.cas_sessions.lock().unwrap();
+        let Some(snapshot) = sessions
+            .accepted
+            .get_mut(&self.key)
+            .and_then(|snapshots| snapshots.get_mut(&self.selector))
+            .filter(|snapshot| snapshot.id == self.id && snapshot.generation < generation)
+        else {
+            return;
+        };
+        grants.insert((executor.clone(), generation, scratch.clone()));
+        snapshot.generation = generation;
+        snapshot.live = true;
+    }
+}
+
+impl Drop for AcceptedScratchAccess {
+    fn drop(&mut self) {
+        let mut sessions = self.state.cas_sessions.lock().unwrap();
+        if let Some(snapshots) = sessions.accepted.get_mut(&self.key) {
+            if snapshots
+                .get(&self.selector)
+                .is_some_and(|snapshot| snapshot.id == self.id)
+            {
+                snapshots.remove(&self.selector);
+            }
+            if snapshots.is_empty() {
+                sessions.accepted.remove(&self.key);
+            }
+        }
+    }
+}
+
+type AcceptedSnapshots = HashMap<ScratchAcceptedSnapshotSelector, AcceptedCasSnapshot>;
+
 #[derive(Default)]
 struct CasSessions {
+    accepted: HashMap<AcceptedScratchKey, AcceptedSnapshots>,
     snapshots: HashMap<ScratchGrant, VecDeque<CasSnapshot>>,
     uploads: HashMap<String, CasUpload>,
     upload_by_grant: HashMap<ScratchGrant, String>,
@@ -193,15 +252,92 @@ impl ScratchPlaneState {
         ))
     }
 
-    pub fn revoke_connection(&self, executor_id: &str, generation: u64) {
-        self.grants
+    pub fn authorize_accepted_snapshot(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        scratch_id: &str,
+        selector: &ScratchAcceptedSnapshotSelector,
+    ) -> Option<AcceptedScratchAccess> {
+        let key = (executor_id.to_owned(), scratch_id.to_owned());
+        let grants = self.grants.lock().unwrap();
+        if !grants.contains(&(key.0.clone(), generation, key.1.clone())) {
+            return None;
+        }
+        let mut sessions = self.cas_sessions.lock().unwrap();
+        let snapshots = sessions.accepted.entry(key.clone()).or_default();
+        let std::collections::hash_map::Entry::Vacant(entry) = snapshots.entry(selector.clone())
+        else {
+            return None;
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        entry.insert(AcceptedCasSnapshot {
+            generation,
+            live: true,
+            id: id.clone(),
+            hashes: None,
+        });
+        let selector = selector.clone();
+        Some(AcceptedScratchAccess {
+            state: self.clone(),
+            key,
+            selector,
+            id,
+        })
+    }
+
+    pub fn accepted_snapshot_id(
+        &self,
+        binding: &CasBinding,
+        selector: &ScratchAcceptedSnapshotSelector,
+    ) -> Option<String> {
+        self.cas_sessions
             .lock()
             .unwrap()
-            .retain(|(executor, held, _)| executor != executor_id || *held != generation);
+            .accepted
+            .get(&(binding.executor_id.clone(), binding.scratch_id.clone()))?
+            .get(selector)
+            .filter(|snapshot| snapshot.live && snapshot.generation == binding.generation)
+            .map(|snapshot| snapshot.id.clone())
+    }
+
+    pub fn retain_accepted_snapshot(
+        &self,
+        binding: &CasBinding,
+        selector: &ScratchAcceptedSnapshotSelector,
+        id: &str,
+        hashes: Arc<CasHashes>,
+    ) -> Option<()> {
+        let mut sessions = self.cas_sessions.lock().unwrap();
+        let snapshot = sessions
+            .accepted
+            .get_mut(&(binding.executor_id.clone(), binding.scratch_id.clone()))?
+            .get_mut(selector)?;
+        if !snapshot.live || snapshot.generation != binding.generation || snapshot.id != id {
+            return None;
+        }
+        snapshot.hashes = Some(hashes);
+        Some(())
+    }
+
+    pub fn revoke_connection(&self, executor_id: &str, generation: u64) {
+        let mut grants = self.grants.lock().unwrap();
+        grants.retain(|(executor, held, _)| executor != executor_id || *held != generation);
         let mut sessions = self.cas_sessions.lock().unwrap();
         sessions
             .snapshots
             .retain(|(executor, held, _), _| executor != executor_id || *held != generation);
+        for ((executor, _), snapshots) in &mut sessions.accepted {
+            if executor == executor_id {
+                for snapshot in snapshots
+                    .values_mut()
+                    .filter(|snapshot| snapshot.generation == generation)
+                {
+                    snapshot.live = false;
+                }
+            }
+        }
+        drop(grants);
         sessions.retain_uploads(|binding| {
             binding.executor_id != executor_id || binding.generation != generation
         });
@@ -212,14 +348,14 @@ impl ScratchPlaneState {
     }
 
     pub fn revoke_scratch(&self, scratch_id: &str) {
-        self.grants
-            .lock()
-            .unwrap()
-            .retain(|(_, _, held)| held != scratch_id);
+        let mut grants = self.grants.lock().unwrap();
+        grants.retain(|(_, _, held)| held != scratch_id);
         let mut sessions = self.cas_sessions.lock().unwrap();
         sessions
             .snapshots
             .retain(|(_, _, held), _| held != scratch_id);
+        sessions.accepted.retain(|(_, held), _| held != scratch_id);
+        drop(grants);
         sessions.retain_uploads(|binding| binding.scratch_id != scratch_id);
         drop(sessions);
         self.discard_uploads(|upload| upload.scratch_id == scratch_id);
@@ -290,14 +426,24 @@ impl ScratchPlaneState {
         scratch: &str,
         digest: &str,
     ) -> Option<u64> {
-        self.cas_sessions
-            .lock()
-            .unwrap()
+        let key = (executor.to_owned(), generation, scratch.to_owned());
+        let sessions = self.cas_sessions.lock().unwrap();
+        if let Some(snapshot) = sessions
             .snapshots
-            .get(&(executor.to_owned(), generation, scratch.to_owned()))?
-            .iter()
-            .find(|snapshot| snapshot.id == id)?
+            .get(&key)
+            .and_then(|snapshots| snapshots.iter().find(|snapshot| snapshot.id == id))
+        {
+            return snapshot.hashes.get(digest).copied();
+        }
+        sessions
+            .accepted
+            .get(&(key.0, key.2))?
+            .values()
+            .find(|snapshot| {
+                snapshot.live && snapshot.generation == generation && snapshot.id == id
+            })?
             .hashes
+            .as_ref()?
             .get(digest)
             .copied()
     }
@@ -472,6 +618,100 @@ mod tests {
             tree: Arc::default(),
             bytes,
         }
+    }
+
+    #[test]
+    fn accepted_snapshot_requires_the_exact_live_dispatch_grant() {
+        let plane = ScratchPlaneState::default();
+        let binding = CasBinding {
+            executor_id: "exec".into(),
+            generation: 2,
+            scratch_id: "scratch".into(),
+            expires_at: 100,
+        };
+        let selector = ScratchAcceptedSnapshotSelector {
+            attempt_id: "attempt".into(),
+            claim_id: "claim".into(),
+        };
+        let grant = || plane.authorize_accepted_snapshot("exec", 2, "scratch", &selector);
+        assert!(grant().is_none());
+        plane.authorize("exec", 2, "scratch");
+        let access = grant().unwrap();
+        assert!(grant().is_none());
+        let id = plane.accepted_snapshot_id(&binding, &selector).unwrap();
+        assert!(plane
+            .accepted_snapshot_id(
+                &binding,
+                &ScratchAcceptedSnapshotSelector {
+                    attempt_id: "other".into(),
+                    ..selector.clone()
+                }
+            )
+            .is_none());
+        assert!(plane
+            .accepted_snapshot_id(
+                &binding,
+                &ScratchAcceptedSnapshotSelector {
+                    claim_id: "other".into(),
+                    ..selector.clone()
+                }
+            )
+            .is_none());
+        assert!(plane
+            .retain_accepted_snapshot(
+                &binding,
+                &selector,
+                &id,
+                Arc::new(CasHashes::from([("blob".into(), 5)])),
+            )
+            .is_some());
+        assert_eq!(
+            plane.cas_snapshot_size(&id, "exec", 2, "scratch", "blob"),
+            Some(5)
+        );
+        assert_eq!(
+            plane.cas_snapshot_size(&id, "exec", 1, "scratch", "blob"),
+            None
+        );
+        assert_eq!(
+            plane.cas_snapshot_size(&id, "other", 2, "scratch", "blob"),
+            None
+        );
+        assert_eq!(
+            plane.cas_snapshot_size(&id, "exec", 2, "other", "blob"),
+            None
+        );
+        assert_eq!(
+            plane.cas_snapshot_size(&id, "exec", 2, "scratch", "unrelated"),
+            None
+        );
+        assert!(plane.cas_snapshots(&binding).is_empty());
+        assert!(plane
+            .snapshots_holding("scratch", &["blob".into()], 0)
+            .is_empty());
+        plane.revoke_connection("exec", 2);
+        assert!(plane.accepted_snapshot_id(&binding, &selector).is_none());
+        assert_eq!(
+            plane.cas_snapshot_size(&id, "exec", 2, "scratch", "blob"),
+            None
+        );
+        access.rebind("other", 3);
+        assert!(!plane.authorizes("other", 3, "scratch"));
+        access.rebind("exec", 3);
+        assert!(plane.authorizes("exec", 3, "scratch"));
+        assert_eq!(
+            plane.cas_snapshot_size(&id, "exec", 3, "scratch", "blob"),
+            Some(5)
+        );
+        assert_eq!(
+            plane.cas_snapshot_size(&id, "exec", 2, "scratch", "blob"),
+            None
+        );
+        drop(access);
+        assert_eq!(
+            plane.cas_snapshot_size(&id, "exec", 3, "scratch", "blob"),
+            None
+        );
     }
 
     #[test]

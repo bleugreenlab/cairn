@@ -9,12 +9,12 @@ use axum::response::IntoResponse;
 use axum::routing::{post, put};
 use axum::{Json, Router};
 use cairn_common::executor_protocol::{
-    ScratchCasFetch, ScratchCasFetchBatch, ScratchCasManifest, ScratchCasManifestRequest,
-    ScratchCasWriteBegin, ScratchUploadComplete, ScratchUploadPlan, ScratchUploadResult,
-    NODE_SCRATCH_MAX_FILE_BYTES, SCRATCH_CAS_BATCH_BYTES, SCRATCH_CAS_BATCH_COUNT,
-    SCRATCH_CAS_BEGIN, SCRATCH_CAS_COMPLETE, SCRATCH_CAS_FETCH, SCRATCH_CAS_FETCH_BATCH,
-    SCRATCH_CAS_FRAME_HEADER, SCRATCH_CAS_MANIFEST, SCRATCH_CAS_SMALL_BLOB, SCRATCH_CAS_UPLOAD,
-    SCRATCH_CAS_UPLOAD_BATCH, SCRATCH_UPLOAD_HEADER,
+    ScratchAcceptedSnapshotSelector, ScratchCasFetch, ScratchCasFetchBatch, ScratchCasManifest,
+    ScratchCasManifestRequest, ScratchCasWriteBegin, ScratchUploadComplete, ScratchUploadPlan,
+    ScratchUploadResult, NODE_SCRATCH_MAX_FILE_BYTES, SCRATCH_CAS_BATCH_BYTES,
+    SCRATCH_CAS_BATCH_COUNT, SCRATCH_CAS_BEGIN, SCRATCH_CAS_COMPLETE, SCRATCH_CAS_FETCH,
+    SCRATCH_CAS_FETCH_BATCH, SCRATCH_CAS_FRAME_HEADER, SCRATCH_CAS_MANIFEST,
+    SCRATCH_CAS_SMALL_BLOB, SCRATCH_CAS_UPLOAD, SCRATCH_CAS_UPLOAD_BATCH, SCRATCH_UPLOAD_HEADER,
 };
 use cairn_core_base::node_scratch::merge::{self, Tree};
 use cairn_core_base::node_scratch::plane::{CasBinding, CasHashes, CasUpload, UPLOAD_TTL_MS};
@@ -25,6 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::plane::{authenticate, authorized_scratch, now_ms, refuse, Refusal};
 use super::{cas, owner};
+use crate::fleet::CoreFleetInternal2 as _;
 use crate::orchestrator::Orchestrator;
 
 const MAX_ENTRIES: usize = 1_000_000;
@@ -124,6 +125,26 @@ async fn manifest(
 ) -> Result<impl IntoResponse, Refusal> {
     let (executor, generation) = authenticate(&orch, SCRATCH_CAS_MANIFEST, &headers)?;
     let state = &orch.object_plane.scratch;
+    if let Some(selector) = &request.accepted_snapshot {
+        let binding = CasBinding {
+            scratch_id: request.scratch_id.clone(),
+            executor_id: executor.clone(),
+            generation,
+            expires_at: now_ms() + UPLOAD_TTL_MS,
+        };
+        let adopted = if state.accepted_snapshot_id(&binding, selector).is_none() {
+            Some(adopt_snapshot(&orch, &binding, selector).await?)
+        } else {
+            None
+        };
+        if !request.probe_current_head {
+            return accepted_manifest(&orch, binding, selector, adopted).await;
+        }
+    } else if request.probe_current_head {
+        return Err(bad_request(
+            "an accepted scratch probe requires its selector",
+        ));
+    }
     authorized_scratch(&orch, &executor, generation, &request.scratch_id).await?;
     let lock = state.lock(&request.scratch_id);
     let _held = lock.lock().await;
@@ -165,6 +186,126 @@ async fn manifest(
         head_bytes: scratch.head_bytes,
         snapshot_id,
         entries,
+    }))
+}
+
+fn snapshot_refused() -> Refusal {
+    refuse(
+        StatusCode::FORBIDDEN,
+        "this scratch snapshot grants no access",
+    )
+}
+
+async fn load_accepted(
+    orch: &Orchestrator,
+    binding: &CasBinding,
+    selector: &ScratchAcceptedSnapshotSelector,
+    on_error: impl FnOnce(String) -> Refusal,
+) -> Result<cas::AcceptedScratchSnapshot, Refusal> {
+    cas::load_accepted_snapshot(orch, &selector.attempt_id, &selector.claim_id)
+        .await
+        .map_err(on_error)?
+        .filter(|snapshot| snapshot.scratch_id == binding.scratch_id)
+        .ok_or_else(snapshot_refused)
+}
+
+async fn adopt_snapshot(
+    orch: &Orchestrator,
+    binding: &CasBinding,
+    selector: &ScratchAcceptedSnapshotSelector,
+) -> Result<cas::AcceptedScratchSnapshot, Refusal> {
+    use cairn_db::storage::requests;
+    let attempt = requests::get_attempt(&orch.db.local, &selector.attempt_id)
+        .await
+        .map_err(|_| snapshot_refused())?
+        .filter(|attempt| attempt.claim_id.as_deref() == Some(selector.claim_id.as_str()))
+        .ok_or_else(snapshot_refused)?;
+    let accepted = attempt
+        .acceptance
+        .fenced_command
+        .filter(|accepted| accepted.act.executor_id == binding.executor_id)
+        .ok_or_else(snapshot_refused)?;
+    if !requests::attempt_granted(&orch.db.local, &selector.attempt_id)
+        .await
+        .map_err(|_| snapshot_refused())?
+    {
+        return Err(snapshot_refused());
+    }
+    let awaiting_opening_account = {
+        let connections = orch.fleet.lock_connections();
+        let connection = connections
+            .get(&binding.executor_id)
+            .filter(|connection| {
+                connection.generation == binding.generation
+                    && connection.identity.device_id == accepted.act.device_id
+                    && !connection.sender.is_closed()
+            })
+            .ok_or_else(snapshot_refused)?;
+        connection.snapshots_received == 0
+    };
+    let snapshot = load_accepted(orch, binding, selector, |_| snapshot_refused()).await?;
+    if awaiting_opening_account {
+        return Err(refuse(
+            StatusCode::TOO_EARLY,
+            "waiting for the executor connection's opening account",
+        ));
+    }
+    if !orch.fleet.adopt_live_operator_scratch(
+        &orch.object_plane,
+        (
+            &binding.executor_id,
+            &accepted.act.device_id,
+            binding.generation,
+        ),
+        &binding.scratch_id,
+        selector,
+    ) {
+        return Err(snapshot_refused());
+    }
+    Ok(snapshot)
+}
+
+async fn accepted_manifest(
+    orch: &Orchestrator,
+    binding: CasBinding,
+    selector: &ScratchAcceptedSnapshotSelector,
+    adopted: Option<cas::AcceptedScratchSnapshot>,
+) -> Result<Json<ScratchCasManifest>, Refusal> {
+    let state = &orch.object_plane.scratch;
+    let snapshot_id = state
+        .accepted_snapshot_id(&binding, selector)
+        .ok_or_else(snapshot_refused)?;
+    let snapshot = match adopted {
+        Some(snapshot) => snapshot,
+        None => load_accepted(orch, &binding, selector, unavailable).await?,
+    };
+    authorized_scratch(
+        orch,
+        &binding.executor_id,
+        binding.generation,
+        &binding.scratch_id,
+    )
+    .await?;
+    let head_bytes = snapshot
+        .tree
+        .values()
+        .try_fold(0_u64, |total, blob| total.checked_add(blob.size))
+        .ok_or_else(|| unavailable("accepted scratch size overflow"))?;
+    state
+        .retain_accepted_snapshot(
+            &binding,
+            selector,
+            &snapshot_id,
+            Arc::new(hashes(&snapshot.tree)),
+        )
+        .ok_or_else(snapshot_refused)?;
+    ensure_grant(orch, &binding)?;
+    Ok(Json(ScratchCasManifest {
+        manifest_digest: snapshot.manifest_digest,
+        head_seq: snapshot.sequence,
+        head_bytes,
+        snapshot_id,
+        entries: Some(cas::entries(&snapshot.tree)),
     }))
 }
 
@@ -234,6 +375,15 @@ async fn fetch(
         .map_err(|_| transfer_timeout())?
         .map_err(unavailable)?;
     authorized_scratch(&orch, &executor, generation, &pin.scratch_id).await?;
+    state
+        .cas_snapshot_size(
+            &request.snapshot_id,
+            &executor,
+            generation,
+            &pin.scratch_id,
+            &request.sha256,
+        )
+        .ok_or_else(snapshot_refused)?;
     let protected = stream::try_unfold((source, pin), move |(mut source, pin)| async move {
         match tokio::time::timeout_at(deadline, source.next()).await {
             Ok(Some(Ok(chunk))) if tokio::time::Instant::now() < deadline => {
@@ -320,6 +470,15 @@ async fn fetch_batch(
             return Err(pin_conflict());
         }
         authorized_scratch(&orch, &executor, generation, &pin.scratch_id).await?;
+        state
+            .cas_snapshot_size(
+                &request.snapshot_id,
+                &executor,
+                generation,
+                &pin.scratch_id,
+                &request.digests[0],
+            )
+            .ok_or_else(snapshot_refused)?;
         Ok((hashes, pin))
     })
     .await

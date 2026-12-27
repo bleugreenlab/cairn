@@ -1435,6 +1435,8 @@ pub struct FiledOperatorRequest {
     pub wake_destination: String,
     #[serde(skip)]
     pub adjustments: Vec<crate::adjustment::Adjustment>,
+    #[serde(skip)]
+    pub scratch_notice: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestOutbox {

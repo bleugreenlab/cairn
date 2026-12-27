@@ -6197,6 +6197,8 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
         process.relay = Some(refused_relay.grant.clone());
         process.node_scratch = Some(cairn_common::executor_protocol::NodeScratchGrant {
             require_exact_head: false,
+            holder_address: None,
+            accepted_snapshot: None,
             scratch_id: "refused-scratch".into(),
             owner_uri: "cairn://p/p/1/1/builder".into(),
             head_commit: None,
