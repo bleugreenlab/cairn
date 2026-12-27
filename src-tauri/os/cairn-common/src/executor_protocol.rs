@@ -12199,6 +12199,12 @@ pub struct LearnedResourceEstimate {
 /// poll interval. This is local scheduling: output, process and result messages
 /// keep their forms and meaning, and an older executor only supervises commands
 /// less efficiently on a loaded machine.
+///
+/// An executor withholds bucket projection isolation while startup adoption
+/// leaves a cell without proof that its processes ended, and names that cell in
+/// the existing `unadoptedCells` report under its existing adoption stage. The
+/// capability and report keep their forms, so an older executor can only
+/// advertise isolation it should have withheld, which it already does.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 224;
 
 #[cfg(test)]
