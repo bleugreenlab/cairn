@@ -660,6 +660,23 @@ pub fn route_server_request(method: &str) -> ServerRequestRoute {
     }
 }
 
+pub(super) fn record_account_usage(
+    orch: &Orchestrator,
+    oauth_state: Option<&Arc<Mutex<CodexAuthState>>>,
+    snapshot: cairn_models::types::usage::ProviderUsageSnapshot,
+) {
+    let account_id = oauth_state
+        .and_then(|state| state.lock().ok())
+        .and_then(|guard| guard.cairn_account_id());
+    let Some(account_id) = account_id else {
+        orch.store_provider_account_usage_snapshot(None, snapshot);
+        return;
+    };
+    if let Err(error) = orch.record_codex_account_usage(&account_id, snapshot) {
+        log::warn!("Failed to record Codex account usage: {error}");
+    }
+}
+
 #[doc(hidden)]
 pub struct CodexReaderHost {
     #[doc(hidden)]
@@ -778,27 +795,7 @@ impl CodexHost for CodexReaderHost {
         }
     }
     fn account_usage(&self, snapshot: cairn_models::types::usage::ProviderUsageSnapshot) {
-        let oauth_state = &self.oauth_state;
-        let orch = &self.session.orch;
-        let account_id = oauth_state
-            .as_ref()
-            .and_then(|state| state.lock().ok())
-            .and_then(|guard| guard.cairn_account_id());
-        if let Some(account_id) = account_id.as_deref() {
-            let blocked_until = snapshot
-                .windows
-                .iter()
-                .filter(|window| window.remaining_percent <= 0.0)
-                .filter_map(|window| window.resets_at)
-                .max()
-                .map(crate::credentials::AccountBlock::Declared);
-            if let Err(error) =
-                orch.record_account_health(account_id, snapshot.windows.clone(), blocked_until)
-            {
-                log::warn!("Failed to record Codex account health: {error}");
-            }
-        }
-        orch.store_provider_account_usage_snapshot(account_id, snapshot);
+        record_account_usage(&self.session.orch, self.oauth_state.as_ref(), snapshot);
     }
     fn context_snapshot(&self, snapshot: ContextTokenState) {
         self.session.orch.store_context_token_snapshot(snapshot);

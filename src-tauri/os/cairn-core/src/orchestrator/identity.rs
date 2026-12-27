@@ -39,6 +39,15 @@ impl Drop for ProviderUsageCaptureReservation {
     }
 }
 
+fn exhausted_until(snapshot: &cairn_models::types::usage::ProviderUsageSnapshot) -> Option<i64> {
+    snapshot
+        .windows
+        .iter()
+        .filter(|window| window.remaining_percent <= 0.0)
+        .filter_map(|window| window.resets_at)
+        .max()
+}
+
 impl Orchestrator {
     pub(crate) fn routed_account_unavailable_reason(
         &self,
@@ -574,6 +583,65 @@ impl Orchestrator {
             .lock()
             .map_err(|_| "Identity store lock poisoned".to_string())?;
         let store = guard.as_mut().ok_or("No identity store")?;
+        let label = self.write_account_health(store, id, windows, block)?;
+        drop(guard);
+        self.emit_config_changed();
+        Ok(label)
+    }
+
+    #[doc(hidden)]
+    pub fn record_codex_account_usage(
+        &self,
+        id: &str,
+        snapshot: cairn_models::types::usage::ProviderUsageSnapshot,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .credential_store
+            .lock()
+            .map_err(|_| "Identity store lock poisoned".to_string())?;
+        let store = guard.as_mut().ok_or("No identity store")?;
+        if !store.accounts.iter().any(|account| account.id == id) {
+            return Err(format!("Account not found: {id}"));
+        }
+        if self.supersedes_codex_usage(id, &snapshot) {
+            return Ok(());
+        }
+        let block = exhausted_until(&snapshot).map(crate::credentials::AccountBlock::Declared);
+        let recorded = self.write_account_health(store, id, snapshot.windows.clone(), block);
+        self.store_provider_account_usage_snapshot(Some(id.to_string()), snapshot);
+        drop(guard);
+        self.emit_config_changed();
+        recorded.map(|_| ())
+    }
+
+    // WHY: one account is reported by several servers, sessions and probes, each of which can wait
+    // on the store's lock or lease, so write order is not observation order. Callers hold that lock.
+    fn supersedes_codex_usage(
+        &self,
+        id: &str,
+        snapshot: &cairn_models::types::usage::ProviderUsageSnapshot,
+    ) -> bool {
+        let backend = RoutedProvider::Codex.backend();
+        if snapshot.backend != backend {
+            return false;
+        }
+        let order = |usage: &cairn_models::types::usage::ProviderUsageSnapshot| {
+            (usage.captured_at, exhausted_until(usage).is_some())
+        };
+        self.provider_usage_snapshots
+            .get(backend, Some(id))
+            .is_some_and(|recorded| {
+                !recorded.windows.is_empty() && order(&recorded) > order(snapshot)
+            })
+    }
+
+    fn write_account_health(
+        &self,
+        store: &mut CredentialStore,
+        id: &str,
+        windows: Vec<cairn_models::types::usage::ProviderUsageWindow>,
+        block: Option<crate::credentials::AccountBlock>,
+    ) -> Result<String, String> {
         let account = store
             .accounts
             .iter_mut()
@@ -602,7 +670,6 @@ impl Orchestrator {
             .clone()
             .unwrap_or_else(|| account.label.clone());
         self.credential_store.persist_locked(store)?;
-        self.emit_config_changed();
         Ok(label)
     }
 
@@ -866,6 +933,9 @@ impl Orchestrator {
             .iter_mut()
             .find(|account| account.id == account_id)
             .ok_or_else(|| format!("Account not found: {account_id}"))?;
+        if !snapshot.windows.is_empty() && self.supersedes_codex_usage(account_id, &snapshot) {
+            return Ok(());
+        }
         if matches!(account.auth, ProviderAuth::AgyProfile)
             && snapshot.error_kind
                 == Some(

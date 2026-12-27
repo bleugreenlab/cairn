@@ -10,6 +10,8 @@ use serde_json::Value;
 use cairn_models::codex::app_server::AppServerClient;
 use cairn_models::codex::thread_router::{RouteOwner, RouteTaken, Scoped, ThreadRouter};
 use cairn_models::session::codex::thread::{loaded_threads_within, release_thread_owing};
+use cairn_models::types::usage::ProviderUsageSnapshot;
+use cairn_models::usage::codex_rate_limits::codex_rate_limit_snapshot_from_value;
 use cairn_models::wire::codex_app_server::thread::ThreadUnsubscribeStatus;
 use cairn_models::wire::codex_app_server::Notification;
 
@@ -32,6 +34,7 @@ pub const THREAD_START_BUCKETS_MS: [u64; 7] = [5, 25, 100, 500, 2_000, 10_000, 6
 pub trait PoolHost: Send + Sync {
     fn refresh_tokens(&self, client: &AppServerClient, request_id: &Value);
     fn standing_token_refusal(&self) -> Option<String>;
+    fn account_usage(&self, snapshot: ProviderUsageSnapshot);
     fn server_closed(&self, server_id: &str);
     fn server_exited(&self, _server_id: &str, reaped: bool) -> bool {
         reaped
@@ -233,6 +236,40 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 const UNATTACHED: u64 = 0;
+
+struct UsageRecorder {
+    newest: crossbeam_channel::Sender<ProviderUsageSnapshot>,
+    waiting: Receiver<ProviderUsageSnapshot>,
+}
+
+impl UsageRecorder {
+    fn start(server_id: &str, host: Arc<dyn PoolHost>) -> Self {
+        let (newest, waiting) = crossbeam_channel::bounded::<ProviderUsageSnapshot>(1);
+        let snapshots = waiting.clone();
+        let started = std::thread::Builder::new()
+            .name(format!("{server_id}-usage"))
+            .spawn(move || {
+                for snapshot in snapshots {
+                    host.account_usage(snapshot);
+                }
+            });
+        if let Err(error) = started {
+            log::error!("codex pool: could not start {server_id}'s usage recorder: {error}");
+        }
+        Self { newest, waiting }
+    }
+
+    // WHY: recording can wait 45 s on the credential store's lease, and the caller is the one
+    // dispatcher every thread on the server hears from.
+    fn record(&self, mut snapshot: ProviderUsageSnapshot) {
+        while let Err(crossbeam_channel::TrySendError::Full(refused)) =
+            self.newest.try_send(snapshot)
+        {
+            let _ = self.waiting.try_recv();
+            snapshot = refused;
+        }
+    }
+}
 
 enum ReleaseJob {
     Release {
@@ -450,10 +487,7 @@ impl PooledAppServer {
         host: Arc<dyn PoolHost>,
         pool: Weak<CodexAppServerPool>,
     ) -> Arc<Self> {
-        let scoped_host = host.clone();
-        let router = ThreadRouter::new(client, move |client, message| {
-            Self::scoped(scoped_host.as_ref(), client, message)
-        });
+        let router = Self::router_for(&id, client, host.clone());
         let server = Arc::new(Self::new(id, key, router.clone(), host, pool));
         let weak = Arc::downgrade(&server);
         router.dispatch(move || {
@@ -1119,10 +1153,32 @@ impl PooledAppServer {
         }
     }
 
-    fn scoped(host: &dyn PoolHost, client: &AppServerClient, message: &Value) -> Scoped {
+    fn router_for(
+        id: &str,
+        client: Arc<AppServerClient>,
+        host: Arc<dyn PoolHost>,
+    ) -> Arc<ThreadRouter> {
+        let usage = UsageRecorder::start(id, host.clone());
+        ThreadRouter::new(client, move |client, message| {
+            Self::scoped(host.as_ref(), &usage, client, message)
+        })
+    }
+
+    fn scoped(
+        host: &dyn PoolHost,
+        usage: &UsageRecorder,
+        client: &AppServerClient,
+        message: &Value,
+    ) -> Scoped {
         match Notification::parse(message) {
             Notification::AuthTokensRefreshRequest { id } => {
                 host.refresh_tokens(client, id);
+                Scoped::Answered
+            }
+            Notification::RateLimitsUpdated { rate_limits } => {
+                if let Some(snapshot) = codex_rate_limit_snapshot_from_value(rate_limits.clone()) {
+                    usage.record(snapshot);
+                }
                 Scoped::Answered
             }
             _ => Scoped::Passed,
@@ -1151,16 +1207,9 @@ impl PooledAppServer {
         key: &str,
         pool: Weak<CodexAppServerPool>,
     ) -> Arc<Self> {
-        let scoped_host = host.clone();
-        Arc::new(Self::new(
-            next_server_id(0),
-            key,
-            ThreadRouter::new(client, move |client, message| {
-                Self::scoped(scoped_host.as_ref(), client, message)
-            }),
-            host,
-            pool,
-        ))
+        let id = next_server_id(0);
+        let router = Self::router_for(&id, client, host.clone());
+        Arc::new(Self::new(id, key, router, host, pool))
     }
 }
 
@@ -2073,6 +2122,12 @@ impl CodexAppServerPool {
 pub struct TestPoolHost {
     closed: Mutex<Vec<String>>,
     lost: Mutex<Vec<ServerLoss>>,
+    usage: Option<UsageProbe>,
+}
+#[cfg(any(test, feature = "test-utils"))]
+struct UsageProbe {
+    recording: crossbeam_channel::Sender<f64>,
+    finish: Receiver<()>,
 }
 #[cfg(any(test, feature = "test-utils"))]
 impl PoolHost for TestPoolHost {
@@ -2081,6 +2136,12 @@ impl PoolHost for TestPoolHost {
     }
     fn standing_token_refusal(&self) -> Option<String> {
         None
+    }
+    fn account_usage(&self, snapshot: ProviderUsageSnapshot) {
+        if let Some(probe) = &self.usage {
+            let _ = probe.recording.send(snapshot.windows[0].used_percent);
+            let _ = probe.finish.recv();
+        }
     }
     fn server_closed(&self, server_id: &str) {
         lock(&self.closed).push(server_id.to_string());

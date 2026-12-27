@@ -153,6 +153,73 @@ fn deliver_routes_notifications_by_thread_id() {
     assert_eq!(drained(&rx_b), ["turn/completed"]);
 }
 
+fn usage_host() -> (
+    Arc<TestPoolHost>,
+    Receiver<f64>,
+    crossbeam_channel::Sender<()>,
+) {
+    let (recording, recorded) = crossbeam_channel::unbounded();
+    let (release, finish) = crossbeam_channel::unbounded();
+    let host = TestPoolHost {
+        usage: Some(UsageProbe { recording, finish }),
+        ..TestPoolHost::default()
+    };
+    (Arc::new(host), recorded, release)
+}
+
+fn usage(used_percent: u32) -> Value {
+    serde_json::json!({
+        "method": "account/rateLimits/updated",
+        "params": {"rateLimits": {"primary": {
+            "usedPercent": used_percent, "windowDurationMins": 10080, "resetsAt": 2_000_000_000
+        }}}
+    })
+}
+
+#[test]
+fn a_usage_notification_reaches_the_host_once_however_many_threads_are_attached() {
+    let (host, recorded, release) = usage_host();
+    drop(release);
+    let server = PooledAppServer::for_test_hosted(scripted_client(), host);
+    let (_a, rx_a) = call(&server, "thread-a", "run-a");
+    let (_b, rx_b) = call(&server, "thread-b", "run-b");
+
+    server.deliver(usage(65));
+
+    assert_eq!(recorded.recv_timeout(Duration::from_secs(5)), Ok(65.0));
+    assert!(recorded.recv_timeout(Duration::from_millis(100)).is_err());
+    assert!(rx_a.try_recv().is_err());
+    assert!(rx_b.try_recv().is_err());
+}
+
+#[test]
+fn blocked_usage_recording_holds_up_no_thread_and_then_records_only_the_newest() {
+    let (host, recorded, release) = usage_host();
+    let server = PooledAppServer::for_test_hosted(scripted_client(), host);
+    let (_a, rx) = call(&server, "thread-a", "run-a");
+    let dispatcher = server.clone();
+    let (first_recording, resume) = crossbeam_channel::bounded::<()>(1);
+    std::thread::spawn(move || {
+        dispatcher.deliver(usage(10));
+        let _ = resume.recv();
+        dispatcher.deliver(usage(20));
+        dispatcher.deliver(usage(30));
+        dispatcher.deliver(notification("thread-a", "turn/completed"));
+    });
+
+    assert_eq!(recorded.recv_timeout(Duration::from_secs(5)), Ok(10.0));
+    first_recording.send(()).unwrap();
+    let delivered = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the thread hears its turn end while recording is blocked");
+    assert_eq!(delivered["method"], "turn/completed");
+    assert!(recorded.try_recv().is_err(), "the first is still recording");
+
+    drop(release);
+    assert_eq!(recorded.recv_timeout(Duration::from_secs(5)), Ok(30.0));
+    assert!(recorded.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
 #[test]
 fn a_completion_routes_without_a_run_binding_and_cleans_up_on_drop() {
     let pool = CodexAppServerPool::default();

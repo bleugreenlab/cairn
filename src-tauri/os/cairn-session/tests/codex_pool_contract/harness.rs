@@ -9,6 +9,7 @@ use cairn_models::interface::session::{
 };
 use cairn_models::session::codex::{CodexAppServer, CodexControl};
 use cairn_models::session::mcp::McpServers;
+use cairn_models::types::usage::ProviderUsageSnapshot;
 use cairn_models::wire::codex_app_server::{Notification, ProviderTurnStatus};
 use cairn_models::wire::MessageContent;
 use cairn_session::backends::codex::pool::{
@@ -31,6 +32,8 @@ impl PoolHost for LossObserver {
     fn standing_token_refusal(&self) -> Option<String> {
         None
     }
+
+    fn account_usage(&self, _: ProviderUsageSnapshot) {}
 
     fn server_closed(&self, _: &str) {}
 

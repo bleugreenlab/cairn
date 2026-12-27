@@ -2,6 +2,7 @@ use crate::orchestrator::Orchestrator;
 use cairn_models::codex::app_server::AppServerClient;
 use cairn_models::codex::token_requests::{standing_refusal_notice, token_request_reply};
 use cairn_models::codex::tokens::CodexAuthState;
+use cairn_models::types::usage::ProviderUsageSnapshot;
 pub use cairn_session::backends::codex::pool::*;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,9 @@ impl PoolHost for CorePoolHost {
     }
     fn standing_token_refusal(&self) -> Option<String> {
         standing_refusal_notice(self.oauth_state.as_ref())
+    }
+    fn account_usage(&self, snapshot: ProviderUsageSnapshot) {
+        super::runtime::record_account_usage(&self.orch, self.oauth_state.as_ref(), snapshot);
     }
     fn server_closed(&self, server_id: &str) {
         self.orch
@@ -117,6 +121,7 @@ pub mod testing {
         fn standing_token_refusal(&self) -> Option<String> {
             None
         }
+        fn account_usage(&self, _snapshot: ProviderUsageSnapshot) {}
         fn server_closed(&self, _server_id: &str) {}
         fn server_lost(&self, _loss: ServerLoss) {}
     }

@@ -594,6 +594,148 @@ async fn a_pooled_session_starts_on_the_shared_server_and_stop_releases_its_thre
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn usage_announced_on_a_pooled_server_is_recorded_for_the_account_it_is_signed_in_as() {
+    let (orch, _requests, _scripted) = pooled_fixture().await;
+    let account = pinned_account(&orch).await.unwrap();
+    let other = orch
+        .add_account(
+            cairn_core::credentials::ApiProvider::OpenAI,
+            "Other subscription".into(),
+            cairn_core::credentials::ProviderAuth::OAuthToken {
+                value: live_subscription().replace("chatgpt-pool", "chatgpt-other"),
+            },
+            None,
+        )
+        .unwrap()
+        .id;
+    let auth = orch
+        .resolve_provider_account("codex", &account)
+        .and_then(|identity| identity.codex_auth)
+        .expect("the pinned account signs in");
+    let host = orch.clone();
+    let (server, _ticket, signed_in) =
+        tokio::task::spawn_blocking(move || acquire_shard(&host, &auth, None))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(signed_in.as_deref(), Some(account.as_str()));
+    let health = |id: &str| {
+        let store = orch.get_credential_store().unwrap();
+        let account = store.accounts.iter().find(|account| account.id == id);
+        account.unwrap().health.clone()
+    };
+    let resets_at = chrono::Utc::now().timestamp() + 3600;
+
+    for (used, remaining, blocked_until) in [(65, 35.0, None), (100, 0.0, Some(resets_at))] {
+        server.router().deliver(serde_json::json!({
+            "method": "account/rateLimits/updated",
+            "params": {"rateLimits": {"primary": {
+                "usedPercent": used, "windowDurationMins": 10080, "resetsAt": resets_at
+            }}}
+        }));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let readings = cairn_db::storage::usage_readings::list_usage_readings(
+                &orch.db.local,
+                &account,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            if readings
+                .iter()
+                .any(|reading| reading.remaining_percent == remaining)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no reading of {remaining}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let recorded = health(&account).expect("the server's account has health");
+        assert_eq!(recorded.windows[0].remaining_percent, remaining);
+        assert_eq!(recorded.blocked_until, blocked_until);
+        let snapshot = orch
+            .provider_usage_snapshots
+            .get("codex", Some(&account))
+            .expect("the server's account has a snapshot");
+        assert_eq!(snapshot.windows[0].remaining_percent, remaining);
+    }
+    assert!(health(&other).is_none());
+    assert!(orch
+        .provider_usage_snapshots
+        .get("codex", Some(&other))
+        .is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_observation_recorded_last_leaves_the_accounts_newer_usage() {
+    use cairn_models::types::usage::{
+        ProviderUsageScope, ProviderUsageSnapshot, ProviderUsageWindow,
+    };
+    let (orch, _requests, _scripted) = pooled_fixture().await;
+    let account = pinned_account(&orch).await.unwrap();
+    let auth = orch
+        .resolve_provider_account("codex", &account)
+        .and_then(|identity| identity.codex_auth)
+        .expect("the pinned account signs in");
+    let (state, _) = codex_oauth_state(&orch, &auth).unwrap();
+    let shard = || cairn_core::internal::backends::codex::pool::pool_host(&orch, state.clone());
+    let (behind, ahead) = (shard(), shard());
+    let now = chrono::Utc::now().timestamp();
+    let resets_at = now + 3600;
+    let observed = |captured_at: i64, remaining_percent: f64| ProviderUsageSnapshot {
+        backend: "codex".to_string(),
+        source: "codex_rate_limits".to_string(),
+        captured_at,
+        windows: vec![ProviderUsageWindow {
+            id: "primary".to_string(),
+            label: "Week".to_string(),
+            scope: ProviderUsageScope::Weekly,
+            scope_target: None,
+            used_percent: 100.0 - remaining_percent,
+            remaining_percent,
+            resets_at: Some(resets_at),
+            reset_at_text: None,
+            window_duration_mins: Some(10080),
+        }],
+        ..Default::default()
+    };
+    let recorded = || {
+        let store = orch.get_credential_store().unwrap();
+        let health = store
+            .accounts
+            .iter()
+            .find(|candidate| candidate.id == account)
+            .and_then(|candidate| candidate.health.clone())
+            .unwrap();
+        let snapshot = orch
+            .provider_usage_snapshots
+            .get("codex", Some(&account))
+            .unwrap();
+        assert_eq!(health.windows, snapshot.windows);
+        (health.windows[0].remaining_percent, health.blocked_until)
+    };
+
+    ahead.account_usage(observed(now - 10, 0.0));
+    behind.account_usage(observed(now - 20, 4.0));
+    assert_eq!(recorded(), (0.0, Some(resets_at)), "another server's queue");
+    orch.apply_captured_account_usage(&account, observed(now - 20, 4.0))
+        .unwrap();
+    assert_eq!(recorded(), (0.0, Some(resets_at)), "a slow probe");
+    behind.account_usage(observed(now - 10, 1.0));
+    assert_eq!(recorded(), (0.0, Some(resets_at)), "the same second");
+
+    behind.account_usage(observed(now, 90.0));
+    assert_eq!(recorded(), (90.0, None), "a newer observation still lands");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pooled_call_releases_its_thread_at_its_first_terminal_turn() {
     let (orch, requests, scripted) = pooled_fixture().await;
     start_pooled(
